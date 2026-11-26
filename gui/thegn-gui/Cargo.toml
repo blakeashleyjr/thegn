@@ -36,11 +36,11 @@ thegn-proto = { path = "../../crates/thegn-proto" }
 default = []
 a11y = ["dep:accesskit", "dep:accesskit_winit"]
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.accesskit]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies.accesskit]
 version = "0.25"
 optional = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.accesskit_winit]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies.accesskit_winit]
 version = "0.34"
 optional = true
 
@@ -48,8 +48,16 @@ optional = true
 pollster.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 # Paste (Ctrl+Shift+V / Shift+Insert). X11 + the Wayland data-control protocol.
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android launches this library through NativeActivity. Winit disables this
+# backend by default, so make the activity entry point an explicit target
+# dependency feature.
+winit = { version = "0.30.13", features = ["android-native-activity"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

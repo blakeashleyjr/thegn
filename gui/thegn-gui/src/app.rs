@@ -1155,6 +1155,7 @@ impl App {
                 self.damage.chrome = true;
                 self.mods = Mods::NONE;
                 if !f {
+                    self.touch_control = false;
                     self.input.on_focus_lost();
                     if let Some(d) = self.dialog.as_mut() {
                         d.set_preedit(None);
@@ -2123,6 +2124,10 @@ impl App {
             UiAction::OpenLazygit => self.open_tool(ToolKind::Lazygit, fx),
             UiAction::OpenEditor => self.open_tool(ToolKind::Editor, fx),
             UiAction::Refresh => fx.push(Effect::Net(NetCmd::Refresh)),
+            UiAction::Redraw => {
+                self.damage.full = true;
+                self.urgent = true;
+            }
             UiAction::SetTheme(name) => match self.resolve_theme(&name) {
                 Some(t) => {
                     self.theme = t;
@@ -2297,6 +2302,7 @@ impl App {
             UiAction::ZoomReset,
             UiAction::ToggleFit,
             UiAction::Refresh,
+            UiAction::Redraw,
             UiAction::Quit,
             UiAction::Detach,
             UiAction::ToggleKeyLock,

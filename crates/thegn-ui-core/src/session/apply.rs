@@ -26,6 +26,14 @@ use super::{
 
 type Done = Result<Effects, OpError>;
 
+struct DrawerSessionGuard<'a> {
+    expected_worktree: Option<&'a str>,
+    occupant: Option<&'a str>,
+    selection_generation: u64,
+    session_generation: u64,
+    expected_session: Option<&'a str>,
+}
+
 /// How new ids are checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdMode {
@@ -132,6 +140,30 @@ impl SessionModel {
             SessionOp::SetGroupCreating { group, creating } => {
                 self.set_group_creating(*group, *creating)
             }
+            SessionOp::SetDrawer {
+                group,
+                open,
+                occupant,
+            } => self.set_drawer(*group, *open, occupant.as_deref()),
+            SessionOp::SetDrawerSession {
+                group,
+                expected_worktree,
+                occupant,
+                selection_generation,
+                session_generation,
+                expected_session,
+                session,
+            } => self.set_drawer_session(
+                *group,
+                DrawerSessionGuard {
+                    expected_worktree: expected_worktree.as_deref(),
+                    occupant: occupant.as_deref(),
+                    selection_generation: *selection_generation,
+                    session_generation: *session_generation,
+                    expected_session: expected_session.as_deref(),
+                },
+                session.as_deref(),
+            ),
             SessionOp::SetPaneSession { pane, session } => self.set_pane_session(*pane, session),
             SessionOp::RespawnPane { pane } => self.respawn_pane(*pane),
             SessionOp::ApplyLayout {
@@ -298,6 +330,13 @@ impl SessionModel {
         }
         self.active_group = self.active_group.min(self.groups.len().saturating_sub(1));
         let mut fx = view(ViewEffect::GroupsChanged);
+        if let Some(session) = removed.drawer.session {
+            fx.authority.push(AuthorityEffect::ReleaseDrawer {
+                group,
+                session,
+                mode,
+            });
+        }
         for t in &removed.tabs {
             release_all(&mut fx, t, mode);
         }
@@ -533,6 +572,11 @@ impl SessionModel {
             return Err(OpError::Malformed(v));
         }
         self.ensure_sessions_free(group.tabs.iter().flat_map(|t| t.panes.values()))?;
+        if let Some(session) = &group.drawer.session
+            && self.sessions().any(|used| used == session)
+        {
+            return Err(OpError::SessionInUse(session.clone()));
+        }
         self.groups.push(group.clone());
         if activate {
             self.active_group = self.groups.len() - 1;
@@ -593,9 +637,41 @@ impl SessionModel {
         if g.name == name && g.path == new_path {
             return Ok(Effects::default());
         }
+        let path_changed = g.path != new_path;
+        let drawer_generations = if path_changed {
+            Some((
+                g.drawer
+                    .selection_generation
+                    .checked_add(1)
+                    .ok_or(OpError::RevisionExhausted)?,
+                g.drawer
+                    .session_generation
+                    .checked_add(1)
+                    .ok_or(OpError::RevisionExhausted)?,
+            ))
+        } else {
+            None
+        };
+        let stale_drawer_session = if path_changed {
+            g.drawer.session.take()
+        } else {
+            None
+        };
+        if let Some((selection_generation, session_generation)) = drawer_generations {
+            g.drawer.selection_generation = selection_generation;
+            g.drawer.session_generation = session_generation;
+        }
         g.name = name.to_owned();
         g.path = new_path;
-        Ok(view(ViewEffect::GroupsChanged).persist_layout(PersistWhen::Now))
+        let mut fx = view(ViewEffect::GroupsChanged).persist_layout(PersistWhen::Now);
+        if let Some(session) = stale_drawer_session {
+            fx.authority.push(AuthorityEffect::ReleaseDrawer {
+                group,
+                session,
+                mode: ReleaseMode::Kill,
+            });
+        }
+        Ok(fx)
     }
 
     fn reorder_groups(&mut self, order: &[GroupId]) -> Done {
@@ -638,6 +714,103 @@ impl SessionModel {
         }
         g.creating = creating;
         Ok(view(ViewEffect::GroupsChanged).persist_layout(PersistWhen::Debounced))
+    }
+
+    fn set_drawer(&mut self, group: GroupId, open: bool, occupant: Option<&str>) -> Done {
+        if occupant.is_some_and(|id| id.len() > MAX_TEXT_LEN) {
+            return Err(OpError::TextTooLong);
+        }
+        let gi = self.find_group(group).ok_or(OpError::UnknownGroup(group))?;
+        let drawer = &mut self.groups[gi].drawer;
+        let next_occupant = occupant
+            .map(str::to_owned)
+            .or_else(|| drawer.occupant.clone());
+        // An absent selection is the built-in Files occupant. Keep the raw
+        // `None` representation when Files is explicitly picked so pending
+        // launch guards and an attached Files PTY remain valid.
+        let same_occupant = drawer_occupant_id(drawer.occupant.as_deref())
+            == drawer_occupant_id(next_occupant.as_deref());
+        if drawer.open == open && same_occupant {
+            return Ok(Effects::default());
+        }
+        let mut fx = Effects::default();
+        if !same_occupant {
+            let selection_generation = drawer
+                .selection_generation
+                .checked_add(1)
+                .ok_or(OpError::RevisionExhausted)?;
+            let session_generation = drawer
+                .session_generation
+                .checked_add(1)
+                .ok_or(OpError::RevisionExhausted)?;
+            if let Some(session) = drawer.session.take() {
+                // Switching occupants ends the outgoing manager. A later
+                // switch back starts a fresh manager instead of reviving one
+                // whose identity is no longer represented in the slot.
+                fx.authority.push(AuthorityEffect::ReleaseDrawer {
+                    group,
+                    session,
+                    mode: ReleaseMode::Kill,
+                });
+            }
+            drawer.selection_generation = selection_generation;
+            drawer.session_generation = session_generation;
+        }
+        drawer.open = open;
+        if !same_occupant {
+            drawer.occupant = next_occupant;
+        }
+        fx.view.push(ViewEffect::GroupsChanged);
+        Ok(fx.persist_layout(PersistWhen::Debounced))
+    }
+
+    fn set_drawer_session(
+        &mut self,
+        group: GroupId,
+        guard: DrawerSessionGuard<'_>,
+        session: Option<&str>,
+    ) -> Done {
+        let gi = self.find_group(group).ok_or(OpError::UnknownGroup(group))?;
+        if guard
+            .expected_worktree
+            .is_some_and(|path| self.groups[gi].path != path)
+        {
+            return Err(OpError::DrawerOccupantConflict(group));
+        }
+        let drawer = &self.groups[gi].drawer;
+        if drawer.occupant.as_deref() != guard.occupant
+            || drawer.selection_generation != guard.selection_generation
+            || drawer.session_generation != guard.session_generation
+            || drawer.session.as_deref() != guard.expected_session
+        {
+            return Err(OpError::DrawerOccupantConflict(group));
+        }
+        let current = drawer.session.as_deref();
+        if current == session {
+            return Ok(Effects::default());
+        }
+        if let Some(session) = session
+            && self.sessions().any(|used| used == session)
+        {
+            return Err(OpError::SessionInUse(session.to_owned()));
+        }
+        let next_generation = drawer
+            .session_generation
+            .checked_add(1)
+            .ok_or(OpError::RevisionExhausted)?;
+        let old_session = current.map(str::to_owned);
+        let mut fx = Effects::default();
+        if let Some(old_session) = old_session {
+            fx.authority.push(AuthorityEffect::ReleaseDrawer {
+                group,
+                session: old_session,
+                mode: ReleaseMode::Kill,
+            });
+        }
+        self.groups[gi].drawer.session = session.map(str::to_owned);
+        self.groups[gi].drawer.session_generation = next_generation;
+        fx.view.push(ViewEffect::GroupsChanged);
+        Ok(fx.persist_layout(PersistWhen::Debounced))
     }
 
     /// Attach the spawn result. The host persists nothing here; the session id
@@ -793,6 +966,10 @@ impl SessionModel {
             .and_then(|g| g.tabs.get_mut(ti))
             .ok_or(OpError::UnknownPane(pane))
     }
+}
+
+fn drawer_occupant_id(occupant: Option<&str>) -> &str {
+    occupant.unwrap_or("files")
 }
 
 /// `Effects` holding one view effect.

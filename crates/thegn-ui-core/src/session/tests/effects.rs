@@ -402,6 +402,11 @@ fn authority_effects_round_trip_through_json() {
             session: None,
             mode: ReleaseMode::Kill,
         },
+        AuthorityEffect::ReleaseDrawer {
+            group: 2,
+            session: "drawer-s".into(),
+            mode: ReleaseMode::Detach,
+        },
         AuthorityEffect::PersistLayout {
             when: PersistWhen::Debounced,
         },

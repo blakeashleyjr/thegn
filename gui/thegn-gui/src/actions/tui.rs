@@ -34,6 +34,10 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// HostOnly TUI actions with a native GUI equivalent. They remain host-local
+    /// and must not be sent to the daemon.
+    const NATIVE_HOST_ONLY: &[&str] = &["redraw"];
+
     /// The route audit, one `id<TAB>route<TAB>target` row per `ACTION_SPECS` id.
     const ROUTES: &str = include_str!("../../../../test/action-routes.tsv");
 
@@ -63,8 +67,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} is not a TUI action id"))
                 .1;
             let proposed = route == "CatalogMissing" && PROPOSED.iter().any(|(p, _)| *p == id);
+            let native_host_only = route == "HostOnly" && NATIVE_HOST_ONLY.contains(&id);
             assert!(
-                matches!(route, "Local" | "Session" | "Catalog") || proposed,
+                matches!(route, "Local" | "Session" | "Catalog") || proposed || native_host_only,
                 "{id} routes {route}: the GUI cannot run it without a daemon verb (list it in PROPOSED to build against a proposed one)"
             );
         }

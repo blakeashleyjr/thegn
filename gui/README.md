@@ -26,7 +26,9 @@ Wayland, xkbcommon, X11, EGL) in its own `RUNPATH`, plus
 Mesa/NVIDIA driver and ICD files are found the NixOS way. Fonts are bundled
 (DejaVu), so there is no fontconfig dependency. A desktop entry
 (`thegn-gui.desktop`, `StartupWMClass=thegn-gui` = the window's app id) and an
-icon are installed under `share/`.
+icon are installed under `share/`. The desktop entry launches `thegn-gui`
+without file or URI arguments because the GUI does not yet implement a
+document-opening protocol.
 
 `thegn-gui` is built from the separate pin `nixpkgs-gui` (the revision of the
 desktop's NixOS system), not the flake's `nixpkgs`: the GPU driver is loaded
@@ -94,6 +96,46 @@ cargo run -p thegn-gui --example net-probe -- <socket> [session]     # headless 
 alias. Env: `THEGN_GUI_STATS=1` (log a frame summary every 240 frames),
 `THEGN_GUI_LATENCY=low|balanced|power`, `THEGN_GUI_POWER=low`,
 `THEGN_GUI_ALLOW_SOFTWARE=1`, `RUST_LOG=info`, `WGPU_BACKEND`.
+
+### macOS app bundle
+
+Build the native executable from `gui/Cargo.toml`, then stage it on macOS with:
+
+```sh
+packaging/gui/macos-app.sh --binary <executable> --version <version> --dest '/path with spaces/thegn-gui.app'
+```
+
+The script creates the unsigned local app
+bundle at the exact `--dest` path, validates its plist, and atomically refuses
+to replace an existing path. It does not change the TUI launcher in
+`packaging/macos/make-app.sh`.
+
+The app carries its icon in `Contents/Resources`. DejaVu fonts, help pages, and
+renderer shaders are embedded in the executable at build time, so startup does
+not depend on the current directory or an install-time resource path. Check the
+installed entry point from another working directory with
+`cd /tmp && open -n "/path with spaces/thegn-gui.app" --args --demo`, then
+inspect the bundled help and verify readable sans and monospace text. For a
+live launch, set `SOCK` to the absolute socket path for the intended daemon and
+`SESSION` to a session ID it serves:
+
+```sh
+APP='/path with spaces/thegn-gui.app'
+SOCK='/absolute/path/to/thegn/daemon.sock'
+SESSION='<session-id>'
+cd /tmp && open -n "$APP" --args --socket "$SOCK" --session "$SESSION"
+```
+
+Obtain `SOCK` from the intended daemon's `THEGN_CONTROL_SOCKET` environment or
+list the sockets in its runtime directory with
+`find "$XDG_RUNTIME_DIR/thegn" -type s -name daemon.sock -print`; choose the
+path belonging to that daemon if several are listed. Finder launches have no
+arguments and may not inherit `THEGN_CONTROL_SOCKET` or `XDG_RUNTIME_DIR`. If
+the app cannot discover a socket in that environment, it exits before opening
+a window and prints guidance to pass `--socket`, set `THEGN_CONTROL_SOCKET`,
+or run `--demo`. An explicit socket retains the existing local peer
+authorization. Interactive macOS product smoke is tracked separately in
+THE-2496.
 
 ### A daemon on another machine
 

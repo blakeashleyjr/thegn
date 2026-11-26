@@ -115,6 +115,14 @@ pub trait Script {
     fn input(&mut self, _bytes: &[u8]) -> Vec<u8> {
         Vec::new()
     }
+    /// The terminal geometry changed while the pane was attached.
+    fn resize(&mut self, _rows: u16, _cols: u16) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Whether the last input ended this scripted program.
+    fn exited(&self) -> bool {
+        false
+    }
 }
 
 const CRATES: &[&str] = &[
@@ -398,6 +406,9 @@ impl Script for LaunchDemo {
 #[derive(Default)]
 pub struct DemoTui {
     seen: Vec<String>,
+    rows: u16,
+    cols: u16,
+    exited: bool,
 }
 impl DemoTui {
     const KEEP: usize = 14;
@@ -417,9 +428,10 @@ impl DemoTui {
     }
 
     fn screen(&self) -> String {
-        let mut s =
-            String::from("\x1b[2J\x1b[H\x1b[1;38;2;120;200;180m thegn \x1b[0m demo TUI\r\n");
-        s.push_str("\x1b[2m mouse, paste, focus and key reporting are on; the program is told exactly what you send:\x1b[0m\r\n\r\n");
+        let mut s = String::from("\x1b[2J\x1b[H\x1b[1;38;2;120;200;180m thegn \x1b[0m browser TUI fixture\r\n");
+        s.push_str(&format!("\x1b[38;2;240;180;80mgeometry\x1b[0m {} rows x {} cols  ·  COLORTERM=truecolor  ·  Unicode=basic\r\n", self.rows, self.cols));
+        s.push_str("\x1b[38;2;120;200;180mTruecolor sample\x1b[0m  ─┬─  █▓▒░  ●  mouse SGR, paste, focus and key reporting\r\n");
+        s.push_str("\x1b[2mInput receipts follow. Press q to exit the fixture, or Ctrl+Shift+Space to return to native UI.\x1b[0m\r\n\r\n");
         for line in &self.seen {
             s.push_str(&format!(" \x1b[36m>\x1b[0m {line}\x1b[K\r\n"));
         }
@@ -428,17 +440,31 @@ impl DemoTui {
 }
 impl Script for DemoTui {
     fn start(&mut self) -> Vec<u8> {
-        let modes = "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>4;2m";
-        format!("{modes}{}", self.screen()).into_bytes()
+        let modes = "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>4;2m";
+        format!("\x1b[?1049h{modes}{}", self.screen()).into_bytes()
     }
     fn step(&mut self) -> Option<(Vec<u8>, Duration)> {
         None
     }
     fn input(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if bytes == b"q" {
+            self.exited = true;
+            return Vec::new();
+        }
         self.seen.push(Self::spell(bytes));
         let over = self.seen.len().saturating_sub(Self::KEEP);
         self.seen.drain(..over);
         self.screen().into_bytes()
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
+        self.rows = rows;
+        self.cols = cols;
+        self.screen().into_bytes()
+    }
+
+    fn exited(&self) -> bool {
+        self.exited
     }
 }
 
@@ -620,12 +646,17 @@ pub(crate) fn panel_for(worktree: &str) -> PanelData {
 
 struct Slot {
     generation: u64,
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: mpsc::UnboundedSender<ScriptEvent>,
     session: String,
     /// Observers are read-only, as on a real daemon.
     interactive: bool,
     term: Arc<PaneTerm>,
     _cancel: oneshot::Sender<()>,
+}
+
+enum ScriptEvent {
+    Input(Vec<u8>),
+    Resize(u16, u16),
 }
 
 struct Demo {
@@ -686,6 +717,39 @@ impl Demo {
                 accepting: true,
             }),
         ));
+    }
+
+    /// Persist a scripted exit only while the exiting pump still owns its pane.
+    fn exit_session(&self, pane: PaneId, generation: u64, code: i32) {
+        let Some(session) = self.slots.borrow().get(&pane)
+            .filter(|slot| slot.generation == generation)
+            .map(|slot| slot.session.clone())
+        else {
+            return;
+        };
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis().min(i64::MAX as u128) as i64);
+        if let Some(info) = self.sessions.borrow_mut().iter_mut().find(|info| info.id == session) {
+            info.exited_at_ms = Some(now);
+            info.exit_code = Some(code);
+            info.attached_clients = 0;
+        }
+        let panes: Vec<PaneId> = self
+            .slots
+            .borrow()
+            .iter()
+            .filter(|(_, slot)| slot.session == session)
+            .map(|(pane, _)| *pane)
+            .collect();
+        for pane in panes {
+            self.slots.borrow_mut().remove(&pane);
+            self.sink.send(NetEvent::PaneStatus {
+                pane,
+                status: PaneStatus::Exited(Some(code)),
+            });
+        }
+        self.publish_roster();
     }
 
     /// Publish `worktree`'s panel (the demo has no git: it is scripted).
@@ -933,14 +997,14 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
             NetCmd::Input { pane, bytes } => {
                 if let Some(s) = demo.slots.borrow().get(&pane).filter(|s| s.interactive) {
                     // best-effort: the script task may have just ended.
-                    let _ = s.input.unbounded_send(bytes);
+                    let _ = s.input.unbounded_send(ScriptEvent::Input(bytes));
                 }
             }
             NetCmd::Resize { pane, rows, cols } => {
                 if let Some(s) = demo.slots.borrow().get(&pane).filter(|s| s.interactive) {
                     // Like a daemon: the PTY changes size, no new snapshot is announced.
                     s.term.resize(rows, cols);
-                    sink.pane_output(pane, &s.term);
+                    let _ = s.input.unbounded_send(ScriptEvent::Resize(rows, cols));
                 }
             }
             NetCmd::Kill { session } => {
@@ -1126,23 +1190,32 @@ fn start(
     exited: Option<Option<i32>>,
     interactive: bool,
 ) {
+    // Replacing a pane also retires its old input sender and cancellation
+    // channel, including when the replacement session has already exited.
+    demo.slots.borrow_mut().remove(&pane);
     let generation = demo.next_gen.get() + 1;
     demo.next_gen.set(generation);
     let (cancel_tx, cancel) = oneshot::channel();
     let (input_tx, input) = mpsc::unbounded();
-    demo.slots.borrow_mut().insert(
-        pane,
-        Slot {
-            generation,
-            input: input_tx,
-            session: session.clone(),
-            interactive,
-            term: term.clone(),
-            _cancel: cancel_tx,
-        },
-    );
+    if exited.is_none() {
+        demo.slots.borrow_mut().insert(
+            pane,
+            Slot {
+                generation,
+                input: input_tx,
+                session: session.clone(),
+                interactive,
+                term: term.clone(),
+                _cancel: cancel_tx,
+            },
+        );
+    }
     let mut script = script_for(&session, &cwd);
     term.reset(rows, cols, &script.start());
+    let resized = script.resize(rows, cols);
+    if !resized.is_empty() {
+        term.feed(&resized);
+    }
     demo.sink.pane_output(pane, &term);
     demo.sink.send(NetEvent::PaneStatus {
         pane,
@@ -1171,42 +1244,59 @@ async fn pump(
     generation: u64,
     term: Arc<PaneTerm>,
     mut script: Box<dyn Script>,
-    mut input: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut input: mpsc::UnboundedReceiver<ScriptEvent>,
     mut cancel: oneshot::Receiver<()>,
 ) {
+    enum Wake {
+        Timer,
+        Input(Option<ScriptEvent>),
+    }
     let mut next = script.step();
     loop {
         // Wait for the script's next chunk, typed input, or cancellation.
         let wake = async {
             match &next {
                 Some((_, d)) => match future::select(Box::pin(sleep(*d)), input.next()).await {
-                    Either::Left(_) => None,
-                    Either::Right((bytes, _)) => Some(bytes),
+                    Either::Left(_) => Wake::Timer,
+                    Either::Right((event, _)) => Wake::Input(event),
                 },
-                None => Some(input.next().await),
+                None => Wake::Input(input.next().await),
             }
         };
-        let got = match future::select(Box::pin(wake), &mut cancel).await {
-            Either::Left((got, _)) => got,
-            Either::Right(_) => break,
+        // Detach drops both senders; prefer cancellation over closed input.
+        let wake = match future::select(&mut cancel, Box::pin(wake)).await {
+            Either::Left(_) => break,
+            Either::Right((wake, _)) => wake,
         };
-        match got {
+        match wake {
             // Timer elapsed: emit the chunk, schedule the next.
-            None => {
+            Wake::Timer => {
                 if let Some((bytes, _)) = next.take() {
                     term.feed(&bytes);
                     demo.sink.pane_output(pane, &term);
                 }
                 next = script.step();
             }
-            Some(Some(bytes)) => {
+            Wake::Input(Some(ScriptEvent::Input(bytes))) => {
                 let echo = script.input(&bytes);
                 if !echo.is_empty() {
                     term.feed(&echo);
                     demo.sink.pane_output(pane, &term);
                 }
+                if script.exited() {
+                    demo.exit_session(pane, generation, 0);
+                    break;
+                }
             }
-            Some(None) => break,
+            Wake::Input(Some(ScriptEvent::Resize(rows, cols))) => {
+                let output = script.resize(rows, cols);
+                if !output.is_empty() {
+                    term.feed(&output);
+                }
+                // A geometry-only update still dirties and wakes the UI.
+                demo.sink.pane_output(pane, &term);
+            }
+            Wake::Input(None) => break,
         }
     }
     let mut slots = demo.slots.borrow_mut();
@@ -1280,5 +1370,25 @@ mod tests {
         assert_eq!(row(&term, 2), "/a/muse");
         term.feed(&sh.input(b"lx\x7fs\r"));
         assert!(row(&term, 4).starts_with("crates"), "{:?}", row(&term, 4));
+    }
+
+    #[test]
+    fn browser_tui_fixture_reports_capabilities_geometry_and_exit() {
+        let mut tui = DemoTui::default();
+        let term = PaneTerm::new(24, 80);
+        term.reset(24, 80, &tui.start());
+        term.feed(&tui.resize(24, 80));
+        assert!(row(&term, 1).contains("24 rows x 80 cols"));
+        assert!(row(&term, 1).contains("COLORTERM=truecolor"));
+        assert!(row(&term, 2).contains("Truecolor sample"));
+        assert!(row(&term, 2).contains("█▓▒░"));
+
+        term.feed(&tui.input(b"\x1b[A"));
+        assert!((0..24).any(|r| row(&term, r).contains("ESC [ A")));
+        term.feed(&tui.resize(30, 100));
+        assert!(row(&term, 1).contains("30 rows x 100 cols"));
+
+        assert!(tui.input(b"q").is_empty());
+        assert!(tui.exited());
     }
 }

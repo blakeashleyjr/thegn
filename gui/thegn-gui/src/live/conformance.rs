@@ -31,7 +31,8 @@ use thegn_client::{
 };
 use thegn_proto::view::{
     CiView, GitFileView, GitStatusView, PanelSection, PanelView, PrView, Section, SessionsView,
-    StatusView, TopicId, ViewCommand, WorktreesView,
+    SidebarView, SidebarWorktreeView, StatusView, TopicId, ViewCommand, WeatherReading,
+    WeatherView, WorktreesView,
 };
 use thegn_term::emulator::PaneEmulator;
 use thegn_ui_core::Waker;
@@ -57,6 +58,8 @@ struct State {
     attach_txs: Vec<mpsc::UnboundedSender<WsIncoming>>,
     /// Advertise `views.v1`: a daemon that has the view stream.
     views: bool,
+    /// Advertise the typed sidebar topic independently of the base stream.
+    sidebar: bool,
     /// Refuse the view socket although it is advertised (a proxy that drops
     /// the upgrade).
     views_refused: bool,
@@ -80,6 +83,9 @@ struct State {
     views_busy: Option<(u16, u32)>,
     /// Topics whose snapshots are a body this build cannot decode.
     malformed: BTreeSet<String>,
+    /// Make the PR panel section unavailable for the scenario that exercises
+    /// propagation of real panel errors through the view stream.
+    pr_unavailable: bool,
     /// How many times each topic was subscribed (initial and retries).
     subscribes: HashMap<String, u32>,
     /// Hold every attach after the first for this long before accepting it
@@ -154,17 +160,43 @@ impl State {
                     accepting: true,
                     ..Default::default()
                 }),
+                TopicId::Sidebar => {
+                    let worktree = demo::worktrees()[1].clone();
+                    serde_json::to_string(&SidebarView {
+                        worktrees: vec![SidebarWorktreeView {
+                            id: worktree.id,
+                            path: worktree.path,
+                            workspace_slug: "demo".into(),
+                            workspace_name: "Demo".into(),
+                            repo_root: worktree.repo_root,
+                            branch: worktree.branch,
+                            dirty: 2,
+                            ahead: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                }
+                TopicId::Weather => serde_json::to_string(&WeatherView {
+                    reading: Some(WeatherReading {
+                        place: "Oslo".into(),
+                        description: "Partly cloudy".into(),
+                        temp: 7.5,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 TopicId::Panel(w) => serde_json::to_string(&PanelView {
                     worktree: w.clone(),
                     git: panel_git(),
-                    pr: Section::NotConfigured,
+                    pr: self.pr_section(),
                     ci: Section::NotConfigured,
                     truncated: false,
                 }),
                 // The client follows a panel as one topic per section.
                 TopicId::PanelSection { section, .. } => match section {
                     PanelSection::Git => serde_json::to_string(&panel_git()),
-                    PanelSection::Pr => serde_json::to_string(&Section::<PrView>::NotConfigured),
+                    PanelSection::Pr => serde_json::to_string(&self.pr_section()),
                     PanelSection::Ci => serde_json::to_string(&Section::<CiView>::NotConfigured),
                     // The scripted daemon has no review section.
                     PanelSection::Review => return None,
@@ -173,6 +205,16 @@ impl State {
             }
             .expect("view body serializes"),
         )
+    }
+
+    fn pr_section(&self) -> Section<PrView> {
+        if self.pr_unavailable {
+            Section::Unavailable {
+                detail: "provider temporarily unavailable".into(),
+            }
+        } else {
+            Section::NotConfigured
+        }
     }
 
     fn send_view(&self, frame: EventFrame) {
@@ -344,10 +386,16 @@ impl Daemon {
 
     fn ws(&self, path: &str) -> Box<dyn WsConnection> {
         let (tx, rx) = mpsc::unbounded();
-        let views = self.0.lock().unwrap().views;
+        let (views, sidebar) = {
+            let state = self.0.lock().unwrap();
+            (state.views, state.sidebar)
+        };
         let mut features = vec!["observer-readonly".to_string()];
         if views {
             features.push("views.v1".into());
+        }
+        if sidebar {
+            features.push("sidebar.v1".into());
         }
         let hello = EventFrame::Hello(Hello {
             proto: PROTO_VERSION,
@@ -833,6 +881,8 @@ fn demo_milestones() -> Vec<&'static str> {
 enum Daemons {
     /// Has the view stream.
     Stream,
+    /// Has the view stream and the typed sidebar topic.
+    StreamWithSidebar,
     /// Predates it: no `views.v1`.
     Old,
     /// Advertises it but refuses the socket.
@@ -840,10 +890,16 @@ enum Daemons {
 }
 
 fn scripted(kind: Daemons) -> Daemon {
+    scripted_with_pr_unavailable(kind, false)
+}
+
+fn scripted_with_pr_unavailable(kind: Daemons, pr_unavailable: bool) -> Daemon {
     Daemon(Arc::new(Mutex::new(State {
         sessions: demo::sessions(),
         views: !matches!(kind, Daemons::Old),
+        sidebar: matches!(kind, Daemons::StreamWithSidebar),
         views_refused: matches!(kind, Daemons::Refusing),
+        pr_unavailable,
         ..State::default()
     })))
 }
@@ -978,6 +1034,101 @@ fn demo_launch_creates_a_fresh_catalog_program_session_and_attaches_that_id() {
             !plain(&existing_term).contains("must-not-type") && plain(&existing_term).contains("PID USER"),
             "launch leaves the existing observer's session and mode unchanged (it is still its own program, and typing at it goes nowhere)"
         );
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+}
+
+#[test]
+fn demo_tui_exit_and_idle_detach_finish_the_session_pump() {
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let driver = tokio::task::spawn_local(demo::run(crx, sink));
+
+        let tui_term = PaneTerm::new(24, 80);
+        h.send(NetCmd::Open {
+            pane: 78,
+            term: tui_term.clone(),
+            worktree: None,
+            rows: 24,
+            cols: 80,
+            kind: OpenKind::Tui,
+        });
+        h.until("opened demo TUI", |trace| trace.iter().any(|event| matches!(event,
+            NetEvent::PaneSession { pane: 78, .. }))).await;
+        let session = h.trace.borrow().iter().find_map(|event| match event {
+            NetEvent::PaneSession { pane: 78, session } => Some(session.clone()),
+            _ => None,
+        }).expect("TUI session id");
+        assert!(plain(&tui_term).contains("browser TUI fixture"));
+
+        h.send(NetCmd::Input { pane: 78, bytes: b"q".to_vec() });
+        h.until("TUI exit and roster", |trace| {
+            trace.iter().any(|event| matches!(event,
+                NetEvent::PaneStatus { pane: 78, status: PaneStatus::Exited(Some(0)) }))
+                && trace.iter().any(|event| matches!(event,
+                    NetEvent::View { topic: Topic::Sessions, body: ViewBody::Sessions(rows), .. }
+                    if rows.iter().any(|row| row.id == session && row.exited_at_ms.is_some()
+                        && row.exit_code == Some(0) && row.attached_clients == 0)))
+        }).await;
+
+        let retry_term = PaneTerm::new(24, 80);
+        h.send(NetCmd::Open {
+            pane: 79,
+            term: retry_term.clone(),
+            worktree: None,
+            rows: 24,
+            cols: 80,
+            kind: OpenKind::Shell,
+        });
+        h.until("opened replacement target", |trace| trace.iter().any(|event| matches!(event,
+            NetEvent::PaneStatus { pane: 79, status: PaneStatus::Attached { .. } }))).await;
+        retry_term.take_dirty();
+        let before_replace = plain(&retry_term);
+        h.send(NetCmd::Attach {
+            pane: 79,
+            term: retry_term.clone(),
+            session: session.clone(),
+            interactive: true,
+            rows: 24,
+            cols: 80,
+        });
+        h.until("exited session reattach", |trace| trace.iter().any(|event| matches!(event,
+            NetEvent::PaneStatus { pane: 79, status: PaneStatus::Exited(Some(0)) }))).await;
+        let after_attach = plain(&retry_term);
+        assert_ne!(after_attach, before_replace, "replacement publishes the exited session's terminal");
+        assert_eq!(retry_term.size(), (24, 80));
+        retry_term.take_dirty();
+        h.send(NetCmd::Input { pane: 79, bytes: b"after".to_vec() });
+        h.send(NetCmd::Resize { pane: 79, rows: 31, cols: 101 });
+        h.settle().await;
+        assert_eq!(plain(&retry_term), after_attach, "an exited fixture cannot restart when reattached");
+        assert_eq!(retry_term.size(), (24, 80), "the retired pane slot cannot resize the replacement terminal");
+        assert!(!retry_term.take_dirty(), "the retired pane slot cannot publish input or resize output");
+
+        let shell_term = PaneTerm::new(24, 80);
+        h.send(NetCmd::Open {
+            pane: 80,
+            term: shell_term.clone(),
+            worktree: None,
+            rows: 24,
+            cols: 80,
+            kind: OpenKind::Shell,
+        });
+        h.until("opened idle shell", |trace| trace.iter().any(|event| matches!(event,
+            NetEvent::PaneStatus { pane: 80, status: PaneStatus::Attached { .. } }))).await;
+        shell_term.take_dirty();
+        h.send(NetCmd::Resize { pane: 80, rows: 31, cols: 101 });
+        h.settle().await;
+        assert_eq!(shell_term.size(), (31, 101), "empty script resize still updates and publishes terminal geometry");
+        assert!(shell_term.take_dirty(), "empty script resize still publishes pane output");
+        h.send(NetCmd::Detach { pane: 80 });
+        h.settle().await;
+        let frozen = plain(&shell_term);
+        h.send(NetCmd::Input { pane: 80, bytes: b"must not revive".to_vec() });
+        h.settle().await;
+        assert_eq!(plain(&shell_term), frozen, "detaching an idle pump prevents later input from reviving it");
+
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -1152,12 +1303,15 @@ fn app_from(trace: &[NetEvent]) -> crate::app::App {
 
 /// Roster, worktrees and one panel, then stop: what the sidebar and panel are
 /// built from.
-async fn chrome_only(h: &Harness) {
+async fn chrome_only(h: &Harness, weather: bool) {
     h.until("the roster and worktrees", |t| {
         t.iter().any(|e| is_view(e, &Topic::Worktrees))
             && t.iter().any(|e| is_view(e, &Topic::Sessions))
     })
     .await;
+    if weather {
+        h.send(NetCmd::Subscribe(Topic::Weather));
+    }
     let wt = demo::worktrees()[1].path.clone();
     h.send(NetCmd::Subscribe(Topic::panel(wt.clone())));
     // Whole, or every section of it: the live driver follows the sections.
@@ -1180,7 +1334,48 @@ fn chrome_trace(kind: Daemons) -> Vec<NetEvent> {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(daemon)));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
-        chrome_only(&h).await;
+        chrome_only(&h, false).await;
+        h.settle().await;
+        trace = h.trace.borrow().clone();
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    trace
+}
+
+fn chrome_widget_trace(kind: Daemons, pr_unavailable: bool) -> Vec<NetEvent> {
+    let daemon = scripted_with_pr_unavailable(kind, pr_unavailable);
+    let mut trace = Vec::new();
+    let d = daemon.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        chrome_only(&h, true).await;
+        h.until("sidebar snapshot", |trace| {
+            trace.iter().any(|event| is_view(event, &Topic::Sidebar))
+        })
+        .await;
+        h.until("weather snapshot", |trace| {
+            trace.iter().any(|event| is_view(event, &Topic::Weather))
+        })
+        .await;
+        let wt = demo::worktrees()[1].path.clone();
+        h.until("all panel section snapshots", |trace| {
+            [NetSection::Git, NetSection::Pr, NetSection::Ci]
+                .into_iter()
+                .all(|section| {
+                    trace.iter().any(|event| {
+                        matches!(event,
+                            NetEvent::View {
+                                topic: Topic::Panel { worktree, section: actual },
+                                ..
+                            } if *worktree == wt && *actual == section
+                        )
+                    })
+                })
+        })
+        .await;
         h.settle().await;
         trace = h.trace.borrow().clone();
         h.send(NetCmd::Shutdown);
@@ -1216,12 +1411,76 @@ fn the_stream_and_the_poll_path_build_the_same_app_model_from_the_same_data() {
 }
 
 #[test]
+fn decoded_sidebar_panel_and_bar_snapshots_reach_app_state() {
+    let trace = chrome_widget_trace(Daemons::StreamWithSidebar, true);
+    let app = app_from(&trace);
+
+    for topic in [Topic::Sidebar, Topic::Status, Topic::Weather] {
+        assert!(
+            trace.iter().any(|event| is_view(event, &topic)),
+            "missing {topic} snapshot"
+        );
+    }
+    let wt = demo::worktrees()[1].path.clone();
+    for section in [NetSection::Git, NetSection::Pr, NetSection::Ci] {
+        assert!(
+            trace.iter().any(|event| matches!(event,
+                NetEvent::View { topic: Topic::Panel { worktree, section: actual }, .. }
+                    if *worktree == wt && *actual == section
+            )),
+            "missing {section:?} panel topic for {wt}"
+        );
+    }
+    assert_eq!(
+        app.daemon_status().map(|status| status.daemon_id.as_str()),
+        Some("d1")
+    );
+    assert!(app.sidebar_detail_available());
+    assert_eq!(
+        app.sb
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get(&wt))
+            .map(|row| row.dirty),
+        Some(2),
+        "sidebar detail is drawn from its daemon topic"
+    );
+    assert_eq!(
+        app.widget_chips()
+            .into_iter()
+            .find(|chip| chip.kind == crate::surfaces::widgets::Kind::Weather)
+            .map(|chip| chip.text),
+        Some("8°C partly cloudy".into()),
+        "the bar widget is drawn from its daemon topic"
+    );
+    let Some(crate::app::PanelState::Ready(panel)) = app.panel.get(&wt) else {
+        panic!("panel body did not reach the renderer");
+    };
+    assert_eq!(panel.git.as_ref().unwrap()[0].path, "a.rs");
+    assert_eq!(
+        panel.pr.as_ref().unwrap_err().kind,
+        crate::net::PanelErrKind::Unavailable,
+        "the unavailable PR section reaches app state as a real error"
+    );
+    assert_eq!(
+        panel.pr.as_ref().unwrap_err().detail,
+        "provider temporarily unavailable",
+        "the PR error detail reaches app state"
+    );
+    assert_eq!(
+        panel.ci.as_ref().unwrap_err().kind,
+        crate::net::PanelErrKind::NotConfigured,
+        "the CI section reaches app state"
+    );
+}
+
+#[test]
 fn the_demo_publishes_the_same_chrome_the_live_driver_does() {
     let mut demo_trace = Vec::new();
     run_local(async {
         let (h, crx, sink) = harness();
         let driver = tokio::task::spawn_local(demo::run(crx, sink));
-        chrome_only(&h).await;
+        chrome_only(&h, false).await;
         h.settle().await;
         demo_trace = h.trace.borrow().clone();
         h.send(NetCmd::Shutdown);

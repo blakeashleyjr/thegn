@@ -7,7 +7,7 @@
 //! from the same preset's semantic hues, so panes and chrome agree.
 
 use thegn_gfx::Rgba;
-use thegn_proto::theme::{self, Palette};
+use thegn_proto::theme::{self, Palette, StyleName};
 
 /// Parse a theme token (`"R;G;B"`); `None` when malformed.
 pub fn parse_rgb(token: &str) -> Option<Rgba> {
@@ -396,22 +396,27 @@ impl Theme {
     /// Resolve a palette. Malformed tokens fall back to the prism default's.
     pub fn from_palette(name: &str, p: &Palette) -> Self {
         let d = Palette::default();
-        let c = |v: &str, fallback: &str| {
+        let c_frag = |v: &str, fallback: &str| {
             parse_rgb(v)
                 .or_else(|| parse_rgb(fallback))
                 .unwrap_or(Rgba::rgb8(128, 128, 128))
         };
-        let bg0 = c(&p.bg0, &d.bg0);
-        let text = c(&p.text, &d.text);
-        let dim = c(&p.dim, &d.dim);
-        let faint = c(&p.faint, &d.faint);
-        let red = c(&p.hues.red, &d.hues.red);
-        let green = c(&p.hues.green, &d.hues.green);
-        let amber = c(&p.hues.amber, &d.hues.amber);
-        let blue = c(&p.hues.blue, &d.hues.blue);
-        let magenta = c(&p.hues.magenta, &d.hues.magenta);
-        let teal = c(&p.hues.teal, &d.hues.teal);
-        let raise = c(&p.raise, &d.raise);
+        let c = |token: StyleName| {
+            p.resolve_style_token(token, thegn_proto::termcaps::ColorDepth::Truecolor)
+                .map(|(r, g, b)| Rgba::rgb8(r, g, b))
+                .unwrap_or_else(|| c_frag(p.style_token(token), d.style_token(token)))
+        };
+        let bg0 = c(StyleName::Bg0);
+        let text = c(StyleName::Text);
+        let dim = c(StyleName::Dim);
+        let faint = c(StyleName::Faint);
+        let red = c(StyleName::Red);
+        let green = c(StyleName::Green);
+        let amber = c(StyleName::Amber);
+        let blue = c(StyleName::Blue);
+        let magenta = c(StyleName::Magenta);
+        let teal = c(StyleName::Teal);
+        let raise = c(StyleName::Raise);
         let ansi = [
             raise,
             red,
@@ -430,29 +435,29 @@ impl Theme {
             bright(teal),
             text,
         ];
-        let accent = c(&p.accent, &d.accent);
+        let accent = c(StyleName::Accent);
         Self {
             name: name.to_string(),
             bg0,
-            bg1: c(&p.bg1, &d.bg1),
-            panel: c(&p.panel, &d.panel),
-            panel2: c(&p.panel2, &d.panel2),
+            bg1: c(StyleName::Bg1),
+            panel: c(StyleName::Panel),
+            panel2: c(StyleName::Panel2),
             raise,
-            border: c(&p.border, &d.border),
-            focus: c(&p.focus, &d.focus),
+            border: c(StyleName::Border),
+            focus: c(StyleName::Focus),
             accent,
             text,
             dim,
             faint,
-            ghost: c(&p.ghost, &d.ghost),
+            ghost: c(StyleName::Ghost),
             red,
             green,
             amber,
             blue,
             teal,
             magenta,
-            purple: c(&p.hues.purple, &d.hues.purple),
-            scrim: alpha(c(&p.shadow_bg, &d.shadow_bg), 0.55),
+            purple: c(StyleName::Purple),
+            scrim: alpha(c_frag(&p.shadow_bg, &d.shadow_bg), 0.55),
             term_fg: text,
             term_bg: bg0,
             cursor: accent,
@@ -509,6 +514,103 @@ mod tests {
             assert!(Theme::preset(name).is_some(), "{name}");
         }
         assert!(Theme::preset("no-such-theme").is_none());
+    }
+
+    #[test]
+    fn palette_resolution_uses_shared_style_tokens() {
+        use thegn_proto::theme::Hues;
+
+        let palette = Palette {
+            bg0: "1;2;3".into(),
+            bg1: "4;5;6".into(),
+            panel: "7;8;9".into(),
+            panel2: "10;11;12".into(),
+            raise: "13;14;15".into(),
+            border: "16;17;18".into(),
+            focus: "19;20;21".into(),
+            text: "22;23;24".into(),
+            dim: "25;26;27".into(),
+            faint: "28;29;30".into(),
+            ghost: "31;32;33".into(),
+            ghost2: "34;35;36".into(),
+            ghost3: "37;38;39".into(),
+            accent: "40;41;42".into(),
+            chip_fg: "43;44;45".into(),
+            hues: Hues {
+                teal: "46;47;48".into(),
+                magenta: "49;50;51".into(),
+                purple: "52;53;54".into(),
+                green: "55;56;57".into(),
+                amber: "58;59;60".into(),
+                red: "61;62;63".into(),
+                blue: "64;65;66".into(),
+                orange: "67;68;69".into(),
+            },
+            ..Palette::default()
+        };
+
+        let resolved = Theme::from_palette("custom", &palette);
+        let gui_role = |token| match token {
+            StyleName::Bg0 => Role::Bg0,
+            StyleName::Bg1 => Role::Bg1,
+            StyleName::Panel => Role::Panel,
+            StyleName::Panel2 => Role::Panel2,
+            StyleName::Raise => Role::Raise,
+            StyleName::Border => Role::Border,
+            StyleName::Focus => Role::Focus,
+            StyleName::Text => Role::Text,
+            StyleName::Dim => Role::Dim,
+            StyleName::Faint => Role::Faint,
+            StyleName::Ghost => Role::Ghost,
+            StyleName::Accent => Role::Accent,
+            StyleName::Teal => Role::Teal,
+            StyleName::Magenta => Role::Magenta,
+            StyleName::Purple => Role::Purple,
+            StyleName::Green => Role::Green,
+            StyleName::Amber => Role::Amber,
+            StyleName::Red => Role::Red,
+            StyleName::Blue => Role::Blue,
+            StyleName::Ghost2 | StyleName::Ghost3 | StyleName::ChipFg | StyleName::Orange => {
+                panic!("TUI-only token {} has no native GUI role", token.label())
+            }
+        };
+        let roles = [
+            (StyleName::Bg0, resolved.bg0, (1, 2, 3)),
+            (StyleName::Bg1, resolved.bg1, (4, 5, 6)),
+            (StyleName::Panel, resolved.panel, (7, 8, 9)),
+            (StyleName::Panel2, resolved.panel2, (10, 11, 12)),
+            (StyleName::Raise, resolved.raise, (13, 14, 15)),
+            (StyleName::Border, resolved.border, (16, 17, 18)),
+            (StyleName::Focus, resolved.focus, (19, 20, 21)),
+            (StyleName::Text, resolved.text, (22, 23, 24)),
+            (StyleName::Dim, resolved.dim, (25, 26, 27)),
+            (StyleName::Faint, resolved.faint, (28, 29, 30)),
+            (StyleName::Ghost, resolved.ghost, (31, 32, 33)),
+            (StyleName::Accent, resolved.accent, (40, 41, 42)),
+            (StyleName::Teal, resolved.teal, (46, 47, 48)),
+            (StyleName::Magenta, resolved.magenta, (49, 50, 51)),
+            (StyleName::Purple, resolved.purple, (52, 53, 54)),
+            (StyleName::Green, resolved.green, (55, 56, 57)),
+            (StyleName::Amber, resolved.amber, (58, 59, 60)),
+            (StyleName::Red, resolved.red, (61, 62, 63)),
+            (StyleName::Blue, resolved.blue, (64, 65, 66)),
+        ];
+        assert_eq!(roles.len(), 19);
+        for (token, actual, expected) in roles {
+            assert_eq!(gui_role(token).key(), token.label(), "GUI key for {}", token.label());
+            assert_eq!(
+                actual,
+                Rgba::rgb8(expected.0, expected.1, expected.2),
+                "{}",
+                token.label()
+            );
+            assert_eq!(
+                palette.resolve_style_token(token, thegn_proto::termcaps::ColorDepth::Truecolor),
+                Some(expected),
+                "{} shared resolution",
+                token.label()
+            );
+        }
     }
 
     #[test]

@@ -55,15 +55,32 @@ fn compare(gpu: &Gpu, name: &str, mut demo: Showcase) {
     // Preserve AA tolerance while catching both widespread color drift and
     // concentrated missing glyphs or geometry.
     if mean >= 1.0 || large > pixels / 500 {
-        let path = PathBuf::from(
-            std::env::var("CARGO_MANIFEST_DIR")
-                .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()),
+        let diff = expected
+            .difference_image(&actual)
+            .expect("same frame dimensions");
+        let directory = std::env::var_os("THEGN_GFX_VISUAL_ARTIFACT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    std::env::var("CARGO_MANIFEST_DIR")
+                        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()),
+                )
+                .join("tests/golden")
+            });
+        let actual_path = directory.join(format!("{name}.gpu.actual.png"));
+        let diff_path = directory.join(format!("{name}.gpu.diff.png"));
+        std::fs::write(&actual_path, actual.to_png().expect("encode GPU frame"))
+            .expect("required visual evidence export failed: write GPU frame");
+        std::fs::write(
+            &diff_path,
+            diff.to_png()
+                .expect("required visual evidence export failed: encode GPU diff"),
         )
-        .join(format!("tests/golden/{name}.gpu.actual.png"));
-        std::fs::write(&path, actual.to_png().expect("encode GPU frame")).expect("write GPU frame");
+        .expect("required visual evidence export failed: write GPU diff");
         panic!(
-            "{name}: mean delta {mean:.3}, {large} large differences of {pixels} pixels; {}",
-            path.display()
+            "{name}: mean delta {mean:.3}, {large} large differences of {pixels} pixels; actual: {}; diff: {}",
+            actual_path.display(),
+            diff_path.display()
         );
     }
 }

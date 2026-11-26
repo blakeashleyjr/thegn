@@ -18,7 +18,10 @@ use crate::ui::hit_map::HitMap;
 use crate::ui::id::ElementId;
 
 mod from_app;
-#[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "a11y",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
 pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod web;

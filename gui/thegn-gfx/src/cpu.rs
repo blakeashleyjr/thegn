@@ -93,6 +93,34 @@ impl CpuFrame {
         })
     }
 
+    /// Visualize per-pixel differences in matching frames, amplified eightfold.
+    /// The result is opaque so that differences in alpha remain visible.
+    pub fn difference_image(&self, other: &Self) -> Option<Self> {
+        if (self.width, self.height) != (other.width, other.height) {
+            return None;
+        }
+        let rgba = self
+            .rgba
+            .chunks_exact(4)
+            .zip(other.rgba.chunks_exact(4))
+            .flat_map(|(left, right)| {
+                let alpha = left[3].abs_diff(right[3]);
+                let channel = |index: usize| {
+                    left[index]
+                        .abs_diff(right[index])
+                        .max(alpha)
+                        .saturating_mul(8)
+                };
+                [channel(0), channel(1), channel(2), 255]
+            })
+            .collect();
+        Some(Self {
+            width: self.width,
+            height: self.height,
+            rgba,
+        })
+    }
+
     /// The largest per-channel difference against `other`, and how many
     /// pixels differ by more than `tolerance` in any channel. `None` when the
     /// sizes differ.

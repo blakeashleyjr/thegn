@@ -56,6 +56,7 @@ the page for whatever has focus.
 ## Beyond one machine
 
 - [[daemon-and-sessions]] — detach, reattach, and serve thin clients
+- [[native-client]] — open the desktop client, pair a browser, and enter TUI mode
 - [[share-and-forward]] — expose a port, forward a service
 - [[cli]] — every command, for scripts and agents
 - [[upgrading-and-uninstalling]] — upgrade, roll back, back up your state, uninstall

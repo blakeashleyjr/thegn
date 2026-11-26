@@ -671,16 +671,30 @@ pub fn check_png(dir: &str, name: &str, frame: &CpuFrame) {
         eprintln!("recorded {}", path.display());
         return;
     }
+    let artifacts = std::env::var_os("THEGN_GUI_GOLDEN_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
+    let actual = artifacts.join(format!("{name}.actual.png"));
+    let save_actual = || {
+        std::fs::create_dir_all(&artifacts)
+            .expect("required visual evidence export failed: create mismatch artifact dir");
+        std::fs::write(&actual, &png)
+            .expect("required visual evidence export failed: write actual");
+    };
     let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        save_actual();
         panic!(
-            "{}: {e}\nrecord it with THEGN_GUI_UPDATE_GOLDEN=1 and look at the image",
-            path.display()
+            "{}: {e}\n  actual: {}\nrecord it with THEGN_GUI_UPDATE_GOLDEN=1 and look at the image",
+            path.display(),
+            actual.display()
         )
     });
-    let golden = CpuFrame::from_png(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let golden = CpuFrame::from_png(&bytes).unwrap_or_else(|e| {
+        save_actual();
+        panic!("{}: {e}\n  actual: {}", path.display(), actual.display());
+    });
     let Some((max, over)) = frame.diff(&golden, TOLERANCE) else {
-        let actual = dir.join(format!("{name}.actual.png"));
-        std::fs::write(&actual, &png).expect("write actual");
+        save_actual();
         panic!(
             "{name}: rendered {}x{} but the golden is {}x{}\n  actual: {}\n  golden: {}",
             frame.width,
@@ -692,14 +706,15 @@ pub fn check_png(dir: &str, name: &str, frame: &CpuFrame) {
         );
     };
     if over > MAX_OFF_PIXELS {
-        let actual = dir.join(format!("{name}.actual.png"));
-        let diff = dir.join(format!("{name}.diff.png"));
-        std::fs::write(&actual, &png).expect("write actual");
+        save_actual();
+        let diff = artifacts.join(format!("{name}.diff.png"));
         std::fs::write(
             &diff,
-            diff_image(frame, &golden).to_png().expect("encode diff"),
+            diff_image(frame, &golden)
+                .to_png()
+                .expect("required visual evidence export failed: encode diff"),
         )
-        .expect("write diff");
+        .expect("required visual evidence export failed: write diff");
         panic!(
             "{name}: {over} pixels differ by more than {TOLERANCE} (max channel delta {max}; allowed {MAX_OFF_PIXELS})\n  golden: {}\n  actual: {}\n  diff:   {}\n(an intended change: re-record with THEGN_GUI_UPDATE_GOLDEN=1 and look at the image)",
             path.display(),

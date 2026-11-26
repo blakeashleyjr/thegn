@@ -1,7 +1,8 @@
 use super::*;
 use crate::demo;
+use crate::loop_core::{LoopCore, Painter};
 use std::time::Duration;
-use thegn_gfx::Rect;
+use thegn_gfx::{FramePacer, Pace, Rect};
 use thegn_ui_core::center::Move;
 use thegn_ui_core::render_plan::{RenderPlan, plan};
 
@@ -62,6 +63,73 @@ fn plan_of(a: &mut App) -> RenderPlan {
     plan(&d, &a.overlays())
 }
 
+#[derive(Default)]
+struct LayoutDeltaPainter {
+    full_rebuilds: u32,
+    presents: u32,
+}
+
+impl Painter for LayoutDeltaPainter {
+    fn rebuild_full(&mut self) {
+        self.full_rebuilds += 1;
+    }
+
+    fn rebuild_incremental(&mut self, _: &[u32], _: bool, _: bool, _: bool) {
+        panic!("a layout change must rebuild the full frame");
+    }
+
+    fn present(&mut self) -> bool {
+        self.presents += 1;
+        true
+    }
+}
+
+#[test]
+fn layout_delta_schedules_one_full_frame_then_attached_quiet_wake_skips() {
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::NewSession));
+    a.update(UiEvent::Action(UiAction::SplitRight));
+    let visible_pane = a.tabs[a.active].focus;
+    a.update(UiEvent::Net(NetEvent::PaneStatus {
+        pane: visible_pane,
+        status: PaneStatus::Attached { cols: 80, rows: 24 },
+    }));
+    assert!(matches!(a.panes[&visible_pane].status, PaneStatus::Attached { .. }));
+
+    // Settle startup/layout and attach damage before the reducer's layout-only delta.
+    a.take_damage();
+    let old_tree = a.tabs[a.active].tree.clone();
+    a.update(UiEvent::Action(UiAction::LayoutPreset("even-rows".into())));
+    assert_ne!(a.tabs[a.active].tree, old_tree, "the visible tab layout changed");
+    let (delta_damage, urgent) = a.take_damage();
+    assert!(delta_damage.full || delta_damage.switch || delta_damage.chrome);
+    assert!(!delta_damage.bars && !delta_damage.statusbar && !delta_damage.sidebar);
+
+    let mut core = LoopCore::new(FramePacer::default());
+    core.merge(delta_damage, urgent);
+    let mut painter = LayoutDeltaPainter::default();
+    let now = Instant::now();
+    assert_eq!(core.schedule(now), Pace::Now, "the delta schedules a redraw");
+    assert_eq!(core.frame(now, &mut painter), RenderPlan::Full);
+    assert_eq!((painter.full_rebuilds, painter.presents), (1, 1));
+
+    // The pane remains attached. A spurious wake with no new app damage skips all painter work.
+    assert!(matches!(a.panes[&visible_pane].status, PaneStatus::Attached { .. }));
+    let effects = a.update(UiEvent::Net(NetEvent::PaneStatus {
+        pane: visible_pane,
+        status: PaneStatus::Attached { cols: 80, rows: 24 },
+    }));
+    assert!(effects.is_empty(), "an unchanged attached status has no effects");
+    let (attached_damage, attached_urgent) = a.take_damage();
+    core.merge(attached_damage, attached_urgent);
+    assert_eq!(core.schedule(now), Pace::Idle);
+    let before = core.counters();
+    assert_eq!(core.frame(now, &mut painter), RenderPlan::Skip);
+    assert_eq!((painter.full_rebuilds, painter.presents), (1, 1));
+    assert_eq!(core.counters().full_rebuilds, before.full_rebuilds);
+    assert_eq!(core.counters().presents, before.presents);
+}
+
 #[test]
 fn sidebar_model_is_built_from_the_dto_lists() {
     let a = app();
@@ -83,6 +151,48 @@ fn sidebar_model_is_built_from_the_dto_lists() {
     assert_eq!((repos, wts, sess), (2, 5, 6));
     // The first worktree is selected so the panel has something to show.
     assert!(matches!(a.selected, Some(RowKey::Worktree(_))));
+}
+
+#[test]
+fn redraw_requests_a_full_frame_without_refreshing_daemon_state() {
+    let mut a = app();
+    let fx = a.update(UiEvent::Action(UiAction::Redraw));
+    assert!(nets(&fx).is_empty(), "redraw is a window-local action");
+    assert_eq!(plan_of(&mut a), RenderPlan::Full);
+}
+
+#[test]
+fn redraw_is_searchable_and_dispatches_from_the_palette_by_keyboard_and_pointer() {
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::OpenPalette));
+    for c in "redraw screen".chars() {
+        a.update(key(c, Mods::NONE));
+    }
+    let items = &a.palette.as_ref().expect("palette open").items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].action, UiAction::Redraw);
+    let fx = a.update(named(Key::Enter));
+    assert!(a.palette.is_none());
+    assert!(nets(&fx).is_empty(), "palette redraw does not refresh daemon state");
+    assert_eq!(plan_of(&mut a), RenderPlan::Full);
+
+    a.take_damage();
+    a.update(UiEvent::Action(UiAction::OpenPalette));
+    for c in "redraw screen".chars() {
+        a.update(key(c, Mods::NONE));
+    }
+    let row = a.palette_geom().expect("palette geometry").items[0];
+    a.update(UiEvent::PointerMoved {
+        x: row.x + row.w / 2.0,
+        y: row.y + row.h / 2.0,
+    });
+    let fx = a.update(UiEvent::Button {
+        button: PointerButton::Left,
+        pressed: true,
+    });
+    assert!(a.palette.is_none());
+    assert!(nets(&fx).is_empty(), "palette redraw does not refresh daemon state");
+    assert_eq!(plan_of(&mut a), RenderPlan::Full);
 }
 
 #[test]

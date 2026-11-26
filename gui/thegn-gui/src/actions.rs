@@ -152,6 +152,8 @@ pub enum UiAction {
     FocusPane(Move),
     /// Re-list worktrees and sessions.
     Refresh,
+    /// Force a full repaint of the current GUI window.
+    Redraw,
     /// Switch theme preset.
     SetTheme(String),
     /// Quit.
@@ -387,6 +389,7 @@ impl UiAction {
                 .to_lowercase()
                 .replace("focus pane", "Focus pane"),
             Self::Refresh => "Refresh sessions".into(),
+            Self::Redraw => "Redraw screen".into(),
             Self::SetTheme(t) => format!("Theme: {t}"),
             Self::Quit => "Quit".into(),
             Self::Detach => "Detach — quit, keep panes running".into(),
@@ -604,6 +607,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("focus-up", A::FocusPane(Move::Up)),
         ("focus-down", A::FocusPane(Move::Down)),
         ("gui-refresh", A::Refresh),
+        ("redraw", A::Redraw),
         ("quit", A::Quit),
         ("detach", A::Detach),
         ("gui-zoom-in", A::ZoomIn),

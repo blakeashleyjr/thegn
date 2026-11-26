@@ -10,6 +10,7 @@
 //! `thegn-host` re-exports each module under its original path.
 
 pub mod center;
+pub mod file_drawer;
 pub mod geom;
 pub mod idle_poll;
 pub mod prefs;

@@ -4,7 +4,10 @@ Version=1.5
 Name=thegn
 GenericName=Git worktree IDE
 Comment=Native GPU client for thegn: worktrees, terminals, diffs and PRs
-Exec=thegn-gui %U
+# The GUI currently opens its own workspace/session picker; it does not accept
+# document or URI arguments. Keep the entry point argument-free until that
+# protocol exists.
+Exec=thegn-gui
 Icon=thegn-gui
 Terminal=false
 Categories=Development;IDE;
