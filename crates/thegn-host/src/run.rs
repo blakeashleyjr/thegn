@@ -14839,10 +14839,10 @@ async fn event_loop<T: Terminal>(
                     // moves, so this client starts no supervisor. All that is
                     // left here is dropping a stale readout at once when the
                     // last target was removed.
-                    if let Some(metrics_cfg) = reload_outcome.metrics {
-                        if metrics_cfg.targets.is_empty() {
-                            model.metrics = Default::default();
-                        }
+                    if let Some(metrics_cfg) = reload_outcome.metrics
+                        && metrics_cfg.targets.is_empty()
+                    {
+                        model.metrics = Default::default();
                     }
                     current_config = new_cfg;
                     // Schedule hook: re-arm only the effective hydration

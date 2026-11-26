@@ -1832,9 +1832,9 @@ fn calendar_token_reload_rebinds_audit_events_to_their_own_accounts() {
     assert!(beta[0].contains(&literal_ref), "{evidence}");
     assert!(
         lines.iter().all(|line| {
-            !(line.contains("consumer=calendar:alpha") && line.contains(&literal_ref))
-                && !(line.contains("consumer=calendar:beta")
-                    && line.contains(&format!("file:{}", token_path.display())))
+            !((line.contains("consumer=calendar:alpha") && line.contains(&literal_ref))
+                || (line.contains("consumer=calendar:beta")
+                    && line.contains(&format!("file:{}", token_path.display()))))
         }),
         "{evidence}"
     );

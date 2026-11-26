@@ -719,7 +719,7 @@ impl SessionModel {
             }
         }
         for (workspace, id) in &self.workspace_active {
-            if !self.group(*id).is_some_and(|g| g.workspace == *workspace) {
+            if self.group(*id).is_none_or(|g| g.workspace != *workspace) {
                 out.push(Violation::StaleWorkspaceActive(workspace.clone()));
             }
         }

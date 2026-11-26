@@ -958,7 +958,7 @@ impl MemoryView<'_> {
                 );
             }
         }
-        if body.rows > 8 && !self.0.hugepages_total.is_some_and(|total| total == 0) {
+        if body.rows > 8 && self.0.hugepages_total.is_none_or(|total| total != 0) {
             let hugepages = format!(
                 "hugepages {} total / {} free x {}",
                 reading_text(self.0.hugepages_total, Unit::Count),

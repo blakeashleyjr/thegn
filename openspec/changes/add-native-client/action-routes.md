@@ -67,12 +67,12 @@ covers three different things:
 | `HostOnly`       | 3           | 15      |
 | **Total**        | **131**     | **158** |
 
-| Kind                       | Count | Ids                                                                    |
-| -------------------------- | ----- | ---------------------------------------------------------------------- |
-| Implemented                | 131   | every id in the table above                                            |
-| of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`       |
+| Kind                       | Count | Ids                                                                                 |
+| -------------------------- | ----- | ----------------------------------------------------------------------------------- |
+| Implemented                | 131   | every id in the table above                                                         |
+| of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
 | of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 121   | the rest                                                               |
+| The TUI's own, in full     | 121   | the rest                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -315,35 +315,35 @@ The reasons:
 
 ## Catalog
 
-| Action id                    | Label                                | Target                          | Evidence                                                                                                                            |
-| ---------------------------- | ------------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `new-worktree`               | New worktree                         | `worktrees.create`              | 27964: `begin_worktree_wizard` → create off-loop; 27948 guard opens the terminal wizard instead in the terminals region             |
-| `sandbox-profile`            | Isolation profile for this worktree… | `worktrees.sandbox_profile_set` | 25989: `menu::sandbox_profile_menu`; pick pins the worktree profile                                                                 |
-| `fork-session`               | Fork live session                    | `sessions.fork`                 | 27202: `handlers::session_fork::request` → daemon `fork(ForkSpec)`                                                                  |
-| `paste-register`             | Paste from register                  | `sessions.input`                | 28535: arms `pending_paste_register`; the next key pastes a register into the focused pane                                          |
-| `new-worktree-from-template` | New worktree from template…          | `worktrees.create`              | 27338 → commit 20275: `begin_worktree_wizard(.., Some(&tmpl))`; layout + pins applied on `Done` _(low)_                             |
-| `move-worktree-to-folder`    | Move worktree to folder…             | `folders.assign`                | 25704: move-to-folder palette; pick → `sidebar_folder::file_worktree_path`                                                          |
-| `open-in-ide`                | Open focused worktree in IDE         | `editor.open`                   | 28299: `ide_handoff::dispatch_active` (the same `EditorTarget` path `editor.open` queues)                                           |
-| `quit-kill`                  | Quit and kill sessions               | `sessions.kill`                 | 25788: persists layout, `kill_daemon_sessions_blocking` over every daemon pane, returns                                             |
-| `new-project`                | New project                          | `workspaces.add`                | 27813: `WorkspacePicker` + discovery; `OpenRepo` → `workspace_switch_prep::request_workspace_create`                                |
-| `delete-project`             | Delete project                       | `workspaces.remove`             | 27850: confirm menu or `workspace_remove::remove_workspace` + `kill_orphaned_daemon_sessions`                                       |
-| `close-worktree`             | Remove worktree                      | `worktrees.remove`              | 28154: `worktree_delete::request_group_delete` (confirm, dirty check, git worktree removal)                                         |
-| `switch-account`             | Switch agent account                 | `bindings.set`                  | 25873: account palette (DB read); pick 21753 → `run_pending_db::persist_account_binding`                                            |
-| `switch-bundle`              | Switch env bundle                    | `bindings.set`                  | 25904: bundle palette; pick 21770 → `run_pending_db::persist_bundle_binding`                                                        |
-| `switch-identity`            | Switch identity                      | `bindings.set`                  | 25942: identity palette; pick 21788 → `run_pending_db::persist_identity_binding`                                                    |
-| `move-item-up`               | Move up (workspace/worktree)         | `sidebar.reorder`               | 27118: `sb.move_*` (handlers/sidebar*reorder.rs) rewrite persisted DB positions for workspaces/folders/worktrees/terminals *(low)\_ |
-| `move-item-down`             | Move down (workspace/worktree)       | `sidebar.reorder`               | 27118: `sb.move_*` (handlers/sidebar*reorder.rs) rewrite persisted DB positions for workspaces/folders/worktrees/terminals *(low)\_ |
-| `warm-pool-increment`        | Warm pool: add a spare               | `pool.target_adjust`            | 26188: `provision::pool_target_adjust` → `adjust_pool_target(db, …)` writes `set_pool_target`                                       |
-| `warm-pool-decrement`        | Warm pool: remove a spare            | `pool.target_adjust`            | 26188: `provision::pool_target_adjust` → `adjust_pool_target(db, …)` writes `set_pool_target`                                       |
-| `show-diff`                  | Open git diff                        | `git.diff`                      | 28317: native `actions::open_diff_view` (git read off-loop), or a `[[tools]] diff` command tab when structural diff is off _(low)_  |
-| `git-push`                   | Git push (current branch)            | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                         |
-| `git-pull`                   | Git pull (current branch)            | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                         |
-| `git-fetch`                  | Git fetch (all remotes, prune)       | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                         |
-| `mark-all-read`              | Notifications: Mark all as read      | `notify.mark_all_read`          | 28666: `attention::mark_all_read` — DB marks read + attention acks off-loop                                                         |
-| `rollback`                   | Rollback / discard changes…          | `git.discard`                   | `RollbackModal` selection routed through `git.discard`; daemon re-hashes every reviewed file before mutation                        |
+| Action id                    | Label                                | Target                          | Evidence                                                                                                                                                                       |
+| ---------------------------- | ------------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `new-worktree`               | New worktree                         | `worktrees.create`              | 27964: `begin_worktree_wizard` → create off-loop; 27948 guard opens the terminal wizard instead in the terminals region                                                        |
+| `sandbox-profile`            | Isolation profile for this worktree… | `worktrees.sandbox_profile_set` | 25989: `menu::sandbox_profile_menu`; pick pins the worktree profile                                                                                                            |
+| `fork-session`               | Fork live session                    | `sessions.fork`                 | 27202: `handlers::session_fork::request` → daemon `fork(ForkSpec)`                                                                                                             |
+| `paste-register`             | Paste from register                  | `sessions.input`                | 28535: arms `pending_paste_register`; the next key pastes a register into the focused pane                                                                                     |
+| `new-worktree-from-template` | New worktree from template…          | `worktrees.create`              | 27338 → commit 20275: `begin_worktree_wizard(.., Some(&tmpl))`; layout + pins applied on `Done` _(low)_                                                                        |
+| `move-worktree-to-folder`    | Move worktree to folder…             | `folders.assign`                | 25704: move-to-folder palette; pick → `sidebar_folder::file_worktree_path`                                                                                                     |
+| `open-in-ide`                | Open focused worktree in IDE         | `editor.open`                   | 28299: `ide_handoff::dispatch_active` (the same `EditorTarget` path `editor.open` queues)                                                                                      |
+| `quit-kill`                  | Quit and kill sessions               | `sessions.kill`                 | 25788: persists layout, `kill_daemon_sessions_blocking` over every daemon pane, returns                                                                                        |
+| `new-project`                | New project                          | `workspaces.add`                | 27813: `WorkspacePicker` + discovery; `OpenRepo` → `workspace_switch_prep::request_workspace_create`                                                                           |
+| `delete-project`             | Delete project                       | `workspaces.remove`             | 27850: confirm menu or `workspace_remove::remove_workspace` + `kill_orphaned_daemon_sessions`                                                                                  |
+| `close-worktree`             | Remove worktree                      | `worktrees.remove`              | 28154: `worktree_delete::request_group_delete` (confirm, dirty check, git worktree removal)                                                                                    |
+| `switch-account`             | Switch agent account                 | `bindings.set`                  | 25873: account palette (DB read); pick 21753 → `run_pending_db::persist_account_binding`                                                                                       |
+| `switch-bundle`              | Switch env bundle                    | `bindings.set`                  | 25904: bundle palette; pick 21770 → `run_pending_db::persist_bundle_binding`                                                                                                   |
+| `switch-identity`            | Switch identity                      | `bindings.set`                  | 25942: identity palette; pick 21788 → `run_pending_db::persist_identity_binding`                                                                                               |
+| `move-item-up`               | Move up (workspace/worktree)         | `sidebar.reorder`               | 27118: `sb.move_*` (handlers/sidebar*reorder.rs) rewrite persisted DB positions for workspaces/folders/worktrees/terminals *(low)\_                                            |
+| `move-item-down`             | Move down (workspace/worktree)       | `sidebar.reorder`               | 27118: `sb.move_*` (handlers/sidebar*reorder.rs) rewrite persisted DB positions for workspaces/folders/worktrees/terminals *(low)\_                                            |
+| `warm-pool-increment`        | Warm pool: add a spare               | `pool.target_adjust`            | 26188: `provision::pool_target_adjust` → `adjust_pool_target(db, …)` writes `set_pool_target`                                                                                  |
+| `warm-pool-decrement`        | Warm pool: remove a spare            | `pool.target_adjust`            | 26188: `provision::pool_target_adjust` → `adjust_pool_target(db, …)` writes `set_pool_target`                                                                                  |
+| `show-diff`                  | Open git diff                        | `git.diff`                      | 28317: native `actions::open_diff_view` (git read off-loop), or a `[[tools]] diff` command tab when structural diff is off _(low)_                                             |
+| `git-push`                   | Git push (current branch)            | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                                                                    |
+| `git-pull`                   | Git pull (current branch)            | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                                                                    |
+| `git-fetch`                  | Git fetch (all remotes, prune)       | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                                                                    |
+| `mark-all-read`              | Notifications: Mark all as read      | `notify.mark_all_read`          | 28666: `attention::mark_all_read` — DB marks read + attention acks off-loop                                                                                                    |
+| `rollback`                   | Rollback / discard changes…          | `git.discard`                   | `RollbackModal` selection routed through `git.discard`; daemon re-hashes every reviewed file before mutation                                                                   |
 | `open-info`                  | Info screen                          | `info.get`                      | 27460: `detail::info::target_for` + `detail::info::spawn` → `cmd::info::gather`, now also the daemon's `info.get` (same `InfoReport`; redacted for a caller that is not admin) |
-| `pr-queue-add`               | PR queue: watch this PR              | `pr_queue.add`                  | 26413: `pr_queue::spawn_add` → `queue_pr` (also the daemon's `pr_queue.add`)                                                        |
-| `pr-queue-refresh`           | PR queue: refresh now                | `pr_queue.refresh`              | 26426: `pr_queue::spawn_drive`; the daemon's `pr_queue.refresh` starts the producer's own headless pass                             |
+| `pr-queue-add`               | PR queue: watch this PR              | `pr_queue.add`                  | 26413: `pr_queue::spawn_add` → `queue_pr` (also the daemon's `pr_queue.add`)                                                                                                   |
+| `pr-queue-refresh`           | PR queue: refresh now                | `pr_queue.refresh`              | 26426: `pr_queue::spawn_drive`; the daemon's `pr_queue.refresh` starts the producer's own headless pass                                                                        |
 
 ## CatalogMissing
 
@@ -383,8 +383,8 @@ The reasons:
 | `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
 | `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
 | `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
-| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb  | -      | 28621: `notify_state.toggle_dnd()` — the delivering process's routing override; no daemon producer reads it (lane V1) |
-| `notify-mode-cycle`     | Notifications: Cycle routing mode     | -      | 28629: `notify_state.cycle_mode()` — the delivering process's routing mode; no daemon producer reads it (lane V1)     |
+| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb  | -      | 28621: `notify_state.toggle_dnd()` — the delivering process's routing override; no daemon producer reads it (lane V1)        |
+| `notify-mode-cycle`     | Notifications: Cycle routing mode     | -      | 28629: `notify_state.cycle_mode()` — the delivering process's routing mode; no daemon producer reads it (lane V1)            |
 
 ## (a) Proposed `SessionOp`
 

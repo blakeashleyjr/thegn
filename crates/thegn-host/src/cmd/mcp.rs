@@ -621,7 +621,7 @@ fn routed_params(
     }
     if cap == "dispatches.set_status" {
         let id = params.get("id").ok_or("missing `id`")?;
-        if !id.as_i64().is_some_and(|n| n > 0) {
+        if id.as_i64().is_none_or(|n| n <= 0) {
             return Err("`id` must be a positive integer".into());
         }
     }

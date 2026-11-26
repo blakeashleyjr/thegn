@@ -44,6 +44,7 @@ impl KittyFlags {
     }
 
     /// Union of two flag sets.
+    #[must_use]
     pub const fn union(self, other: KittyFlags) -> KittyFlags {
         KittyFlags(self.0 | other.0)
     }

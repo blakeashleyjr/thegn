@@ -101,6 +101,7 @@ impl TicketBook {
     }
 
     /// Override the per-pairing live-ticket bound (at least 1).
+    #[must_use]
     pub fn with_per_pairing_cap(mut self, cap: usize) -> Self {
         self.per_pairing_cap = cap.max(1);
         self

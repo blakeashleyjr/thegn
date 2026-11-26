@@ -584,6 +584,7 @@ struct ImeState {
 const FACTS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// First-run eligibility is consumed only by a successfully presented frame.
+#[cfg(not(target_arch = "wasm32"))]
 fn take_setup_marker_after_present(pending: &mut bool, before: u64, after: u64) -> bool {
     if *pending && after > before {
         *pending = false;
@@ -792,7 +793,7 @@ impl Shell {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let media_tx = spawn_media_worker(proxy.clone());
-        let shell = Self {
+        Self {
             core: LoopCore::new(FramePacer::new(opts.latency)),
             opts,
             proxy,
@@ -868,8 +869,7 @@ impl Shell {
                 )
             ))]
             a11y_dirty: true,
-        };
-        shell
+        }
     }
 
     fn window_attributes(&self, _event_loop: &ActiveEventLoop) -> winit::window::WindowAttributes {
@@ -1005,18 +1005,22 @@ impl Shell {
         // A saved family the bundled fonts do not have can only be an
         // installed one: the scan starts now (after the window exists) and
         // the picker list is reported when it answers.
-        let mut awaiting_fonts = false;
-        if let Some(family) = self.opts.config.font_family.as_deref() {
-            if !gfx.text.set_monospace_family(family) {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    awaiting_fonts = true;
-                    self.start_font_scan();
-                }
-                #[cfg(target_arch = "wasm32")]
-                log::warn!("configured monospace font is unavailable: {family}");
+        let awaiting_fonts = if let Some(family) = self.opts.config.font_family.as_deref()
+            && !gfx.text.set_monospace_family(family)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.start_font_scan();
+                true
             }
-        }
+            #[cfg(target_arch = "wasm32")]
+            {
+                log::warn!("configured monospace font is unavailable: {family}");
+                false
+            }
+        } else {
+            false
+        };
         if !awaiting_fonts {
             let font_families = gfx.text.monospace_families();
             let selected_font = gfx.text.monospace_family().to_string();

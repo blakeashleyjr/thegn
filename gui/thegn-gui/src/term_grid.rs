@@ -297,6 +297,7 @@ impl TermGrid {
     /// The exact text cells consumed by the pane renderer's latest sync.
     /// Wide continuations stay empty so terminal playback advances by the
     /// wide glyph's display width, and combining marks remain attached.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recording_rows(&self) -> Vec<Vec<String>> {
         (0..self.view.snap.rows)
             .map(|row| {

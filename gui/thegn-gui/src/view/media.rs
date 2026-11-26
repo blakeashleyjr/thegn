@@ -137,6 +137,7 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one painter row: every argument is a distinct input
 fn line(
     p: &mut Painter<'_>,
     g: &Geom,

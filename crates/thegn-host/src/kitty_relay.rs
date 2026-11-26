@@ -970,8 +970,7 @@ fn decode_base64(bytes: &[u8]) -> Option<Vec<u8>> {
         let b = val(chunk[1])?;
         let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
         let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
-        if chunk[2] == b'=' && chunk[3] != b'='
-            || (chunk[2] == b'=' && b & 0x0f != 0)
+        if (chunk[2] == b'=' && (chunk[3] != b'=' || b & 0x0f != 0))
             || (chunk[3] == b'=' && chunk[2] != b'=' && c & 0x03 != 0)
             || (chunk[2..].contains(&b'=') && index + 1 != bytes.len() / 4)
         {

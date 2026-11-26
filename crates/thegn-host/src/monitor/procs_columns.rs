@@ -159,10 +159,6 @@ pub(crate) const CATALOG: [ColSpec; 37] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "V-PRC-4 presets/catalog metadata")
-)]
 pub(crate) enum Preset {
     Default,
     Memory,

@@ -209,6 +209,11 @@ fn agrees(h: Hit, l: &Layout, rig: &Rig, x: f32, y: f32) -> Result<(), String> {
         Hit::NewTab => contains(&l.tabbar, x, y),
         Hit::TabBar => contains(&l.tabbar, x, y),
         Hit::Pane(id) => pane(id).is_some_and(|g| contains(&g.outer, x, y)),
+        Hit::PinPane(id) => l
+            .pin_panes
+            .iter()
+            .find(|g| g.id == id)
+            .is_some_and(|g| contains(&g.header, x, y)),
         Hit::PaneHeader(id) | Hit::PaneMode(id) | Hit::PaneButton(id, _) => {
             pane(id).is_some_and(|g| contains(&g.outer, x, y))
         }

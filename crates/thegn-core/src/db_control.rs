@@ -798,7 +798,7 @@ mod tests {
         migrate_v120(&conn).unwrap();
         verify_v120_schema(&conn).unwrap();
 
-        assert!(crate::db::SCHEMA_VERSION >= 120);
+        const { assert!(crate::db::SCHEMA_VERSION >= 120) };
         let db = Db::open_memory().unwrap();
         let version: i64 = db
             .conn()

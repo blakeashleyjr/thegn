@@ -211,7 +211,7 @@ impl App {
             }
             return;
         }
-        if !self.psearch.due.is_some_and(|due| due <= now) {
+        if self.psearch.due.is_none_or(|due| due > now) {
             return;
         }
         self.psearch.due = None;

@@ -348,7 +348,7 @@ pub(crate) fn classify(
             let Ok(limit) = i64::try_from(lifetime_secs) else {
                 return Decision::Keep;
             };
-            if limit <= 0 || !age_secs.is_some_and(|age| age > limit) {
+            if limit <= 0 || age_secs.is_none_or(|age| age <= limit) {
                 return Decision::Keep;
             }
             match row.state.as_deref().map(str::trim) {

@@ -49,13 +49,9 @@ fn list_containment_note() -> String {
 /// for the compositor health publication follow-up.
 ///
 /// The reserved variants are therefore constructed only by the vocabulary test
-/// until that follow-up lands, which is what the `dead_code` exemption records.
+/// until that follow-up lands.
 /// Deleting them would make the follow-up redesign the published contract
 /// instead of filling it in.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "reserved live states; see the doc comment")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum PluginState {

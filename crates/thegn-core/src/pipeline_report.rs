@@ -770,7 +770,7 @@ mod tests {
         assert!(
             encoded
                 .chars()
-                .all(|c| !(c.is_control() && c != '\n') && !is_format_control(c))
+                .all(|c| !((c.is_control() && c != '\n') || is_format_control(c)))
         );
     }
 

@@ -543,7 +543,7 @@ fn global_git_print_inner(
     // `GIT_CONFIG_COUNT=0` (thegn sets it for its own children) injects nothing.
     let injected = |k: &str, v: String| {
         let v = v.trim();
-        !v.is_empty() && !(k == "GIT_CONFIG_COUNT" && v.parse::<usize>() == Ok(0))
+        !(v.is_empty() || (k == "GIT_CONFIG_COUNT" && v.parse::<usize>() == Ok(0)))
     };
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()

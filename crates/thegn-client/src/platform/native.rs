@@ -72,6 +72,7 @@ impl NativeTransport {
     /// Opt in to sending the bearer token over plaintext to a trusted private
     /// network (for example a tailnet). The connection is not encrypted; use
     /// an SSH forward when that risk is not acceptable.
+    #[must_use]
     pub fn allow_plaintext_non_loopback(mut self) -> Self {
         self.allow_plaintext_non_loopback = true;
         self

@@ -219,10 +219,10 @@ impl ClientConfig {
                     .trim();
                 in_keybinds = name == "keybinds" || name.starts_with("keybinds.");
                 keybind_mode = name.strip_prefix("keybinds.").map(str::to_string);
-                if let Some(mode) = &keybind_mode {
-                    if !["vim_normal", "vim_insert", "emacs"].contains(&mode.as_str()) {
-                        return Err(at(&format!("unknown keybind mode `{mode}`")));
-                    }
+                if let Some(mode) = &keybind_mode
+                    && !["vim_normal", "vim_insert", "emacs"].contains(&mode.as_str())
+                {
+                    return Err(at(&format!("unknown keybind mode `{mode}`")));
                 }
                 (in_registers, in_theme) = (name == "registers", None);
                 if let Some(theme) = name.strip_prefix("theme.") {

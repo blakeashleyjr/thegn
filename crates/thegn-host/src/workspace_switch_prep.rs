@@ -431,7 +431,7 @@ pub(crate) fn drop_removed_placeholders(
 /// optimistic sidebar edit younger than hydration's 2 s window is still
 /// unpersisted (the same carry-over rule hydration honours).
 pub(crate) fn adopted_snapshot_may_replace(optimistic_edit_at: Option<std::time::Instant>) -> bool {
-    !optimistic_edit_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+    optimistic_edit_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
 }
 
 pub(crate) fn request_connect_root(

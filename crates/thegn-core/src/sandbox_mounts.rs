@@ -654,9 +654,9 @@ fn xdg_mount_root(
             return None;
         }
     };
-    if !root
+    if root
         .file_name()
-        .is_some_and(|file_name| canonical == parent.join(file_name))
+        .is_none_or(|file_name| canonical != parent.join(file_name))
     {
         omissions.push(XdgOmissionEntry {
             path: root,

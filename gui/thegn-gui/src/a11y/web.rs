@@ -230,9 +230,8 @@ impl WebA11y {
             "tabindex",
             if node.role == Role::Tree
                 || (node.action.is_some() && node.role != Role::TreeItem && !in_sidebar_tree)
+                || (node.states.focused && !in_sidebar_tree)
             {
-                "0"
-            } else if node.states.focused && !in_sidebar_tree {
                 "0"
             } else {
                 "-1"
@@ -294,14 +293,12 @@ impl WebA11y {
                                 .is_some_and(|name| name.starts_with("Session ")))
                             || (target.get_attribute("role").as_deref() == Some("button")
                                 && target.closest("[role=tree]").ok().flatten().is_some()))
-                    {
-                        if let Some(canvas) = target
+                        && let Some(canvas) = target
                             .owner_document()
                             .and_then(|doc| doc.query_selector("canvas").ok().flatten())
-                        {
-                            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
-                            let _ = canvas.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
-                        }
+                    {
+                        // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
+                        let _ = canvas.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
                     }
                     return;
                 }
