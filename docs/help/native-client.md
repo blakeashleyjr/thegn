@@ -47,6 +47,7 @@ on loopback, for example:
 ```sh
 python3 -m http.server 8090 --bind 127.0.0.1 --directory gui/web/dist
 ```
+
 Since the page and API are different origins, configure the exact page origin
 before starting `thegn serve`:
 

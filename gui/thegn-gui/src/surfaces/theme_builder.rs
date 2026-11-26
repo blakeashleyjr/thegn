@@ -320,7 +320,11 @@ impl Builder {
     pub fn nudge(&mut self, delta: i16) -> bool {
         let color = self.color();
         let channel = |v: f32| ((v * 255.0).round() as i16 + delta).clamp(0, 255) as u8;
-        let next = Rgba::rgb8(channel(color.0[0]), channel(color.0[1]), channel(color.0[2]));
+        let next = Rgba::rgb8(
+            channel(color.0[0]),
+            channel(color.0[1]),
+            channel(color.0[2]),
+        );
         if next == color {
             return false;
         }
@@ -334,7 +338,9 @@ impl Builder {
     /// Start over from the preset `name` (every edit is lost). `false` for a
     /// name that is not a preset.
     pub fn choose_base(&mut self, name: &str) -> bool {
-        let Some(theme) = Theme::preset(name) else { return false };
+        let Some(theme) = Theme::preset(name) else {
+            return false;
+        };
         self.base = name.to_string();
         self.draft = theme;
         self.draft.name = self.original.name.clone();
@@ -452,7 +458,10 @@ mod tests {
         let before = b.draft.bg0;
         assert!(type_hex(&mut b, "#102030"));
         assert_eq!(b.draft.bg0, Rgba::rgb8(0x10, 0x20, 0x30));
-        assert_eq!(b.draft.term_bg, b.draft.bg0, "what the theme derives from it follows");
+        assert_eq!(
+            b.draft.term_bg, b.draft.bg0,
+            "what the theme derives from it follows"
+        );
         assert!(b.dirty() && b.notice.is_none());
         // A half-typed colour leaves the draft where it was and says why.
         assert!(!type_hex(&mut b, "#1020"));
@@ -534,7 +543,10 @@ mod tests {
         assert!(b.choose_base("nord"));
         assert_eq!(b.draft.bg0, Theme::preset("nord").unwrap().bg0);
         assert_eq!(b.base, "nord");
-        assert_eq!(b.draft.name, b.original.name, "the draft keeps the name of what is in force");
+        assert_eq!(
+            b.draft.name, b.original.name,
+            "the draft keeps the name of what is in force"
+        );
         assert!(!b.choose_base("no-such") && b.base == "nord");
         type_hex(&mut b, "#020202");
         b.reset();
@@ -563,7 +575,10 @@ mod tests {
         b.focus = Field::Hex;
         type_hex(&mut b, "#102030");
         let saved = b.custom().unwrap();
-        assert_eq!((saved.name.as_str(), saved.base.as_str()), ("dusk-2", "prism"));
+        assert_eq!(
+            (saved.name.as_str(), saved.base.as_str()),
+            ("dusk-2", "prism")
+        );
         assert_eq!(saved.colors.len(), Role::ALL.len());
         assert_eq!(saved.colors[0], (Role::Bg0, Rgba::rgb8(0x10, 0x20, 0x30)));
         // What was saved rebuilds the draft exactly.
@@ -619,7 +634,11 @@ mod tests {
         assert!(failing(&t).contains(&Role::Text));
         assert!(!failing(&theme).contains(&Role::Text));
         let sentence = text.sentence(Role::Text);
-        assert!(sentence.contains("Text on the surfaces is 21.0:1") && sentence.contains("passes AA (4.5)"), "{sentence}");
+        assert!(
+            sentence.contains("Text on the surfaces is 21.0:1")
+                && sentence.contains("passes AA (4.5)"),
+            "{sentence}"
+        );
         assert!(raise.sentence(Role::Raise).starts_with("Text on Raised is"));
     }
 

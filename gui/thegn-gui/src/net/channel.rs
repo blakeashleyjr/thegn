@@ -296,7 +296,11 @@ mod tests {
             *rec.0.borrow(),
             vec![Sent::Resize(30, 100), Sent::Input(b"typed".to_vec())]
         );
-        assert_eq!(ch.pending_input(), 0, "nothing is parked once the stream is up");
+        assert_eq!(
+            ch.pending_input(),
+            0,
+            "nothing is parked once the stream is up"
+        );
         assert_eq!(ch.wanted_size(), Some((30, 100)));
     }
 }

@@ -33,9 +33,20 @@ pub const TIME_FRAC: f32 = 0.4;
 /// Always inside the cell.
 pub fn marker_center(w: f32, h: f32, pad: f32, number_w: f32, d: f32) -> (f32, f32) {
     let after = pad + number_w + pad + d / 2.0;
-    let x = if after + d / 2.0 <= w { after } else { w - d / 2.0 };
-    let y = if after + d / 2.0 <= w { h / 2.0 } else { h - d / 2.0 };
-    (x.clamp(d / 2.0, (w - d / 2.0).max(d / 2.0)), y.clamp(d / 2.0, (h - d / 2.0).max(d / 2.0)))
+    let x = if after + d / 2.0 <= w {
+        after
+    } else {
+        w - d / 2.0
+    };
+    let y = if after + d / 2.0 <= w {
+        h / 2.0
+    } else {
+        h - d / 2.0
+    };
+    (
+        x.clamp(d / 2.0, (w - d / 2.0).max(d / 2.0)),
+        y.clamp(d / 2.0, (h - d / 2.0).max(d / 2.0)),
+    )
 }
 
 /// What is open: the month shown and the day under the cursor.
@@ -185,8 +196,18 @@ pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
 
 pub fn month_name(month: u32) -> &'static str {
     [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ]
     .get(month.saturating_sub(1) as usize)
     .copied()
@@ -273,7 +294,8 @@ pub fn clock_zone(clock: &CalendarClockZone) -> Zone {
 /// The display zone's date now: from the client clock and the body's offset.
 /// With no body yet there is no offset to use, and UTC stands in.
 pub fn today(view: Option<&CalendarView>, now_ms: u64) -> (i32, u32, u32) {
-    view.map_or(Zone::default(), home_zone).date_at(now_ms as i64)
+    view.map_or(Zone::default(), home_zone)
+        .date_at(now_ms as i64)
 }
 
 /// `UTC+5:30`, `UTC-4`, `UTC`.
@@ -357,7 +379,11 @@ pub fn clock_line(view: &CalendarView, clock: &CalendarClockZone, utc_ms: i64) -
     let zone = clock_zone(clock);
     let date = zone.date_at(utc_ms);
     let shown_date = clock.show_date || date != home_zone(view).date_at(utc_ms);
-    let mut line = format!("{}  {}", clock.label, format_clock_as(&clocks_format(view), clock, utc_ms));
+    let mut line = format!(
+        "{}  {}",
+        clock.label,
+        format_clock_as(&clocks_format(view), clock, utc_ms)
+    );
     if shown_date {
         line.push_str(&format!("  {}", short_date(date)));
     }
@@ -393,7 +419,11 @@ pub fn sunday_first(view: Option<&CalendarView>) -> bool {
 /// The day number (since 1970) of the grid's first cell for a month.
 pub fn grid_start(year: i32, month: u32, sunday_first: bool) -> i64 {
     let weekday = weekday_monday0(year, month, 1);
-    let lead = if sunday_first { (weekday + 1) % 7 } else { weekday };
+    let lead = if sunday_first {
+        (weekday + 1) % 7
+    } else {
+        weekday
+    };
     days_from_civil(year, month, 1) - i64::from(lead)
 }
 
@@ -403,7 +433,11 @@ pub fn grid_rows(year: i32, month: u32, sunday_first: bool, six_weeks: bool) -> 
         return 6;
     }
     let lead = (days_from_civil(year, month, 1) - grid_start(year, month, sunday_first)) as u32;
-    if lead + days_in_month(year, month) > 35 { 6 } else { 5 }
+    if lead + days_in_month(year, month) > 35 {
+        6
+    } else {
+        5
+    }
 }
 
 /// The date in grid cell `slot` (row * 7 + column).
@@ -454,7 +488,13 @@ pub fn plan(
     let tight = line * 1.15;
     // What the two sections take for `a` agenda lines and `c` clock lines.
     let sections = |a: usize, c: usize| -> f32 {
-        let part = |n: usize| if n == 0 { 0.0 } else { gap + section + n as f32 * row };
+        let part = |n: usize| {
+            if n == 0 {
+                0.0
+            } else {
+                gap + section + n as f32 * row
+            }
+        };
         part(a) + part(c)
     };
     // The most the two sections can be given out of `room`, favouring a
@@ -482,7 +522,13 @@ pub fn plan(
         let grid = head + rows_total as f32 * cell;
         let (a, c) = fit(avail - grid, want_agenda, want_clocks);
         if viable(a, c) {
-            return Plan { first_row: 0, rows: rows_total, cell_h: cell, agenda_rows: a, clock_rows: c };
+            return Plan {
+                first_row: 0,
+                rows: rows_total,
+                cell_h: cell,
+                agenda_rows: a,
+                clock_rows: c,
+            };
         }
     }
     let grid = head + natural;
@@ -500,7 +546,10 @@ pub fn plan(
 
 /// The title of an event body.
 pub fn event_title(event: &Value) -> &str {
-    event.get("title").and_then(Value::as_str).unwrap_or("Untitled event")
+    event
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled event")
 }
 
 /// The service's zone math for an event (its `when` key), when it has any.
@@ -509,8 +558,14 @@ pub fn when_of(event: &Value) -> Option<CalendarEventWhen> {
 }
 
 /// The events the body lists under `date` (a `YYYY-MM-DD` key).
-pub fn day_events<'a>(view: &'a CalendarView, date: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
-    view.days.iter().filter(move |d| d.date == date).flat_map(|d| d.events.iter())
+pub fn day_events<'a>(
+    view: &'a CalendarView,
+    date: &'a str,
+) -> impl Iterator<Item = &'a Value> + 'a {
+    view.days
+        .iter()
+        .filter(move |d| d.date == date)
+        .flat_map(|d| d.events.iter())
 }
 
 /// Whether `date` has any event.
@@ -547,7 +602,10 @@ fn time_label(when: &CalendarEventWhen, date: &str) -> ((u8, u32), String) {
             (1, when.start_minute),
             format!("{}–{}", hhmm(when.start_minute), hhmm(when.end_minute)),
         ),
-        (true, false) => ((1, when.start_minute), format!("{} →", hhmm(when.start_minute))),
+        (true, false) => (
+            (1, when.start_minute),
+            format!("{} →", hhmm(when.start_minute)),
+        ),
         (false, true) => ((0, 1), format!("until {}", hhmm(when.end_minute))),
         // Began on an earlier date and ends on a later one: it fills the day.
         (false, false) => ((0, 0), "all day".into()),
@@ -602,7 +660,11 @@ mod tests {
     const BERLIN_SPRING: i64 = 1_774_746_000_000;
 
     fn berlin() -> Zone {
-        Zone { offset_min: 60, next_at_ms: Some(BERLIN_SPRING), after_min: Some(120) }
+        Zone {
+            offset_min: 60,
+            next_at_ms: Some(BERLIN_SPRING),
+            after_min: Some(120),
+        }
     }
 
     fn clock(label: &str, zone: Zone, format: &str) -> CalendarClockZone {
@@ -622,14 +684,21 @@ mod tests {
         for scale in [1.0f32, 1.25, 1.5, 2.0, 2.65] {
             for window_w in [360.0f32, 480.0, 640.0, 955.0, 1273.0, 1280.0, 1600.0] {
                 // The box is the window less margins, capped at 920 logical; the grid is seven cells wide.
-                let body_w = (window_w - 2.0 * 16.0 * scale).min(920.0 * scale) - 2.0 * 16.0 * scale;
+                let body_w =
+                    (window_w - 2.0 * 16.0 * scale).min(920.0 * scale) - 2.0 * 16.0 * scale;
                 let cell_w = body_w / COLUMNS;
                 let cell_h = 18.0 * scale * 1.15;
                 for number_w in [8.0f32, 16.0, 24.0] {
                     let (pad, d) = (8.0 * scale, 8.0 * scale * MARK);
                     let (x, y) = marker_center(cell_w, cell_h, pad, number_w * scale, d);
-                    assert!(x - d / 2.0 >= -0.01 && x + d / 2.0 <= cell_w + 0.01, "x {x} d {d} in {cell_w} @{scale} {window_w}");
-                    assert!(y - d / 2.0 >= -0.01 && y + d / 2.0 <= cell_h + 0.01, "y {y} in {cell_h} @{scale}");
+                    assert!(
+                        x - d / 2.0 >= -0.01 && x + d / 2.0 <= cell_w + 0.01,
+                        "x {x} d {d} in {cell_w} @{scale} {window_w}"
+                    );
+                    assert!(
+                        y - d / 2.0 >= -0.01 && y + d / 2.0 <= cell_h + 0.01,
+                        "y {y} in {cell_h} @{scale}"
+                    );
                 }
             }
         }
@@ -642,7 +711,14 @@ mod tests {
 
     #[test]
     fn month_navigation_clamps_and_day_navigation_crosses_months() {
-        let mut s = CalendarState { year: 2024, month: 1, selected_day: 31, preferred_day: 31, available: true, ..Default::default() };
+        let mut s = CalendarState {
+            year: 2024,
+            month: 1,
+            selected_day: 31,
+            preferred_day: 31,
+            available: true,
+            ..Default::default()
+        };
         s.page_month(1);
         assert_eq!(s.topic(), (2024, 2));
         assert_eq!(s.selected_day, 29);
@@ -689,13 +765,21 @@ mod tests {
 
     #[test]
     fn a_zone_with_no_transition_never_switches() {
-        let kolkata = Zone { offset_min: 330, next_at_ms: None, after_min: None };
+        let kolkata = Zone {
+            offset_min: 330,
+            next_at_ms: None,
+            after_min: None,
+        };
         assert_eq!(kolkata.offset_at(i64::MAX / 2), 330);
         assert_eq!(offset_label(330), "UTC+5:30");
         assert_eq!(offset_label(-240), "UTC-4");
         assert_eq!(offset_label(0), "UTC");
         // A transition without an "after" offset (a malformed body) is ignored.
-        let broken = Zone { offset_min: 60, next_at_ms: Some(5), after_min: None };
+        let broken = Zone {
+            offset_min: 60,
+            next_at_ms: Some(5),
+            after_min: None,
+        };
         assert_eq!(broken.offset_at(10), 60);
     }
 
@@ -704,8 +788,14 @@ mod tests {
         // 22:30 UTC on 2026-11-19: already the 20th in Tokyo, still the 19th in LA.
         let utc = 1_795_127_400_000u64; // 2026-11-19T22:30:00Z
         assert_eq!(date_from_unix_ms(utc), (2026, 11, 19));
-        let tokyo = CalendarView { home_utc_offset_minutes: 540, ..Default::default() };
-        let la = CalendarView { home_utc_offset_minutes: -480, ..Default::default() };
+        let tokyo = CalendarView {
+            home_utc_offset_minutes: 540,
+            ..Default::default()
+        };
+        let la = CalendarView {
+            home_utc_offset_minutes: -480,
+            ..Default::default()
+        };
         assert_eq!(today(Some(&tokyo), utc), (2026, 11, 20));
         assert_eq!(today(Some(&la), utc), (2026, 11, 19));
         assert_eq!(today(None, utc), (2026, 11, 19), "no body yet: UTC");
@@ -733,12 +823,24 @@ mod tests {
     #[test]
     fn the_redraw_deadline_is_the_next_minute_or_the_next_transition() {
         assert_eq!(wait_ms(None, 90_000), 30_000);
-        assert_eq!(wait_ms(None, 120_000), 60_000, "on the boundary: a whole minute, never zero");
+        assert_eq!(
+            wait_ms(None, 120_000),
+            60_000,
+            "on the boundary: a whole minute, never zero"
+        );
         let view = CalendarView {
             home_utc_offset_minutes: 60,
             home_next_transition_at_ms: Some(BERLIN_SPRING),
             home_offset_after_minutes: Some(120),
-            clocks: vec![clock("ny", Zone { offset_min: -300, next_at_ms: Some(BERLIN_SPRING + 5_000), after_min: Some(-240) }, "h24")],
+            clocks: vec![clock(
+                "ny",
+                Zone {
+                    offset_min: -300,
+                    next_at_ms: Some(BERLIN_SPRING + 5_000),
+                    after_min: Some(-240),
+                },
+                "h24",
+            )],
             ..Default::default()
         };
         let now = (BERLIN_SPRING - 10_000) as u64;
@@ -747,19 +849,35 @@ mod tests {
         // After the home transition the NY one is the nearer constraint.
         assert_eq!(wait_ms(Some(&view), BERLIN_SPRING as u64 + 1_000), 4_000);
         // Past every transition only the minute remains.
-        assert_eq!(wait_ms(Some(&view), BERLIN_SPRING as u64 + 6_000), 60_000 - (BERLIN_SPRING as u64 + 6_000) % 60_000);
+        assert_eq!(
+            wait_ms(Some(&view), BERLIN_SPRING as u64 + 6_000),
+            60_000 - (BERLIN_SPRING as u64 + 6_000) % 60_000
+        );
     }
 
     #[test]
     fn clocks_format_in_h12_h24_and_custom_patterns() {
-        let z = Zone { offset_min: 330, next_at_ms: None, after_min: None };
+        let z = Zone {
+            offset_min: 330,
+            next_at_ms: None,
+            after_min: None,
+        };
         let utc = 1_795_127_400_000; // 22:30Z -> 04:00 next day in Kolkata
         assert_eq!(format_clock(&clock("blr", z, "h24"), utc), "04:00");
         assert_eq!(format_clock(&clock("blr", z, "h12"), utc), "04:00 AM");
-        assert_eq!(format_clock(&clock("blr", z, "%a %d %b %H:%M"), utc), "Fri 20 Nov 04:00");
+        assert_eq!(
+            format_clock(&clock("blr", z, "%a %d %b %H:%M"), utc),
+            "Fri 20 Nov 04:00"
+        );
         let noon = 1_795_089_600_000i64; // 12:00Z, +0 -> 12 PM
-        assert_eq!(format_clock(&clock("utc", Zone::default(), "h12"), noon), "12:00 PM");
-        assert_eq!(format_clock(&clock("utc", Zone::default(), "%q%%"), noon), "%q%");
+        assert_eq!(
+            format_clock(&clock("utc", Zone::default(), "h12"), noon),
+            "12:00 PM"
+        );
+        assert_eq!(
+            format_clock(&clock("utc", Zone::default(), "%q%%"), noon),
+            "%q%"
+        );
     }
 
     #[test]
@@ -768,48 +886,120 @@ mod tests {
         let view = CalendarView {
             home_utc_offset_minutes: -480,
             clocks: vec![
-                clock("tokyo", Zone { offset_min: 540, ..Default::default() }, "h24"),
-                CalendarClockZone { is_home: true, ..clock("home", Zone { offset_min: -480, ..Default::default() }, "h12") },
+                clock(
+                    "tokyo",
+                    Zone {
+                        offset_min: 540,
+                        ..Default::default()
+                    },
+                    "h24",
+                ),
+                CalendarClockZone {
+                    is_home: true,
+                    ..clock(
+                        "home",
+                        Zone {
+                            offset_min: -480,
+                            ..Default::default()
+                        },
+                        "h12",
+                    )
+                },
             ],
             ..Default::default()
         };
         assert_eq!(clocks_format(&view), "h12");
-        assert_eq!(clock_line(&view, &view.clocks[0], utc), "tokyo  07:30 AM  Fri 20 Nov  UTC+9", "the other clocks follow the home one");
-        assert_eq!(clock_line(&view, &view.clocks[1], utc), "home  02:30 PM  UTC-8");
-        let none = CalendarView { clocks: vec![clock("x", Zone::default(), "")], ..Default::default() };
+        assert_eq!(
+            clock_line(&view, &view.clocks[0], utc),
+            "tokyo  07:30 AM  Fri 20 Nov  UTC+9",
+            "the other clocks follow the home one"
+        );
+        assert_eq!(
+            clock_line(&view, &view.clocks[1], utc),
+            "home  02:30 PM  UTC-8"
+        );
+        let none = CalendarView {
+            clocks: vec![clock("x", Zone::default(), "")],
+            ..Default::default()
+        };
         assert_eq!(clocks_format(&none), "h24", "nothing said: 24-hour");
         assert_eq!(clocks_format(&CalendarView::default()), "h24");
     }
 
     #[test]
     fn the_clock_line_shows_the_date_only_when_it_differs_or_is_asked_for() {
-        let view = CalendarView { home_utc_offset_minutes: -480, ..Default::default() };
+        let view = CalendarView {
+            home_utc_offset_minutes: -480,
+            ..Default::default()
+        };
         let utc = 1_795_127_400_000; // 2026-11-19 22:30Z = 14:30 on the 19th at home
-        let home = clock("home", Zone { offset_min: -480, ..Default::default() }, "h24");
-        let tokyo = clock("tokyo", Zone { offset_min: 540, ..Default::default() }, "h24");
+        let home = clock(
+            "home",
+            Zone {
+                offset_min: -480,
+                ..Default::default()
+            },
+            "h24",
+        );
+        let tokyo = clock(
+            "tokyo",
+            Zone {
+                offset_min: 540,
+                ..Default::default()
+            },
+            "h24",
+        );
         assert_eq!(clock_line(&view, &home, utc), "home  14:30  UTC-8");
-        assert_eq!(clock_line(&view, &tokyo, utc), "tokyo  07:30  Fri 20 Nov  UTC+9");
-        let asked = CalendarClockZone { show_date: true, ..home };
+        assert_eq!(
+            clock_line(&view, &tokyo, utc),
+            "tokyo  07:30  Fri 20 Nov  UTC+9"
+        );
+        let asked = CalendarClockZone {
+            show_date: true,
+            ..home
+        };
         assert!(clock_line(&view, &asked, utc).contains("Thu 19 Nov"));
     }
 
     #[test]
     fn the_grid_starts_on_the_week_start_and_covers_the_month() {
         // November 2026 starts on a Sunday.
-        assert_eq!(slot_date(2026, 11, false, 0), (2026, 10, 26), "Monday weeks begin the 26th of October");
-        assert_eq!(slot_date(2026, 11, true, 0), (2026, 11, 1), "Sunday weeks begin on the 1st");
+        assert_eq!(
+            slot_date(2026, 11, false, 0),
+            (2026, 10, 26),
+            "Monday weeks begin the 26th of October"
+        );
+        assert_eq!(
+            slot_date(2026, 11, true, 0),
+            (2026, 11, 1),
+            "Sunday weeks begin on the 1st"
+        );
         assert_eq!(grid_rows(2026, 11, true, false), 5);
-        assert_eq!(grid_rows(2026, 11, false, false), 6, "a Sunday the 1st with Monday weeks needs six rows");
+        assert_eq!(
+            grid_rows(2026, 11, false, false),
+            6,
+            "a Sunday the 1st with Monday weeks needs six rows"
+        );
         // March 2026 starts on a Sunday and has 31 days: a Sunday-first grid
         // needs five rows, a Monday-first one six.
         assert_eq!(grid_rows(2026, 3, true, false), 5);
         assert_eq!(grid_rows(2026, 3, false, false), 6);
         assert_eq!(grid_rows(2026, 2, false, true), 6);
-        let s = CalendarState { year: 2026, month: 11, selected_day: 20, preferred_day: 20, available: true, ..Default::default() };
+        let s = CalendarState {
+            year: 2026,
+            month: 11,
+            selected_day: 20,
+            preferred_day: 20,
+            available: true,
+            ..Default::default()
+        };
         assert_eq!(selected_slot(&s, false), 25);
         assert_eq!(slot_date(2026, 11, false, 25), (2026, 11, 20));
         assert!(!sunday_first(None));
-        assert!(sunday_first(Some(&CalendarView { week_start: "Sunday".into(), ..Default::default() })));
+        assert!(sunday_first(Some(&CalendarView {
+            week_start: "Sunday".into(),
+            ..Default::default()
+        })));
     }
 
     fn event(title: &str, when: serde_json::Value) -> Value {
@@ -824,10 +1014,16 @@ mod tests {
     fn the_agenda_prints_display_zone_times_from_the_service_not_the_raw_text() {
         // The raw start says 09:30 in the event's own zone; the display zone
         // (where the user is) sees it at 06:30. Only `when` is believed.
-        let mut ev = event("Planning", timed("2026-11-20", 6 * 60 + 30, "2026-11-20", 7 * 60));
+        let mut ev = event(
+            "Planning",
+            timed("2026-11-20", 6 * 60 + 30, "2026-11-20", 7 * 60),
+        );
         ev["start"] = serde_json::json!({"kind":"zoned","local":"2026-11-20T09:30:00","zone":"America/New_York"});
         let view = CalendarView {
-            days: vec![thegn_proto::view::CalendarDayView { date: "2026-11-20".into(), events: vec![ev] }],
+            days: vec![thegn_proto::view::CalendarDayView {
+                date: "2026-11-20".into(),
+                events: vec![ev],
+            }],
             ..Default::default()
         };
         let rows = agenda(&view, "2026-11-20");
@@ -841,8 +1037,20 @@ mod tests {
         // Berlin is minute 540 on the 28th (+60) and on the 30th (+120).
         let view = CalendarView {
             days: vec![
-                thegn_proto::view::CalendarDayView { date: "2026-03-28".into(), events: vec![event("Standup", timed("2026-03-28", 540, "2026-03-28", 555))] },
-                thegn_proto::view::CalendarDayView { date: "2026-03-30".into(), events: vec![event("Standup", timed("2026-03-30", 540, "2026-03-30", 555))] },
+                thegn_proto::view::CalendarDayView {
+                    date: "2026-03-28".into(),
+                    events: vec![event(
+                        "Standup",
+                        timed("2026-03-28", 540, "2026-03-28", 555),
+                    )],
+                },
+                thegn_proto::view::CalendarDayView {
+                    date: "2026-03-30".into(),
+                    events: vec![event(
+                        "Standup",
+                        timed("2026-03-30", 540, "2026-03-30", 555),
+                    )],
+                },
             ],
             ..Default::default()
         };
@@ -851,7 +1059,13 @@ mod tests {
         // The same event seen from a zone 5 h behind: the service's minute is
         // what is printed, even though it is 04:00 there.
         let behind = CalendarView {
-            days: vec![thegn_proto::view::CalendarDayView { date: "2026-03-30".into(), events: vec![event("Standup", timed("2026-03-30", 240, "2026-03-30", 255))] }],
+            days: vec![thegn_proto::view::CalendarDayView {
+                date: "2026-03-30".into(),
+                events: vec![event(
+                    "Standup",
+                    timed("2026-03-30", 240, "2026-03-30", 255),
+                )],
+            }],
             ..Default::default()
         };
         assert_eq!(agenda(&behind, "2026-03-30")[0].time, "04:00–04:15");
@@ -862,8 +1076,14 @@ mod tests {
         let overnight = event("Deploy", timed("2026-03-28", 23 * 60, "2026-03-29", 90));
         let view = CalendarView {
             days: vec![
-                thegn_proto::view::CalendarDayView { date: "2026-03-28".into(), events: vec![overnight.clone()] },
-                thegn_proto::view::CalendarDayView { date: "2026-03-29".into(), events: vec![overnight] },
+                thegn_proto::view::CalendarDayView {
+                    date: "2026-03-28".into(),
+                    events: vec![overnight.clone()],
+                },
+                thegn_proto::view::CalendarDayView {
+                    date: "2026-03-29".into(),
+                    events: vec![overnight],
+                },
             ],
             ..Default::default()
         };
@@ -875,21 +1095,34 @@ mod tests {
 
     #[test]
     fn all_day_events_are_marked_first_and_a_span_fills_its_middle_days() {
-        let all_day = event("Holiday", serde_json::json!({"all_day": true, "start_date": "2026-03-28", "end_date": "2026-03-31"}));
+        let all_day = event(
+            "Holiday",
+            serde_json::json!({"all_day": true, "start_date": "2026-03-28", "end_date": "2026-03-31"}),
+        );
         let view = CalendarView {
             days: vec![thegn_proto::view::CalendarDayView {
                 date: "2026-03-29".into(),
-                events: vec![event("Late", timed("2026-03-29", 20 * 60, "2026-03-29", 21 * 60)), all_day, event("Early", timed("2026-03-29", 8 * 60, "2026-03-29", 9 * 60))],
+                events: vec![
+                    event("Late", timed("2026-03-29", 20 * 60, "2026-03-29", 21 * 60)),
+                    all_day,
+                    event("Early", timed("2026-03-29", 8 * 60, "2026-03-29", 9 * 60)),
+                ],
             }],
             ..Default::default()
         };
         let rows = agenda(&view, "2026-03-29");
-        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Holiday", "Early", "Late"]);
+        assert_eq!(
+            rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["Holiday", "Early", "Late"]
+        );
         assert!(rows[0].all_day && rows[0].time == "all day");
         // A timed event that began earlier and ends later fills the day too.
         let span = event("Offsite", timed("2026-03-28", 600, "2026-03-30", 600));
         let view = CalendarView {
-            days: vec![thegn_proto::view::CalendarDayView { date: "2026-03-29".into(), events: vec![span] }],
+            days: vec![thegn_proto::view::CalendarDayView {
+                date: "2026-03-29".into(),
+                events: vec![span],
+            }],
             ..Default::default()
         };
         assert_eq!(agenda(&view, "2026-03-29")[0].time, "all day");
@@ -900,23 +1133,38 @@ mod tests {
         let raw = serde_json::json!({"title":"Old","start":{"kind":"zoned","local":"2026-03-29T14:45:00","zone":"UTC"}});
         let bare = serde_json::json!({"title":"Undated"});
         let view = CalendarView {
-            days: vec![thegn_proto::view::CalendarDayView { date: "2026-03-29".into(), events: vec![raw, bare] }],
+            days: vec![thegn_proto::view::CalendarDayView {
+                date: "2026-03-29".into(),
+                events: vec![raw, bare],
+            }],
             ..Default::default()
         };
         let rows = agenda(&view, "2026-03-29");
-        assert_eq!(rows.iter().map(|r| (r.title.as_str(), r.time.as_str())).collect::<Vec<_>>(), [("Undated", "all day"), ("Old", "14:45")]);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.title.as_str(), r.time.as_str()))
+                .collect::<Vec<_>>(),
+            [("Undated", "all day"), ("Old", "14:45")]
+        );
     }
 
     #[test]
     fn the_plan_gives_a_big_window_everything_and_a_small_one_a_single_week() {
         let line = 20.0;
         let big = plan(700.0, line, 6, 3, 4, 3);
-        assert_eq!((big.first_row, big.rows, big.cell_h), (0, 6, 40.0), "a roomy box spreads the month out");
+        assert_eq!(
+            (big.first_row, big.rows, big.cell_h),
+            (0, 6, 40.0),
+            "a roomy box spreads the month out"
+        );
         assert!(big.agenda_rows >= 2 && big.clock_rows >= 1, "{big:?}");
         // Tighter rows are preferred to losing the sections.
         let medium = plan(300.0, line, 6, 3, 4, 3);
         assert_eq!(medium.rows, 6, "{medium:?}");
-        assert!(medium.cell_h < 30.0 && medium.agenda_rows >= 2 && medium.clock_rows >= 1, "{medium:?}");
+        assert!(
+            medium.cell_h < 30.0 && medium.agenda_rows >= 2 && medium.clock_rows >= 1,
+            "{medium:?}"
+        );
         // The smallest browser window: one week, with the agenda still there.
         let small = plan(139.0, line, 5, 3, 4, 3);
         assert_eq!((small.rows, small.first_row), (1, 3), "{small:?}");

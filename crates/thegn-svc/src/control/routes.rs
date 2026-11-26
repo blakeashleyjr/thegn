@@ -553,8 +553,7 @@ fn path_matches(template: &str, path: &str) -> bool {
 /// The idempotency policy is intentionally read from the reviewed verb TSV;
 /// the contract test below pins the route/capability projection to that file.
 pub(super) fn idempotent_by_key(capability: &str) -> bool {
-    thegn_core::capability::lookup(capability)
-        .is_some_and(|row| verb_idempotent_by_key(row.verb))
+    thegn_core::capability::lookup(capability).is_some_and(|row| verb_idempotent_by_key(row.verb))
 }
 
 /// [`idempotent_by_key`] by verb: the transports that have no capability name

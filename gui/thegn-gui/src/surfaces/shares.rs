@@ -5,17 +5,28 @@ use thegn_proto::view::SharesView;
 pub const FEATURE: &str = "shares.v1";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SharesState { pub selected: usize, pub scroll: u32 }
+pub struct SharesState {
+    pub selected: usize,
+    pub scroll: u32,
+}
 
 /// Expiry caption, computed from the client's wall clock.
 pub fn expiry(expires_at_ms: Option<i64>, now_ms: u64) -> Option<String> {
-    let Ok(expiry) = u64::try_from(expires_at_ms?) else { return Some("expired".into()) };
+    let Ok(expiry) = u64::try_from(expires_at_ms?) else {
+        return Some("expired".into());
+    };
     let left = expiry.saturating_sub(now_ms) / 1_000;
-    Some(if expiry <= now_ms { "expired".into() } else { format!("expires in {}m", left.saturating_add(59) / 60) })
+    Some(if expiry <= now_ms {
+        "expired".into()
+    } else {
+        format!("expires in {}m", left.saturating_add(59) / 60)
+    })
 }
 
 /// A concise explicit empty state for a valid but empty snapshot.
-pub fn empty(view: &SharesView) -> bool { view.items.is_empty() }
+pub fn empty(view: &SharesView) -> bool {
+    view.items.is_empty()
+}
 
 #[cfg(test)]
 mod tests {

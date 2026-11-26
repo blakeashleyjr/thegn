@@ -1932,8 +1932,9 @@ SQL
     "[[ \$prefs_rc -eq 0 ]] && grep -q 'client prefs: carried (pins=1 collapsed=1)' <<<\"\$prefs_out\" && [[ \"\$prefs_target_hits\" == 2 ]]"
   check "session move removes only the moved entries from the source preferences" \
     "[[ \"\$prefs_source_hits\" == 0 ]] && grep -q '\"other\"' \"$PREFS_SRC\" && grep -q '\"cols\": 44' \"$PREFS_SRC\""
+  # shellcheck disable=SC2016 # expanded by the `eval` inside `check`, not here
   check "session move ignores stale database sidebar rows once preferences own them" \
-    "[[ \"\$prefs_target_rows\" == 0 ]]"
+    '[[ "$prefs_target_rows" == 0 ]]'
 fi
 # Pairing management is pure DB — must work with NO daemon running.
 # NOTE: command output is never interpolated into check()'s eval'd condition —

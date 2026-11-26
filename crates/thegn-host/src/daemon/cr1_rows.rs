@@ -86,7 +86,14 @@ fn reviewed_discard_classification_matches(
     // disabled by an exported `GIT_LITERAL_PATHSPECS=1`, which would make
     // these queries match nothing and let a staged path pass as untracked.
     let indexed = git
-        .git_text(&["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path])
+        .git_text(&[
+            "--literal-pathspecs",
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            path,
+        ])
         .map_err(|error| format!("could not read index: {error}"))?;
     let in_head = git
         .git_text(&["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", path])

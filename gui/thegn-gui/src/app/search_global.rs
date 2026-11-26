@@ -8,7 +8,9 @@
 //! files, and the overlay says so and asks for a fresh preview, never retrying
 //! on its own.
 
-use thegn_proto::control_dto::{SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq};
+use thegn_proto::control_dto::{
+    SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq,
+};
 
 use super::{App, Effect, NetCmd};
 use crate::net::fault::Resolver;
@@ -36,7 +38,10 @@ fn cycle_field(state: &mut SearchState, backwards: bool, fields: &[usize]) {
     if fields.is_empty() {
         return;
     }
-    let current = fields.iter().position(|field| *field == state.focused_field).unwrap_or(0);
+    let current = fields
+        .iter()
+        .position(|field| *field == state.focused_field)
+        .unwrap_or(0);
     let next = if backwards {
         current.checked_sub(1).unwrap_or(fields.len() - 1)
     } else {
@@ -54,7 +59,11 @@ fn toggle_option(state: &mut SearchState, which: char) -> bool {
         'c' => state.case_sensitive = !state.case_sensitive,
         'w' => state.whole_word = !state.whole_word,
         'a' if state.mode == Mode::Search => {
-            state.scope = if state.scope == Scope::All { Scope::Selected } else { Scope::All };
+            state.scope = if state.scope == Scope::All {
+                Scope::Selected
+            } else {
+                Scope::All
+            };
         }
         _ => return false,
     }
@@ -93,11 +102,20 @@ pub(super) fn list_len(state: &SearchState) -> usize {
 }
 
 impl App {
-    pub(super) fn search_overlay_key(&mut self, key: &crate::app::KeyInput, fx: &mut Vec<Effect>) -> bool {
-        if !matches!(self.surfaces.overlay, Some(crate::surfaces::Overlay::Search(_))) {
+    pub(super) fn search_overlay_key(
+        &mut self,
+        key: &crate::app::KeyInput,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
+        if !matches!(
+            self.surfaces.overlay,
+            Some(crate::surfaces::Overlay::Search(_))
+        ) {
             return false;
         }
-        let Some(ok) = crate::surfaces::keys::okey(key) else { return true };
+        let Some(ok) = crate::surfaces::keys::okey(key) else {
+            return true;
+        };
         let mut submit_query = false;
         let mut preview = false;
         let mut apply = false;
@@ -136,7 +154,13 @@ impl App {
                     state.outcome = None;
                     state.selected = 0;
                 }
-                OKey::Enter if state.mode == Mode::Replace && state.preview.as_ref().is_some_and(|p| !p.replacements.is_empty()) => {
+                OKey::Enter
+                    if state.mode == Mode::Replace
+                        && state
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| !p.replacements.is_empty()) =>
+                {
                     state.mode = Mode::Confirm;
                     state.confirm_apply = false;
                 }
@@ -151,13 +175,22 @@ impl App {
                     }
                 }
                 OKey::Enter => submit_query = true,
-                OKey::Down | OKey::Up | OKey::PageDown | OKey::PageUp if state.mode == Mode::Confirm => {
+                OKey::Down | OKey::Up | OKey::PageDown | OKey::PageUp
+                    if state.mode == Mode::Confirm =>
+                {
                     state.confirm_apply = matches!(ok, OKey::Down | OKey::PageDown);
                 }
                 OKey::Down | OKey::PageDown | OKey::Up | OKey::PageUp => {
-                    let step = if matches!(ok, OKey::Down | OKey::Up) { 1 } else { 10 };
+                    let step = if matches!(ok, OKey::Down | OKey::Up) {
+                        1
+                    } else {
+                        10
+                    };
                     if matches!(ok, OKey::Down | OKey::PageDown) {
-                        state.selected = state.selected.saturating_add(step).min(len.saturating_sub(1));
+                        state.selected = state
+                            .selected
+                            .saturating_add(step)
+                            .min(len.saturating_sub(1));
                     } else {
                         state.selected = state.selected.saturating_sub(step);
                     }
@@ -207,10 +240,19 @@ impl App {
     /// The text fields the box draws now, in Tab order: a short window draws
     /// fewer, and the keyboard never goes to one that is not on screen.
     pub(super) fn search_fields(&self) -> Vec<usize> {
-        let Some(crate::surfaces::Overlay::Search(state)) = &self.surfaces.overlay else { return Vec::new() };
+        let Some(crate::surfaces::Overlay::Search(state)) = &self.surfaces.overlay else {
+            return Vec::new();
+        };
         match self.surface_geom() {
-            Some(g) => crate::surfaces::search::plan(g.body.h / self.scale.max(0.001), state.mode).fields(),
-            None => vec![rules::QUERY, rules::REPLACEMENT, rules::INCLUDE, rules::EXCLUDE],
+            Some(g) => {
+                crate::surfaces::search::plan(g.body.h / self.scale.max(0.001), state.mode).fields()
+            }
+            None => vec![
+                rules::QUERY,
+                rules::REPLACEMENT,
+                rules::INCLUDE,
+                rules::EXCLUDE,
+            ],
         }
     }
 
@@ -232,7 +274,9 @@ impl App {
 
     /// The pasted text, into the focused field.
     pub(super) fn search_overlay_paste(&mut self, text: &str) -> bool {
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return false };
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return false;
+        };
         let field = state.focused_field;
         field_mut(state, field).apply(crate::ui::text_input::Edit::Insert(text.into()));
         invalidate(state, field == rules::QUERY);
@@ -241,7 +285,13 @@ impl App {
     }
 
     /// The checks every request starts with. `Err` carries what to show.
-    fn search_gate(&self, state: &SearchState, need_worktree: bool, selected: &Option<String>, stale: bool) -> Result<(), String> {
+    fn search_gate(
+        &self,
+        state: &SearchState,
+        need_worktree: bool,
+        selected: &Option<String>,
+        stale: bool,
+    ) -> Result<(), String> {
         if !self.daemon_features.search_v1 {
             return Err("not available on this daemon".into());
         }
@@ -264,10 +314,14 @@ impl App {
         let stale = self.worktrees_stale();
         let selected = self.panel_worktree();
         let gate = match &self.surfaces.overlay {
-            Some(crate::surfaces::Overlay::Search(state)) => self.search_gate(state, false, &selected, stale),
+            Some(crate::surfaces::Overlay::Search(state)) => {
+                self.search_gate(state, false, &selected, stale)
+            }
             _ => return,
         };
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return };
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
         state.stale = stale;
         if let Err(message) = gate {
             state.message = Some(message);
@@ -289,7 +343,11 @@ impl App {
         state.outcome = None;
         state.message = None;
         let body = SearchQueryReq {
-            worktree: if state.scope == Scope::All { None } else { selected },
+            worktree: if state.scope == Scope::All {
+                None
+            } else {
+                selected
+            },
             all_worktrees: state.scope == Scope::All,
             query: state.query.text().to_string(),
             regex: state.regex,
@@ -300,7 +358,10 @@ impl App {
             offset,
             limit: PAGE_SIZE,
         };
-        fx.push(Effect::Net(NetCmd::SearchQuery { body, generation: state.generation }));
+        fx.push(Effect::Net(NetCmd::SearchQuery {
+            body,
+            generation: state.generation,
+        }));
         self.input_chrome();
     }
 
@@ -308,11 +369,17 @@ impl App {
         let stale = self.worktrees_stale();
         let selected = self.panel_worktree();
         let gate = match &self.surfaces.overlay {
-            Some(crate::surfaces::Overlay::Search(state)) if state.in_flight => Err("request in progress".to_string()),
-            Some(crate::surfaces::Overlay::Search(state)) => self.search_gate(state, true, &selected, stale),
+            Some(crate::surfaces::Overlay::Search(state)) if state.in_flight => {
+                Err("request in progress".to_string())
+            }
+            Some(crate::surfaces::Overlay::Search(state)) => {
+                self.search_gate(state, true, &selected, stale)
+            }
             _ => return,
         };
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return };
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
         state.stale = stale;
         if let Err(message) = gate {
             state.message = Some(message);
@@ -328,7 +395,11 @@ impl App {
         state.selected = 0;
         state.preview_worktree = selected.clone();
         // A "preview again" notice stays until the new preview lands.
-        if !state.message.as_deref().is_some_and(|m| m.starts_with("The files changed")) {
+        if !state
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("The files changed"))
+        {
             state.message = Some("Building replacement preview…".into());
         }
         let body = SearchReplaceReq {
@@ -342,13 +413,18 @@ impl App {
             exclude_globs: rules::parse_globs(state.exclude.text()),
             plan_id: None,
         };
-        fx.push(Effect::Net(NetCmd::SearchReplace { body, generation: state.generation }));
+        fx.push(Effect::Net(NetCmd::SearchReplace {
+            body,
+            generation: state.generation,
+        }));
         self.input_chrome();
     }
 
     pub(super) fn apply_global_replace(&mut self, fx: &mut Vec<Effect>) {
         let stale = self.worktrees_stale();
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return };
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
         if !self.daemon_features.search_v1
             || stale
             || state.stale
@@ -358,11 +434,19 @@ impl App {
         {
             return;
         }
-        let Some(plan_id) = state.preview.as_ref().map(|p| p.plan_id.clone()) else { return };
-        if state.preview.as_ref().is_some_and(|p| p.replacements.is_empty()) {
+        let Some(plan_id) = state.preview.as_ref().map(|p| p.plan_id.clone()) else {
+            return;
+        };
+        if state
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.replacements.is_empty())
+        {
             return;
         }
-        let Some(worktree) = state.preview_worktree.clone() else { return };
+        let Some(worktree) = state.preview_worktree.clone() else {
+            return;
+        };
         state.generation = state.generation.wrapping_add(1);
         state.in_flight = true;
         state.apply_pending = true;
@@ -378,12 +462,21 @@ impl App {
             exclude_globs: rules::parse_globs(state.exclude.text()),
             plan_id: Some(plan_id),
         };
-        fx.push(Effect::Net(NetCmd::SearchReplace { body, generation: state.generation }));
+        fx.push(Effect::Net(NetCmd::SearchReplace {
+            body,
+            generation: state.generation,
+        }));
         self.input_chrome();
     }
 
-    pub(super) fn search_query_result(&mut self, generation: u64, result: Result<SearchQueryReply, MutationError>) {
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return };
+    pub(super) fn search_query_result(
+        &mut self,
+        generation: u64,
+        result: Result<SearchQueryReply, MutationError>,
+    ) {
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
         if generation != state.generation {
             return;
         }
@@ -412,7 +505,9 @@ impl App {
         result: Result<SearchReplaceReply, MutationError>,
         fx: &mut Vec<Effect>,
     ) {
-        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else { return };
+        let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
         if generation != state.generation {
             return;
         }
@@ -437,7 +532,10 @@ impl App {
             Ok(mut reply) => {
                 preview_arrived = true;
                 crate::surfaces::search::sort_rows(&mut reply.replacements);
-                state.message = reply.replacements.is_empty().then(|| "Nothing matches; there is nothing to replace".into());
+                state.message = reply
+                    .replacements
+                    .is_empty()
+                    .then(|| "Nothing matches; there is nothing to replace".into());
                 state.preview = Some(reply);
                 state.mode = Mode::Replace;
                 state.confirm_apply = false;

@@ -55,7 +55,9 @@ pub(super) fn write_private_atomic(path: &Path, contents: &str) -> io::Result<()
         }
         other => other?,
     };
-    let written = file.write_all(contents.as_bytes()).and_then(|()| file.flush());
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.flush());
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
         // best-effort: the write already failed; do not leave the temp behind.
@@ -99,7 +101,8 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("thegn-gui-private-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("thegn-gui-private-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -136,7 +139,12 @@ mod tests {
         write_private_atomic(&path, "secret").unwrap();
         assert_eq!(read_or_empty_if_missing(&victim).unwrap(), "keep");
         assert_eq!(read_or_empty_if_missing(&path).unwrap(), "secret");
-        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         // A symlink planted at the temp name is removed, not written through.
         let tmp = dir.join(format!(".receipt.txt.{}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&victim, &tmp).unwrap();
@@ -149,7 +157,8 @@ mod tests {
 
     #[test]
     fn a_private_write_does_not_create_the_directory_and_rejects_a_bare_root() {
-        let dir = std::env::temp_dir().join(format!("thegn-gui-private-absent-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("thegn-gui-private-absent-{}", std::process::id()));
         assert!(write_private_atomic(&dir.join("x").join("receipt.txt"), "t").is_err());
         assert!(!dir.exists());
         assert!(write_private_atomic(Path::new("/"), "t").is_err());

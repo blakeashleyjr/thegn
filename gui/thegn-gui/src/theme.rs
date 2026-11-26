@@ -38,7 +38,12 @@ fn bright(c: Rgba) -> Rgba {
 /// `#rrggbb` of an opaque colour.
 pub fn hex(c: Rgba) -> String {
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", byte(c.0[0]), byte(c.0[1]), byte(c.0[2]))
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(c.0[0]),
+        byte(c.0[1]),
+        byte(c.0[2])
+    )
 }
 
 /// A six-digit hex colour, with or without the `#`.
@@ -211,7 +216,10 @@ pub fn custom_name_problem(name: &str) -> Option<String> {
     if name.len() > CUSTOM_NAME_MAX {
         return Some(format!("A name is at most {CUSTOM_NAME_MAX} characters"));
     }
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
         return Some("Use lower-case letters, digits, - and _".into());
     }
     if theme::PRESETS.contains(&name) {
@@ -597,7 +605,12 @@ mod tests {
         ];
         assert_eq!(roles.len(), 19);
         for (token, actual, expected) in roles {
-            assert_eq!(gui_role(token).key(), token.label(), "GUI key for {}", token.label());
+            assert_eq!(
+                gui_role(token).key(),
+                token.label(),
+                "GUI key for {}",
+                token.label()
+            );
             assert_eq!(
                 actual,
                 Rgba::rgb8(expected.0, expected.1, expected.2),
@@ -620,9 +633,15 @@ mod tests {
             assert_eq!(parse_hex(&hex(c)), Some(c), "{v}");
         }
         assert_eq!(hex(Rgba::rgb8(171, 205, 239)), "#abcdef");
-        assert_eq!(parse_hex("ABCDEF"), Some(Rgba::rgb8(171, 205, 239)), "the # is optional, case is not significant");
+        assert_eq!(
+            parse_hex("ABCDEF"),
+            Some(Rgba::rgb8(171, 205, 239)),
+            "the # is optional, case is not significant"
+        );
         assert_eq!(parse_hex(" #abcdef "), Some(Rgba::rgb8(171, 205, 239)));
-        for bad in ["", "#", "#abc", "#abcdeg", "#abcdef0", "12345", "#12 456", "#é12345"] {
+        for bad in [
+            "", "#", "#abc", "#abcdeg", "#abcdef0", "12345", "#12 456", "#é12345",
+        ] {
             assert_eq!(parse_hex(bad), None, "{bad:?}");
         }
     }
@@ -633,10 +652,18 @@ mod tests {
         let blue = Rgba::rgb8(10, 20, 250);
         t.set_role(Role::Blue, blue);
         assert_eq!((t.blue, t.ansi[4]), (blue, blue));
-        assert_eq!(t.ansi[12], mix(blue, Rgba::rgb8(255, 255, 255), 0.18), "the bright variant follows");
+        assert_eq!(
+            t.ansi[12],
+            mix(blue, Rgba::rgb8(255, 255, 255), 0.18),
+            "the bright variant follows"
+        );
         let pink = Rgba::rgb8(250, 10, 120);
         t.set_role(Role::Accent, pink);
-        assert_eq!((t.accent, t.cursor), (pink, pink), "the cursor follows the accent");
+        assert_eq!(
+            (t.accent, t.cursor),
+            (pink, pink),
+            "the cursor follows the accent"
+        );
         t.set_role(Role::Cursor, blue);
         assert_eq!((t.accent, t.cursor), (pink, blue), "until it is set itself");
         let white = Rgba::rgb8(250, 250, 250);
@@ -684,12 +711,24 @@ mod tests {
         };
         let t = Theme::custom(&custom).unwrap();
         let nord = Theme::preset("nord").unwrap();
-        assert_eq!((t.name.as_str(), t.red, t.bg0), ("mine", red, Rgba::rgb8(1, 2, 3)));
+        assert_eq!(
+            (t.name.as_str(), t.red, t.bg0),
+            ("mine", red, Rgba::rgb8(1, 2, 3))
+        );
         assert_eq!(t.green, nord.green, "a role not listed keeps the base's");
-        assert_eq!(Theme::resolve("mine", std::slice::from_ref(&custom)), Some(t));
-        assert_eq!(Theme::resolve("nord", std::slice::from_ref(&custom)), Some(nord));
+        assert_eq!(
+            Theme::resolve("mine", std::slice::from_ref(&custom)),
+            Some(t)
+        );
+        assert_eq!(
+            Theme::resolve("nord", std::slice::from_ref(&custom)),
+            Some(nord)
+        );
         assert_eq!(Theme::resolve("gone", std::slice::from_ref(&custom)), None);
-        let orphan = CustomTheme { base: "no-such".into(), ..custom };
+        let orphan = CustomTheme {
+            base: "no-such".into(),
+            ..custom
+        };
         assert_eq!(Theme::custom(&orphan), None);
     }
 

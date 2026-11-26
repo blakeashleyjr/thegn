@@ -641,14 +641,20 @@ fn rollback_opens_the_unstaged_diff_for_single_file_review() {
     let fx = act(&mut a, UiAction::Rollback);
     assert!(matches!(
         only_net(&fx),
-        Some(NetCmd::GitDiffListAgainst { against: GitDiffAgainst::Index, .. })
+        Some(NetCmd::GitDiffListAgainst {
+            against: GitDiffAgainst::Index,
+            ..
+        })
     ));
     assert!(matches!(
         a.surfaces.overlay,
         Some(crate::surfaces::Overlay::Diff(ref state))
             if state.against == GitDiffAgainst::Index
     ));
-    assert!(a.dialog.is_none(), "rollback opens a review surface, not a batch confirm");
+    assert!(
+        a.dialog.is_none(),
+        "rollback opens a review surface, not a batch confirm"
+    );
 }
 
 #[test]

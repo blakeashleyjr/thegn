@@ -27,7 +27,10 @@ mod tests {
     #[test]
     fn an_unadvertised_daemon_never_yields_fake_review_rows() {
         let body = serde_json::json!({"issues":[{"id":"fake"}]});
-        assert_eq!(from_hello_and_json(&[], &body), ReviewRead::Unavailable("not available on this daemon"));
+        assert_eq!(
+            from_hello_and_json(&[], &body),
+            ReviewRead::Unavailable("not available on this daemon")
+        );
     }
 
     #[test]

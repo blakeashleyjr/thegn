@@ -693,7 +693,17 @@ fn plain(term: &PaneTerm) -> String {
     (0..rows)
         .map(|r| {
             (0..cols)
-                .map(|c| emu.cell(r, c).map(|g| if g.text.is_empty() { " ".to_string() } else { g.text }).unwrap_or_default())
+                .map(|c| {
+                    emu.cell(r, c)
+                        .map(|g| {
+                            if g.text.is_empty() {
+                                " ".to_string()
+                            } else {
+                                g.text
+                            }
+                        })
+                        .unwrap_or_default()
+                })
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
@@ -971,7 +981,10 @@ fn demo_launch_creates_a_fresh_catalog_program_session_and_attaches_that_id() {
     run_local(async {
         let (h, crx, sink) = harness();
         let driver = tokio::task::spawn_local(demo::run(crx, sink));
-        h.until("demo sessions", |trace| trace.iter().any(|e| is_view(e, &Topic::Sessions))).await;
+        h.until("demo sessions", |trace| {
+            trace.iter().any(|e| is_view(e, &Topic::Sessions))
+        })
+        .await;
         let existing_term = PaneTerm::new(30, 100);
         h.send(NetCmd::Attach {
             pane: 76,
@@ -992,7 +1005,11 @@ fn demo_launch_creates_a_fresh_catalog_program_session_and_attaches_that_id() {
             plain(&existing_term).contains("PID USER"),
             "the existing session shows its own program, size {:?}, status {:?}, screen:\n{}",
             existing_term.size(),
-            h.trace.borrow().iter().filter(|e| matches!(e, NetEvent::PaneStatus { pane: 76, .. })).collect::<Vec<_>>(),
+            h.trace
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e, NetEvent::PaneStatus { pane: 76, .. }))
+                .collect::<Vec<_>>(),
             plain(&existing_term)
         );
         h.send(NetCmd::LaunchOpen {
@@ -1005,11 +1022,24 @@ fn demo_launch_creates_a_fresh_catalog_program_session_and_attaches_that_id() {
             },
             generation: 1,
         });
-        h.until("demo launch reply", |trace| trace.iter().any(|e| matches!(e, NetEvent::LaunchOpenResult { generation: 1, .. }))).await;
-        let reply = h.trace.borrow().iter().find_map(|e| match e {
-            NetEvent::LaunchOpenResult { generation: 1, result: Ok(reply) } => Some(reply.clone()),
-            _ => None,
-        }).expect("launch reply");
+        h.until("demo launch reply", |trace| {
+            trace
+                .iter()
+                .any(|e| matches!(e, NetEvent::LaunchOpenResult { generation: 1, .. }))
+        })
+        .await;
+        let reply = h
+            .trace
+            .borrow()
+            .iter()
+            .find_map(|e| match e {
+                NetEvent::LaunchOpenResult {
+                    generation: 1,
+                    result: Ok(reply),
+                } => Some(reply.clone()),
+                _ => None,
+            })
+            .expect("launch reply");
         assert_eq!(reply.sessions.len(), 1);
         let launched = &reply.sessions[0];
         assert_eq!(launched.program, "lazygit");
@@ -1024,14 +1054,19 @@ fn demo_launch_creates_a_fresh_catalog_program_session_and_attaches_that_id() {
             rows: 41,
             cols: 79,
         });
-        h.until("launched screen", |_| plain(&term).contains("lazygit")).await;
+        h.until("launched screen", |_| plain(&term).contains("lazygit"))
+            .await;
         let text = plain(&term);
         assert!(text.contains("lazygit"));
         assert!(!text.contains("btop"));
-        h.send(NetCmd::Input { pane: 76, bytes: b"must-not-type".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 76,
+            bytes: b"must-not-type".to_vec(),
+        });
         h.settle().await;
         assert!(
-            !plain(&existing_term).contains("must-not-type") && plain(&existing_term).contains("PID USER"),
+            !plain(&existing_term).contains("must-not-type")
+                && plain(&existing_term).contains("PID USER"),
             "launch leaves the existing observer's session and mode unchanged (it is still its own program, and typing at it goes nowhere)"
         );
         h.send(NetCmd::Shutdown);
@@ -1054,23 +1089,44 @@ fn demo_tui_exit_and_idle_detach_finish_the_session_pump() {
             cols: 80,
             kind: OpenKind::Tui,
         });
-        h.until("opened demo TUI", |trace| trace.iter().any(|event| matches!(event,
-            NetEvent::PaneSession { pane: 78, .. }))).await;
-        let session = h.trace.borrow().iter().find_map(|event| match event {
-            NetEvent::PaneSession { pane: 78, session } => Some(session.clone()),
-            _ => None,
-        }).expect("TUI session id");
+        h.until("opened demo TUI", |trace| {
+            trace
+                .iter()
+                .any(|event| matches!(event, NetEvent::PaneSession { pane: 78, .. }))
+        })
+        .await;
+        let session = h
+            .trace
+            .borrow()
+            .iter()
+            .find_map(|event| match event {
+                NetEvent::PaneSession { pane: 78, session } => Some(session.clone()),
+                _ => None,
+            })
+            .expect("TUI session id");
         assert!(plain(&tui_term).contains("browser TUI fixture"));
 
-        h.send(NetCmd::Input { pane: 78, bytes: b"q".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 78,
+            bytes: b"q".to_vec(),
+        });
         h.until("TUI exit and roster", |trace| {
-            trace.iter().any(|event| matches!(event,
-                NetEvent::PaneStatus { pane: 78, status: PaneStatus::Exited(Some(0)) }))
-                && trace.iter().any(|event| matches!(event,
+            trace.iter().any(|event| {
+                matches!(
+                    event,
+                    NetEvent::PaneStatus {
+                        pane: 78,
+                        status: PaneStatus::Exited(Some(0))
+                    }
+                )
+            }) && trace.iter().any(|event| {
+                matches!(event,
                     NetEvent::View { topic: Topic::Sessions, body: ViewBody::Sessions(rows), .. }
                     if rows.iter().any(|row| row.id == session && row.exited_at_ms.is_some()
-                        && row.exit_code == Some(0) && row.attached_clients == 0)))
-        }).await;
+                        && row.exit_code == Some(0) && row.attached_clients == 0))
+            })
+        })
+        .await;
 
         let retry_term = PaneTerm::new(24, 80);
         h.send(NetCmd::Open {
@@ -1081,8 +1137,18 @@ fn demo_tui_exit_and_idle_detach_finish_the_session_pump() {
             cols: 80,
             kind: OpenKind::Shell,
         });
-        h.until("opened replacement target", |trace| trace.iter().any(|event| matches!(event,
-            NetEvent::PaneStatus { pane: 79, status: PaneStatus::Attached { .. } }))).await;
+        h.until("opened replacement target", |trace| {
+            trace.iter().any(|event| {
+                matches!(
+                    event,
+                    NetEvent::PaneStatus {
+                        pane: 79,
+                        status: PaneStatus::Attached { .. }
+                    }
+                )
+            })
+        })
+        .await;
         retry_term.take_dirty();
         let before_replace = plain(&retry_term);
         h.send(NetCmd::Attach {
@@ -1093,18 +1159,49 @@ fn demo_tui_exit_and_idle_detach_finish_the_session_pump() {
             rows: 24,
             cols: 80,
         });
-        h.until("exited session reattach", |trace| trace.iter().any(|event| matches!(event,
-            NetEvent::PaneStatus { pane: 79, status: PaneStatus::Exited(Some(0)) }))).await;
+        h.until("exited session reattach", |trace| {
+            trace.iter().any(|event| {
+                matches!(
+                    event,
+                    NetEvent::PaneStatus {
+                        pane: 79,
+                        status: PaneStatus::Exited(Some(0))
+                    }
+                )
+            })
+        })
+        .await;
         let after_attach = plain(&retry_term);
-        assert_ne!(after_attach, before_replace, "replacement publishes the exited session's terminal");
+        assert_ne!(
+            after_attach, before_replace,
+            "replacement publishes the exited session's terminal"
+        );
         assert_eq!(retry_term.size(), (24, 80));
         retry_term.take_dirty();
-        h.send(NetCmd::Input { pane: 79, bytes: b"after".to_vec() });
-        h.send(NetCmd::Resize { pane: 79, rows: 31, cols: 101 });
+        h.send(NetCmd::Input {
+            pane: 79,
+            bytes: b"after".to_vec(),
+        });
+        h.send(NetCmd::Resize {
+            pane: 79,
+            rows: 31,
+            cols: 101,
+        });
         h.settle().await;
-        assert_eq!(plain(&retry_term), after_attach, "an exited fixture cannot restart when reattached");
-        assert_eq!(retry_term.size(), (24, 80), "the retired pane slot cannot resize the replacement terminal");
-        assert!(!retry_term.take_dirty(), "the retired pane slot cannot publish input or resize output");
+        assert_eq!(
+            plain(&retry_term),
+            after_attach,
+            "an exited fixture cannot restart when reattached"
+        );
+        assert_eq!(
+            retry_term.size(),
+            (24, 80),
+            "the retired pane slot cannot resize the replacement terminal"
+        );
+        assert!(
+            !retry_term.take_dirty(),
+            "the retired pane slot cannot publish input or resize output"
+        );
 
         let shell_term = PaneTerm::new(24, 80);
         h.send(NetCmd::Open {
@@ -1115,19 +1212,47 @@ fn demo_tui_exit_and_idle_detach_finish_the_session_pump() {
             cols: 80,
             kind: OpenKind::Shell,
         });
-        h.until("opened idle shell", |trace| trace.iter().any(|event| matches!(event,
-            NetEvent::PaneStatus { pane: 80, status: PaneStatus::Attached { .. } }))).await;
+        h.until("opened idle shell", |trace| {
+            trace.iter().any(|event| {
+                matches!(
+                    event,
+                    NetEvent::PaneStatus {
+                        pane: 80,
+                        status: PaneStatus::Attached { .. }
+                    }
+                )
+            })
+        })
+        .await;
         shell_term.take_dirty();
-        h.send(NetCmd::Resize { pane: 80, rows: 31, cols: 101 });
+        h.send(NetCmd::Resize {
+            pane: 80,
+            rows: 31,
+            cols: 101,
+        });
         h.settle().await;
-        assert_eq!(shell_term.size(), (31, 101), "empty script resize still updates and publishes terminal geometry");
-        assert!(shell_term.take_dirty(), "empty script resize still publishes pane output");
+        assert_eq!(
+            shell_term.size(),
+            (31, 101),
+            "empty script resize still updates and publishes terminal geometry"
+        );
+        assert!(
+            shell_term.take_dirty(),
+            "empty script resize still publishes pane output"
+        );
         h.send(NetCmd::Detach { pane: 80 });
         h.settle().await;
         let frozen = plain(&shell_term);
-        h.send(NetCmd::Input { pane: 80, bytes: b"must not revive".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 80,
+            bytes: b"must not revive".to_vec(),
+        });
         h.settle().await;
-        assert_eq!(plain(&shell_term), frozen, "detaching an idle pump prevents later input from reviving it");
+        assert_eq!(
+            plain(&shell_term),
+            frozen,
+            "detaching an idle pump prevents later input from reviving it"
+        );
 
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
@@ -1183,7 +1308,10 @@ fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
-        h.until("initial sessions", |trace| trace.iter().any(|e| is_view(e, &Topic::Sessions))).await;
+        h.until("initial sessions", |trace| {
+            trace.iter().any(|e| is_view(e, &Topic::Sessions))
+        })
+        .await;
         h.send(NetCmd::LaunchOpen {
             body: thegn_proto::control_dto::LaunchOpenReq {
                 id: "tool:lazygit".into(),
@@ -1194,17 +1322,33 @@ fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
             },
             generation: 1,
         });
-        h.until("launch reply", |trace| trace.iter().any(|e| matches!(e, NetEvent::LaunchOpenResult { generation: 1, .. }))).await;
+        h.until("launch reply", |trace| {
+            trace
+                .iter()
+                .any(|e| matches!(e, NetEvent::LaunchOpenResult { generation: 1, .. }))
+        })
+        .await;
         {
             let state = daemon.0.lock().unwrap();
             assert_eq!(state.launch_requests.len(), 1);
             assert_eq!(state.launch_requests[0].id, "tool:lazygit");
-            assert!(!state.sessions.iter().any(|s| s.id == "reply-only-lazygit"), "the reply id is deliberately absent from the sessions topic");
+            assert!(
+                !state.sessions.iter().any(|s| s.id == "reply-only-lazygit"),
+                "the reply id is deliberately absent from the sessions topic"
+            );
         }
-        let reply = h.trace.borrow().iter().find_map(|e| match e {
-            NetEvent::LaunchOpenResult { generation: 1, result: Ok(reply) } => Some(reply.clone()),
-            _ => None,
-        }).expect("launch response");
+        let reply = h
+            .trace
+            .borrow()
+            .iter()
+            .find_map(|e| match e {
+                NetEvent::LaunchOpenResult {
+                    generation: 1,
+                    result: Ok(reply),
+                } => Some(reply.clone()),
+                _ => None,
+            })
+            .expect("launch response");
         assert_eq!(reply.sessions[0].id, "reply-only-lazygit");
         assert_eq!(reply.sessions[0].program, "lazygit");
         h.send(NetCmd::Shutdown);
@@ -1807,22 +1951,22 @@ fn a_reconnecting_attach_sends_each_keystroke_once_and_no_resize_of_its_own() {
         }
         h.settle().await;
         {
-        let st = d.0.lock().unwrap();
-        assert_eq!(
-            st.inputs, b"beforegap",
-            "what predates the drop is not replayed; what was typed during it arrives once, in order"
-        );
-        assert_eq!(
-            st.resizes,
-            [(30, 100)],
-            "the reconnect sent no resize message of its own"
-        );
-        assert_eq!(st.attaches.len(), 2, "{:?}", st.attaches);
-        assert_eq!(
-            (st.attaches[1].1, st.attaches[1].2),
-            (30, 100),
-            "it re-attaches at the geometry the pane last asked for, not a stale one"
-        );
+            let st = d.0.lock().unwrap();
+            assert_eq!(
+                st.inputs, b"beforegap",
+                "what predates the drop is not replayed; what was typed during it arrives once, in order"
+            );
+            assert_eq!(
+                st.resizes,
+                [(30, 100)],
+                "the reconnect sent no resize message of its own"
+            );
+            assert_eq!(st.attaches.len(), 2, "{:?}", st.attaches);
+            assert_eq!(
+                (st.attaches[1].1, st.attaches[1].2),
+                (30, 100),
+                "it re-attaches at the geometry the pane last asked for, not a stale one"
+            );
         }
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
@@ -1839,8 +1983,10 @@ fn an_unknown_frame_or_view_topic_does_not_end_a_pane_or_the_view_stream() {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
-        h.until("the roster", |t| t.iter().any(|e| is_view(e, &Topic::Sessions)))
-            .await;
+        h.until("the roster", |t| {
+            t.iter().any(|e| is_view(e, &Topic::Sessions))
+        })
+        .await;
         let term = PaneTerm::new(4, 20);
         open_shell(&h, &term, 4, 20);
         h.until("attached", |t| attached_count(t) == 1).await;
@@ -1850,7 +1996,8 @@ fn an_unknown_frame_or_view_topic_does_not_end_a_pane_or_the_view_stream() {
         {
             let st = d.0.lock().unwrap();
             let tx = st.attach_txs.last().expect("an attach");
-            tx.unbounded_send(unknown_frame(200, b"{\"future\":true}")).unwrap();
+            tx.unbounded_send(unknown_frame(200, b"{\"future\":true}"))
+                .unwrap();
             tx.unbounded_send(WsIncoming::Binary(
                 EventFrame::PaneDelta {
                     session,
@@ -1899,19 +2046,26 @@ fn an_unknown_frame_or_view_topic_does_not_end_a_pane_or_the_view_stream() {
         .await;
         h.settle().await;
         {
-        let trace = h.trace.borrow();
-        assert!(
-            !trace.iter().any(|e| matches!(
-                e,
-                NetEvent::PaneStatus {
-                    status: PaneStatus::Error(_) | PaneStatus::Reconnecting(_),
-                    ..
-                }
-            ) || matches!(e, NetEvent::Conn(crate::net::ConnState::Failed(_)))),
-            "no stream failed: {trace:#?}"
-        );
+            let trace = h.trace.borrow();
+            assert!(
+                !trace.iter().any(|e| matches!(
+                    e,
+                    NetEvent::PaneStatus {
+                        status: PaneStatus::Error(_) | PaneStatus::Reconnecting(_),
+                        ..
+                    }
+                ) || matches!(
+                    e,
+                    NetEvent::Conn(crate::net::ConnState::Failed(_))
+                )),
+                "no stream failed: {trace:#?}"
+            );
         }
-        assert_eq!(d.0.lock().unwrap().view_attempts, 1, "the view socket was never reopened");
+        assert_eq!(
+            d.0.lock().unwrap().view_attempts,
+            1,
+            "the view socket was never reopened"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -1927,8 +2081,10 @@ fn a_reconnected_view_stream_resubscribes_only_what_the_app_still_follows() {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
-        h.until("the roster", |t| t.iter().any(|e| is_view(e, &Topic::Sessions)))
-            .await;
+        h.until("the roster", |t| {
+            t.iter().any(|e| is_view(e, &Topic::Sessions))
+        })
+        .await;
         h.send(NetCmd::Subscribe(Topic::Usage));
         h.send(NetCmd::Subscribe(Topic::Weather));
         for _ in 0..2500 {
@@ -1946,7 +2102,10 @@ fn a_reconnected_view_stream_resubscribes_only_what_the_app_still_follows() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let before = d.0.lock().unwrap().view_topics.clone();
-        assert!(before.contains("usage") && !before.contains("weather"), "{before:?}");
+        assert!(
+            before.contains("usage") && !before.contains("weather"),
+            "{before:?}"
+        );
         // Drop the socket.
         {
             let st = d.0.lock().unwrap();

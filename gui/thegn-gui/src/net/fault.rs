@@ -100,10 +100,9 @@ impl Fault {
     pub fn text(self) -> Option<String> {
         match self {
             Self::OutcomeUnknown => Some(OUTCOME_UNKNOWN_TEXT.into()),
-            Self::RateLimited { retry_after } => Some(format!(
-                "busy — retry in {}s",
-                retry_after.as_secs().max(1)
-            )),
+            Self::RateLimited { retry_after } => {
+                Some(format!("busy — retry in {}s", retry_after.as_secs().max(1)))
+            }
             Self::InProgress => Some(IN_PROGRESS_TEXT.into()),
             Self::Gone => Some(GONE_TEXT.into()),
             Self::Other => None,
@@ -239,12 +238,20 @@ mod tests {
 
     #[test]
     fn the_code_decides_before_the_status() {
-        assert_eq!(Fault::of(&http(503, Some("outcome_unknown"))), Fault::OutcomeUnknown);
         assert_eq!(
-            Fault::of(&ClientError::OutcomeUnknown { capability: "/v1/git/push".into() }),
+            Fault::of(&http(503, Some("outcome_unknown"))),
             Fault::OutcomeUnknown
         );
-        assert_eq!(Fault::of(&http(409, Some("in_progress"))), Fault::InProgress);
+        assert_eq!(
+            Fault::of(&ClientError::OutcomeUnknown {
+                capability: "/v1/git/push".into()
+            }),
+            Fault::OutcomeUnknown
+        );
+        assert_eq!(
+            Fault::of(&http(409, Some("in_progress"))),
+            Fault::InProgress
+        );
         assert_eq!(Fault::of(&http(410, Some("gone"))), Fault::Gone);
         // A 503 on its own is an ordinary failure, not an unknown outcome.
         assert_eq!(Fault::of(&http(503, Some("unavailable"))), Fault::Other);
@@ -256,33 +263,50 @@ mod tests {
     fn a_429_is_rate_limited_with_or_without_a_code_and_the_delay_is_bounded() {
         assert_eq!(
             Fault::of(&http(429, Some("rate_limited"))),
-            Fault::RateLimited { retry_after: DEFAULT_RETRY_AFTER }
+            Fault::RateLimited {
+                retry_after: DEFAULT_RETRY_AFTER
+            }
         );
         assert_eq!(
             Fault::of(&http(429, None)),
-            Fault::RateLimited { retry_after: DEFAULT_RETRY_AFTER },
+            Fault::RateLimited {
+                retry_after: DEFAULT_RETRY_AFTER
+            },
             "an older proxy sends the status without the code"
         );
         assert_eq!(
             Fault::classify(Some("rate_limited"), Some(429), Some(2_500)),
-            Fault::RateLimited { retry_after: Duration::from_millis(2_500) }
+            Fault::RateLimited {
+                retry_after: Duration::from_millis(2_500)
+            }
         );
         assert_eq!(
             Fault::classify(Some("rate_limited"), Some(429), Some(3_600_000)),
-            Fault::RateLimited { retry_after: MAX_RETRY_AFTER },
+            Fault::RateLimited {
+                retry_after: MAX_RETRY_AFTER
+            },
             "a daemon cannot park the UI for an hour"
         );
         // Admission and permit exhaustion used to be 413 and 503.
-        assert_eq!(Fault::of(&http(413, Some("resource_exhausted"))), Fault::Other);
+        assert_eq!(
+            Fault::of(&http(413, Some("resource_exhausted"))),
+            Fault::Other
+        );
     }
 
     #[test]
     fn describe_uses_the_fault_words_and_falls_back_to_the_error() {
-        assert_eq!(describe(&http(503, Some("outcome_unknown"))), OUTCOME_UNKNOWN_TEXT);
+        assert_eq!(
+            describe(&http(503, Some("outcome_unknown"))),
+            OUTCOME_UNKNOWN_TEXT
+        );
         assert_eq!(describe(&http(409, Some("in_progress"))), IN_PROGRESS_TEXT);
         assert_eq!(describe(&http(410, None)), GONE_TEXT);
         assert!(describe(&http(429, Some("rate_limited"))).contains("retry in 1s"));
-        assert_eq!(describe(&ClientError::Closed), ClientError::Closed.to_string());
+        assert_eq!(
+            describe(&ClientError::Closed),
+            ClientError::Closed.to_string()
+        );
     }
 
     #[test]

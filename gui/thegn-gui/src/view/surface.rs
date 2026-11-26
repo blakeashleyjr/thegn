@@ -140,10 +140,17 @@ impl Zone for SurfaceBox {
                 h.put(&a.daemon_features.search_v1)
                     .put(&a.worktrees_stale());
             }
-            Overlay::Launch(s) => { s.hash_into(h); h.put(&a.launch_v1).put(&a.worktrees_stale()); }
+            Overlay::Launch(s) => {
+                s.hash_into(h);
+                h.put(&a.launch_v1).put(&a.worktrees_stale());
+            }
             Overlay::Calendar(s) => {
                 h.put(&(a.wall_now_ms() / 60_000));
-                h.put(&s.year).put(&s.month).put(&s.selected_day).put(&s.available).put(&s.refusal);
+                h.put(&s.year)
+                    .put(&s.month)
+                    .put(&s.selected_day)
+                    .put(&s.available)
+                    .put(&s.refusal);
                 h.put(&format!("{:?}", a.calendar_view(s.year, s.month)))
                     .put(&a.calendar_stale(s.year, s.month));
             }
@@ -199,8 +206,14 @@ impl Zone for SurfaceBox {
                     .put(&format!("{:?}", a.shares_snapshot()))
                     .put(&(a.wall_now_ms() / 60_000));
             }
-            Overlay::Help(_) | Overlay::Keymap(_) | Overlay::ThemeBuilder(_) | Overlay::SetupWizard(_) => {}
-            Overlay::Help(_) | Overlay::Keymap(_) | Overlay::ThemeBuilder(_) | Overlay::Media(_) => {}
+            Overlay::Help(_)
+            | Overlay::Keymap(_)
+            | Overlay::ThemeBuilder(_)
+            | Overlay::SetupWizard(_) => {}
+            Overlay::Help(_)
+            | Overlay::Keymap(_)
+            | Overlay::ThemeBuilder(_)
+            | Overlay::Media(_) => {}
         }
         ix_hash(h, cx, owns);
     }
@@ -238,7 +251,9 @@ impl Zone for SurfaceBox {
             Overlay::Checks(s) => super::checks::paint(p, &g, s, a.daemon_features.ci_control_v1),
             Overlay::Queues(s) => super::queues::paint(p, &g, s),
             Overlay::Bindings(s) => super::bindings::paint(p, &g, s),
-            Overlay::Search(s) => super::search_global::paint(p, &g, s, a.daemon_features.search_v1),
+            Overlay::Search(s) => {
+                super::search_global::paint(p, &g, s, a.daemon_features.search_v1)
+            }
             Overlay::Launch(s) => launch_box(p, &g, s, a.launch_v1, a.worktrees_stale()),
             Overlay::Usage(st) => {
                 let refusal = a.topic_refusal("usage");
@@ -415,13 +430,28 @@ fn setup_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::setup::Setu
         p.text_fit(&text, &body, x, y, p.line(Type::Body), w, roles.text_2);
         y += p.line(Type::Body) + p.sp(space::SM);
     }
-    let progress = format!("Step {} of 8; checkpoint is kept if you cancel.", state.current + 1);
+    let progress = format!(
+        "Step {} of 8; checkpoint is kept if you cancel.",
+        state.current + 1
+    );
     let progress_y = (body_bottom + p.sp(space::SM)).max(y);
     if progress_y + progress_h <= content_bottom {
-        p.text_fit(&progress, &label, x, progress_y, progress_h, w, roles.text_3);
+        p.text_fit(
+            &progress,
+            &label,
+            x,
+            progress_y,
+            progress_h,
+            w,
+            roles.text_3,
+        );
     }
 
-    let next_label = if step == crate::surfaces::setup::Step::Tour { "Finish" } else { "Continue" };
+    let next_label = if step == crate::surfaces::setup::Step::Tour {
+        "Finish"
+    } else {
+        "Continue"
+    };
     let buttons = [("Back", 10), (next_label, 11), ("Cancel", 12)];
     let button_w = ((w - 2.0 * gap) / buttons.len() as f32).max(0.0);
     for (i, (text, code)) in buttons.into_iter().enumerate() {
@@ -430,7 +460,10 @@ fn setup_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::setup::Setu
         let control = Control::new(id, r, Hit::Surface(SurfaceHit::Action(code)));
         let control = if code == 10 && state.current == 0 {
             Control {
-                sense: Sense { enabled: false, focusable: false },
+                sense: Sense {
+                    enabled: false,
+                    focusable: false,
+                },
                 ..control
             }
         } else {
@@ -439,7 +472,11 @@ fn setup_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::setup::Setu
         p.button(
             control,
             text,
-            if code == 11 { ButtonKind::Filled } else { ButtonKind::Outline },
+            if code == 11 {
+                ButtonKind::Filled
+            } else {
+                ButtonKind::Outline
+            },
         );
     }
     if appearance {
@@ -685,10 +722,10 @@ impl SurfaceBox {
                             roles.text_3,
                         );
                     }
-                    }
                 }
             }
         }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn run(
@@ -840,11 +877,27 @@ fn theme_tab(p: &mut Painter<'_>, g: &Geom, s: &SettingsState) {
         let max = (r.x + r.w - pad - x).max(0.0);
         // A theme from the builder says so at the right edge.
         let tag_style = p.style(Type::Caption);
-        let tag_w = if e.custom { p.measure("custom", &tag_style) } else { 0.0 };
-        let name_max = if e.custom { (max - tag_w - p.sp(space::SM)).max(0.0) } else { max };
+        let tag_w = if e.custom {
+            p.measure("custom", &tag_style)
+        } else {
+            0.0
+        };
+        let name_max = if e.custom {
+            (max - tag_w - p.sp(space::SM)).max(0.0)
+        } else {
+            max
+        };
         p.text_fit(&e.name, style, x, r.y, r.h, name_max, color);
         if e.custom {
-            p.text_fit("custom", &tag_style, r.x + r.w - pad - tag_w, r.y, r.h, tag_w, roles.text_3);
+            p.text_fit(
+                "custom",
+                &tag_style,
+                r.x + r.w - pad - tag_w,
+                r.y,
+                r.h,
+                tag_w,
+                roles.text_3,
+            );
         }
     }
     if let Some(e) = s.themes.get(s.theme_sel) {
@@ -884,7 +937,15 @@ fn theme_preview(p: &mut Painter<'_>, area: Rect, e: &ThemeEntry, kept: bool) {
     } else {
         "Make your own in the theme builder (Ctrl+Alt+Shift+T)."
     };
-    p.text_fit(make, &label, x, y, p.line(Type::Label), w, alpha(e.swatch.text, opacity::SOFT));
+    p.text_fit(
+        make,
+        &label,
+        x,
+        y,
+        p.line(Type::Label),
+        w,
+        alpha(e.swatch.text, opacity::SOFT),
+    );
     y += p.line(Type::Label) + p.sp(space::LG);
     // A miniature of the window: a panel with an accent bar and three text lines.
     let mock = Rect::new(
@@ -1202,10 +1263,22 @@ fn keymap_box(p: &mut Painter<'_>, g: &Geom, s: &KeymapState) {
 
 // ---- launch picker -------------------------------------------------------------------------------
 
-fn launch_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::launch::LaunchState, available: bool, stale: bool) {
+fn launch_box(
+    p: &mut Painter<'_>,
+    g: &Geom,
+    state: &crate::surfaces::launch::LaunchState,
+    available: bool,
+    stale: bool,
+) {
     let roles = p.roles();
     let worktree = state.worktree.as_deref().unwrap_or("no worktree selected");
-    frame(p, g, "Launch menu", Some(worktree.rsplit('/').next().unwrap_or(worktree)), "Type to filter · ←/→ kind · Enter launch · Esc close");
+    frame(
+        p,
+        g,
+        "Launch menu",
+        Some(worktree.rsplit('/').next().unwrap_or(worktree)),
+        "Type to filter · ←/→ kind · Enter launch · Esc close",
+    );
     field(p, g, &state.filter, "Filter presets, agents, tools, shell…");
     let chip_h = p.px(crate::ui::tokens::size::CONTROL_H);
     let gap = p.sp(space::XS);
@@ -1213,41 +1286,150 @@ fn launch_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::launch::La
     let count = kinds.len() as f32;
     let chip_w = (g.body.w - gap * (count - 1.0)) / count;
     for (index, kind) in kinds.iter().enumerate() {
-        let r = Rect::new(g.body.x + index as f32 * (chip_w + gap), g.body.y, chip_w, chip_h);
+        let r = Rect::new(
+            g.body.x + index as f32 * (chip_w + gap),
+            g.body.y,
+            chip_w,
+            chip_h,
+        );
         let id = p.id(&("launch-kind", index));
-        p.name(id, &format!("{} filter{}", kind.label(), if state.kind == *kind { ", selected" } else { "" }));
-        p.button(Control::new(id, r, Hit::Surface(SurfaceHit::Action(10 + index as u8))).selected(state.kind == *kind), kind.label(), ButtonKind::Outline);
+        p.name(
+            id,
+            &format!(
+                "{} filter{}",
+                kind.label(),
+                if state.kind == *kind {
+                    ", selected"
+                } else {
+                    ""
+                }
+            ),
+        );
+        p.button(
+            Control::new(id, r, Hit::Surface(SurfaceHit::Action(10 + index as u8)))
+                .selected(state.kind == *kind),
+            kind.label(),
+            ButtonKind::Outline,
+        );
     }
     let error_y = g.body.y + chip_h + gap;
-    let list_y = if state.error.is_some() { error_y + p.px(crate::surfaces::geom::PICKER_ERROR_H) } else { error_y };
+    let list_y = if state.error.is_some() {
+        error_y + p.px(crate::surfaces::geom::PICKER_ERROR_H)
+    } else {
+        error_y
+    };
     if !available {
-        p.empty_state(Rect::new(g.body.x, list_y, g.body.w, (g.body.y + g.body.h - list_y).max(0.0)), "Launch unavailable", &["not available on this daemon"], roles.text_2);
+        p.empty_state(
+            Rect::new(
+                g.body.x,
+                list_y,
+                g.body.w,
+                (g.body.y + g.body.h - list_y).max(0.0),
+            ),
+            "Launch unavailable",
+            &["not available on this daemon"],
+            roles.text_2,
+        );
         return;
     }
     if let Some(error) = &state.error {
-        p.text_fit(error, &p.style(Type::Label), g.body.x, error_y, p.px(crate::surfaces::geom::PICKER_ERROR_H), g.body.w, roles.warn.fg);
+        p.text_fit(
+            error,
+            &p.style(Type::Label),
+            g.body.x,
+            error_y,
+            p.px(crate::surfaces::geom::PICKER_ERROR_H),
+            g.body.w,
+            roles.warn.fg,
+        );
     }
-    let rows_area = Rect::new(g.body.x, list_y, g.body.w, (g.body.y + g.body.h - list_y).max(0.0));
+    let rows_area = Rect::new(
+        g.body.x,
+        list_y,
+        g.body.w,
+        (g.body.y + g.body.h - list_y).max(0.0),
+    );
     let entries = state.filtered();
     if entries.is_empty() {
-        p.empty_state(rows_area, if state.loading { "Loading launch catalog…" } else { "No matching entries" }, &["Try another filter or kind."], roles.text_2);
+        p.empty_state(
+            rows_area,
+            if state.loading {
+                "Loading launch catalog…"
+            } else {
+                "No matching entries"
+            },
+            &["Try another filter or kind."],
+            roles.text_2,
+        );
         return;
     }
     let title = p.style(Type::Body);
     let caption = p.style(Type::Label);
-    for (k, r) in geom::rows(rows_area, p.px(geom::TWO_LINE_ROW_H), state.top, entries.len()).iter().enumerate() {
+    for (k, r) in geom::rows(
+        rows_area,
+        p.px(geom::TWO_LINE_ROW_H),
+        state.top,
+        entries.len(),
+    )
+    .iter()
+    .enumerate()
+    {
         let i = state.top + k;
-        let Some(entry) = entries.get(i).copied() else { continue };
+        let Some(entry) = entries.get(i).copied() else {
+            continue;
+        };
         let enabled = entry.launchable && !state.launching && !stale && state.worktree.is_some();
-        let reason = if !entry.launchable { format!(" · disabled: {}", entry.description) } else { String::new() };
-        let name = format!("{} · {} · {}{}", entry.label, entry.kind, entry.description, reason);
+        let reason = if !entry.launchable {
+            format!(" · disabled: {}", entry.description)
+        } else {
+            String::new()
+        };
+        let name = format!(
+            "{} · {} · {}{}",
+            entry.label, entry.kind, entry.description, reason
+        );
         let id = p.id(&("launch-entry", i));
         p.name(id, &name);
-        p.list_row(Control::new(id, *r, Hit::Surface(SurfaceHit::Row(u16::try_from(i).unwrap_or(u16::MAX)))).selected(i == state.selected).enabled(enabled), *r, true, false);
+        p.list_row(
+            Control::new(
+                id,
+                *r,
+                Hit::Surface(SurfaceHit::Row(u16::try_from(i).unwrap_or(u16::MAX))),
+            )
+            .selected(i == state.selected)
+            .enabled(enabled),
+            *r,
+            true,
+            false,
+        );
         let pad = p.sp(space::MD);
-        p.text_fit(&entry.label, &title, r.x + pad, r.y, r.h / 2.0, (r.w - pad * 2.0).max(0.0), if entry.launchable { roles.text } else { roles.text_3 });
-        let description = if entry.launchable { entry.description.clone() } else { format!("{} · disabled by daemon", entry.description) };
-        p.text_fit(&description, &caption, r.x + pad, r.y + r.h / 2.0, r.h / 2.0, (r.w - pad * 2.0).max(0.0), roles.text_3);
+        p.text_fit(
+            &entry.label,
+            &title,
+            r.x + pad,
+            r.y,
+            r.h / 2.0,
+            (r.w - pad * 2.0).max(0.0),
+            if entry.launchable {
+                roles.text
+            } else {
+                roles.text_3
+            },
+        );
+        let description = if entry.launchable {
+            entry.description.clone()
+        } else {
+            format!("{} · disabled by daemon", entry.description)
+        };
+        p.text_fit(
+            &description,
+            &caption,
+            r.x + pad,
+            r.y + r.h / 2.0,
+            r.h / 2.0,
+            (r.w - pad * 2.0).max(0.0),
+            roles.text_3,
+        );
     }
 }
 

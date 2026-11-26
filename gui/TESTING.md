@@ -15,15 +15,15 @@ below are additive and do not change the root gates.
 
 ## The layers
 
-| # | Layer | Where | Needs | What it catches |
-|---|---|---|---|---|
-| 1 | **Unit** | `src/**` `#[cfg(test)]` | nothing | the logic of one function or module: keymap, fuzzy match, sidebar model, pacer policy, upload planning, work shape |
-| 2 | **Property** | `thegn-gui/tests/prop_*.rs`, `thegn-gfx/tests/prop_grid.rs` | nothing | invariants over random inputs: layout, hit-testing, the app state machine (incl. the observer-safety property), pacing, incremental-vs-scratch grid rendering |
-| 3 | **Scene-dump goldens** | `src/view/tests/golden.rs`, `thegn-gfx/tests/scene_golden.rs` + `tests/golden/**/*.txt` | nothing | what is drawn, as text: every quad, text run and hit region per zone. Reviewable in a plain diff |
-| 4 | **CPU pixel goldens** | `thegn-gui/tests/pixels.rs`, `thegn-gfx/tests/golden_png.rs` + `tests/golden/*.png` | nothing (`cpu` feature) | what the user sees: the whole app through the software renderer, 11 states x 3 sizes (33 PNGs). No GPU, no driver |
-| 5 | **Input vectors** | `thegn-gui/tests/input_vectors.rs` + `tests/vectors/*.tsv` | nothing | key press -> PTY bytes, per terminal mode, and platform layout quirks (AltGr, Option, Cyrillic Ctrl) |
-| 6 | **GPU tests** | `thegn-gfx/tests/offscreen.rs`, `gpu_vs_cpu.rs`, `thegn-gui/tests/gpu_vs_cpu.rs` | an adapter (lavapipe is enough) | the real WGSL shaders executing; GPU-vs-CPU agreement (how far to trust layer 4) |
-| 7 | **Browser checks** | `test/native-client-demo/` (`check-csp.sh`, `serve-demo.sh`), `web/build.sh`, `just gui-check-wasm` | a browser / the wasm toolchain | the page, the CSP hashes, the wasm build and its size budget |
+| #   | Layer                  | Where                                                                                               | Needs                           | What it catches                                                                                                                                               |
+| --- | ---------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | **Unit**               | `src/**` `#[cfg(test)]`                                                                             | nothing                         | the logic of one function or module: keymap, fuzzy match, sidebar model, pacer policy, upload planning, work shape                                            |
+| 2   | **Property**           | `thegn-gui/tests/prop_*.rs`, `thegn-gfx/tests/prop_grid.rs`                                         | nothing                         | invariants over random inputs: layout, hit-testing, the app state machine (incl. the observer-safety property), pacing, incremental-vs-scratch grid rendering |
+| 3   | **Scene-dump goldens** | `src/view/tests/golden.rs`, `thegn-gfx/tests/scene_golden.rs` + `tests/golden/**/*.txt`             | nothing                         | what is drawn, as text: every quad, text run and hit region per zone. Reviewable in a plain diff                                                              |
+| 4   | **CPU pixel goldens**  | `thegn-gui/tests/pixels.rs`, `thegn-gfx/tests/golden_png.rs` + `tests/golden/*.png`                 | nothing (`cpu` feature)         | what the user sees: the whole app through the software renderer, 11 states x 3 sizes (33 PNGs). No GPU, no driver                                             |
+| 5   | **Input vectors**      | `thegn-gui/tests/input_vectors.rs` + `tests/vectors/*.tsv`                                          | nothing                         | key press -> PTY bytes, per terminal mode, and platform layout quirks (AltGr, Option, Cyrillic Ctrl)                                                          |
+| 6   | **GPU tests**          | `thegn-gfx/tests/offscreen.rs`, `gpu_vs_cpu.rs`, `thegn-gui/tests/gpu_vs_cpu.rs`                    | an adapter (lavapipe is enough) | the real WGSL shaders executing; GPU-vs-CPU agreement (how far to trust layer 4)                                                                              |
+| 7   | **Browser checks**     | `test/native-client-demo/` (`check-csp.sh`, `serve-demo.sh`), `web/build.sh`, `just gui-check-wasm` | a browser / the wasm toolchain  | the page, the CSP hashes, the wasm build and its size budget                                                                                                  |
 
 Layers 1-5 run in a plain `cargo test` with no display and no GPU. Layer 6 skips
 loudly without an adapter; layer 7 is a script.
@@ -107,7 +107,7 @@ target/tools/bx run 'just gui-golden-update'     # re-record (THEGN_GUI_UPDATE_G
 - **Every run copies the frames to `<repo>/target/gui-shots/<name>.png`**, so you
   can open the app's rendering without a GPU. After a re-record, open them and
   look; the images are the point. On the box: `target/tools/bx pull
-  target/gui-shots`.
+target/gui-shots`.
 - Determinism: bundled fonts only, demo scripts are stepped (never slept), no
   clock reaches the pixels. `rendering_is_deterministic` pins it.
 - How faithful the CPU model is to the GPU: see layer 6. On lavapipe the largest
@@ -175,8 +175,8 @@ vector file (the test requires that it still fails, so fixing the bug fails the
 suite until the marker is removed). Run the ignored ones with `cargo test ... --
 --ignored`.
 
-| Where | What |
-|---|---|
+| Where                                          | What                                                    |
+| ---------------------------------------------- | ------------------------------------------------------- |
 | `thegn-gui/tests/vectors/layout.tsv` (`xfail`) | Ctrl+Shift+C reaches the program as ^C until copy lands |
 
 The four layout / renderer bugs this table used to pin are fixed and their tests

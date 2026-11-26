@@ -11,7 +11,10 @@ fn a_lost_reply_blocks_its_surface_until_a_fresh_body_of_the_right_topic_arrives
     let now = t0();
     let mut u = Unresolved::default();
     assert!(u.note(Affects::Git, "git push", now));
-    assert!(!u.note(Affects::Git, "git push", now), "the same report twice is one");
+    assert!(
+        !u.note(Affects::Git, "git push", now),
+        "the same report twice is one"
+    );
     assert!(u.blocks(Affects::Git));
     assert!(!u.blocks(Affects::Ci));
     // The wrong topic settles nothing.
@@ -34,9 +37,11 @@ fn non_view_re_reads_settle_through_their_own_resolver() {
     assert_eq!(u.resolve(Resolver::BindingsReply).len(), 1);
     assert!(u.is_empty());
     // Every affected surface has a resolver a driver event can raise.
-    assert!(Affects::Sidebar
-        .resolvers()
-        .contains(&Resolver::Topic(TopicKind::Worktrees)));
+    assert!(
+        Affects::Sidebar
+            .resolvers()
+            .contains(&Resolver::Topic(TopicKind::Worktrees))
+    );
 }
 
 #[test]
@@ -77,17 +82,22 @@ fn two_entries_for_one_surface_ask_once_per_tick() {
 
 mod app_side {
     use super::*;
-    use crate::app::reqs::ReqKind;
     use crate::actions::UiAction;
+    use crate::app::reqs::ReqKind;
     use crate::app::{ConnState, PanelState, UiEvent};
     use crate::demo;
-    use crate::net::{DaemonFeatures, GitFile, MutationError, NetEvent, PanelData, PanelPart, ViewBody};
+    use crate::net::{
+        DaemonFeatures, GitFile, MutationError, NetEvent, PanelData, PanelPart, ViewBody,
+    };
     use crate::theme::Theme;
     use std::time::Duration;
 
     fn app() -> App {
         let mut a = App::new(Theme::default(), true);
-        a.update(UiEvent::Resized { width: 1600, height: 1000 });
+        a.update(UiEvent::Resized {
+            width: 1600,
+            height: 1000,
+        });
         a.update(UiEvent::CellSize { w: 10.0, h: 20.0 });
         a.update(UiEvent::Net(NetEvent::Features(DaemonFeatures {
             views_v1: true,
@@ -111,7 +121,10 @@ mod app_side {
     }
 
     fn coded(code: &str) -> MutationError {
-        MutationError { code: Some(code.into()), message: "m".into() }
+        MutationError {
+            code: Some(code.into()),
+            message: "m".into(),
+        }
     }
 
     fn nets(fx: &[Effect]) -> Vec<&NetCmd> {
@@ -124,7 +137,12 @@ mod app_side {
     }
 
     fn toasts(a: &App) -> Vec<String> {
-        a.surfaces.toasts.items().iter().map(|t| t.text.clone()).collect()
+        a.surfaces
+            .toasts
+            .items()
+            .iter()
+            .map(|t| t.text.clone())
+            .collect()
     }
 
     /// A push in flight, as the Changes panel sends it.
@@ -159,7 +177,9 @@ mod app_side {
             result: Err(lost()),
         }));
         assert!(
-            a.notice.as_deref().is_some_and(|n| n.contains("outcome unknown — checking")),
+            a.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("outcome unknown — checking")),
             "{:?}",
             a.notice
         );
@@ -170,21 +190,35 @@ mod app_side {
         assert!(
             !nets(&fx).iter().any(|c| matches!(
                 c,
-                NetCmd::GitSync { .. } | NetCmd::GitCommit { .. } | NetCmd::GitStage { .. } | NetCmd::GitDiscard { .. }
+                NetCmd::GitSync { .. }
+                    | NetCmd::GitCommit { .. }
+                    | NetCmd::GitStage { .. }
+                    | NetCmd::GitDiscard { .. }
             )),
             "a lost mutation is never sent again by itself: {fx:?}"
         );
-        assert_eq!(a.surfaces.git_busy.as_deref(), Some("push"), "the buttons stay off");
+        assert_eq!(
+            a.surfaces.git_busy.as_deref(),
+            Some("push"),
+            "the buttons stay off"
+        );
         assert!(a.unresolved.blocks(Affects::Git));
         // A second push is refused while it is unresolved.
         let again = a.update(UiEvent::Action(UiAction::GitFetch));
-        assert!(!nets(&again).iter().any(|c| matches!(c, NetCmd::GitSync { .. })), "{again:?}");
+        assert!(
+            !nets(&again)
+                .iter()
+                .any(|c| matches!(c, NetCmd::GitSync { .. })),
+            "{again:?}"
+        );
         // The refreshed panel settles it: controls back, the user told to verify.
         a.update(UiEvent::Net(panel_body("/w", 5)));
         assert_eq!(a.surfaces.git_busy, None);
         assert!(!a.unresolved.blocks(Affects::Git));
         assert!(
-            toasts(&a).iter().any(|t| t.contains("git push: checked") && t.contains("verify")),
+            toasts(&a)
+                .iter()
+                .any(|t| t.contains("git push: checked") && t.contains("verify")),
             "{:?}",
             toasts(&a)
         );
@@ -194,7 +228,11 @@ mod app_side {
     fn the_same_body_again_still_settles_it_because_it_is_the_daemons_current_word() {
         let mut a = app();
         let req = pushing(&mut a);
-        a.update(UiEvent::Net(NetEvent::GitResult { req, operation: "push".into(), result: Err(lost()) }));
+        a.update(UiEvent::Net(NetEvent::GitResult {
+            req,
+            operation: "push".into(),
+            result: Err(lost()),
+        }));
         // The store already holds this exact version: it changes nothing, and
         // it still ends the wait.
         a.update(UiEvent::Net(panel_body("/w", 3)));
@@ -212,22 +250,38 @@ mod app_side {
     fn a_silent_daemon_is_asked_again_and_a_disconnected_one_never_releases_the_controls() {
         let mut a = app();
         let req = pushing(&mut a);
-        a.update(UiEvent::Net(NetEvent::GitResult { req, operation: "push".into(), result: Err(lost()) }));
+        a.update(UiEvent::Net(NetEvent::GitResult {
+            req,
+            operation: "push".into(),
+            result: Err(lost()),
+        }));
         let base = a.now;
         // Not due yet: nothing.
-        let fx = a.update_at(UiEvent::Deadline { now: base + Duration::from_secs(1) }, base + Duration::from_secs(1), 0);
+        let fx = a.update_at(
+            UiEvent::Deadline {
+                now: base + Duration::from_secs(1),
+            },
+            base + Duration::from_secs(1),
+            0,
+        );
         assert!(nets(&fx).is_empty(), "{fx:?}");
         let mut at = base;
         for _ in 0..MAX_RECHECKS {
             at += RECHECK_EVERY;
             let fx = a.update_at(UiEvent::Deadline { now: at }, at, 0);
-            assert!(nets(&fx).iter().any(|c| matches!(c, NetCmd::Refresh)), "asked again: {fx:?}");
+            assert!(
+                nets(&fx).iter().any(|c| matches!(c, NetCmd::Refresh)),
+                "asked again: {fx:?}"
+            );
         }
         // Offline: nothing to ask, and nothing is released.
         a.conn = ConnState::Reconnecting("x".into());
         at += RECHECK_EVERY;
         a.update_at(UiEvent::Deadline { now: at }, at, 0);
-        assert!(a.unresolved.blocks(Affects::Git), "the wait survives an outage");
+        assert!(
+            a.unresolved.blocks(Affects::Git),
+            "the wait survives an outage"
+        );
         assert_eq!(a.surfaces.git_busy.as_deref(), Some("push"));
         // Back and still silent: it says it could not confirm, and frees the controls.
         a.conn = ConnState::Connected;
@@ -235,7 +289,11 @@ mod app_side {
         a.update_at(UiEvent::Deadline { now: at }, at, 0);
         assert!(!a.unresolved.blocks(Affects::Git));
         assert_eq!(a.surfaces.git_busy, None);
-        assert!(toasts(&a).iter().any(|t| t.contains("could not confirm")), "{:?}", toasts(&a));
+        assert!(
+            toasts(&a).iter().any(|t| t.contains("could not confirm")),
+            "{:?}",
+            toasts(&a)
+        );
     }
 
     #[test]
@@ -254,13 +312,22 @@ mod app_side {
             }));
             assert_eq!(a.surfaces.git_busy, None, "{code}: the request is over");
             assert!(!a.unresolved.blocks(Affects::Git), "{code}");
-            assert!(toasts(&a).iter().any(|t| t.contains(expect)), "{code}: {:?}", toasts(&a));
             assert!(
-                !nets(&fx).iter().any(|c| matches!(c, NetCmd::GitSync { .. })),
+                toasts(&a).iter().any(|t| t.contains(expect)),
+                "{code}: {:?}",
+                toasts(&a)
+            );
+            assert!(
+                !nets(&fx)
+                    .iter()
+                    .any(|c| matches!(c, NetCmd::GitSync { .. })),
                 "{code}: a mutation is never retried"
             );
             if code == "gone" {
-                assert!(nets(&fx).iter().any(|c| matches!(c, NetCmd::Refresh)), "a vanished thing is refreshed away");
+                assert!(
+                    nets(&fx).iter().any(|c| matches!(c, NetCmd::Refresh)),
+                    "a vanished thing is refreshed away"
+                );
             }
         }
     }
@@ -275,7 +342,13 @@ mod app_side {
             result: Err(MutationError::from("rejected: non-fast-forward")),
         }));
         assert_eq!(a.surfaces.git_busy, None);
-        assert!(toasts(&a).iter().any(|t| t.contains("git push failed: rejected")), "{:?}", toasts(&a));
+        assert!(
+            toasts(&a)
+                .iter()
+                .any(|t| t.contains("git push failed: rejected")),
+            "{:?}",
+            toasts(&a)
+        );
     }
 
     #[test]
@@ -289,7 +362,10 @@ mod app_side {
             result: Err(lost()),
         }));
         assert!(a.unresolved.blocks(Affects::Ci));
-        assert!(a.surfaces.reqs.accepts(ReqKind::Ci, req), "the request is still the awaited one");
+        assert!(
+            a.surfaces.reqs.accepts(ReqKind::Ci, req),
+            "the request is still the awaited one"
+        );
         a.update(UiEvent::Net(panel_body("/w", 9)));
         assert!(!a.unresolved.blocks(Affects::Ci));
         assert!(!a.surfaces.reqs.accepts(ReqKind::Ci, req), "released");
@@ -298,9 +374,21 @@ mod app_side {
     #[test]
     fn a_lost_launch_blocks_a_second_launch_until_the_roster_is_read() {
         let mut a = app();
-        a.update(UiEvent::Net(NetEvent::OutcomeUnknown { affects: Affects::Sessions, what: "launch".into() }));
-        assert!(a.outcome_blocks(Affects::Sessions), "the picker would refuse");
-        assert!(toasts(&a).iter().any(|t| t.contains("still checking the last session")), "{:?}", toasts(&a));
+        a.update(UiEvent::Net(NetEvent::OutcomeUnknown {
+            affects: Affects::Sessions,
+            what: "launch".into(),
+        }));
+        assert!(
+            a.outcome_blocks(Affects::Sessions),
+            "the picker would refuse"
+        );
+        assert!(
+            toasts(&a)
+                .iter()
+                .any(|t| t.contains("still checking the last session")),
+            "{:?}",
+            toasts(&a)
+        );
         a.update(UiEvent::Net(NetEvent::sessions(demo::sessions())));
         assert!(!a.outcome_blocks(Affects::Sessions));
     }
@@ -313,11 +401,17 @@ mod app_side {
                 affects: Affects::Notifications,
                 what: "mark read".into(),
             }));
-            let refreshes = nets(&fx).iter().filter(|c| matches!(c, NetCmd::Refresh)).count();
+            let refreshes = nets(&fx)
+                .iter()
+                .filter(|c| matches!(c, NetCmd::Refresh))
+                .count();
             assert!(refreshes <= 1, "{fx:?}");
         }
         assert_eq!(
-            toasts(&a).iter().filter(|t| t.contains("mark read: outcome unknown")).count(),
+            toasts(&a)
+                .iter()
+                .filter(|t| t.contains("mark read: outcome unknown"))
+                .count(),
             1,
             "{:?}",
             toasts(&a)
@@ -336,17 +430,45 @@ mod app_side {
     #[test]
     fn a_throttled_read_shows_a_countdown_in_the_status_line() {
         let mut a = app();
-        a.update(UiEvent::Net(NetEvent::Throttled { what: "search".into(), retry_in_ms: 2_000, attempt: 1 }));
+        a.update(UiEvent::Net(NetEvent::Throttled {
+            what: "search".into(),
+            retry_in_ms: 2_000,
+            attempt: 1,
+        }));
         let n = a.notice.clone().unwrap();
-        assert!(n.contains("search") && n.contains("retrying in 2s") && n.contains("try 1 of 3"), "{n}");
-        a.update(UiEvent::Net(NetEvent::Throttled { what: "search".into(), retry_in_ms: 400, attempt: 1 }));
-        assert!(a.notice.clone().unwrap().contains("retrying in 1s"), "a sub-second wait reads as 1s");
-        a.update(UiEvent::Net(NetEvent::Throttled { what: "search".into(), retry_in_ms: 0, attempt: 1 }));
+        assert!(
+            n.contains("search") && n.contains("retrying in 2s") && n.contains("try 1 of 3"),
+            "{n}"
+        );
+        a.update(UiEvent::Net(NetEvent::Throttled {
+            what: "search".into(),
+            retry_in_ms: 400,
+            attempt: 1,
+        }));
+        assert!(
+            a.notice.clone().unwrap().contains("retrying in 1s"),
+            "a sub-second wait reads as 1s"
+        );
+        a.update(UiEvent::Net(NetEvent::Throttled {
+            what: "search".into(),
+            retry_in_ms: 0,
+            attempt: 1,
+        }));
         assert_eq!(a.notice, None, "the countdown goes away when the wait ends");
         // Something newer in the status line is left alone.
-        a.update(UiEvent::Net(NetEvent::Throttled { what: "search".into(), retry_in_ms: 900, attempt: 2 }));
-        a.update(UiEvent::Net(NetEvent::Notice("daemon: something else".into())));
-        a.update(UiEvent::Net(NetEvent::Throttled { what: "search".into(), retry_in_ms: 0, attempt: 2 }));
+        a.update(UiEvent::Net(NetEvent::Throttled {
+            what: "search".into(),
+            retry_in_ms: 900,
+            attempt: 2,
+        }));
+        a.update(UiEvent::Net(NetEvent::Notice(
+            "daemon: something else".into(),
+        )));
+        a.update(UiEvent::Net(NetEvent::Throttled {
+            what: "search".into(),
+            retry_in_ms: 0,
+            attempt: 2,
+        }));
         assert_eq!(a.notice.as_deref(), Some("daemon: something else"));
     }
 
@@ -368,7 +490,11 @@ mod app_side {
         let mut a = app();
         a.update(UiEvent::Net(malformed(Topic::Pipeline, 1)));
         assert!(a.topic_unreadable("pipeline"));
-        assert_eq!(a.topic_refusal("pipeline"), None, "it was not refused: it was sent in a shape this build cannot read");
+        assert_eq!(
+            a.topic_refusal("pipeline"),
+            None,
+            "it was not refused: it was sent in a shape this build cannot read"
+        );
         let told = |a: &App| {
             a.surfaces
                 .toasts
@@ -406,8 +532,14 @@ mod app_side {
         assert!(!a.panel_unreadable(&wt));
         a.update(UiEvent::Net(malformed(Topic::panel(&wt), 2)));
         assert!(a.panel_unreadable(&wt));
-        assert!(a.panel_stale(&wt).is_some(), "the stale rules draw what was held, dimmed");
-        assert!(matches!(a.panel.get(&wt), Some(PanelState::Ready(_))), "still the last readable copy");
+        assert!(
+            a.panel_stale(&wt).is_some(),
+            "the stale rules draw what was held, dimmed"
+        );
+        assert!(
+            matches!(a.panel.get(&wt), Some(PanelState::Ready(_))),
+            "still the last readable copy"
+        );
         a.update(UiEvent::Net(panel_body(&wt, 3)));
         assert!(!a.panel_unreadable(&wt));
     }

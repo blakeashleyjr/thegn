@@ -137,7 +137,11 @@ mod tests {
         assert_eq!(clamp_scroll(-40, 500.0, 300.0), 0);
         assert_eq!(clamp_scroll(80, 500.0, 300.0), 80);
         assert_eq!(clamp_scroll(900, 500.0, 300.0), 200);
-        assert_eq!(clamp_scroll(50, 200.0, 300.0), 0, "short content does not scroll");
+        assert_eq!(
+            clamp_scroll(50, 200.0, 300.0),
+            0,
+            "short content does not scroll"
+        );
     }
 
     #[test]
@@ -151,19 +155,40 @@ mod tests {
     fn a_span_is_revealed_like_a_row_of_any_height() {
         assert_eq!(reveal_span(0, 300.0, 50.0, 600.0, 200.0), 150);
         assert_eq!(reveal_span(200, 120.0, 50.0, 600.0, 200.0), 120);
-        assert_eq!(reveal_span(40, 60.0, 50.0, 600.0, 200.0), 40, "already inside");
-        assert_eq!(reveal_span(0, 580.0, 50.0, 600.0, 200.0), 400, "clamped to the end");
+        assert_eq!(
+            reveal_span(40, 60.0, 50.0, 600.0, 200.0),
+            40,
+            "already inside"
+        );
+        assert_eq!(
+            reveal_span(0, 580.0, 50.0, 600.0, 200.0),
+            400,
+            "clamped to the end"
+        );
     }
 
     #[test]
     fn the_status_sentence_names_the_subject_and_its_freshness() {
-        assert_eq!(status_line("Pipeline data", Some(false), None, 9, None, false), "Pipeline data is current");
         assert_eq!(
-            status_line("Pipeline data", Some(true), Some(1_000), 421_000, None, true),
+            status_line("Pipeline data", Some(false), None, 9, None, false),
+            "Pipeline data is current"
+        );
+        assert_eq!(
+            status_line(
+                "Pipeline data",
+                Some(true),
+                Some(1_000),
+                421_000,
+                None,
+                true
+            ),
             "Pipeline data is stale · as of 7m ago · the daemon omitted some rows"
         );
         assert!(status_line("Shares data", None, None, 0, None, false).contains("not reported"));
-        assert_eq!(status_line("x", Some(false), None, 0, Some("refused"), true), "refused");
+        assert_eq!(
+            status_line("x", Some(false), None, 0, Some("refused"), true),
+            "refused"
+        );
     }
 
     #[test]

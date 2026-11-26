@@ -106,7 +106,11 @@ fn the_wheel_over_the_panel_scrolls_it_and_stops_at_the_ends() {
     r.settle(80);
     let ext = r.app.panel_scroll.extent.borrow().clone();
     let max = ext.content_h - ext.viewport_h;
-    assert_eq!(r.app.panel_scroll.offset.get().round(), max.round(), "stops at the end");
+    assert_eq!(
+        r.app.panel_scroll.offset.get().round(),
+        max.round(),
+        "stops at the end"
+    );
     for _ in 0..80 {
         r.update(UiEvent::Wheel {
             dx: 0.0,

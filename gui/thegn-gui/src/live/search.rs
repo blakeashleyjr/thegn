@@ -5,10 +5,12 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thegn_client::ClientError;
-use thegn_proto::control_dto::{SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq};
+use thegn_proto::control_dto::{
+    SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq,
+};
 
-use super::calls::{Budget, once, read};
 use super::Ctx;
+use super::calls::{Budget, once, read};
 use crate::net::{MutationError, NetEvent, routes};
 
 /// Whether a call changes anything. A read is repeated after a rate limit; a

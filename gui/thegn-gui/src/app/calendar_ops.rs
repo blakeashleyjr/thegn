@@ -18,7 +18,10 @@ use crate::surfaces::calendar::{self, CalendarState, Zone};
 impl App {
     fn calendar_topic(&self) -> Option<Topic> {
         match &self.surfaces.overlay {
-            Some(Overlay::Calendar(s)) => Some(Topic::Calendar { year: s.year, month: s.month }),
+            Some(Overlay::Calendar(s)) => Some(Topic::Calendar {
+                year: s.year,
+                month: s.month,
+            }),
             _ => None,
         }
     }
@@ -30,7 +33,10 @@ impl App {
             Some(Overlay::Calendar(s)) => self.store.calendar(s.year, s.month),
             _ => None,
         };
-        shown.map(calendar::home_zone).or(self.calendar_zone).unwrap_or_default()
+        shown
+            .map(calendar::home_zone)
+            .or(self.calendar_zone)
+            .unwrap_or_default()
     }
 
     /// Today's date in the display zone.
@@ -68,7 +74,9 @@ impl App {
     /// The overlay moved from `old` to wherever its cursor is now: follow the
     /// subscription.
     pub(super) fn calendar_follow(&mut self, old: Topic, fx: &mut Vec<Effect>) {
-        let Some(next) = self.calendar_topic() else { return };
+        let Some(next) = self.calendar_topic() else {
+            return;
+        };
         if old == next {
             return;
         }
@@ -84,7 +92,9 @@ impl App {
 
     /// Move the cursor with `go`, following the month it lands in.
     fn calendar_go(&mut self, go: impl FnOnce(&mut CalendarState), fx: &mut Vec<Effect>) {
-        let Some(old) = self.calendar_topic() else { return };
+        let Some(old) = self.calendar_topic() else {
+            return;
+        };
         if let Some(Overlay::Calendar(state)) = &mut self.surfaces.overlay {
             if !state.available {
                 return;
@@ -103,7 +113,9 @@ impl App {
             self.calendar_zone = Some(calendar::home_zone(view));
         }
         let today = self.calendar_today();
-        let Some(Overlay::Calendar(state)) = &self.surfaces.overlay else { return };
+        let Some(Overlay::Calendar(state)) = &self.surfaces.overlay else {
+            return;
+        };
         if state.navigated || (state.year, state.month) != (year, month) {
             return;
         }

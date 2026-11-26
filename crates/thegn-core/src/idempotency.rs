@@ -493,7 +493,11 @@ mod tests {
             (504, false, Unknown),
             (408, false, Unknown),
         ] {
-            assert_eq!(classify_reply(status, retryable), want, "{status} {retryable}");
+            assert_eq!(
+                classify_reply(status, retryable),
+                want,
+                "{status} {retryable}"
+            );
         }
     }
 
@@ -841,7 +845,13 @@ mod tests {
                 epoch: "e1".into(),
                 ..row
             };
-            complete_in(&db, &claimed, StoredResponse::capped(200, None, None), 1_200).unwrap();
+            complete_in(
+                &db,
+                &claimed,
+                StoredResponse::capped(200, None, None),
+                1_200,
+            )
+            .unwrap();
             assert!(!release_in(&db, &claimed).unwrap());
         }
 

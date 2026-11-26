@@ -389,14 +389,18 @@ struct LaunchDemo(&'static str);
 impl Script for LaunchDemo {
     fn start(&mut self) -> Vec<u8> {
         let screen = match self.0 {
-            "lazygit" => "\x1b[1mlazygit\x1b[0m · demo\r\nFiles  Status  Branches\r\nM gui/thegn-gui/src/app.rs\r\n",
+            "lazygit" => {
+                "\x1b[1mlazygit\x1b[0m · demo\r\nFiles  Status  Branches\r\nM gui/thegn-gui/src/app.rs\r\n"
+            }
             "claude" => "\x1b[1mClaude\x1b[0m · demo\r\nReady to work in this worktree.\r\n",
             "cargo" => "$ cargo test\r\n   Compiling thegn-gui …\r\n",
             _ => "$ ",
         };
         screen.as_bytes().to_vec()
     }
-    fn step(&mut self) -> Option<(Vec<u8>, Duration)> { None }
+    fn step(&mut self) -> Option<(Vec<u8>, Duration)> {
+        None
+    }
 }
 
 /// A stand-in for thegn's TUI in TUI mode: it switches on what the real one
@@ -428,7 +432,9 @@ impl DemoTui {
     }
 
     fn screen(&self) -> String {
-        let mut s = String::from("\x1b[2J\x1b[H\x1b[1;38;2;120;200;180m thegn \x1b[0m browser TUI fixture\r\n");
+        let mut s = String::from(
+            "\x1b[2J\x1b[H\x1b[1;38;2;120;200;180m thegn \x1b[0m browser TUI fixture\r\n",
+        );
         s.push_str(&format!("\x1b[38;2;240;180;80mgeometry\x1b[0m {} rows x {} cols  ·  COLORTERM=truecolor  ·  Unicode=basic\r\n", self.rows, self.cols));
         s.push_str("\x1b[38;2;120;200;180mTruecolor sample\x1b[0m  ─┬─  █▓▒░  ●  mouse SGR, paste, focus and key reporting\r\n");
         s.push_str("\x1b[2mInput receipts follow. Press q to exit the fixture, or Ctrl+Shift+Space to return to native UI.\x1b[0m\r\n\r\n");
@@ -721,7 +727,10 @@ impl Demo {
 
     /// Persist a scripted exit only while the exiting pump still owns its pane.
     fn exit_session(&self, pane: PaneId, generation: u64, code: i32) {
-        let Some(session) = self.slots.borrow().get(&pane)
+        let Some(session) = self
+            .slots
+            .borrow()
+            .get(&pane)
             .filter(|slot| slot.generation == generation)
             .map(|slot| slot.session.clone())
         else {
@@ -729,8 +738,15 @@ impl Demo {
         };
         let now = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis().min(i64::MAX as u128) as i64);
-        if let Some(info) = self.sessions.borrow_mut().iter_mut().find(|info| info.id == session) {
+            .map_or(0, |duration| {
+                duration.as_millis().min(i64::MAX as u128) as i64
+            });
+        if let Some(info) = self
+            .sessions
+            .borrow_mut()
+            .iter_mut()
+            .find(|info| info.id == session)
+        {
             info.exited_at_ms = Some(now);
             info.exit_code = Some(code);
             info.attached_clients = 0;
@@ -811,17 +827,61 @@ impl Demo {
             Topic::Metrics => ViewBody::Metrics(widgets::metrics()),
             Topic::Usage => ViewBody::Usage(widgets::usage()),
             Topic::Pipeline => {
-                let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-                ViewBody::Pipeline(thegn_proto::view::PipelineView { rows: vec![
-                    thegn_proto::view::PipelineRowView { id: 41, stage: "implement".into(), status: "running".into(), issue: "GUI-42".into(), worktree: "merry-stream".into(), worktree_path: format!("{HOME}/thegn/merry-stream"), agent: "codex".into(), dispatched_at_ms: now.saturating_sub(4 * 60_000), age: String::new(), session_id: Some("agent-2c91".into()) },
-                    thegn_proto::view::PipelineRowView { id: 42, stage: "review".into(), status: "queued".into(), issue: "GUI-39".into(), worktree: "quiet-river".into(), worktree_path: format!("{HOME}/thegn/quiet-river"), agent: "reviewer".into(), dispatched_at_ms: now.saturating_sub(90_000), age: String::new(), session_id: None },
-                ], truncated: false })
+                let now = web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                ViewBody::Pipeline(thegn_proto::view::PipelineView {
+                    rows: vec![
+                        thegn_proto::view::PipelineRowView {
+                            id: 41,
+                            stage: "implement".into(),
+                            status: "running".into(),
+                            issue: "GUI-42".into(),
+                            worktree: "merry-stream".into(),
+                            worktree_path: format!("{HOME}/thegn/merry-stream"),
+                            agent: "codex".into(),
+                            dispatched_at_ms: now.saturating_sub(4 * 60_000),
+                            age: String::new(),
+                            session_id: Some("agent-2c91".into()),
+                        },
+                        thegn_proto::view::PipelineRowView {
+                            id: 42,
+                            stage: "review".into(),
+                            status: "queued".into(),
+                            issue: "GUI-39".into(),
+                            worktree: "quiet-river".into(),
+                            worktree_path: format!("{HOME}/thegn/quiet-river"),
+                            agent: "reviewer".into(),
+                            dispatched_at_ms: now.saturating_sub(90_000),
+                            age: String::new(),
+                            session_id: None,
+                        },
+                    ],
+                    truncated: false,
+                })
             }
-            Topic::Shares => ViewBody::Shares(thegn_proto::view::SharesView { items: vec![
-                thegn_proto::view::ShareViewItem { kind: "share".into(), target: "port 3000".into(), url: Some("https://demo.example.test/preview".into()), expires_at_ms: None, worktree: format!("{HOME}/thegn/merry-stream") },
-                thegn_proto::view::ShareViewItem { kind: "forward".into(), target: "8080 → 18080".into(), url: None, expires_at_ms: None, worktree: format!("{HOME}/thegn/quiet-river") },
-            ], truncated: false }),
-            Topic::Calendar { year, month } => ViewBody::Calendar(Box::new(demo_calendar(*year, *month))),
+            Topic::Shares => ViewBody::Shares(thegn_proto::view::SharesView {
+                items: vec![
+                    thegn_proto::view::ShareViewItem {
+                        kind: "share".into(),
+                        target: "port 3000".into(),
+                        url: Some("https://demo.example.test/preview".into()),
+                        expires_at_ms: None,
+                        worktree: format!("{HOME}/thegn/merry-stream"),
+                    },
+                    thegn_proto::view::ShareViewItem {
+                        kind: "forward".into(),
+                        target: "8080 → 18080".into(),
+                        url: None,
+                        expires_at_ms: None,
+                        worktree: format!("{HOME}/thegn/quiet-river"),
+                    },
+                ],
+                truncated: false,
+            }),
+            Topic::Calendar { year, month } => {
+                ViewBody::Calendar(Box::new(demo_calendar(*year, *month)))
+            }
             Topic::Notifications => ViewBody::Notifications(self.notifications.borrow().clone()),
             Topic::Config => ViewBody::Config(crate::net::ConfigData::default()),
             _ => return,
@@ -834,10 +894,14 @@ impl Demo {
 /// A month of demo events for a user in Los Angeles, with the zone math the
 /// daemon would send (the demo has no zone database either: offsets are fixed).
 fn demo_calendar(year: i32, month: u32) -> thegn_proto::view::CalendarView {
-    use crate::surfaces::calendar::{civil_from_days, date_key, days_from_civil, days_in_month, date_from_unix_ms};
+    use crate::surfaces::calendar::{
+        civil_from_days, date_from_unix_ms, date_key, days_from_civil, days_in_month,
+    };
     use thegn_proto::view::{CalendarClockZone, CalendarDayView, CalendarView};
     const HOME: i32 = -480;
-    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     let (ty, tm, td) = date_from_unix_ms(now.saturating_add_signed(i64::from(HOME) * 60_000));
     let timed = |title: &str, date: &str, start: u32, end: u32| {
         serde_json::json!({"title": title, "calendar": "work",
@@ -854,7 +918,11 @@ fn demo_calendar(year: i32, month: u32) -> thegn_proto::view::CalendarView {
         days.push(CalendarDayView {
             date: date.clone(),
             events: vec![
-                all_day("Release freeze", &date, &date_key(civil_from_days(days_from_civil(year, month, td) + 1))),
+                all_day(
+                    "Release freeze",
+                    &date,
+                    &date_key(civil_from_days(days_from_civil(year, month, td) + 1)),
+                ),
                 timed("Planning check-in", &date, 9 * 60 + 30, 10 * 60),
                 timed("Design review", &date, 14 * 60, 15 * 60 + 30),
             ],
@@ -862,17 +930,21 @@ fn demo_calendar(year: i32, month: u32) -> thegn_proto::view::CalendarView {
     }
     let mid = 15.min(last);
     let date = date_key((year, month, mid));
-    days.push(CalendarDayView { date: date.clone(), events: vec![timed("Team lunch", &date, 12 * 60, 13 * 60)] });
-    let clock = |label: &str, zone: &str, format: &str, offset: i32, home: bool| CalendarClockZone {
-        label: label.into(),
-        zone: zone.into(),
-        format: format.into(),
-        show_date: false,
-        is_home: home,
-        utc_offset_minutes: offset,
-        next_transition_at_ms: None,
-        offset_after_minutes: None,
-    };
+    days.push(CalendarDayView {
+        date: date.clone(),
+        events: vec![timed("Team lunch", &date, 12 * 60, 13 * 60)],
+    });
+    let clock =
+        |label: &str, zone: &str, format: &str, offset: i32, home: bool| CalendarClockZone {
+            label: label.into(),
+            zone: zone.into(),
+            format: format.into(),
+            show_date: false,
+            is_home: home,
+            utc_offset_minutes: offset,
+            next_transition_at_ms: None,
+            offset_after_minutes: None,
+        };
     CalendarView {
         year,
         month,

@@ -4967,8 +4967,13 @@ enum AttachClientMsg {
         #[serde(default)]
         seq: Option<u64>,
     },
-    Resize { rows: u16, cols: u16 },
-    Paste { text: String },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Paste {
+        text: String,
+    },
 }
 
 /// Warm-attach over WebSocket: the snapshot frame arrives first, then live

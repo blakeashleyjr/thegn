@@ -33,7 +33,9 @@ impl App {
     /// Restore setup progress and open the walkthrough on an eligible first run.
     pub fn start_setup(&mut self, first_run: bool) {
         let prefs = self.surfaces.prefs.clone();
-        self.surfaces.setup_state.current = prefs.setup_step.min(crate::surfaces::setup::Step::ALL.len() - 1);
+        self.surfaces.setup_state.current = prefs
+            .setup_step
+            .min(crate::surfaces::setup::Step::ALL.len() - 1);
         // Progress is a checkpoint, so the steps before it were visited even
         // after a process restart.
         self.surfaces.setup_state.visited = (1u16
@@ -89,13 +91,18 @@ impl App {
                 match self.pipeline_snapshot().data.filter(|v| !v.rows.is_empty()) {
                     Some(view) => {
                         let board = self.pipeline_board(&view, body_w);
-                        let head = if board { crate::surfaces::pipeline::STAGE_HEADER_H } else { 0.0 };
+                        let head = if board {
+                            crate::surfaces::pipeline::STAGE_HEADER_H
+                        } else {
+                            0.0
+                        };
                         head + crate::surfaces::pipeline::content_h(&view, board)
                     }
                     None => 2.0 * rows,
                 }
             }
-            Overlay::Shares(_) => match self.shares_snapshot().data.filter(|v| !v.items.is_empty()) {
+            Overlay::Shares(_) => match self.shares_snapshot().data.filter(|v| !v.items.is_empty())
+            {
                 Some(view) => view.items.len() as f32 * rows,
                 None => 2.0 * rows,
             },
@@ -110,7 +117,9 @@ impl App {
 
     pub fn calendar_stale(&self, year: i32, month: u32) -> Option<(Option<bool>, Option<u64>)> {
         let topic = Topic::Calendar { year, month };
-        self.store.version(&topic).map(|_| (self.store.stale(&topic), self.store.stale_since_ms(&topic)))
+        self.store
+            .version(&topic)
+            .map(|_| (self.store.stale(&topic), self.store.stale_since_ms(&topic)))
     }
 
     /// The values the settings rows show.
@@ -293,7 +302,9 @@ impl App {
         let mut keymap = crate::actions::Keymap::new();
         keymap.app_first = self.surfaces.prefs.app_first;
         let focused_id = self.panel_worktree().and_then(|path| {
-            self.store.worktrees()?.iter()
+            self.store
+                .worktrees()?
+                .iter()
                 .find(|worktree| worktree.path == path)
                 .map(|worktree| worktree.id.clone())
         });
@@ -312,15 +323,20 @@ impl App {
                 .and_then(|id| config.worktree_keybind_layers.get(id))
                 .unwrap_or(&config.keybind_layers);
             if layers.is_empty() {
-                let pairs: Vec<(&str, &str)> = config.keybinds.iter()
-                    .map(|(action, chord)| (action.as_str(), chord.as_str())).collect();
+                let pairs: Vec<(&str, &str)> = config
+                    .keybinds
+                    .iter()
+                    .map(|(action, chord)| (action.as_str(), chord.as_str()))
+                    .collect();
                 for error in keymap.apply_preferred_overrides(&pairs).errors {
                     log::warn!("daemon keybind refused: {error:?}");
                 }
             } else {
                 for layer in layers {
-                    let pairs: Vec<(&str, &str)> = layer.iter()
-                        .map(|(action, chord)| (action.as_str(), chord.as_str())).collect();
+                    let pairs: Vec<(&str, &str)> = layer
+                        .iter()
+                        .map(|(action, chord)| (action.as_str(), chord.as_str()))
+                        .collect();
                     for error in keymap.apply_preferred_overrides(&pairs).errors {
                         log::warn!("daemon keybind refused: {error:?}");
                     }
@@ -463,16 +479,25 @@ impl App {
                     cols,
                 ))
             }
-            Some(Overlay::Pipeline(_)) => self.pipeline_snapshot().data.as_ref().map_or(0.0, |view| {
-                let board = self.pipeline_board(view, g.body.w);
-                crate::surfaces::pipeline::content_h(view, board)
-            }),
-            Some(Overlay::Shares(_)) => self.shares_snapshot().data.map_or(0.0, |v| v.items.len() as f32 * geom::TWO_LINE_ROW_H),
+            Some(Overlay::Pipeline(_)) => {
+                self.pipeline_snapshot().data.as_ref().map_or(0.0, |view| {
+                    let board = self.pipeline_board(view, g.body.w);
+                    crate::surfaces::pipeline::content_h(view, board)
+                })
+            }
+            Some(Overlay::Shares(_)) => self
+                .shares_snapshot()
+                .data
+                .map_or(0.0, |v| v.items.len() as f32 * geom::TWO_LINE_ROW_H),
             _ => 0.0,
         };
         let viewport = match self.surfaces.overlay.as_ref() {
             Some(Overlay::Pipeline(_)) => {
-                let board = self.pipeline_snapshot().data.as_ref().is_some_and(|view| self.pipeline_board(view, g.body.w));
+                let board = self
+                    .pipeline_snapshot()
+                    .data
+                    .as_ref()
+                    .is_some_and(|view| self.pipeline_board(view, g.body.w));
                 crate::surfaces::pipeline::viewport_h(viewport, board)
             }
             _ => viewport,
@@ -482,7 +507,11 @@ impl App {
 
     /// Whether the pipeline board shows its stages as columns in a body
     /// `body_w` physical px wide.
-    pub(super) fn pipeline_board(&self, view: &thegn_proto::view::PipelineView, body_w: f32) -> bool {
+    pub(super) fn pipeline_board(
+        &self,
+        view: &thegn_proto::view::PipelineView,
+        body_w: f32,
+    ) -> bool {
         crate::surfaces::pipeline::board_mode(
             body_w / self.scale.max(0.001),
             crate::surfaces::pipeline::stages(view).len(),
@@ -541,15 +570,22 @@ impl App {
         };
         let return_to_setup = matches!(&o, Overlay::Settings(_)) && self.surfaces.setup_return;
         match &o {
-            Overlay::Pipeline(_) if self.daemon_features.pipeline_v1 => self.overlay_unsubscribe = Some(Topic::Pipeline),
-            Overlay::Shares(_) if self.daemon_features.shares_v1 => self.overlay_unsubscribe = Some(Topic::Shares),
+            Overlay::Pipeline(_) if self.daemon_features.pipeline_v1 => {
+                self.overlay_unsubscribe = Some(Topic::Pipeline)
+            }
+            Overlay::Shares(_) if self.daemon_features.shares_v1 => {
+                self.overlay_unsubscribe = Some(Topic::Shares)
+            }
             _ => {}
         }
         match o {
             Overlay::Calendar(s) => {
                 self.calendar_due = None;
                 if s.available {
-                    self.calendar_unsubscribe = Some(Topic::Calendar { year: s.year, month: s.month });
+                    self.calendar_unsubscribe = Some(Topic::Calendar {
+                        year: s.year,
+                        month: s.month,
+                    });
                 }
             }
             Overlay::Settings(s) if s.previewing() => self.set_theme_named(&s.committed),
@@ -604,7 +640,9 @@ impl App {
                 refusal: self.topic_refusal("metrics"),
                 scroll: 0,
             }),
-            Kind::Pipeline => Overlay::Pipeline(crate::surfaces::pipeline::PipelineState::default()),
+            Kind::Pipeline => {
+                Overlay::Pipeline(crate::surfaces::pipeline::PipelineState::default())
+            }
             Kind::Shares => Overlay::Shares(crate::surfaces::shares::SharesState::default()),
             Kind::Calendar => {
                 let mut state = self.calendar_open_state();
@@ -624,9 +662,7 @@ impl App {
                 // A completed first run starts a fresh manual walkthrough at
                 // Welcome. Once it advances, setup_step is the rerun's durable
                 // checkpoint and cancel/reopen must resume there.
-                if self.surfaces.prefs.setup_complete
-                    && self.surfaces.prefs.setup_run_complete
-                {
+                if self.surfaces.prefs.setup_complete && self.surfaces.prefs.setup_run_complete {
                     self.surfaces.setup_state.current = 0;
                     self.surfaces.setup_state.visited = 0;
                     self.surfaces.prefs.setup_run_complete = false;
@@ -643,7 +679,11 @@ impl App {
         self.pipeline_arm();
     }
 
-    pub(super) fn open_search_overlay(&mut self, mode: crate::surfaces::search::Mode, _fx: &mut Vec<Effect>) {
+    pub(super) fn open_search_overlay(
+        &mut self,
+        mode: crate::surfaces::search::Mode,
+        _fx: &mut Vec<Effect>,
+    ) {
         let mut state = crate::surfaces::search::SearchState::open(mode);
         state.stale = self.worktrees_stale();
         if mode == crate::surfaces::search::Mode::Replace {
@@ -730,17 +770,25 @@ impl App {
                     fx.push(Effect::Media(super::MediaCommand::Refresh));
                 }
             }
-            UiAction::SearchFiles => self.open_search_overlay(crate::surfaces::search::Mode::Search, fx),
-            UiAction::SearchReplaceOpen => self.open_search_overlay(crate::surfaces::search::Mode::Replace, fx),
+            UiAction::SearchFiles => {
+                self.open_search_overlay(crate::surfaces::search::Mode::Search, fx)
+            }
+            UiAction::SearchReplaceOpen => {
+                self.open_search_overlay(crate::surfaces::search::Mode::Replace, fx)
+            }
             UiAction::OpenPipelineBoard => {
                 self.toggle_overlay(Kind::Pipeline);
-                if matches!(self.surfaces.overlay, Some(Overlay::Pipeline(_))) && self.daemon_features.pipeline_v1 {
+                if matches!(self.surfaces.overlay, Some(Overlay::Pipeline(_)))
+                    && self.daemon_features.pipeline_v1
+                {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Pipeline)));
                 }
             }
             UiAction::OpenShares => {
                 self.toggle_overlay(Kind::Shares);
-                if matches!(self.surfaces.overlay, Some(Overlay::Shares(_))) && self.daemon_features.shares_v1 {
+                if matches!(self.surfaces.overlay, Some(Overlay::Shares(_)))
+                    && self.daemon_features.shares_v1
+                {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Shares)));
                 }
             }
@@ -749,7 +797,10 @@ impl App {
                 if let Some(Overlay::Calendar(state)) = &self.surfaces.overlay
                     && state.available
                 {
-                    fx.push(Effect::Net(NetCmd::Subscribe(Topic::Calendar { year: state.year, month: state.month })));
+                    fx.push(Effect::Net(NetCmd::Subscribe(Topic::Calendar {
+                        year: state.year,
+                        month: state.month,
+                    })));
                 }
                 self.calendar_arm();
             }
@@ -903,7 +954,9 @@ impl App {
     /// A key while an overlay is open: the chords that open or close surfaces
     /// first (so the key that opened one closes it), then the surface's own.
     pub(super) fn surface_key(&mut self, k: &KeyInput, fx: &mut Vec<Effect>) {
-        if self.launch_key(k, fx) { return; }
+        if self.launch_key(k, fx) {
+            return;
+        }
         if self.theme_builder_key(k, fx) {
             return;
         }
@@ -971,16 +1024,48 @@ impl App {
             return;
         }
         let maybe_ok = keys::okey(k);
-        if matches!(self.surfaces.overlay, Some(Overlay::Pipeline(_) | Overlay::Shares(_))) {
+        if matches!(
+            self.surfaces.overlay,
+            Some(Overlay::Pipeline(_) | Overlay::Shares(_))
+        ) {
             let is_shares = matches!(self.surfaces.overlay, Some(Overlay::Shares(_)));
-            let pipeline_paths: Vec<String> = self.pipeline_snapshot().data.map(|v| crate::surfaces::pipeline::ordered_rows(&v).iter().map(|r| r.worktree_path.clone()).collect()).unwrap_or_default();
-            let shares: Vec<(Option<String>, String)> = self.shares_snapshot().data.map(|v| v.items.into_iter().map(|i| (i.url, i.worktree)).collect()).unwrap_or_default();
-            let share_urls: Vec<Option<String>> = shares.iter().map(|(url, _)| url.clone()).collect();
-            let count = if is_shares { share_urls.len() } else { pipeline_paths.len() };
-            if is_shares && k.mods == Mods::NONE && k.text.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("o")) {
-                let url = match &self.surfaces.overlay { Some(Overlay::Shares(s)) => share_urls.get(s.selected).cloned().flatten(), _ => None };
-                if let Some(url) = url { self.open_surface_link(&url, Some(&url), fx); }
-                else { self.notify(Level::Warn, "this share has no browser URL"); }
+            let pipeline_paths: Vec<String> = self
+                .pipeline_snapshot()
+                .data
+                .map(|v| {
+                    crate::surfaces::pipeline::ordered_rows(&v)
+                        .iter()
+                        .map(|r| r.worktree_path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shares: Vec<(Option<String>, String)> = self
+                .shares_snapshot()
+                .data
+                .map(|v| v.items.into_iter().map(|i| (i.url, i.worktree)).collect())
+                .unwrap_or_default();
+            let share_urls: Vec<Option<String>> =
+                shares.iter().map(|(url, _)| url.clone()).collect();
+            let count = if is_shares {
+                share_urls.len()
+            } else {
+                pipeline_paths.len()
+            };
+            if is_shares
+                && k.mods == Mods::NONE
+                && k.text
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("o"))
+            {
+                let url = match &self.surfaces.overlay {
+                    Some(Overlay::Shares(s)) => share_urls.get(s.selected).cloned().flatten(),
+                    _ => None,
+                };
+                if let Some(url) = url {
+                    self.open_surface_link(&url, Some(&url), fx);
+                } else {
+                    self.notify(Level::Warn, "this share has no browser URL");
+                }
                 self.input_chrome();
                 return;
             }
@@ -994,8 +1079,12 @@ impl App {
             let mut copied = false;
             let mut copy_warning: Option<super::links::Refusal> = None;
             match (&mut self.surfaces.overlay, ok) {
-                (Some(Overlay::Pipeline(s)), keys::OKey::Up) => s.selected = s.selected.saturating_sub(1),
-                (Some(Overlay::Pipeline(s)), keys::OKey::Down) => s.selected = s.selected.saturating_add(1).min(count.saturating_sub(1)),
+                (Some(Overlay::Pipeline(s)), keys::OKey::Up) => {
+                    s.selected = s.selected.saturating_sub(1)
+                }
+                (Some(Overlay::Pipeline(s)), keys::OKey::Down) => {
+                    s.selected = s.selected.saturating_add(1).min(count.saturating_sub(1))
+                }
                 (Some(Overlay::Pipeline(_)), keys::OKey::PageUp) => scroll = Some(-page),
                 (Some(Overlay::Pipeline(_)), keys::OKey::PageDown) => scroll = Some(page),
                 (Some(Overlay::Pipeline(_)), keys::OKey::Top) => scroll = Some(i64::MIN / 2),
@@ -1004,8 +1093,12 @@ impl App {
                     worktree = pipeline_paths.get(s.selected).cloned();
                     close = worktree.is_some();
                 }
-                (Some(Overlay::Shares(s)), keys::OKey::Up) => s.selected = s.selected.saturating_sub(1),
-                (Some(Overlay::Shares(s)), keys::OKey::Down) => s.selected = s.selected.saturating_add(1).min(count.saturating_sub(1)),
+                (Some(Overlay::Shares(s)), keys::OKey::Up) => {
+                    s.selected = s.selected.saturating_sub(1)
+                }
+                (Some(Overlay::Shares(s)), keys::OKey::Down) => {
+                    s.selected = s.selected.saturating_add(1).min(count.saturating_sub(1))
+                }
                 (Some(Overlay::Shares(_)), keys::OKey::PageUp) => scroll = Some(-page),
                 (Some(Overlay::Shares(_)), keys::OKey::PageDown) => scroll = Some(page),
                 (Some(Overlay::Shares(_)), keys::OKey::Top) => scroll = Some(i64::MIN / 2),
@@ -1033,7 +1126,9 @@ impl App {
                     ),
                 }
             }
-            if let Some(delta) = scroll { self.scroll_readout(delta); }
+            if let Some(delta) = scroll {
+                self.scroll_readout(delta);
+            }
             if moved_selection {
                 let pipeline = self.pipeline_snapshot().data;
                 let board = match (&pipeline, self.surface_geom()) {
@@ -1044,21 +1139,32 @@ impl App {
                 match &mut self.surfaces.overlay {
                     Some(Overlay::Pipeline(s)) => {
                         if let Some(view) = pipeline.as_ref()
-                            && let Some((top, height)) = crate::surfaces::pipeline::selected_span(view, s.selected, board)
+                            && let Some((top, height)) =
+                                crate::surfaces::pipeline::selected_span(view, s.selected, board)
                         {
-                            s.scroll = crate::surfaces::readout::reveal_span(s.scroll, top, height, content, viewport);
+                            s.scroll = crate::surfaces::readout::reveal_span(
+                                s.scroll, top, height, content, viewport,
+                            );
                         }
                     }
                     Some(Overlay::Shares(s)) => {
                         s.scroll = crate::surfaces::readout::reveal_row(
-                            s.scroll, s.selected, crate::surfaces::geom::TWO_LINE_ROW_H, content, viewport,
+                            s.scroll,
+                            s.selected,
+                            crate::surfaces::geom::TWO_LINE_ROW_H,
+                            content,
+                            viewport,
                         );
                     }
                     _ => {}
                 }
             }
-            if close { self.close_overlay(); }
-            if let Some(path) = worktree { self.select(crate::model::RowKey::Worktree(path), fx); }
+            if close {
+                self.close_overlay();
+            }
+            if let Some(path) = worktree {
+                self.select(crate::model::RowKey::Worktree(path), fx);
+            }
             self.input_chrome();
             return;
         }
@@ -1377,7 +1483,12 @@ impl App {
             }
             Some(Overlay::Search(_)) => return self.search_overlay_paste(text),
             Some(Overlay::ThemeBuilder(_)) => return self.theme_builder_text(text),
-            Some(Overlay::Launch(s)) => { s.filter.apply(crate::ui::text_input::Edit::Insert(text.to_owned())); s.selected = 0; s.top = 0; }
+            Some(Overlay::Launch(s)) => {
+                s.filter
+                    .apply(crate::ui::text_input::Edit::Insert(text.to_owned()));
+                s.selected = 0;
+                s.top = 0;
+            }
             Some(_) => {}
         }
         self.input_chrome();
@@ -1413,7 +1524,8 @@ impl App {
             }
             Some(Overlay::Launch(s)) => {
                 s.filter.set_preedit(None);
-                s.filter.apply(crate::ui::text_input::Edit::Insert(text.to_owned()));
+                s.filter
+                    .apply(crate::ui::text_input::Edit::Insert(text.to_owned()));
                 s.selected = 0;
                 s.top = 0;
             }
@@ -1437,22 +1549,18 @@ impl App {
         match result {
             Ok(()) if all => {
                 self.surfaces.inbox.mark_all_read();
-                self.surfaces.toasts.push(
-                    self.now,
-                    Level::Success,
-                    "Notifications marked as read",
-                );
+                self.surfaces
+                    .toasts
+                    .push(self.now, Level::Success, "Notifications marked as read");
             }
             Ok(()) => {
                 if let Some(id) = id {
                     self.surfaces.inbox.confirm_remote_read(&id.to_string());
                 }
                 // The view refresh carries the authoritative unread total.
-                self.surfaces.toasts.push(
-                    self.now,
-                    Level::Success,
-                    "Notification marked as read",
-                );
+                self.surfaces
+                    .toasts
+                    .push(self.now, Level::Success, "Notification marked as read");
             }
             Err(error) => self.notify(Level::Warn, &format!("notification update: {error}")),
         }
@@ -1627,10 +1735,27 @@ impl App {
         let mut checks_action = None;
         let mut search_action = None;
         let mut page_link = None;
-        let pipeline_paths: Vec<String> = self.pipeline_snapshot().data.map(|v| crate::surfaces::pipeline::ordered_rows(&v).iter().map(|r| r.worktree_path.clone()).collect()).unwrap_or_default();
+        let pipeline_paths: Vec<String> = self
+            .pipeline_snapshot()
+            .data
+            .map(|v| {
+                crate::surfaces::pipeline::ordered_rows(&v)
+                    .iter()
+                    .map(|r| r.worktree_path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let share_count = self.shares_snapshot().data.map_or(0, |v| v.items.len());
-        let share_worktrees: Vec<String> = self.shares_snapshot().data.map(|v| v.items.into_iter().map(|i| i.worktree).collect()).unwrap_or_default();
-        let share_urls: Vec<Option<String>> = self.shares_snapshot().data.map(|v| v.items.into_iter().map(|i| i.url).collect()).unwrap_or_default();
+        let share_worktrees: Vec<String> = self
+            .shares_snapshot()
+            .data
+            .map(|v| v.items.into_iter().map(|i| i.worktree).collect())
+            .unwrap_or_default();
+        let share_urls: Vec<Option<String>> = self
+            .shares_snapshot()
+            .data
+            .map(|v| v.items.into_iter().map(|i| i.url).collect())
+            .unwrap_or_default();
         let mut shares_worktree = None;
         let mut open_share_url: Option<String> = None;
         let mut calendar_slot: Option<usize> = None;
@@ -1693,8 +1818,12 @@ impl App {
                 st.selected = usize::from(i).min(share_count.saturating_sub(1));
                 shares_worktree = share_worktrees.get(st.selected).cloned();
             }
-            (Some(Overlay::Shares(_)), SurfaceHit::Link(i)) => open_share_url = share_urls.get(usize::from(i)).cloned().flatten(),
-            (Some(Overlay::Calendar(_)), SurfaceHit::Row(i)) => calendar_slot = Some(usize::from(i)),
+            (Some(Overlay::Shares(_)), SurfaceHit::Link(i)) => {
+                open_share_url = share_urls.get(usize::from(i)).cloned().flatten()
+            }
+            (Some(Overlay::Calendar(_)), SurfaceHit::Row(i)) => {
+                calendar_slot = Some(usize::from(i))
+            }
             // A click chooses the row; only Enter applies it.
             (Some(Overlay::Bindings(st)), SurfaceHit::Row(i)) => {
                 st.selected = usize::from(i);
@@ -1707,9 +1836,14 @@ impl App {
             (Some(Overlay::Search(st)), SurfaceHit::Action(7)) => st.focused_field = 2,
             (Some(Overlay::Search(st)), SurfaceHit::Action(8)) => st.focused_field = 3,
             (Some(Overlay::Search(_)), SurfaceHit::Action(4 | 5)) => search_action = Some(s),
-            (Some(Overlay::Search(_)), SurfaceHit::Action(code @ 30..=33)) => search_option = Some(code),
+            (Some(Overlay::Search(_)), SurfaceHit::Action(code @ 30..=33)) => {
+                search_option = Some(code)
+            }
             (Some(Overlay::Launch(st)), SurfaceHit::Row(i)) => st.selected = usize::from(i),
-            (Some(Overlay::Launch(st)), SurfaceHit::Action(i @ 10..=14)) => { st.kind = crate::surfaces::launch::KindFilter::ALL[usize::from(i - 10)]; st.selected = 0; }
+            (Some(Overlay::Launch(st)), SurfaceHit::Action(i @ 10..=14)) => {
+                st.kind = crate::surfaces::launch::KindFilter::ALL[usize::from(i - 10)];
+                st.selected = 0;
+            }
             (Some(Overlay::Inbox(_)), SurfaceHit::Action(0)) => inbox_act = Some(Act::MarkAll),
             (Some(Overlay::Inbox(_)), SurfaceHit::Action(1)) => inbox_act = Some(Act::ClearAll),
             (Some(Overlay::Diff(st)), SurfaceHit::Row(i)) => {
@@ -1788,7 +1922,9 @@ impl App {
                     state.confirm_apply = true;
                 }
             }
-            if action == SurfaceHit::Action(5) { self.apply_global_replace(fx); }
+            if action == SurfaceHit::Action(5) {
+                self.apply_global_replace(fx);
+            }
         }
         if let Some(link) = page_link {
             self.open_page_link(&link, fx);
@@ -1868,7 +2004,8 @@ impl App {
             }
             12 => self.close_overlay(),
             13 => {
-                if matches!(self.surfaces.overlay.as_ref(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Appearance) {
+                if matches!(self.surfaces.overlay.as_ref(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Appearance)
+                {
                     self.surfaces.setup_return = true;
                     self.close_overlay();
                     self.toggle_overlay(Kind::Settings);
@@ -2037,22 +2174,48 @@ impl App {
             Some(Overlay::Search(state)) => {
                 let count = super::search_global::list_len(state);
                 let old = state.selected;
-                state.selected = (state.selected as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
-                if state.mode == crate::surfaces::search::Mode::Search && state.selected > old && state.truncated && !state.in_flight && state.results.len() < 2000 && state.selected + 1 == state.results.len() {
+                state.selected = (state.selected as isize + delta)
+                    .clamp(0, count.saturating_sub(1) as isize)
+                    as usize;
+                if state.mode == crate::surfaces::search::Mode::Search
+                    && state.selected > old
+                    && state.truncated
+                    && !state.in_flight
+                    && state.results.len() < 2000
+                    && state.selected + 1 == state.results.len()
+                {
                     search_page = Some(state.results.len());
                 }
             }
             Some(Overlay::SetupWizard(_) | Overlay::Media(_)) => {}
             Some(Overlay::Launch(state)) => {
                 let count = state.filtered().len();
-                state.selected = (state.selected as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
-                let error_h = if state.error.is_some() { geom::PICKER_ERROR_H } else { 0.0 };
-                let visible = ((g.body.h / scale.max(0.001) - crate::ui::tokens::size::CONTROL_H - crate::ui::tokens::space::XS - error_h) / geom::TWO_LINE_ROW_H).floor().max(1.0) as usize;
-                state.top = state.top.min(state.selected).max(state.selected.saturating_add(1).saturating_sub(visible)).min(count.saturating_sub(visible));
+                state.selected = (state.selected as isize + delta)
+                    .clamp(0, count.saturating_sub(1) as isize)
+                    as usize;
+                let error_h = if state.error.is_some() {
+                    geom::PICKER_ERROR_H
+                } else {
+                    0.0
+                };
+                let visible = ((g.body.h / scale.max(0.001)
+                    - crate::ui::tokens::size::CONTROL_H
+                    - crate::ui::tokens::space::XS
+                    - error_h)
+                    / geom::TWO_LINE_ROW_H)
+                    .floor()
+                    .max(1.0) as usize;
+                state.top = state
+                    .top
+                    .min(state.selected)
+                    .max(state.selected.saturating_add(1).saturating_sub(visible))
+                    .min(count.saturating_sub(visible));
             }
             None => return false,
         }
-        if let Some(offset) = search_page { self.submit_global_search(offset, fx); }
+        if let Some(offset) = search_page {
+            self.submit_global_search(offset, fx);
+        }
         self.input_chrome();
         true
     }

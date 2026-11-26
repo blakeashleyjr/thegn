@@ -4,9 +4,9 @@ use thegn_proto::control_dto::{GitDiffAgainst, GitSyncOp};
 
 use std::collections::HashMap;
 
+use super::outcome::Treatment;
 use super::reqs::ReqKind;
 use super::{App, Effect, NetCmd, NetEvent, PanelState, UiAction};
-use super::outcome::Treatment;
 use crate::net::{Affects, MutationError};
 use crate::surfaces::toast::Level;
 use crate::surfaces::{
@@ -52,8 +52,7 @@ impl App {
                 let mut diff = DiffState::new(worktree.clone());
                 diff.against = against;
                 self.surfaces.overlay = Some(Overlay::Diff(Box::new(diff)));
-                self.motion
-                    .palette_opened(self.now);
+                self.motion.palette_opened(self.now);
                 // A new surface: nothing it was waiting for under the last one
                 // may land in it.
                 self.surfaces.reqs.retire(ReqKind::DiffFile);

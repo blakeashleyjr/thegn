@@ -23,7 +23,9 @@ use std::time::Duration;
 use thegn_gfx::pacing::Instant;
 
 use super::{App, Effect, NetCmd};
-use crate::net::fault::{Affects, Fault, GONE_TEXT, IN_PROGRESS_TEXT, OUTCOME_UNKNOWN_TEXT, Resolver};
+use crate::net::fault::{
+    Affects, Fault, GONE_TEXT, IN_PROGRESS_TEXT, OUTCOME_UNKNOWN_TEXT, Resolver,
+};
 use crate::net::{MutationError, Topic};
 use crate::surfaces::toast::Level;
 
@@ -102,9 +104,8 @@ impl Unresolved {
 
     /// The entries a fresh body of `topic` settles, removed.
     pub fn resolve_topic(&mut self, topic: &Topic) -> Vec<Item> {
-        let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
-            .into_iter()
-            .partition(|i| {
+        let (done, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.items).into_iter().partition(|i| {
                 i.affects.resolvers().iter().any(|r| match r {
                     Resolver::Topic(kind) => kind.matches(topic),
                     _ => false,

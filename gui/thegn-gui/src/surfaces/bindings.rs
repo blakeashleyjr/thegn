@@ -292,7 +292,10 @@ mod tests {
         let named = |n: &str| rows.iter().find(|r| r.name == n).expect(n).clone();
         assert!(named("work").active && named("work").disabled_reason.is_none());
         assert!(!named("home").active);
-        assert_eq!(named("home").disabled_reason.as_deref(), Some("Not signed in"));
+        assert_eq!(
+            named("home").disabled_reason.as_deref(),
+            Some("Not signed in")
+        );
         assert!(
             !named("Provider default").active,
             "an explicit account is active, so the provider default is not"
@@ -354,14 +357,21 @@ mod tests {
                 accounts: vec![AccountBindings {
                     provider: "codex".into(),
                     active: None,
-                    accounts: vec![AccountChoice { name: "old".into(), authed: false }],
+                    accounts: vec![AccountChoice {
+                        name: "old".into(),
+                        authed: false,
+                    }],
                 }],
                 bundles: NamedBindings::default(),
                 identities: NamedBindings::default(),
             }),
             ..BindingsState::default()
         };
-        assert_eq!(none.initial_selection(), 0, "nothing can be applied: the first row");
+        assert_eq!(
+            none.initial_selection(),
+            0,
+            "nothing can be applied: the first row"
+        );
         none.move_selection(1, 3);
         assert!(none.selected < 2);
     }

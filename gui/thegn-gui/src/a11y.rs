@@ -811,8 +811,26 @@ mod tests {
         assert!(browser_default_allowed("Tab", false, false, false));
         // Every key that would reload, navigate, search or scroll is ours.
         for key in [
-            "r", "R", "l", "f", "p", "s", "w", "t", "F5", "F11", "/", "'", " ", "ArrowDown",
-            "ArrowUp", "PageDown", "Backspace", "Enter", "Escape", "Dead",
+            "r",
+            "R",
+            "l",
+            "f",
+            "p",
+            "s",
+            "w",
+            "t",
+            "F5",
+            "F11",
+            "/",
+            "'",
+            " ",
+            "ArrowDown",
+            "ArrowUp",
+            "PageDown",
+            "Backspace",
+            "Enter",
+            "Escape",
+            "Dead",
         ] {
             for ctrl in [false, true] {
                 assert!(

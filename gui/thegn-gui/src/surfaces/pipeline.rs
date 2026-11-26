@@ -155,7 +155,9 @@ pub fn local_row_index(view: &PipelineView, selected: usize) -> Option<usize> {
 
 /// Milliseconds the client's clock is past the dispatch, never negative.
 fn age_ms(row: &PipelineRowView, now_ms: u64) -> Option<u64> {
-    let start = u64::try_from(row.dispatched_at_ms).ok().filter(|ms| *ms > 0)?;
+    let start = u64::try_from(row.dispatched_at_ms)
+        .ok()
+        .filter(|ms| *ms > 0)?;
     Some(now_ms.saturating_sub(start))
 }
 
@@ -216,10 +218,24 @@ mod tests {
     fn elapsed_uses_client_time_and_never_goes_negative() {
         let running = row("running", 5_000);
         assert_eq!(elapsed_label(&running, 65_000).as_deref(), Some("1m 00s"));
-        assert_eq!(elapsed_label(&running, 1_000).as_deref(), Some("0s"), "a clock behind the dispatch");
-        assert_eq!(elapsed_label(&running, 5_000 + 42_000).as_deref(), Some("42s"));
-        assert_eq!(elapsed_label(&running, 5_000 + 3_725_000).as_deref(), Some("1h 02m"));
-        assert_eq!(elapsed_label(&row("running", 0), 65_000), None, "no dispatch time, no label");
+        assert_eq!(
+            elapsed_label(&running, 1_000).as_deref(),
+            Some("0s"),
+            "a clock behind the dispatch"
+        );
+        assert_eq!(
+            elapsed_label(&running, 5_000 + 42_000).as_deref(),
+            Some("42s")
+        );
+        assert_eq!(
+            elapsed_label(&running, 5_000 + 3_725_000).as_deref(),
+            Some("1h 02m")
+        );
+        assert_eq!(
+            elapsed_label(&row("running", 0), 65_000),
+            None,
+            "no dispatch time, no label"
+        );
         assert_eq!(elapsed_label(&row("running", -5), 65_000), None);
     }
 
@@ -229,7 +245,10 @@ mod tests {
             assert_eq!(elapsed_label(&row(status, 1_000), 90_000), None, "{status}");
         }
         for status in ["queued", "spawning", "running", "waiting_human", "pr_open"] {
-            assert!(elapsed_label(&row(status, 1_000), 90_000).is_some(), "{status}");
+            assert!(
+                elapsed_label(&row(status, 1_000), 90_000).is_some(),
+                "{status}"
+            );
         }
     }
 
@@ -250,7 +269,11 @@ mod tests {
             },
         ]);
         assert_eq!(stages(&view), ["code", "review"]);
-        assert_eq!(local_row_index(&view, 1), Some(1), "ordered: code, code, review");
+        assert_eq!(
+            local_row_index(&view, 1),
+            Some(1),
+            "ordered: code, code, review"
+        );
         assert_eq!(local_row_index(&view, 2), Some(0));
     }
 
@@ -258,7 +281,12 @@ mod tests {
     fn idle_means_no_deadline_and_a_going_run_means_one_within_a_second() {
         // Nothing going: the empty board, finished runs, an unknown status.
         assert_eq!(next_tick_ms(&board(vec![]), 1_000_000), None);
-        let finished = board(vec![row("done", 10_000), row("failed", 20_000), row("merged", 30_000), row("abandoned", 40_000)]);
+        let finished = board(vec![
+            row("done", 10_000),
+            row("failed", 20_000),
+            row("merged", 30_000),
+            row("abandoned", 40_000),
+        ]);
         assert!(!has_active(&finished));
         assert_eq!(next_tick_ms(&finished, 1_000_000), None);
         // A queued run counts: it is waiting and the wait is on the clock.
@@ -266,7 +294,11 @@ mod tests {
         // Going: the next whole second of the run's own age, never more than 1 s.
         let going = board(vec![row("done", 1), row("running", 10_000)]);
         assert_eq!(next_tick_ms(&going, 10_400), Some(600));
-        assert_eq!(next_tick_ms(&going, 11_000), Some(1_000), "on the boundary: a whole second, never zero");
+        assert_eq!(
+            next_tick_ms(&going, 11_000),
+            Some(1_000),
+            "on the boundary: a whole second, never zero"
+        );
     }
 
     #[test]
@@ -283,7 +315,10 @@ mod tests {
     #[test]
     fn a_narrow_body_stacks_the_stages_and_scrolls_their_headings() {
         let row = crate::surfaces::geom::TWO_LINE_ROW_H;
-        let mk = |stage: &str| PipelineRowView { stage: stage.into(), ..PipelineRowView::default() };
+        let mk = |stage: &str| PipelineRowView {
+            stage: stage.into(),
+            ..PipelineRowView::default()
+        };
         let view = board(vec![mk("code"), mk("code"), mk("code"), mk("review")]);
         assert!(board_mode(700.0, 2) && !board_mode(300.0, 2));
         assert!(!board_mode(500.0, 4), "125 px a column is too narrow");
@@ -294,7 +329,10 @@ mod tests {
         assert_eq!(viewport_h(300.0, false), 300.0);
         // Row 3 is the only review row: first in its column, last when stacked.
         assert_eq!(selected_span(&view, 3, true), Some((0.0, row)));
-        assert_eq!(selected_span(&view, 3, false), Some((2.0 * STAGE_HEADER_H + 3.0 * row, row)));
+        assert_eq!(
+            selected_span(&view, 3, false),
+            Some((2.0 * STAGE_HEADER_H + 3.0 * row, row))
+        );
         assert_eq!(selected_span(&view, 9, false), None);
     }
 

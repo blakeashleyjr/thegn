@@ -12,9 +12,9 @@
 
 use thegn_proto::control_dto::{GitDiffAgainst, GitDiscardFile};
 
+use super::outcome::Treatment;
 use super::reqs::ReqKind;
 use super::{App, Effect, NetCmd};
-use super::outcome::Treatment;
 use crate::net::{Affects, MutationError};
 use crate::surfaces::Overlay;
 use crate::surfaces::diff::{DiffState, FileLoad};
@@ -244,9 +244,9 @@ impl App {
             return;
         };
         let safe = matches!(self.panel.get(worktree), Some(super::PanelState::Ready(data))
-            if matches!(&data.git, Ok(rows) if rows.iter().any(|row| {
-                row.path == files[0].path && (row.code == " M" || row.is_untracked())
-            })));
+        if matches!(&data.git, Ok(rows) if rows.iter().any(|row| {
+            row.path == files[0].path && (row.code == " M" || row.is_untracked())
+        })));
         if !safe {
             self.notify(
                 Level::Info,
@@ -460,7 +460,10 @@ mod tests {
         // A destructive confirmation names every path (the dialog wraps a long
         // list, it never cuts one): all nine files are in the text.
         for i in 0..9 {
-            assert!(text.contains(&format!("src/f{i}.rs")), "f{i} is named: {text}");
+            assert!(
+                text.contains(&format!("src/f{i}.rs")),
+                "f{i} is named: {text}"
+            );
         }
         assert!(!text.contains("more"), "no path is summarised away");
         assert!(text.contains("untracked: it will be deleted"));

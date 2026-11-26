@@ -242,8 +242,17 @@ pub fn geom_fit(kind: Kind, window: Rect, scale: f32, tabs: usize, fit_h: Option
                 }
             }
         }
-        Kind::Diff | Kind::PullRequest | Kind::Queues | Kind::Usage | Kind::Monitor | Kind::Calendar
-        | Kind::Pipeline | Kind::Shares | Kind::ThemeBuilder | Kind::SetupWizard | Kind::Media => {}
+        Kind::Diff
+        | Kind::PullRequest
+        | Kind::Queues
+        | Kind::Usage
+        | Kind::Monitor
+        | Kind::Calendar
+        | Kind::Pipeline
+        | Kind::Shares
+        | Kind::ThemeBuilder
+        | Kind::SetupWizard
+        | Kind::Media => {}
     }
 
     let body_h = (footer.y - top).max(0.0);
@@ -621,10 +630,16 @@ mod tests {
         let win = Rect::new(0.0, 0.0, 1600.0, 1200.0);
         let full = geom(Kind::Pipeline, win, 1.0, 0);
         let small = geom_fit(Kind::Pipeline, win, 1.0, 0, Some(fit_height(100.0)));
-        assert!(small.panel.h < full.panel.h && small.panel.h >= FIT_MIN_H - 1.0, "{small:?}");
+        assert!(
+            small.panel.h < full.panel.h && small.panel.h >= FIT_MIN_H - 1.0,
+            "{small:?}"
+        );
         let huge = geom_fit(Kind::Pipeline, win, 1.0, 0, Some(fit_height(9_999.0)));
         assert_eq!(huge.panel, full.panel);
-        assert_eq!(geom_fit(Kind::Pipeline, win, 1.0, 0, None).panel, full.panel);
+        assert_eq!(
+            geom_fit(Kind::Pipeline, win, 1.0, 0, None).panel,
+            full.panel
+        );
         assert!(inside(small.body, small.panel) && disjoint(small.body, small.footer));
     }
 
@@ -638,9 +653,17 @@ mod tests {
                     for r in [controls, status, list] {
                         assert!(inside(r, body), "{w}x{h}@{s}: {r:?}");
                     }
-                    assert!(disjoint(controls, status) && disjoint(status, list) && disjoint(controls, list), "{w}x{h}@{s}");
+                    assert!(
+                        disjoint(controls, status)
+                            && disjoint(status, list)
+                            && disjoint(controls, list),
+                        "{w}x{h}@{s}"
+                    );
                     let gap = controls.y - body.y;
-                    assert!((gap + controls.h + status.h + list.h - h).abs() < 0.01, "{w}x{h}@{s}: the bands and the air above them use the whole body");
+                    assert!(
+                        (gap + controls.h + status.h + list.h - h).abs() < 0.01,
+                        "{w}x{h}@{s}: the bands and the air above them use the whole body"
+                    );
                 }
             }
         }

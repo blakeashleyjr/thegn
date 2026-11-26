@@ -21,47 +21,72 @@ USAGE
 
 while (($#)); do
   case "$1" in
-    --binary) binary="${2-}"; shift ;;
-    --version) version="${2-}"; shift ;;
-    --dest) dest="${2-}"; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "macos-app.sh: unknown argument: $1" >&2; usage; exit 2 ;;
+  --binary)
+    binary="${2-}"
+    shift
+    ;;
+  --version)
+    version="${2-}"
+    shift
+    ;;
+  --dest)
+    dest="${2-}"
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "macos-app.sh: unknown argument: $1" >&2
+    usage
+    exit 2
+    ;;
   esac
   shift
 done
 
-[[ "$(uname -s)" == Darwin ]] || { echo "macos-app.sh: macOS host required" >&2; exit 1; }
-[[ -n "$binary" && -f "$binary" && -x "$binary" ]] || {
-  echo "macos-app.sh: --binary must name an executable file" >&2; exit 2;
+[[ "$(uname -s)" == Darwin ]] || {
+  echo "macos-app.sh: macOS host required" >&2
+  exit 1
 }
-[[ "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || {
-  echo "macos-app.sh: --version must be numeric dotted" >&2; exit 2;
+[[ -n $binary && -f $binary && -x $binary ]] || {
+  echo "macos-app.sh: --binary must name an executable file" >&2
+  exit 2
 }
-[[ -n "$dest" ]] || { echo "macos-app.sh: --dest is required" >&2; exit 2; }
+[[ $version =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || {
+  echo "macos-app.sh: --version must be numeric dotted" >&2
+  exit 2
+}
+[[ -n $dest ]] || {
+  echo "macos-app.sh: --dest is required" >&2
+  exit 2
+}
 
 binary="$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")"
 mkdir -p "$(dirname "$dest")"
 dest="$(cd "$(dirname "$dest")" && pwd)/$(basename "$dest")"
-[[ ! -e "$dest" && ! -L "$dest" ]] || {
-  echo "macos-app.sh: destination already exists: $dest" >&2; exit 1;
+[[ ! -e $dest && ! -L $dest ]] || {
+  echo "macos-app.sh: destination already exists: $dest" >&2
+  exit 1
 }
 
 # Build beside the final bundle so the final rename is atomic on this volume.
 stage="$(mktemp -d "$(dirname "$dest")/.thegn-gui-app.XXXXXXXX")"
-cleanup() { [[ -z "${stage:-}" ]] || rm -rf -- "$stage"; }
+cleanup() { [[ -z ${stage:-} ]] || rm -rf -- "$stage"; }
 trap cleanup EXIT
 app="$stage/thegn-gui.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 0755 "$binary" "$app/Contents/MacOS/thegn-gui"
 install -m 0644 "$root/packaging/macos/thegn.icns" "$app/Contents/Resources/thegn-gui.icns"
-cat > "$app/Contents/Resources/README.txt" <<'RESOURCES'
+cat >"$app/Contents/Resources/README.txt" <<'RESOURCES'
 thegn-gui app resources
 
 The desktop executable embeds its DejaVu fonts, help pages, and renderer
 shaders at build time. It does not resolve them from the current directory or
 from paths beside the executable. The icon is the only runtime bundle resource.
 RESOURCES
-cat > "$app/Contents/Info.plist" <<PLIST
+cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -79,7 +104,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-printf 'APPL????' > "$app/Contents/PkgInfo"
+printf 'APPL????' >"$app/Contents/PkgInfo"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 # `mv` treats an existing directory as a container and can publish inside it.
 # Darwin's RENAME_EXCL makes the final exact-path rename fail atomically when

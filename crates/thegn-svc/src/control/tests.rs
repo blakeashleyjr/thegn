@@ -5895,7 +5895,10 @@ async fn in_process_dispatch_never_invokes_an_action() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(
-        !r.api.calls().iter().any(|c| c.starts_with("invoke_action:")),
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("invoke_action:")),
         "the action must not reach the API"
     );
 }
@@ -6001,7 +6004,9 @@ async fn idempotency_key_replays_a_mutation_without_applying_it_twice() {
             .header("authorization", format!("Bearer {bearer}"))
             .header("idempotency-key", key)
             .header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({"branch": branch, "repo": "/r"}).to_string()))
+            .body(Body::from(
+                serde_json::json!({"branch": branch, "repo": "/r"}).to_string(),
+            ))
             .unwrap()
     };
 
@@ -6018,7 +6023,8 @@ async fn idempotency_key_replays_a_mutation_without_applying_it_twice() {
         .unwrap();
     assert_eq!(first_body, replay_body);
     assert_eq!(
-        r.api.calls()
+        r.api
+            .calls()
             .iter()
             .filter(|call| call.starts_with("worktree_create:"))
             .count(),
@@ -6028,7 +6034,8 @@ async fn idempotency_key_replays_a_mutation_without_applying_it_twice() {
     let mismatch = app.oneshot(send("feature-b")).await.unwrap();
     assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        r.api.calls()
+        r.api
+            .calls()
             .iter()
             .filter(|call| call.starts_with("worktree_create:"))
             .count(),
@@ -6089,8 +6096,12 @@ async fn idempotent_work_finishes_and_is_recorded_when_the_caller_goes_away() {
     // The client gives up after 20 ms; the request future is dropped.
     let abandoned = tokio::time::timeout(
         std::time::Duration::from_millis(20),
-        app.clone()
-            .oneshot(keyed_create(Some(&bearer), key, body.clone(), "/v1/worktrees")),
+        app.clone().oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        )),
     )
     .await;
     assert!(abandoned.is_err(), "the caller went away before the reply");
@@ -6098,7 +6109,12 @@ async fn idempotent_work_finishes_and_is_recorded_when_the_caller_goes_away() {
     // The retry right away finds the work still running, not a second run.
     let during = app
         .clone()
-        .oneshot(keyed_create(Some(&bearer), key, body.clone(), "/v1/worktrees"))
+        .oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        ))
         .await
         .unwrap();
     assert_eq!(during.status(), StatusCode::CONFLICT);
@@ -6186,7 +6202,12 @@ async fn an_unauthenticated_or_unscoped_caller_never_reaches_the_key_store() {
     let read = token(&r, "read");
     let refused = app
         .clone()
-        .oneshot(keyed_create(Some(&read), key, body.clone(), "/v1/worktrees"))
+        .oneshot(keyed_create(
+            Some(&read),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        ))
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
@@ -6213,7 +6234,10 @@ async fn the_fingerprint_covers_the_body_the_query_and_the_path() {
         app.clone()
             .oneshot(keyed_create(Some(&bearer), key, body, uri))
     };
-    assert_eq!(send(body.clone(), "/v1/worktrees").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        send(body.clone(), "/v1/worktrees").await.unwrap().status(),
+        StatusCode::OK
+    );
     // Same body, key-order shuffled: the canonical form is the same request.
     let shuffled = serde_json::json!({"repo": "/r", "branch": "feature-a"});
     assert_eq!(
@@ -6263,13 +6287,20 @@ async fn malformed_duplicate_or_missing_keys_are_handled_without_running_unprote
     };
     for keys in [
         vec![b"short".as_slice()],
-        vec![b"AbCdEfGhIjKlMnOpQrStUv".as_slice(), b"AbCdEfGhIjKlMnOpQrStUw".as_slice()],
+        vec![
+            b"AbCdEfGhIjKlMnOpQrStUv".as_slice(),
+            b"AbCdEfGhIjKlMnOpQrStUw".as_slice(),
+        ],
         vec!["AbCdEfGhIjKlMnOpQrStU\u{e9}".as_bytes()],
     ] {
         let response = app.clone().oneshot(build(&keys)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{keys:?}");
     }
-    assert_eq!(create_calls(&r), 0, "a bad key never falls back to an unkeyed run");
+    assert_eq!(
+        create_calls(&r),
+        0,
+        "a bad key never falls back to an unkeyed run"
+    );
     // No key at all keeps today's behavior: it just runs, every time.
     for _ in 0..2 {
         let response = app.clone().oneshot(build(&[])).await.unwrap();
@@ -6371,7 +6402,11 @@ async fn a_prior_daemon_epochs_claim_answers_outcome_unknown_and_is_not_rerun() 
         .unwrap();
     assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(retry).await["code"], "outcome_unknown");
-    assert_eq!(create_calls(&r), 0, "an uncertain effect is never applied again");
+    assert_eq!(
+        create_calls(&r),
+        0,
+        "an uncertain effect is never applied again"
+    );
 }
 
 #[tokio::test]
@@ -6489,7 +6524,10 @@ async fn grpc_refuses_an_idempotency_key_on_a_keyed_verb_and_does_not_advertise_
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unimplemented);
-    assert!(refused.message().starts_with("idempotency_unsupported"), "{refused}");
+    assert!(
+        refused.message().starts_with("idempotency_unsupported"),
+        "{refused}"
+    );
     assert_eq!(create_calls(&r), 0, "a refused call never reaches the API");
     // Unauthenticated callers get the authentication error, not a hint.
     let mut anon = tonic::Request::new(proto::WorktreesCreateRequest::default());
@@ -6694,7 +6732,11 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
             StatusCode::FORBIDDEN,
             "{path}"
         );
-        assert_eq!(post(path, inbox_read.clone(), "{}").await, authorized, "{path}");
+        assert_eq!(
+            post(path, inbox_read.clone(), "{}").await,
+            authorized,
+            "{path}"
+        );
     }
     assert_eq!(
         post("/v1/producers/status", read.clone(), "{}").await,
@@ -11717,7 +11759,10 @@ async fn an_empty_host_policy_serves_only_loopback_names() {
                 .status()
         }
     };
-    assert_eq!(status("rebound.example:5390").await, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(
+        status("rebound.example:5390").await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
     assert_eq!(status("127.0.0.1:5390").await, StatusCode::OK);
     assert_eq!(status("localhost:5390").await, StatusCode::OK);
 }
@@ -12051,7 +12096,12 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
     let unary: Hello = serde_json::from_slice(&body).unwrap();
     assert_eq!(unary.proto, PROTO_VERSION);
     assert_eq!(unary.server, "test thegn");
-    assert!(unary.features.iter().any(|feature| feature == "idempotency.v1"));
+    assert!(
+        unary
+            .features
+            .iter()
+            .any(|feature| feature == "idempotency.v1")
+    );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
 
     // Identical to what the event stream greets with.

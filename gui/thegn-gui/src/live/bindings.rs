@@ -22,14 +22,19 @@ pub(super) async fn list(ctx: Rc<Ctx>, worktree: String, req: u64) {
 
 pub(super) async fn set(ctx: Rc<Ctx>, body: BindingSetReq, req: u64) {
     let value = serde_json::json!({"worktree": body.worktree, "kind": body.kind, "provider": body.provider, "name": body.name});
-    let result = once(&ctx, "POST", routes::BINDINGS_SET.into(), Some(&value), Budget::Quick)
-        .await
-        .inspect_err(|e| announce_unknown(&ctx, e, Affects::Bindings, "binding"))
-        .and_then(|v| {
-            serde_json::from_value(v).map_err(|e| {
-                thegn_client::ClientError::InvalidResponse(format!("bindings set: {e}"))
-            })
-        })
-        .map_err(|e| describe(&e));
+    let result = once(
+        &ctx,
+        "POST",
+        routes::BINDINGS_SET.into(),
+        Some(&value),
+        Budget::Quick,
+    )
+    .await
+    .inspect_err(|e| announce_unknown(&ctx, e, Affects::Bindings, "binding"))
+    .and_then(|v| {
+        serde_json::from_value(v)
+            .map_err(|e| thegn_client::ClientError::InvalidResponse(format!("bindings set: {e}")))
+    })
+    .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::BindingsSet { req, result });
 }

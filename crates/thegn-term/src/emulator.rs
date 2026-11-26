@@ -1013,7 +1013,9 @@ impl PaneEmulator for AlacrittyEmulator {
         // squeezed to a few columns must not turn the user's `scrollback`
         // setting into an unbounded allowance (the daemon holds every pane's
         // grid). Widening returns to the configured limit.
-        let ceiling = self.configured_history.saturating_mul(HISTORY_REFLOW_FACTOR);
+        let ceiling = self
+            .configured_history
+            .saturating_mul(HISTORY_REFLOW_FACTOR);
         let mut wanted = self.config.scrolling_history;
         if new_cols > 0 && new_cols < old_cols {
             let old_buffer_rows = old_history.saturating_add(old_rows);

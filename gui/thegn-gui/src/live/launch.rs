@@ -5,9 +5,9 @@ use std::rc::Rc;
 use thegn_client::ClientError;
 use thegn_proto::control_dto::{LaunchCatalogReply, LaunchOpenReply, LaunchOpenReq};
 
+use super::Ctx;
 use super::calls::{Budget, read};
 use super::search::{Kind, call};
-use super::Ctx;
 use crate::net::{MutationError, NetEvent, routes};
 
 pub(super) async fn catalog(ctx: Rc<Ctx>, generation: u64) {

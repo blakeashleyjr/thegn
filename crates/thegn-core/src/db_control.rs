@@ -1084,8 +1084,14 @@ mod tests {
         let newest = stored("key-16");
         assert!(newest.body.is_some() && !newest.truncated);
         let oldest = stored("key-0");
-        assert!(oldest.body.is_none() && oldest.truncated, "oldest body dropped");
-        assert_eq!(oldest.status, 200, "status survives: a replay is `already_applied`");
+        assert!(
+            oldest.body.is_none() && oldest.truncated,
+            "oldest body dropped"
+        );
+        assert_eq!(
+            oldest.status, 200,
+            "status survives: a replay is `already_applied`"
+        );
         assert!(stored("key-1").body.is_some(), "only as many as needed");
     }
 
@@ -1098,14 +1104,18 @@ mod tests {
         );
         let mut completed = row.clone();
         completed.completed_ms = Some(1);
-        assert!(db.insert_idempotency_if_absent(&IdempotencyRecord {
-            state: IdempotencyState::InFlight,
-            completed_ms: None,
-            ..row.clone()
-        }).unwrap());
+        assert!(
+            db.insert_idempotency_if_absent(&IdempotencyRecord {
+                state: IdempotencyState::InFlight,
+                completed_ms: None,
+                ..row.clone()
+            })
+            .unwrap()
+        );
         assert!(db.complete_idempotency(&completed, 1).unwrap());
         assert_eq!(
-            db.evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 10).unwrap(),
+            db.evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 10)
+                .unwrap(),
             vec![row.identity.clone()]
         );
 
@@ -1117,10 +1127,11 @@ mod tests {
         let mut later_done = later.clone();
         later_done.state = IdempotencyState::Done(StoredResponse::capped(200, None, None));
         assert!(db.complete_idempotency(&later_done, 2).unwrap());
-        assert!(db
-            .evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 30_000)
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 30_000)
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.idempotency_record(&later.identity).unwrap().is_some());
     }
 

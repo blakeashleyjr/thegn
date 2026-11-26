@@ -620,10 +620,13 @@ fn promote_pin_to_center_preserves_process_and_existing_center_panes() {
     let prior_center: Vec<_> = m.active_tab().unwrap().tree.pane_ids();
 
     let target_tab = m.active_tab().unwrap().id;
-    let fx = ok(&mut m, SessionOp::PromotePinToCenter {
-        pane,
-        tab: target_tab,
-    });
+    let fx = ok(
+        &mut m,
+        SessionOp::PromotePinToCenter {
+            pane,
+            tab: target_tab,
+        },
+    );
     assert!(m.pins.is_empty());
     let tab = m.active_tab().unwrap();
     assert!(tab.has_pane(pane));

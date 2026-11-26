@@ -109,8 +109,7 @@ impl App {
             mode: Some(mode),
             ..BindingsState::default()
         })));
-        self.motion
-            .palette_opened(self.now);
+        self.motion.palette_opened(self.now);
         self.surfaces.reqs.retire(ReqKind::Bindings);
         let req = self.surfaces.reqs.issue(ReqKind::Bindings);
         fx.push(Effect::Net(NetCmd::BindingsList { worktree, req }));

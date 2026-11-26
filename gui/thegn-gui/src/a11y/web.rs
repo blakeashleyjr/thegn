@@ -85,10 +85,7 @@ impl WebA11y {
                     event.prevent_default();
                 }
             });
-            canvas.add_event_listener_with_callback(
-                "keydown",
-                keydown.as_ref().unchecked_ref(),
-            )?;
+            canvas.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref())?;
             persistent_listeners.push(keydown);
         }
         Ok(Self {

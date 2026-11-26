@@ -15,9 +15,13 @@ use crate::ui::zone::{BuildCx, Placement, Zone};
 pub struct PaneOverlay;
 
 impl Zone for PaneOverlay {
-    fn list(&self) -> ListId { ListId::Zone(24) }
+    fn list(&self) -> ListId {
+        ListId::Zone(24)
+    }
 
-    fn name(&self) -> &'static str { "pane search" }
+    fn name(&self) -> &'static str {
+        "pane search"
+    }
 
     fn placement(&mut self, cx: &BuildCx<'_>) -> Option<Placement> {
         let state = cx.app.search()?;
@@ -31,7 +35,9 @@ impl Zone for PaneOverlay {
 
     fn inputs(&mut self, cx: &BuildCx<'_>, h: &mut InputHasher) {
         let Some(state) = cx.app.search() else { return };
-        let Some(pane) = cx.layout.panes.iter().find(|pane| pane.id == state.pane) else { return };
+        let Some(pane) = cx.layout.panes.iter().find(|pane| pane.id == state.pane) else {
+            return;
+        };
         h.rect(search::search_box(pane.content, cx.layout.scale))
             .put(&state.input.text())
             .put(&state.input.caret())
@@ -42,7 +48,9 @@ impl Zone for PaneOverlay {
 
     fn build(&mut self, p: &mut Painter<'_>, cx: &BuildCx<'_>) {
         let Some(state) = cx.app.search() else { return };
-        let Some(pane) = cx.layout.panes.iter().find(|pane| pane.id == state.pane) else { return };
+        let Some(pane) = cx.layout.panes.iter().find(|pane| pane.id == state.pane) else {
+            return;
+        };
         let r = search::search_box(pane.content, cx.layout.scale);
         let roles = p.roles();
         p.shadow(r, radius::MD, Elevation::E2);
@@ -53,7 +61,17 @@ impl Zone for PaneOverlay {
         p.text_input(r, &state.input, "Search this pane…", true);
         if !state.label().is_empty() {
             let label = p.style(Type::Label);
-            p.text_right(&state.label(), &label, r.x + r.w - p.sp(space::SM), r.y, r.h, state.error.as_ref().map_or(roles.text_2, |_| roles.error.fg));
+            p.text_right(
+                &state.label(),
+                &label,
+                r.x + r.w - p.sp(space::SM),
+                r.y,
+                r.h,
+                state
+                    .error
+                    .as_ref()
+                    .map_or(roles.text_2, |_| roles.error.fg),
+            );
         }
     }
 }

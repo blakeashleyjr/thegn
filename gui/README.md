@@ -5,10 +5,10 @@ A separate cargo workspace (excluded from the root one, with its own
 TUI's build or `just ci`. Spec: `openspec/changes/add-native-client/design.md`,
 "The UI layer" and "Performance contract".
 
-| crate | what |
-|---|---|
+| crate       | what                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `thegn-gfx` | renderer library: device/surface/offscreen setup, glyph atlas (grows, then evicts), four WGSL pipelines (free + 16-byte cell instances), retained `Scene`, `TextSystem` (cosmic-text), terminal `GridRenderer` (procedural box drawing, attributes, highlights, row ring), animation clock, frame pacing policy, frame-stats recorder, optional software renderer. No windowing dependency. |
-| `thegn-gui` | the app. A **library** (platform-neutral state machine, layout, hit-testing, actions, sidebar model, view, network drivers) plus two thin shells over one winit `ApplicationHandler`: the desktop binary (`src/main.rs`) and the browser entry (`src/web.rs`, wasm32). |
+| `thegn-gui` | the app. A **library** (platform-neutral state machine, layout, hit-testing, actions, sidebar model, view, network drivers) plus two thin shells over one winit `ApplicationHandler`: the desktop binary (`src/main.rs`) and the browser entry (`src/web.rs`, wasm32).                                                                                                                      |
 
 `gui/Cargo.toml` mirrors the root's `[patch.crates-io] alacritty_terminal`
 (the vendored 0.26.0 with its PTY modules feature-gated) — a root `[patch]`
@@ -200,7 +200,7 @@ gesture; a refusal shows in the status bar).
 A definite refusal (the daemon's `unauthorized` error code for a revoked,
 expired or unknown token) discards the stored token and asks for a new pairing
 link. A token redeemed under `[serve] require_approval` also gets a 401 until an
-operator runs `thegn pair approve`; that is *not* a refusal: the token is kept
+operator runs `thegn pair approve`; that is _not_ a refusal: the token is kept
 (with a `thegn.pending:<origin>` marker so a reload keeps waiting), the masthead
 shows "awaiting approval", and the page retries with jittered backoff until it
 works. Today's daemon answers `unauthorized` for both cases, so the client
@@ -219,12 +219,12 @@ that origin the remembered default, and from then on types the user's
 keystrokes into whatever it serves. So the code is **not** sent until the
 decision `thegn_client::platform::decide_pairing` says it may be:
 
-| link names | page served from | result |
-| --- | --- | --- |
-| the remembered origin | anywhere | pair |
-| the page's own origin (or none) | — | pair |
-| a loopback daemon | a loopback page | pair |
-| anything else (a new remote, loopback from a hosted page, a downgrade) | — | **confirm** |
+| link names                                                             | page served from | result      |
+| ---------------------------------------------------------------------- | ---------------- | ----------- |
+| the remembered origin                                                  | anywhere         | pair        |
+| the page's own origin (or none)                                        | —                | pair        |
+| a loopback daemon                                                      | a loopback page  | pair        |
+| anything else (a new remote, loopback from a hosted page, a downgrade) | —                | **confirm** |
 
 The confirmation is a modal drawn by the app core (`app/pair.rs`): the full
 origin is wrapped, never truncated, with warnings for plaintext `http`, an
@@ -241,7 +241,7 @@ The origin being talked to is always shown in the masthead.
 - **Token storage.** The token is a long-lived bearer credential. By default
   it lives in tab-scoped `sessionStorage`. Add `#remember=local` to the pairing
   link to opt into persistent `localStorage`, which every script on the same
-  *origin* can read.
+  _origin_ can read.
   Serve the web app from an origin of its own: a loopback demo on
   `http://127.0.0.1:8090` shares that origin with whatever dev server later
   reuses the port, and that server can read the token and drive your
@@ -250,7 +250,7 @@ The origin being talked to is always shown in the masthead.
   page's origin while the tab is open can still read it.
 - **Saved layout (browser).** The tabs, splits and which panes you type into
   are kept in `localStorage` under `thegn.layout.v1:<hash of the daemon's
-  origin>` (a different daemon has a different key; the token is never part of
+origin>` (a different daemon has a different key; the token is never part of
   it), capped at 256 KiB. It holds no terminal content. It is applied only
   after the daemon has greeted AND sent its first live sessions roster, panes
   whose sessions are gone are dropped (their split collapses, one notice says
@@ -336,46 +336,46 @@ bindings grouped by context for the palette / a future F1 overlay.
 
 **Who gets the key.** The focused thing decides.
 
-- *Interactive pane* — the program owns the keyboard. Only **reserved** chords
+- _Interactive pane_ — the program owns the keyboard. Only **reserved** chords
   reach the app: the Ctrl+Shift family (no terminal sends them), the leader and
   its sequences, Cmd chords (macOS; Cmd is never sent to a program), Ctrl+Tab,
   Ctrl+PageUp/Down, Shift+PageUp/Down, Shift+Insert. Alt+letter/digit/arrows,
   F-keys, Ctrl+K and Ctrl+-/=/0 **go to the program** (readline's Alt+B/W,
   tmux, htop's F1…) unless `Keymap::app_first` is set. A binding the user sets
   themselves is reserved. Bare-key user sequences (`g g`) never apply here.
-- *Sidebar, observer pane, palette* — no program is typing, so every binding
+- _Sidebar, observer pane, palette_ — no program is typing, so every binding
   for that context applies (Alt chords, F1, Ctrl+K, j/k in the sidebar…).
-- *Leader* (default **Ctrl+Shift+Space**): a prefix that makes every action
+- _Leader_ (default **Ctrl+Shift+Space**): a prefix that makes every action
   reachable from an interactive pane, including in browsers that swallow
   Ctrl+Shift chords. A sequence is abandoned after 1.5 s or on any key that
   does not continue it; the timer exists only while one is pending.
-- *Key lock* (`toggle-key-lock`, Ctrl+Shift+K or `leader z`): in an interactive
+- _Key lock_ (`toggle-key-lock`, Ctrl+Shift+K or `leader z`): in an interactive
   pane every key but the lock chord goes to the program.
 
-| keys | action |
-|---|---|
-| Ctrl+Shift+P · Ctrl+K · F1 · Alt+P · leader p | command palette (fuzzy; Enter runs, Esc closes) |
-| Ctrl+Shift+N / T · Alt+N · leader n | new shell in the selected worktree (new tab) |
-| Ctrl+Shift+E · Alt+\\ · leader e / Ctrl+Shift+O · Alt+- · leader o | split right / split down |
-| Ctrl+Shift+W · Alt+W · leader w · leader x (tab) | close pane (detach) / close tab |
-| Ctrl+Shift+B · Alt+B · leader b / Ctrl+Shift+G · Alt+G · leader g | toggle sidebar / right panel |
-| Alt+1 … Alt+9 · leader 1 … 9 | switch to tab n |
-| Ctrl+Shift+F · leader f | focus sidebar (↑↓/j k move, Enter attaches or folds, ←/→ fold, n or + new shell, Esc/Tab back) |
-| Ctrl+Tab · Ctrl+PageDown · leader ] / Ctrl+Shift+Tab · Ctrl+PageUp · leader [ | next / previous tab |
-| Alt+←↑→↓ · leader h j k l / arrows | focus pane in that direction |
-| Ctrl+Shift+I · Alt+I · leader i | toggle observer ↔ interactive |
-| Ctrl+Shift+L · F2 · leader u | cycle latency mode |
-| Ctrl+Shift+R · leader r | refresh lists |
-| Ctrl+Shift+Q · leader q | quit |
-| leader t | next theme |
-| leader < / leader > | narrow / widen the sidebar |
-| Shift+PageUp/PageDown · wheel / touchpad | local scrollback (see the wheel rules below) |
-| Ctrl+Shift+V · Shift+Insert · Cmd+V · leader v | paste (bracketed when the program asked; interactive panes only) |
-| Ctrl+Shift+C · Cmd+C · leader c | copy the selection (`gui-copy-selection`); never reaches the program as ^C |
-| Ctrl+Shift+S · Ctrl+Alt+/ · Cmd+F · leader / | search the pane (`search-pane`): Enter / Shift+Enter next / previous, Esc closes and restores the scroll position |
-| Ctrl+Shift+Home / End | scroll to the oldest line / the live tail |
-| Ctrl+Shift+= / - / 0 · Ctrl+= / - / 0 (observer, sidebar) · leader = / _ / 0 | terminal font zoom in / out / reset |
-| Esc (in an observer pane) | focus sidebar |
+| keys                                                                          | action                                                                                                            |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Ctrl+Shift+P · Ctrl+K · F1 · Alt+P · leader p                                 | command palette (fuzzy; Enter runs, Esc closes)                                                                   |
+| Ctrl+Shift+N / T · Alt+N · leader n                                           | new shell in the selected worktree (new tab)                                                                      |
+| Ctrl+Shift+E · Alt+\\ · leader e / Ctrl+Shift+O · Alt+- · leader o            | split right / split down                                                                                          |
+| Ctrl+Shift+W · Alt+W · leader w · leader x (tab)                              | close pane (detach) / close tab                                                                                   |
+| Ctrl+Shift+B · Alt+B · leader b / Ctrl+Shift+G · Alt+G · leader g             | toggle sidebar / right panel                                                                                      |
+| Alt+1 … Alt+9 · leader 1 … 9                                                  | switch to tab n                                                                                                   |
+| Ctrl+Shift+F · leader f                                                       | focus sidebar (↑↓/j k move, Enter attaches or folds, ←/→ fold, n or + new shell, Esc/Tab back)                    |
+| Ctrl+Tab · Ctrl+PageDown · leader ] / Ctrl+Shift+Tab · Ctrl+PageUp · leader [ | next / previous tab                                                                                               |
+| Alt+←↑→↓ · leader h j k l / arrows                                            | focus pane in that direction                                                                                      |
+| Ctrl+Shift+I · Alt+I · leader i                                               | toggle observer ↔ interactive                                                                                     |
+| Ctrl+Shift+L · F2 · leader u                                                  | cycle latency mode                                                                                                |
+| Ctrl+Shift+R · leader r                                                       | refresh lists                                                                                                     |
+| Ctrl+Shift+Q · leader q                                                       | quit                                                                                                              |
+| leader t                                                                      | next theme                                                                                                        |
+| leader < / leader >                                                           | narrow / widen the sidebar                                                                                        |
+| Shift+PageUp/PageDown · wheel / touchpad                                      | local scrollback (see the wheel rules below)                                                                      |
+| Ctrl+Shift+V · Shift+Insert · Cmd+V · leader v                                | paste (bracketed when the program asked; interactive panes only)                                                  |
+| Ctrl+Shift+C · Cmd+C · leader c                                               | copy the selection (`gui-copy-selection`); never reaches the program as ^C                                        |
+| Ctrl+Shift+S · Ctrl+Alt+/ · Cmd+F · leader /                                  | search the pane (`search-pane`): Enter / Shift+Enter next / previous, Esc closes and restores the scroll position |
+| Ctrl+Shift+Home / End                                                         | scroll to the oldest line / the live tail                                                                         |
+| Ctrl+Shift+= / - / 0 · Ctrl+= / - / 0 (observer, sidebar) · leader = / \_ / 0 | terminal font zoom in / out / reset                                                                               |
+| Esc (in an observer pane)                                                     | focus sidebar                                                                                                     |
 
 **Terminal features** (`src/term_grid.rs`, `src/app/{selection,search,links,scroll,blink}.rs`).
 The grid is painted from the pane's published snapshot with every attribute
@@ -399,7 +399,7 @@ shown (`app::links::vet_url` is the one gate; the shell re-checks).
 **Typing.** Keys reach a program through `thegn_term::input::encode_key_event`
 with the emulator's modes (application cursor and keypad, modifyOtherKeys /
 CSI-u, kitty flags when the program pushed them). The platform edge
-(`src/keys.rs`) resolves layout quirks *before* the app sees a key:
+(`src/keys.rs`) resolves layout quirks _before_ the app sees a key:
 **AltGr is not Alt** — `AltGr+ß` types `\`, `AltGr+q` types `@`, `AltGr+a` on a
 Polish layout types `ą`; AltGraph held, or Ctrl+Alt (Windows' AltGr
 convention) with committed text, delivers that text with no modifiers, never an
@@ -596,7 +596,7 @@ a pane inside the native panes.
 
 - **Enter:** palette ("TUI mode: full-window thegn terminal UI"; also one
   "share thegn session" entry per other live `thegn` session), `thegn-gui
-  --tui`, or `#tui` / `?tui` on the browser page (entered once the daemon
+--tui`, or `#tui` / `?tui` on the browser page (entered once the daemon
   greets). Action ids: `gui-tui-enter`, `gui-tui-leave` (bindable).
 - **Everything goes to the TUI**, the keymap included, with one exception: the
   leader chord (default Ctrl+Shift+Space) returns to the native UI. Keys are
@@ -678,7 +678,7 @@ only through the palette, battery detection,
 re-fetched on feed hints).
 
 **Key chords on the web.** winit's web backend delivers a chord's
-`KeyboardInput` *before* the `ModifiersChanged` carrying its flags (and
+`KeyboardInput` _before_ the `ModifiersChanged` carrying its flags (and
 automation may send no Control/Shift keydown). `keys::ChordGate` holds each key
 press until its modifiers are known (the next `ModifiersChanged`, the next
 event, or the end of the batch) and unions in modifier keys seen held. The
@@ -743,15 +743,16 @@ canvas calls `preventDefault` on key events.
   redraw immediately.
 - **Present-mode policy** (from `surface.get_capabilities()`):
 
-  | `LatencyMode` | order tried | tears? | frame latency |
-  |---|---|---|---|
-  | `Balanced` (default) | Fifo | never | 1 |
-  | `LowLatency` | Mailbox, FifoRelaxed, Fifo | only if it falls back to FifoRelaxed and a frame is late | 1 |
-  | `PowerSaver` | Fifo (output capped at 30 Hz) | never | 2 |
+  | `LatencyMode`        | order tried                   | tears?                                                   | frame latency |
+  | -------------------- | ----------------------------- | -------------------------------------------------------- | ------------- |
+  | `Balanced` (default) | Fifo                          | never                                                    | 1             |
+  | `LowLatency`         | Mailbox, FifoRelaxed, Fifo    | only if it falls back to FifoRelaxed and a frame is late | 1             |
+  | `PowerSaver`         | Fifo (output capped at 30 Hz) | never                                                    | 2             |
 
   Immediate (tearing) is never chosen. `Balanced` deliberately avoids
   FifoRelaxed (adaptive vsync): it presents a late frame immediately, which
   tears. We only render on damage, so Mailbox never spins.
+
 - **Input echo is immediate.** The shell calls `FramePacer::note_input(now)`
   on every key press; pane output arriving within `ECHO_WINDOW` (50 ms) is the
   echo of what was typed, so `decide` returns `Pace::Now` for it instead of
@@ -772,7 +773,7 @@ Per-platform seams (TODO, not implemented in this cut):
   before every present here) lets it throttle `RedrawRequested` to the
   compositor's frame callback, which already gives per-output, VRR-aware
   pacing; the deadline logic stays as the coalescing floor.
-- **Web.** `requestAnimationFrame` *is* the frame clock: map `Pace::Now` and
+- **Web.** `requestAnimationFrame` _is_ the frame clock: map `Pace::Now` and
   `Pace::At` onto one rAF request; never run a free `setTimeout` loop.
 - **Android.** `Choreographer` vsync callbacks plus
   `ANativeWindow_setFrameRate` / `Surface.setFrameRate` hints from the pacer;
@@ -790,7 +791,7 @@ everything between); atlas pixels go up as at most one `write_texture` per
 page per frame, straight from a CPU mirror; the upload plan, draw order and
 row scratch are reused, so a warm frame allocates nothing on the hot path.
 
-**Two instance families.** Chrome and proportional UI text use 64-byte *free*
+**Two instance families.** Chrome and proportional UI text use 64-byte _free_
 instances at float positions. The terminal grid uses **16-byte cell
 instances** decoded in the shaders: a cell quad is `(col, row slot, span,
 dx/dy, w/h, style, colour)`, a cell glyph is `(col, row slot, bearing,
@@ -801,18 +802,18 @@ uniform (48 bytes, one dynamic-offset write).
 **What that buys** (pinned by `tests/work_shape.rs`, no GPU needed; 200×60
 pane, real text):
 
-| event | uploaded |
-|---|---|
-| first frame, 12,000 glyphs | 150–300 KB (was ~3 MB of fixed 64-byte slots) |
-| nothing changed | 0 bytes, 0 uniform writes |
-| scroll one line | ~1 row (≤ 3.7 KB) + one 48-byte uniform |
-| six panes each get one line | ≤ 6 rows, < 25 KB, six uniforms (was ~18.5 MB) |
-| drag a splitter / move a pane | 0 instance bytes, one uniform |
-| edit one row | ≤ 1 row |
-| cursor jump row 10 → 50 | 2 rows in 2 separate writes |
-| fade or slide a list | one uniform, no instances |
+| event                         | uploaded                                       |
+| ----------------------------- | ---------------------------------------------- |
+| first frame, 12,000 glyphs    | 150–300 KB (was ~3 MB of fixed 64-byte slots)  |
+| nothing changed               | 0 bytes, 0 uniform writes                      |
+| scroll one line               | ~1 row (≤ 3.7 KB) + one 48-byte uniform        |
+| six panes each get one line   | ≤ 6 rows, < 25 KB, six uniforms (was ~18.5 MB) |
+| drag a splitter / move a pane | 0 instance bytes, one uniform                  |
+| edit one row                  | ≤ 1 row                                        |
+| cursor jump row 10 → 50       | 2 rows in 2 separate writes                    |
+| fade or slide a list          | one uniform, no instances                      |
 
-**The row ring.** Instances carry a physical row *slot*; the screen row is
+**The row ring.** Instances carry a physical row _slot_; the screen row is
 `(slot + rows − row_offset) % rows`. Scrolling N lines is
 `row_offset += N` and rewriting the N slots that wrapped to the bottom; rows
 that merely moved are untouched. `GridRenderer` keeps a 64-bit content hash
@@ -876,7 +877,7 @@ run means pixels were drawn.
   inverse), beam, underline, and a **hollow** block when the pane is
   unfocused (`GridRenderer::set_focused`).
 - **Selection and search.** `GridRenderer::set_highlights(kind, ranges,
-  style)` fills a separate quad layer between backgrounds and text; changing
+style)` fills a separate quad layer between backgrounds and text; changing
   it never touches the glyph buffer, except rows whose style sets a text
   colour (inverse text), which rebuild only those rows.
   `selection_ranges` turns two cells into linear or block ranges.

@@ -234,7 +234,14 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
     );
     assert_eq!(
         marked(|spec| spec.user_level),
-        ["config", "weather", "usage", "notifications", "calendar", "shares"]
+        [
+            "config",
+            "weather",
+            "usage",
+            "notifications",
+            "calendar",
+            "shares"
+        ]
     );
 }
 
@@ -349,7 +356,8 @@ impl thegn_svc::git::GitBackend for RecordingGit {
         include_submodules: bool,
     ) -> thegn_svc::git::GlyphReads {
         self.note("glyph_reads", loc);
-        self.inner.glyph_reads_with_submodules(loc, include_submodules)
+        self.inner
+            .glyph_reads_with_submodules(loc, include_submodules)
     }
     fn worktrees(
         &self,
@@ -418,13 +426,24 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     );
     let db = Db::open_memory().expect("in-memory db");
     let paths: Vec<String> = (0..3)
-        .map(|n| state.root().join(format!("repo/wt{n}")).to_string_lossy().into_owned())
+        .map(|n| {
+            state
+                .root()
+                .join(format!("repo/wt{n}"))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     let repo = state.root().join("repo").to_string_lossy().into_owned();
     for path in &paths {
         std::fs::create_dir_all(std::path::Path::new(path).join(".git/refs/heads")).unwrap();
-        std::fs::write(std::path::Path::new(path).join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        db.put_worktree("tab", &repo, path, "main", None, None).unwrap();
+        std::fs::write(
+            std::path::Path::new(path).join(".git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        db.put_worktree("tab", &repo, path, "main", None, None)
+            .unwrap();
     }
     let svc = super::DaemonService::new_in_process(InProcessSeed {
         config: Arc::new(Config::default()),
@@ -438,7 +457,8 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
         worktree: super::worktree_id(&paths[0]),
         section: PanelSection::Git,
     };
-    sub.control.subscribe(&[TopicId::Sidebar, TopicId::Worktrees]);
+    sub.control
+        .subscribe(&[TopicId::Sidebar, TopicId::Worktrees]);
     recv_frames(&mut sub, 2).await; // sidebar + worktrees
     sub.control.subscribe(std::slice::from_ref(&wt0));
     recv_frames(&mut sub, 1).await;
@@ -538,11 +558,17 @@ async fn the_git_watcher_follows_the_sidebar_subscription() {
     let sub = hub.connect();
     sub.control.subscribe(&[TopicId::Sessions]);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!hub.git_watch_running(), "a topic that shows no git facts needs no watcher");
+    assert!(
+        !hub.git_watch_running(),
+        "a topic that shows no git facts needs no watcher"
+    );
     sub.control.subscribe(&[TopicId::Sidebar]);
     assert!(hub.git_watch_running(), "the sidebar needs one");
     sub.control.unsubscribe(&[TopicId::Sidebar]);
-    assert!(!hub.git_watch_running(), "the last unsubscribe tears it down");
+    assert!(
+        !hub.git_watch_running(),
+        "the last unsubscribe tears it down"
+    );
 }
 
 /// A GUI whole-panel subscription includes the Git section. The watcher stays
@@ -563,13 +589,22 @@ async fn the_whole_panel_route_keeps_the_watcher_until_its_last_git_subscriber_l
     sidebar.control.subscribe(&[TopicId::Sidebar]);
     panel.control.subscribe(&[TopicId::Panel(a.clone())]);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(hub.git_watch_running(), "sidebar and whole-panel route are interested");
+    assert!(
+        hub.git_watch_running(),
+        "sidebar and whole-panel route are interested"
+    );
 
     sidebar.control.unsubscribe(&[TopicId::Sidebar]);
-    assert!(hub.git_watch_running(), "the whole-panel Git section still needs the watcher");
+    assert!(
+        hub.git_watch_running(),
+        "the whole-panel Git section still needs the watcher"
+    );
 
     panel.control.unsubscribe(&[TopicId::Panel(a)]);
-    assert!(!hub.git_watch_running(), "the final Git subscriber stops the watcher");
+    assert!(
+        !hub.git_watch_running(),
+        "the final Git subscriber stops the watcher"
+    );
 }
 
 /// A git-state file change rebuilds the sidebar and forgets exactly that
@@ -601,17 +636,31 @@ async fn a_head_change_rebuilds_the_sidebar_and_forgets_only_that_worktrees_fact
     );
     assert_eq!(hub.glyph_facts(&a), Some((1, 0, 0)));
 
-    std::fs::write(std::path::Path::new(&a).join(".git/HEAD"), "ref: refs/heads/x\n").unwrap();
+    std::fs::write(
+        std::path::Path::new(&a).join(".git/HEAD"),
+        "ref: refs/heads/x\n",
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while builder.builds.load(Ordering::SeqCst) == idle_builds && std::time::Instant::now() < deadline {
+    while builder.builds.load(Ordering::SeqCst) == idle_builds
+        && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
         builder.builds.load(Ordering::SeqCst) > idle_builds,
         "the HEAD change rebuilt the sidebar"
     );
-    assert_eq!(hub.glyph_facts(&a), None, "the affected worktree's facts were dropped");
-    assert_eq!(hub.glyph_facts(&b), Some((2, 0, 0)), "the other worktree's were kept");
+    assert_eq!(
+        hub.glyph_facts(&a),
+        None,
+        "the affected worktree's facts were dropped"
+    );
+    assert_eq!(
+        hub.glyph_facts(&b),
+        Some((2, 0, 0)),
+        "the other worktree's were kept"
+    );
     sub.control.unsubscribe(&[TopicId::Sidebar]);
     assert!(!hub.git_watch_running());
 }

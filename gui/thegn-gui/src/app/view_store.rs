@@ -152,7 +152,8 @@ impl ViewStore {
         // the last good copy, until a readable body replaces it.
         if let Some(held) = self.entries.get_mut(&topic) {
             held.stale = Some(true);
-            held.stale_since_ms.get_or_insert(stale_since_ms.unwrap_or(0));
+            held.stale_since_ms
+                .get_or_insert(stale_since_ms.unwrap_or(0));
         }
         Applied::Unreadable
     }
@@ -294,11 +295,17 @@ impl ViewStore {
     }
 
     pub fn pipeline(&self) -> Option<&thegn_proto::view::PipelineView> {
-        match &self.entries.get(&Topic::Pipeline)?.body { ViewBody::Pipeline(v) => Some(v), _ => None }
+        match &self.entries.get(&Topic::Pipeline)?.body {
+            ViewBody::Pipeline(v) => Some(v),
+            _ => None,
+        }
     }
 
     pub fn shares(&self) -> Option<&thegn_proto::view::SharesView> {
-        match &self.entries.get(&Topic::Shares)?.body { ViewBody::Shares(v) => Some(v), _ => None }
+        match &self.entries.get(&Topic::Shares)?.body {
+            ViewBody::Shares(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// Daemon notifications, once received.
@@ -528,25 +535,61 @@ mod tests {
     #[test]
     fn a_reconnect_onto_a_new_epoch_replaces_the_stale_bodies_one_topic_at_a_time() {
         let mut s = ViewStore::new();
-        s.apply_with_staleness(Topic::Sessions, 1, 40, Some(false), None, sessions(&["old"]));
-        s.apply_with_staleness(Topic::Worktrees, 1, 7, Some(false), None, ViewBody::Worktrees(Vec::new()));
-        assert_eq!(s.mark_all_stale(5_000), 2, "the gap: everything held is unconfirmed");
+        s.apply_with_staleness(
+            Topic::Sessions,
+            1,
+            40,
+            Some(false),
+            None,
+            sessions(&["old"]),
+        );
+        s.apply_with_staleness(
+            Topic::Worktrees,
+            1,
+            7,
+            Some(false),
+            None,
+            ViewBody::Worktrees(Vec::new()),
+        );
+        assert_eq!(
+            s.mark_all_stale(5_000),
+            2,
+            "the gap: everything held is unconfirmed"
+        );
         assert_eq!(s.stale(&Topic::Sessions), Some(true));
         assert_eq!(ids(&s), ["old"], "still shown, as the best thing known");
 
         // The new daemon first sends a persisted copy of the roster (stale),
         // at revision 1 of its own epoch: it still wins over epoch 1's 40.
         assert_eq!(
-            s.apply_with_staleness(Topic::Sessions, 2, 1, Some(true), Some(4_000), sessions(&["persisted"])),
+            s.apply_with_staleness(
+                Topic::Sessions,
+                2,
+                1,
+                Some(true),
+                Some(4_000),
+                sessions(&["persisted"])
+            ),
             Applied::Updated
         );
         assert_eq!(ids(&s), ["persisted"]);
-        assert_eq!(s.stale(&Topic::Sessions), Some(true), "a persisted copy is not live");
+        assert_eq!(
+            s.stale(&Topic::Sessions),
+            Some(true),
+            "a persisted copy is not live"
+        );
         assert_eq!(s.stale_since_ms(&Topic::Sessions), Some(4_000));
 
         // Then the live body: it lifts the mark.
         assert_eq!(
-            s.apply_with_staleness(Topic::Sessions, 2, 2, Some(false), None, sessions(&["live"])),
+            s.apply_with_staleness(
+                Topic::Sessions,
+                2,
+                2,
+                Some(false),
+                None,
+                sessions(&["live"])
+            ),
             Applied::Updated
         );
         assert_eq!(ids(&s), ["live"]);
@@ -555,7 +598,14 @@ mod tests {
 
         // A frame of the old connection arriving late changes nothing.
         assert_eq!(
-            s.apply_with_staleness(Topic::Sessions, 1, 41, Some(false), None, sessions(&["ghost"])),
+            s.apply_with_staleness(
+                Topic::Sessions,
+                1,
+                41,
+                Some(false),
+                None,
+                sessions(&["ghost"])
+            ),
             Applied::Stale
         );
         assert_eq!(ids(&s), ["live"]);
@@ -706,7 +756,11 @@ mod tests {
         );
         assert!(s.unreadable(&Topic::Sessions));
         assert_eq!(ids(&s), ["a"], "the last readable body is still held");
-        assert_eq!(s.stale(&Topic::Sessions), Some(true), "and drawn by the stale rules");
+        assert_eq!(
+            s.stale(&Topic::Sessions),
+            Some(true),
+            "and drawn by the stale rules"
+        );
         assert_eq!(s.stale_since_ms(&Topic::Sessions), Some(7));
         // The same stamp again changes nothing (a retry that gets the same body).
         assert_eq!(
@@ -714,10 +768,16 @@ mod tests {
             Applied::Stale
         );
         // An older readable body does not hide the marker.
-        assert_eq!(s.apply(Topic::Sessions, 1, 1, sessions(&["old"])), Applied::Stale);
+        assert_eq!(
+            s.apply(Topic::Sessions, 1, 1, sessions(&["old"])),
+            Applied::Stale
+        );
         assert!(s.unreadable(&Topic::Sessions));
         // A newer readable body clears it.
-        assert_eq!(s.apply(Topic::Sessions, 1, 3, sessions(&["b"])), Applied::Updated);
+        assert_eq!(
+            s.apply(Topic::Sessions, 1, 3, sessions(&["b"])),
+            Applied::Updated
+        );
         assert!(!s.unreadable(&Topic::Sessions));
         assert_eq!(ids(&s), ["b"]);
     }
@@ -732,7 +792,10 @@ mod tests {
         assert!(s.unreadable(&Topic::Pipeline));
         assert!(s.pipeline().is_none());
         assert_eq!(s.unreadable_topics().count(), 1);
-        assert!(s.remove(&Topic::Pipeline), "ending the topic forgets the marker");
+        assert!(
+            s.remove(&Topic::Pipeline),
+            "ending the topic forgets the marker"
+        );
         assert!(!s.unreadable(&Topic::Pipeline));
     }
 }

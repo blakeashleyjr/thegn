@@ -311,7 +311,8 @@ pub fn compute_with_pins(
     } else {
         0.0
     };
-    let pin_strip = (strip_h > 0.0).then(|| Rect::new(center_all.x, center_all.y, center_all.w, strip_h));
+    let pin_strip =
+        (strip_h > 0.0).then(|| Rect::new(center_all.x, center_all.y, center_all.w, strip_h));
     let center = Rect::new(
         center_all.x,
         center_all.y + strip_h,
@@ -373,10 +374,19 @@ pub fn compute_with_pins(
         let count = pinned.len().max(1) as f32;
         let gap = snap(space::XS * s);
         let widths = (strip.w - gap * (count - 1.0)).max(0.0) / count;
-        pinned.iter().enumerate().map(|(i, id)| {
-            let outer = Rect::new(strip.x + i as f32 * (widths + gap), strip.y, widths, strip.h);
-            pane_geom(*id, outer, snap(PANE_HEADER_H * s), snap(PANE_PAD * s), s)
-        }).collect()
+        pinned
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let outer = Rect::new(
+                    strip.x + i as f32 * (widths + gap),
+                    strip.y,
+                    widths,
+                    strip.h,
+                );
+                pane_geom(*id, outer, snap(PANE_HEADER_H * s), snap(PANE_PAD * s), s)
+            })
+            .collect()
     });
     Layout {
         scale: s,
@@ -748,37 +758,70 @@ pub fn drag_splitter(tree: &mut CenterTree, sp: &Splitter, pos: f32) -> bool {
 /// `sp` cannot be applied directly to the authoritative tree. Resolve the
 /// visible split back to the source split and resize the two surviving source
 /// branches that form the displayed pair.
-pub fn drag_projected_splitter(tree: &mut CenterTree, pinned: &[PaneId], sp: &Splitter, pos: f32) -> bool {
+pub fn drag_projected_splitter(
+    tree: &mut CenterTree,
+    pinned: &[PaneId],
+    sp: &Splitter,
+    pos: f32,
+) -> bool {
     let mut visible = tree.clone();
-    for pane in pinned { visible.remove(*pane); }
-    let Some(wanted) = split_at_path(&visible, &sp.path) else { return false; };
-    let Some(source_path) = find_projected_split(tree, pinned, wanted) else { return false; };
-    let Some(source) = split_mut_at_path(tree, &source_path) else { return false; };
-    let CenterTree::Split { children, .. } = source else { return false; };
+    for pane in pinned {
+        visible.remove(*pane);
+    }
+    let Some(wanted) = split_at_path(&visible, &sp.path) else {
+        return false;
+    };
+    let Some(source_path) = find_projected_split(tree, pinned, wanted) else {
+        return false;
+    };
+    let Some(source) = split_mut_at_path(tree, &source_path) else {
+        return false;
+    };
+    let CenterTree::Split { children, .. } = source else {
+        return false;
+    };
     let Some(left_ids) = split_at_path(&visible, &sp.path).and_then(|node| match node {
         CenterTree::Split { children, .. } => children.get(sp.index).map(|b| b.child.pane_ids()),
         _ => None,
-    }) else { return false; };
+    }) else {
+        return false;
+    };
     let Some(right_ids) = split_at_path(&visible, &sp.path).and_then(|node| match node {
-        CenterTree::Split { children, .. } => children.get(sp.index + 1).map(|b| b.child.pane_ids()),
+        CenterTree::Split { children, .. } => {
+            children.get(sp.index + 1).map(|b| b.child.pane_ids())
+        }
         _ => None,
-    }) else { return false; };
+    }) else {
+        return false;
+    };
     let branch_ids = |branch: &Branch| {
         let mut projected = branch.child.clone();
-        for pane in pinned { projected.remove(*pane); }
+        for pane in pinned {
+            projected.remove(*pane);
+        }
         projected.pane_ids()
     };
-    let left = children.iter().position(|branch| branch_ids(branch) == left_ids);
-    let right = children.iter().position(|branch| branch_ids(branch) == right_ids);
-    let (Some(left), Some(right)) = (left, right) else { return false; };
-    if left == right { return false; }
+    let left = children
+        .iter()
+        .position(|branch| branch_ids(branch) == left_ids);
+    let right = children
+        .iter()
+        .position(|branch| branch_ids(branch) == right_ids);
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    if left == right {
+        return false;
+    }
 
     let len = (sp.span.1 - sp.span.0).max(1.0);
     let f = ((pos - sp.span.0) / len).clamp(0.1, 0.9);
     let pair = children[left].weight.max(0.0) + children[right].weight.max(0.0);
     let pair = if pair <= 0.0 { 2.0 } else { pair };
     let (a, b) = (pair * f, pair * (1.0 - f));
-    if (children[left].weight - a).abs() < 1e-4 { return false; }
+    if (children[left].weight - a).abs() < 1e-4 {
+        return false;
+    }
     children[left].weight = a;
     children[right].weight = b;
     true
@@ -806,18 +849,33 @@ fn split_mut_at_path<'a>(tree: &'a mut CenterTree, path: &[usize]) -> Option<&'a
     Some(node)
 }
 
-fn find_projected_split(tree: &CenterTree, pinned: &[PaneId], wanted: &CenterTree) -> Option<Vec<usize>> {
-    fn walk(node: &CenterTree, pinned: &[PaneId], wanted: &CenterTree, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+fn find_projected_split(
+    tree: &CenterTree,
+    pinned: &[PaneId],
+    wanted: &CenterTree,
+) -> Option<Vec<usize>> {
+    fn walk(
+        node: &CenterTree,
+        pinned: &[PaneId],
+        wanted: &CenterTree,
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
         let mut projected = node.clone();
-        for pane in pinned { projected.remove(*pane); }
+        for pane in pinned {
+            projected.remove(*pane);
+        }
         if let CenterTree::Split { children, .. } = node {
             for (i, branch) in children.iter().enumerate() {
                 path.push(i);
-                if let Some(found) = walk(&branch.child, pinned, wanted, path) { return Some(found); }
+                if let Some(found) = walk(&branch.child, pinned, wanted, path) {
+                    return Some(found);
+                }
                 path.pop();
             }
         }
-        if &projected == wanted { return Some(path.clone()); }
+        if &projected == wanted {
+            return Some(path.clone());
+        }
         None
     }
     walk(tree, pinned, wanted, &mut Vec::new())
@@ -1229,51 +1287,132 @@ mod tests {
 
     #[test]
     fn projected_splitter_skips_a_pinned_leading_branch_and_preserves_it_on_unpin() {
-        let mut tree = CenterTree::Split { dir: Dir::Row, children: vec![
-            Branch { weight: 1.0, child: CenterTree::single(1) },
-            Branch { weight: 1.0, child: CenterTree::single(2) },
-            Branch { weight: 1.0, child: CenterTree::single(3) },
-        ] };
+        let mut tree = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::single(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::single(2),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::single(3),
+                },
+            ],
+        };
         let pinned = [1];
         let mut visible = tree.clone();
         visible.remove(pinned[0]);
         let center = Rect::new(0.0, 0.0, 900.0, 600.0);
         let (_, splitters) = center_layout(&visible, center, 1.0);
-        let splitter = splitters.iter().find(|s| s.dir == Dir::Row).unwrap().clone();
+        let splitter = splitters
+            .iter()
+            .find(|s| s.dir == Dir::Row)
+            .unwrap()
+            .clone();
 
-        assert!(drag_projected_splitter(&mut tree, &pinned, &splitter, 600.0));
-        let CenterTree::Split { children, .. } = &tree else { panic!("source row stays split"); };
-        assert_weights(&children.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[1.0, 4.0 / 3.0, 2.0 / 3.0]);
+        assert!(drag_projected_splitter(
+            &mut tree, &pinned, &splitter, 600.0
+        ));
+        let CenterTree::Split { children, .. } = &tree else {
+            panic!("source row stays split");
+        };
+        assert_weights(
+            &children
+                .iter()
+                .map(|branch| branch.weight)
+                .collect::<Vec<_>>(),
+            &[1.0, 4.0 / 3.0, 2.0 / 3.0],
+        );
         let (panes, _) = center_layout(&tree, center, 1.0);
-        assert_eq!(panes.iter().map(|pane| (pane.id, pane.outer.w)).collect::<Vec<_>>(), [(1, 300.0), (2, 400.0), (3, 200.0)]);
+        assert_eq!(
+            panes
+                .iter()
+                .map(|pane| (pane.id, pane.outer.w))
+                .collect::<Vec<_>>(),
+            [(1, 300.0), (2, 400.0), (3, 200.0)]
+        );
     }
 
     #[test]
     fn projected_splitter_follows_a_nested_split_collapsed_to_the_root() {
-        let mut tree = CenterTree::Split { dir: Dir::Row, children: vec![
-            Branch { weight: 1.0, child: CenterTree::single(1) },
-            Branch { weight: 2.0, child: CenterTree::Split { dir: Dir::Row, children: vec![
-                Branch { weight: 1.0, child: CenterTree::single(2) },
-                Branch { weight: 1.0, child: CenterTree::single(3) },
-                Branch { weight: 1.0, child: CenterTree::single(4) },
-            ] } },
-        ] };
+        let mut tree = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::single(1),
+                },
+                Branch {
+                    weight: 2.0,
+                    child: CenterTree::Split {
+                        dir: Dir::Row,
+                        children: vec![
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::single(2),
+                            },
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::single(3),
+                            },
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::single(4),
+                            },
+                        ],
+                    },
+                },
+            ],
+        };
         let pinned = [1];
         let mut visible = tree.clone();
         visible.remove(pinned[0]);
         let center = Rect::new(0.0, 0.0, 900.0, 600.0);
         let (_, splitters) = center_layout(&visible, center, 1.0);
-        let splitter = splitters.iter().find(|s| s.dir == Dir::Row).unwrap().clone();
-        assert!(splitter.path.is_empty(), "the nested split is now the visible root");
+        let splitter = splitters
+            .iter()
+            .find(|s| s.dir == Dir::Row)
+            .unwrap()
+            .clone();
+        assert!(
+            splitter.path.is_empty(),
+            "the nested split is now the visible root"
+        );
 
         // The first border separates panes 2 and 3 (span 0..600 of the
         // three-pane row): x = 400 puts it two thirds of the way across them.
         assert_eq!(splitter.span, (0.0, 600.0));
-        assert!(drag_projected_splitter(&mut tree, &pinned, &splitter, 400.0));
-        let CenterTree::Split { children, .. } = &tree else { panic!("outer split remains in source"); };
-        let CenterTree::Split { children: nested, .. } = &children[1].child else { panic!("nested split remains in source"); };
-        assert_weights(&nested.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[4.0 / 3.0, 2.0 / 3.0, 1.0]);
-        assert_weights(&children.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[1.0, 2.0]);
+        assert!(drag_projected_splitter(
+            &mut tree, &pinned, &splitter, 400.0
+        ));
+        let CenterTree::Split { children, .. } = &tree else {
+            panic!("outer split remains in source");
+        };
+        let CenterTree::Split {
+            children: nested, ..
+        } = &children[1].child
+        else {
+            panic!("nested split remains in source");
+        };
+        assert_weights(
+            &nested
+                .iter()
+                .map(|branch| branch.weight)
+                .collect::<Vec<_>>(),
+            &[4.0 / 3.0, 2.0 / 3.0, 1.0],
+        );
+        assert_weights(
+            &children
+                .iter()
+                .map(|branch| branch.weight)
+                .collect::<Vec<_>>(),
+            &[1.0, 2.0],
+        );
     }
 
     #[test]

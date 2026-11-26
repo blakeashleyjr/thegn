@@ -32,7 +32,10 @@ gui_args=("$@")
 if [ -z "$bin" ]; then
   bin="$(nix build --no-link --print-out-paths .#thegn-gui | head -n1)/bin/thegn-gui"
 fi
-[ -x "$bin" ] || { echo "no executable at $bin" >&2; exit 1; }
+[ -x "$bin" ] || {
+  echo "no executable at $bin" >&2
+  exit 1
+}
 
 pin() { nix build --no-link --print-out-paths --inputs-from "$root" "nixpkgs-gui#$1" | head -n1; }
 mesa="$(pin mesa)"
@@ -71,8 +74,14 @@ for _ in $(seq 1 100); do
   [ -n "$sock" ] && [ -n "$sway_sock" ] && break
   sleep 0.1
 done
-[ -n "${sock:-}" ] || { echo "sway never opened a socket; see $out/sway.log" >&2; exit 1; }
-[ -n "${sway_sock:-}" ] || { echo "sway never opened a private IPC socket; see $out/sway.log" >&2; exit 1; }
+[ -n "${sock:-}" ] || {
+  echo "sway never opened a socket; see $out/sway.log" >&2
+  exit 1
+}
+[ -n "${sway_sock:-}" ] || {
+  echo "sway never opened a private IPC socket; see $out/sway.log" >&2
+  exit 1
+}
 export SWAYSOCK="$sway_sock"
 export WAYLAND_DISPLAY
 WAYLAND_DISPLAY="$(basename "$sock")"
@@ -93,12 +102,21 @@ kill -0 "$gui_pid" 2>/dev/null || {
   exit 1
 }
 "$grim/bin/grim" "$out/native-demo.png"
-[ -s "$out/native-demo.png" ] || { echo "empty screenshot" >&2; exit 1; }
+[ -s "$out/native-demo.png" ] || {
+  echo "empty screenshot" >&2
+  exit 1
+}
 sleep 2
-kill -0 "$gui_pid" 2>/dev/null || { echo "thegn-gui died after the screenshot" >&2; exit 1; }
+kill -0 "$gui_pid" 2>/dev/null || {
+  echo "thegn-gui died after the screenshot" >&2
+  exit 1
+}
 
 grep -qiE 'adapter|backend|llvmpipe|lavapipe' "$out/run.log" ||
-  { echo "no adapter line in $out/run.log" >&2; exit 1; }
+  {
+    echo "no adapter line in $out/run.log" >&2
+    exit 1
+  }
 
 # Close the window through the compositor so winit receives a normal close
 # request and the GUI can persist its geometry before the trap tears down sway.
@@ -112,7 +130,10 @@ if kill -0 "$gui_pid" 2>/dev/null && ! ps -o stat= -p "$gui_pid" | grep -q '^[[:
   echo "thegn-gui did not exit after the compositor close request" >&2
   exit 1
 fi
-wait "$gui_pid" || { echo "thegn-gui failed during normal close" >&2; exit 1; }
+wait "$gui_pid" || {
+  echo "thegn-gui failed during normal close" >&2
+  exit 1
+}
 gui_pid=""
 [ -s "$XDG_STATE_HOME/thegn/gui-window.json" ] || {
   echo "GUI did not persist window geometry under isolated XDG_STATE_HOME" >&2

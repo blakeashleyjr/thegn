@@ -115,9 +115,7 @@ impl SessionModel {
             SessionOp::DetachPane { pane } => self.remove_pane(*pane, ReleaseMode::Detach),
             SessionOp::PromotePaneToPin { pane } => self.promote_pane_to_pin(*pane),
             SessionOp::UnpinPane { pane } => self.unpin_pane(*pane),
-            SessionOp::PromotePinToCenter { pane, tab } => {
-                self.promote_pin_to_center(*pane, *tab)
-            }
+            SessionOp::PromotePinToCenter { pane, tab } => self.promote_pin_to_center(*pane, *tab),
             SessionOp::TogglePinStrip => {
                 self.pin_strip_visible = !self.pin_strip_visible;
                 Ok(view(ViewEffect::PinStripChanged).persist_layout(PersistWhen::Now))

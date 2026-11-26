@@ -201,7 +201,8 @@ pub enum ViewBody {
 pub struct ConfigData {
     pub keybinds: std::collections::BTreeMap<String, String>,
     pub keybind_layers: Vec<std::collections::BTreeMap<String, String>>,
-    pub worktree_keybind_layers: std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    pub worktree_keybind_layers:
+        std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
 }
 
 /// Notification rows and their authoritative unread total.
@@ -328,7 +329,11 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(stale(Publisher::new(1).sessions(vec![])), None);
-        assert_eq!(stale(Publisher::new(1).reporting_freshness().sessions(vec![])), Some(false), "no 'freshness is not reported' banner in the demo");
+        assert_eq!(
+            stale(Publisher::new(1).reporting_freshness().sessions(vec![])),
+            Some(false),
+            "no 'freshness is not reported' banner in the demo"
+        );
     }
 
     #[test]

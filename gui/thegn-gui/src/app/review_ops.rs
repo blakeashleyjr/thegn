@@ -78,8 +78,7 @@ impl App {
         };
         self.close_overlay();
         self.surfaces.overlay = Some(overlay);
-        self.motion
-            .palette_opened(self.now);
+        self.motion.palette_opened(self.now);
         // A new surface: whatever the last one was waiting for is stale.
         self.surfaces.reqs.retire(ReqKind::Logs);
         let req = self.surfaces.reqs.issue(ReqKind::Review);

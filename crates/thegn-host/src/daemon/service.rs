@@ -4424,9 +4424,7 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(|_| Self::not_found(session))?;
-            reply_rx
-                .await
-                .map_err(|_| Self::not_found(session))
+            reply_rx.await.map_err(|_| Self::not_found(session))
         })
     }
     fn resize<'a>(
@@ -13534,7 +13532,9 @@ esac
                 lead_opener: Some("lead:g/0".into()),
             },
         );
-        svc.paste("s1", "echo hi".into()).await.expect("paste is delivered");
+        svc.paste("s1", "echo hi".into())
+            .await
+            .expect("paste is delivered");
         assert!(
             matches!(msg_rx.recv().await, Some(SessionMsg::Paste { .. })),
             "the paste reaches the session"

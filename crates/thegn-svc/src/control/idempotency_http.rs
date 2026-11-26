@@ -18,8 +18,8 @@ use thegn_core::{
     control::required_scope,
     idempotency::{
         BeginOutcome, IdempotencyKey, IdempotencyRecord, IdempotencyState, ReplyDisposition,
-        StoredResponse, begin_in, classify_reply, complete_in, fingerprint, release_in, reply_is_cacheable,
-        valid_key,
+        StoredResponse, begin_in, classify_reply, complete_in, fingerprint, release_in,
+        reply_is_cacheable, valid_key,
     },
 };
 
@@ -77,7 +77,11 @@ pub(super) fn request_fingerprint(
         .ok()
         .and_then(|value| serde_json::to_vec(&value).ok())
         .unwrap_or_else(|| body.to_vec());
-    fingerprint(capability, &canonical, &[route.method, route.path, path, query])
+    fingerprint(
+        capability,
+        &canonical,
+        &[route.method, route.path, path, query],
+    )
 }
 
 pub(super) async fn middleware(
@@ -87,8 +91,7 @@ pub(super) async fn middleware(
 ) -> Response {
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
-    let Some(route) = super::routes::route_row_for_request(request.method().as_str(), &path)
-    else {
+    let Some(route) = super::routes::route_row_for_request(request.method().as_str(), &path) else {
         return next.run(request).await;
     };
     if !route.idempotent_by_key {
@@ -151,8 +154,7 @@ pub(super) async fn middleware(
             let request = Request::from_parts(parts, Body::from(body));
             return next.run(request).await;
         };
-        if let Err(error) =
-            super::action_authz::authorize_invoke(&ctx, &action, &mut |_, _, _| {})
+        if let Err(error) = super::action_authz::authorize_invoke(&ctx, &action, &mut |_, _, _| {})
         {
             return error.into_response();
         }
@@ -220,7 +222,9 @@ pub(super) async fn middleware(
                 return already_applied();
             }
             let mut response = replay_response(stored);
-            response.headers_mut().insert(REPLAY_HEADER, HeaderValue::from_static("true"));
+            response
+                .headers_mut()
+                .insert(REPLAY_HEADER, HeaderValue::from_static("true"));
             return response;
         }
     }
@@ -281,7 +285,10 @@ async fn finish(
         Ok(body) => body,
         Err(_) => return unknown("the reply could not be retained; inspect state before retrying"),
     };
-    let envelope = serde_json::from_slice::<Value>(&response_body).ok();
+    // Only a JSON object can carry `code`/`retryable`; anything else has neither.
+    let envelope = serde_json::from_slice::<Value>(&response_body)
+        .ok()
+        .filter(Value::is_object);
     let code = envelope
         .as_ref()
         .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_owned));

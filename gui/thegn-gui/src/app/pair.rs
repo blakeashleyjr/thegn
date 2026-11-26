@@ -302,8 +302,7 @@ impl App {
     pub(super) fn open_pair_prompt(&mut self, origin: String, warnings: Vec<String>) {
         self.palette = None;
         self.pair = Some(PairPrompt::new(origin, warnings));
-        self.motion
-            .palette_opened(self.now);
+        self.motion.palette_opened(self.now);
         self.input_chrome();
     }
 

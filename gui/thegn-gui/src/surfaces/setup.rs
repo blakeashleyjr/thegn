@@ -87,7 +87,11 @@ pub struct SetupState {
 
 impl Default for SetupState {
     fn default() -> Self {
-        Self { current: 0, visited: 0, focused: 1 }
+        Self {
+            current: 0,
+            visited: 0,
+            focused: 1,
+        }
     }
 }
 
@@ -102,10 +106,18 @@ impl SetupState {
     }
 
     pub fn focus_next(&mut self, reverse: bool) {
-        let count = if self.step() == Step::Appearance { 4 } else { 3 };
+        let count = if self.step() == Step::Appearance {
+            4
+        } else {
+            3
+        };
         let mut next = self.focused as usize;
         for _ in 0..count {
-            next = if reverse { (next + count - 1) % count } else { (next + 1) % count };
+            next = if reverse {
+                (next + count - 1) % count
+            } else {
+                (next + 1) % count
+            };
             if self.step() != Step::Welcome || next != 0 {
                 self.focused = next as u8;
                 return;
@@ -134,7 +146,11 @@ impl SetupState {
     }
 
     fn clamp_focus(&mut self) {
-        let count = if self.step() == Step::Appearance { 4 } else { 3 };
+        let count = if self.step() == Step::Appearance {
+            4
+        } else {
+            3
+        };
         self.focused = self.focused.min((count - 1) as u8);
         if self.step() == Step::Welcome && self.focused == 0 {
             self.focused = 1;

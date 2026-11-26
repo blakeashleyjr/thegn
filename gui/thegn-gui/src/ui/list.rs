@@ -247,7 +247,11 @@ mod tests {
         assert!(w.contains(&target));
         for step in 0..100 {
             l.window(target_top + step as f32, 180.0, 60.0);
-            assert_eq!(l.offsets.as_ptr(), cached_geometry, "scroll {step} rebuilt geometry");
+            assert_eq!(
+                l.offsets.as_ptr(),
+                cached_geometry,
+                "scroll {step} rebuilt geometry"
+            );
         }
         for i in w.clone() {
             let expected_top: f32 = heights[..i].iter().sum();

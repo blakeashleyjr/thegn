@@ -15,7 +15,7 @@ done
 
 cp "$target_dir/aarch64-apple-ios/release/libthegn_gui.a" "$rust_dir/libthegn_gui_device.a"
 cp "$target_dir/aarch64-apple-ios-sim/release/libthegn_gui.a" "$rust_dir/libthegn_gui_sim_arm64.a"
-cat > "$rust_dir/winit.h" <<'EOF'
+cat >"$rust_dir/winit.h" <<'EOF'
 void start_winit_app(void);
 EOF
 cp "$rust_dir/winit.h" "$headers_dir/winit.h"

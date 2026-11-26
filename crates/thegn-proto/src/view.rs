@@ -1308,7 +1308,8 @@ pub struct ConfigView {
     /// Normal binding layers for each registered worktree, keyed by its stable
     /// worktree id. Each stack is profile → global → workspace → repository.
     #[serde(default)]
-    pub worktree_keybind_layers: std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    pub worktree_keybind_layers:
+        std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
 }
 
 // --- fitting a body into one frame ----------------------------------------------------

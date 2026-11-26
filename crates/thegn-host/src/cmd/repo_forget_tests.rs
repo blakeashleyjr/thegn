@@ -263,10 +263,7 @@ fn keep_form_forgets_every_other_workspace_and_leaves_the_kept_one_intact() {
     // preferences; the kept workspace's is untouched.
     let prefs = load_prefs(&state);
     assert_eq!(prefs.sidebar.pins, ["keep/feat"]);
-    assert_eq!(
-        prefs.sidebar.collapsed.iter().collect::<Vec<_>>(),
-        ["keep"]
-    );
+    assert_eq!(prefs.sidebar.collapsed.iter().collect::<Vec<_>>(), ["keep"]);
 
     // The kept workspace is fully intact.
     assert!(!db.workspace_tombstoned(&keep.repo).unwrap());

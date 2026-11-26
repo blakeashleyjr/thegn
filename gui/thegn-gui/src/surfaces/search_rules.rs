@@ -88,7 +88,9 @@ fn glob_problem(field: usize, kind: &str, globs: &[String]) -> Option<Problem> {
         if groups > MAX_GLOB_STARS {
             return problem(
                 field,
-                format!("{kind} glob `{glob}` has {groups} wildcard groups; at most {MAX_GLOB_STARS}"),
+                format!(
+                    "{kind} glob `{glob}` has {groups} wildcard groups; at most {MAX_GLOB_STARS}"
+                ),
             );
         }
     }
@@ -106,10 +108,7 @@ pub fn check(
     if query.len() > MAX_QUERY_BYTES || query.contains('\0') {
         return problem(
             QUERY,
-            format!(
-                "Query is {} bytes; at most {MAX_QUERY_BYTES}",
-                query.len()
-            ),
+            format!("Query is {} bytes; at most {MAX_QUERY_BYTES}", query.len()),
         );
     }
     if let Some(replacement) = replacement
@@ -274,14 +273,24 @@ mod tests {
 
     #[test]
     fn globs_split_on_commas_and_white_space() {
-        assert_eq!(parse_globs("*.rs, src/**\ttests/*.md"), ["*.rs", "src/**", "tests/*.md"]);
+        assert_eq!(
+            parse_globs("*.rs, src/**\ttests/*.md"),
+            ["*.rs", "src/**", "tests/*.md"]
+        );
         assert!(parse_globs(" , ").is_empty());
     }
 
     #[test]
     fn a_well_formed_request_has_no_problem() {
-        assert_eq!(check("needle", Some("pin"), "src/**/*.rs", "target/**"), None);
-        assert_eq!(check("", None, "", ""), None, "an empty query is the overlay's own message");
+        assert_eq!(
+            check("needle", Some("pin"), "src/**/*.rs", "target/**"),
+            None
+        );
+        assert_eq!(
+            check("", None, "", ""),
+            None,
+            "an empty query is the overlay's own message"
+        );
     }
 
     #[test]
@@ -289,15 +298,34 @@ mod tests {
         let q = check(&"x".repeat(MAX_QUERY_BYTES + 1), None, "", "").unwrap();
         assert_eq!(q.field, QUERY);
         assert!(q.text.contains("4096"), "{}", q.text);
-        assert_eq!(check("a", Some(&"r".repeat(MAX_REPLACEMENT_BYTES + 1)), "", "").unwrap().field, REPLACEMENT);
+        assert_eq!(
+            check("a", Some(&"r".repeat(MAX_REPLACEMENT_BYTES + 1)), "", "")
+                .unwrap()
+                .field,
+            REPLACEMENT
+        );
         assert_eq!(check("a\0b", None, "", "").unwrap().field, QUERY);
         let many = vec!["a"; MAX_GLOBS + 1].join(",");
         let p = check("a", None, &many, "").unwrap();
         assert_eq!((p.field, p.text.contains("at most 16")), (INCLUDE, true));
         assert_eq!(check("a", None, "", &many).unwrap().field, EXCLUDE);
-        assert_eq!(check("a", None, &"g".repeat(MAX_GLOB_BYTES + 1), "").unwrap().field, INCLUDE);
+        assert_eq!(
+            check("a", None, &"g".repeat(MAX_GLOB_BYTES + 1), "")
+                .unwrap()
+                .field,
+            INCLUDE
+        );
         // The boundary values pass.
-        assert_eq!(check(&"x".repeat(MAX_QUERY_BYTES), None, &"g".repeat(MAX_GLOB_BYTES), "").map(|p| p.field), None);
+        assert_eq!(
+            check(
+                &"x".repeat(MAX_QUERY_BYTES),
+                None,
+                &"g".repeat(MAX_GLOB_BYTES),
+                ""
+            )
+            .map(|p| p.field),
+            None
+        );
     }
 
     #[test]
@@ -306,19 +334,43 @@ mod tests {
             let p = check("a", None, absolute, "").unwrap();
             assert!(p.text.contains("relative"), "{absolute}: {}", p.text);
         }
-        assert!(check("a", None, "src/../*", "").unwrap().text.contains(".."));
-        assert!(check("a", None, "", "*a*a*a*b").unwrap().text.contains("wildcard"));
-        assert_eq!(check("a", None, "**/*.rs", ""), None, "one run of stars per group is one group");
+        assert!(
+            check("a", None, "src/../*", "")
+                .unwrap()
+                .text
+                .contains("..")
+        );
+        assert!(
+            check("a", None, "", "*a*a*a*b")
+                .unwrap()
+                .text
+                .contains("wildcard")
+        );
+        assert_eq!(
+            check("a", None, "**/*.rs", ""),
+            None,
+            "one run of stars per group is one group"
+        );
         assert_eq!(check("a", None, "*a*a*b", ""), None, "three groups pass");
     }
 
     #[test]
     fn a_stale_plan_on_apply_says_nothing_was_written_and_to_preview_again() {
-        let e = explain(Op::Apply, &err("failed_precondition", "plan does not match"));
+        let e = explain(
+            Op::Apply,
+            &err("failed_precondition", "plan does not match"),
+        );
         assert_eq!(e.kind, Kind::Stale);
-        assert!(e.text.contains("nothing was written") && e.text.contains("Preview again"), "{}", e.text);
+        assert!(
+            e.text.contains("nothing was written") && e.text.contains("Preview again"),
+            "{}",
+            e.text
+        );
         // The same code on a preview is a refusal with the daemon's reason.
-        let p = explain(Op::Preview, &err("failed_precondition", "a.rs is a symlink"));
+        let p = explain(
+            Op::Preview,
+            &err("failed_precondition", "a.rs is a symlink"),
+        );
         assert_eq!(p.kind, Kind::Refused);
         assert!(p.text.contains("a.rs is a symlink"));
     }
@@ -327,19 +379,45 @@ mod tests {
     fn busy_too_big_refused_scope_and_unknown_are_each_their_own_words() {
         let busy = explain(Op::Query, &err("unavailable", "2 searches running"));
         assert_eq!(busy.kind, Kind::Busy);
-        assert!(busy.text.contains("Another search is running"), "{}", busy.text);
+        assert!(
+            busy.text.contains("Another search is running"),
+            "{}",
+            busy.text
+        );
         let limited = explain(Op::Query, &err("rate_limited", "search permits exhausted"));
-        assert_eq!((limited.kind, &limited.text), (Kind::Busy, &busy.text), "429 reads as the old unavailable");
-        assert_eq!(explain(Op::Preview, &err("resource_exhausted", "plan exceeds")).kind, Kind::TooBig, "413 stays too-large");
+        assert_eq!(
+            (limited.kind, &limited.text),
+            (Kind::Busy, &busy.text),
+            "429 reads as the old unavailable"
+        );
+        assert_eq!(
+            explain(Op::Preview, &err("resource_exhausted", "plan exceeds")).kind,
+            Kind::TooBig,
+            "413 stays too-large"
+        );
         let lost = explain(Op::Apply, &err("outcome_unknown", ""));
-        assert!(lost.text.contains("may have been applied") && lost.text.contains("outcome unknown"), "{}", lost.text);
+        assert!(
+            lost.text.contains("may have been applied") && lost.text.contains("outcome unknown"),
+            "{}",
+            lost.text
+        );
         assert_eq!(explain(Op::Apply, &err("in_progress", "")).kind, Kind::Busy);
         assert_eq!(explain(Op::Preview, &err("gone", "")).kind, Kind::Unknown);
-        let git = explain(Op::Apply, &err("unavailable", "another git mutation is running"));
+        let git = explain(
+            Op::Apply,
+            &err("unavailable", "another git mutation is running"),
+        );
         assert!(git.text.contains("git operation"), "{}", git.text);
-        let big = explain(Op::Preview, &err("resource_exhausted", "plan exceeds 1000 matches"));
+        let big = explain(
+            Op::Preview,
+            &err("resource_exhausted", "plan exceeds 1000 matches"),
+        );
         assert_eq!(big.kind, Kind::TooBig);
-        assert!(big.text.contains("plan exceeds 1000 matches") && big.text.contains("narrow"), "{}", big.text);
+        assert!(
+            big.text.contains("plan exceeds 1000 matches") && big.text.contains("narrow"),
+            "{}",
+            big.text
+        );
         for code in ["bad_request", "invalid_argument"] {
             let bad = explain(Op::Query, &err(code, "bad regex: unclosed group"));
             assert_eq!(bad.kind, Kind::Refused);
@@ -347,13 +425,31 @@ mod tests {
         }
         let scope = explain(Op::Preview, &err("no_scope", "missing required scope: git"));
         assert_eq!(scope.kind, Kind::Scope);
-        assert!(scope.text.contains("git scope") && scope.text.contains("search.replace"), "{}", scope.text);
-        assert!(explain(Op::Query, &err("no_scope", "x")).text.contains("read scope"));
+        assert!(
+            scope.text.contains("git scope") && scope.text.contains("search.replace"),
+            "{}",
+            scope.text
+        );
+        assert!(
+            explain(Op::Query, &err("no_scope", "x"))
+                .text
+                .contains("read scope")
+        );
         let unknown = explain(Op::Preview, &err("not_found", "no such worktree"));
         assert_eq!(unknown.kind, Kind::Unknown);
         let topic = explain(Op::Query, &err("forbidden_topic", ""));
-        assert!(topic.text.contains("--allow-topic search.query"), "{}", topic.text);
-        assert_eq!(explain(Op::Query, &err("unimplemented", "")).kind, Kind::Unavailable);
-        assert_eq!(explain(Op::Query, &MutationError::from("connection reset")).text, "connection reset");
+        assert!(
+            topic.text.contains("--allow-topic search.query"),
+            "{}",
+            topic.text
+        );
+        assert_eq!(
+            explain(Op::Query, &err("unimplemented", "")).kind,
+            Kind::Unavailable
+        );
+        assert_eq!(
+            explain(Op::Query, &MutationError::from("connection reset")).text,
+            "connection reset"
+        );
     }
 }

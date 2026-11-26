@@ -11,7 +11,6 @@
 //! maps a click back through [`item_of_hit`], so a pointer and the keyboard
 //! reach the same item by construction.
 
-
 use crate::actions::{PanelKey, UiAction};
 use crate::app::{App, Effect, Focus, PanelState};
 use crate::surfaces::SurfaceHit;

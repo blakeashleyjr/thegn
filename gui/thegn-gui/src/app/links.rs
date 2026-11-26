@@ -627,7 +627,10 @@ mod tests {
 
     #[test]
     fn a_hostile_address_is_drawn_without_its_hidden_characters() {
-        assert_eq!(drawable("https://a.b/\u{202E}gpj.exe\u{1b}[0m"), "https://a.b/\u{FFFD}gpj.exe\u{FFFD}[0m");
+        assert_eq!(
+            drawable("https://a.b/\u{202E}gpj.exe\u{1b}[0m"),
+            "https://a.b/\u{FFFD}gpj.exe\u{FFFD}[0m"
+        );
         assert_eq!(drawable("https://a.b/ünï"), "https://a.b/ünï");
     }
 

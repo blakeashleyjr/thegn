@@ -237,7 +237,13 @@ pub(super) async fn ci_rerun(
         scope,
     })
     .unwrap_or_default();
-    let result = once(&ctx, "POST", routes::CI_RERUN.into(), Some(&body), Budget::Slow)
+    let result = once(
+        &ctx,
+        "POST",
+        routes::CI_RERUN.into(),
+        Some(&body),
+        Budget::Slow,
+    )
     .await
     .and_then(|v| {
         serde_json::from_value::<thegn_proto::control_dto::CiRerunReply>(v)
@@ -262,7 +268,13 @@ pub(super) async fn ci_cancel(ctx: Rc<Ctx>, worktree: String, run_id: String, re
         run_id: run_id.clone(),
     })
     .unwrap_or_default();
-    let result = once(&ctx, "POST", routes::CI_CANCEL.into(), Some(&body), Budget::Slow)
+    let result = once(
+        &ctx,
+        "POST",
+        routes::CI_CANCEL.into(),
+        Some(&body),
+        Budget::Slow,
+    )
     .await
     .and_then(|v| {
         serde_json::from_value::<thegn_proto::control_dto::CiCancelReply>(v)
@@ -355,7 +367,13 @@ pub(super) async fn commit(
 pub(super) async fn sync(ctx: Rc<Ctx>, worktree: String, op: GitSyncOp, req: u64) {
     let label = format!("{op:?}").to_lowercase();
     let body = serde_json::json!({"worktree": worktree, "op": label});
-    let result = once(&ctx, "POST", routes::GIT_SYNC.into(), Some(&body), Budget::Git)
+    let result = once(
+        &ctx,
+        "POST",
+        routes::GIT_SYNC.into(),
+        Some(&body),
+        Budget::Git,
+    )
     .await
     .map(|v| {
         v.get("note")
@@ -394,7 +412,16 @@ fn put(
 
 pub(super) async fn review_fetch(ctx: Rc<Ctx>, surface: ReviewSurface, worktree: String, req: u64) {
     let mut data = serde_json::Map::new();
-    match read(&ctx, "pull request", "GET", routes::PR_STATUS.into(), None, Budget::Read).await {
+    match read(
+        &ctx,
+        "pull request",
+        "GET",
+        routes::PR_STATUS.into(),
+        None,
+        Budget::Read,
+    )
+    .await
+    {
         Ok(v) => {
             let row = v
                 .get("prs")
@@ -432,13 +459,29 @@ pub(super) async fn review_fetch(ctx: Rc<Ctx>, surface: ReviewSurface, worktree:
         put(
             &mut data,
             "issues",
-            read(&ctx, "issues", "GET", routes::ISSUES.into(), None, Budget::Read).await,
+            read(
+                &ctx,
+                "issues",
+                "GET",
+                routes::ISSUES.into(),
+                None,
+                Budget::Read,
+            )
+            .await,
         );
         let pr_queue = routes::pr_queue(&worktree);
         put(
             &mut data,
             "pr_queue_reply",
-            read(&ctx, "pull request queue", "GET", pr_queue, None, Budget::Read).await,
+            read(
+                &ctx,
+                "pull request queue",
+                "GET",
+                pr_queue,
+                None,
+                Budget::Read,
+            )
+            .await,
         );
     }
     ctx.sink.send(NetEvent::ReviewData {

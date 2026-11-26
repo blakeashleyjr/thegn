@@ -100,7 +100,8 @@ impl crate::app::App {
         if let Topic::Panel { worktree, .. } = topic {
             // Show the last readable copy's staleness; nothing held reads as
             // unreadable rather than as a spinner (the panel view decides).
-            let shown = self.panel_visible && self.panel_worktree().as_deref() == Some(worktree.as_str());
+            let shown =
+                self.panel_visible && self.panel_worktree().as_deref() == Some(worktree.as_str());
             if shown {
                 self.damage.chrome = true;
             }
@@ -142,8 +143,13 @@ mod tests {
     fn only_a_matching_forbidden_topic_becomes_an_overlay_message() {
         assert!(refusal_for("usage", Some("refused (forbidden_topic:usage): denied")).is_some());
         assert!(refusal_for("metrics", Some("refused (forbidden_topic:usage): denied")).is_none());
-        assert!(refusal_for("notifications", Some("refused (forbidden_topic:notifications): denied"))
-            .is_some_and(|message| message.contains("--allow-topic notifications")));
+        assert!(
+            refusal_for(
+                "notifications",
+                Some("refused (forbidden_topic:notifications): denied")
+            )
+            .is_some_and(|message| message.contains("--allow-topic notifications"))
+        );
         assert!(refusal_for("usage", Some("connection dropped")).is_none());
     }
 }

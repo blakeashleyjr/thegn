@@ -672,11 +672,13 @@ mod tests {
 /// The user-level topics a pairing can be granted: the fixed ones, and one
 /// canonical `calendar:<yyyy-mm>` per month (a month is a separate grant).
 fn is_user_view_topic_allowed(topic: &str) -> bool {
-    matches!(topic, "config" | "weather" | "usage" | "notifications" | "shares")
-        || matches!(
-            thegn_core::view::TopicId::parse(topic),
-            thegn_core::view::TopicId::Calendar { .. }
-        )
+    matches!(
+        topic,
+        "config" | "weather" | "usage" | "notifications" | "shares"
+    ) || matches!(
+        thegn_core::view::TopicId::parse(topic),
+        thegn_core::view::TopicId::Calendar { .. }
+    )
 }
 
 #[cfg(test)]

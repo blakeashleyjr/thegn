@@ -211,11 +211,7 @@ pub fn resolve_profile_socket(
     profile: &ResolvedProfile,
     explicit: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    resolve_profile_socket_with(
-        profile,
-        explicit,
-        std::env::var_os("THEGN_CONTROL_SOCKET"),
-    )
+    resolve_profile_socket_with(profile, explicit, std::env::var_os("THEGN_CONTROL_SOCKET"))
 }
 
 /// [`resolve_profile_socket`] with the inherited `THEGN_CONTROL_SOCKET` passed
@@ -1080,7 +1076,9 @@ mod tests {
         ] {
             let refused = local_endpoint(Path::new(bad));
             assert!(
-                refused.as_ref().is_err_and(|why| why.contains("refusing pipe endpoint")),
+                refused
+                    .as_ref()
+                    .is_err_and(|why| why.contains("refusing pipe endpoint")),
                 "{bad}: {refused:?}"
             );
         }

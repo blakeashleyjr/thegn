@@ -404,7 +404,9 @@ pub enum EventFrame {
     },
     /// Attach only: all sequenced input through `seq` reached the session
     /// actor's PTY writer. This frame is sent only to `input-ack.v1` clients.
-    InputAck { seq: u64 },
+    InputAck {
+        seq: u64,
+    },
     /// View stream only: the full body of `topic` at revision `rev`. Replaces
     /// whatever the client holds for the topic. `body` is JSON typed by the
     /// topic (`thegn_proto::view`); `schema` numbers its shape.
@@ -1791,7 +1793,10 @@ mod tests {
         for frame in observer_frames {
             assert!(OBSERVER_KINDS.contains(&frame.kind()));
         }
-        assert_eq!(PANE_ATTACH_KINDS, &["hello", "snapshot", "delta", "exit", "input_ack"]);
+        assert_eq!(
+            PANE_ATTACH_KINDS,
+            &["hello", "snapshot", "delta", "exit", "input_ack"]
+        );
         assert!(!OBSERVER_KINDS.contains(&"hello"));
         assert!(!OBSERVER_KINDS.contains(&"lagged"));
         assert!(!OBSERVER_KINDS.contains(&"snapshot"));

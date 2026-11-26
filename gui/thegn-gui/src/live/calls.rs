@@ -195,6 +195,9 @@ mod tests {
     fn every_call_carries_its_budget_and_no_idempotency_key() {
         let o = Budget::Search.options();
         assert_eq!(o.timeout, Some(Duration::from_secs(25)));
-        assert_eq!(o.idempotency_key, None, "keys do not exist on the daemon yet");
+        assert_eq!(
+            o.idempotency_key, None,
+            "keys do not exist on the daemon yet"
+        );
     }
 }

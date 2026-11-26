@@ -388,7 +388,11 @@ mod tests {
     #[test]
     fn a_stream_budget_refusal_is_a_wait_not_a_failure_and_never_a_rejected_token() {
         for status in [429, 413, 503] {
-            let code = if status == 429 { Some("rate_limited") } else { None };
+            let code = if status == 429 {
+                Some("rate_limited")
+            } else {
+                None
+            };
             let mut t = ConnTracker::default();
             let evs = t.observe(ConnInput::OpenFailed {
                 error: &http(status, code),
@@ -400,14 +404,19 @@ mod tests {
             if status == 429 {
                 assert_eq!(
                     state,
-                    &ConnState::Reconnecting("the daemon is at its connection limit; retry in 1s".into())
+                    &ConnState::Reconnecting(
+                        "the daemon is at its connection limit; retry in 1s".into()
+                    )
                 );
             } else {
                 // Only a 429 (or the code) is the budget answer now: the old
                 // statuses are ordinary failures again.
                 assert!(matches!(state, ConnState::Failed(_)), "{status}: {state:?}");
             }
-            assert!(!t.rejected(), "{status}: a budget refusal never discards the token");
+            assert!(
+                !t.rejected(),
+                "{status}: a budget refusal never discards the token"
+            );
         }
     }
 
@@ -421,7 +430,10 @@ mod tests {
         let [NetEvent::Conn(ConnState::Reconnecting(m))] = evs.as_slice() else {
             panic!("{evs:?}")
         };
-        assert!(m.contains("too many connections") && m.contains("retrying"), "{m}");
+        assert!(
+            m.contains("too many connections") && m.contains("retrying"),
+            "{m}"
+        );
         assert!(!t.rejected());
     }
 

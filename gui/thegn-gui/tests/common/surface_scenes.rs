@@ -401,7 +401,10 @@ pub fn git_outcome_unknown(r: &mut Rig) {
     })));
     let worktree = r.app.panel_worktree().expect("a selected worktree");
     r.update(UiEvent::Net(NetEvent::View {
-        topic: Topic::Panel { worktree, section: thegn_gui::net::PanelSection::Whole },
+        topic: Topic::Panel {
+            worktree,
+            section: thegn_gui::net::PanelSection::Whole,
+        },
         epoch: 1,
         rev: 1,
         stale: None,
@@ -441,7 +444,10 @@ pub fn panel_unreadable(r: &mut Rig) {
         ..Default::default()
     })));
     let worktree = r.app.panel_worktree().expect("a selected worktree");
-    let topic = Topic::Panel { worktree, section: thegn_gui::net::PanelSection::Whole };
+    let topic = Topic::Panel {
+        worktree,
+        section: thegn_gui::net::PanelSection::Whole,
+    };
     r.update(UiEvent::Net(NetEvent::View {
         topic: topic.clone(),
         epoch: 1,
@@ -472,7 +478,10 @@ pub fn panel_unreadable_empty(r: &mut Rig) {
     })));
     let worktree = r.app.panel_worktree().expect("a selected worktree");
     r.update(UiEvent::Net(NetEvent::View {
-        topic: Topic::Panel { worktree, section: thegn_gui::net::PanelSection::Whole },
+        topic: Topic::Panel {
+            worktree,
+            section: thegn_gui::net::PanelSection::Whole,
+        },
         epoch: 1,
         rev: 1,
         stale: None,
@@ -886,7 +895,15 @@ pub fn usage_open(r: &mut Rig) {
 /// Wall clock the pipeline and calendar scenes pin (2027-01-15T08:00:00Z).
 const SCENE_NOW: i64 = 1_800_000_000_000;
 
-fn pipeline_row(id: i64, stage: &str, status: &str, issue: &str, wt: &str, agent: &str, age_ms: i64) -> thegn_proto::view::PipelineRowView {
+fn pipeline_row(
+    id: i64,
+    stage: &str,
+    status: &str,
+    issue: &str,
+    wt: &str,
+    agent: &str,
+    age_ms: i64,
+) -> thegn_proto::view::PipelineRowView {
     thegn_proto::view::PipelineRowView {
         id,
         stage: stage.into(),
@@ -903,67 +920,182 @@ fn pipeline_row(id: i64, stage: &str, status: &str, issue: &str, wt: &str, agent
 
 fn pipeline_rows() -> Vec<thegn_proto::view::PipelineRowView> {
     vec![
-        pipeline_row(1, "implement", "running", "GUI-42", "merry-stream", "codex", 4 * 60_000 + 2_000),
-        pipeline_row(2, "implement", "waiting_human", "GUI-47", "bright-field", "codex", 3_725_000),
-        pipeline_row(3, "implement", "failed", "GUI-31", "old-branch", "codex", 86_400_000),
-        pipeline_row(4, "review", "queued", "GUI-39", "quiet-river", "reviewer", 90_000),
-        pipeline_row(5, "review", "pr_open", "GUI-40", "calm-lake", "reviewer", 20 * 60_000),
-        pipeline_row(6, "land", "done", "GUI-35", "swift-bay", "lander", 2 * 86_400_000),
+        pipeline_row(
+            1,
+            "implement",
+            "running",
+            "GUI-42",
+            "merry-stream",
+            "codex",
+            4 * 60_000 + 2_000,
+        ),
+        pipeline_row(
+            2,
+            "implement",
+            "waiting_human",
+            "GUI-47",
+            "bright-field",
+            "codex",
+            3_725_000,
+        ),
+        pipeline_row(
+            3,
+            "implement",
+            "failed",
+            "GUI-31",
+            "old-branch",
+            "codex",
+            86_400_000,
+        ),
+        pipeline_row(
+            4,
+            "review",
+            "queued",
+            "GUI-39",
+            "quiet-river",
+            "reviewer",
+            90_000,
+        ),
+        pipeline_row(
+            5,
+            "review",
+            "pr_open",
+            "GUI-40",
+            "calm-lake",
+            "reviewer",
+            20 * 60_000,
+        ),
+        pipeline_row(
+            6,
+            "land",
+            "done",
+            "GUI-35",
+            "swift-bay",
+            "lander",
+            2 * 86_400_000,
+        ),
     ]
 }
 
 pub fn pipeline_open(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.pipeline_v1 = true;
-    r.update(UiEvent::Net(NetEvent::View { topic: Topic::Pipeline, epoch: 1, rev: 1, stale: Some(false), stale_since_ms: None,
-        body: ViewBody::Pipeline(thegn_proto::view::PipelineView { rows: pipeline_rows(), truncated: false }) }));
+    r.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Pipeline,
+        epoch: 1,
+        rev: 1,
+        stale: Some(false),
+        stale_since_ms: None,
+        body: ViewBody::Pipeline(thegn_proto::view::PipelineView {
+            rows: pipeline_rows(),
+            truncated: false,
+        }),
+    }));
     r.app.set_fixed_wall_ms(Some(SCENE_NOW as u64));
     r.act(UiAction::OpenPipelineBoard);
 }
 
 pub fn pipeline_stale(r: &mut Rig) {
     pipeline_open(r);
-    r.update(UiEvent::Net(NetEvent::View { topic: Topic::Pipeline, epoch: 1, rev: 2, stale: Some(true), stale_since_ms: Some(SCENE_NOW as u64 - 100_000), body: ViewBody::Pipeline(thegn_proto::view::PipelineView { rows: pipeline_rows(), truncated: true }) }));
+    r.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Pipeline,
+        epoch: 1,
+        rev: 2,
+        stale: Some(true),
+        stale_since_ms: Some(SCENE_NOW as u64 - 100_000),
+        body: ViewBody::Pipeline(thegn_proto::view::PipelineView {
+            rows: pipeline_rows(),
+            truncated: true,
+        }),
+    }));
 }
 
 pub fn pipeline_refused(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.pipeline_v1 = true;
-    r.update(UiEvent::Net(NetEvent::Notice("refused (forbidden_topic:pipeline): denied".into())));
+    r.update(UiEvent::Net(NetEvent::Notice(
+        "refused (forbidden_topic:pipeline): denied".into(),
+    )));
     r.act(UiAction::OpenPipelineBoard);
 }
 
 pub fn pipeline_empty(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.pipeline_v1 = true;
-    r.update(UiEvent::Net(NetEvent::View { topic: Topic::Pipeline, epoch: 1, rev: 1, stale: None, stale_since_ms: None, body: ViewBody::Pipeline(Default::default()) }));
+    r.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Pipeline,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Pipeline(Default::default()),
+    }));
     r.act(UiAction::OpenPipelineBoard);
 }
 
 pub fn shares_open(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.shares_v1 = true;
-    let data = thegn_proto::view::SharesView { items: vec![
-        thegn_proto::view::ShareViewItem { kind: "share".into(), target: "port 3000".into(), url: Some("https://preview.example.test/app".into()), expires_at_ms: Some(1_800_000_060_000), worktree: "/work/merry-stream".into() },
-        thegn_proto::view::ShareViewItem { kind: "forward".into(), target: "8080 → 18080".into(), url: None, expires_at_ms: None, worktree: "/work/quiet-river".into() },
-        thegn_proto::view::ShareViewItem { kind: "share".into(), target: "port 5173".into(), url: Some("https://docs.example.test/preview/very/long/path/that/keeps/going".into()), expires_at_ms: Some(1_800_003_600_000), worktree: "/work/bright-field".into() },
-    ], truncated: false };
+    let data = thegn_proto::view::SharesView {
+        items: vec![
+            thegn_proto::view::ShareViewItem {
+                kind: "share".into(),
+                target: "port 3000".into(),
+                url: Some("https://preview.example.test/app".into()),
+                expires_at_ms: Some(1_800_000_060_000),
+                worktree: "/work/merry-stream".into(),
+            },
+            thegn_proto::view::ShareViewItem {
+                kind: "forward".into(),
+                target: "8080 → 18080".into(),
+                url: None,
+                expires_at_ms: None,
+                worktree: "/work/quiet-river".into(),
+            },
+            thegn_proto::view::ShareViewItem {
+                kind: "share".into(),
+                target: "port 5173".into(),
+                url: Some(
+                    "https://docs.example.test/preview/very/long/path/that/keeps/going".into(),
+                ),
+                expires_at_ms: Some(1_800_003_600_000),
+                worktree: "/work/bright-field".into(),
+            },
+        ],
+        truncated: false,
+    };
     r.app.set_fixed_wall_ms(Some(1_800_000_000_000));
-    r.update(UiEvent::Net(NetEvent::View { topic: Topic::Shares, epoch: 1, rev: 1, stale: Some(false), stale_since_ms: None, body: ViewBody::Shares(data) }));
+    r.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Shares,
+        epoch: 1,
+        rev: 1,
+        stale: Some(false),
+        stale_since_ms: None,
+        body: ViewBody::Shares(data),
+    }));
     r.act(UiAction::OpenShares);
 }
 
 pub fn shares_refused(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.shares_v1 = true;
-    r.update(UiEvent::Net(NetEvent::Notice("refused (forbidden_topic:shares): denied".into())));
+    r.update(UiEvent::Net(NetEvent::Notice(
+        "refused (forbidden_topic:shares): denied".into(),
+    )));
     r.act(UiAction::OpenShares);
 }
 
 pub fn shares_empty(r: &mut Rig) {
     calm(r);
     r.app.daemon_features.shares_v1 = true;
-    r.update(UiEvent::Net(NetEvent::View { topic: Topic::Shares, epoch: 1, rev: 1, stale: None, stale_since_ms: None, body: ViewBody::Shares(Default::default()) }));
+    r.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Shares,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Shares(Default::default()),
+    }));
     r.act(UiAction::OpenShares);
 }
 
@@ -996,11 +1128,32 @@ fn cal_all_day(date: &str, end_date: &str) -> serde_json::Value {
 /// March 2027 as the daemon would send it to a user in Los Angeles.
 fn calendar_body() -> thegn_proto::view::CalendarView {
     use thegn_proto::view::{CalendarClockZone, CalendarDayView, CalendarView};
-    let day = |date: &str, events: Vec<serde_json::Value>| CalendarDayView { date: date.into(), events };
-    let planning = cal_event("Quarterly planning", "work", cal_all_day("2027-03-10", "2027-03-11"));
-    let deploy = cal_event("Deploy window", "ops", cal_timed("2027-03-10", 23 * 60, "2027-03-11", 90));
-    let offsite = cal_event("Team offsite", "work", cal_all_day("2027-03-15", "2027-03-18"));
-    let clock = |label: &str, zone: &str, format: &str, offset: i32, next: Option<i64>, after: Option<i32>, home: bool| CalendarClockZone {
+    let day = |date: &str, events: Vec<serde_json::Value>| CalendarDayView {
+        date: date.into(),
+        events,
+    };
+    let planning = cal_event(
+        "Quarterly planning",
+        "work",
+        cal_all_day("2027-03-10", "2027-03-11"),
+    );
+    let deploy = cal_event(
+        "Deploy window",
+        "ops",
+        cal_timed("2027-03-10", 23 * 60, "2027-03-11", 90),
+    );
+    let offsite = cal_event(
+        "Team offsite",
+        "work",
+        cal_all_day("2027-03-15", "2027-03-18"),
+    );
+    let clock = |label: &str,
+                 zone: &str,
+                 format: &str,
+                 offset: i32,
+                 next: Option<i64>,
+                 after: Option<i32>,
+                 home: bool| CalendarClockZone {
         label: label.into(),
         zone: zone.into(),
         format: format.into(),
@@ -1025,24 +1178,65 @@ fn calendar_body() -> thegn_proto::view::CalendarView {
         home_next_transition_at_ms: Some(LA_CHANGE),
         home_offset_after_minutes: Some(-420),
         clocks: vec![
-            clock("home", "America/Los_Angeles", "h24", -480, Some(LA_CHANGE), Some(-420), true),
-            clock("berlin", "Europe/Berlin", "h24", 60, Some(BERLIN_CHANGE), Some(120), false),
+            clock(
+                "home",
+                "America/Los_Angeles",
+                "h24",
+                -480,
+                Some(LA_CHANGE),
+                Some(-420),
+                true,
+            ),
+            clock(
+                "berlin",
+                "Europe/Berlin",
+                "h24",
+                60,
+                Some(BERLIN_CHANGE),
+                Some(120),
+                false,
+            ),
             clock("kolkata", "Asia/Kolkata", "h24", 330, None, None, false),
             clock("tokyo", "Asia/Tokyo", "h24", 540, None, None, false),
         ],
         days: vec![
-            day("2027-03-02", vec![cal_event("Dentist", "home", cal_timed("2027-03-02", 8 * 60 + 30, "2027-03-02", 9 * 60 + 30))]),
-            day("2027-03-10", vec![
-                deploy.clone(),
-                cal_event("Design review", "work", cal_timed("2027-03-10", 13 * 60, "2027-03-10", 14 * 60 + 30)),
-                planning,
-                cal_event("Standup", "work", cal_timed("2027-03-10", 9 * 60 + 30, "2027-03-10", 10 * 60)),
-            ]),
+            day(
+                "2027-03-02",
+                vec![cal_event(
+                    "Dentist",
+                    "home",
+                    cal_timed("2027-03-02", 8 * 60 + 30, "2027-03-02", 9 * 60 + 30),
+                )],
+            ),
+            day(
+                "2027-03-10",
+                vec![
+                    deploy.clone(),
+                    cal_event(
+                        "Design review",
+                        "work",
+                        cal_timed("2027-03-10", 13 * 60, "2027-03-10", 14 * 60 + 30),
+                    ),
+                    planning,
+                    cal_event(
+                        "Standup",
+                        "work",
+                        cal_timed("2027-03-10", 9 * 60 + 30, "2027-03-10", 10 * 60),
+                    ),
+                ],
+            ),
             day("2027-03-11", vec![deploy]),
             day("2027-03-15", vec![offsite.clone()]),
             day("2027-03-16", vec![offsite.clone()]),
             day("2027-03-17", vec![offsite]),
-            day("2027-03-22", vec![cal_event("Release", "ops", cal_timed("2027-03-22", 10 * 60, "2027-03-22", 11 * 60))]),
+            day(
+                "2027-03-22",
+                vec![cal_event(
+                    "Release",
+                    "ops",
+                    cal_timed("2027-03-22", 10 * 60, "2027-03-22", 11 * 60),
+                )],
+            ),
         ],
         ..Default::default()
     }
@@ -1054,8 +1248,14 @@ fn calendar_publish(r: &mut Rig, stale: Option<bool>, since: Option<u64>) {
     r.app.daemon_features.calendar_v1 = true;
     r.app.daemon_features.views_v1 = true;
     r.update(UiEvent::Net(NetEvent::View {
-        topic: Topic::Calendar { year: 2027, month: 3 }, epoch: 1, rev: 1,
-        stale, stale_since_ms: since,
+        topic: Topic::Calendar {
+            year: 2027,
+            month: 3,
+        },
+        epoch: 1,
+        rev: 1,
+        stale,
+        stale_since_ms: since,
         body: ViewBody::Calendar(Box::new(calendar_body())),
     }));
 }
@@ -1078,7 +1278,9 @@ pub fn calendar_refused(r: &mut Rig) {
     r.app.set_fixed_wall_ms(Some(CAL_NOW));
     r.app.daemon_features.calendar_v1 = true;
     r.app.daemon_features.views_v1 = true;
-    r.update(UiEvent::Net(NetEvent::Notice("refused (forbidden_topic:calendar:2027-03): denied".into())));
+    r.update(UiEvent::Net(NetEvent::Notice(
+        "refused (forbidden_topic:calendar:2027-03): denied".into(),
+    )));
     r.act(UiAction::OpenCalendar);
 }
 
@@ -1229,7 +1431,10 @@ pub fn panel_scrolled(r: &mut Rig) {
 /// Global search with grouped file matches and a visible highlighted query.
 pub fn global_search(r: &mut Rig) {
     calm(r);
-    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures { search_v1: true, ..Default::default() })));
+    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures {
+        search_v1: true,
+        ..Default::default()
+    })));
     r.act(UiAction::SearchFiles);
     type_text(r, "main");
     press(r, Key::Enter);
@@ -1241,9 +1446,30 @@ pub fn global_search(r: &mut Rig) {
         generation,
         result: Ok(SearchQueryReply {
             results: vec![
-                SearchResultRow { path: "src/main.rs".into(), line: 18, column: 5, preview: "fn main() {".into(), replacement: None, worktree: "/demo/alpha".into() },
-                SearchResultRow { path: "src/main.rs".into(), line: 24, column: 9, preview: "run_main();".into(), replacement: None, worktree: "/demo/alpha".into() },
-                SearchResultRow { path: "src/lib.rs".into(), line: 3, column: 1, preview: "mod main;".into(), replacement: None, worktree: "/demo/alpha".into() },
+                SearchResultRow {
+                    path: "src/main.rs".into(),
+                    line: 18,
+                    column: 5,
+                    preview: "fn main() {".into(),
+                    replacement: None,
+                    worktree: "/demo/alpha".into(),
+                },
+                SearchResultRow {
+                    path: "src/main.rs".into(),
+                    line: 24,
+                    column: 9,
+                    preview: "run_main();".into(),
+                    replacement: None,
+                    worktree: "/demo/alpha".into(),
+                },
+                SearchResultRow {
+                    path: "src/lib.rs".into(),
+                    line: 3,
+                    column: 1,
+                    preview: "mod main;".into(),
+                    replacement: None,
+                    worktree: "/demo/alpha".into(),
+                },
             ],
             offset: 0,
             truncated: false,
@@ -1257,31 +1483,83 @@ pub fn launch_picker(r: &mut Rig) {
     r.act(UiAction::FocusSidebar);
     r.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = r.act(UiAction::LaunchMenu);
-    let generation = fx.into_iter().find_map(|e| match e {
-        thegn_gui::app::Effect::Net(thegn_gui::net::NetCmd::LaunchCatalog { generation }) => Some(generation),
-        _ => None,
-    }).expect("launch picker requests catalog");
-    r.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result: Ok(thegn_proto::control_dto::LaunchCatalogReply { entries: vec![
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"preset:review".into(), label:"Code review".into(), kind:"preset".into(), description:"Two panes for review and tests".into(), launchable:true },
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"agent:claude".into(), label:"Claude".into(), kind:"agent".into(), description:"Interactive coding agent".into(), launchable:true },
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"tool:lazygit".into(), label:"Lazygit".into(), kind:"tool".into(), description:"Git terminal interface".into(), launchable:true },
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"shell".into(), label:"Shell".into(), kind:"shell".into(), description:"Interactive shell".into(), launchable:true },
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"tool:missing".into(), label:"Unavailable tool".into(), kind:"tool".into(), description:"Not configured on this daemon".into(), launchable:false },
-    ]}) }));
+    let generation = fx
+        .into_iter()
+        .find_map(|e| match e {
+            thegn_gui::app::Effect::Net(thegn_gui::net::NetCmd::LaunchCatalog { generation }) => {
+                Some(generation)
+            }
+            _ => None,
+        })
+        .expect("launch picker requests catalog");
+    r.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "preset:review".into(),
+                    label: "Code review".into(),
+                    kind: "preset".into(),
+                    description: "Two panes for review and tests".into(),
+                    launchable: true,
+                },
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "agent:claude".into(),
+                    label: "Claude".into(),
+                    kind: "agent".into(),
+                    description: "Interactive coding agent".into(),
+                    launchable: true,
+                },
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "tool:lazygit".into(),
+                    label: "Lazygit".into(),
+                    kind: "tool".into(),
+                    description: "Git terminal interface".into(),
+                    launchable: true,
+                },
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "shell".into(),
+                    label: "Shell".into(),
+                    kind: "shell".into(),
+                    description: "Interactive shell".into(),
+                    launchable: true,
+                },
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "tool:missing".into(),
+                    label: "Unavailable tool".into(),
+                    kind: "tool".into(),
+                    description: "Not configured on this daemon".into(),
+                    launchable: false,
+                },
+            ],
+        }),
+    }));
 }
 
 /// The Exec route's typed no_scope refusal, with the picker left open.
 pub fn launch_exec_refused(r: &mut Rig) {
     launch_picker(r);
     press(r, Key::Enter);
-    let generation = match r.app.overlay() { Some(thegn_gui::surfaces::Overlay::Launch(state)) => state.generation, _ => 0 };
-    r.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation, result: Err(thegn_gui::net::MutationError { code: Some("no_scope".into()), message:"missing required scope: exec".into() }) }));
+    let generation = match r.app.overlay() {
+        Some(thegn_gui::surfaces::Overlay::Launch(state)) => state.generation,
+        _ => 0,
+    };
+    r.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation,
+        result: Err(thegn_gui::net::MutationError {
+            code: Some("no_scope".into()),
+            message: "missing required scope: exec".into(),
+        }),
+    }));
 }
 
 /// The guarded replacement confirm, initially focused on Cancel.
 pub fn search_replace_confirm(r: &mut Rig) {
     calm(r);
-    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures { search_v1: true, ..Default::default() })));
+    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures {
+        search_v1: true,
+        ..Default::default()
+    })));
     r.act(UiAction::SearchReplaceOpen);
     type_text(r, "main");
     press(r, Key::Tab);
@@ -1296,8 +1574,22 @@ pub fn search_replace_confirm(r: &mut Rig) {
         result: Ok(SearchReplaceReply {
             plan_id: "demo-plan-01".into(),
             replacements: vec![
-                SearchResultRow { path: "src/main.rs".into(), line: 18, column: 5, preview: "fn main() {".into(), replacement: Some("fn start() {".into()), worktree: "/demo/alpha".into() },
-                SearchResultRow { path: "src/lib.rs".into(), line: 3, column: 1, preview: "mod main;".into(), replacement: Some("mod start;".into()), worktree: "/demo/alpha".into() },
+                SearchResultRow {
+                    path: "src/main.rs".into(),
+                    line: 18,
+                    column: 5,
+                    preview: "fn main() {".into(),
+                    replacement: Some("fn start() {".into()),
+                    worktree: "/demo/alpha".into(),
+                },
+                SearchResultRow {
+                    path: "src/lib.rs".into(),
+                    line: 3,
+                    column: 1,
+                    preview: "mod main;".into(),
+                    replacement: Some("mod start;".into()),
+                    worktree: "/demo/alpha".into(),
+                },
             ],
             applied: 0,
             files: Vec::new(),
@@ -1327,8 +1619,16 @@ pub fn search_replace_applied(r: &mut Rig) {
             replacements: Vec::new(),
             applied: 1,
             files: vec![
-                thegn_proto::control_dto::SearchApplyFile { path: "src/main.rs".into(), applied: 1, error: None },
-                thegn_proto::control_dto::SearchApplyFile { path: "src/lib.rs".into(), applied: 0, error: Some("the final rename failed: permission denied".into()) },
+                thegn_proto::control_dto::SearchApplyFile {
+                    path: "src/main.rs".into(),
+                    applied: 1,
+                    error: None,
+                },
+                thegn_proto::control_dto::SearchApplyFile {
+                    path: "src/lib.rs".into(),
+                    applied: 0,
+                    error: Some("the final rename failed: permission denied".into()),
+                },
             ],
         }),
     }));
@@ -1342,14 +1642,20 @@ pub fn search_replace_stale(r: &mut Rig) {
     let generation = search_generation(r);
     r.update(UiEvent::Net(NetEvent::SearchReplaceResult {
         generation,
-        result: Err(thegn_gui::net::MutationError { code: Some("failed_precondition".into()), message: "plan does not match the files".into() }),
+        result: Err(thegn_gui::net::MutationError {
+            code: Some("failed_precondition".into()),
+            message: "plan does not match the files".into(),
+        }),
     }));
 }
 
 /// A glob the daemon would refuse, stopped in its field before any request.
 pub fn search_invalid_glob(r: &mut Rig) {
     calm(r);
-    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures { search_v1: true, ..Default::default() })));
+    r.update(UiEvent::Net(NetEvent::Features(DaemonFeatures {
+        search_v1: true,
+        ..Default::default()
+    })));
     r.act(UiAction::SearchFiles);
     type_text(r, "main");
     press(r, Key::Tab);

@@ -4,8 +4,8 @@ mod golden;
 use crate::actions::UiAction;
 use crate::demo;
 use crate::net::{NetCmd, NetEvent};
-use thegn_term::input::{Key, Mods};
 use thegn_gfx::{CosmicText, FontFamily};
+use thegn_term::input::{Key, Mods};
 use thegn_ui_core::render_plan::{RenderPlan, plan};
 
 struct Rig {
@@ -339,7 +339,11 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
         r.app.notice
     );
     assert_eq!(r.app.layout().pin_panes.len(), 2);
-    assert_eq!(r.app.layout().panes.len(), 1, "the last pane stays in the center");
+    assert_eq!(
+        r.app.layout().panes.len(),
+        1,
+        "the last pane stays in the center"
+    );
     let action_target = r.app.input_target_id().unwrap();
     assert_eq!(r.app.session_pin_strip().selected, Some(action_target));
     let other = r
@@ -385,13 +389,19 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
         text: Some("k".into()),
         mods: Mods::NONE,
     }));
-    assert!(key.iter().any(|effect| matches!(effect,
-        Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"k"
-    )), "typing follows the focused pin");
+    assert!(
+        key.iter().any(|effect| matches!(effect,
+            Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"k"
+        )),
+        "typing follows the focused pin"
+    );
     let paste = r.app.update(UiEvent::Paste("paste-to-pin".into()));
-    assert!(paste.iter().any(|effect| matches!(effect,
-        Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"paste-to-pin"
-    )), "paste follows the focused pin");
+    assert!(
+        paste.iter().any(|effect| matches!(effect,
+            Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"paste-to-pin"
+        )),
+        "paste follows the focused pin"
+    );
     r.act(UiAction::from_id("gui-promote-pin-to-center").expect("GUI return action"));
     assert!(r.app.layout().panes.iter().any(|pane| pane.id == other));
     assert_eq!(r.app.session_pin_strip().panes, vec![action_target]);
@@ -441,7 +451,13 @@ fn promote_pin_route_refuses_to_pin_the_sole_center_pane() {
     let pane = r.app.tab().unwrap().focus;
     r.act(UiAction::from_id("promote-pin").expect("audited promote-pin route"));
     assert!(r.app.session_pin_strip().panes.is_empty());
-    assert!(r.app.layout().panes.iter().any(|visible| visible.id == pane));
+    assert!(
+        r.app
+            .layout()
+            .panes
+            .iter()
+            .any(|visible| visible.id == pane)
+    );
     assert!(r.app.session_model().owns_pane(pane));
 }
 
@@ -474,7 +490,10 @@ fn hidden_pin_strip_keeps_local_placement_and_unpin_restores_the_pane() {
         text: Some("k".into()),
         mods: Mods::NONE,
     }));
-    assert!(!to_pin(&key), "a hidden pin must not remain the typing target");
+    assert!(
+        !to_pin(&key),
+        "a hidden pin must not remain the typing target"
+    );
     r.act(UiAction::FocusCenter);
     assert_ne!(
         r.app.tab().unwrap().focus,
@@ -1044,10 +1063,14 @@ fn accessibility_sidebar_actions_follow_row_keys_before_redraw() {
 #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
 fn delayed_native_sidebar_requests_are_invalidated_by_visibility_and_layout() {
     let mut r = Rig::sized(1200, 700, 1.0);
-    r.app
-        .update(UiEvent::Action(UiAction::AttachSession("build-7f3a".into())));
+    r.app.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
     r.frame();
-    assert!(!r.app.tabs.is_empty(), "fullscreen zoom requires an attached tab");
+    assert!(
+        !r.app.tabs.is_empty(),
+        "fullscreen zoom requires an attached tab"
+    );
     let retained = r.app.hit_map().lock().clone();
     let previous = crate::a11y::Tree::from_app(&r.app, &retained);
     let worktree_keys: Vec<_> = r
@@ -1121,7 +1144,9 @@ fn delayed_native_sidebar_requests_are_invalidated_by_visibility_and_layout() {
     assert_ne!(current_index, old_index, "daemon update moves the row");
     assert_eq!(
         visible.get(row_id).and_then(|node| node.action),
-        Some(crate::a11y::Action::Activate(Hit::SidebarRow(current_index)))
+        Some(crate::a11y::Action::Activate(Hit::SidebarRow(
+            current_index
+        )))
     );
     assert!(crate::a11y::native::action_for_request(&visible, &focus).is_some());
     assert!(crate::a11y::native::action_for_request(&visible, &click).is_some());
@@ -1164,11 +1189,7 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     let removed = worktree_keys[0].clone();
     let id = |key: &crate::model::RowKey, plus: bool| {
         let element = crate::ui::id::ElementId::new(12, key);
-        crate::a11y::NodeId::from_element(if plus {
-            element.child("plus")
-        } else {
-            element
-        })
+        crate::a11y::NodeId::from_element(if plus { element.child("plus") } else { element })
     };
     let row_id = id(&target, false);
     let plus_id = id(&target, true);
@@ -1180,8 +1201,14 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     r.act(UiAction::OpenPalette);
     let focus_before = r.app.focus;
     let focus_fx = tree.focus(row_id, &mut r.app);
-    assert!(focus_fx.is_empty(), "a palette refuses a delayed focus request");
-    assert_eq!(r.app.focus, focus_before, "focus does not move behind a palette");
+    assert!(
+        focus_fx.is_empty(),
+        "a palette refuses a delayed focus request"
+    );
+    assert_eq!(
+        r.app.focus, focus_before,
+        "focus does not move behind a palette"
+    );
     let row_fx = tree.activate(row_id, &mut r.app);
     let plus_fx = tree.activate(plus_id, &mut r.app);
     assert_eq!(r.app.selected, selected_before, "a palette owns activation");
@@ -1189,16 +1216,32 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
         row_fx.is_empty() && plus_fx.is_empty(),
         "a palette refuses a delayed row or plus: {row_fx:?} {plus_fx:?}"
     );
-    assert_eq!(r.app.tabs.len(), tabs_at_start, "no tab opens under a palette");
-    assert!(r.app.palette.is_some(), "the refused activation left the palette alone");
-    assert!(r.app.dialog.is_none(), "the stale plus does not open a dialog");
+    assert_eq!(
+        r.app.tabs.len(),
+        tabs_at_start,
+        "no tab opens under a palette"
+    );
+    assert!(
+        r.app.palette.is_some(),
+        "the refused activation left the palette alone"
+    );
+    assert!(
+        r.app.dialog.is_none(),
+        "the stale plus does not open a dialog"
+    );
     r.act(UiAction::ClosePalette);
 
     r.act(UiAction::ToggleSidebar);
     let focus_before = r.app.focus;
     assert!(tree.focus(row_id, &mut r.app).is_empty());
-    assert_eq!(r.app.focus, focus_before, "focus does not move to a hidden sidebar");
-    assert!(!r.app.sidebar_visible, "and the hidden sidebar stays hidden");
+    assert_eq!(
+        r.app.focus, focus_before,
+        "focus does not move to a hidden sidebar"
+    );
+    assert!(
+        !r.app.sidebar_visible,
+        "and the hidden sidebar stays hidden"
+    );
     let row_fx = tree.activate(row_id, &mut r.app);
     let plus_fx = tree.activate(plus_id, &mut r.app);
     assert_eq!(r.app.selected, selected_before, "a hidden sidebar is inert");
@@ -1206,7 +1249,11 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
         row_fx.is_empty() && plus_fx.is_empty(),
         "a hidden sidebar refuses a delayed row or plus: {row_fx:?} {plus_fx:?}"
     );
-    assert_eq!(r.app.tabs.len(), tabs_at_start, "no tab opens from a hidden sidebar");
+    assert_eq!(
+        r.app.tabs.len(),
+        tabs_at_start,
+        "no tab opens from a hidden sidebar"
+    );
     assert!(r.app.dialog.is_none(), "the hidden plus is inert");
 
     // Remove an earlier daemon row before the browser can publish a new tree.
@@ -1214,9 +1261,7 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     // resolves at its new index and the removed plus cannot target a neighbor.
     r.act(UiAction::ToggleSidebar);
     let mut worktrees = demo::worktrees();
-    worktrees.retain(|worktree| {
-        crate::model::RowKey::Worktree(worktree.path.clone()) != removed
-    });
+    worktrees.retain(|worktree| crate::model::RowKey::Worktree(worktree.path.clone()) != removed);
     r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
     let current_index = r.app.rows.iter().position(|row| row.key == target).unwrap();
     tree.activate(row_id, &mut r.app);
@@ -1230,12 +1275,20 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     let removed_fx = tree.activate(removed_plus_id, &mut r.app);
     assert!(removed_fx.is_empty(), "removed identities stay inert");
     assert!(r.app.dialog.is_none(), "removed identities stay inert");
-    assert_eq!(r.app.tabs.len(), tabs_before, "no shell opens for a removed row");
+    assert_eq!(
+        r.app.tabs.len(),
+        tabs_before,
+        "no shell opens for a removed row"
+    );
     // The plus opens a new shell tab for its worktree (it never opens a dialog),
     // so the surviving control is witnessed by its effects and the new tab.
     let plus_fx = tree.activate(plus_id, &mut r.app);
     assert!(!plus_fx.is_empty(), "the surviving plus still activates");
-    assert_eq!(r.app.tabs.len(), tabs_before + 1, "the surviving plus opens a shell");
+    assert_eq!(
+        r.app.tabs.len(),
+        tabs_before + 1,
+        "the surviving plus opens a shell"
+    );
     // It opened the tab for the RIGHT worktree, not a neighbour that shifted
     // into the removed row's slot.
     let target_path = r
@@ -1243,9 +1296,7 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
         .rows
         .iter()
         .find_map(|row| match &row.kind {
-            crate::model::RowKind::Worktree { path, .. } if row.key == target => {
-                Some(path.clone())
-            }
+            crate::model::RowKind::Worktree { path, .. } if row.key == target => Some(path.clone()),
             _ => None,
         })
         .expect("the target is still a worktree row");
@@ -1688,7 +1739,9 @@ fn click_rect(r: &mut Rig, rect: thegn_gfx::Rect) {
 
 fn mast_expanded(r: &Rig, hit: crate::hit::Hit) -> Option<bool> {
     let tree = crate::a11y::Tree::from_app(&r.app, &r.app.hit_map().lock().clone());
-    tree.nodes().find(|n| n.hit == Some(hit)).and_then(|n| n.states.expanded)
+    tree.nodes()
+        .find(|n| n.hit == Some(hit))
+        .and_then(|n| n.states.expanded)
 }
 
 /// 1280x800 at scale 2.65 is 483 logical px: too narrow for sidebar + panes +
@@ -1704,14 +1757,21 @@ fn a_narrow_window_reaches_the_sidebar_from_the_masthead_and_returns_to_the_pane
     assert!(r.app.is_narrow());
     let l = r.app.layout();
     assert!(l.sidebar.is_none() && l.panel.is_none() && l.center.w > 0.0);
-    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(false), "nothing is shown yet");
+    assert_eq!(
+        mast_expanded(&r, Hit::MastSidebar),
+        Some(false),
+        "nothing is shown yet"
+    );
     assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(false));
 
     // One click on the masthead sidebar button brings the sidebar up.
     click_rect(&mut r, l.mast_sidebar);
     let l = r.app.layout();
     assert!(l.sidebar.is_some(), "the masthead button shows the sidebar");
-    assert!(l.panes.is_empty() && l.center.w == 0.0, "one zone at a time");
+    assert!(
+        l.panes.is_empty() && l.center.w == 0.0,
+        "one zone at a time"
+    );
     assert_eq!(r.app.focus, crate::app::Focus::Sidebar);
     assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(true));
     assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(false));

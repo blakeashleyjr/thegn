@@ -55,12 +55,12 @@ pub use scene::{
     ListUniform, QuadInstance, Rect, Rgba, Scene,
 };
 pub use stats::{FrameRecorder, FrameSummary, FrameWork};
+#[cfg(not(target_arch = "wasm32"))]
+pub use text::SystemFonts;
 pub use text::{
     CosmicText, DecorationMetrics, FontFamily, LineMetrics, SUBPIXEL_STEPS, ShapedText, TextStyle,
     TextSystem, split_subpixel,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use text::SystemFonts;
 
 /// Re-exported so shells name the same wgpu version.
 pub use wgpu;

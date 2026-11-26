@@ -45,8 +45,8 @@ mod diff;
 mod empty;
 mod handles;
 pub(crate) mod masthead;
-mod monitor;
 mod media;
+mod monitor;
 mod palette;
 mod panel;
 mod pins;
@@ -538,10 +538,7 @@ impl View {
                 // second time using a different font.
                 let text = run.text.clone();
                 let (col, text) = if let Some(clip) = list.clip {
-                    if y_px < clip.y
-                        || x_px >= clip.x + clip.w
-                        || y_px >= clip.y + clip.h
-                    {
+                    if y_px < clip.y || x_px >= clip.x + clip.w || y_px >= clip.y + clip.h {
                         continue;
                     }
                     let Some(projected) = clip_recording_run(&text, x_px, clip, cell_w) else {
@@ -621,10 +618,10 @@ impl View {
     }
 
     fn cell_at(&mut self, text: &mut dyn TextSystem, px: f32) -> (f32, f32) {
-        let m = self
-            .engine
-            .cache
-            .metrics(text, &TextStyle::new(thegn_gfx::FontFamily::TerminalMono, px));
+        let m = self.engine.cache.metrics(
+            text,
+            &TextStyle::new(thegn_gfx::FontFamily::TerminalMono, px),
+        );
         (
             m.cell_advance.round().max(1.0),
             m.line_height.round().max(1.0),
@@ -948,9 +945,8 @@ impl View {
         pv.renderer.set_font_size(text, px);
         // A hollow cursor outside the focused pane; a steady one there unless
         // the blink phase says otherwise.
-        let focused = app.window_focused
-            && app.focus == Focus::Center
-            && app.input_target_id() == Some(g.id);
+        let focused =
+            app.window_focused && app.focus == Focus::Center && app.input_target_id() == Some(g.id);
         pv.renderer.set_focused(focused);
         pv.grid.set_blink_on(app.blink_on || !focused);
         let hovered: &[thegn_gfx::CellRange] = match &pane.hover_link {
@@ -1076,12 +1072,7 @@ fn clear_recording_rect(canvas: &mut [Vec<String>], rect: Rect, cell_w: f32, cel
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn clip_recording_run(
-    text: &str,
-    x: f32,
-    clip: Rect,
-    cell_w: f32,
-) -> Option<(usize, String)> {
+fn clip_recording_run(text: &str, x: f32, clip: Rect, cell_w: f32) -> Option<(usize, String)> {
     let mut px = x;
     let mut start = None;
     let mut out = String::new();

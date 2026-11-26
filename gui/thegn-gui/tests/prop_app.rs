@@ -923,7 +923,8 @@ fn an_observer_refuses_input_resize_and_kill_until_made_interactive() {
     // Killing asks first (Cancel is the default); Tab to the Kill button, Enter.
     let ask = sim.app.update(UiEvent::Action(UiAction::KillSession));
     assert!(
-        !ask.iter().any(|e| matches!(e, Effect::Net(NetCmd::Kill { .. }))),
+        !ask.iter()
+            .any(|e| matches!(e, Effect::Net(NetCmd::Kill { .. }))),
         "a kill is confirmed before it is sent: {ask:?}"
     );
     assert!(sim.app.dialog.is_some(), "the confirmation is open");
