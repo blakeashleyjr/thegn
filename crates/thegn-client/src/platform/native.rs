@@ -291,6 +291,11 @@ async fn dial_unix(_path: &std::path::Path) -> Result<BoxIo, ClientError> {
 async fn dial_pipe(name: &str) -> Result<BoxIo, ClientError> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
+    // Defence in depth: `default_transport_with` already refused a bad name,
+    // but this is where the name reaches CreateFile.
+    crate::validate_pipe_name(name)
+        .map_err(|why| ClientError::Connect(format!("refusing pipe endpoint {name:?}: {why}")))?;
+
     // ERROR_PIPE_BUSY means the daemon is alive and all instances are busy;
     // retry briefly while its listener creates the next instance.
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -460,6 +465,11 @@ pub fn default_transport_with(
         transport = transport.allow_plaintext_non_loopback();
     }
     transport.checked_token()?;
+    // A pipe is trusted like a unix socket (no token), so a name that could
+    // leave the local pipe namespace is refused before anything dials it.
+    if let Endpoint::Pipe(name) = &transport.endpoint {
+        Endpoint::pipe(name)?;
+    }
     Ok(Arc::new(transport))
 }
 
@@ -479,6 +489,12 @@ pub fn jitter_unit() -> f64 {
 
 /// Milliseconds on a monotonic clock, from an arbitrary per-process origin.
 pub fn monotonic_ms() -> u64 {
+    // Unit tests only: a test that froze its thread's clock (see
+    // `platform::test_clock`) reads that instead.
+    #[cfg(test)]
+    if let Some(frozen) = super::test_clock::now() {
+        return frozen;
+    }
     use std::sync::OnceLock;
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     u64::try_from(

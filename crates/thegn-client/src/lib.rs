@@ -37,7 +37,9 @@ mod transport;
 mod views;
 
 pub use backoff::ReconnectPolicy;
-pub use client::{CallOptions, Client, Endpoint, is_mutating_request};
+pub use client::{
+    CallOptions, Client, Endpoint, PIPE_PREFIX, is_mutating_request, validate_pipe_name,
+};
 pub use dto::{AttachKind, SessionInfo};
 pub use error::ClientError;
 pub use stream::{LiveStream, StreamItem, StreamSender};

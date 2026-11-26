@@ -171,12 +171,18 @@ pub fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// Build the local endpoint from an explicit socket setting. Windows daemon
-/// endpoints are passed as their stable `\\.\pipe\...` name.
-pub fn local_endpoint(path: &Path) -> thegn_client::Endpoint {
-    const PIPE_PREFIX: &str = r"\\.\pipe\";
-    match path.to_str().filter(|s| s.starts_with(PIPE_PREFIX)) {
-        Some(name) => thegn_client::Endpoint::Pipe(name.to_owned()),
-        None => thegn_client::Endpoint::Unix(path.to_path_buf()),
+/// endpoints are passed as their stable `\\.\pipe\thegn-...` name.
+///
+/// Anything that starts with `\\` is meant as a pipe and must be a *local*
+/// pipe the daemon could have derived ([`thegn_client::validate_pipe_name`]):
+/// the client types into whatever answers a pipe without a token, and
+/// `\\.\pipe\..\UNC\host\pipe\x` would reach a remote SMB pipe. The name
+/// comes from `--socket` or `THEGN_CONTROL_SOCKET`, so it is checked here, with
+/// the reason, rather than dialled.
+pub fn local_endpoint(path: &Path) -> Result<thegn_client::Endpoint, String> {
+    match path.to_str().filter(|s| s.starts_with(r"\\")) {
+        Some(name) => thegn_client::Endpoint::pipe(name).map_err(|e| e.to_string()),
+        None => Ok(thegn_client::Endpoint::Unix(path.to_path_buf())),
     }
 }
 
@@ -221,12 +227,36 @@ mod tests {
         let pipe = Path::new(r"\\.\pipe\thegn-gui-fixture");
         assert_eq!(
             local_endpoint(pipe),
-            thegn_client::Endpoint::Pipe(pipe.to_string_lossy().into_owned())
+            Ok(thegn_client::Endpoint::Pipe(
+                pipe.to_string_lossy().into_owned()
+            ))
         );
         assert_eq!(
             local_endpoint(Path::new("/tmp/thegn.sock")),
-            thegn_client::Endpoint::Unix(PathBuf::from("/tmp/thegn.sock"))
+            Ok(thegn_client::Endpoint::Unix(PathBuf::from(
+                "/tmp/thegn.sock"
+            )))
         );
+    }
+
+    #[test]
+    fn local_endpoint_refuses_pipe_names_that_leave_the_local_namespace() {
+        for bad in [
+            r"\\.\pipe\..\UNC\host\pipe\x",
+            r"\\.\pipe\thegn-..\x",
+            r"\\server\pipe\thegn-x",
+            r"\\.\pipe\other-x",
+            r"\\.\pipe\thegn-a/b",
+            r"\\.\pipe\",
+        ] {
+            let refused = local_endpoint(Path::new(bad));
+            assert!(
+                refused.as_ref().is_err_and(|why| why.contains("refusing pipe endpoint")),
+                "{bad}: {refused:?}"
+            );
+        }
+        // A unix path that merely mentions a pipe is still a unix path.
+        assert!(local_endpoint(Path::new("/run/thegn/pipe/thegn-x")).is_ok());
     }
 
     #[test]

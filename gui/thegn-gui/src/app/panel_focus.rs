@@ -229,6 +229,14 @@ impl App {
 
     /// `focus-panel`: show the panel if it is hidden and give it the keyboard.
     pub(super) fn focus_panel(&mut self, fx: &mut Vec<Effect>) {
+        self.focus_panel_with(fx, false);
+    }
+
+    /// [`Self::focus_panel`]; `whole_window` is the narrow-window masthead
+    /// button, for which the panel takes the whole window when it is the zone
+    /// shown, so the keyboard's "is there room beside the panes" check is
+    /// skipped.
+    fn focus_panel_with(&mut self, fx: &mut Vec<Effect>, whole_window: bool) {
         if self.panel_worktree().is_none() {
             self.notice = Some("panel: select a worktree first".into());
             self.damage.statusbar = true;
@@ -241,7 +249,7 @@ impl App {
             self.geometry();
             self.sync_panel(fx);
         }
-        if !self.panel_present() {
+        if !whole_window && !self.panel_present() {
             // A narrow window (or a fullscreen pane) leaves no room for it.
             self.notice = Some("panel: no room for it in this window".into());
             self.damage.statusbar = true;
@@ -251,6 +259,31 @@ impl App {
         self.focus = Focus::Panel;
         self.reveal_panel_cursor();
         self.input_chrome();
+    }
+
+    /// The masthead sidebar / panel button (and `toggle-sidebar` /
+    /// `toggle-panel`) in a window narrow enough to show one zone at a time.
+    /// Hiding a zone that is not on screen would change nothing visible, so the
+    /// button instead brings the zone up and gives it the keyboard, and a press
+    /// while it is up returns to the panes. A pointer- or touch-only user can
+    /// therefore always reach the sidebar and always get back.
+    pub(super) fn narrow_toggle(&mut self, zone: Focus, fx: &mut Vec<Effect>) {
+        let up = self.focus == zone
+            && match zone {
+                Focus::Sidebar => self.sidebar_shown(),
+                Focus::Panel => self.panel_shown(),
+                Focus::Center => true,
+            };
+        if up {
+            self.focus = Focus::Center;
+            self.geometry();
+            self.input_chrome();
+            return;
+        }
+        match zone {
+            Focus::Panel => self.focus_panel_with(fx, true),
+            _ => self.dispatch(UiAction::FocusSidebar, fx),
+        }
     }
 
     /// The next (or previous) region of sidebar, panes, panel.

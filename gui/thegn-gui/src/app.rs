@@ -742,32 +742,59 @@ impl App {
             && self.pair.is_none()
     }
 
-    /// The layout for the current state.
-    pub fn layout(&self) -> Layout {
+    /// What the layout depends on, for the current state.
+    fn layout_input(&self) -> LayoutInput {
         // A fullscreen-zoomed pane takes the window: the side zones step away.
         let wide = self.session.zoom() != Grow::Fullscreen;
-        let selected = match self.focus {
+        LayoutInput {
+            size: self.size,
+            scale: self.scale,
+            sidebar: (self.sidebar_visible && wide).then_some(self.sidebar_w),
+            panel: (self.panel_visible && wide).then_some(self.panel_w),
+            tabs: self.tabs.len(),
+            bottom_band: if self.touch_accessory_visible() {
+                crate::ui::tokens::size::TOUCH_ROW_H + 2.0 * crate::ui::tokens::space::SM
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// The layout for the current state.
+    pub fn layout(&self) -> Layout {
+        self.layout_for(self.focus)
+    }
+
+    /// The layout as it would be with the keyboard on `focus`. Only a narrow
+    /// window cares: it shows the one zone focus is in.
+    pub(crate) fn layout_for(&self, focus: Focus) -> Layout {
+        let selected = match focus {
             Focus::Sidebar => layout::NarrowZone::Sidebar,
             Focus::Center => layout::NarrowZone::Center,
             Focus::Panel => layout::NarrowZone::Panel,
         };
         let l = layout::compute_adaptive(
-            &LayoutInput {
-                size: self.size,
-                scale: self.scale,
-                sidebar: (self.sidebar_visible && wide).then_some(self.sidebar_w),
-                panel: (self.panel_visible && wide).then_some(self.panel_w),
-                tabs: self.tabs.len(),
-                bottom_band: if self.touch_accessory_visible() {
-                    crate::ui::tokens::size::TOUCH_ROW_H + 2.0 * crate::ui::tokens::space::SM
-                } else {
-                    0.0
-                },
-            },
+            &self.layout_input(),
             self.tab().map(|t| &t.tree),
             selected,
         );
         self.tui_layout(l)
+    }
+
+    /// Whether the window is too narrow for every configured zone, so one
+    /// zone is shown at a time (the one the keyboard is in).
+    pub fn is_narrow(&self) -> bool {
+        layout::is_narrow(&self.layout_input())
+    }
+
+    /// Whether the sidebar is on screen now (visible, and given room).
+    pub fn sidebar_shown(&self) -> bool {
+        self.layout().sidebar.is_some()
+    }
+
+    /// Whether the right panel is on screen now (visible, and given room).
+    pub fn panel_shown(&self) -> bool {
+        self.layout().panel.is_some()
     }
 
     /// The palette's geometry, when open.
@@ -1326,7 +1353,7 @@ impl App {
         self.sidebar_geometry.set_heights(
             self.rows
                 .iter()
-                .map(|row| (layout::row_height(&row.kind) * self.scale).round()),
+                .map(|row| layout::sidebar_row_height(&row.kind, self.scale)),
         );
     }
 
@@ -1830,6 +1857,11 @@ impl App {
     /// outside the painted virtual window, so this path cannot depend on a
     /// pointer hit region.
     pub(crate) fn focus_sidebar_row(&mut self, index: usize) -> Vec<Effect> {
+        // A delayed focus request must not move the keyboard (or the selection)
+        // behind a modal, any more than a delayed activation may.
+        if !self.sidebar_a11y_actions_available() {
+            return Vec::new();
+        }
         let Some(key) = self.rows.get(index).map(|row| row.key.clone()) else {
             return Vec::new();
         };
@@ -1894,8 +1926,14 @@ impl App {
     /// sidebar in the current UI state. The published browser tree can lag a
     /// frame behind modal, layout, and daemon updates.
     pub(crate) fn sidebar_a11y_actions_available(&self) -> bool {
-        self.layout().sidebar.is_some()
-            && self.palette.is_none()
+        self.layout().sidebar.is_some() && self.a11y_not_behind_modal()
+    }
+
+    /// Whether no palette, dialog, overlay, pairing or search owns input. A
+    /// delayed browser accessibility request that arrives while one does is
+    /// stale: it was made against a frame that has since been covered.
+    pub(crate) fn a11y_not_behind_modal(&self) -> bool {
+        self.palette.is_none()
             && !self.overlay_open()
             && self.pair.is_none()
             && self.surfaces.overlay.is_none()
@@ -2112,6 +2150,8 @@ impl App {
                 }
             }
             UiAction::SyncPanes => self.toggle_sync_panes(),
+            UiAction::ToggleSidebar if self.is_narrow() => self.narrow_toggle(Focus::Sidebar, fx),
+            UiAction::TogglePanel if self.is_narrow() => self.narrow_toggle(Focus::Panel, fx),
             UiAction::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 if self.sidebar_visible {

@@ -409,9 +409,20 @@ pub struct Shell {
     #[cfg(target_arch = "wasm32")]
     layout_frozen: bool,
     window_requested: bool,
-    /// Optional native fixture receipt, written only after a frame is presented.
+    /// Optional native fixture receipt (`THEGN_GUI_RENDER_RECEIPT`), off unless
+    /// that variable names a file. **It is the accessibility dump of the
+    /// window: every visible pane's terminal text, the sidebar's paths and
+    /// worktree names.** It exists for `test/gui/remote-view-fixture.sh`, which
+    /// needs the daemon-supplied rows and panel to have arrived, so it is
+    /// rewritten after a presented frame, but only when the dump changed: a
+    /// settled window writes nothing. Do not enable it casually. The file is
+    /// created 0600 and swapped in by rename (`files::write_private_atomic`).
     #[cfg(not(target_arch = "wasm32"))]
     render_receipt: Option<std::path::PathBuf>,
+    /// What the receipt last held; a presented frame whose dump is the same
+    /// writes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    render_receipt_last: String,
     facts: StatusFacts,
     facts_at: Option<Instant>,
     keys: keys::ChordGate,
@@ -661,6 +672,8 @@ impl Shell {
             render_receipt: std::env::var_os("THEGN_GUI_RENDER_RECEIPT")
                 .filter(|path| !path.is_empty())
                 .map(std::path::PathBuf::from),
+            #[cfg(not(target_arch = "wasm32"))]
+            render_receipt_last: String::new(),
             facts: StatusFacts::default(),
             facts_at: None,
             keys,
@@ -1509,6 +1522,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                 let effects = self.a11y_tree.activate(id, &mut self.app);
                 self.apply(effects, Some(event_loop));
             }
+            // A request published before a modal opened is stale.
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11ySidebarMove(_) if !self.app.a11y_not_behind_modal() => {}
             #[cfg(target_arch = "wasm32")]
             UserEvent::A11ySidebarMove(direction) => {
                 let mut effects = self.app.update(crate::app::UiEvent::Action(
@@ -1519,6 +1535,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                 )));
                 self.apply(effects, Some(event_loop));
             }
+            // A request published before a modal opened is stale.
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11yFocusSidebar if !self.app.a11y_not_behind_modal() => {}
             #[cfg(target_arch = "wasm32")]
             UserEvent::A11yFocusSidebar => {
                 let effects = self.app.update(crate::app::UiEvent::Action(
@@ -1526,6 +1545,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                 ));
                 self.apply(effects, Some(event_loop));
             }
+            // A request published before a modal opened is stale.
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11yFocusCenter if !self.app.a11y_not_behind_modal() => {}
             #[cfg(target_arch = "wasm32")]
             UserEvent::A11yFocusCenter => {
                 let effects = self.app.update(crate::app::UiEvent::Action(
@@ -1735,11 +1757,19 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.core.counters().presents > before {
+                    // Off (the only state outside the fixture): this is one
+                    // `Option` check. On: a tree build per presented frame,
+                    // and a write only when the dump changed.
                     if let Some(path) = &self.render_receipt {
                         let map = self.app.hit_map().lock().clone();
-                        let tree = crate::a11y::Tree::from_app(&self.app, &map);
-                        if let Err(error) = std::fs::write(path, tree.dump()) {
-                            log::warn!("could not write native render receipt: {error}");
+                        let dump = crate::a11y::Tree::from_app(&self.app, &map).dump();
+                        if dump != self.render_receipt_last {
+                            match files::write_private_atomic(path, &dump) {
+                                Ok(()) => self.render_receipt_last = dump,
+                                Err(error) => {
+                                    log::warn!("could not write native render receipt: {error}");
+                                }
+                            }
                         }
                     }
                 }

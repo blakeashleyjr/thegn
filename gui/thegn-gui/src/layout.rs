@@ -361,8 +361,28 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
     }
 }
 
+/// Whether the window is too narrow for every *configured* zone at its
+/// minimum width, so [`compute_adaptive`] shows one zone at a time.
+///
+/// The breakpoint is the centre minimum plus the minimum of each side zone
+/// that is actually present in `input`: a hidden panel (or sidebar) does not
+/// force single-zone mode, and a window that fits what is shown keeps
+/// [`compute`]'s own graceful squeeze. With no side zone configured there is
+/// nothing to collapse. Pure: a function of `input` alone.
+#[must_use]
+pub fn is_narrow(input: &LayoutInput) -> bool {
+    if input.sidebar.is_none() && input.panel.is_none() {
+        return false;
+    }
+    let need = CENTER_MIN
+        + input.sidebar.map_or(0.0, |_| SIDEBAR_MIN)
+        + input.panel.map_or(0.0, |_| PANEL_MIN);
+    input.size.0.max(1.0) < need * input.scale.max(0.25)
+}
+
 /// Compute the configured multi-zone layout at normal widths, and a
-/// single-zone layout below the minimum width needed to show all three zones.
+/// single-zone layout below the minimum width needed to show every configured
+/// zone (see [`is_narrow`]).
 /// The caller supplies the focused zone so rendering and hit testing share
 /// the same choice. A zone that is not configured falls back to the center.
 pub fn compute_adaptive(
@@ -370,8 +390,7 @@ pub fn compute_adaptive(
     tree: Option<&CenterTree>,
     selected: NarrowZone,
 ) -> Layout {
-    let breakpoint = (SIDEBAR_MIN + CENTER_MIN + PANEL_MIN) * input.scale.max(0.25);
-    if input.size.0.max(1.0) >= breakpoint {
+    if !is_narrow(input) {
         return compute(input, tree);
     }
 
@@ -658,13 +677,20 @@ pub fn row_height(kind: &RowKind) -> f32 {
     }
 }
 
+/// A sidebar row's painted height (physical px) at scale `s`. The one
+/// formula: production geometry (`App::rebuild_sidebar_geometry`) and
+/// [`sidebar_rows`] both use it, so tests cannot drift from the app.
+pub fn sidebar_row_height(kind: &RowKind, s: f32) -> f32 {
+    snap(row_height(kind) * s)
+}
+
 /// Sidebar rows' rects in **unscrolled** content coordinates, and the total
 /// content height. The list area starts below the sidebar header.
 pub fn sidebar_rows(rows: &[SidebarRow], sidebar: Rect, s: f32) -> (Vec<Rect>, f32) {
     let mut y = sidebar.y + snap(SIDEBAR_HEADER_H * s);
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let h = snap(row_height(&r.kind) * s);
+        let h = sidebar_row_height(&r.kind, s);
         out.push(Rect::new(sidebar.x, y, sidebar.w, h));
         y += h;
     }
@@ -843,6 +869,36 @@ mod tests {
         let restored = compute_adaptive(&wide, tree.as_ref(), NarrowZone::Panel);
         assert!(restored.sidebar.is_some() && restored.panel.is_some());
         assert!(restored.center.w > 0.0 && !restored.panes.is_empty());
+    }
+
+    #[test]
+    fn the_breakpoint_follows_the_zones_that_are_configured() {
+        let at = |logical: f32, sidebar: bool, panel: bool| LayoutInput {
+            size: (logical * 2.65, 800.0),
+            scale: 2.65,
+            sidebar: sidebar.then_some(280.0),
+            panel: panel.then_some(320.0),
+            ..input(1000.0, 800.0)
+        };
+        // Both side zones need 632 logical px; 483 does not fit them.
+        assert!(is_narrow(&at(483.0, true, true)));
+        assert!(!is_narrow(&at(632.0, true, true)));
+        // A hidden panel leaves sidebar + panes (408): 483 fits, 400 does not.
+        assert!(!is_narrow(&at(483.0, true, false)));
+        assert!(is_narrow(&at(400.0, true, false)));
+        // A hidden sidebar likewise (panel + panes is 464).
+        assert!(!is_narrow(&at(483.0, false, true)));
+        assert!(is_narrow(&at(460.0, false, true)));
+        // Nothing to collapse when no side zone is configured.
+        assert!(!is_narrow(&at(100.0, false, false)));
+        // A fitting window keeps compute's own result bit for bit.
+        let fit = at(483.0, true, false);
+        let tree = Some(CenterTree::Leaf(1));
+        assert_eq!(
+            compute_adaptive(&fit, tree.as_ref(), NarrowZone::Center),
+            compute(&fit, tree.as_ref())
+        );
+        assert!(compute(&fit, tree.as_ref()).sidebar.is_some());
     }
 
     #[test]

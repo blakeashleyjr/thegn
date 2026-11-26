@@ -1131,7 +1131,7 @@ if [ "$SAMPLER" = proc ]; then
   RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
   rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
-  if [ -n "${DPID:-}" ]; then
+  if [ -n "${DPID:-}" ] && [ "${DAEMON_SAMPLE_FAIL:-0}" = 0 ]; then
     rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi

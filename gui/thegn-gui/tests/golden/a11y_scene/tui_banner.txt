@@ -2,8 +2,8 @@ window "thegn"
   status "TUI mode" [live] = "Starting thegn…  ·  Ctrl+Shift+Space returns to the native UI"
   group "Masthead"
     button "Open command palette" (actionable)
-    button "Toggle sidebar" [expanded] (actionable)
-    button "Toggle details panel" [expanded] (actionable)
+    button "Toggle sidebar" [collapsed] (actionable)
+    button "Toggle details panel" [collapsed] (actionable)
   tablist "Tabs"
     button "New tab" (actionable)
   group "Terminal panes"

@@ -171,6 +171,8 @@ impl Transport for Scripted {
 
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         self.log.lock().unwrap().sleeps.push(delay);
+        // A frozen test clock moves only here: the sleep "takes" its time.
+        crate::platform::test_clock::advance(delay);
         Box::pin(async {})
     }
 }
@@ -469,6 +471,10 @@ fn greeting_failures_are_typed() {
 
 #[test]
 fn reconnect_resnapshots_without_history_and_discards_stale_deltas() {
+    // The scripted sleep, not the wall clock, moves reconnect time: otherwise
+    // a millisecond boundary between a failure and the next poll skips the
+    // sleep and `sleeps.len()` is 0 or 1.
+    let _clock = crate::platform::test_clock::freeze();
     let (t, log) = Scripted::new(vec![
         Ok(vec![bin(hello()), bin(snap(5)), bin(delta(6)), closed()]),
         Err(ClientError::Connect("daemon restarting".into())),
@@ -712,6 +718,8 @@ fn an_observer_sender_is_read_only_and_queues_nothing() {
 /// climbing to the policy's end, never reset by the greeting alone.
 #[test]
 fn a_greet_then_close_storm_keeps_backing_off() {
+    // See `reconnect_resnapshots_without_history_and_discards_stale_deltas`.
+    let _clock = crate::platform::test_clock::freeze();
     let scripts = (0..8).map(|_| Ok(vec![bin(hello())])).collect();
     let (t, log) = Scripted::new(scripts);
     let policy = ReconnectPolicy {

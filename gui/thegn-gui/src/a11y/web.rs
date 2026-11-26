@@ -55,8 +55,9 @@ impl WebA11y {
             .append_child(&root)?;
         let mut persistent_listeners = Vec::new();
         // Winit's `prevent_default(false)` is needed for browser Tab traversal,
-        // but it also exposes the canvas context menu. Keep that canvas action
-        // owned by the application.
+        // but it also exposes the canvas context menu and (see `keydown`
+        // below) every key's browser default. Keep those owned by the
+        // application.
         if let Some(canvas) = document.query_selector("canvas")? {
             let context_menu = Closure::<dyn FnMut(Event)>::new(|event: Event| {
                 event.prevent_default();
@@ -68,6 +69,27 @@ impl WebA11y {
             // The canvas outlives this adapter; retain the callback with the
             // other DOM listeners.
             persistent_listeners.push(context_menu);
+            // Winit is told not to suppress browser defaults (so Tab can leave
+            // the canvas for the accessibility mirror), which would otherwise
+            // hand every other key to the browser: Ctrl+R would reload the page
+            // and drop the session. Suppress all of them except Tab/Shift+Tab.
+            let keydown = Closure::<dyn FnMut(Event)>::new(|event: Event| {
+                if let Some(key) = event.dyn_ref::<KeyboardEvent>()
+                    && !super::browser_default_allowed(
+                        &key.key(),
+                        key.ctrl_key(),
+                        key.alt_key(),
+                        key.meta_key(),
+                    )
+                {
+                    event.prevent_default();
+                }
+            });
+            canvas.add_event_listener_with_callback(
+                "keydown",
+                keydown.as_ref().unchecked_ref(),
+            )?;
+            persistent_listeners.push(keydown);
         }
         Ok(Self {
             document,
@@ -156,6 +178,7 @@ impl WebA11y {
             && let Some(element) = self.document.get_element_by_id(&id)
         {
             self.restoring_focus.set(true);
+            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
             let _ = element.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
             self.restoring_focus.set(false);
         }
@@ -279,6 +302,7 @@ impl WebA11y {
                             .owner_document()
                             .and_then(|doc| doc.query_selector("canvas").ok().flatten())
                         {
+                            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
                             let _ = canvas.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
                         }
                     }
@@ -302,6 +326,7 @@ impl WebA11y {
                         {
                             event.prevent_default();
                             event.stop_propagation();
+                            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
                             let _ = action.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
                         } else {
                             event.prevent_default();
@@ -316,6 +341,7 @@ impl WebA11y {
                         event.prevent_default();
                         event.stop_propagation();
                         if let Some(tree) = tree {
+                            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
                             let _ = tree.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
                         }
                         return;
@@ -372,6 +398,7 @@ impl WebA11y {
                                 .owner_document()
                                 .and_then(|doc| doc.query_selector("canvas").ok().flatten())
                         {
+                            // best-effort: focus is a hint; a node that is not focusable leaves focus where it is.
                             let _ = canvas.dyn_ref::<HtmlElement>().map(HtmlElement::focus);
                         }
                     }

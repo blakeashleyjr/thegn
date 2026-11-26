@@ -62,8 +62,10 @@ impl Tree {
                     node.name = tab_title(app, i);
                 }
                 Hit::TabClose(i) => node.name = format!("Close tab {}", tab_title(app, i)),
-                Hit::MastSidebar => node.states.expanded = Some(app.sidebar_visible),
-                Hit::MastPanel => node.states.expanded = Some(app.panel_visible),
+                // What is on screen, not the stored preference: a narrow window
+                // shows one zone at a time.
+                Hit::MastSidebar => node.states.expanded = Some(app.sidebar_shown()),
+                Hit::MastPanel => node.states.expanded = Some(app.panel_shown()),
                 Hit::SidebarRow(i) => name_row(app, i, node),
                 Hit::Pane(id) => {
                     node.name = format!("Terminal: {}", pane_title(app, id));
