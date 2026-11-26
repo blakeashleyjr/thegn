@@ -81,6 +81,18 @@ hides when there is no room. The sidebar keeps its own footer. Set
 - Long lists show `↑N above` and `+N more` at every width. At Full width,
   the list sits beside a detail column pinned to the cursor row.
 
+**The native GUI client** draws the panel as one scrolling column — changes,
+pull request, CI — rather than an accordion. `Alt-.` focuses it. `F6` and
+`Shift-F6` move between the sidebar, the panes and the panel (with no pane open,
+between the sidebar and the panel); so does `Tab` from the sidebar and from the
+panel, which browsers always deliver, and so does **Focus next region** in the
+command palette. A panel with nothing to walk yet shows the keyboard as a ring
+around the whole panel. `↑` `↓` walk its items: the
+**Open full diff** button, Fetch / Pull / Push, each changed file, the pull
+request, each CI run; `PgUp` `PgDn` jump a section and `↵` does what a click on
+the item does. The column scrolls to keep the focused item on screen, and the
+mouse wheel scrolls it too.
+
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
 

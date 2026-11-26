@@ -799,6 +799,12 @@ impl DaemonSource {
                 // `sandbox::enter_argv`, which already applied the pane CPU
                 // cap. Without this the daemon would wrap it a second time.
                 already_capped: true,
+                // A `thegn` hosted in a daemon session opens its panes as
+                // sessions of their own; name the session it runs in so the
+                // roster can group them and closing it closes them.
+                parent_session: std::env::var("THEGN_SESSION_ID")
+                    .ok()
+                    .filter(|id| !id.is_empty()),
                 ..Default::default()
             })
             .await?;

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=thegn
+GenericName=Git worktree IDE
+Comment=Native GPU client for thegn: worktrees, terminals, diffs and PRs
+Exec=thegn-gui %U
+Icon=thegn-gui
+Terminal=false
+Categories=Development;IDE;
+Keywords=git;worktree;terminal;multiplexer;
+StartupNotify=true
+# Must equal `APP_ID` in gui/thegn-gui/src/shell/window.rs: the window's
+# Wayland app_id / X11 class. Compositors (niri, sway, GNOME, KDE) match a window
+# to this entry, and so to its icon, by that string, and on Wayland the .desktop
+# file's own name (thegn-gui.desktop) must match it too.
+StartupWMClass=thegn-gui

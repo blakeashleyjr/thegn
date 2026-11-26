@@ -1,0 +1,280 @@
+# Frontend files that reach around the control API: the "one API for every
+# interface" ratchet. Owner decision 2026-11-18; see openspec change
+# add-native-client (design.md "One API for every interface", and the
+# requirement "Every interface uses the same control API" in
+# specs/control-plane/spec.md). The worklist, with the data each file reads,
+# the catalog row or view topic that should replace it, and the migration
+# order, is openspec/changes/add-native-client/api-bypass-inventory.md.
+#
+# THE RULE. The terminal UI, the graphical client, the web client and the CLI
+# read state and perform actions only through the control API (`ControlApi`,
+# its streams, and the capability catalog in thegn-proto), locally, in-process
+# when `[daemon] enabled = false`, and remotely. Frontend code must not open the
+# state database, run git, call a forge, CI, issue or calendar provider, scan or
+# watch the filesystem, spawn a process, open a PTY, or use the network on its
+# own behalf.
+#
+# THE BOUNDARY. Not scanned (service side): crates/thegn-host/src/daemon/**, the
+# OS leaf adapters in platform/**, tests and fixtures, and dev-only measurement.
+# Not scanned (frontend-local, the deciding rule is "the user's seat, not the
+# workspace"): clipboard, fonts, desktop notifications and sounds, opening the
+# user's editor or browser, dictation, media cover art, the frame recorder.
+# Not scanned (host-only CLI tools that inspect or repair the machine they run
+# on): doctor, db maintenance, release, debug, voice setup, plugin development,
+# the ssh bridges. Everything else under crates/thegn-host/src is frontend side,
+# including the background producers that still run inside the UI process and
+# must move behind the service, and the cmd/ verbs that read or write state
+# directly instead of calling the control client. The exemptions are the
+# explicit pathspecs in the justfile (`api_bypass_paths`).
+#
+# THE PATTERN (justfile `api_bypass_pat`, one `git grep -E`, comment-only lines
+# dropped by test/ratchet.sh): `with_db(`, a `Db` handle or `Db::`, `db_task::`,
+# `rusqlite`, `git_handle::`, `forge_handle::`, `gitmut::`, `git_worktree::`,
+# `thegn_core::{repo,worktree,git_run}::`, the git and forge seams (`CliGit`,
+# `GitBackend`, `IssueRouter`, `ForgeSet`, `thegn_svc::{forge,ci,issue,calendar,
+# weather,provider,revtunnel,push,host,vps,fly,machine0}`), `Command::new(`,
+# `thegn_proc::`, `portable_pty::`, `read_dir(`, `WalkBuilder`, `File::create(`,
+# a `notify` watcher, `reqwest`, `TcpStream::connect`, `config_write::`, and the
+# keyring and secret-store probes. It is file-level: a file is pinned while any
+# non-comment line matches. It does not see config reads, `thegn_metrics`
+# samplers, `std::fs` reads and writes, or a call into an I/O engine by module
+# name; the inventory lists those as known gaps.
+#
+# SHRINK-ONLY. A file that matches but is not listed fails `just lint` (a new
+# bypass); a listed file that no longer matches also fails (delete the line).
+# Never add a line to make a gate pass: route the new code through the control
+# API, or, if it is genuinely seat-local, add a justified pathspec exclusion
+# and say why in the inventory.
+#
+# BURN-DOWN TARGET: empty. The inventory's section 8 orders 20 slices; each
+# names the lines it deletes. Slice 1 (the in-process service host) deletes
+# none and unblocks the rest; slice 20 retires `run.rs`, `hydrate.rs` and the
+# loop's wiring, the last six lines. When this file is empty, replace it with a
+# plain lint that fails on any match. Seeded 2026-11-18 with 230 files (about
+# 1,830 matching lines; 185 compositor and producer files, 45 CLI files).
+
+crates/thegn-host/src/actions.rs
+crates/thegn-host/src/agent.rs
+crates/thegn-host/src/agent_configs.rs
+crates/thegn-host/src/agent_run.rs
+crates/thegn-host/src/agent_ssh.rs
+crates/thegn-host/src/agent_teardown.rs
+crates/thegn-host/src/attention_status.rs
+crates/thegn-host/src/automation_events.rs
+crates/thegn-host/src/automation_executor.rs
+crates/thegn-host/src/automation_runtime.rs
+crates/thegn-host/src/autopilot_driver.rs
+crates/thegn-host/src/autoscale.rs
+crates/thegn-host/src/blast_radius.rs
+crates/thegn-host/src/bounded_git_probe.rs
+crates/thegn-host/src/bridge_sup.rs
+crates/thegn-host/src/build_cache.rs
+crates/thegn-host/src/calendar_docs.rs
+crates/thegn-host/src/canonical_history.rs
+crates/thegn-host/src/chrome.rs
+crates/thegn-host/src/ci_autofix.rs
+crates/thegn-host/src/ci_refresh.rs
+crates/thegn-host/src/close_teardown.rs
+crates/thegn-host/src/cmd/agent.rs
+crates/thegn-host/src/cmd/agent_spawn.rs
+crates/thegn-host/src/cmd/automations.rs
+crates/thegn-host/src/cmd/autopilot.rs
+crates/thegn-host/src/cmd/ci.rs
+crates/thegn-host/src/cmd/config.rs
+crates/thegn-host/src/cmd/diff.rs
+crates/thegn-host/src/cmd/disk.rs
+crates/thegn-host/src/cmd/dispatch.rs
+crates/thegn-host/src/cmd/dispatch_commit.rs
+crates/thegn-host/src/cmd/dispatch_gate.rs
+crates/thegn-host/src/cmd/env.rs
+crates/thegn-host/src/cmd/forward.rs
+crates/thegn-host/src/cmd/host.rs
+crates/thegn-host/src/cmd/integrate.rs
+crates/thegn-host/src/cmd/issue.rs
+crates/thegn-host/src/cmd/issue_tracker.rs
+crates/thegn-host/src/cmd/kaneo.rs
+crates/thegn-host/src/cmd/land.rs
+crates/thegn-host/src/cmd/list.rs
+crates/thegn-host/src/cmd/map.rs
+crates/thegn-host/src/cmd/mcp.rs
+crates/thegn-host/src/cmd/merge.rs
+crates/thegn-host/src/cmd/notify.rs
+crates/thegn-host/src/cmd/open.rs
+crates/thegn-host/src/cmd/pair.rs
+crates/thegn-host/src/cmd/placement.rs
+crates/thegn-host/src/cmd/pr.rs
+crates/thegn-host/src/cmd/pr_queue.rs
+crates/thegn-host/src/cmd/project.rs
+crates/thegn-host/src/cmd/proxy.rs
+crates/thegn-host/src/cmd/repos.rs
+crates/thegn-host/src/cmd/sandbox.rs
+crates/thegn-host/src/cmd/sandbox_profile.rs
+crates/thegn-host/src/cmd/secret.rs
+crates/thegn-host/src/cmd/session.rs
+crates/thegn-host/src/cmd/session_move.rs
+crates/thegn-host/src/cmd/session_tmp_warn.rs
+crates/thegn-host/src/cmd/session_track.rs
+crates/thegn-host/src/cmd/share.rs
+crates/thegn-host/src/cmd/supervise.rs
+crates/thegn-host/src/cmd/wt.rs
+crates/thegn-host/src/cmd/wt_batch.rs
+crates/thegn-host/src/cmd/wt_prune.rs
+crates/thegn-host/src/cmd/zone.rs
+crates/thegn-host/src/config_startup.rs
+crates/thegn-host/src/db_maintain.rs
+crates/thegn-host/src/db_task.rs
+crates/thegn-host/src/devcontainer_probe_cache.rs
+crates/thegn-host/src/devcontainer_provider.rs
+crates/thegn-host/src/diff_watch.rs
+crates/thegn-host/src/drawer_state.rs
+crates/thegn-host/src/egress_admit.rs
+crates/thegn-host/src/env_halt.rs
+crates/thegn-host/src/env_ui.rs
+crates/thegn-host/src/env_wizard.rs
+crates/thegn-host/src/fff_backend.rs
+crates/thegn-host/src/fleet_read.rs
+crates/thegn-host/src/fly_reaper.rs
+crates/thegn-host/src/forge_handle.rs
+crates/thegn-host/src/forward.rs
+crates/thegn-host/src/git_handle.rs
+crates/thegn-host/src/git_watch.rs
+crates/thegn-host/src/git_worktree.rs
+crates/thegn-host/src/gitmut.rs
+crates/thegn-host/src/handlers/attention.rs
+crates/thegn-host/src/handlers/calendar.rs
+crates/thegn-host/src/handlers/creating.rs
+crates/thegn-host/src/handlers/host.rs
+crates/thegn-host/src/handlers/host_heal.rs
+crates/thegn-host/src/handlers/merge_queue.rs
+crates/thegn-host/src/handlers/onboarding.rs
+crates/thegn-host/src/handlers/panel_changes.rs
+crates/thegn-host/src/handlers/paste_image.rs
+crates/thegn-host/src/handlers/plugins.rs
+crates/thegn-host/src/handlers/pr_queue.rs
+crates/thegn-host/src/handlers/provision.rs
+crates/thegn-host/src/handlers/repo_trust.rs
+crates/thegn-host/src/handlers/sidebar_actions.rs
+crates/thegn-host/src/handlers/sidebar_folder.rs
+crates/thegn-host/src/handlers/sidebar_keys.rs
+crates/thegn-host/src/handlers/sidebar_reorder.rs
+crates/thegn-host/src/handlers/startup.rs
+crates/thegn-host/src/handlers/switch_cache.rs
+crates/thegn-host/src/handlers/terminal.rs
+crates/thegn-host/src/handlers/tracker.rs
+crates/thegn-host/src/handlers/usage_alert.rs
+crates/thegn-host/src/handlers/wizard.rs
+crates/thegn-host/src/handlers/workspace_remove.rs
+crates/thegn-host/src/handlers/worktree_delete.rs
+crates/thegn-host/src/handlers/worktree_launch.rs
+crates/thegn-host/src/handlers/worktree_rename.rs
+crates/thegn-host/src/hibernator.rs
+crates/thegn-host/src/hook_run.rs
+crates/thegn-host/src/host_flow.rs
+crates/thegn-host/src/host_provision.rs
+crates/thegn-host/src/host_ui.rs
+crates/thegn-host/src/hydrate.rs
+crates/thegn-host/src/hydrate_calendar.rs
+crates/thegn-host/src/hydrate_feed.rs
+crates/thegn-host/src/hydrate_refresh_ticker.rs
+crates/thegn-host/src/hydrate_terminal.rs
+crates/thegn-host/src/hydrate_tracker.rs
+crates/thegn-host/src/integrate.rs
+crates/thegn-host/src/integrate_candidates.rs
+crates/thegn-host/src/integrate_gate.rs
+crates/thegn-host/src/integrate_persistence.rs
+crates/thegn-host/src/integrate_rerere.rs
+crates/thegn-host/src/iroh_home.rs
+crates/thegn-host/src/launch_notice.rs
+crates/thegn-host/src/lifecycle.rs
+crates/thegn-host/src/loading/track.rs
+crates/thegn-host/src/lsp.rs
+crates/thegn-host/src/main.rs
+crates/thegn-host/src/managed_ssh_rotation.rs
+crates/thegn-host/src/managed_tool.rs
+crates/thegn-host/src/mcp_proxy/upstream.rs
+crates/thegn-host/src/measure/disk.rs
+crates/thegn-host/src/measure/loc.rs
+crates/thegn-host/src/measure/mod.rs
+crates/thegn-host/src/merge_cleanup.rs
+crates/thegn-host/src/merge_driver.rs
+crates/thegn-host/src/merge_driver_claim.rs
+crates/thegn-host/src/merge_lifecycle.rs
+crates/thegn-host/src/merge_notify.rs
+crates/thegn-host/src/merge_ops.rs
+crates/thegn-host/src/merge_remote.rs
+crates/thegn-host/src/merge_sweep.rs
+crates/thegn-host/src/mise_provider.rs
+crates/thegn-host/src/model_proxy_daemon.rs
+crates/thegn-host/src/monitor.rs
+crates/thegn-host/src/monitor_action.rs
+crates/thegn-host/src/nix_signing.rs
+crates/thegn-host/src/nixcache.rs
+crates/thegn-host/src/notify.rs
+crates/thegn-host/src/onboarding.rs
+crates/thegn-host/src/palette.rs
+crates/thegn-host/src/pane.rs
+crates/thegn-host/src/pane_pty.rs
+crates/thegn-host/src/pane_recovery.rs
+crates/thegn-host/src/pane_source.rs
+crates/thegn-host/src/panel/gitui.rs
+crates/thegn-host/src/panel_util.rs
+crates/thegn-host/src/panes.rs
+crates/thegn-host/src/parity.rs
+crates/thegn-host/src/pipeline_board/action.rs
+crates/thegn-host/src/pipeline_board/mod.rs
+crates/thegn-host/src/placement_flow.rs
+crates/thegn-host/src/plugin_providers.rs
+crates/thegn-host/src/pr_agent_lease.rs
+crates/thegn-host/src/pr_authorship.rs
+crates/thegn-host/src/pr_driver.rs
+crates/thegn-host/src/pr_head_outcome.rs
+crates/thegn-host/src/preview_fetch.rs
+crates/thegn-host/src/preview_jobs.rs
+crates/thegn-host/src/preview_watch.rs
+crates/thegn-host/src/provider_factory.rs
+crates/thegn-host/src/provider_git.rs
+crates/thegn-host/src/provider_workdir.rs
+crates/thegn-host/src/provision_gate.rs
+crates/thegn-host/src/pty_drain.rs
+crates/thegn-host/src/push_notify.rs
+crates/thegn-host/src/rasterize.rs
+crates/thegn-host/src/reaper_policy.rs
+crates/thegn-host/src/remote_enqueue_auth.rs
+crates/thegn-host/src/remote_poll.rs
+crates/thegn-host/src/repo_index.rs
+crates/thegn-host/src/repo_issues.rs
+crates/thegn-host/src/review_handoff_headless.rs
+crates/thegn-host/src/review_task_handoff.rs
+crates/thegn-host/src/revtunnel.rs
+crates/thegn-host/src/run.rs
+crates/thegn-host/src/run_palette_db.rs
+crates/thegn-host/src/run_pending_db.rs
+crates/thegn-host/src/run_test_cache.rs
+crates/thegn-host/src/sandbox_profile_ui.rs
+crates/thegn-host/src/sandbox_start.rs
+crates/thegn-host/src/search_apply.rs
+crates/thegn-host/src/search_everywhere.rs
+crates/thegn-host/src/search_worker.rs
+crates/thegn-host/src/session.rs
+crates/thegn-host/src/share.rs
+crates/thegn-host/src/sidebar.rs
+crates/thegn-host/src/skill_seed.rs
+crates/thegn-host/src/ssh_seed.rs
+crates/thegn-host/src/structural.rs
+crates/thegn-host/src/structural_diff.rs
+crates/thegn-host/src/subsystem.rs
+crates/thegn-host/src/task.rs
+crates/thegn-host/src/terminal_wizard.rs
+crates/thegn-host/src/theme_store.rs
+crates/thegn-host/src/toolchain_ui.rs
+crates/thegn-host/src/vps_reaper.rs
+crates/thegn-host/src/warmcache.rs
+crates/thegn-host/src/wizard.rs
+crates/thegn-host/src/workspace_create.rs
+crates/thegn-host/src/workspace_identity.rs
+crates/thegn-host/src/workspace_picker.rs
+crates/thegn-host/src/workspace_switch_prep.rs
+crates/thegn-host/src/worktree_discovery.rs
+crates/thegn-host/src/worktree_lifecycle.rs
+crates/thegn-host/src/worktree_snapshot.rs
+crates/thegn-host/src/zone_ui.rs

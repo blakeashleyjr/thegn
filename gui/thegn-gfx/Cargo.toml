@@ -1,0 +1,54 @@
+[package]
+name = "thegn-gfx"
+description = "thegn's GPU renderer: retained display lists, glyph atlas, terminal grid (wgpu)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+wgpu.workspace = true
+raw-window-handle.workspace = true
+cosmic-text.workspace = true
+unicode-script = { version = "0.5", default-features = false }
+bytemuck.workspace = true
+log.workspace = true
+web-time.workspace = true
+png = { version = "0.18.1", default-features = false, optional = true }
+
+# The browser build: WebGPU where the browser has it, WebGL2 otherwise.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgl"] }
+
+[features]
+# Bundles a COLR/CPAL colour emoji face (fonts/TwemojiMozilla.ttf, 1.47 MB raw,
+# 0.73 MB gzip; CC-BY-4.0 artwork, see fonts/LICENSE-Twemoji.md) so emoji render
+# with no runtime font. Off by default: the wasm is already large. Without it,
+# hand any colour font to `CosmicText::register_font(bytes)` (the web shell can
+# lazy-fetch it).
+bundled-emoji = []
+# A software renderer (`thegn_gfx::cpu`) that draws display lists to RGBA/PNG with
+# no GPU and no Vulkan loader: golden-image tests and screenshots on any
+# machine. Pulls in `png`; never built for wasm.
+cpu = ["dep:png"]
+
+[[example]]
+name = "gui-bench-frame"
+path = "examples/gui-bench-frame.rs"
+
+[[example]]
+name = "screenshot"
+path = "examples/screenshot.rs"
+required-features = ["cpu"]
+
+[dev-dependencies]
+pollster.workspace = true
+proptest.workspace = true
+# Validates the WGSL (parse + naga validation) without a GPU; the version and
+# features wgpu already compiles.
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,2 @@
+# Direct state database opens outside daemon/ and cmd/ are allowed only in pinned files.
+# Update with: RATCHET_UPDATE=1 bash test/ratchet.sh db-open 'Db::open\(' crates/thegn-host/src ':!crates/thegn-host/src/daemon/**' ':!crates/thegn-host/src/cmd/**'

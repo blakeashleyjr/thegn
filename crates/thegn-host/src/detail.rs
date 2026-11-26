@@ -265,9 +265,7 @@ pub(crate) mod fleet;
 pub(crate) mod info;
 mod usage_dash;
 use ci_drill::{ci_fmt_secs, ci_glyph_marker, ci_state_word};
-pub use usage_dash::{
-    TokenRollupView, UsagePayload, apply_usage, history_key, usage_loading, usage_overlay,
-};
+pub use usage_dash::{TokenRollupView, apply_usage, history_key, usage_loading, usage_overlay};
 pub(crate) mod status_modal;
 pub use status_modal::DaemonSessions;
 

@@ -624,7 +624,7 @@ pub(crate) fn persist_account_binding(worktree: String, provider: String, name: 
     });
 }
 
-fn set_account_binding(
+pub(crate) fn set_account_binding(
     db: &thegn_core::db::Db,
     worktree: &str,
     provider: &str,
@@ -657,42 +657,57 @@ fn set_account_binding(
 
 pub(crate) fn persist_bundle_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::bundle::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::bundle::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_bundle_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "bundle binding persist failed");
         }
     });
 }
 
+/// Pin (`Some`) or clear (`None`) the env bundle for `worktree` at the scope
+/// its workspace gives it. The DB half of [`persist_bundle_binding`], shared
+/// with the control API's `bindings.set`.
+pub(crate) fn set_bundle_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree);
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::bundle::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::bundle::clear_active(db, bind, worktree, slug.as_deref()),
+    }
+}
+
 pub(crate) fn persist_identity_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::identity::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::identity::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_identity_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "identity binding persist failed");
         }
     });
+}
+
+/// Pin (`Some`) or clear (`None`) the identity for `worktree`; the DB half of
+/// [`persist_identity_binding`], shared with the control API's `bindings.set`.
+pub(crate) fn set_identity_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree);
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::identity::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::identity::clear_active(db, bind, worktree, slug.as_deref()),
+    }
 }
 
 #[cfg(test)]

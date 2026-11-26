@@ -1,5 +1,10 @@
 use super::{ForgetArgs, ForgetEnv, ForgetReport, forget, run};
-use crate::handlers::sidebar_persist::SIDEBAR_SCOPE;
+use crate::client_prefs::FileStore;
+use thegn_ui_core::prefs::{ClientPrefs, PrefsStore};
+
+/// Where the sidebar's rows lived before they moved into the client
+/// preferences; `forget` still clears them from a database that predates it.
+const SIDEBAR_SCOPE: &str = "sidebar";
 use crate::testenv::IsolatedState;
 use clap::Parser;
 use std::fmt::Write as _;
@@ -80,6 +85,24 @@ fn seed(db: &Db, root: &Path, slug: &str) -> Seeded {
         marker,
         dispatch,
     }
+}
+
+/// Pin `{slug}/feat` and collapse `{slug}` in this instance's client
+/// preferences (the live home of the sidebar state), beside whatever the file
+/// already holds.
+fn seed_prefs(state: &IsolatedState, slug: &str) {
+    let store = FileStore::in_dir(state.state_home().join("thegn"));
+    let mut prefs = store.load().unwrap().unwrap_or_default();
+    assert!(prefs.sidebar.set_key(&format!("pin:{slug}/feat"), "1"));
+    assert!(prefs.sidebar.set_key(&format!("collapse:{slug}"), "1"));
+    store.save(&prefs).unwrap();
+}
+
+fn load_prefs(state: &IsolatedState) -> ClientPrefs {
+    FileStore::in_dir(state.state_home().join("thegn"))
+        .load()
+        .unwrap()
+        .expect("client preferences file")
 }
 
 fn not_running() -> Option<String> {
@@ -171,6 +194,9 @@ fn keep_form_forgets_every_other_workspace_and_leaves_the_kept_one_intact() {
     let lib = seed(&db, state.root(), "lib");
     let keep = seed(&db, state.root(), "keep");
     db.set_active_workspace(&app.repo).unwrap();
+    for slug in ["app", "lib", "keep"] {
+        seed_prefs(&state, slug);
+    }
 
     let report = run_forget(
         &db,
@@ -198,7 +224,9 @@ fn keep_form_forgets_every_other_workspace_and_leaves_the_kept_one_intact() {
     for entry in &report.forgotten {
         assert_eq!(entry.counts.worktrees, 1);
         assert_eq!(entry.counts.tab_groups, 2);
-        assert_eq!(entry.counts.pins, 1);
+        // One legacy database row plus one client-preferences entry.
+        assert_eq!(entry.counts.pins, 2);
+        assert_eq!(entry.counts.collapse_keys, 1);
         assert_eq!(entry.counts.merge_queue, 1);
         assert_eq!(entry.counts.dispatches_abandoned, 1);
     }
@@ -229,6 +257,15 @@ fn keep_form_forgets_every_other_workspace_and_leaves_the_kept_one_intact() {
         db.get_ui_state(SIDEBAR_SCOPE, "pin:app/feat")
             .unwrap()
             .is_none()
+    );
+
+    // The forgotten workspaces' sidebar state is gone from the client
+    // preferences; the kept workspace's is untouched.
+    let prefs = load_prefs(&state);
+    assert_eq!(prefs.sidebar.pins, ["keep/feat"]);
+    assert_eq!(
+        prefs.sidebar.collapsed.iter().collect::<Vec<_>>(),
+        ["keep"]
     );
 
     // The kept workspace is fully intact.

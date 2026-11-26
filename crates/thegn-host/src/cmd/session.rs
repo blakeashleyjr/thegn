@@ -1240,6 +1240,8 @@ pub(crate) async fn open_plain(
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
     let spec = OpenSpec {
         automation_origin: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -1885,6 +1887,8 @@ pub(crate) async fn open_stage_dispatch(
         let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2362,6 +2366,8 @@ async fn resume_work(
         let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row)?;
         let spec = OpenSpec {
             automation_origin: None,
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -3700,6 +3706,7 @@ pub fn cli_control_caps() -> Vec<&'static str> {
     // Streaming caps driven by dedicated verbs, not the generic client.
     v.push("sessions.attach"); // thegn attach / session attach
     v.push("events.subscribe"); // thegn events tail
+    v.push("views.subscribe"); // thegn views tail
     v.push("launch.preset"); // thegn open --preset (intents mailbox, not a route)
     // Local operator verbs driven by a dedicated `thegn` subcommand (not the
     // generic control client): the debug bundle reads local files directly.

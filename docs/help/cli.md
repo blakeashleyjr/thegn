@@ -203,6 +203,21 @@ Remote calendar account tokens appear in `thegn secret list` and `audit` as
 to a 0600 file reference and rewrites only that account's token; an account
 defined in another config layer is skipped with a message to move it by hand.
 
+### Tailing view topics
+
+`thegn views tail` is the reference client for the daemon's view stream: named,
+revisioned topics (`sessions`, `worktrees`, `status`, `panel:<worktree path>`)
+pushed on change. Like `events tail` it waits on the stream and never polls:
+
+```sh
+thegn views tail
+thegn views tail --topic sessions --topic panel:/home/me/code/repo --json
+```
+
+With no `--topic` it follows `sessions`, `worktrees` and `status`. Each snapshot
+and delta prints with its revision; `--json` emits one frame per line with the
+body included.
+
 ### Tailing the event feed
 
 `thegn events tail` is a read-only thin client for the daemon's live control

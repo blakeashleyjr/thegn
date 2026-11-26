@@ -33,6 +33,8 @@ const OWNERS: &[(&str, &[&str])] = &[
             "thegn-svc",
             "thegn-proxy",
             "thegn-media",
+            // The graphical client's native transport (target-gated: not on wasm32).
+            "thegn-client",
             "gtui-app",
             "gtui-embed",
             "gtui-query",
@@ -45,7 +47,7 @@ const OWNERS: &[(&str, &[&str])] = &[
         &["thegn-host", "thegn-svc", "thegn-proxy", "gtui-query"],
     ),
     ("axum", &["thegn-host", "thegn-svc", "thegn-proxy"]),
-    ("alacritty_terminal", &["thegn-host"]),
+    ("alacritty_terminal", &["thegn-term"]),
     ("gix", &["thegn-svc"]),
     ("cpal", &["thegn-voice"]),
     ("whisper-rs", &["thegn-voice"]),
@@ -67,6 +69,34 @@ const CORE_FORBIDDEN: &[&str] = &[
     "gix",
     "cpal",
     "whisper-rs",
+];
+
+/// Crates shared with the graphical client (`openspec/changes/add-native-client`).
+/// They are linked by a browser (`wasm32-unknown-unknown`) and by phones, so
+/// they may not take a database, a native parser grammar, process supervision,
+/// an OS-call crate or an async runtime as a direct dependency. A new shared
+/// crate is added here in the change that creates it.
+const PORTABLE_CRATES: &[&str] = &["thegn-proto", "thegn-ui-core", "thegn-term"];
+
+/// Direct dependencies no portable crate may take. Workspace crates that carry
+/// these (core, svc, host and the native leaves) are listed too, because
+/// depending on one of them pulls the same substrate in transitively.
+const PORTABLE_FORBIDDEN: &[&str] = &[
+    "rusqlite",
+    "tree-sitter",
+    "syntect",
+    "tokio",
+    "nix",
+    "libc",
+    "portable-pty",
+    "termwiz",
+    "reqwest",
+    "thegn-core",
+    "thegn-svc",
+    "thegn-host",
+    "thegn-proc",
+    "thegn-media",
+    "thegn-metrics",
 ];
 
 fn workspace_root() -> std::path::PathBuf {
@@ -109,6 +139,79 @@ fn members() -> BTreeMap<String, Vec<String>> {
         out.insert(name, deps);
     }
     out
+}
+
+/// The GUI workspace is deliberately excluded from the root workspace, so
+/// check its manifests separately. Only the client-facing protocol, UI core,
+/// terminal model and control client may cross this crate boundary; the GUI's
+/// own renderer crate is the one intra-GUI edge.
+#[test]
+fn gui_crates_depend_only_on_frontend_crates() {
+    let root = workspace_root();
+    let allowed: &[&str] = &["thegn-proto", "thegn-ui-core", "thegn-term", "thegn-client"];
+    let mut problems = Vec::new();
+    for (manifest_path, crate_name) in [
+        ("gui/thegn-gfx/Cargo.toml", "thegn-gfx"),
+        ("gui/thegn-gui/Cargo.toml", "thegn-gui"),
+    ] {
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join(manifest_path)).unwrap()).unwrap();
+        let mut inspect = |section: &str, table: Option<&toml::Value>| {
+            if let Some(table) = table.and_then(toml::Value::as_table) {
+                for (alias, value) in table {
+                    let package = value
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(alias);
+                    let local = value.get("path").is_some();
+                    let allowed_local = allowed.contains(&package)
+                        || (crate_name == "thegn-gui" && package == "thegn-gfx");
+                    if local && !allowed_local {
+                        problems.push(format!(
+                            "{manifest_path} {section} depends on repo crate `{package}`; use only {allowed:?} (plus thegn-gfx inside the GUI workspace)"
+                        ));
+                    }
+                    if [
+                        "thegn-core",
+                        "thegn-host",
+                        "thegn-svc",
+                        "rusqlite",
+                        "git2",
+                        "gix",
+                    ]
+                    .contains(&package)
+                    {
+                        problems.push(format!(
+                            "{manifest_path} {section} depends on forbidden `{package}`; route state and git through thegn-client"
+                        ));
+                    }
+                    if package == "tokio"
+                        && !(crate_name == "thegn-gui" && section.contains("cfg(not(target_arch"))
+                    {
+                        problems.push(format!(
+                            "{manifest_path} {section} depends on tokio outside the native frontend transport"
+                        ));
+                    }
+                }
+            }
+        };
+        inspect("dependencies", manifest.get("dependencies"));
+        inspect("build-dependencies", manifest.get("build-dependencies"));
+        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+            for (target, value) in targets {
+                inspect(&format!("target {target}"), value.get("dependencies"));
+                inspect(
+                    &format!("target {target} build-dependencies"),
+                    value.get("build-dependencies"),
+                );
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "GUI crate boundary violations:\n{}",
+        problems.join("\n")
+    );
 }
 
 #[test]
@@ -162,6 +265,81 @@ fn core_is_substrate_free() {
     // runtime and no OS calls, so core may lower Windows sandbox policies into
     // it (WS06-P1-01) while staying substrate-free.
     assert!(core.iter().any(|d| d == "thegn-sandbox-proto"));
+}
+
+#[test]
+fn shared_crates_are_wasm_clean() {
+    let members = members();
+    let mut problems = Vec::new();
+    for krate in PORTABLE_CRATES {
+        let deps = members
+            .get(*krate)
+            .unwrap_or_else(|| panic!("portable crate {krate} is not a workspace member"));
+        for dep in deps {
+            let forbidden =
+                PORTABLE_FORBIDDEN.contains(&dep.as_str()) || dep.starts_with("tree-sitter-");
+            if forbidden {
+                problems.push(format!(
+                    "{krate} depends directly on `{dep}`; shared client crates must compile \
+                     for wasm32-unknown-unknown (see PORTABLE_FORBIDDEN in \
+                     crates/thegn-core/tests/crate_boundaries.rs)"
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The edge points one way: core consumes the protocol crate, never the reverse.
+    assert!(members["thegn-core"].iter().any(|d| d == "thegn-proto"));
+
+    // thegn-client is portable too, but its tokio dependency is deliberately
+    // target-gated to native transport. Check base and wasm dependencies while
+    // allowing the native module's tokio substrate.
+    let client: toml::Value = toml::from_str(
+        &std::fs::read_to_string(workspace_root().join("crates/thegn-client/Cargo.toml")).unwrap(),
+    )
+    .unwrap();
+    let forbidden = [
+        "thegn-core",
+        "thegn-host",
+        "thegn-svc",
+        "rusqlite",
+        "git2",
+        "gix",
+    ];
+    let mut bad = Vec::new();
+    let mut inspect = |section: &str, table: Option<&toml::Value>| {
+        if let Some(table) = table.and_then(toml::Value::as_table) {
+            for (alias, value) in table {
+                let package = value
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(alias);
+                if forbidden.contains(&package) {
+                    bad.push(format!("{section} depends on forbidden `{package}`"));
+                }
+                if package == "tokio" {
+                    bad.push(format!(
+                        "{section} depends on tokio; only the native target may use the transport runtime"
+                    ));
+                }
+            }
+        }
+    };
+    inspect("dependencies", client.get("dependencies"));
+    if let Some(targets) = client.get("target").and_then(toml::Value::as_table) {
+        for (target, value) in targets {
+            // `cfg(not(target_arch = "wasm32"))` is the NATIVE table, where
+            // tokio is allowed; only a table that applies to wasm is checked.
+            if target.contains("wasm32") && !target.contains("not(") {
+                inspect(&format!("target {target}"), value.get("dependencies"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "thegn-client portability violations: {}",
+        bad.join("\n")
+    );
 }
 
 /// `[workspace.lints]` (notably `let_underscore_future = "deny"`, the gate

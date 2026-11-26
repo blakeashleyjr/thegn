@@ -27,9 +27,46 @@ pub struct AuthCtx {
     /// authentication time, from the stored pairing label the host minted or
     /// from the listener the request arrived on. No request field reaches it.
     pub lead_confined: bool,
+    /// User-level view topics this pairing may read. Local callers are unrestricted.
+    pub allow_topics: Vec<String>,
 }
 
+/// `pairing_id` carried by [`AuthCtx::local_admin`]. Minted token ids are
+/// 16 lowercase hex digits, so no stored credential can ever equal it.
+pub const LOCAL_PAIRING_ID: &str = "local";
+
 impl AuthCtx {
+    /// Whether this is a transport-authenticated local peer rather than a
+    /// stored token (it has no pairing row to revoke or expire).
+    pub fn is_local(&self) -> bool {
+        self.pairing_id == LOCAL_PAIRING_ID
+    }
+
+    /// Whether this principal may read a registered user-level view topic.
+    pub fn allows_user_topic(&self, topic: &str) -> bool {
+        self.is_local()
+            || self
+                .allow_topics
+                .iter()
+                .any(|allowed| allowed == "*" || allowed == topic)
+    }
+
+    /// The identity namespace that owns this caller's attach subscriptions and
+    /// idempotency records. A local peer is [`super::LOCAL_PRINCIPAL`]; a token
+    /// is `t:<pairing id>`, so no remote caller can ever name the local
+    /// namespace. A Lead-confined caller is `l:<pairing id>`: the same token
+    /// seen through the Lead's confinement is a different policy, so a stored
+    /// reply recorded unconfined is never replayed to it (and vice versa).
+    pub fn principal(&self) -> String {
+        if self.is_local() {
+            super::LOCAL_PRINCIPAL.to_string()
+        } else if self.lead_confined {
+            format!("l:{}", self.pairing_id)
+        } else {
+            format!("t:{}", self.pairing_id)
+        }
+    }
+
     /// A transport-authenticated local peer (`[serve] local_admin`): full
     /// access, with no token row behind it.
     pub fn local_admin() -> Self {
@@ -38,6 +75,7 @@ impl AuthCtx {
             label: "local unix-socket peer".into(),
             scopes: ScopeSet::parse("admin"),
             lead_confined: false,
+            allow_topics: vec!["*".into()],
         }
     }
 
@@ -81,7 +119,7 @@ pub fn implicit_local_admin(
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         write!(s, "{b:02x}").expect("writing to String cannot fail");
@@ -95,7 +133,7 @@ pub fn hash_secret(secret: &str) -> String {
     hex(&Sha256::digest(secret.as_bytes()))
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(super) fn ct_eq(a: &str, b: &str) -> bool {
     // Constant-time compare: never short-circuits on the first differing byte
     // (both sides are our own fixed-length hashes, so length leaks nothing).
     if a.len() != b.len() {
@@ -148,8 +186,43 @@ pub fn mint(
         redeemed_at: None,
         approved_at: Some(now_ms),
         revoked_at: None,
+        allow_topics: Vec::new(),
     };
     Minted { token, row }
+}
+
+/// Why [`verify_detailed`] refused a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// Malformed, unknown, revoked, expired, wrong kind or wrong secret —
+    /// deliberately indistinguishable.
+    Invalid,
+    /// A genuine token (its secret verified) that the operator has not
+    /// approved yet. Only a holder of the real secret can learn this.
+    PendingApproval,
+}
+
+/// [`verify`] that also tells a not-yet-approved token apart from an invalid
+/// one. The pending lookup happens only after the presented secret matched the
+/// stored hash, so it is not an oracle for guessers.
+pub fn verify_detailed(
+    store: &dyn ControlStore,
+    token: &str,
+    now_ms: i64,
+) -> Result<AuthCtx, AuthFailure> {
+    if let Some(ctx) = verify(store, token, now_ms) {
+        return Ok(ctx);
+    }
+    let Some((TokenKind::Control, parts)) = parse_token(token) else {
+        return Err(AuthFailure::Invalid);
+    };
+    // best-effort: auth remains fail-closed if the pending-row lookup fails.
+    let pending = store.pending_pairing(&parts.id, now_ms).ok().flatten();
+    if pending.is_some_and(|p| ct_eq(&p.token_hash, &hash_secret(&parts.secret))) {
+        Err(AuthFailure::PendingApproval)
+    } else {
+        Err(AuthFailure::Invalid)
+    }
 }
 
 /// Verify a presented bearer token against the store. `None` covers every
@@ -169,6 +242,7 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
         pairing_id: row.pairing_id,
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
+        allow_topics: row.allow_topics,
     })
 }
 
@@ -251,11 +325,7 @@ pub fn redeem(
         return Ok(None);
     };
     // Hash-check BEFORE consuming: a wrong secret must not burn the code.
-    let Some(row) = store
-        .pairings()?
-        .into_iter()
-        .find(|p| p.pairing_id == parts.id && p.kind == "code")
-    else {
+    let Some(row) = store.pairing_code(&parts.id)? else {
         return Ok(None);
     };
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
@@ -276,6 +346,7 @@ pub fn redeem(
     if require_approval {
         minted.row.approved_at = None;
     }
+    minted.row.allow_topics = code_row.allow_topics;
     store.put_pairing(&minted.row)?;
     Ok(Some(minted))
 }
@@ -459,6 +530,126 @@ mod tests {
     }
 
     #[test]
+    fn pending_approval_is_distinct_only_for_the_genuine_secret() {
+        let db = Db::open_memory().unwrap();
+        let mut m = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            None,
+            None,
+            1_000,
+        );
+        m.row.approved_at = None;
+        db.put_pairing(&m.row).unwrap();
+        assert_eq!(
+            verify_detailed(&db, &m.token, 2_000).unwrap_err(),
+            AuthFailure::PendingApproval
+        );
+        let (kind, parts) = parse_token(&m.token).unwrap();
+        let forged = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
+        assert_eq!(
+            verify_detailed(&db, &forged, 2_000).unwrap_err(),
+            AuthFailure::Invalid,
+            "a wrong secret learns nothing about the pending row"
+        );
+        assert_eq!(
+            verify_detailed(&db, "garbage", 2_000).unwrap_err(),
+            AuthFailure::Invalid
+        );
+        db.approve_pairing(&m.row.pairing_id, 3_000).unwrap();
+        assert!(verify_detailed(&db, &m.token, 4_000).is_ok());
+        db.revoke_pairing(&m.row.pairing_id, 5_000).unwrap();
+        assert_eq!(
+            verify_detailed(&db, &m.token, 6_000).unwrap_err(),
+            AuthFailure::Invalid,
+            "a revoked token is plainly invalid, never pending"
+        );
+    }
+
+    #[test]
+    fn principals_never_collide_between_local_and_tokens() {
+        let local = AuthCtx::local_admin();
+        assert!(local.is_local());
+        assert_eq!(local.principal(), crate::control::LOCAL_PRINCIPAL);
+        let real = AuthCtx {
+            pairing_id: "0123456789abcdef".into(),
+            label: String::new(),
+            scopes: ScopeSet::parse("read"),
+            lead_confined: false,
+            allow_topics: Vec::new(),
+        };
+        assert_eq!(real.principal(), "t:0123456789abcdef");
+        assert_ne!(real.principal(), local.principal());
+    }
+
+    #[test]
+    fn a_confined_caller_never_shares_a_principal_with_the_unconfined_token() {
+        let plain = AuthCtx {
+            pairing_id: "0123456789abcdef".into(),
+            label: "phone".into(),
+            scopes: ScopeSet::parse("read,write"),
+            lead_confined: false,
+            allow_topics: Vec::new(),
+        };
+        // The same token arriving on the Lead listener is confined.
+        let confined = plain.clone().on_listener(true);
+        assert!(confined.lead_confined);
+        assert_eq!(confined.principal(), "l:0123456789abcdef");
+        // So an idempotency record made unconfined is not replayed to it.
+        assert_ne!(plain.principal(), confined.principal());
+        assert_ne!(confined.principal(), AuthCtx::local_admin().principal());
+        // A caller already confined by its label keys the same way.
+        let lead = AuthCtx {
+            lead_confined: true,
+            label: "lead:g/0".into(),
+            ..plain
+        };
+        assert_eq!(lead.principal(), confined.principal());
+    }
+
+    #[test]
+    fn only_explicit_pairing_grants_and_local_admin_allow_user_topics() {
+        let mut remote = AuthCtx {
+            pairing_id: "0123456789abcdef".into(),
+            label: String::new(),
+            scopes: ScopeSet::parse("read"),
+            lead_confined: false,
+            allow_topics: vec!["weather".into()],
+        };
+        assert!(remote.allows_user_topic("weather"));
+        assert!(!remote.allows_user_topic("usage"));
+        // The personal inbox is default-deny for a remote pairing: only an
+        // explicit `--allow-topic notifications` opens it.
+        assert!(!remote.allows_user_topic("notifications"));
+        assert!(!remote.allows_user_topic("calendar:2026-03"));
+        // Share URLs may embed credentials: default-deny, opened only by an
+        // explicit grant of exactly that topic.
+        assert!(!remote.allows_user_topic("shares"));
+        // Calendar grants name the canonical month topic, not every month.
+        remote.allow_topics.push("calendar:2026-03".into());
+        assert!(remote.allows_user_topic("calendar:2026-03"));
+        assert!(!remote.allows_user_topic("calendar:2026-04"));
+        remote.allow_topics.push("notifications".into());
+        assert!(remote.allows_user_topic("notifications"));
+        assert!(
+            !remote.allows_user_topic("shares"),
+            "one grant opens one topic"
+        );
+        remote.allow_topics.push("shares".into());
+        assert!(remote.allows_user_topic("shares"));
+        remote.allow_topics.clear();
+        assert!(!remote.allows_user_topic("shares"));
+        assert!(!remote.allows_user_topic("weather"));
+        assert!(!remote.allows_user_topic("notifications"));
+        assert!(!remote.allows_user_topic("calendar:2026-03"));
+        assert!(AuthCtx::local_admin().allows_user_topic("usage"));
+        assert!(AuthCtx::local_admin().allows_user_topic("notifications"));
+        assert!(AuthCtx::local_admin().allows_user_topic("calendar:2026-03"));
+        assert!(AuthCtx::local_admin().allows_user_topic("shares"));
+    }
+
+    #[test]
     fn local_admin_holds_every_scope() {
         let ctx = AuthCtx::local_admin();
         for s in [
@@ -502,6 +693,7 @@ mod tests {
             label: "lead".into(),
             scopes: ScopeSet::parse("read"),
             lead_confined: confined,
+            allow_topics: Vec::new(),
         }
     }
 

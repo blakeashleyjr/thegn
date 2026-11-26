@@ -59,7 +59,8 @@ listeners.
 Windows support is deferred. On Linux and macOS, config is under
 `$XDG_CONFIG_HOME/thegn` (usually `~/.config/thegn`); run `thegn config path`
 to print the config file path. State is under `$XDG_STATE_HOME/thegn` (usually
-`~/.local/state/thegn`) and includes `thegn.db`, logs, and crash reports.
+`~/.local/state/thegn`) and includes `thegn.db`, `client-prefs.json` (your
+sidebar, panel, keymap, palette-usage and yank-register choices), logs, and crash reports.
 Worktrees are under the configured `worktrees_dir`, which defaults to
 `~/.thegn/worktrees`. Upgrading or removing the binary does not remove your
 repositories or worktrees.

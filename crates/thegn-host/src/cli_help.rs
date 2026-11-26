@@ -68,6 +68,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "forward",
             "sandbox-argv",
             "events",
+            "views",
         ],
     ),
     (

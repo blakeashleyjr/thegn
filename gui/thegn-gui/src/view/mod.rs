@@ -1,0 +1,890 @@
+//! App state → retained display lists. GPU-free (it writes a `Scene`), so
+//! its work shape is unit-tested.
+//!
+//! - One list per chrome zone and one per visible pane. Each chrome zone is a
+//!   [`Zone`](crate::ui::zone::Zone) in its own module, painted through the
+//!   [`Painter`](crate::ui::painter::Painter) from design tokens.
+//! - A zone is **memoised on a hash of its inputs**: an unchanged zone is not
+//!   rebuilt, so even a `Full` frame touches (and uploads) nothing for it.
+//! - The painter registers hit regions as it paints; the app's pointer
+//!   queries read that map ([`crate::hit`]).
+//! - UI text is shaped once per (string, style) and cached; the terminal
+//!   grid has its own per-cluster cache (`GridRenderer`). A warm frame shapes
+//!   nothing and allocates no cache key.
+//! - The sidebar list scrolls by its transform (`DisplayList::translate`),
+//!   not by re-uploading instances, and only builds the rows near the viewport.
+//! - `incremental` touches only what the plan names: pane output rewrites
+//!   that pane's dirty rows and nothing else.
+
+use std::collections::HashMap;
+
+use thegn_gfx::{
+    GlyphAtlas, GridRenderer, LineMetrics, ListId, Rect, Scene, ShapedText, TextStyle, TextSystem,
+};
+use thegn_ui_core::PaneId;
+
+use crate::app::{App, Focus};
+use crate::hit::Hit;
+use crate::layout::{Layout, PaneGeom, intersect};
+use crate::term_grid::TermGrid;
+use crate::theme::Theme;
+use crate::ui::hash::InputHasher;
+use crate::ui::hit_map::{HitMap, SharedHitMap};
+use crate::ui::layer::{Layer, LayerKind, LayerStack};
+use crate::ui::painter::Interaction;
+use crate::ui::tokens::{self, Tokens, z};
+use crate::ui::zone::{BuildCx, Engine, PaneDrawn};
+
+mod accessory;
+mod bindings;
+mod center;
+mod checks;
+mod dialog;
+mod diff;
+mod empty;
+mod handles;
+pub(crate) mod masthead;
+mod monitor;
+mod palette;
+mod panel;
+mod calendar;
+mod pipeline;
+mod pr;
+mod queues;
+mod readout;
+mod search;
+mod search_global;
+mod sidebar;
+mod shares;
+mod statusbar;
+mod surface;
+mod theme_builder;
+mod tabs;
+mod toasts;
+mod tooltip;
+mod tui_banner;
+mod usage;
+
+/// Terminal font size (logical px).
+pub const MONO_PX: f32 = tokens::TERMINAL_PX;
+/// Fit-to-pane never shrinks a grid below this font size (physical px); it
+/// clips instead.
+pub const FIT_FLOOR_PX: f32 = tokens::FIT_FLOOR_PX;
+
+/// Display-list ids of the chrome zones.
+pub mod ids {
+    use thegn_gfx::ListId;
+    /// Masthead.
+    pub const MASTHEAD: ListId = ListId::Zone(10);
+    /// Sidebar frame and header.
+    pub const SIDEBAR: ListId = ListId::Zone(11);
+    /// The sidebar's scrolling rows.
+    pub const SIDEBAR_ROWS: ListId = ListId::Zone(12);
+    /// Tab bar.
+    pub const TABBAR: ListId = ListId::Zone(13);
+    /// Center background, pane headers, split lines.
+    pub const CENTER: ListId = ListId::Zone(14);
+    /// Focus ring over the panes.
+    pub const CENTER_TOP: ListId = ListId::Zone(15);
+    /// Right panel.
+    pub const PANEL: ListId = ListId::Zone(16);
+    /// Status bar.
+    pub const STATUS: ListId = ListId::Zone(17);
+    /// Resize handles: split borders and the side panels' edges.
+    pub const HANDLES: ListId = ListId::Zone(18);
+    /// The sidebar's scrollbar thumb.
+    pub const SIDEBAR_BAR: ListId = ListId::Zone(19);
+    /// Palette scrim.
+    pub const SCRIM: ListId = ListId::Zone(20);
+    /// Palette box.
+    pub const PALETTE: ListId = ListId::Zone(21);
+    /// Tooltips.
+    pub const TOOLTIP: ListId = ListId::Zone(22);
+    /// The palette's zone number (its layer).
+    pub const PALETTE_ZONE: u32 = 21;
+    /// The tooltip's zone number (its layer).
+    pub const TOOLTIP_ZONE: u32 = 22;
+    /// A dialog's scrim.
+    pub const DIALOG_SCRIM: ListId = ListId::Zone(40);
+    /// A dialog.
+    pub const DIALOG: ListId = ListId::Zone(41);
+    /// The sidebar's context menu.
+    pub const MENU: ListId = ListId::Zone(42);
+    /// The dialog's zone number (its layer).
+    pub const DIALOG_ZONE: u32 = 41;
+    /// The context menu's zone number (its layer).
+    pub const MENU_ZONE: u32 = 42;
+    /// The chrome surfaces' box (help, settings, key bindings, inbox).
+    pub const SURFACE: ListId = ListId::Zone(60);
+    /// The toast stack.
+    pub const TOASTS: ListId = ListId::Zone(61);
+    /// Touch keyboard accessory row.
+    pub const TOUCH_ACCESSORY: ListId = ListId::Zone(62);
+    /// The surface box's zone number (its layer).
+    pub const SURFACE_ZONE: u32 = 60;
+    /// The toast stack's zone number (its layer).
+    pub const TOASTS_ZONE: u32 = 61;
+    /// The chrome surfaces' lists. Not part of [`ALL`]: they exist only while
+    /// an overlay is open or a toast is showing.
+    pub const SURFACES: [ListId; 2] = [SURFACE, TOASTS];
+    /// The sidebar's overlays (dialogs and the row menu). Not part of [`ALL`]:
+    /// they exist only while one is open.
+    pub const SIDEBAR_OVERLAYS: [ListId; 3] = [DIALOG_SCRIM, DIALOG, MENU];
+    /// Every chrome zone.
+    pub const ALL: [ListId; 14] = [
+        MASTHEAD,
+        SIDEBAR,
+        SIDEBAR_ROWS,
+        SIDEBAR_BAR,
+        TABBAR,
+        CENTER,
+        CENTER_TOP,
+        PANEL,
+        STATUS,
+        HANDLES,
+        SCRIM,
+        PALETTE,
+        TOOLTIP,
+        TOUCH_ACCESSORY,
+    ];
+}
+
+/// The pane list id for a pane.
+pub fn pane_list(id: PaneId) -> ListId {
+    ListId::Pane(u64::from(id))
+}
+
+/// The first zone number of the per-pane fill lists (far above the chrome
+/// zones' numbers). Zone lists sort before pane lists of the same `z`, so a
+/// pane's fill is always under its grid.
+const PANE_FILL_BASE: u32 = 1 << 20;
+
+/// The list that fills a pane's whole content rect with the terminal
+/// background while a smooth-scroll glide is showing (see `update_pane`).
+pub fn pane_fill_list(id: PaneId) -> ListId {
+    ListId::Zone(PANE_FILL_BASE + id)
+}
+
+/// What the shell knows that the app does not (for the status bar).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatusFacts {
+    /// Display refresh rate.
+    pub refresh_hz: f64,
+    /// Present mode in use.
+    pub present: String,
+    /// Latency mode.
+    pub latency: String,
+    /// CPU frame time p50 (ms).
+    pub cpu_p50_ms: f64,
+    /// CPU frame time p99 (ms).
+    pub cpu_p99_ms: f64,
+    /// Presented frames the percentiles above were taken over (cold frames
+    /// excluded). Fewer than `surfaces::monitor::MIN_COST_SAMPLES` and they
+    /// are not a statistic: the readouts show a dash.
+    pub cpu_samples: u32,
+    /// Frames presented so far.
+    pub presented: u64,
+    /// Redraw callbacks skipped (no damage).
+    pub skipped: u64,
+    /// The renderer backend (Vulkan, Metal, Gl, BrowserWebGpu, …).
+    pub backend: String,
+    /// Frames that rasterised new glyphs (atlas warm-up), kept out of p50/p99.
+    pub cold_frames: u64,
+    /// The slowest of those (ms).
+    pub cold_max_ms: f64,
+    /// The last presented frame's draw calls.
+    pub last_draws: u32,
+    /// The last presented frame's upload bytes.
+    pub last_bytes: u64,
+}
+
+/// `n` bytes as B / KB / MB.
+pub fn human_bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// Work counters (tests, perf logs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewStats {
+    /// Zone lists rebuilt into scratch.
+    pub zones_built: u64,
+    /// Zone lists whose instances changed (and will upload).
+    pub zones_changed: u64,
+    /// Zones skipped because their inputs hashed the same.
+    pub zones_skipped: u64,
+    /// Pane grid updates.
+    pub pane_updates: u64,
+    /// UI text cache misses (shaping calls).
+    pub shaped: u64,
+}
+
+/// A hash of what the hit map depends on besides the layout: when it
+/// differs from the stamp a map was painted under, the map is stale.
+pub fn hit_stamp(app: &App, l: &Layout) -> u64 {
+    let mut h = InputHasher::new();
+    h.put(&l.stamp()).put(&app.rows.len()).put(&app.tabs.len());
+    h.put(&app.touch_accessory_visible())
+        .put(&app.touch_control);
+    h.put(&app.palette.as_ref().map(|p| (p.items.len(), p.top)));
+    h.put(&app.overlay_stamp());
+    h.put(&app.surfaces.stamp());
+    h.finish()
+}
+
+/// Hash the pointer state a zone shows: only the hits `owns` says are drawn
+/// by this zone, so hovering elsewhere does not rebuild it.
+pub(crate) fn ix_hash(h: &mut InputHasher, cx: &BuildCx<'_>, owns: impl Fn(Hit) -> bool) {
+    let pick = |x: Hit| if owns(x) { x } else { Hit::None };
+    h.put(&pick(cx.ix.hover))
+        .put(&pick(cx.ix.pressed))
+        .put(&pick(cx.ix.focus));
+}
+
+/// A text system that measures and draws nothing: widths are a fixed
+/// fraction of the size. Used to paint the chrome into a throwaway hit map,
+/// where only geometry matters.
+struct NullText;
+
+impl TextSystem for NullText {
+    fn shape(&mut self, text: &str, style: &TextStyle, _atlas: &mut GlyphAtlas) -> ShapedText {
+        ShapedText {
+            advance: text.chars().count() as f32 * style.size_px * 0.55,
+            ..ShapedText::default()
+        }
+    }
+
+    fn metrics(&mut self, style: &TextStyle) -> LineMetrics {
+        LineMetrics {
+            line_height: (style.size_px * 1.25).ceil(),
+            baseline: (style.size_px * 1.0).ceil(),
+            cell_advance: (style.size_px * 0.6).ceil(),
+        }
+    }
+}
+
+struct PaneView {
+    grid: TermGrid,
+    renderer: GridRenderer,
+    /// The content rect the fill list currently covers, while a glide shows.
+    fill: Option<Rect>,
+}
+
+/// The zones, in paint order.
+#[derive(Default)]
+struct Zones {
+    masthead: masthead::Masthead,
+    sidebar: sidebar::SidebarFrame,
+    rows: sidebar::SidebarRows,
+    sidebar_bar: sidebar::SidebarBar,
+    tabbar: tabs::TabBar,
+    center: center::Center,
+    center_top: center::CenterTop,
+    pane_overlay: search::PaneOverlay,
+    panel: panel::Panel,
+    status: statusbar::StatusBar,
+    handles: handles::Handles,
+    scrim: palette::Scrim,
+    palette: palette::PaletteBox,
+    tooltip: tooltip::Tooltip,
+    tui_banner: tui_banner::TuiBanner,
+    touch_accessory: accessory::TouchAccessory,
+    dialog_scrim: dialog::DialogScrim,
+    dialog: dialog::DialogBox,
+    menu: dialog::MenuBox,
+    surface: surface::SurfaceBox,
+    toasts: toasts::Toasts,
+}
+
+/// Which zones a frame updates.
+#[derive(Clone, Copy)]
+struct Set {
+    masthead: bool,
+    status: bool,
+    sidebar: bool,
+    rest: bool,
+}
+
+impl Set {
+    const ALL: Set = Set {
+        masthead: true,
+        status: true,
+        sidebar: true,
+        rest: true,
+    };
+}
+
+/// Builds and maintains the scene for an [`App`].
+pub struct View {
+    scale: f32,
+    font_logical: f32,
+    panes: HashMap<PaneId, PaneView>,
+    engine: Engine,
+    zones: Zones,
+    layers: LayerStack,
+    theme: Theme,
+    tokens: Tokens,
+    token_epoch: u64,
+    visible: Vec<PaneId>,
+    /// Work counters.
+    pub stats: ViewStats,
+}
+
+impl View {
+    /// A view at `scale`.
+    pub fn new(scale: f32, theme: &Theme) -> Self {
+        Self {
+            scale,
+            font_logical: MONO_PX,
+            panes: HashMap::new(),
+            engine: Engine::new(SharedHitMap::new()),
+            zones: Zones::default(),
+            layers: LayerStack::new(),
+            theme: theme.clone(),
+            tokens: Tokens::new(scale, theme),
+            token_epoch: 0,
+            visible: Vec::new(),
+            stats: ViewStats::default(),
+        }
+    }
+
+    /// The design tokens in force.
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    /// Collapse every animation to its end state (the user asked for less
+    /// motion). Rebuilds the next frame.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.tokens.reduced_motion != reduced {
+            self.tokens.reduced_motion = reduced;
+            self.token_epoch += 1;
+        }
+    }
+
+    /// Record the spoken name of every control while painting (a screen
+    /// reader is connected). Rebuilds every zone on the next frame.
+    pub fn set_a11y_names(&mut self, on: bool) {
+        self.engine.set_names(on);
+    }
+
+    /// Build a memo hit anyway and assert it matches (tests).
+    pub fn set_verify_memo(&mut self, on: bool) {
+        self.engine.verify = on;
+    }
+
+    /// Record every zone's text runs (goldens).
+    pub fn set_trace(&mut self, on: bool) {
+        self.engine.set_trace(on);
+    }
+
+    /// The text runs of the last build of `list` (when tracing).
+    pub fn trace(&self, list: ListId) -> &[crate::ui::painter::TextRun] {
+        self.engine.trace(list)
+    }
+
+    /// The hit map the zones were painted into.
+    pub fn hit_map(&self) -> SharedHitMap {
+        self.engine.hits.clone()
+    }
+
+    /// The chrome painted into a throwaway map (no glyphs, no panes): what
+    /// the pointer would hit if the view had drawn `app` now.
+    pub fn dry_hit_map(app: &App) -> HitMap {
+        let mut view = View::new(app.scale, &app.theme);
+        let (mut text, mut atlas, mut scene) = (NullText, GlyphAtlas::default(), Scene::new());
+        let l = app.layout();
+        view.run_set(
+            app,
+            &l,
+            &StatusFacts::default(),
+            Set::ALL,
+            &mut text,
+            &mut atlas,
+            &mut scene,
+        );
+        view.finish(app, &l);
+        view.engine.hits.lock().clone()
+    }
+
+    fn mono_px(&self) -> f32 {
+        (self.font_logical * self.scale).round()
+    }
+
+    fn rebuild_tokens(&mut self) {
+        let reduced = self.tokens.reduced_motion;
+        let density = self.tokens.density;
+        self.tokens = Tokens {
+            reduced_motion: reduced,
+            density,
+            ..Tokens::new(self.scale, &self.theme)
+        };
+        self.token_epoch += 1;
+    }
+
+    /// Change the scale factor (fonts re-size; a full rebuild follows).
+    pub fn set_scale(&mut self, text: &mut dyn TextSystem, scale: f32) {
+        self.scale = scale;
+        self.rebuild_tokens();
+        let px = self.mono_px();
+        for pv in self.panes.values_mut() {
+            pv.renderer.set_font_size(text, px);
+        }
+    }
+
+    /// Change the terminal font size (logical px); panes re-fit on the next
+    /// frame (observers with fit-to-pane recompute their own size).
+    pub fn set_font_px(&mut self, text: &mut dyn TextSystem, logical: f32) {
+        self.font_logical = logical;
+        let px = self.mono_px();
+        for pv in self.panes.values_mut() {
+            pv.renderer.set_font_size(text, px);
+        }
+    }
+
+    fn cell_at(&mut self, text: &mut dyn TextSystem, px: f32) -> (f32, f32) {
+        let m = self
+            .engine
+            .cache
+            .metrics(text, &TextStyle::new(thegn_gfx::FontFamily::Mono, px));
+        (
+            m.cell_advance.round().max(1.0),
+            m.line_height.round().max(1.0),
+        )
+    }
+
+    /// The largest font size (physical px, ≤ `base`, ≥ [`FIT_FLOOR_PX`])
+    /// whose `cols` columns fit the width of `area`. **Width only**: an
+    /// observer's PTY has a fixed row count, and shrinking until every row fits
+    /// made a tall grid unreadable (100x30 became 39%); rows that do not fit
+    /// the height are clipped, as is everything when even the floor does not fit.
+    fn fit_px(
+        &mut self,
+        text: &mut dyn TextSystem,
+        base: f32,
+        _rows: f32,
+        cols: f32,
+        area: Rect,
+    ) -> f32 {
+        if self.cell_at(text, base).0 * cols <= area.w {
+            return base;
+        }
+        let (cw, _) = self.cell_at(text, base);
+        let mut px = (base * area.w / (cols * cw))
+            .floor()
+            .clamp(FIT_FLOOR_PX, base);
+        while px > FIT_FLOOR_PX && self.cell_at(text, px).0 * cols > area.w {
+            px -= 1.0;
+        }
+        px
+    }
+
+    /// The terminal cell size, physical px (what `App::fit` needs).
+    pub fn cell_size(&mut self, text: &mut dyn TextSystem) -> (f32, f32) {
+        let px = self.mono_px();
+        self.cell_at(text, px)
+    }
+
+    /// A pane's current font size (physical px), once drawn.
+    pub fn pane_font_px(&self, id: PaneId) -> Option<f32> {
+        self.panes.get(&id).map(|pv| pv.renderer.font_size())
+    }
+
+    /// Follow the app's hit map: the view writes into the one the app reads.
+    fn link(&mut self, app: &App) {
+        let theirs = app.hit_map();
+        if self.engine.hits != theirs {
+            self.engine.hits = theirs;
+        }
+    }
+
+    fn interaction(app: &App) -> Interaction {
+        let focus = if app.palette.is_some() || app.overlay().is_some() {
+            Hit::None
+        } else if let Some(h) = app.overlay_focus() {
+            h
+        } else {
+            match app.focus {
+                Focus::Sidebar => app
+                    .selected
+                    .as_ref()
+                    .and_then(|k| app.rows.iter().position(|r| &r.key == k))
+                    .map_or(Hit::None, Hit::SidebarRow),
+                Focus::Center => app.tab().map_or(Hit::None, |t| Hit::Pane(t.focus)),
+                Focus::Panel => app.panel_focus_hit().map_or(Hit::Panel, Hit::Surface),
+            }
+        };
+        Interaction {
+            hover: app.hover,
+            pressed: app.pressed,
+            focus,
+        }
+    }
+
+    /// Update the chosen zones.
+    #[allow(clippy::too_many_arguments)]
+    fn run_set(
+        &mut self,
+        app: &App,
+        l: &Layout,
+        facts: &StatusFacts,
+        set: Set,
+        text: &mut dyn TextSystem,
+        atlas: &mut GlyphAtlas,
+        scene: &mut Scene,
+    ) {
+        let drawn: HashMap<PaneId, PaneDrawn> = self
+            .panes
+            .iter()
+            .map(|(id, pv)| {
+                (
+                    *id,
+                    PaneDrawn {
+                        px: pv.renderer.font_size(),
+                        cell: pv.renderer.cell_size(),
+                    },
+                )
+            })
+            .collect();
+        let ix = Self::interaction(app);
+        let base_px = self.mono_px();
+        self.engine.begin(text, atlas, self.token_epoch);
+        let tooltip = app.tooltip().and_then(|h| {
+            let map = self.engine.hits.lock();
+            map.iter()
+                .find(|(_, r, _)| r.hit == h)
+                .map(|(_, _, rect)| (h, rect))
+        });
+        let cx = BuildCx {
+            app,
+            layout: l,
+            facts,
+            tokens: &self.tokens,
+            ix: &ix,
+            panes: &drawn,
+            base_px,
+            tooltip,
+        };
+        let (e, z) = (&mut self.engine, &mut self.zones);
+        if set.masthead {
+            e.run(&mut z.masthead, &cx, text, atlas, scene);
+        }
+        if set.sidebar {
+            e.run(&mut z.sidebar, &cx, text, atlas, scene);
+            e.run(&mut z.rows, &cx, text, atlas, scene);
+            e.run(&mut z.sidebar_bar, &cx, text, atlas, scene);
+        }
+        if set.rest {
+            e.run(&mut z.tabbar, &cx, text, atlas, scene);
+            e.run(&mut z.center, &cx, text, atlas, scene);
+            e.run(&mut z.center_top, &cx, text, atlas, scene);
+            e.run(&mut z.pane_overlay, &cx, text, atlas, scene);
+            e.run(&mut z.panel, &cx, text, atlas, scene);
+        }
+        if set.status {
+            e.run(&mut z.status, &cx, text, atlas, scene);
+        }
+        if set.rest {
+            e.run(&mut z.handles, &cx, text, atlas, scene);
+            e.run(&mut z.scrim, &cx, text, atlas, scene);
+            e.run(&mut z.palette, &cx, text, atlas, scene);
+            // A surface first, then a dialog asked from inside it (discard,
+            // cancel a run, push): same z, so the later zone is the upper one.
+            e.run(&mut z.surface, &cx, text, atlas, scene);
+            e.run(&mut z.dialog_scrim, &cx, text, atlas, scene);
+            e.run(&mut z.dialog, &cx, text, atlas, scene);
+            e.run(&mut z.menu, &cx, text, atlas, scene);
+            e.run(&mut z.toasts, &cx, text, atlas, scene);
+            e.run(&mut z.tooltip, &cx, text, atlas, scene);
+            e.run(&mut z.tui_banner, &cx, text, atlas, scene);
+            e.run(&mut z.touch_accessory, &cx, text, atlas, scene);
+        }
+    }
+
+    /// After zones: install the capturing layer, stamp the map, publish stats.
+    fn finish(&mut self, app: &App, l: &Layout) {
+        self.layers = LayerStack::new();
+        if app.palette.is_some() {
+            self.layers.push(Layer {
+                zone: ids::PALETTE_ZONE,
+                kind: LayerKind::Modal,
+                z: z::MODAL,
+            });
+        }
+        if app.overlay().is_some() {
+            self.layers.push(Layer {
+                zone: ids::SURFACE_ZONE,
+                kind: LayerKind::Modal,
+                z: z::MODAL,
+            });
+        }
+        if !app.surfaces.toasts.is_empty() {
+            self.layers.push(Layer {
+                zone: ids::TOASTS_ZONE,
+                kind: LayerKind::Toast,
+                z: z::TOAST,
+            });
+        }
+        if app.dialog.is_some() {
+            self.layers.push(Layer {
+                zone: ids::DIALOG_ZONE,
+                kind: LayerKind::Modal,
+                z: z::DIALOG,
+            });
+        }
+        if app.menu.is_some() {
+            self.layers.push(Layer {
+                zone: ids::MENU_ZONE,
+                kind: LayerKind::Menu,
+                z: z::MENU,
+            });
+        }
+        if app.tooltip().is_some() {
+            self.layers.push(Layer {
+                zone: ids::TOOLTIP_ZONE,
+                kind: LayerKind::Tooltip,
+                z: z::TOOLTIP,
+            });
+        }
+        {
+            let mut map = self.engine.hits.lock();
+            self.layers.apply(&mut map);
+            map.set_stamp(hit_stamp(app, l));
+        }
+        self.engine.fill_stats(&mut self.stats);
+    }
+
+    /// The `Full` plan: every zone (rebuilt only where its inputs changed)
+    /// and every visible pane.
+    pub fn full(
+        &mut self,
+        app: &App,
+        facts: &StatusFacts,
+        text: &mut dyn TextSystem,
+        atlas: &mut GlyphAtlas,
+        scene: &mut Scene,
+    ) {
+        self.link(app);
+        let l = app.layout();
+        if app.theme != self.theme {
+            self.theme = app.theme.clone();
+            self.rebuild_tokens();
+            for pv in self.panes.values_mut() {
+                pv.grid.set_theme(&self.theme);
+                pv.renderer.invalidate();
+            }
+        }
+        // Panes first (their fitted font sizes feed the chrome): drop lists
+        // for panes no longer shown (they rebuild whole when shown again), and
+        // views for panes that are gone.
+        let now: Vec<PaneId> = l.panes.iter().map(|p| p.id).collect();
+        for id in std::mem::take(&mut self.visible) {
+            if !now.contains(&id) {
+                scene.remove(pane_list(id));
+                scene.remove(pane_fill_list(id));
+                if let Some(pv) = self.panes.get_mut(&id) {
+                    pv.renderer.invalidate();
+                    pv.fill = None;
+                }
+            }
+        }
+        self.panes.retain(|id, _| app.panes.contains_key(id));
+        for g in &l.panes {
+            self.update_pane(app, g, text, atlas, scene);
+        }
+        self.visible = now;
+        self.run_set(app, &l, facts, Set::ALL, text, atlas, scene);
+        self.finish(app, &l);
+    }
+
+    /// The `Incremental` plan: only the named panes and zones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn incremental(
+        &mut self,
+        app: &App,
+        facts: &StatusFacts,
+        panes: &[PaneId],
+        bars: bool,
+        statusbar: bool,
+        sidebar: bool,
+        text: &mut dyn TextSystem,
+        atlas: &mut GlyphAtlas,
+        scene: &mut Scene,
+    ) {
+        self.link(app);
+        let l = app.layout();
+        for id in panes {
+            if let Some(g) = l.panes.iter().find(|p| p.id == *id) {
+                self.update_pane(app, g, text, atlas, scene);
+            }
+        }
+        let set = Set {
+            masthead: bars,
+            status: bars || statusbar,
+            sidebar,
+            rest: false,
+        };
+        if set.masthead || set.status || set.sidebar {
+            self.run_set(app, &l, facts, set, text, atlas, scene);
+        }
+        self.finish(app, &l);
+    }
+
+    fn update_pane(
+        &mut self,
+        app: &App,
+        g: &PaneGeom,
+        text: &mut dyn TextSystem,
+        atlas: &mut GlyphAtlas,
+        scene: &mut Scene,
+    ) {
+        let Some(pane) = app.panes.get(&g.id) else {
+            return;
+        };
+        let base = self.mono_px();
+        let theme = &self.theme;
+        let pv = self.panes.entry(g.id).or_insert_with(|| PaneView {
+            grid: TermGrid::new(theme),
+            renderer: GridRenderer::new(text, base, theme.cursor),
+            fill: None,
+        });
+        pv.grid.sync(&pane.term);
+        let (rows, cols) = (pv.grid.rows_f(), pv.grid.cols_f());
+        // Observers with fit-to-pane shrink the font until the PTY grid fits;
+        // the glyph cache is keyed by size, so toggling back is free.
+        let px = if !pane.interactive && pane.fit_grid {
+            self.fit_px(text, base, rows, cols, g.content)
+        } else {
+            base
+        };
+        let roles = self.tokens.roles.clone();
+        let term_bg = self.theme.term_bg;
+        let Some(pv) = self.panes.get_mut(&g.id) else {
+            return;
+        };
+        pv.renderer.set_font_size(text, px);
+        // A hollow cursor outside the focused pane; a steady one there unless
+        // the blink phase says otherwise.
+        let focused = app.window_focused
+            && app.focus == Focus::Center
+            && app.tab().is_some_and(|t| t.focus == g.id);
+        pv.renderer.set_focused(focused);
+        pv.grid.set_blink_on(app.blink_on || !focused);
+        let hovered: &[thegn_gfx::CellRange] = match &pane.hover_link {
+            Some(l) => &l.cells,
+            None => &[],
+        };
+        pv.grid.set_hover(hovered);
+        let hint = pv.grid.scroll_hint();
+        if hint != 0 {
+            pv.renderer.scroll(hint);
+        }
+        let (cw, ch) = pv.renderer.cell_size();
+        pane.drawn_cell.set((cw, ch));
+        // The sub-row remainder of a smooth scroll moves the whole list.
+        let glide = (pane.scroll_frac * ch).round();
+        pv.renderer.set_origin(g.content.x, g.content.y + glide);
+        // The grid moves by `glide` inside a clip that is the grid's own rect, so
+        // a strip of the pane at one edge has nothing drawn over it: the row
+        // that is scrolling in has not been fetched. Fill the pane's whole
+        // content rect behind the grid while a glide shows, and only then (one
+        // quad, uploaded when the rect changes, never while the grid scrolls).
+        let want_fill = (glide != 0.0).then_some(g.content);
+        if pv.fill != want_fill {
+            pv.fill = want_fill;
+            match want_fill {
+                Some(rect) => {
+                    let fill = scene.list_mut(pane_fill_list(g.id));
+                    fill.clear();
+                    fill.z = z::PANE;
+                    fill.push_quad(thegn_gfx::QuadInstance::solid(rect, term_bg));
+                }
+                None => {
+                    scene.remove(pane_fill_list(g.id));
+                }
+            }
+        }
+        highlights(pv, app, pane, g.id, &roles);
+        let list = scene.list_mut(pane_list(g.id));
+        list.z = z::PANE;
+        pv.renderer
+            .update(&pv.grid, pv.grid.damage(), text, atlas, list);
+        let grid = Rect::new(
+            g.content.x,
+            g.content.y + glide,
+            cw * pv.grid.cols_f(),
+            ch * pv.grid.rows_f(),
+        );
+        list.clip = Some(intersect(grid, g.content));
+        self.stats.pane_updates += 1;
+    }
+}
+
+/// Paint the pane's selection and search matches as highlight layers. The
+/// emulator holds both in absolute lines; they are mapped through the view the
+/// snapshot shows, so they stay on their text while it scrolls.
+fn highlights(
+    pv: &mut PaneView,
+    app: &App,
+    pane: &crate::app::Pane,
+    id: PaneId,
+    roles: &crate::ui::tokens::Roles,
+) {
+    use crate::app::selection::{match_cells, selection_cells};
+    use thegn_gfx::{GridSource, HighlightKind, HighlightStyle};
+    let (rows, cols) = (pv.grid.rows(), pv.grid.cols());
+    let offset = pv.grid.view().snap.display_offset;
+    let sel = pane.sel.active.then(|| pv.grid.view().selection).flatten();
+    match sel {
+        Some(r) => {
+            let style = HighlightStyle {
+                bg: roles.selection,
+                fg: None,
+            };
+            pv.renderer.set_highlights(
+                HighlightKind::Selection,
+                &selection_cells(&r, rows, cols, offset),
+                Some(style),
+            );
+        }
+        None => pv
+            .renderer
+            .set_highlights(HighlightKind::Selection, &[], None),
+    }
+    let Some(s) = app.search().filter(|s| s.pane == id) else {
+        pv.renderer.set_highlights(HighlightKind::Search, &[], None);
+        pv.renderer
+            .set_highlights(HighlightKind::SearchCurrent, &[], None);
+        return;
+    };
+    let all: Vec<_> = pv
+        .grid
+        .view()
+        .matches
+        .iter()
+        .flat_map(|m| match_cells(m, rows, cols, offset))
+        .collect();
+    let others = HighlightStyle {
+        bg: crate::theme::alpha(roles.warn.fill, tokens::opacity::OUTLINE),
+        fg: None,
+    };
+    pv.renderer
+        .set_highlights(HighlightKind::Search, &all, Some(others));
+    let current: Vec<_> = s
+        .current
+        .iter()
+        .flat_map(|m| match_cells(m, rows, cols, offset))
+        .collect();
+    let now = HighlightStyle {
+        bg: roles.accent,
+        fg: Some(roles.on_accent),
+    };
+    pv.renderer
+        .set_highlights(HighlightKind::SearchCurrent, &current, Some(now));
+}
+
+#[cfg(test)]
+mod tests;

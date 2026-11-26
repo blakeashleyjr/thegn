@@ -1,0 +1,989 @@
+//! The app's side of the session model: every tab, pane and group change is a
+//! [`SessionOp`] sent through the [`SessionHost`](super::session::SessionHost);
+//! this file turns actions into ops (resolving ids and geometry on the way)
+//! and turns what comes back into panes, attaches and detaches.
+//!
+//! `App::tabs` and `App::active` are a *projection* of the model seen through
+//! this client's view ([`App::project`]): nothing writes them, so they cannot
+//! disagree with the model.
+//!
+//! What comes back from the authority is split by who may act:
+//!
+//! - **View effects** only repaint.
+//! - **Authority effects** are executed here because this client is its own
+//!   authority ([`LocalAuthority`](super::session::LocalAuthority)): `Spawn`
+//!   opens or attaches a pane's session, `Release` ends the pane's attach, and
+//!   `Persist*` schedules a save. A client of a daemon-owned session would not
+//!   be handed these.
+//! - Closing a pane **detaches**: the GUI never ends a process by closing a
+//!   view of it (killing is its own, explicit action), whatever mode the
+//!   reducer's `Release` carries.
+//!
+//! A client attaches what it shows: a pane of the shown tab is attached even
+//! when the model's own spawn plan (which follows the shared active pointers,
+//! and an independent view does not move those) did not ask for it.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use thegn_gfx::pacing::Instant;
+use thegn_ui_core::PaneId;
+use thegn_ui_core::center::{CenterTree, Dir, Grow, Move, neighbor};
+use thegn_ui_core::session::{
+    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, SessionOp, smart_split_dir,
+};
+use thegn_ui_core::{Rect as CellRect, session};
+
+use super::session::{
+    LAYOUT_PRESETS, NextIds, Outcome, TERMINALS, client_slots, import_tree, preset_tree, terminals,
+    terminals_group, worktree_group,
+};
+use super::{App, Effect, Focus, Tab};
+use crate::model::{self, RowKey};
+use crate::net::{NetCmd, OpenKind, ToolKind};
+
+/// How long after a structural change the session is saved (changes that
+/// arrive in a burst are one save).
+pub const PERSIST_DEBOUNCE: Duration = Duration::from_millis(600);
+
+/// What a client-created pane is: `(interactive, owned)`.
+pub(super) type Intent = (bool, bool);
+
+impl App {
+    // ---- the projection ------------------------------------------------------
+
+    /// Rebuild `tabs` and `active` from the model and this client's view.
+    pub(super) fn project(&mut self) {
+        let (tabs, active) = self.session.project();
+        self.tabs = tabs
+            .into_iter()
+            .map(|t| Tab {
+                id: Some(t.id),
+                tree: t.tree,
+                focus: t.focus,
+            })
+            .collect();
+        self.active = active;
+        if let Some(pane) = self.tui_pane() {
+            // TUI mode's pane is this window's own: outside the shared model.
+            self.tabs.push(Tab {
+                id: None,
+                tree: CenterTree::single(pane),
+                focus: pane,
+            });
+            self.active = self.tabs.len() - 1;
+        }
+        self.enforce_sync_scope();
+    }
+
+    /// Everything after an outcome: panes for the model's panes (and none for
+    /// the ones it dropped), attaches for what is shown, repaint, save.
+    pub(super) fn finish(&mut self, out: Outcome, fx: &mut Vec<Effect>) {
+        self.sync_runtimes(fx);
+        self.project();
+        if let Some(g) = self
+            .session
+            .group()
+            .filter(|g| g.kind != GroupKind::Terminal)
+        {
+            self.region_return = Some(g.id);
+        }
+        if self.tabs.is_empty() {
+            self.focus = Focus::Sidebar;
+        }
+        let planned: Vec<PaneId> = out
+            .authority
+            .iter()
+            .filter_map(|e| match e {
+                AuthorityEffect::Spawn { pane, .. } => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        let mut wanted = self.session.shown_panes();
+        wanted.extend(planned);
+        self.materialize(&wanted, fx);
+        self.damage.switch = true;
+        self.urgent = true;
+        // A structural change that must be saved now is; any other change, and
+        // a view change (a tab switch), is saved once things go quiet.
+        if out.persist() == Some(true) {
+            self.persist_now = true;
+        } else {
+            self.schedule_persist();
+        }
+    }
+
+    pub(super) fn schedule_persist(&mut self) {
+        if self.persist_due.is_none() {
+            self.persist_due = Some(self.now + PERSIST_DEBOUNCE);
+        }
+    }
+
+    /// Say why an op was refused.
+    pub(super) fn session_error(&mut self, e: OpError) {
+        self.notice = Some(match e {
+            OpError::PaneLimit { .. } => {
+                format!("a tab holds at most {} panes", session::MAX_PANES_PER_TAB)
+            }
+            other => format!("not done: {other}"),
+        });
+        self.damage.statusbar = true;
+        self.urgent = true;
+    }
+
+    /// Send `op`; on success fold in the outcome, on refusal say why.
+    pub(super) fn run_op(&mut self, op: SessionOp) -> Option<Outcome> {
+        match self.session.submit(op) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                self.session_error(e);
+                None
+            }
+        }
+    }
+
+    // ---- runtimes ------------------------------------------------------------
+
+    /// One runtime pane per model pane; none for a pane the model dropped
+    /// (its attach ends).
+    fn sync_runtimes(&mut self, fx: &mut Vec<Effect>) {
+        let mut want: HashMap<PaneId, (Option<String>, Option<String>)> = HashMap::new();
+        for g in &self.session.model().groups {
+            let wt = (g.kind != GroupKind::Terminal).then(|| g.path.clone());
+            for t in &g.tabs {
+                for (p, slot) in &t.panes {
+                    want.insert(*p, (wt.clone(), slot.session.clone()));
+                }
+            }
+        }
+        let tui = self.tui_pane();
+        let gone: Vec<PaneId> = self
+            .panes
+            .keys()
+            .copied()
+            .filter(|p| Some(*p) != tui && !want.contains_key(p))
+            .collect();
+        for p in gone {
+            // Always said, attached or not: ending an attach that never began
+            // is a no-op for a driver, and a pane never silently vanishes.
+            self.panes.remove(&p);
+            self.intents.remove(&p);
+            fx.push(Effect::Net(NetCmd::Detach { pane: p }));
+        }
+        for (p, (wt, session)) in want {
+            match self.panes.get_mut(&p) {
+                Some(rt) => {
+                    if rt.worktree.is_none() {
+                        rt.worktree = wt;
+                    }
+                    if rt.session.is_none() {
+                        rt.session = session;
+                    }
+                }
+                None => {
+                    let (interactive, owned) = self
+                        .intents
+                        .remove(&p)
+                        .unwrap_or((session.is_none(), session.is_none()));
+                    // A listed session starts at its own size (an observer draws
+                    // the PTY's grid, not a guess).
+                    let (rows, cols) = session
+                        .as_ref()
+                        .and_then(|s| self.sessions.iter().find(|i| &i.id == s))
+                        .filter(|i| i.rows > 0 && i.cols > 0)
+                        .map_or((24, 80), |i| (i.rows, i.cols));
+                    self.new_runtime(p, session, interactive, owned, wt, rows, cols);
+                }
+            }
+        }
+    }
+
+    /// Attach the panes in `wanted` that are not attached yet.
+    fn materialize(&mut self, wanted: &[PaneId], fx: &mut Vec<Effect>) {
+        for p in wanted {
+            if self.panes.get(p).is_some_and(|rt| !rt.spawned) {
+                self.spawn_pane(*p, fx);
+            }
+        }
+    }
+
+    /// Open (no session yet) or attach (one is known) `pane`'s session.
+    fn spawn_pane(&mut self, pane: PaneId, fx: &mut Vec<Effect>) {
+        let Some((group, tab)) = self.session.model().pane(pane) else {
+            return;
+        };
+        let Some(slot) = tab.panes.get(&pane).cloned() else {
+            return;
+        };
+        let worktree = (group.kind != GroupKind::Terminal).then(|| group.path.clone());
+        let fit = self.content_of(pane).map(|c| self.fit(c));
+        let info = slot
+            .session
+            .as_ref()
+            .and_then(|s| self.sessions.iter().find(|i| &i.id == s))
+            .cloned();
+        let Some(rt) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        rt.spawned = true;
+        let term = rt.term.clone();
+        match slot.session {
+            Some(session) => {
+                let (rows, cols) = if rt.interactive {
+                    let f = fit
+                        .or_else(|| info.as_ref().map(|i| (i.rows, i.cols)))
+                        .unwrap_or((24, 80));
+                    rt.sent = Some(f);
+                    term.resize(f.0, f.1);
+                    f
+                } else {
+                    info.filter(|i| i.rows > 0 && i.cols > 0)
+                        .map_or((24, 80), |i| (i.rows, i.cols))
+                };
+                fx.push(Effect::Net(NetCmd::Attach {
+                    pane,
+                    term,
+                    session,
+                    interactive: rt.interactive,
+                    rows,
+                    cols,
+                }));
+            }
+            None => {
+                let (rows, cols) = fit.unwrap_or((24, 80));
+                rt.sent = Some((rows, cols));
+                term.resize(rows, cols);
+                let kind = slot
+                    .tool
+                    .as_deref()
+                    .and_then(ToolKind::from_name)
+                    .map_or(OpenKind::Shell, OpenKind::Tool);
+                fx.push(Effect::Net(NetCmd::Open {
+                    pane,
+                    term,
+                    worktree,
+                    rows,
+                    cols,
+                    kind,
+                }));
+            }
+        }
+    }
+
+    // ---- creating ------------------------------------------------------------
+
+    /// The one-pane group for a worktree (or the terminals), built with `ids`.
+    fn make_group(&self, worktree: Option<&str>, ids: NextIds, slot: PaneSlot) -> session::Group {
+        match worktree {
+            Some(path) => {
+                let info = self.worktrees.iter().find(|w| w.path == path);
+                let home = info.is_some_and(|w| w.branch == "main" || w.branch == "master");
+                worktree_group(
+                    ids,
+                    path,
+                    info.map_or("", |w| w.repo_root.as_str()),
+                    home,
+                    slot,
+                )
+            }
+            None => terminals(ids, TERMINALS, slot),
+        }
+    }
+
+    /// A new tab in `worktree`'s group (made when there is none), holding one
+    /// pane backed by `slot`, shown. A slot that names a session is attached
+    /// (observer unless `interactive`); one that does not opens a new shell.
+    pub(super) fn add_tab(
+        &mut self,
+        worktree: Option<String>,
+        slot: PaneSlot,
+        interactive: bool,
+        fx: &mut Vec<Effect>,
+    ) -> Option<PaneId> {
+        let named = slot.session.is_some();
+        let group = match worktree.as_deref() {
+            Some(w) => self.session.group_for_path(w),
+            None => terminals_group(self.session.model()),
+        };
+        let made: Result<(GroupId, u32, u32, Outcome), OpError> = (|| match (group, named) {
+            (Some(g), false) => {
+                let (tab, pane) = (self.session.mint_tab()?, self.session.mint_pane()?);
+                let out = self.session.submit(SessionOp::AddTab {
+                    group: g,
+                    tab,
+                    pane,
+                    title: None,
+                    slot,
+                })?;
+                Ok((g, out.real(tab), out.real(pane), out))
+            }
+            (Some(g), true) => {
+                let ids = self.session.next_ids();
+                let out = self.session.author(SessionOp::AddTab {
+                    group: g,
+                    tab: ids.tab,
+                    pane: ids.pane,
+                    title: None,
+                    slot,
+                })?;
+                Ok((g, ids.tab, ids.pane, out))
+            }
+            (None, false) => {
+                let ids = NextIds {
+                    group: self.session.mint_group()?,
+                    tab: self.session.mint_tab()?,
+                    pane: self.session.mint_pane()?,
+                };
+                let group = self.make_group(worktree.as_deref(), ids, slot);
+                let out = self.session.submit(SessionOp::AddGroup {
+                    group,
+                    activate: true,
+                })?;
+                Ok((
+                    out.real(ids.group),
+                    out.real(ids.tab),
+                    out.real(ids.pane),
+                    out,
+                ))
+            }
+            (None, true) => {
+                let ids = self.session.next_ids();
+                let group = self.make_group(worktree.as_deref(), ids, slot);
+                let out = self.session.author(SessionOp::AddGroup {
+                    group,
+                    activate: true,
+                })?;
+                Ok((ids.group, ids.tab, ids.pane, out))
+            }
+        })();
+        match made {
+            Ok((group, tab, pane, out)) => {
+                self.intents.insert(pane, (interactive || !named, !named));
+                self.session.navigate(Navigate::Tab { group, tab });
+                self.focus = Focus::Center;
+                self.finish(out, fx);
+                Some(pane)
+            }
+            Err(e) => {
+                self.session_error(e);
+                None
+            }
+        }
+    }
+
+    /// Open a fresh shell (owned, interactive): in a new tab, or split beside
+    /// the focused pane.
+    pub(super) fn open_shell(
+        &mut self,
+        worktree: Option<String>,
+        split: Option<Dir>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let beside = split.zip(self.tab().filter(|t| t.id.is_some()).map(|t| t.focus));
+        let Some((dir, pane)) = beside else {
+            self.add_tab(worktree, PaneSlot::default(), true, fx);
+            return;
+        };
+        let new = match self.session.mint_pane() {
+            Ok(p) => p,
+            Err(e) => return self.session_error(e),
+        };
+        let Some(out) = self.run_op(SessionOp::SplitPane {
+            pane,
+            dir,
+            new,
+            slot: PaneSlot::default(),
+        }) else {
+            return;
+        };
+        let new = out.real(new);
+        self.intents.insert(new, (true, true));
+        self.session.navigate(Navigate::ClickPane(new));
+        self.focus = Focus::Center;
+        self.finish(out, fx);
+    }
+
+    /// A tool tab (lazygit, the editor) in the shown worktree.
+    pub(super) fn open_tool(&mut self, tool: ToolKind, fx: &mut Vec<Effect>) {
+        let worktree = self
+            .focused()
+            .and_then(|p| p.worktree.clone())
+            .or_else(|| self.panel_worktree());
+        let slot = PaneSlot {
+            tool: Some(tool.name().to_string()),
+            ..PaneSlot::default()
+        };
+        self.add_tab(worktree, slot, true, fx);
+    }
+
+    /// Attach a listed session (observer unless `interactive`), or switch to
+    /// the tab already showing it.
+    pub(super) fn attach(&mut self, session: &str, interactive: bool, fx: &mut Vec<Effect>) {
+        if self.tui_active() {
+            self.notice = Some("TUI mode is on: leave it to attach another session".into());
+            self.damage.statusbar = true;
+            return;
+        }
+        let shown = self
+            .session
+            .model()
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter())
+            .find_map(|t| {
+                t.panes
+                    .iter()
+                    .find(|(_, s)| s.session.as_deref() == Some(session))
+                    .map(|(p, _)| *p)
+            });
+        if let Some(pane) = shown {
+            self.session.navigate(Navigate::KeyboardPane(pane));
+            self.focus = Focus::Center;
+            self.finish(Outcome::default(), fx);
+            return;
+        }
+        let info = self.sessions.iter().find(|s| s.id == session).cloned();
+        let paths: Vec<&str> = self.worktrees.iter().map(|w| w.path.as_str()).collect();
+        let worktree = info.as_ref().and_then(|i| {
+            model::owner(i, &paths)
+                .map(str::to_string)
+                .or_else(|| i.worktree.clone())
+        });
+        let slot = PaneSlot {
+            session: Some(session.to_string()),
+            ..PaneSlot::default()
+        };
+        self.add_tab(worktree, slot, interactive, fx);
+    }
+
+    // ---- closing and moving --------------------------------------------------
+
+    /// Close `pane`: the pane, or its tab when it is the tab's only one.
+    pub(super) fn close_pane(&mut self, pane: PaneId, fx: &mut Vec<Effect>) {
+        let Some((_, tab)) = self.session.model().pane(pane) else {
+            return;
+        };
+        let op = if tab.panes.len() > 1 {
+            Some(SessionOp::ClosePane { pane })
+        } else {
+            self.session.close_tab_op(tab.id)
+        };
+        if let Some(out) = op.and_then(|op| self.run_op(op)) {
+            self.finish(out, fx);
+        }
+    }
+
+    /// Close the focused pane of the focused tab ("close", the smart one).
+    pub(super) fn close_focused(&mut self, fx: &mut Vec<Effect>) {
+        if let Some(out) = self
+            .session
+            .close_focused_op()
+            .and_then(|op| self.run_op(op))
+        {
+            self.finish(out, fx);
+        }
+    }
+
+    /// Close tab `i` of the shown group (its group when it is the last).
+    pub(super) fn close_tab(&mut self, i: usize, fx: &mut Vec<Effect>) {
+        let Some(id) = self.tabs.get(i).and_then(|t| t.id) else {
+            return;
+        };
+        // The tab beside it takes over, as a tab bar does.
+        let next = self
+            .tabs
+            .get(i + 1)
+            .or_else(|| i.checked_sub(1).and_then(|j| self.tabs.get(j)))
+            .and_then(|t| t.id);
+        let group = self.session.view().group;
+        let Some(out) = self.session.close_tab_op(id).and_then(|op| self.run_op(op)) else {
+            return;
+        };
+        if let (Some(group), Some(tab)) = (group, next) {
+            self.session.navigate(Navigate::Tab { group, tab });
+        }
+        if self.session.model().groups.is_empty() {
+            self.focus = Focus::Sidebar;
+        }
+        self.finish(out, fx);
+    }
+
+    /// Show tab `i` of the shown group.
+    pub(super) fn switch_tab(&mut self, i: usize) {
+        let (Some(id), Some(group)) = (
+            self.tabs.get(i).and_then(|t| t.id),
+            self.session.view().group,
+        ) else {
+            return;
+        };
+        if i != self.active {
+            self.session.navigate(Navigate::Tab { group, tab: id });
+            self.project();
+            self.damage.switch = true;
+            self.urgent = true;
+            self.schedule_persist();
+        }
+    }
+
+    /// Put keyboard focus on `id` (a click, or a header's button).
+    pub(super) fn focus_pane(&mut self, id: PaneId) {
+        if self.tab().is_some_and(|t| t.focus != id) || self.focus != Focus::Center {
+            self.session.navigate(Navigate::ClickPane(id));
+            self.project();
+            self.focus = Focus::Center;
+            self.input_chrome();
+        }
+    }
+
+    /// The panes of the shown tab as cell rects (for directional moves).
+    fn pane_cells(&self) -> Vec<(PaneId, CellRect)> {
+        self.layout()
+            .panes
+            .iter()
+            .map(|p| {
+                let r = p.outer;
+                (
+                    p.id,
+                    CellRect {
+                        x: r.x as usize,
+                        y: r.y as usize,
+                        cols: r.w as usize,
+                        rows: r.h as usize,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Focus the pane in direction `m`.
+    pub(super) fn move_focus(&mut self, m: Move) {
+        let Some(from) = self.tab().map(|t| t.focus) else {
+            return;
+        };
+        if let Some(n) = neighbor(&self.pane_cells(), from, m) {
+            self.session.navigate(Navigate::KeyboardPane(n));
+            self.project();
+            self.focus = Focus::Center;
+            self.input_chrome();
+        }
+    }
+
+    /// Grow the focused pane one step toward `m`.
+    pub(super) fn resize_pane(&mut self, m: Move, fx: &mut Vec<Effect>) {
+        let Some(pane) = self.tab().filter(|t| t.id.is_some()).map(|t| t.focus) else {
+            return;
+        };
+        if let Some(out) = self.run_op(SessionOp::ResizePane {
+            pane,
+            dir: m,
+            drag: false,
+        }) {
+            self.finish(out, fx);
+            self.geometry();
+        }
+    }
+
+    /// Swap the focused pane with its neighbour toward `m` (focus stays put).
+    pub(super) fn swap_pane(&mut self, m: Move, fx: &mut Vec<Effect>) {
+        let Some(a) = self.tab().filter(|t| t.id.is_some()).map(|t| t.focus) else {
+            return;
+        };
+        let Some(b) = neighbor(&self.pane_cells(), a, m) else {
+            return;
+        };
+        if let Some(out) = self.run_op(SessionOp::SwapPanes { a, b }) {
+            self.finish(out, fx);
+            self.geometry();
+        }
+    }
+
+    /// Step the focused tab's zoom: tiled, the focused pane alone, the pane
+    /// with the sidebar and panel away too.
+    pub(super) fn zoom(&mut self) {
+        let Some(grow) = self.session.cycle_zoom() else {
+            return;
+        };
+        self.notice = Some(
+            match grow {
+                Grow::Tiled => "zoom off",
+                Grow::Maximized => "zoom: the focused pane fills the center",
+                Grow::Fullscreen => "zoom: the focused pane fills the window",
+            }
+            .into(),
+        );
+        self.project();
+        self.geometry();
+        self.damage.statusbar = true;
+        self.schedule_persist();
+    }
+
+    /// Split the focused pane along its longer side.
+    pub(super) fn new_pane(&mut self, fx: &mut Vec<Effect>) {
+        let Some(tab) = self.tab().filter(|t| t.id.is_some()) else {
+            return;
+        };
+        let pane = tab.focus;
+        let (rows, cols) = self.content_of(pane).map_or((24, 80), |c| self.fit(c));
+        let dir = smart_split_dir(usize::from(cols), usize::from(rows));
+        let wt = self
+            .focused()
+            .and_then(|p| p.worktree.clone())
+            .or_else(|| self.panel_worktree());
+        self.open_shell(wt, Some(dir), fx);
+    }
+
+    // ---- worktrees, projects, attention --------------------------------------
+
+    fn worktree_rows(&self) -> Vec<(usize, String)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| match &r.key {
+                RowKey::Worktree(p) => Some((i, p.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Show worktree `path`: the panel follows it, and its tabs are shown when
+    /// it has any.
+    pub(super) fn show_worktree(&mut self, path: &str, fx: &mut Vec<Effect>) {
+        self.select(RowKey::Worktree(path.to_string()), fx);
+        if let Some(group) = self.session.group_for_path(path) {
+            self.session.navigate(Navigate::Group(group));
+            self.focus = Focus::Center;
+            self.finish(Outcome::default(), fx);
+        }
+    }
+
+    /// The next (or previous) worktree in the sidebar's order, wrapping.
+    pub(super) fn step_worktree(&mut self, forward: bool, fx: &mut Vec<Effect>) {
+        let rows = self.worktree_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let here = self.panel_worktree();
+        let at = rows.iter().position(|(_, p)| Some(p) == here.as_ref());
+        let n = rows.len();
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let path = rows[next].1.clone();
+        self.show_worktree(&path, fx);
+    }
+
+    /// The first worktree of the next (or previous) project, wrapping.
+    pub(super) fn step_project(&mut self, forward: bool, fx: &mut Vec<Effect>) {
+        let mut projects: Vec<(String, String)> = Vec::new();
+        let mut current_root = None;
+        for r in &self.rows {
+            match &r.key {
+                RowKey::Repo(root) => current_root = Some(root.clone()),
+                RowKey::Worktree(p) => {
+                    if let Some(root) = &current_root
+                        && projects.last().is_none_or(|(r, _)| r != root)
+                    {
+                        projects.push((root.clone(), p.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if projects.is_empty() {
+            return;
+        }
+        let here = self.panel_worktree().and_then(|w| {
+            self.worktrees
+                .iter()
+                .find(|i| i.path == w)
+                .map(|i| i.repo_root.clone())
+        });
+        let at = projects
+            .iter()
+            .position(|(root, _)| Some(root) == here.as_ref());
+        let n = projects.len();
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let path = projects[next].1.clone();
+        self.show_worktree(&path, fx);
+    }
+
+    /// Go to the next pane that rang while out of sight, searching from the
+    /// shown group onward.
+    pub(super) fn attention_next(&mut self, fx: &mut Vec<Effect>) {
+        let groups = &self.session.model().groups;
+        let start = self
+            .session
+            .view()
+            .group
+            .and_then(|g| groups.iter().position(|x| x.id == g))
+            .unwrap_or(0);
+        let n = groups.len();
+        let found = (1..=n).map(|k| (start + k) % n.max(1)).find_map(|gi| {
+            groups.get(gi)?.tabs.iter().find_map(|t| {
+                t.panes
+                    .keys()
+                    .find(|p| self.panes.get(p).is_some_and(|rt| rt.attention))
+                    .copied()
+            })
+        });
+        match found {
+            Some(pane) => {
+                self.session.navigate(Navigate::KeyboardPane(pane));
+                self.focus = Focus::Center;
+                self.finish(Outcome::default(), fx);
+            }
+            None => {
+                // No pane rang: the worktrees whose tier asks for the user.
+                if !self.attention_worktree(fx) {
+                    self.notice = Some("nothing needs attention".into());
+                    self.damage.statusbar = true;
+                }
+            }
+        }
+    }
+
+    /// A new shell outside any worktree.
+    pub(super) fn new_terminal(&mut self, fx: &mut Vec<Effect>) {
+        self.add_tab(None, PaneSlot::default(), true, fx);
+    }
+
+    /// Between the terminals and the worktrees: from either, to where you were
+    /// in the other.
+    pub(super) fn toggle_region(&mut self, fx: &mut Vec<Effect>) {
+        let here = self
+            .session
+            .group()
+            .map(|g| (g.id, g.kind == GroupKind::Terminal));
+        let target = match here {
+            Some((_, false)) => terminals_group(self.session.model()),
+            Some((_, true)) | None => self
+                .region_return
+                .filter(|g| self.session.model().group(*g).is_some()),
+        };
+        match target {
+            Some(group) => {
+                self.session.navigate(Navigate::Group(group));
+                self.focus = Focus::Center;
+                self.finish(Outcome::default(), fx);
+            }
+            None => {
+                self.notice = Some("no terminals open: new-terminal opens one".into());
+                self.damage.statusbar = true;
+            }
+        }
+    }
+
+    // ---- layouts ---------------------------------------------------------------
+
+    /// Lay the focused tab's panes out as preset `name`.
+    pub(super) fn apply_layout(&mut self, name: &str, fx: &mut Vec<Effect>) {
+        let Some(tab) = self.tab().and_then(|t| t.id) else {
+            return;
+        };
+        let Some((_, t)) = self.session.model().tab(tab) else {
+            return;
+        };
+        let Some(tree) = preset_tree(name, &t.tree.pane_ids()) else {
+            self.notice = Some(format!("no layout {name}"));
+            self.damage.statusbar = true;
+            return;
+        };
+        let op = SessionOp::ApplyLayout {
+            tab,
+            tree,
+            panes: client_slots(&t.panes),
+            focused: t.focused,
+        };
+        if let Some(out) = self.run_op(op) {
+            self.finish(out, fx);
+            self.geometry();
+        }
+    }
+
+    /// The palette entries of `apply-layout`.
+    pub(super) fn layout_actions() -> Vec<crate::actions::UiAction> {
+        LAYOUT_PRESETS
+            .iter()
+            .map(|p| crate::actions::UiAction::LayoutPreset((*p).to_string()))
+            .collect()
+    }
+
+    /// The focused tab's layout as text (to the clipboard).
+    pub(super) fn export_layout(&mut self, fx: &mut Vec<Effect>) {
+        let Some(tab) = self.tab().and_then(|t| t.id) else {
+            return;
+        };
+        let Some((_, t)) = self.session.model().tab(tab) else {
+            return;
+        };
+        match serde_json::to_string(&t.tree) {
+            Ok(text) => {
+                fx.push(Effect::WriteClipboard(text));
+                self.notice = Some("layout copied".into());
+            }
+            Err(e) => self.notice = Some(format!("layout not exported: {e}")),
+        }
+        self.damage.statusbar = true;
+    }
+
+    /// Apply a layout read from the clipboard (`import-layout`).
+    pub(super) fn import_layout(&mut self, text: &str, fx: &mut Vec<Effect>) {
+        let Some(tab) = self.tab().and_then(|t| t.id) else {
+            return;
+        };
+        let Some((group, t)) = self.session.model().tab(tab) else {
+            return;
+        };
+        let (group, existing, focused, mut panes) = (
+            group.id,
+            t.tree.pane_ids(),
+            t.focused,
+            client_slots(&t.panes),
+        );
+        let session = &mut self.session;
+        let imported = import_tree(text, &existing, || session.mint_pane());
+        let (tree, new) = match imported {
+            Ok(v) => v,
+            Err(why) => {
+                self.notice = Some(format!("layout not applied: {why}"));
+                self.damage.statusbar = true;
+                return;
+            }
+        };
+        for p in &new {
+            panes.insert(*p, PaneSlot::default());
+        }
+        let op = SessionOp::ApplyLayout {
+            tab,
+            tree,
+            panes,
+            focused,
+        };
+        let Some(out) = self.run_op(op) else { return };
+        for p in &new {
+            self.intents.insert(out.real(*p), (true, true));
+        }
+        self.session.navigate(Navigate::Tab { group, tab });
+        self.finish(out, fx);
+        self.geometry();
+    }
+
+    // ---- saving and restoring --------------------------------------------------
+
+    /// Resume a session saved by [`Effect::PersistSession`]: its panes are
+    /// attached again (the ones this client typed into, interactively). A
+    /// document that is not a valid session is ignored.
+    pub fn restore_session(&mut self, doc: &str) -> Vec<Effect> {
+        let Some((host, interactive)) = super::session::SessionHost::restore(doc) else {
+            log::warn!("the saved session is not usable; starting empty");
+            return Vec::new();
+        };
+        self.session = host;
+        self.intents.clear();
+        for p in interactive {
+            self.intents.insert(p, (true, false));
+        }
+        let mut fx = Vec::new();
+        self.finish(Outcome::default(), &mut fx);
+        self.focus = if self.tabs.is_empty() {
+            Focus::Sidebar
+        } else {
+            Focus::Center
+        };
+        fx
+    }
+
+    /// Restore a browser layout after its daemon's initial sessions roster is
+    /// available. Missing sessions are pruned before any attach is
+    /// materialized, so a session the daemon did not list is never attached
+    /// (and nothing is opened in its place). What comes back is attached the
+    /// normal way: the panes saved as interactive ask for an interactive
+    /// attach, so the daemon's own rules still decide who may type; the rest
+    /// are observers. A person who has already opened something while the
+    /// daemon was greeting keeps it: the saved layout is not laid over it.
+    pub fn restore_session_for_sessions(&mut self, doc: &str) -> (Vec<Effect>, usize) {
+        if !self.session.model().groups.is_empty() {
+            log::info!("the saved layout was not restored: panes were opened first");
+            return (Vec::new(), 0);
+        }
+        let existing: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        let Some((host, interactive, dropped)) =
+            super::session::restore_persisted_session(doc, &existing)
+        else {
+            log::warn!("the saved session is not usable; starting empty");
+            return (Vec::new(), 0);
+        };
+        self.session = host;
+        self.intents.clear();
+        for p in interactive {
+            self.intents.insert(p, (true, false));
+        }
+        let mut fx = Vec::new();
+        self.finish(Outcome::default(), &mut fx);
+        self.focus = if self.tabs.is_empty() { Focus::Sidebar } else { Focus::Center };
+        (fx, dropped)
+    }
+
+    // ---- splitter drags --------------------------------------------------------
+
+    /// A splitter press: reshape the tab's tree locally until release.
+    pub(super) fn begin_split_drag(&mut self) {
+        if let Some(id) = self.tab().and_then(|t| t.id) {
+            self.session.begin_drag(id);
+        }
+    }
+
+    /// The pointer let go of a splitter: one `ApplyLayout` for the whole drag.
+    pub(super) fn end_split_drag(&mut self, fx: &mut Vec<Effect>) {
+        match self.session.end_drag() {
+            Ok(Some(out)) => self.finish(out, fx),
+            Ok(None) => self.project(),
+            Err(e) => {
+                self.session_error(e);
+                self.project();
+            }
+        }
+        self.geometry();
+    }
+
+    /// Record the session's save when one is due.
+    pub(super) fn flush_persist(&mut self, now: Instant, fx: &mut Vec<Effect>) {
+        let due = self.persist_due.is_some_and(|t| t <= now);
+        if self.persist_now || due {
+            self.persist_now = false;
+            self.persist_due = None;
+            let interactive = self
+                .panes
+                .values()
+                .filter(|p| {
+                    p.interactive && p.session.is_some() && p.id != super::tui_mode::TUI_PANE
+                })
+                .map(|p| p.id)
+                .collect();
+            fx.push(Effect::PersistSession(self.session.persisted(interactive)));
+        }
+    }
+
+    /// Forget a pending save (tests that assert on other timers).
+    #[cfg(test)]
+    pub(crate) fn settle_persist(&mut self) {
+        self.persist_due = None;
+        self.persist_now = false;
+    }
+
+    /// The earliest moment a save is due.
+    pub(super) fn persist_deadline(&self) -> Option<Instant> {
+        self.persist_due
+    }
+}
+
+#[cfg(test)]
+mod tests;

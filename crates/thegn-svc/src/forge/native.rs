@@ -189,7 +189,7 @@ query($owner:String!,$repo:String!,$head:String!){
     pullRequests(headRefName:$head, first:20, states:[OPEN,MERGED,CLOSED],
                  orderBy:{field:UPDATED_AT, direction:DESC}){
       nodes{
-        number title state url author{login ... on User{id}} isDraft headRefName headRefOid baseRefName
+        number title body labels(first:100){nodes{name}} state url author{login ... on User{id}} isDraft headRefName headRefOid baseRefName
         headRepositoryOwner{login}
         headRepository{nameWithOwner}
         mergeable mergeStateStatus reviewDecision
@@ -371,6 +371,17 @@ fn parse_graphql_pr_status_for(
             let mut pr = PrStatus {
                 number,
                 title: s("title"),
+                body: node.get("body").and_then(Value::as_str).map(str::to_owned),
+                labels: node
+                    .get("labels")
+                    .and_then(|labels| labels.get("nodes"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|label| {
+                        label.get("name").and_then(Value::as_str).map(str::to_owned)
+                    })
+                    .collect(),
                 state: s("state"),
                 url: s("url"),
                 author: node
@@ -1443,7 +1454,8 @@ mod tests {
         // StatusContext + one pending CheckRun.
         let resp = serde_json::json!({
           "data": { "repository": { "pullRequests": { "nodes": [{
-            "number": 42, "title": "Add native host", "state": "OPEN",
+            "number": 42, "title": "Add native host", "body": "Description", "state": "OPEN",
+            "labels": {"nodes": [{"name":"feature"}]},
             "url": "https://github.com/x/y/pull/42", "isDraft": false,
             "headRefName": "feat", "baseRefName": "main",
             "headRepository": {"nameWithOwner": "x/y"},
@@ -1463,6 +1475,8 @@ mod tests {
             PanelState::Pr(pr) => {
                 assert_eq!(pr.number, 42);
                 assert_eq!(pr.title, "Add native host");
+                assert_eq!(pr.body.as_deref(), Some("Description"));
+                assert_eq!(pr.labels, ["feature"]);
                 assert_eq!(pr.state, "OPEN");
                 assert_eq!(pr.base_ref_name, "main");
                 assert_eq!(pr.review_decision.as_deref(), Some("APPROVED"));

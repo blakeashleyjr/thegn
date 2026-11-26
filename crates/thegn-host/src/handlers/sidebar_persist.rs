@@ -3,7 +3,14 @@
 //! (`rebuild`/`sync`/`effective_cols`) stay in `run.rs` impl blocks, key
 //! handling lives in [`crate::handlers::sidebar_keys`].
 //!
-//! ## Persisted key inventory (`ui_state`, scope [`SIDEBAR_SCOPE`])
+//! ## Persisted key inventory (client preferences, `sidebar` group)
+//!
+//! The view state is per seat, so it lives in the client-preferences document
+//! ([`crate::client_prefs`], typed as
+//! [`thegn_ui_core::prefs::SidebarPrefs`]), never in the workspace state. The
+//! handlers speak the key vocabulary below through [`SidebarState::persist`] /
+//! [`SidebarState::unpersist`]; `SidebarPrefs::set_key` maps each key onto its
+//! typed field.
 //!
 //! | key                  | value                | written by                        |
 //! |----------------------|----------------------|-----------------------------------|
@@ -21,29 +28,20 @@
 //!
 //! `<key>` is the row's stable identity: a workspace slug, `{slug}/{branch}`
 //! for worktrees, `{slug}/folder:{id}` for folders, `terminals/host:{key}` for
-//! terminal host groups. Boolean keys are DELETED when they return to their
-//! default state (never tombstoned with `"0"`); `load` sweeps legacy `"0"`
-//! rows as it reads. Entity removal prunes its keys by prefix (see
-//! `del_ui_state_prefix` call sites).
+//! terminal host groups. Boolean keys are REMOVED when they return to their
+//! default state (never stored as `"0"`). Entity removal prunes its keys by
+//! path segment (see `SidebarPrefs::clear_segment`).
 //!
 //! Scope contract: this is process-global view state — the sidebar is a single
 //! global tree showing every workspace at once, so it is NOT keyed by the
 //! active workspace. Two *separate* stores it must not be confused with: the
 //! `""`-scope `active_workspace` pointer (which workspace hydrates first) and
 //! per-session `session_state.active_tab` (which worktree tab focus restores
-//! to).
+//! to); both are workspace state and stay with the service.
 
-use thegn_core::store::WorkspaceStore;
+use thegn_ui_core::prefs::SidebarPrefs;
 
 use crate::chrome::FrameModel;
-
-/// `ui_state` scope for the sidebar's persisted view state. The sidebar is a
-/// single global tree showing every workspace at once, so its view state
-/// (pins, collapse, sort, width, expand) is process-global — NOT keyed by the
-/// active workspace. (Mirrors the right panel's `"panel"` scope. Keying this by
-/// `session.id`, which is the active workspace's repo path, stranded pins in
-/// per-workspace scopes so they never reloaded.)
-pub(crate) const SIDEBAR_SCOPE: &str = "sidebar";
 
 /// Interaction + persisted view state for the workspace tree (items 16–27).
 /// The single source of truth the event loop mutates; `SidebarState::rebuild`
@@ -161,79 +159,51 @@ impl SidebarState {
         rows.retain(|row| !self.recently_deleted.contains_key(&row.path));
     }
 
-    /// Load persisted collapse/sort/pins/width from `ui_state` for this session.
-    /// Legacy tombstone rows (`"0"` for the boolean `collapse:`/`pin:` keys,
-    /// written before deletes replaced tombstones) are swept as they're read.
-    pub(crate) fn load(&mut self, db: &thegn_core::db::Db, scope: &str) {
-        for (key, value) in db.ui_state_in_scope(scope).unwrap_or_default() {
-            if let Some(slug) = key.strip_prefix("collapse:") {
-                if value == "1" {
-                    self.view.collapsed.insert(slug.to_string());
-                } else {
-                    // best-effort: lazy sweep of a legacy tombstone row
-                    let _ = db.del_ui_state(scope, &key);
-                }
-            } else if let Some(slug) = key.strip_prefix("pin:") {
-                if value == "1" {
-                    if !self.view.pins.contains(&slug.to_string()) {
-                        self.view.pins.push(slug.to_string());
-                    }
-                } else {
-                    // best-effort: lazy sweep of a legacy tombstone row
-                    let _ = db.del_ui_state(scope, &key);
-                }
-            } else if key == "sort_mode" {
-                self.view.sort = crate::sidebar::SortMode::from_str(&value);
-                // Normalize legacy spellings ("activity") to the canonical
-                // string once, so the stored value always round-trips.
-                if value != self.view.sort.as_str() {
-                    // best-effort: DB is a cache; worst case we normalize again
-                    let _ = db.set_ui_state(scope, "sort_mode", self.view.sort.as_str());
-                }
-            } else if key == "sidebar_cols" {
-                self.width = value.parse().ok(); // best-effort: optional input: an unparseable persisted width means 'no override'
-            } else if key == "sidebar_expanded" {
-                self.expanded = value == "1";
-            } else if key == "sidebar_flat" {
-                self.view.flat = value == "1";
-            } else if key == "sidebar_focus_detail" {
-                // best-effort: an unparseable stored value just falls back to
-                // the `[ui]` config value rather than failing the load.
-                self.focus_detail_override =
-                    thegn_core::config::FocusDetail::from_str_validated(&value).ok();
-            } else if key == "sidebar_mode" {
-                self.mode = crate::layout::SidebarMode::from_key(&value);
-            } else if let Some(group) = key.strip_prefix("more_open:") {
-                if value == "1" {
-                    self.view.more_open.insert(group.to_string());
-                } else {
-                    // best-effort: lazy sweep of a legacy tombstone row
-                    let _ = db.del_ui_state(scope, &key);
-                }
-            } else if let Some(batch) = key.strip_prefix("batch_open:") {
-                if value == "1" {
-                    self.view.batch_open.insert(batch.to_string());
-                } else {
-                    // best-effort: lazy sweep of a legacy tombstone row
-                    let _ = db.del_ui_state(scope, &key);
-                }
-            } else if let Some(slug) = key.strip_prefix("other_open:") {
-                // Both values are real overrides of the config default, so
-                // neither is a tombstone; anything else is junk and is swept.
-                match value.as_str() {
-                    "1" => {
-                        self.view.other_open.insert(slug.to_string(), true);
-                    }
-                    "0" => {
-                        self.view.other_open.insert(slug.to_string(), false);
-                    }
-                    _ => {
-                        // best-effort: lazy sweep of an unreadable row
-                        let _ = db.del_ui_state(scope, &key);
-                    }
-                }
+    /// Restore the persisted view state (collapse, pins, sort, width, mode, …)
+    /// from the client preferences loaded at startup.
+    ///
+    /// Values naming a host enum (`sort`, `mode`, `focus_detail`) are parsed
+    /// here; an unreadable one falls back to the default (or to `[ui]` config
+    /// for the detail override) rather than failing the load.
+    pub(crate) fn load(&mut self, prefs: &SidebarPrefs) {
+        self.view.collapsed.extend(prefs.collapsed.iter().cloned());
+        for pin in &prefs.pins {
+            if !self.view.pins.contains(pin) {
+                self.view.pins.push(pin.clone());
             }
         }
+        if let Some(sort) = &prefs.sort {
+            self.view.sort = crate::sidebar::SortMode::from_str(sort);
+            // Normalize legacy spellings ("activity") to the canonical string
+            // once, so the stored value always round-trips.
+            if sort.as_str() != self.view.sort.as_str() {
+                self.persist("sort_mode", self.view.sort.as_str());
+            }
+        }
+        // An absent width is "no override"; a stored one is the dragged width.
+        self.width = prefs
+            .cols
+            .and_then(|cols| usize::try_from(cols).ok())
+            .or(self.width);
+        self.expanded |= prefs.expanded;
+        self.view.flat |= prefs.flat;
+        // An unparseable stored value just falls back to the `[ui]` config
+        // value rather than failing the load.
+        self.focus_detail_override = prefs
+            .focus_detail
+            .as_deref()
+            .and_then(|v| thegn_core::config::FocusDetail::from_str_validated(v).ok());
+        if let Some(mode) = &prefs.mode {
+            self.mode = crate::layout::SidebarMode::from_key(mode);
+        }
+        self.view.more_open.extend(prefs.more_open.iter().cloned());
+        self.view.batch_open.extend(prefs.batch_open.iter().cloned());
+        self.view.other_open.extend(
+            prefs
+                .other_open
+                .iter()
+                .map(|(slug, open)| (slug.clone(), *open)),
+        );
     }
 
     /// Record (and persist) whether a project's derived "Other" group is
@@ -279,31 +249,25 @@ impl SidebarState {
             .unwrap_or(self.view.display.focus_detail)
     }
 
-    /// Persist a single `ui_state` key in the global [`SIDEBAR_SCOPE`].
+    /// Persist one key of the sidebar's vocabulary (see the inventory above) in
+    /// the client preferences.
     ///
-    /// Queue this best-effort cache write on the FIFO DB writer. The startup
-    /// loader is the only production reader, and queued writes preserve the
-    /// user's set/delete order against other ordered DB jobs.
+    /// The change is applied in memory immediately and written by the
+    /// preferences writer thread after a short coalescing window, so this never
+    /// blocks the loop on I/O and a burst (a width drag) costs one write.
     pub(crate) fn persist(&self, key: &str, value: &str) {
-        let key = key.to_string();
-        let value = value.to_string();
-        crate::db_task::persist(move |db| {
-            if let Err(error) = db.set_ui_state(SIDEBAR_SCOPE, &key, &value) {
-                tracing::debug!(target: "thegn::sidebar", %error, "could not persist sidebar state");
+        crate::client_prefs::update(|prefs| {
+            if !prefs.sidebar.set_key(key, value) {
+                tracing::debug!(target: "thegn::sidebar", key, "unknown sidebar preference key");
             }
         });
     }
 
-    /// Delete a single `ui_state` key in the global [`SIDEBAR_SCOPE`] — the
-    /// counterpart of [`Self::persist`] for boolean keys returning to their
-    /// default (unpinned / expanded), which are removed rather than tombstoned.
+    /// Return a key to its default state — the counterpart of [`Self::persist`]
+    /// for boolean keys going back to unpinned / expanded, which are removed
+    /// rather than stored as `"0"`.
     pub(crate) fn unpersist(&self, key: &str) {
-        let key = key.to_string();
-        crate::db_task::persist(move |db| {
-            if let Err(error) = db.del_ui_state(SIDEBAR_SCOPE, &key) {
-                tracing::debug!(target: "thegn::sidebar", %error, "could not delete sidebar state");
-            }
-        });
+        crate::client_prefs::update(|prefs| prefs.sidebar.clear_key(key));
     }
 
     /// The currently-selected visible row, if any.
@@ -322,24 +286,6 @@ impl SidebarState {
     pub(crate) fn visible_len(model: &FrameModel) -> usize {
         model.sidebar_rows.iter().filter(|r| r.visible).count()
     }
-}
-
-/// FIFO barrier/read-back on the writer's own connection, so tests observe
-/// queued sidebar mutations without opening a second DB connection.
-#[cfg(test)]
-pub(crate) fn read_ui_state_from_writer(scope: String) -> anyhow::Result<Vec<(String, String)>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    crate::db_task::persist(move |db| {
-        if tx.send(db.ui_state_in_scope(&scope)).is_err() {
-            tracing::debug!(target: "thegn::sidebar", "sidebar read-back receiver closed");
-        }
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(10))?
-}
-
-#[cfg(test)]
-pub(crate) fn read_sidebar_state_from_writer() -> anyhow::Result<Vec<(String, String)>> {
-    read_ui_state_from_writer(SIDEBAR_SCOPE.to_string())
 }
 
 #[cfg(test)]
@@ -401,148 +347,98 @@ mod tests {
         assert_eq!(sb.recently_deleted.get("/gone"), Some(&None));
     }
 
+    /// Run `f` against a clean shared copy and hand back the sidebar prefs it
+    /// left, as a fresh [`SidebarState`] would load them after a restart.
+    fn reloaded_after(f: impl FnOnce(&SidebarState)) -> (SidebarState, SidebarPrefs) {
+        crate::client_prefs::reset_for_test();
+        let state = SidebarState::default();
+        f(&state);
+        let stored = crate::client_prefs::snapshot().sidebar;
+        let mut loaded = SidebarState::default();
+        loaded.load(&stored);
+        (loaded, stored)
+    }
     #[test]
-    fn persist_does_not_block_on_a_held_write_lock() {
-        let state = crate::testenv::IsolatedState::new();
-        let db = thegn_core::db::Db::open().unwrap();
-        drop(db);
-        let db_path = state.state_home().join("thegn/thegn.db");
-        let lock = rusqlite::Connection::open(db_path).unwrap();
-        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-
+    fn persist_applies_in_memory_without_touching_the_disk_synchronously() {
+        // The loop-side contract: the change is visible at once, and the call
+        // returns without waiting for any write (there is no store to wait on
+        // in this process, so a blocking implementation would hang or fail).
         let started = std::time::Instant::now();
-        SidebarState::default().persist("sidebar_cols", "42");
+        let (_, stored) = reloaded_after(|sb| sb.persist("sidebar_cols", "42"));
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
-
-        lock.execute_batch("ROLLBACK").unwrap();
-        drop(lock);
-        let rows = read_sidebar_state_from_writer().unwrap();
-        assert!(
-            rows.iter()
-                .any(|(key, value)| key == "sidebar_cols" && value == "42")
-        );
+        assert_eq!(stored.cols, Some(42));
     }
 
     #[test]
     fn persist_then_unpersist_keeps_order() {
-        let _state = crate::testenv::IsolatedState::new();
-        let db = thegn_core::db::Db::open().unwrap();
-        drop(db);
-
-        let sidebar = SidebarState::default();
-        sidebar.persist("pin:ordered", "1");
-        sidebar.unpersist("pin:ordered");
-
-        let rows = read_sidebar_state_from_writer().unwrap();
-        assert!(!rows.iter().any(|(key, _)| key == "pin:ordered"));
+        let (_, stored) = reloaded_after(|sb| {
+            sb.persist("pin:ordered", "1");
+            sb.unpersist("pin:ordered");
+        });
+        assert!(!stored.pins.contains(&"ordered".to_string()));
     }
 
     #[test]
     fn load_reads_sidebar_flat() {
-        // The `sidebar_flat` ui_state key restores the flat layout on startup.
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_flat", "1").unwrap();
-        let mut sb = SidebarState::default();
-        sb.load(&db, SIDEBAR_SCOPE);
-        assert!(sb.view.flat);
+        // The `sidebar_flat` key restores the flat layout on startup.
+        let (loaded, _) = reloaded_after(|sb| sb.persist("sidebar_flat", "1"));
+        assert!(loaded.view.flat);
 
         // Absent key → grouped (the default).
-        let db2 = thegn_core::db::Db::open_memory().unwrap();
         let mut sb2 = SidebarState::default();
-        sb2.load(&db2, SIDEBAR_SCOPE);
+        sb2.load(&SidebarPrefs::default());
         assert!(!sb2.view.flat);
     }
 
-    /// The "Other" group's per-project open state round-trips through
-    /// `ui_state`: written by `set_other_open`, read back by `load`, with
-    /// junk values swept rather than misread.
+    /// The "Other" group's per-project open state round-trips: written by
+    /// `set_other_open`, read back by `load`, with junk values dropped rather
+    /// than misread.
     #[test]
-    fn other_open_round_trips_through_ui_state() {
-        let _state = crate::testenv::IsolatedState::new();
-        let db = thegn_core::db::Db::open().unwrap();
-        drop(db);
-
+    fn other_open_round_trips() {
+        crate::client_prefs::reset_for_test();
         let mut sidebar = SidebarState::default();
         sidebar.set_other_open("app", true);
         sidebar.set_other_open("lib", false);
         assert_eq!(sidebar.view.other_open.get("app"), Some(&true));
-        let rows = read_sidebar_state_from_writer().unwrap();
-        assert!(
-            rows.iter()
-                .any(|(key, value)| key == "other_open:app" && value == "1")
-        );
-        assert!(
-            rows.iter()
-                .any(|(key, value)| key == "other_open:lib" && value == "0")
-        );
+        let mut stored = crate::client_prefs::snapshot().sidebar;
+        assert_eq!(stored.other_open.get("app"), Some(&true));
+        assert_eq!(stored.other_open.get("lib"), Some(&false));
 
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        for (key, value) in rows {
-            db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-        }
-        db.set_ui_state(SIDEBAR_SCOPE, "other_open:junk", "maybe")
-            .unwrap();
+        stored.set_key("other_open:junk", "maybe");
         let mut loaded = SidebarState::default();
-        loaded.load(&db, SIDEBAR_SCOPE);
+        loaded.load(&stored);
         assert_eq!(loaded.view.other_open.get("app"), Some(&true));
         assert_eq!(loaded.view.other_open.get("lib"), Some(&false));
         assert_eq!(loaded.view.other_open.get("junk"), None);
-        assert!(
-            !db.ui_state_in_scope(SIDEBAR_SCOPE)
-                .unwrap()
-                .iter()
-                .any(|(key, _)| key == "other_open:junk")
-        );
     }
 
-    /// A group's "show more" expansion round-trips through `ui_state`:
-    /// `set_more_open(true)` writes `more_open:<key>`, `load` restores it, and
-    /// collapsing again deletes the key (truncated is the default).
+    /// A group's "show more" expansion round-trips: `set_more_open(true)`
+    /// stores it, `load` restores it, and collapsing again removes it
+    /// (truncated is the default).
     #[test]
-    fn more_open_round_trips_through_ui_state() {
-        let _state = crate::testenv::IsolatedState::new();
-        let db = thegn_core::db::Db::open().unwrap();
-        drop(db);
-
+    fn more_open_round_trips() {
+        crate::client_prefs::reset_for_test();
         let mut sidebar = SidebarState::default();
         sidebar.set_more_open("app/folder:3", true);
         sidebar.set_more_open("other:lib", true);
         sidebar.set_more_open("other:lib", false);
         assert!(sidebar.view.more_open.contains("app/folder:3"));
         assert!(!sidebar.view.more_open.contains("other:lib"));
-        let rows = read_sidebar_state_from_writer().unwrap();
-        assert!(
-            rows.iter()
-                .any(|(key, value)| key == "more_open:app/folder:3" && value == "1")
-        );
-        assert!(!rows.iter().any(|(key, _)| key == "more_open:other:lib"));
+        let mut stored = crate::client_prefs::snapshot().sidebar;
+        assert!(stored.more_open.contains("app/folder:3"));
+        assert!(!stored.more_open.contains("other:lib"));
 
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        for (key, value) in rows {
-            db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-        }
-        db.set_ui_state(SIDEBAR_SCOPE, "more_open:stale", "0")
-            .unwrap();
+        stored.set_key("more_open:stale", "0");
         let mut loaded = SidebarState::default();
-        loaded.load(&db, SIDEBAR_SCOPE);
+        loaded.load(&stored);
         assert!(loaded.view.more_open.contains("app/folder:3"));
         assert!(!loaded.view.more_open.contains("stale"));
-        assert!(
-            !db.ui_state_in_scope(SIDEBAR_SCOPE)
-                .unwrap()
-                .iter()
-                .any(|(key, _)| key == "more_open:stale")
-        );
     }
 
     #[test]
     fn load_reads_sidebar_focus_detail() {
         use thegn_core::config::FocusDetail;
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_focus_detail", "cursor")
-            .unwrap();
-        let mut sb = SidebarState::default();
-        sb.load(&db, SIDEBAR_SCOPE);
+        let (sb, _) = reloaded_after(|sb| sb.persist("sidebar_focus_detail", "cursor"));
         assert_eq!(sb.focus_detail_override, Some(FocusDetail::Cursor));
         assert_eq!(sb.focus_detail(), FocusDetail::Cursor);
     }
@@ -552,56 +448,90 @@ mod tests {
     #[test]
     fn focus_detail_falls_back_to_config() {
         use thegn_core::config::FocusDetail;
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_focus_detail", "nonsense")
-            .unwrap();
+        let mut prefs = SidebarPrefs::default();
+        prefs.set_key("sidebar_focus_detail", "nonsense");
         let mut sb = SidebarState::default();
         sb.view.display.focus_detail = FocusDetail::Off;
-        sb.load(&db, SIDEBAR_SCOPE);
+        sb.load(&prefs);
         assert_eq!(sb.focus_detail_override, None);
         assert_eq!(sb.focus_detail(), FocusDetail::Off, "config wins");
     }
 
-    /// A batch row's open state round-trips through `ui_state`; closing
-    /// deletes the key and a stray `"0"` is swept on load.
+    /// A batch row's open state round-trips through the client preferences;
+    /// closing removes the key and a stray `"0"` is dropped on load.
     #[test]
-    fn batch_open_round_trips_through_ui_state() {
-        let _state = crate::testenv::IsolatedState::new();
-        let db = thegn_core::db::Db::open().unwrap();
-        drop(db);
-
+    fn batch_open_round_trips_through_client_prefs() {
+        crate::client_prefs::reset_for_test();
         let mut sidebar = SidebarState::default();
         sidebar.set_batch_open("batch:app/b158", true);
         sidebar.set_batch_open("batch:app/b159", true);
         sidebar.set_batch_open("batch:app/b159", false);
         assert!(sidebar.view.batch_open.contains("batch:app/b158"));
         assert!(!sidebar.view.batch_open.contains("batch:app/b159"));
-        let rows = read_sidebar_state_from_writer().unwrap();
-        assert!(
-            rows.iter()
-                .any(|(key, value)| key == "batch_open:batch:app/b158" && value == "1")
-        );
-        assert!(
-            !rows
-                .iter()
-                .any(|(key, _)| key == "batch_open:batch:app/b159")
-        );
+        let mut stored = crate::client_prefs::snapshot().sidebar;
+        assert!(stored.batch_open.contains("batch:app/b158"));
+        assert!(!stored.batch_open.contains("batch:app/b159"));
 
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        for (key, value) in rows {
-            db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-        }
-        db.set_ui_state(SIDEBAR_SCOPE, "batch_open:batch:app/stale", "0")
-            .unwrap();
+        stored.set_key("batch_open:batch:app/stale", "0");
         let mut loaded = SidebarState::default();
-        loaded.load(&db, SIDEBAR_SCOPE);
+        loaded.load(&stored);
         assert!(loaded.view.batch_open.contains("batch:app/b158"));
         assert!(!loaded.view.batch_open.contains("batch:app/stale"));
-        assert!(
-            !db.ui_state_in_scope(SIDEBAR_SCOPE)
-                .unwrap()
-                .iter()
-                .any(|(key, _)| key == "batch_open:batch:app/stale")
+    }
+
+    /// Every scalar the sidebar persists comes back on load: width, wide
+    /// toggle, display mode, sort and the pin order.
+    #[test]
+    fn load_restores_width_expand_mode_sort_and_pins() {
+        let (sb, _) = reloaded_after(|sb| {
+            sb.persist("sidebar_cols", "44");
+            sb.persist("sidebar_expanded", "1");
+            sb.persist("sidebar_mode", "rail");
+            sb.persist("sort_mode", "recent");
+            sb.persist("pin:b", "1");
+            sb.persist("pin:a", "1");
+            sb.persist("collapse:lib", "1");
+        });
+        assert_eq!(sb.width, Some(44));
+        assert!(sb.expanded);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Rail);
+        assert_eq!(sb.view.sort.as_str(), "recent");
+        assert_eq!(sb.view.pins, ["b", "a"]);
+        assert!(sb.view.collapsed.contains("lib"));
+    }
+
+    /// A legacy sort spelling is normalized to the canonical string once, so
+    /// the stored value always round-trips.
+    #[test]
+    fn a_legacy_sort_spelling_is_normalized_in_the_store() {
+        crate::client_prefs::reset_for_test();
+        let mut prefs = SidebarPrefs::default();
+        prefs.set_key("sort_mode", "activity");
+        let mut sb = SidebarState::default();
+        sb.load(&prefs);
+        let canonical = sb.view.sort.as_str();
+        assert_ne!(canonical, "activity");
+        assert_eq!(
+            crate::client_prefs::snapshot().sidebar.sort.as_deref(),
+            Some(canonical)
         );
+    }
+
+    /// A stored mode the host no longer knows degrades to the default mode
+    /// instead of failing the load.
+    #[test]
+    fn an_unknown_stored_mode_degrades_to_full() {
+        let mut prefs = SidebarPrefs::default();
+        prefs.set_key("sidebar_mode", "future-mode");
+        let mut sb = SidebarState::default();
+        sb.load(&prefs);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Full);
+    }
+
+    /// An unknown key is logged and ignored, never stored.
+    #[test]
+    fn an_unknown_key_changes_nothing() {
+        let (_, stored) = reloaded_after(|sb| sb.persist("not_a_key", "1"));
+        assert_eq!(stored, SidebarPrefs::default());
     }
 }

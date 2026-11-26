@@ -4931,7 +4931,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        assert!(version >= 110);
+        assert!(version >= 110, "v110 is part of every current schema");
         let conn = Connection::open_in_memory().unwrap();
         assert!(super::verify_v110_schema(&conn).is_err());
         conn.execute_batch(

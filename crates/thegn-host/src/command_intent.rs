@@ -137,6 +137,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Serve { .. }
         | Command::Session { .. }
         | Command::Events { .. }
+        | Command::Views { .. }
         | Command::Attach { .. }
         | Command::Pair { .. }
         | Command::Daemon { .. }

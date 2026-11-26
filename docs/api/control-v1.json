@@ -1,6 +1,262 @@
 {
   "$comment": "thegn control API v1 wire contract — generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
   "definitions": {
+    "AccountBindings": {
+      "description": "One provider's accounts and the one bound for the worktree.",
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/definitions/AccountChoice"
+          },
+          "type": "array"
+        },
+        "active": {
+          "description": "The bound account's name; absent when the CLI uses its own default home.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "Provider id (`claude`, `codex`, …).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "accounts",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "AccountChoice": {
+      "description": "A coding-agent account a provider offers.",
+      "properties": {
+        "authed": {
+          "description": "The account's credential home holds a login.",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "authed",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ActionInvokeReply": {
+      "description": "Result of a successfully dispatched native action.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "ActionInvokeReq": {
+      "description": "Invoke a catalog-routed or session-routed native action.",
+      "properties": {
+        "args": {
+          "default": null
+        },
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ActionRegistryEntry": {
+      "description": "One action exposed by the native palette, enriched with the route audit.",
+      "properties": {
+        "contexts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default_chords": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "group": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "invokable": {
+          "default": false,
+          "description": "Whether the daemon currently implements this action route.",
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "params_schema": {
+          "description": "Name of the typed argument schema, when one is published.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/definitions/ActionRouteKind"
+        },
+        "target_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "contexts",
+        "default_chords",
+        "group",
+        "id",
+        "label",
+        "route",
+        "target_kind"
+      ],
+      "type": "object"
+    },
+    "ActionRouteKind": {
+      "description": "The audited dispatch class of one native action.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "local"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "session"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capability": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "catalog"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "capability",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "catalog_missing"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "host_only"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ActionsListReply": {
+      "description": "The complete action palette registry.",
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/definitions/ActionRegistryEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "actions"
+      ],
+      "type": "object"
+    },
     "AgentLaunch": {
       "description": "Launch a configured agent in a worktree.\n\nThe point of this type is that a supervisor should say *what it wants*, not reconstruct how thegn launches things. Given an `[[agents]]` name it gets the worktree's sandbox, the bundle/identity environment, the provider credential directory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the `worktrees.agent` binding — all the machinery an interactive pane already goes through, none of which a raw `argv` can reach.",
       "properties": {
@@ -95,7 +351,7 @@
       "type": "object"
     },
     "AttachKind": {
-      "description": "How a client attaches. `Observer` never resizes the PTY and never holds the relay lease open (read-mostly thin clients); `Interactive` is the compositor/CLI case — last interactive writer wins resizes.",
+      "description": "How a client attaches. `Observer` is a read-only view: it needs only read scope, never resizes the PTY, never holds the relay lease open, and its input and resize messages are refused. `Interactive` (write scope) is the compositor/CLI case — last interactive writer wins resizes.",
       "enum": [
         "interactive",
         "observer"
@@ -122,7 +378,16 @@
         },
         "observer": {
           "default": false,
+          "description": "Attach as a read-only observer: needs only read scope (an interactive attach needs write), never resizes the PTY, and every input or resize message on the connection is refused with a `no_scope` error frame.",
           "type": "boolean"
+        },
+        "resize": {
+          "default": null,
+          "description": "`keep`: a reconnect that must not resize the shared PTY (feature `attach-keep-size`). Overrides `rows`/`cols`; any other value is ignored.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "rows": {
           "format": "uint16",
@@ -234,6 +499,90 @@
       "required": [
         "event",
         "rule"
+      ],
+      "type": "object"
+    },
+    "BindingKind": {
+      "description": "Which binding `bindings.set` changes.",
+      "enum": [
+        "account",
+        "bundle",
+        "identity"
+      ],
+      "type": "string"
+    },
+    "BindingSetReq": {
+      "additionalProperties": false,
+      "description": "`bindings.set`: pin (`name`) or clear (no `name`) a binding. The scope is the worktree's workspace, as in the TUI's pickers.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/BindingKind"
+        },
+        "name": {
+          "default": null,
+          "description": "The account, bundle or identity to pin. Omitted clears a bundle or identity; an account cannot be cleared.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": null,
+          "description": "The provider, for an `account` binding (required there, refused otherwise).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "BindingsQuery": {
+      "additionalProperties": false,
+      "description": "Query for `bindings.list`.",
+      "properties": {
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "BindingsReply": {
+      "description": "What a worktree is bound to, and what it could be bound to (`bindings.list`; also the reply of `bindings.set`).",
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/definitions/AccountBindings"
+          },
+          "type": "array"
+        },
+        "bundles": {
+          "$ref": "#/definitions/NamedBindings"
+        },
+        "identities": {
+          "$ref": "#/definitions/NamedBindings"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "accounts",
+        "bundles",
+        "identities",
+        "worktree"
       ],
       "type": "object"
     },
@@ -411,6 +760,122 @@
       ],
       "type": "object"
     },
+    "CalendarClockZone": {
+      "description": "One configured world-clock zone. Clients evaluate the zone against their own clock so the displayed times stay aligned with the device.",
+      "properties": {
+        "format": {
+          "default": "",
+          "type": "string"
+        },
+        "is_home": {
+          "default": false,
+          "type": "boolean"
+        },
+        "label": {
+          "default": "",
+          "type": "string"
+        },
+        "next_transition_at_ms": {
+          "default": null,
+          "description": "UTC epoch ms of the next offset change (a DST transition) inside the next 35 days; `None` when there is none. A client switches offsets at this instant and re-subscribes or refreshes before the horizon ends.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset_after_minutes": {
+          "default": null,
+          "description": "The offset in minutes east of UTC from `next_transition_at_ms` on.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "show_date": {
+          "default": false,
+          "type": "boolean"
+        },
+        "utc_offset_minutes": {
+          "default": 0,
+          "description": "Minutes east of UTC in this zone at the moment the body was built. A client with no time-zone database shows `its UTC clock + this` and keeps it correct with the two fields below.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "zone": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "CalendarDayView": {
+      "description": "Events occupying one date in the requested calendar grid.",
+      "properties": {
+        "date": {
+          "default": "",
+          "description": "ISO date in the configured home zone.",
+          "type": "string"
+        },
+        "events": {
+          "default": [],
+          "description": "Serialized `thegn_core::calendar::CalEvent` values, each with one extra key, `when` ([`CalendarEventWhen`]), the service's zone math for the display zone. The calendar model remains owned by the host/core; this wire envelope keeps proto acyclic.",
+          "items": true,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CalendarEventWhen": {
+      "description": "An event's boundaries resolved by the service (`CalendarDayView.events[]` objects carry one as their `when` key), so a thin client needs no tz database to bucket by day or print agenda times in the display (home) zone.\n\n**All-day events** are marked by `all_day: true`: their dates are floating calendar dates that no zone shifts, both minutes are `0`, and `end_date` is EXCLUSIVE (the day after the last day, as in RFC 5545). `start_utc_ms` is that date's midnight in the display zone. Timed events carry the UTC instants and the local date + minute-of-day in the display zone, correct across DST (a 09:00 event is minute 540 on both sides of a change).",
+      "properties": {
+        "all_day": {
+          "default": false,
+          "type": "boolean"
+        },
+        "end_date": {
+          "default": "",
+          "type": "string"
+        },
+        "end_minute": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "end_utc_ms": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start_date": {
+          "default": "",
+          "description": "`YYYY-MM-DD` in the display zone.",
+          "type": "string"
+        },
+        "start_minute": {
+          "default": 0,
+          "description": "Minutes since local midnight in the display zone.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "start_utc_ms": {
+          "default": null,
+          "description": "UTC epoch ms; `None` if the boundary could not be resolved.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "CalendarIngestBody": {
       "description": "The ingest body: the same `CalEvent` shape a `command` plugin emits, so one contract serves both a polled plugin and a pushing daemon.",
       "properties": {
@@ -440,6 +905,205 @@
         "from",
         "to"
       ],
+      "type": "object"
+    },
+    "CalendarView": {
+      "description": "The configured inputs and cached events needed to draw one month overlay. Reminder offsets are event data; firing at-most-once reminders remains a service responsibility, separate from this read-only body.",
+      "properties": {
+        "agenda_rows": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "clocks": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/CalendarClockZone"
+          },
+          "type": "array"
+        },
+        "days": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/CalendarDayView"
+          },
+          "type": "array"
+        },
+        "default_reminder_minutes": {
+          "default": [],
+          "items": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grid_end": {
+          "default": "",
+          "type": "string"
+        },
+        "grid_start": {
+          "default": "",
+          "type": "string"
+        },
+        "has_sources": {
+          "default": false,
+          "type": "boolean"
+        },
+        "home_next_transition_at_ms": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "home_offset_after_minutes": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "home_utc_offset_minutes": {
+          "default": 0,
+          "description": "The home (display) zone's offset, as `CalendarClockZone` carries for each clock. \"Today\" is NOT a server fact: a client computes it from its own clock plus this offset (and the transition fields), which is why the body holds no clock reading.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "home_zone": {
+          "default": "",
+          "type": "string"
+        },
+        "month": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reminders_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "show_agenda": {
+          "default": false,
+          "type": "boolean"
+        },
+        "show_markers": {
+          "default": false,
+          "type": "boolean"
+        },
+        "show_week_numbers": {
+          "default": false,
+          "type": "boolean"
+        },
+        "six_weeks": {
+          "default": false,
+          "type": "boolean"
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        },
+        "week_start": {
+          "default": "",
+          "type": "string"
+        },
+        "year": {
+          "default": 0,
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CiCancelReply": {
+      "description": "Result of asking the provider to cancel a CI run.",
+      "properties": {
+        "canceled": {
+          "type": "boolean"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "canceled",
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "CiCancelReq": {
+      "description": "Cancel a provider CI run (`ci.cancel`, Exec scope).",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "CiControlCaps": {
+      "description": "Provider operations advertised to a CI view consumer.",
+      "properties": {
+        "cancel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rerun_all": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rerun_failed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rerun_failed_or_canceled": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CiJobView": {
+      "description": "One provider job identifier and its currently available controls.",
+      "properties": {
+        "can_cancel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "can_rerun": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/CiRunState",
+          "default": "unknown"
+        }
+      },
       "type": "object"
     },
     "CiLogsReply": {
@@ -499,9 +1163,162 @@
       ],
       "type": "object"
     },
+    "CiRerunReply": {
+      "description": "Result of asking the provider to re-run a CI run.",
+      "properties": {
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "scope_used": {
+          "$ref": "#/definitions/CiRerunScope"
+        }
+      },
+      "required": [
+        "run_id",
+        "scope_used"
+      ],
+      "type": "object"
+    },
+    "CiRerunReq": {
+      "description": "Re-run a provider CI run (`ci.rerun`, Exec scope).",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/CiRerunScope"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "scope",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "CiRerunScope": {
+      "description": "Requested set of jobs for a CI run rerun.",
+      "enum": [
+        "all",
+        "failed",
+        "failed_or_canceled"
+      ],
+      "type": "string"
+    },
+    "CiRunState": {
+      "description": "A CI run's outcome class. Unknown values from a newer daemon read as [`CiRunState::Unknown`].",
+      "enum": [
+        "pending",
+        "running",
+        "pass",
+        "fail",
+        "cancelled",
+        "skipped",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "CiRunView": {
+      "description": "One CI run of a worktree's branch.",
+      "properties": {
+        "branch": {
+          "default": "",
+          "type": "string"
+        },
+        "can_cancel": {
+          "default": false,
+          "description": "Whether the provider permits canceling this run in its current state.",
+          "type": "boolean"
+        },
+        "can_rerun": {
+          "default": false,
+          "description": "Whether the provider permits re-running this run in its current state.",
+          "type": "boolean"
+        },
+        "event": {
+          "default": "",
+          "type": "string"
+        },
+        "finished_at": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "default": "",
+          "type": "string"
+        },
+        "jobs": {
+          "default": [],
+          "description": "Job identifiers supplied by the provider for this run.",
+          "items": {
+            "$ref": "#/definitions/CiJobView"
+          },
+          "type": "array"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "run_number": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sha": {
+          "default": "",
+          "type": "string"
+        },
+        "started_at": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/CiRunState",
+          "default": "unknown"
+        },
+        "title": {
+          "default": "",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "CiRunsReply": {
       "description": "Cached CI run history projected through the control plane. `runs` is kept as JSON because the provider-neutral CI model intentionally belongs to `thegn-core` without a control-wire schema dependency; the response still carries its source (`cache`, `provider`, or `stale-cache`) and timestamp explicitly.",
       "properties": {
+        "caps": {
+          "$ref": "#/definitions/CiControlCaps",
+          "default": {
+            "cancel": false,
+            "rerun_all": false,
+            "rerun_failed": false,
+            "rerun_failed_or_canceled": false
+          },
+          "description": "Provider operations available for runs and jobs in this response."
+        },
         "discarded_rows": {
           "default": 0,
           "description": "Malformed rows discarded from provider output or cached values.",
@@ -536,6 +1353,51 @@
       ],
       "type": "object"
     },
+    "CiView": {
+      "description": "A worktree's CI history.",
+      "properties": {
+        "caps": {
+          "$ref": "#/definitions/CiControlCaps",
+          "default": {
+            "cancel": false,
+            "rerun_all": false,
+            "rerun_failed": false,
+            "rerun_failed_or_canceled": false
+          },
+          "description": "Provider capability flags apply to the run and job identifiers above."
+        },
+        "fetched_at": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "runs": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/CiRunView"
+          },
+          "type": "array"
+        },
+        "source": {
+          "default": "",
+          "description": "`cache`, `provider` or `stale-cache`.",
+          "type": "string"
+        },
+        "stale_reason": {
+          "default": null,
+          "description": "Why a cached list was served after a failed provider read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "CommentBody": {
       "properties": {
         "body": {
@@ -549,6 +1411,14 @@
     },
     "CommitBody": {
       "properties": {
+        "expected_index_tree": {
+          "default": null,
+          "description": "Refuse (`failed_precondition`) unless the staged index is this tree, as `panel:<wt>:git` reported it. Absent commits whatever is staged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "message": {
           "type": "string"
         },
@@ -563,20 +1433,70 @@
       "type": "object"
     },
     "ControlErrorCode": {
-      "description": "The closed set of machine-readable control-plane error identifiers.",
-      "enum": [
-        "not_found",
-        "no_scope",
-        "conflict",
-        "unimplemented",
-        "internal",
-        "unauthorized",
-        "bad_request",
-        "failed_precondition",
-        "resource_exhausted",
-        "unavailable"
-      ],
-      "type": "string"
+      "description": "Machine-readable control-plane error identifiers. Unknown values are retained as a safe generic error by older clients.",
+      "oneOf": [
+        {
+          "enum": [
+            "not_found",
+            "no_scope",
+            "conflict",
+            "unimplemented",
+            "internal",
+            "unauthorized",
+            "bad_request",
+            "failed_precondition",
+            "resource_exhausted",
+            "unavailable",
+            "action_local",
+            "action_host_only",
+            "action_catalog_missing",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The bearer token is genuine but has not been approved by the operator yet (`[serve] require_approval`). Distinct from [`Self::Unauthorized`] so a client keeps its token and waits instead of discarding it.",
+          "enum": [
+            "pending_approval"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Pairing lacks permission for a user-level view topic.",
+          "enum": [
+            "forbidden_topic"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The same idempotency key is still executing: wait and ask again with the same key (`409`, retryable).",
+          "enum": [
+            "in_progress"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A connection, stream or search slot limit was reached; nothing ran (`429`, retryable, with `Retry-After`).",
+          "enum": [
+            "rate_limited"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The request may or may not have taken effect (a restart interrupted it): inspect before acting again (`503`, never retryable as-is).",
+          "enum": [
+            "outcome_unknown"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The resource existed and was removed: stop asking (`410`).",
+          "enum": [
+            "gone"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "DetachBody": {
       "properties": {
@@ -769,6 +1689,20 @@
         },
         "error": {
           "type": "string"
+        },
+        "retry_after_ms": {
+          "description": "Suggested delay before retrying, when the server can estimate one.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether retrying this request can make progress without changing it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -989,9 +1923,402 @@
       ],
       "type": "object"
     },
+    "GitDiffAgainst": {
+      "description": "Query for `git.diff`. Without `path` the reply lists the changed files; with it, the reply carries that one file's hunks.",
+      "oneOf": [
+        {
+          "description": "Compare the worktree with the current index (unstaged changes).",
+          "enum": [
+            "index"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Compare the current index with `HEAD` (staged changes).",
+          "enum": [
+            "head"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Compare the worktree with the merge-base of the selected base ref.",
+          "enum": [
+            "base"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "GitDiffFile": {
+      "description": "One changed file in a `git.diff` listing.",
+      "properties": {
+        "additions": {
+          "description": "Added lines.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "blob": {
+          "description": "The file's worktree blob id (`git hash-object`): echo it as `expected_blob` in `git.discard`, which recomputes it and refuses a file whose content has since changed. Empty when the file has none (deleted, a symlink, past the listing's blob cap, a remote worktree), in which case it cannot be discarded from this listing.",
+          "type": "string"
+        },
+        "deletions": {
+          "description": "Deleted lines.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "hunks": {
+          "description": "Hunks in the file.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "is_submodule": {
+          "default": false,
+          "description": "A submodule pointer: its hunks are metadata, not source text.",
+          "type": "boolean"
+        },
+        "old_path": {
+          "description": "Old-side path when the file was renamed or deleted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "New-side path, relative to the worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "additions",
+        "deletions",
+        "hunks",
+        "path"
+      ],
+      "type": "object"
+    },
+    "GitDiffFileBody": {
+      "description": "One file's hunks, returned when `git.diff` names a `path`.",
+      "properties": {
+        "blob": {
+          "description": "The file's worktree blob id; see [`GitDiffFile::blob`].",
+          "type": "string"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/definitions/GitDiffHunk"
+          },
+          "type": "array"
+        },
+        "next_offset": {
+          "description": "Pass as `offset` to read the next hunks; absent on the last page.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "total_hunks": {
+          "description": "Hunks in the file, whatever this page carries.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hunks",
+        "path",
+        "total_hunks"
+      ],
+      "type": "object"
+    },
+    "GitDiffHunk": {
+      "description": "One hunk of a file's diff.",
+      "properties": {
+        "header": {
+          "description": "The `@@ -a,b +c,d @@` header.",
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "$ref": "#/definitions/GitDiffLine"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Lines were dropped to keep the reply within its size budget.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "header",
+        "lines"
+      ],
+      "type": "object"
+    },
+    "GitDiffLine": {
+      "description": "One line of a hunk.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/GitDiffLineKind"
+        },
+        "new_lineno": {
+          "description": "New-side line number; absent for a deletion.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "old_lineno": {
+          "description": "Old-side line number; absent for an addition.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The line without its `+`/`-`/space marker.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "GitDiffLineKind": {
+      "description": "Whether a diff line is context, an addition or a deletion.",
+      "enum": [
+        "context",
+        "add",
+        "del",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "GitDiffQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "against": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitDiffAgainst"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which tree to compare with. Omitted preserves the historical base diff."
+        },
+        "base": {
+          "default": null,
+          "description": "Base ref used when `against` is `base`. Omitted: the repository's default branch, preserving the historical TUI diff behavior.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "Most files (listing) or hunks (one file) to return. Capped by the service; the reply's `next_offset` says where to continue.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "default": 0,
+          "description": "Paging offset: files skipped in a listing, hunks skipped in a file.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "path": {
+          "default": null,
+          "description": "A path relative to the worktree: return this file's hunks.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "GitDiffReply": {
+      "description": "Reply of `git.diff`. Exactly one of `files` (a listing) and `file` (one file) is populated, by whether the query named a `path`.",
+      "properties": {
+        "base": {
+          "description": "The selected base ref, or `HEAD` for the head/index modes.",
+          "type": "string"
+        },
+        "diff_id": {
+          "description": "SHA-256 fingerprint of the worktree, comparison trees, path and diff text.",
+          "type": "string"
+        },
+        "file": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitDiffFileBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The file's hunks (a query that named a `path`)."
+        },
+        "files": {
+          "default": [],
+          "description": "The page of changed files (a listing query).",
+          "items": {
+            "$ref": "#/definitions/GitDiffFile"
+          },
+          "type": "array"
+        },
+        "next_offset": {
+          "description": "Pass as `offset` to read the next files; absent on the last page.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The resolved comparison target (`INDEX`, `HEAD`, or a merge-base).",
+          "type": "string"
+        },
+        "total_files": {
+          "description": "Files changed in total, whatever this page carries.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base",
+        "diff_id",
+        "target",
+        "total_files",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "GitDiscardFile": {
+      "additionalProperties": false,
+      "description": "One file the caller reviewed before asking the daemon to discard it.",
+      "properties": {
+        "expected_blob": {
+          "description": "Blob hash the client observed. The daemon recomputes it before mutation.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path relative to the worktree.",
+          "type": "string"
+        },
+        "untracked": {
+          "description": "Whether this was an untracked file (which will be removed).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "expected_blob",
+        "path",
+        "untracked"
+      ],
+      "type": "object"
+    },
+    "GitDiscardReply": {
+      "properties": {
+        "discarded": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "skipped": {
+          "items": {
+            "$ref": "#/definitions/GitDiscardSkipped"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "discarded",
+        "skipped"
+      ],
+      "type": "object"
+    },
+    "GitDiscardReq": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Must be the literal confirmation token `discard`.",
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/definitions/GitDiscardFile"
+          },
+          "type": "array"
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm",
+        "files",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "GitDiscardSkipped": {
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "reason"
+      ],
+      "type": "object"
+    },
     "GitFileStatus": {
       "description": "One changed file in a worktree (the mobile stage/commit contract).",
       "properties": {
+        "blob": {
+          "description": "The file's worktree blob id (`git hash-object`): the `expected_blob` a `git.discard` of this row must echo. Empty when the file has none.",
+          "type": "string"
+        },
         "code": {
           "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, …).",
           "type": "string"
@@ -1003,6 +2330,241 @@
       "required": [
         "code",
         "path"
+      ],
+      "type": "object"
+    },
+    "GitFileView": {
+      "description": "One changed file in a worktree.",
+      "properties": {
+        "blob": {
+          "description": "The file's worktree blob id (`git hash-object`), the `expected_blob` a `git.discard` of this row must echo. Empty when the file has none (deleted, a directory, a symlink, past the first 200 rows).",
+          "type": "string"
+        },
+        "code": {
+          "default": "",
+          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, ...).",
+          "type": "string"
+        },
+        "path": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "GitStageHunk": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "lines": {
+          "default": null,
+          "description": "Inclusive one-based diff-line ranges within this hunk. Omitted selects the whole hunk.",
+          "items": {
+            "items": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index"
+      ],
+      "type": "object"
+    },
+    "GitStageLinesReply": {
+      "properties": {
+        "applied": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "diff_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "applied",
+        "diff_id"
+      ],
+      "type": "object"
+    },
+    "GitStageLinesReq": {
+      "additionalProperties": false,
+      "properties": {
+        "diff_id": {
+          "type": "string"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/definitions/GitStageHunk"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/definitions/GitStageTarget"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "diff_id",
+        "hunks",
+        "path",
+        "target",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "GitStageTarget": {
+      "enum": [
+        "unstaged",
+        "staged"
+      ],
+      "type": "string"
+    },
+    "GitStatusView": {
+      "description": "A worktree's changed files.",
+      "properties": {
+        "files": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/GitFileView"
+          },
+          "type": "array"
+        },
+        "index_tree": {
+          "description": "The tree id of the staged index (`git write-tree`) when the file list was read; absent when it could not be computed (an unmerged index, a remote worktree with no bridge). `git.commit`'s `expected_index_tree` takes this value, so a commit lands only on the index the caller saw.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "GitSyncOp": {
+      "description": "Which remote operation `git.sync` runs.",
+      "oneOf": [
+        {
+          "description": "`git push` of the current branch (to its configured upstream).",
+          "enum": [
+            "push"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "`git pull` of the current branch.",
+          "enum": [
+            "pull"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "`git fetch` of every remote, pruning deleted branches.",
+          "enum": [
+            "fetch"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "GitSyncReply": {
+      "description": "The outcome of a successful `git.sync`.",
+      "properties": {
+        "note": {
+          "description": "One line of human detail from git, when it had any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/GitSyncOp",
+          "description": "The operation that ran."
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
+    "GitSyncReq": {
+      "additionalProperties": false,
+      "description": "`git.sync`: push, pull or fetch a worktree's current branch.",
+      "properties": {
+        "op": {
+          "$ref": "#/definitions/GitSyncOp",
+          "description": "The operation."
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "GitUnstageReply": {
+      "properties": {
+        "unstaged": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "unstaged"
+      ],
+      "type": "object"
+    },
+    "GitUnstageReq": {
+      "additionalProperties": false,
+      "description": "`git.unstage`: remove selected paths, or the whole index, from the index.",
+      "properties": {
+        "all": {
+          "default": false,
+          "description": "Unstage the entire index.",
+          "type": "boolean"
+        },
+        "paths": {
+          "default": [],
+          "description": "Paths relative to the worktree. Empty when `all` is true.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
       ],
       "type": "object"
     },
@@ -1131,6 +2693,115 @@
       },
       "type": "object"
     },
+    "LaunchCatalogEntry": {
+      "description": "One row offered by the launch-menu picker. `id` is opaque to callers; the daemon resolves it against its current config when a launch is requested.",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "launchable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "description",
+        "id",
+        "kind",
+        "label",
+        "launchable"
+      ],
+      "type": "object"
+    },
+    "LaunchCatalogReply": {
+      "description": "The configured launch-menu rows known to the daemon.",
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/definitions/LaunchCatalogEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "LaunchOpenReply": {
+      "description": "Sessions opened for a launch-menu entry. Presets can contain multiple commands, so one catalog id may create more than one session.",
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/definitions/SessionInfo"
+          },
+          "type": "array"
+        },
+        "split": {
+          "description": "Preset entries configured with `mode = \"split\"` should be presented in one tab with their sessions split; false means one tab per session.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessions",
+        "split"
+      ],
+      "type": "object"
+    },
+    "LaunchOpenReq": {
+      "additionalProperties": false,
+      "description": "Launch one daemon-configured launch-menu row into a registered worktree. The client sends only the catalog id; executable arguments and environment are resolved by the daemon from its own configuration.",
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "env": {
+          "description": "Optional terminal identity; the service accepts only [`SESSION_PROGRAM_ENV_ALLOWLIST`] keys.",
+          "items": {
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "rows": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cols",
+        "id",
+        "rows",
+        "worktree"
+      ],
+      "type": "object"
+    },
     "MergeBody": {
       "description": "POST body for the merge add/clear verbs — scoped to one worktree's repo.",
       "properties": {
@@ -1140,6 +2811,57 @@
       },
       "required": [
         "worktree"
+      ],
+      "type": "object"
+    },
+    "NamedBindings": {
+      "description": "The configured names of one binding kind and the bound one.",
+      "properties": {
+        "active": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "names"
+      ],
+      "type": "object"
+    },
+    "NotifyMarkAllReadReq": {
+      "additionalProperties": false,
+      "description": "`notify.mark_all_read`: clear the inbox. With `worktree` it clears what that worktree's repository inbox shows (the rows tagged with its worktrees, the untagged ones and those of paths no workspace knows); without it, every row.",
+      "properties": {
+        "worktree": {
+          "default": null,
+          "description": "A registered worktree whose repository scopes the clear.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NotifyMarkReadReq": {
+      "additionalProperties": false,
+      "description": "`notify.mark_read`.",
+      "properties": {
+        "id": {
+          "description": "The notification's id, as the inbox lists it.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },
@@ -1213,6 +2935,24 @@
           },
           "type": "array"
         },
+        "parent_session": {
+          "description": "The session that is opening this one, when the caller runs inside a session (its `THEGN_SESSION_ID`). Honoured only when it names a live session; otherwise ignored. It marks the new row ([`SessionInfo::parent_session`]) and ties its lifetime to an explicit kill of the parent: `sessions.kill` of a parent also kills the children it opened, while a parent that merely exits leaves them to the normal detach/relay-lease rule, exactly as a TUI quitting normally does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "program": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionProgram"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run a program the DAEMON chooses instead of a caller-named `argv`.\n\n`argv` is a bare command resolved on the daemon's `PATH`, which the caller picks; a program the daemon must run (its own executable) is therefore not expressible safely as `argv`. With this set `argv` must be empty, `agent` must be unset, and `env` may carry only the keys in [`SESSION_PROGRAM_ENV_ALLOWLIST`]. Scope is exactly that of a raw `sessions.open` (write)."
+        },
         "rows": {
           "format": "uint16",
           "minimum": 0.0,
@@ -1264,6 +3004,107 @@
       "required": [
         "code"
       ],
+      "type": "object"
+    },
+    "PanelView": {
+      "description": "`panel:<worktree>`: the sections of one worktree's panel.",
+      "properties": {
+        "ci": {
+          "$ref": "#/definitions/Section_for_CiView",
+          "default": {
+            "state": "not_configured"
+          }
+        },
+        "git": {
+          "$ref": "#/definitions/Section_for_GitStatusView",
+          "default": {
+            "state": "not_configured"
+          }
+        },
+        "pr": {
+          "$ref": "#/definitions/Section_for_PrView",
+          "default": {
+            "state": "not_configured"
+          }
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        },
+        "worktree": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "PipelineRowView": {
+      "description": "One agent dispatch row shown by the pipeline board.",
+      "properties": {
+        "age": {
+          "default": "",
+          "description": "Deprecated and always empty from the daemon: an elapsed time is the CLIENT's to derive from `dispatched_at_ms` and its own clock. The daemon re-publishes a pipeline body only when a row changes; a server-rendered age would force a body per tick.",
+          "type": "string"
+        },
+        "agent": {
+          "default": "",
+          "type": "string"
+        },
+        "dispatched_at_ms": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "issue": {
+          "default": "",
+          "type": "string"
+        },
+        "session_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "default": "",
+          "type": "string"
+        },
+        "worktree": {
+          "default": "",
+          "type": "string"
+        },
+        "worktree_path": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "PipelineView": {
+      "description": "Read-only pipeline board data, using the daemon's bounded dispatch roster.",
+      "properties": {
+        "rows": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/PipelineRowView"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "PluginStatusRow": {
@@ -1373,6 +3214,187 @@
       ],
       "type": "object"
     },
+    "PoolTargetReply": {
+      "description": "Reply of `pool.target_adjust`.",
+      "properties": {
+        "target": {
+          "description": "The target now in force, in spare environments.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "PoolTargetReq": {
+      "additionalProperties": false,
+      "description": "`pool.target_adjust`: move a provider workspace's warm-spare target.",
+      "properties": {
+        "delta": {
+          "description": "The signed step; the result is clamped to `0..=8`.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "worktree": {
+          "description": "Absolute path of a registered provider (remote) worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "delta",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "PrQueueChecks": {
+      "description": "Cached check counts displayed beside a PR queue row.",
+      "properties": {
+        "failed": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "passed": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "pending": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "failed",
+        "passed",
+        "pending",
+        "total"
+      ],
+      "type": "object"
+    },
+    "PrQueueListReply": {
+      "description": "A repository's PR queue. Disabled or unconfigured queues are an explicit, empty result rather than an error or a guess from persisted rows.",
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/definitions/PrQueueListRow"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "configured",
+        "rows",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "PrQueueListRow": {
+      "description": "One PR as displayed by the TUI PR queue, enriched from its cached forge status when available. Queue state and waiting reason remain sourced from the same persisted row the TUI reads.",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": "string"
+        },
+        "checks": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PrQueueChecks"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "position": {
+          "description": "One-based position in the TUI's oldest-first queue order.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "queued_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "repo_root": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "waiting_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "branch",
+        "key",
+        "number",
+        "position",
+        "queued_at",
+        "repo_root",
+        "state",
+        "title",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "PrQueueQuery": {
+      "description": "`?repo=/absolute/repository/root` — read the persisted PR queue for one repo.",
+      "properties": {
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
     "PrStatusRow": {
       "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the daemon's `pr_cache` table — a TTL'd read-through cache of the forge's answer, so `fetched_at` tells the client how stale the row is (the forge itself stays the source of truth).",
       "properties": {
@@ -1418,6 +3440,45 @@
         "url",
         "worktree"
       ],
+      "type": "object"
+    },
+    "PrView": {
+      "description": "A worktree's cached pull request.",
+      "properties": {
+        "branch": {
+          "default": "",
+          "type": "string"
+        },
+        "fetched_at": {
+          "default": 0,
+          "description": "Unix seconds the cached row was fetched at.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "is_draft": {
+          "default": false,
+          "type": "boolean"
+        },
+        "number": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "default": "",
+          "description": "Forge state word: `OPEN`, `CLOSED` or `MERGED`.",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "PreviewFetchReply": {
@@ -1672,6 +3733,14 @@
       },
       "type": "object"
     },
+    "ReorderDirection": {
+      "description": "Which way a `sidebar.reorder` is meant to move its row. Optional on every request; set by the `move-item-up` / `move-item-down` actions so the action id cannot be used to move the other way. A request that carries it is refused with `bad_request` unless the placement really moves the row that way (and refused when it moves it nowhere).",
+      "enum": [
+        "up",
+        "down"
+      ],
+      "type": "string"
+    },
     "ResizeBody": {
       "properties": {
         "cols": {
@@ -1752,6 +3821,485 @@
       ],
       "type": "object"
     },
+    "SearchApplyFile": {
+      "description": "One file's outcome in an applied replacement plan.",
+      "properties": {
+        "applied": {
+          "description": "Replacements written to this file (0 when `error` is set).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "applied",
+        "path"
+      ],
+      "type": "object"
+    },
+    "SearchQueryReply": {
+      "description": "A bounded page of workspace text-search hits.",
+      "properties": {
+        "offset": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/definitions/SearchResultRow"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "offset",
+        "results",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "SearchQueryReq": {
+      "additionalProperties": false,
+      "description": "Options shared by the daemon's bounded workspace text search routes.",
+      "properties": {
+        "all_worktrees": {
+          "default": false,
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "default": false,
+          "type": "boolean"
+        },
+        "exclude_globs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_globs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "default": 0,
+          "description": "Maximum number of returned rows (server clamps this to its hard cap).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "type": "boolean"
+        },
+        "whole_word": {
+          "default": false,
+          "type": "boolean"
+        },
+        "worktree": {
+          "description": "A registered worktree path. Omit only when `all_worktrees` is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SearchReplaceReply": {
+      "description": "Exact replacement preview, or the applied count for a confirmed plan.\n\nA preview (`applied == 0`, `files` empty) lists every replacement and the `plan_id` that binds the options, the worktree and the exact bytes of every file those replacements were computed from. An apply returns the same `plan_id`, no `replacements`, and one `files` entry per file the plan names.",
+      "properties": {
+        "applied": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "Per-file outcome of an apply. A plan is verified whole before anything is written (any mismatch refuses it with `failed_precondition` and writes nothing); a file in this list with `error` set is one whose final rename could not happen, and every file after it is also listed with an error and was left untouched.",
+          "items": {
+            "$ref": "#/definitions/SearchApplyFile"
+          },
+          "type": "array"
+        },
+        "plan_id": {
+          "type": "string"
+        },
+        "replacements": {
+          "items": {
+            "$ref": "#/definitions/SearchResultRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "applied",
+        "plan_id",
+        "replacements"
+      ],
+      "type": "object"
+    },
+    "SearchReplaceReq": {
+      "additionalProperties": false,
+      "description": "Preview or apply one safe text replacement plan. Omitting `plan_id` previews; supplying the returned id applies only while every participating blob is unchanged.",
+      "properties": {
+        "case_sensitive": {
+          "default": false,
+          "type": "boolean"
+        },
+        "exclude_globs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_globs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plan_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "type": "boolean"
+        },
+        "replacement": {
+          "type": "string"
+        },
+        "whole_word": {
+          "default": false,
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "replacement",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "SearchResultRow": {
+      "description": "One text-search hit, with 1-based line and column coordinates.",
+      "properties": {
+        "column": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "line": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "preview": {
+          "type": "string"
+        },
+        "replacement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "column",
+        "line",
+        "path",
+        "preview",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "Section_for_CiView": {
+      "description": "One section of a panel: the data, or the reason there is none, so a client never has to interpret an HTTP status code.\n\nWire form is adjacently tagged: `{\"state\":\"ready\",\"value\":…}`, `{\"state\":\"not_configured\"}`, `{\"state\":\"unavailable\",\"value\":{\"detail\":…}}`. Decoding is hand-written ([`Deserialize`] below) so that any `state` this build does not know reads as [`Section::Unknown`] **whatever it carries** — a derived decoder fails on an unknown state that has a `value`, which would make the whole body malformed.",
+      "oneOf": [
+        {
+          "description": "The section's data.",
+          "properties": {
+            "state": {
+              "enum": [
+                "ready"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/definitions/CiView"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nothing to show and nothing to configure here: no pull request is known for the worktree, or no CI provider resolves for it.",
+          "properties": {
+            "state": {
+              "enum": [
+                "not_configured"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The data could not be read right now.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "properties": {
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "detail"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A state a newer daemon introduced.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Section_for_GitStatusView": {
+      "description": "One section of a panel: the data, or the reason there is none, so a client never has to interpret an HTTP status code.\n\nWire form is adjacently tagged: `{\"state\":\"ready\",\"value\":…}`, `{\"state\":\"not_configured\"}`, `{\"state\":\"unavailable\",\"value\":{\"detail\":…}}`. Decoding is hand-written ([`Deserialize`] below) so that any `state` this build does not know reads as [`Section::Unknown`] **whatever it carries** — a derived decoder fails on an unknown state that has a `value`, which would make the whole body malformed.",
+      "oneOf": [
+        {
+          "description": "The section's data.",
+          "properties": {
+            "state": {
+              "enum": [
+                "ready"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/definitions/GitStatusView"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nothing to show and nothing to configure here: no pull request is known for the worktree, or no CI provider resolves for it.",
+          "properties": {
+            "state": {
+              "enum": [
+                "not_configured"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The data could not be read right now.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "properties": {
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "detail"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A state a newer daemon introduced.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Section_for_PrView": {
+      "description": "One section of a panel: the data, or the reason there is none, so a client never has to interpret an HTTP status code.\n\nWire form is adjacently tagged: `{\"state\":\"ready\",\"value\":…}`, `{\"state\":\"not_configured\"}`, `{\"state\":\"unavailable\",\"value\":{\"detail\":…}}`. Decoding is hand-written ([`Deserialize`] below) so that any `state` this build does not know reads as [`Section::Unknown`] **whatever it carries** — a derived decoder fails on an unknown state that has a `value`, which would make the whole body malformed.",
+      "oneOf": [
+        {
+          "description": "The section's data.",
+          "properties": {
+            "state": {
+              "enum": [
+                "ready"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/definitions/PrView"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nothing to show and nothing to configure here: no pull request is known for the worktree, or no CI provider resolves for it.",
+          "properties": {
+            "state": {
+              "enum": [
+                "not_configured"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The data could not be read right now.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "properties": {
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "detail"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "state",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A state a newer daemon introduced.",
+          "properties": {
+            "state": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SessionInfo": {
       "description": "One daemon-owned session (= one PTY + emulator). The compositor's tab/pane layout stays client-side; the daemon's registry is flat.\n\n`Default` is for construction sites (mostly tests) that care about a few fields — see the note on [`OpenSpec`].",
       "properties": {
@@ -1811,7 +4359,7 @@
           ]
         },
         "honoured": {
-          "description": "Security-relevant `OpenSpec` fields the daemon applied to this session's spawn (the open reply only). Empty, and so never serialised, until a field's owner fills it; see [`open_fields`].",
+          "description": "Security-relevant `OpenSpec` fields the daemon applied to this session's spawn (the open reply only). Empty, and so never serialised, until a field's owner fills it; see `thegn_svc::control::open_fields`.",
           "items": {
             "type": "string"
           },
@@ -1833,6 +4381,13 @@
           "format": "int64",
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "parent_session": {
+          "description": "The daemon session that opened this one, when the opener was itself a session (a `thegn` running in a session opens its panes as sessions of their own). A hint for grouping or hiding such rows next to the TUI that owns them; the daemon sets it only for a parent that is a live session. Closing the parent with `sessions.kill` closes its children (see [`OpenSpec::parent_session`]).",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -1879,6 +4434,18 @@
       ],
       "type": "object"
     },
+    "SessionProgram": {
+      "description": "A program the daemon, not the caller, resolves (see [`OpenSpec::program`]).",
+      "oneOf": [
+        {
+          "description": "The daemon's own executable, started with no arguments: the thegn TUI, talking to the daemon that hosts it.",
+          "enum": [
+            "tui"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "SessionRecord": {
       "description": "One discovered session, as `agent.sessions` projects it. Assembled by the svc walker from a [`SessionLayout`] match plus a [`SessionSummary`] parse.",
       "properties": {
@@ -1917,6 +4484,215 @@
         "summary"
       ],
       "type": "object"
+    },
+    "SessionsView": {
+      "description": "`sessions`: the daemon's session registry, including recently finished sessions (they carry `exited_at_ms`).",
+      "properties": {
+        "sessions": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/SessionInfo"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Rows were dropped to fit one wire frame.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ShareViewItem": {
+      "description": "One live share or port forward visible in the TUI's open-shares overlay.",
+      "properties": {
+        "expires_at_ms": {
+          "default": null,
+          "description": "Unix milliseconds when known; current stores do not record an expiry.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": "",
+          "description": "`share` for an ingress share, `forward` for an automatic port forward.",
+          "type": "string"
+        },
+        "target": {
+          "default": "",
+          "description": "Local port for shares, container-to-host port mapping for forwards.",
+          "type": "string"
+        },
+        "url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "SharesView": {
+      "description": "Open ingress shares and port forwards. This is user-level because URLs may contain credentials or private access tokens.",
+      "properties": {
+        "items": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ShareViewItem"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SidebarReorderReq": {
+      "description": "`sidebar.reorder`: place one sidebar row in the manual order. The target run is always explicit, so a request never depends on the sidebar's current sort.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A worktree, into a folder or the loose list.",
+          "properties": {
+            "before": {
+              "default": null,
+              "description": "Land before this worktree (which must be in the target run); absent lands at the end of the run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReorderDirection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The direction this placement must move the row, if the caller pins one (see [`ReorderDirection`]); only within one run, so it cannot be combined with a change of folder."
+            },
+            "folder": {
+              "default": null,
+              "description": "The target run: a folder's name in the worktree's repository, or absent for the loose list.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "worktree"
+              ],
+              "type": "string"
+            },
+            "worktree": {
+              "description": "Absolute path of a registered worktree.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A folder, among its repository's folders.",
+          "properties": {
+            "before": {
+              "default": null,
+              "description": "Land before this folder; absent lands last.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReorderDirection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The direction this placement must move the folder, if pinned."
+            },
+            "folder": {
+              "description": "The folder to move.",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "folder"
+              ],
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository's `repo_path`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "folder",
+            "kind",
+            "repo"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A workspace, among all workspaces.",
+          "properties": {
+            "before": {
+              "default": null,
+              "description": "Land before this workspace; absent lands last.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReorderDirection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The direction this placement must move the workspace, if pinned."
+            },
+            "kind": {
+              "enum": [
+                "workspace"
+              ],
+              "type": "string"
+            },
+            "repo": {
+              "description": "The workspace's `repo_path`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repo"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SkillInfo": {
       "description": "Metadata-only description of one embedded or configured skill. The control API never returns target paths and never exposes a seed operation.",
@@ -2109,6 +4885,51 @@
       ],
       "type": "object"
     },
+    "StatusView": {
+      "description": "`status`: daemon identity and counters.",
+      "properties": {
+        "accepting": {
+          "default": false,
+          "description": "Whether the daemon still admits new sessions.",
+          "type": "boolean"
+        },
+        "daemon_id": {
+          "default": "",
+          "type": "string"
+        },
+        "daemon_version": {
+          "default": "",
+          "type": "string"
+        },
+        "features": {
+          "default": [],
+          "description": "`Hello.features` this daemon advertises.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "proto": {
+          "default": 0,
+          "description": "Control wire protocol version.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "session_count": {
+          "default": 0,
+          "description": "Live sessions (finished-but-retained ones are not counted).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ToolRunRequest": {
       "description": "Name-only configured-tool request. The daemon resolves the command, sandbox, environment, and resource limits from its trusted config.",
       "properties": {
@@ -2135,6 +4956,138 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "TopicId": {
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic.",
+      "type": "string"
+    },
+    "ViewCommand": {
+      "description": "A JSON text message a client sends on the view stream.",
+      "oneOf": [
+        {
+          "description": "Start (or restart) delivery. Subscribing to a topic already held sends a fresh snapshot, which is how a client resynchronises.",
+          "properties": {
+            "topics": {
+              "items": {
+                "$ref": "#/definitions/TopicId"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "subscribe"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "topics",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stop delivery. The server sends nothing further for these topics.",
+          "properties": {
+            "topics": {
+              "items": {
+                "$ref": "#/definitions/TopicId"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "unsubscribe"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "topics",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ask for a fresh build of held topics whose source changes with time (weather, usage, metrics). Paced by the topic's registry row, so a client may send it freely; a topic that follows events is unaffected. The result arrives as an ordinary frame, if the body changed.",
+          "properties": {
+            "topics": {
+              "items": {
+                "$ref": "#/definitions/TopicId"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "refresh"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "topics",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ViewReply": {
+      "description": "`GET /v1/views/{topic}`: the current body of one topic.",
+      "properties": {
+        "body": {
+          "default": null,
+          "description": "The body, typed by the topic (see [`ViewData`])."
+        },
+        "epoch": {
+          "default": 0,
+          "description": "The daemon instance this answer came from (the `epoch` of its frames).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "incarnation": {
+          "default": 0,
+          "description": "The topic's incarnation when it is being streamed; `0` for a one-shot read of a topic nobody subscribes to.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "rev": {
+          "default": 0,
+          "description": "The topic's revision when it is being streamed to a subscriber; `0` for a one-shot read of a topic nobody subscribes to (there is no stream to order against).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "schema": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stale": {
+          "default": false,
+          "description": "A persisted warm body that is being refreshed in the background.",
+          "type": "boolean"
+        },
+        "stale_since_ms": {
+          "description": "When that persisted body was written (Unix ms): present only with `stale`, and only when the writer recorded a time.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "topic": {
+          "$ref": "#/definitions/TopicId"
+        }
+      },
+      "required": [
+        "topic"
       ],
       "type": "object"
     },
@@ -2267,9 +5220,97 @@
       ],
       "type": "object"
     },
+    "WorkspaceAddReq": {
+      "additionalProperties": false,
+      "description": "`workspaces.add`: register a repository.",
+      "properties": {
+        "path": {
+          "description": "A directory on the service host: the repository's main worktree or any worktree of it. `~` expands; a relative path is refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "WorkspaceInfo": {
+      "description": "One registered workspace.",
+      "properties": {
+        "created_at": {
+          "description": "Unix seconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`repo` or `dir`.",
+          "type": "string"
+        },
+        "last_active": {
+          "description": "Unix seconds of the last activity.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repo_path": {
+          "description": "The repository's main worktree (a plain directory for a non-git workspace).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at",
+        "kind",
+        "last_active",
+        "name",
+        "repo_path"
+      ],
+      "type": "object"
+    },
+    "WorkspaceRemoveReply": {
+      "description": "Reply of `workspaces.remove`.",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "sessions_killed": {
+          "description": "Sessions of the workspace that were ended.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "repo",
+        "sessions_killed"
+      ],
+      "type": "object"
+    },
+    "WorkspaceRemoveReq": {
+      "additionalProperties": false,
+      "description": "`workspaces.remove`: forget a workspace; its checkouts stay on disk.",
+      "properties": {
+        "repo": {
+          "description": "The workspace's `repo_path`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
     "WorktreeCreateReq": {
       "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally from a tracker issue — deriving the branch from the issue's provider hint and linking the issue to the new worktree — the headless twin of the `D` key's dispatch pipeline, sharing the same branch-derivation rule so the two cannot drift.",
       "properties": {
+        "base": {
+          "description": "Ref to branch the worktree from. Omitted: the template's `base`, else the configured or auto-resolved base. Must name an existing commit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "branch": {
           "default": null,
           "description": "Explicit branch name. Overrides issue-hint derivation when set.",
@@ -2293,6 +5334,13 @@
             "string",
             "null"
           ]
+        },
+        "template": {
+          "description": "A `[[worktree_templates]]` name. The service applies the template's `base`; its layout, pins, preset, agent and sandbox are session-side choices the client applies to the new worktree's tab. Unknown: refused.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2307,6 +5355,11 @@
           "description": "Unix seconds (the DB's `created_at`).",
           "format": "int64",
           "type": "integer"
+        },
+        "id": {
+          "default": "",
+          "description": "Stable opaque identity derived from the registered path. Additive so older daemon responses still decode.",
+          "type": "string"
         },
         "location": {
           "default": "",
@@ -2339,6 +5392,84 @@
         "worktree"
       ],
       "type": "object"
+    },
+    "WorktreeRemoveReply": {
+      "description": "Reply of `worktrees.remove`.",
+      "properties": {
+        "deleted_files": {
+          "description": "The checkout was deleted from disk (otherwise only closed).",
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deleted_files",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "WorktreeRemoveReq": {
+      "additionalProperties": false,
+      "description": "`worktrees.remove`: close or delete a worktree.",
+      "properties": {
+        "delete_files": {
+          "default": false,
+          "description": "Delete the checkout from disk. Default: close it and keep the files.",
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "description": "Delete a checkout that has uncommitted changes, and let a failing pre-destroy hook not block the removal.",
+          "type": "boolean"
+        },
+        "worktree": {
+          "description": "Absolute path of a registered, non-home worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "WorktreeRenameReq": {
+      "additionalProperties": false,
+      "description": "`worktrees.rename`: rename a worktree's branch and directory.",
+      "properties": {
+        "to": {
+          "description": "The new branch name; made unique among the repository's branches.",
+          "type": "string"
+        },
+        "worktree": {
+          "description": "Absolute path of a registered, non-home worktree.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "WorktreesView": {
+      "description": "`worktrees`: every worktree registered with the daemon.",
+      "properties": {
+        "truncated": {
+          "default": false,
+          "description": "Rows were dropped to fit one wire frame.",
+          "type": "boolean"
+        },
+        "worktrees": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/WorktreeInfo"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     }
   },
   "routes": [
@@ -2346,6 +5477,26 @@
       "cap": "me",
       "method": "GET",
       "path": "/v1/me"
+    },
+    {
+      "cap": "hello",
+      "method": "GET",
+      "path": "/v1/hello"
+    },
+    {
+      "cap": "actions.list",
+      "method": "GET",
+      "path": "/v1/actions"
+    },
+    {
+      "cap": "actions.invoke",
+      "method": "POST",
+      "path": "/v1/actions/invoke"
+    },
+    {
+      "cap": "auth.ws_ticket",
+      "method": "POST",
+      "path": "/v1/auth/ws-ticket"
     },
     {
       "cap": "fleet.list",
@@ -2366,6 +5517,16 @@
       "cap": "sessions.open",
       "method": "POST",
       "path": "/v1/sessions"
+    },
+    {
+      "cap": "launch.catalog",
+      "method": "GET",
+      "path": "/v1/launch/catalog"
+    },
+    {
+      "cap": "launch.open",
+      "method": "POST",
+      "path": "/v1/launch/open"
     },
     {
       "cap": "sessions.fork",
@@ -2423,6 +5584,16 @@
       "path": "/v1/events"
     },
     {
+      "cap": "views.subscribe",
+      "method": "WS",
+      "path": "/v1/views"
+    },
+    {
+      "cap": "views.get",
+      "method": "GET",
+      "path": "/v1/views/{topic}"
+    },
+    {
       "cap": "leases.list",
       "method": "GET",
       "path": "/v1/leases"
@@ -2466,6 +5637,96 @@
       "cap": "editor.open",
       "method": "POST",
       "path": "/v1/editor/open"
+    },
+    {
+      "cap": "worktrees.remove",
+      "method": "POST",
+      "path": "/v1/worktrees/remove"
+    },
+    {
+      "cap": "worktrees.rename",
+      "method": "POST",
+      "path": "/v1/worktrees/rename"
+    },
+    {
+      "cap": "sidebar.reorder",
+      "method": "POST",
+      "path": "/v1/sidebar/reorder"
+    },
+    {
+      "cap": "workspaces.list",
+      "method": "GET",
+      "path": "/v1/workspaces"
+    },
+    {
+      "cap": "workspaces.add",
+      "method": "POST",
+      "path": "/v1/workspaces"
+    },
+    {
+      "cap": "workspaces.remove",
+      "method": "POST",
+      "path": "/v1/workspaces/remove"
+    },
+    {
+      "cap": "bindings.list",
+      "method": "GET",
+      "path": "/v1/bindings"
+    },
+    {
+      "cap": "bindings.set",
+      "method": "POST",
+      "path": "/v1/bindings"
+    },
+    {
+      "cap": "pool.target_adjust",
+      "method": "POST",
+      "path": "/v1/pool/target"
+    },
+    {
+      "cap": "notify.mark_read",
+      "method": "POST",
+      "path": "/v1/notify/read"
+    },
+    {
+      "cap": "notify.mark_all_read",
+      "method": "POST",
+      "path": "/v1/notify/read-all"
+    },
+    {
+      "cap": "git.sync",
+      "method": "POST",
+      "path": "/v1/git/sync"
+    },
+    {
+      "cap": "git.diff",
+      "method": "GET",
+      "path": "/v1/git/diff"
+    },
+    {
+      "cap": "git.unstage",
+      "method": "POST",
+      "path": "/v1/git/unstage"
+    },
+    {
+      "cap": "git.discard",
+      "method": "POST",
+      "path": "/v1/git/discard"
+    },
+    {
+      "cap": "git.stage_lines",
+      "method": "POST",
+      "path": "/v1/git/stage-lines"
+    },
+    {
+      "cap": "search.query",
+      "method": "POST",
+      "path": "/v1/search/query"
+    },
+    {
+      "cap": "search.replace",
+      "method": "POST",
+      "path": "/v1/search/replace"
     },
     {
       "cap": "issues.list",
@@ -2553,6 +5814,11 @@
       "path": "/v1/pr/status"
     },
     {
+      "cap": "pr_queue.list",
+      "method": "GET",
+      "path": "/v1/pr_queue"
+    },
+    {
       "cap": "ci.runs",
       "method": "GET",
       "path": "/v1/ci/runs"
@@ -2561,6 +5827,16 @@
       "cap": "ci.logs",
       "method": "GET",
       "path": "/v1/ci/logs"
+    },
+    {
+      "cap": "ci.rerun",
+      "method": "POST",
+      "path": "/v1/ci/rerun"
+    },
+    {
+      "cap": "ci.cancel",
+      "method": "POST",
+      "path": "/v1/ci/cancel"
     },
     {
       "cap": "agent.sessions",
@@ -2729,6 +6005,27 @@
     }
   ],
   "types": {
+    "AccountBindings": {
+      "$ref": "#/definitions/AccountBindings"
+    },
+    "AccountChoice": {
+      "$ref": "#/definitions/AccountChoice"
+    },
+    "ActionInvokeReply": {
+      "$ref": "#/definitions/ActionInvokeReply"
+    },
+    "ActionInvokeReq": {
+      "$ref": "#/definitions/ActionInvokeReq"
+    },
+    "ActionRegistryEntry": {
+      "$ref": "#/definitions/ActionRegistryEntry"
+    },
+    "ActionRouteKind": {
+      "$ref": "#/definitions/ActionRouteKind"
+    },
+    "ActionsListReply": {
+      "$ref": "#/definitions/ActionsListReply"
+    },
     "AgentSessionsQuery": {
       "$ref": "#/definitions/AgentSessionsQuery"
     },
@@ -2750,14 +6047,56 @@
     "AutomationTestRequest": {
       "$ref": "#/definitions/AutomationTestRequest"
     },
+    "BindingKind": {
+      "$ref": "#/definitions/BindingKind"
+    },
+    "BindingSetReq": {
+      "$ref": "#/definitions/BindingSetReq"
+    },
+    "BindingsQuery": {
+      "$ref": "#/definitions/BindingsQuery"
+    },
+    "BindingsReply": {
+      "$ref": "#/definitions/BindingsReply"
+    },
+    "CalendarClockZone": {
+      "$ref": "#/definitions/CalendarClockZone"
+    },
+    "CalendarDayView": {
+      "$ref": "#/definitions/CalendarDayView"
+    },
+    "CalendarEventWhen": {
+      "$ref": "#/definitions/CalendarEventWhen"
+    },
     "CalendarIngestBody": {
       "$ref": "#/definitions/CalendarIngestBody"
     },
     "CalendarQuery": {
       "$ref": "#/definitions/CalendarQuery"
     },
+    "CalendarView": {
+      "$ref": "#/definitions/CalendarView"
+    },
+    "CiCancelReply": {
+      "$ref": "#/definitions/CiCancelReply"
+    },
+    "CiCancelReq": {
+      "$ref": "#/definitions/CiCancelReq"
+    },
+    "CiControlCaps": {
+      "$ref": "#/definitions/CiControlCaps"
+    },
     "CiLogsReply": {
       "$ref": "#/definitions/CiLogsReply"
+    },
+    "CiRerunReply": {
+      "$ref": "#/definitions/CiRerunReply"
+    },
+    "CiRerunReq": {
+      "$ref": "#/definitions/CiRerunReq"
+    },
+    "CiRerunScope": {
+      "$ref": "#/definitions/CiRerunScope"
     },
     "CiRunsReply": {
       "$ref": "#/definitions/CiRunsReply"
@@ -2798,8 +6137,71 @@
     "ForkSpec": {
       "$ref": "#/definitions/ForkSpec"
     },
+    "GitDiffAgainst": {
+      "$ref": "#/definitions/GitDiffAgainst"
+    },
+    "GitDiffFile": {
+      "$ref": "#/definitions/GitDiffFile"
+    },
+    "GitDiffFileBody": {
+      "$ref": "#/definitions/GitDiffFileBody"
+    },
+    "GitDiffHunk": {
+      "$ref": "#/definitions/GitDiffHunk"
+    },
+    "GitDiffLine": {
+      "$ref": "#/definitions/GitDiffLine"
+    },
+    "GitDiffLineKind": {
+      "$ref": "#/definitions/GitDiffLineKind"
+    },
+    "GitDiffQuery": {
+      "$ref": "#/definitions/GitDiffQuery"
+    },
+    "GitDiffReply": {
+      "$ref": "#/definitions/GitDiffReply"
+    },
+    "GitDiscardFile": {
+      "$ref": "#/definitions/GitDiscardFile"
+    },
+    "GitDiscardReply": {
+      "$ref": "#/definitions/GitDiscardReply"
+    },
+    "GitDiscardReq": {
+      "$ref": "#/definitions/GitDiscardReq"
+    },
+    "GitDiscardSkipped": {
+      "$ref": "#/definitions/GitDiscardSkipped"
+    },
     "GitFileStatus": {
       "$ref": "#/definitions/GitFileStatus"
+    },
+    "GitStageHunk": {
+      "$ref": "#/definitions/GitStageHunk"
+    },
+    "GitStageLinesReply": {
+      "$ref": "#/definitions/GitStageLinesReply"
+    },
+    "GitStageLinesReq": {
+      "$ref": "#/definitions/GitStageLinesReq"
+    },
+    "GitStageTarget": {
+      "$ref": "#/definitions/GitStageTarget"
+    },
+    "GitSyncOp": {
+      "$ref": "#/definitions/GitSyncOp"
+    },
+    "GitSyncReply": {
+      "$ref": "#/definitions/GitSyncReply"
+    },
+    "GitSyncReq": {
+      "$ref": "#/definitions/GitSyncReq"
+    },
+    "GitUnstageReply": {
+      "$ref": "#/definitions/GitUnstageReply"
+    },
+    "GitUnstageReq": {
+      "$ref": "#/definitions/GitUnstageReq"
     },
     "InputBody": {
       "$ref": "#/definitions/InputBody"
@@ -2813,8 +6215,29 @@
     "IssuesQuery": {
       "$ref": "#/definitions/IssuesQuery"
     },
+    "LaunchCatalogEntry": {
+      "$ref": "#/definitions/LaunchCatalogEntry"
+    },
+    "LaunchCatalogReply": {
+      "$ref": "#/definitions/LaunchCatalogReply"
+    },
+    "LaunchOpenReply": {
+      "$ref": "#/definitions/LaunchOpenReply"
+    },
+    "LaunchOpenReq": {
+      "$ref": "#/definitions/LaunchOpenReq"
+    },
     "MergeBody": {
       "$ref": "#/definitions/MergeBody"
+    },
+    "NamedBindings": {
+      "$ref": "#/definitions/NamedBindings"
+    },
+    "NotifyMarkAllReadReq": {
+      "$ref": "#/definitions/NotifyMarkAllReadReq"
+    },
+    "NotifyMarkReadReq": {
+      "$ref": "#/definitions/NotifyMarkReadReq"
     },
     "OpenSpec": {
       "$ref": "#/definitions/OpenSpec"
@@ -2825,11 +6248,38 @@
     "PairBody": {
       "$ref": "#/definitions/PairBody"
     },
+    "PanelView": {
+      "$ref": "#/definitions/PanelView"
+    },
+    "PipelineRowView": {
+      "$ref": "#/definitions/PipelineRowView"
+    },
+    "PipelineView": {
+      "$ref": "#/definitions/PipelineView"
+    },
     "PluginStatusRow": {
       "$ref": "#/definitions/PluginStatusRow"
     },
     "PluginsStatusReply": {
       "$ref": "#/definitions/PluginsStatusReply"
+    },
+    "PoolTargetReply": {
+      "$ref": "#/definitions/PoolTargetReply"
+    },
+    "PoolTargetReq": {
+      "$ref": "#/definitions/PoolTargetReq"
+    },
+    "PrQueueChecks": {
+      "$ref": "#/definitions/PrQueueChecks"
+    },
+    "PrQueueListReply": {
+      "$ref": "#/definitions/PrQueueListReply"
+    },
+    "PrQueueListRow": {
+      "$ref": "#/definitions/PrQueueListRow"
+    },
+    "PrQueueQuery": {
+      "$ref": "#/definitions/PrQueueQuery"
     },
     "PrStatusRow": {
       "$ref": "#/definitions/PrStatusRow"
@@ -2861,11 +6311,44 @@
     "SandboxProfileSetReq": {
       "$ref": "#/definitions/SandboxProfileSetReq"
     },
+    "SearchApplyFile": {
+      "$ref": "#/definitions/SearchApplyFile"
+    },
+    "SearchQueryReply": {
+      "$ref": "#/definitions/SearchQueryReply"
+    },
+    "SearchQueryReq": {
+      "$ref": "#/definitions/SearchQueryReq"
+    },
+    "SearchReplaceReply": {
+      "$ref": "#/definitions/SearchReplaceReply"
+    },
+    "SearchReplaceReq": {
+      "$ref": "#/definitions/SearchReplaceReq"
+    },
+    "SearchResultRow": {
+      "$ref": "#/definitions/SearchResultRow"
+    },
     "SessionInfo": {
       "$ref": "#/definitions/SessionInfo"
     },
+    "SessionProgram": {
+      "$ref": "#/definitions/SessionProgram"
+    },
     "SessionRecord": {
       "$ref": "#/definitions/SessionRecord"
+    },
+    "SessionsView": {
+      "$ref": "#/definitions/SessionsView"
+    },
+    "ShareViewItem": {
+      "$ref": "#/definitions/ShareViewItem"
+    },
+    "SharesView": {
+      "$ref": "#/definitions/SharesView"
+    },
+    "SidebarReorderReq": {
+      "$ref": "#/definitions/SidebarReorderReq"
     },
     "SkillInfo": {
       "$ref": "#/definitions/SkillInfo"
@@ -2882,8 +6365,17 @@
     "StageBody": {
       "$ref": "#/definitions/StageBody"
     },
+    "StatusView": {
+      "$ref": "#/definitions/StatusView"
+    },
     "ToolRunRequest": {
       "$ref": "#/definitions/ToolRunRequest"
+    },
+    "ViewCommand": {
+      "$ref": "#/definitions/ViewCommand"
+    },
+    "ViewReply": {
+      "$ref": "#/definitions/ViewReply"
     },
     "WaitBody": {
       "$ref": "#/definitions/WaitBody"
@@ -2894,6 +6386,18 @@
     "WaitOutcome": {
       "$ref": "#/definitions/WaitOutcome"
     },
+    "WorkspaceAddReq": {
+      "$ref": "#/definitions/WorkspaceAddReq"
+    },
+    "WorkspaceInfo": {
+      "$ref": "#/definitions/WorkspaceInfo"
+    },
+    "WorkspaceRemoveReply": {
+      "$ref": "#/definitions/WorkspaceRemoveReply"
+    },
+    "WorkspaceRemoveReq": {
+      "$ref": "#/definitions/WorkspaceRemoveReq"
+    },
     "WorktreeCreateReq": {
       "$ref": "#/definitions/WorktreeCreateReq"
     },
@@ -2902,6 +6406,18 @@
     },
     "WorktreeQuery": {
       "$ref": "#/definitions/WorktreeQuery"
+    },
+    "WorktreeRemoveReply": {
+      "$ref": "#/definitions/WorktreeRemoveReply"
+    },
+    "WorktreeRemoveReq": {
+      "$ref": "#/definitions/WorktreeRemoveReq"
+    },
+    "WorktreeRenameReq": {
+      "$ref": "#/definitions/WorktreeRenameReq"
+    },
+    "WorktreesView": {
+      "$ref": "#/definitions/WorktreesView"
     }
   },
   "version": "1"

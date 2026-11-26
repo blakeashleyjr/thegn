@@ -962,6 +962,10 @@ pub const CATALOG: &[Slot] = &[
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
+    slot("views tail", "topics", SourceKind::Structural),
+    // View topic names are a small closed registry (`usage`, `weather`, ...);
+    // like `views tail --topic` there is no shell-side source for them yet.
+    slot("pair new", "allow_topics", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

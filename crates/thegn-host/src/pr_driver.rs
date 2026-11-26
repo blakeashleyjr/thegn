@@ -1954,6 +1954,7 @@ mod tests {
                 review_decision: None,
                 status_check_rollup: vec![],
                 checks: Default::default(),
+                ..Default::default()
             },
             threads,
         }

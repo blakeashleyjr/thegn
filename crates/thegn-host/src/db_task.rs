@@ -1,6 +1,14 @@
 //! Background DB-writer: a dedicated thread owning one long-lived [`Db`]
 //! connection that drains fire-and-forget write jobs off an mpsc channel.
 //!
+//! That connection is also the one the terminal UI's in-process control
+//! service uses ([`shared_connection`]): the process holds ONE long-lived
+//! state-database connection (three descriptors: db, WAL, shm), not one per
+//! consumer. The writer holds the connection's mutex only while a job runs,
+//! and the service reaches it from `spawn_blocking`, so neither side makes the
+//! event loop wait; a job that panics is caught under the lock so it cannot
+//! poison the connection for the service.
+//!
 //! The compositor's hard invariant is that the event loop never blocks on I/O
 //! (git, DB, subprocess). Yet many loop-side *best-effort cache* persists —
 //! yank registers, `ui_state` toggles, pin state — used to call
@@ -111,14 +119,41 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-fn writer() -> &'static Writer {
-    static W: OnceLock<Writer> = OnceLock::new();
-    W.get_or_init(|| spawn_writer(Db::open))
+/// A connection shared between the writer thread and the in-process service.
+type Shared = Arc<Mutex<Db>>;
+
+/// The process's one long-lived state-database connection, opened on first use
+/// by whichever of the writer thread or the in-process control service needs
+/// it first. Blocking (it opens the database): never call it from the event
+/// loop. A failed open is not remembered, so the next caller retries.
+///
+/// Keyed by the state database's path, because `Db::open` deliberately is not
+/// memoized (one test process opens many isolated state dirs, and a state dir
+/// removed under a running thegn must be recreated): a changed path opens a
+/// fresh connection instead of handing back one to a stale file.
+pub(crate) fn shared_connection() -> anyhow::Result<Shared> {
+    static SLOT: Mutex<Option<(std::path::PathBuf, Shared)>> = Mutex::new(None);
+    let path = thegn_core::util::xdg_state_home().join("thegn/thegn.db");
+    let mut slot = SLOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached, db)) = slot.as_ref()
+        && *cached == path
+    {
+        return Ok(Arc::clone(db));
+    }
+    let db = Arc::new(Mutex::new(Db::open()?));
+    *slot = Some((path, Arc::clone(&db)));
+    Ok(db)
 }
 
-/// Spawn the writer thread with a connection opener and return its send handle.
-/// Split from [`writer`] so tests can drive [`run`] with an isolated DB.
-fn spawn_writer(open: impl Fn() -> anyhow::Result<Db> + Send + 'static) -> Writer {
+fn writer() -> &'static Writer {
+    static W: OnceLock<Writer> = OnceLock::new();
+    W.get_or_init(|| spawn_writer_shared(shared_connection))
+}
+
+/// [`spawn_writer`] over a connection the writer shares with other holders.
+fn spawn_writer_shared(open: impl Fn() -> anyhow::Result<Shared> + Send + 'static) -> Writer {
     let (tx, rx) = channel::<Msg>();
     let state = Arc::new(QueueState::default());
     let worker_state = Arc::clone(&state);
@@ -134,11 +169,18 @@ fn spawn_writer(open: impl Fn() -> anyhow::Result<Db> + Send + 'static) -> Write
     Writer { tx, state }
 }
 
+/// Spawn the writer thread with a connection opener and return its send handle.
+/// Split from [`writer`] so tests can drive [`run`] with an isolated DB.
+#[cfg(test)]
+fn spawn_writer(open: impl Fn() -> anyhow::Result<Db> + Send + 'static) -> Writer {
+    spawn_writer_shared(move || open().map(|db| Arc::new(Mutex::new(db))))
+}
+
 /// Drain jobs in FIFO order against a lazily-opened connection. Failed opens
 /// retain their jobs and retry only when another message arrives. Returns when
 /// the channel closes.
-fn run(rx: Receiver<Msg>, open: impl Fn() -> anyhow::Result<Db>, state: Arc<QueueState>) {
-    let mut db: Option<Db> = None;
+fn run(rx: Receiver<Msg>, open: impl Fn() -> anyhow::Result<Shared>, state: Arc<QueueState>) {
+    let mut db: Option<Shared> = None;
     let mut warned = false;
     let mut retained = VecDeque::new();
     loop {
@@ -368,9 +410,9 @@ fn persist_critical_for(writer: &Writer, job: impl FnOnce(&Db) + Send + 'static)
 }
 
 fn drain_retained(
-    db: &mut Option<Db>,
+    db: &mut Option<Shared>,
     warned: &mut bool,
-    open: &impl Fn() -> anyhow::Result<Db>,
+    open: &impl Fn() -> anyhow::Result<Shared>,
     retained: &mut VecDeque<QueuedJob>,
     state: &QueueState,
 ) {
@@ -389,11 +431,22 @@ fn drain_retained(
             }
         }
     }
-    if let Some(d) = db {
+    if let Some(shared) = db {
         while let Some(job) = retained.pop_front() {
             let _in_flight = InFlightGuard::new(state);
             dequeue(state);
-            (job.job)(d);
+            // Hold the connection only for this job. A panic is caught while the
+            // guard is held so the mutex is never poisoned for the other holder.
+            let guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (job.job)(&guard);
+            }));
+            drop(guard);
+            if outcome.is_err() {
+                tracing::error!(target: "thegn::db", "a db-writer job panicked; the writer continues");
+            }
         }
     }
 }
@@ -964,6 +1017,41 @@ mod tests {
         assert_eq!(
             db.get_ui_state("t", "latest-many").unwrap().as_deref(),
             Some("9999")
+        );
+    }
+
+    #[test]
+    fn the_writer_and_the_service_share_one_connection_per_state_path() {
+        let first = crate::testenv::IsolatedState::new();
+        let a = shared_connection().unwrap();
+        let b = shared_connection().unwrap();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "one state path is one long-lived connection, not one per consumer"
+        );
+        drop(first);
+        let _second = crate::testenv::IsolatedState::new();
+        let c = shared_connection().unwrap();
+        assert!(
+            !Arc::ptr_eq(&a, &c),
+            "a different state path must not be served the old connection"
+        );
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_poison_the_shared_connection_or_stop_the_writer() {
+        let shared = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let handed = Arc::clone(&shared);
+        let writer = spawn_writer_shared(move || Ok(Arc::clone(&handed)));
+        assert!(enqueue(&writer, |_db| panic!("job failure under test")));
+        assert!(enqueue(&writer, |db| {
+            db.set_ui_state("t", "after", "ran").unwrap();
+        }));
+        barrier(&writer);
+        let db = shared.lock().expect("a caught panic leaves the lock clean");
+        assert_eq!(
+            db.get_ui_state("t", "after").unwrap().as_deref(),
+            Some("ran")
         );
     }
 }

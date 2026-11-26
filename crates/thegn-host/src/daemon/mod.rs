@@ -17,23 +17,45 @@ pub(crate) mod agent_error_cache;
 pub(crate) mod agent_open;
 pub(crate) mod approval_effects;
 pub(crate) mod calendar_api;
+pub(crate) mod ci_control_rows;
 pub(crate) mod client;
 pub(crate) mod control_publish;
+pub(crate) mod cr1_rows;
+pub(crate) mod cr2_rows;
 pub(crate) mod fork;
+pub(crate) mod in_process;
 pub(crate) mod inbox;
+pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+pub(crate) mod native_actions;
+pub(crate) mod native_rows;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
 pub(crate) mod plugins_status;
+pub(crate) mod pr_queue_rows;
 pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
 pub(crate) mod record;
+pub(crate) mod search_rows;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
 pub(crate) mod tombstone;
+pub(crate) mod tui_seed;
+pub(crate) mod view_calendar;
+mod git_facts_watch;
+pub(crate) mod view_config;
+pub(crate) mod view_db_watch;
+pub(crate) mod view_metrics;
+pub(crate) mod view_notifications;
+pub(crate) mod view_pipeline;
+pub(crate) mod view_review;
+pub(crate) mod view_shares;
+pub(crate) mod view_usage;
+pub(crate) mod view_weather;
+pub(crate) mod views;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -112,9 +134,42 @@ fn scope_router(scope: String, channel: &str) -> axum::Router {
     )
 }
 
+/// The control socket a daemon-hosted `thegn` was handed explicitly: the
+/// daemon exports `THEGN_CONTROL_SOCKET` (with `THEGN_SESSION_ID`) to every
+/// session it hosts, so a `thegn` running in one talks to THAT daemon instead of
+/// re-deriving a socket from inherited `XDG_*` — which only matches by accident
+/// of env inheritance and, when it does not (a sandbox, a different runtime
+/// dir), starts a second daemon. Both variables are required, so a stray
+/// `THEGN_CONTROL_SOCKET` in an interactive shell never redirects a TUI, and
+/// the path must be absolute. Pure for tests.
+pub(crate) fn hosted_control_socket(
+    session_id: Option<&str>,
+    control_socket: Option<&str>,
+) -> Option<PathBuf> {
+    let (session_id, control_socket) = (session_id?, control_socket?);
+    if session_id.is_empty() || control_socket.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(control_socket);
+    path.is_absolute().then_some(path)
+}
+
+fn env_control_socket() -> Option<PathBuf> {
+    hosted_control_socket(
+        std::env::var("THEGN_SESSION_ID").ok().as_deref(),
+        std::env::var("THEGN_CONTROL_SOCKET").ok().as_deref(),
+    )
+}
+
+/// Resolve the control-socket path: the explicit one a hosting daemon handed
+/// this process ([`hosted_control_socket`]), else config + env.
+pub(crate) fn socket_path(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
+    env_control_socket().unwrap_or_else(|| socket_path_derived(dcfg))
+}
+
 /// Resolve the control-socket path from config + env (the pure helper lives in
 /// core; this binds the ambient env).
-pub(crate) fn socket_path(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
+fn socket_path_derived(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
     let state_dir = thegn_core::util::xdg_state_home().join("thegn");
     let uid = effective_uid();
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -191,7 +246,8 @@ pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> b
                 &socket,
                 &legacy,
                 &private_tmp,
-                !dcfg.socket.is_empty(),
+                // A socket the hosting daemon named is as explicit as config.
+                !dcfg.socket.is_empty() || env_control_socket().is_some(),
                 &live_dir_meta,
             )
         }
@@ -1553,6 +1609,7 @@ async fn run(
         native_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
         spawning_relaunches: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         launches: std::sync::Mutex::new(stage_launch::LaunchRegistry::default()),
+        views: views::ViewHub::new(events.clone()),
         events: events.clone(),
         db: db.clone(),
         grace_ms: thegn_core::time_policy::duration_millis(cfg.daemon.lease_grace_secs),
@@ -1560,8 +1617,11 @@ async fn run(
         shutdown: shutdown.clone(),
         config: std::sync::Arc::new(cfg.clone()),
         profile_root: thegn_core::profile::active().root,
-        endpoint: ep.display(),
+        endpoint: std::sync::RwLock::new(ep.display()),
     });
+    // The view publisher builds topics through the service it lives in.
+    svc.views
+        .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
 
     // The resource ceiling has to be published *in this process*: the daemon is
     // spawned detached from `current_exe`, so `main.rs`/`run.rs` publishing it
@@ -1674,10 +1734,16 @@ async fn run(
     if let Some(opts) = serve {
         let transport = serve_transport.expect("serve transport resolved with serve options");
         let bind = transport.bind;
+        use axum::serve::ListenerExt as _;
         let tcp = tokio::net::TcpListener::bind(bind)
             .await
             .with_context(|| format!("bind {bind}"))?;
         let actual = tcp.local_addr().context("serve local_addr")?;
+        let tcp = tcp.tap_io(|stream| {
+                if let Err(error) = crate::platform::configure_tcp_stream(stream) {
+                    tracing::warn!(target: "thegn::daemon", %error, "failed to configure accepted control TCP socket");
+                }
+            });
         // Preserve the actual bound socket for status/discovery contracts, and
         // persist the exact client-facing origin after every CLI override has
         // been applied. Route-to-host provisioning runs in another process and
@@ -1691,6 +1757,8 @@ async fn run(
             db.put_daemon(&daemon_row)
                 .context("record serve addresses in the daemon registry")?;
         }
+        let tcp_host_policy =
+            thegn_svc::control::ws_policy::HostPolicy::new([transport.advertise_host.clone()]);
         let tcp_state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
@@ -1706,7 +1774,11 @@ async fn run(
             // (empty = no cross-origin access; a wildcard is refused at config
             // validation).
             cors_origins: cfg.serve.cors_origins.clone(),
-            event_streams: Default::default(),
+            // DNS-rebinding defence: a request's Host must be an IP literal,
+            // localhost, or the host this daemon advertises.
+            event_streams: thegn_svc::control::http::EventStreamMetrics::with_host_policy(
+                tcp_host_policy.clone(),
+            ),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
         };
@@ -1723,6 +1795,7 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(grpc))
                 .into_axum_router(),
         );
+        let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
         #[cfg(feature = "iroh")]
         if opts.iroh_direct {
             let endpoint = thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;
@@ -1804,6 +1877,7 @@ async fn run(
                 fp: None,
             };
             thegn_core::outln!("pair a client (single-use, read scope, 15 min):");
+            thegn_core::outln!("  note: {}", thegn_svc::control::READ_SCOPE_NOTICE);
             thegn_core::outln!("  {}", url.encode());
             thegn_core::outln!("  {}", url.web_form());
             thegn_core::outln!(
@@ -1823,7 +1897,12 @@ async fn run(
         require_approval: false,
         server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
         cors_origins: Vec::new(),
-        event_streams: Default::default(),
+        // DNS-rebinding defence: this listener is loopback-only, so a request's
+        // Host must be an IP literal or localhost. No advertised hostname is
+        // added (an empty policy), unlike the TCP listener's.
+        event_streams: thegn_svc::control::http::EventStreamMetrics::with_host_policy(
+            thegn_svc::control::ws_policy::HostPolicy::default(),
+        ),
         lead_listener: false,
         lead_token_ttl_secs: lead_token_ttl_secs(cfg),
     };
@@ -2089,6 +2168,121 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// Run `body` with the process umask set to `mask`, restoring it after.
+    #[cfg(unix)]
+    fn with_umask<T>(mask: u32, body: impl FnOnce() -> T) -> T {
+        // SAFETY: umask is process-global; the env lock the callers hold keeps
+        // the other ENV_LOCK-respecting tests out for the whole span.
+        let previous = unsafe { libc::umask(mask as libc::mode_t) };
+        let out = body();
+        unsafe { libc::umask(previous) };
+        out
+    }
+
+    /// The runtime socket directories come out `0700` whatever the umask, and
+    /// pass the compositor's own check. Under `umask 002` the intermediate
+    /// `thegn` directory used to be `0775` and the daemon was silently skipped.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_socket_directories_are_private_under_any_umask() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        for mask in [0o022, 0o002, 0o000, 0o077] {
+            let _env = crate::testenv::EnvVarGuard::set(&[]);
+            let root = tempfile::tempdir().unwrap();
+            let runtime = root.path().join("xdg");
+            with_umask(mask, || {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&runtime)
+                    .unwrap();
+            });
+            let parent = runtime.join("thegn").join("scope-key");
+            with_umask(mask, || {
+                thegn_svc::ipc::prepare_control_directory(&parent, true).unwrap();
+            });
+            for dir in [runtime.join("thegn"), parent.clone()] {
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{} under umask {mask:03o}", dir.display());
+            }
+            assert!(
+                runtime_socket_parent_usable(&parent, &live_dir_meta),
+                "umask {mask:03o}: the compositor must accept the daemon's socket location"
+            );
+        }
+    }
+
+    /// A `thegn` runtime directory an earlier run left group-writable (the
+    /// pre-fix state, so every affected machine has one) is repaired in place.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_too_open_runtime_directory_is_repaired() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("xdg");
+        // Only `$XDG_RUNTIME_DIR/thegn` is ever repaired, so the fixture must
+        // be the configured runtime root.
+        let _env =
+            crate::testenv::EnvVarGuard::set(&[("XDG_RUNTIME_DIR", runtime.to_str().unwrap())]);
+        let thegn = runtime.join("thegn");
+        std::fs::create_dir_all(&thegn).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&thegn, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let parent = thegn.join("scope-key");
+        assert!(!runtime_socket_parent_usable(&parent, &live_dir_meta));
+        thegn_svc::ipc::prepare_control_directory(&parent, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&thegn).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(runtime_socket_parent_usable(&parent, &live_dir_meta));
+        // The runtime root itself is not ours to loosen or tighten here.
+        assert_eq!(
+            std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    /// A daemon-hosted `thegn` uses the socket the daemon handed it, not one
+    /// re-derived from its own (possibly different) `XDG_RUNTIME_DIR`.
+    #[test]
+    fn a_hosted_thegn_prefers_the_control_socket_it_was_handed() {
+        assert_eq!(
+            hosted_control_socket(Some("s1"), Some("/run/user/1000/thegn/k/daemon.sock")),
+            Some(PathBuf::from("/run/user/1000/thegn/k/daemon.sock"))
+        );
+        // Both variables, and an absolute path, or it is not a hosted session.
+        for (id, sock) in [
+            (None, Some("/x/daemon.sock")),
+            (Some("s1"), None),
+            (Some(""), Some("/x/daemon.sock")),
+            (Some("s1"), Some("")),
+            (Some("s1"), Some("relative/daemon.sock")),
+        ] {
+            assert_eq!(hosted_control_socket(id, sock), None, "{id:?} {sock:?}");
+        }
+
+        let cfg = thegn_core::config::DaemonConfig::default();
+        let other_runtime = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::IsolatedState::with_env(&[
+            ("XDG_RUNTIME_DIR", other_runtime.path().to_str().unwrap()),
+            ("THEGN_SESSION_ID", "s1"),
+            (
+                "THEGN_CONTROL_SOCKET",
+                "/run/user/1000/thegn/hosting/daemon.sock",
+            ),
+        ]);
+        assert_eq!(
+            socket_path(&cfg),
+            PathBuf::from("/run/user/1000/thegn/hosting/daemon.sock"),
+            "a different XDG_RUNTIME_DIR must not redirect a hosted thegn to a second daemon"
+        );
+        assert_ne!(socket_path_derived(&cfg), socket_path(&cfg));
+        assert!(
+            daemon_socket_usable(&cfg),
+            "the named socket is explicit, so the layout check does not veto it"
+        );
+    }
     use super::*;
 
     #[cfg(feature = "iroh")]

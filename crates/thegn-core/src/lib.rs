@@ -9,6 +9,7 @@
 //! bindings + collision detection for the cheatsheet/`keys validate`); the host
 //! owns terminal chord→Action routing.
 
+pub use thegn_proto::action_authz;
 pub mod account;
 pub mod activity;
 // The activity FSM's pure transition; see the module's own docs. Public because
@@ -43,7 +44,7 @@ pub mod budget_alert;
 pub mod bundle;
 pub mod calendar;
 pub mod capabilities;
-pub mod capability;
+pub use thegn_proto::capability;
 pub mod capacity;
 pub mod channel;
 pub mod ci;
@@ -101,8 +102,10 @@ pub mod config_write;
 pub mod connectivity;
 pub mod control;
 pub mod control_audit;
-pub mod control_error;
-pub mod control_wire;
+pub mod idempotency;
+pub use thegn_proto::control_dto;
+pub use thegn_proto::control_error;
+pub use thegn_proto::control_wire;
 pub mod cpu_attrib;
 pub mod custom_cmd;
 pub mod db;
@@ -429,8 +432,8 @@ pub mod store;
 pub mod submodule;
 pub mod syncstate;
 pub mod tailnet;
-pub mod term_snapshot;
-pub mod termcaps;
+pub use thegn_proto::term_snapshot;
+pub use thegn_proto::termcaps;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
 // Public under `test-utils` so dependent crates get the SAME guard rather than
@@ -443,7 +446,8 @@ pub mod theme_contrast;
 pub mod theme_import;
 pub mod theme_resolve;
 pub mod theme_user;
-pub mod thread_name;
+pub use thegn_proto::thread_name;
+pub use thegn_proto::view;
 pub mod time_policy;
 pub mod toolchain;
 pub mod toolchain_activation;
@@ -454,6 +458,7 @@ pub mod usage;
 pub mod usage_alert;
 pub mod usage_tokens;
 pub mod usage_view;
+pub mod usage_wire;
 pub mod util;
 pub mod vercel;
 pub mod viz;

@@ -12,6 +12,7 @@ excludes = [
   ".direnv/*",
   ".git/*",
   "vendor/termwiz/*", # Preserve exact upstream source outside the documented teardown patch.
+  "vendor/alacritty_terminal/*", # Likewise; the `pty` feature patch is in its PATCH.md.
 ]
 
 [formatter.rustfmt]

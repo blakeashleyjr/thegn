@@ -50,6 +50,13 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   its output is regularly pasted into issues. `thegn doctor --full` (alias
   `--unredacted`) prints them verbatim; `thegn doctor bundle` always
   archives the redacted view. See [[debugging]].
+- **Client preferences:** `$XDG_STATE_HOME/thegn/client-prefs.json` stores
+  presentation state that belongs to your seat rather than to a workspace:
+  sidebar and panel layout, the keymap preset, monitor toggles, which palette
+  commands you use most, and your yank registers. Yanked text can be anything
+  you copied, so treat the file accordingly. It holds no credentials; its
+  directory and the file are restricted to your account. A named profile has
+  its own copy.
 - **Doctor bundles:** `thegn doctor bundle --out FILE` creates a local gzip
   archive with a doctor report, redacted config, retained crash reports and
   bounded log tails (up to 500 lines per log). It does not upload the archive.

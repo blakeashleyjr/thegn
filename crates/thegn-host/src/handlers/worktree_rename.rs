@@ -152,47 +152,14 @@ pub(crate) fn request(
     tokio::task::spawn_blocking(move || {
         use thegn_core::store::WorktreeAuxStore;
 
-        let root = std::path::Path::new(&repo_root);
         let observed = thegn_core::db::Db::open().and_then(|db| db.observe_merge_claim(&old_path));
-        if let Some(reason) = merge_claim_refusal(observed, &old_branch) {
-            // A closed channel means the consumer is going away; the refusal still must not run Git.
-            if let Err(error) = tx.send(RenameDone {
-                old_path,
-                want: text.trim().to_string(),
-                result: Err(reason),
-            }) {
-                tracing::debug!(target: "thegn::worktree", %error, "merge-claim rename refusal receiver is gone");
-            }
-            if let Err(error) = waker.wake() {
-                tracing::debug!(target: "thegn::worktree", %error, "merge-claim rename refusal waker pulse failed");
-            }
-            return;
-        }
-        // Dedupe the typed name against existing branches (excluding the one
-        // being renamed) — this is a git read, hence off-loop.
-        let want = match deduped_name(root, &old_branch, text.trim()) {
-            Ok(want) => want,
-            Err(reason) => {
-                // A closed channel means the consumer is going away; the refusal still must not run Git.
-                if let Err(error) = tx.send(RenameDone {
-                    old_path,
-                    want: text.trim().to_string(),
-                    result: Err(reason),
-                }) {
-                    tracing::debug!(target: "thegn::worktree", %error, "branch-inventory rename refusal receiver is gone");
-                }
-                if let Err(error) = waker.wake() {
-                    tracing::debug!(target: "thegn::worktree", %error, "branch-inventory rename refusal waker pulse failed");
-                }
-                return;
-            }
-        };
-        let result = thegn_core::worktree::rename(
-            root,
-            std::path::Path::new(&old_path),
+        let (want, result) = rename_checked(
+            std::path::Path::new(&repo_root),
+            &old_path,
             &old_branch,
-            &want,
+            &text,
             &cfg,
+            observed,
         );
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = tx.send(RenameDone {
@@ -202,6 +169,34 @@ pub(crate) fn request(
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+/// The blocking body of a worktree rename, shared by the loop's off-thread
+/// [`request`] and the control API's `worktrees.rename`: refuse a worktree with
+/// a merge-queue row, dedupe `text` against the repository's branches
+/// (excluding `old_branch`), then move the branch and directory. Returns the
+/// name the user actually got (the typed one on a refusal) and the new path.
+/// `observed` is the merge-queue read of `old_path`, so the caller chooses which
+/// database answers it.
+pub(crate) fn rename_checked(
+    root: &Path,
+    old_path: &str,
+    old_branch: &str,
+    text: &str,
+    cfg: &thegn_core::config::Config,
+    observed: anyhow::Result<Option<thegn_core::store::MergeClaimView>>,
+) -> (String, Result<PathBuf, String>) {
+    if let Some(reason) = merge_claim_refusal(observed, old_branch) {
+        return (text.trim().to_string(), Err(reason));
+    }
+    // Dedupe the typed name against existing branches (excluding the one being
+    // renamed) — this is a git read, hence off-loop.
+    let want = match deduped_name(root, old_branch, text.trim()) {
+        Ok(want) => want,
+        Err(reason) => return (text.trim().to_string(), Err(reason)),
+    };
+    let result = thegn_core::worktree::rename(root, Path::new(old_path), old_branch, &want, cfg);
+    (want, result)
 }
 
 /// Apply a finished rename optimistically to the live session. The registry

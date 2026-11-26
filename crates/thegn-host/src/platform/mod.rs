@@ -18,6 +18,9 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+mod tcp_socket;
+pub(crate) use tcp_socket::configure_tcp_stream;
+
 /// Mark an extracted agent hook executable without leaking OS-specific mode
 /// handling into host provisioning. Windows relies on its native file policy.
 pub(crate) fn set_owner_executable(_path: &std::path::Path) -> std::io::Result<()> {

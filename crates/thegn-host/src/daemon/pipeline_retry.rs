@@ -406,6 +406,19 @@ pub(crate) async fn handle_exit(
     code: i32,
     permits: Option<&tokio::sync::Semaphore>,
 ) -> anyhow::Result<()> {
+    let outcome = handle_exit_rows(svc, session, code, permits).await;
+    // Stamping, parking, settling and relaunching all rewrite roster rows on
+    // every path out of the handler; one poke covers them.
+    svc.views.poke(&thegn_core::view::TopicId::Pipeline);
+    outcome
+}
+
+async fn handle_exit_rows(
+    svc: &DaemonService,
+    session: &str,
+    code: i32,
+    permits: Option<&tokio::sync::Semaphore>,
+) -> anyhow::Result<()> {
     // Associate and stamp first. Classification below uses this exact row/run
     // identity, never a second session lookup with a different timing window.
     let Some(run) = stamp_dispatch_exit(svc, session.to_string(), Some(code)).await? else {
@@ -684,6 +697,8 @@ git log) and the artifact path before redoing any work, and continue from what i
 fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) -> OpenSpec {
     OpenSpec {
         automation_origin: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -942,6 +957,7 @@ mod tests {
             native_ids: Mutex::new(HashMap::new()),
             spawning_relaunches: Arc::new(Mutex::new(HashSet::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: crate::daemon::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
             grace_ms: 0,
@@ -949,7 +965,7 @@ mod tests {
             shutdown: tokio_util::sync::CancellationToken::new(),
             config: Arc::new(config),
             profile_root: profile.path().to_path_buf(),
-            endpoint: "/tmp/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         });
         (svc, profile)
     }
@@ -964,6 +980,7 @@ mod tests {
                 created_at_ms: 0,
                 pid: None,
                 forked_from: None,
+                parent_session: None,
             },
             exit_code: Some(code),
             exited_at_ms: 1,

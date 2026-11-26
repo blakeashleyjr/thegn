@@ -36,6 +36,8 @@ pub(crate) struct SpawnRequest {
     pub program: String,
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
+    /// The live session that opened this one, when it ran inside a session.
+    pub parent_session: Option<String>,
     pub handoff: Option<PathBuf>,
 }
 
@@ -76,6 +78,7 @@ pub(crate) async fn spawn_session(
         created_at_ms: super::now_ms(),
         pid: pty.pid,
         forked_from: request.forked_from,
+        parent_session: request.parent_session,
     };
     super::pty_diagnostics::record(&service.daemon_id, &request.id, pty.pid, "running", None);
     // Capture the pid before `pty` moves into the actor below: the
@@ -281,6 +284,8 @@ pub(crate) fn run<'a>(
                     adopt: false,
                     already_capped: false,
                     automation_origin: None,
+                    program: None,
+                    parent_session: None,
                 };
                 let snapshot = service.config.clone();
                 let launch = open.agent.as_ref().expect("fork agent").clone();
@@ -335,13 +340,16 @@ pub(crate) fn run<'a>(
         let handoff_s = handoff
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        let env = thegn_core::session_fork::compose_identity_env(
+        let mut env = thegn_core::session_fork::compose_identity_env(
             &env,
             &child_id,
-            &service.endpoint,
+            &service.endpoint(),
             plan.lineage(),
             handoff_s.as_deref(),
         );
+        // No bound endpoint (an in-process host before its socket is up):
+        // export nothing rather than an empty path, as `open` does.
+        env.retain(|(key, value)| key != "THEGN_CONTROL_SOCKET" || !value.is_empty());
         let info = spawn_session(
             service,
             SpawnRequest {
@@ -355,6 +363,7 @@ pub(crate) fn run<'a>(
                 program,
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
+                parent_session: None,
                 handoff,
             },
         )

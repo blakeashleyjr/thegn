@@ -18,7 +18,7 @@ use crate::chrome::FrameModel;
 use crate::handlers::sidebar_persist::SidebarState;
 use std::sync::Arc;
 use thegn_core::config::reload_class::{ReloadHook, ReloadPlan};
-use thegn_core::config::{Config, FocusDetail, MetricsConfig, NotificationsConfig, WeatherConfig};
+use thegn_core::config::{Config, FocusDetail, MetricsConfig, NotificationsConfig};
 use thegn_core::help::HelpRegistry;
 
 /// The loop state the extracted hooks touch.
@@ -45,19 +45,9 @@ pub(crate) struct PanelWidthCfg {
     pub(crate) half_ratio: Option<f32>,
 }
 
-/// An off-loop weather poll the caller spawns
-/// (`hydrate_weather::spawn_poll_with_generation`).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WeatherPoll {
-    pub(crate) cfg: WeatherConfig,
-    pub(crate) locale: Option<String>,
-}
-
 /// What the hooks ask of the loop after they ran.
 #[derive(Debug, Default)]
 pub(crate) struct ReloadOutcome {
-    /// Re-poll the weather now (the location/provider/units moved).
-    pub(crate) weather_poll: Option<WeatherPoll>,
     /// Bar chrome changed: recompose the bars.
     pub(crate) bars_dirty: bool,
     /// Something visible changed: paint a frame.
@@ -99,8 +89,10 @@ fn changed_keys(plan: &ReloadPlan) -> impl Iterator<Item = &str> {
         .map(String::as_str)
 }
 
-/// The refresh ticker's cadences read `[bars]` clock/date formats, `[usage]`
-/// (Bars), `[calendar]` and `[weather]` as well as the Schedule rows.
+/// The refresh ticker's cadences read `[bars]` clock/date formats,
+/// `[calendar]` and `[weather]` as well as the Schedule rows. (`[usage]` and
+/// `[weather]` fetches are service topics now; the Bars hook stays because the
+/// clock formats set the ticker's period.)
 pub(crate) fn schedule_runs(plan: &ReloadPlan) -> bool {
     [
         ReloadHook::Schedule,
@@ -318,20 +310,18 @@ fn bars(ctx: &mut ReloadCtx<'_>) {
     ctx.model.usage_cfg = new.usage.clone();
 }
 
-/// `[weather]`: a moved provider/location/units leaves the old reading on
-/// screen until the next scheduled poll (>= 10 min), so clear it and ask for
-/// one poll now.
+/// `[weather]`: the reading is the *service's* (it fetches for the location in
+/// the service's own current configuration, see `view_feed`); a moved
+/// provider/location/units is picked up by the service's own config watcher
+/// (`daemon::view_config`), not by this client. What this client itself draws
+/// from `[weather]` (the staleness thresholds and the display) is re-read live.
 fn weather(ctx: &mut ReloadCtx<'_>, out: &mut ReloadOutcome) {
     let new = &ctx.new_cfg.weather;
-    if crate::hydrate_weather::reload_needs_poll(&ctx.model.weather_cfg, new, ctx.locale.as_deref())
-    {
-        ctx.model.weather = None;
+    if ctx.model.weather_cfg != *new {
         out.bars_dirty = true;
-        out.dirty |= crate::detail::retick_open(ctx.bar_detail, None);
-        out.weather_poll = Some(WeatherPoll {
-            cfg: new.clone(),
-            locale: ctx.locale.clone(),
-        });
+        // An open calendar popup shows the same reading against the new
+        // thresholds.
+        out.dirty |= crate::detail::retick_open(ctx.bar_detail, ctx.model.weather.as_ref());
     }
     ctx.model.weather_cfg = new.clone();
 }
@@ -356,8 +346,8 @@ fn calendar(ctx: &mut ReloadCtx<'_>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PanelWidthCfg, ReloadCtx, WeatherPoll, app_host_runs, apply, automations_run,
-        delivery_configured, notifications_runs, plugins_restart_runs, releases_focus_override,
+        PanelWidthCfg, ReloadCtx, app_host_runs, apply, automations_run, delivery_configured,
+        notifications_runs, plugins_restart_runs, releases_focus_override,
     };
     use crate::chrome::FrameModel;
     use crate::handlers::sidebar_persist::SidebarState;
@@ -467,12 +457,11 @@ mod tests {
             (
                 ReloadHook::Bars,
                 "[usage]\nenabled = false\n",
-                |fx, out, old, new| {
-                    // `[usage]` re-arms its poll through the schedule too.
-                    out.bars_dirty
-                        && !fx.model.usage_cfg.enabled
-                        && out.reschedule
-                        && ScheduleConfig::from_config(old) != ScheduleConfig::from_config(new)
+                |fx, out, _, _| {
+                    // The badge and the panel section follow `[usage]` at once;
+                    // the gather itself is the service's (`view_feed` drops the
+                    // topic when the widget is off).
+                    out.bars_dirty && !fx.model.usage_cfg.enabled
                 },
             ),
             (
@@ -687,34 +676,30 @@ mod tests {
     }
 
     #[test]
-    fn weather_location_change_polls_once_and_clears_the_reading() {
+    fn weather_reload_rereads_display_config_but_keeps_the_services_reading() {
         let old = cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n");
         let new = cfg("[weather]\nenabled = true\nlocation = \"Reykjavik\"\n");
         let mut fx = Fixture::new(&old);
         fx.model.weather = Some(snapshot());
         let out = fx.reload(&old, &new);
-        assert_eq!(
-            out.weather_poll,
-            Some(WeatherPoll {
-                cfg: new.weather.clone(),
-                locale: None,
-            })
-        );
         assert!(out.bars_dirty);
-        assert!(fx.model.weather.is_none(), "stale reading cleared");
+        assert!(
+            fx.model.weather.is_some(),
+            "the reading belongs to the service; a client reload never clears it"
+        );
         assert_eq!(fx.model.weather_cfg.location, "Reykjavik");
     }
 
     #[test]
-    fn unchanged_weather_does_not_poll() {
+    fn unchanged_weather_repaints_nothing() {
         let old = cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n[bars]\n");
         let new =
             cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n[daemon]\nenabled = false\n");
         let mut fx = Fixture::new(&old);
         fx.model.weather = Some(snapshot());
         let out = fx.reload(&old, &new);
-        assert!(out.weather_poll.is_none());
         assert!(fx.model.weather.is_some(), "reading kept");
+        assert!(!out.bars_dirty);
         assert!(!out.dirty, "a restart-only key runs no extracted hook");
     }
 

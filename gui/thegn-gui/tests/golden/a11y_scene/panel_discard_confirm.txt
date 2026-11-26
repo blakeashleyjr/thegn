@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Discard changes?" [modal] -- "This cannot be undone. 1 file in /home/demo/code/thegn/merry-stream will lose its changes: gui/web/index.html (untracked: it will be deleted)"
+    button "Cancel" [focused, default] (actionable)
+    button "Discard file" (actionable)

@@ -573,7 +573,7 @@ pub(crate) fn build_workspace_switch_palette(
             }
         }
     }
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     crate::palette::order_by_frecency(items, &usage)
 }
 
@@ -707,7 +707,7 @@ pub(crate) fn build_palette(
 
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
     // We surface up to 10 recently opened files so they appear immediately.
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     for (key, _count, _last) in &usage {
         if let Some(payload) = key.strip_prefix("open-file:") {
             // payload = "{rel_path}:{line_no}"

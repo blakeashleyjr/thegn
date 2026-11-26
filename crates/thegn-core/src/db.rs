@@ -246,7 +246,9 @@ mod db_open_memo;
 /// v118: remote_health (latest + previous sampler reading per remote sandbox)
 /// and remote_events (bounded journal), OpenSpec remote-sandbox-visibility
 /// (THE-2712). Purely additive new tables.
-pub const SCHEMA_VERSION: i64 = 118;
+/// v119: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v120: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+pub const SCHEMA_VERSION: i64 = 120;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1057,9 +1059,44 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Counts this handle in [`live_db_handles`] until it is dropped.
+    _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
+}
+
+/// Number of `Db` handles currently alive in this process.
+static LIVE_DB_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live `Db` handles in this process: every one holds a SQLite connection and
+/// therefore file descriptors on the state database (a main-file descriptor,
+/// and the WAL and shared-memory files while it is in WAL mode). Long-lived
+/// background loops must not hold one across awaits or other work: the idle
+/// descriptor ceiling (`bench-idle`'s `db_fds`) is only deterministic while
+/// this stays small. One relaxed atomic per open and per drop.
+pub fn live_db_handles() -> usize {
+    LIVE_DB_HANDLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one live [`Db`]; dropping it uncounts.
+struct LiveHandle(&'static std::sync::atomic::AtomicUsize);
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::on(&LIVE_DB_HANDLES)
+    }
+
+    fn on(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static BACKGROUND_WORKER_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -1140,6 +1177,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    _live: LiveHandle::new(),
                     _slot: None,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
@@ -1571,6 +1609,17 @@ impl Db {
         }
     }
 
+    /// SQLite's `data_version` for this connection: it differs between two
+    /// reads exactly when ANOTHER connection (another process, or another
+    /// handle in this one) committed in between. Its own commits never move it.
+    /// A cheap change signal for a reader that must notice other writers
+    /// without scanning tables (the daemon's DB-backed view topics).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
         self.conn()
@@ -1636,6 +1685,7 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
             },
             operation,
@@ -1663,6 +1713,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
         }))
     }
@@ -1693,6 +1744,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
         }))
     }
@@ -1853,6 +1905,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                _live: LiveHandle::new(),
                 _slot: None,
             });
         }
@@ -1944,6 +1997,8 @@ impl Db {
                     crate::db_migrate::verify_v116_shape(&conn)?;
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
+                    crate::db_control::verify_v119_schema(&conn)?;
+                    crate::db_control::verify_v120_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -1955,6 +2010,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
             });
         }
@@ -2672,6 +2728,8 @@ impl Db {
         crate::db_migrate::migrate_v116(&conn)?;
         crate::db_migrate::migrate_v117(&conn)?;
         crate::db_migrate::migrate_v118(&conn)?;
+        crate::db_control::migrate_v119(&conn)?;
+        crate::db_control::migrate_v120(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -2727,6 +2785,8 @@ impl Db {
             crate::db_migrate::verify_v116_schema(&conn)?;
             crate::db_migrate::verify_v117_schema(&conn)?;
             crate::db_migrate::verify_v118_schema(&conn)?;
+            crate::db_control::verify_v119_schema(&conn)?;
+            crate::db_control::verify_v120_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
@@ -2789,6 +2849,7 @@ impl Db {
         let db = Db {
             conn,
             schema_mismatch,
+            _live: LiveHandle::new(),
             _slot: None,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path

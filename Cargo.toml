@@ -6,6 +6,10 @@ members = [
   "crates/thegn-sandbox-proto",
   "crates/thegn-job-spec",
   "crates/thegn-lease",
+  "crates/thegn-proto",
+  "crates/thegn-ui-core",
+  "crates/thegn-term",
+  "crates/thegn-client",
   "crates/thegn-core",
   "crates/thegn-svc",
   "crates/thegn-metrics",
@@ -26,12 +30,17 @@ members = [
 # Belt-and-braces: nothing in-tree lives at these paths, but if a contributor
 # drops a scratch checkout at apps/ or vendor/, cargo must not absorb it into
 # this workspace when a command runs from an arbitrary cwd.
-exclude = ["apps", "vendor"]
+exclude = ["apps", "vendor", "gui"]
 
 [patch.crates-io]
 # THE-618: preserve cleanup after PTY hangup without a panic in Drop.
 # Exact 0.23.3 release + destructor-only fix; provenance in vendor/termwiz/PATCH.md.
 termwiz = { path = "vendor/termwiz" }
+# add-native-client 3.1: exact 0.26.0 release with the PTY/event-loop/thread
+# modules behind a default-on `pty` feature, so `thegn-term` (which opts out)
+# builds for wasm32-unknown-unknown. Provenance in vendor/alacritty_terminal/PATCH.md.
+# The gui/ workspace carries the same entry.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [workspace.package]
 version = "0.1.0-alpha.138"
@@ -267,6 +276,10 @@ thegn-svc = { path = "crates/thegn-svc" }
 thegn-metrics = { path = "crates/thegn-metrics" }
 thegn-media = { path = "crates/thegn-media" }
 thegn-sandbox-proto = { path = "crates/thegn-sandbox-proto" }
+thegn-proto = { path = "crates/thegn-proto" }
+thegn-ui-core = { path = "crates/thegn-ui-core" }
+thegn-term = { path = "crates/thegn-term" }
+thegn-client = { path = "crates/thegn-client" }
 thegn-proc = { path = "crates/thegn-proc" }
 # --- dev/bench tooling ---
 criterion = { version = "0.5", features = ["html_reports"] }

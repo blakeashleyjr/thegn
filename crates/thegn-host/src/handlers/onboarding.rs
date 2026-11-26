@@ -205,14 +205,16 @@ pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<String> {
 /// Read startup markers from the already-open handle. A missing DB or a failed
 /// marker read is not treated as first run, matching the broken-DB fallback.
 fn startup_db_state(db: Option<&thegn_core::db::Db>) -> (bool, Option<String>) {
+    // The remembered keymap preset is a client preference (this seat's
+    // choice), so it is read from the client preferences, not the handle.
+    let remembered_preset = crate::client_prefs::keymap_preset();
     let Some(db) = db else {
-        return (false, None);
+        return (false, remembered_preset);
     };
     let first_run = matches!(
         db.get_ui_state("", crate::onboarding::UI_STATE_KEY),
         Ok(None)
     );
-    let remembered_preset = db.get_ui_state("", "keymap_preset").ok().flatten();
     (first_run, remembered_preset)
 }
 
@@ -829,16 +831,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_db_state_reads_the_passed_handle() {
+    fn startup_db_state_reads_the_marker_from_the_handle_and_the_preset_from_prefs() {
+        crate::client_prefs::reset_for_test();
+        crate::handlers::remember_keymap_preset("vim");
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.set_ui_state("", crate::onboarding::UI_STATE_KEY, "1")
             .unwrap();
-        db.set_ui_state("", "keymap_preset", "vim").unwrap();
         assert_eq!(startup_db_state(Some(&db)), (false, Some("vim".into())));
 
         let empty = thegn_core::db::Db::open_memory().unwrap();
-        assert_eq!(startup_db_state(Some(&empty)), (true, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, Some("vim".into())));
+        // No handle: not a first run, but the remembered preset still applies.
+        assert_eq!(startup_db_state(None), (false, Some("vim".into())));
+
+        crate::client_prefs::reset_for_test();
         assert_eq!(startup_db_state(None), (false, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, None));
     }
 
     #[test]

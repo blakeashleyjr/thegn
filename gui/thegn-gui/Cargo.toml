@@ -1,0 +1,70 @@
+[package]
+name = "thegn-gui"
+description = "thegn graphical client: app shell over thegn-gfx (desktop via winit, browser via wasm)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The library is an rlib; web/build.sh asks for a cdylib explicitly
+# (`cargo rustc --crate-type cdylib`) so native builds never link one.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "thegn-gui"
+path = "src/main.rs"
+
+[dependencies]
+thegn-gfx.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+log.workspace = true
+web-time.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+# Root-workspace crates, path-depended (they are not gui workspace members).
+thegn-term = { path = "../../crates/thegn-term" }
+thegn-client = { path = "../../crates/thegn-client" }
+thegn-ui-core = { path = "../../crates/thegn-ui-core" }
+thegn-proto = { path = "../../crates/thegn-proto" }
+
+[features]
+default = []
+a11y = ["dep:accesskit", "dep:accesskit_winit"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.accesskit]
+version = "0.25"
+optional = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.accesskit_winit]
+version = "0.34"
+optional = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+# Paste (Ctrl+Shift+V / Shift+Insert). X11 + the Wayland data-control protocol.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "HtmlElement", "CssStyleDeclaration", "EventTarget", "Event", "KeyboardEvent", "Location", "History", "Storage", "MediaQueryList", "console"] }
+console_error_panic_hook = "0.1"
+
+# Tests only: property tests, and the software renderer (`cpu`) so the app can
+# be rendered to PNG goldens with no GPU. Dev-dependency features never reach a
+# normal or wasm build.
+[dev-dependencies]
+proptest.workspace = true
+pollster.workspace = true
+thegn-gfx = { workspace = true, features = ["cpu"] }
+
+[lints]
+workspace = true

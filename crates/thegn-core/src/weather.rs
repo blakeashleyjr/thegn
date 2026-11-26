@@ -404,6 +404,100 @@ pub fn sky_glyph(sky: Sky, set: &crate::termcaps::GlyphSet) -> &'static str {
     }
 }
 
+// --- the wire form ------------------------------------------------------------
+
+/// The wire form of a reading, as the `weather` view topic publishes it. Field
+/// for field and variant for variant, so a field added to [`WeatherSnapshot`]
+/// is a compile error here rather than a silent omission on the wire.
+pub fn to_reading(snapshot: &WeatherSnapshot) -> crate::view::WeatherReading {
+    use crate::view::{ForecastDayView, SkyView, UnitsView, WeatherReading};
+    let sky = |sky: Sky| match sky {
+        Sky::Unknown => SkyView::Unknown,
+        Sky::Clear => SkyView::Clear,
+        Sky::Partly => SkyView::Partly,
+        Sky::Cloudy => SkyView::Cloudy,
+        Sky::Fog => SkyView::Fog,
+        Sky::Rain => SkyView::Rain,
+        Sky::Snow => SkyView::Snow,
+        Sky::Storm => SkyView::Storm,
+        Sky::Wind => SkyView::Wind,
+    };
+    WeatherReading {
+        provider: snapshot.provider.clone(),
+        place: snapshot.place.clone(),
+        sky: sky(snapshot.sky),
+        description: snapshot.description.clone(),
+        temp: snapshot.temp,
+        feels_like: snapshot.feels_like,
+        hi: snapshot.hi,
+        lo: snapshot.lo,
+        humidity_pct: snapshot.humidity_pct,
+        wind: snapshot.wind,
+        units: match snapshot.units {
+            Units::Metric => UnitsView::Metric,
+            Units::Imperial => UnitsView::Imperial,
+        },
+        fetched_at: snapshot.fetched_at,
+        forecast: snapshot
+            .forecast
+            .iter()
+            .map(|day| ForecastDayView {
+                date: day.date.to_string(),
+                hi: day.hi,
+                lo: day.lo,
+                sky: sky(day.sky),
+            })
+            .collect(),
+    }
+}
+
+/// The inverse of [`to_reading`]. A forecast day whose date does not parse is
+/// dropped (a newer service's format) rather than failing the whole reading;
+/// a sky class this build does not know reads as [`Sky::Unknown`].
+pub fn from_reading(reading: &crate::view::WeatherReading) -> WeatherSnapshot {
+    use crate::view::{SkyView, UnitsView};
+    let sky = |sky: SkyView| match sky {
+        SkyView::Unknown => Sky::Unknown,
+        SkyView::Clear => Sky::Clear,
+        SkyView::Partly => Sky::Partly,
+        SkyView::Cloudy => Sky::Cloudy,
+        SkyView::Fog => Sky::Fog,
+        SkyView::Rain => Sky::Rain,
+        SkyView::Snow => Sky::Snow,
+        SkyView::Storm => Sky::Storm,
+        SkyView::Wind => Sky::Wind,
+    };
+    WeatherSnapshot {
+        provider: reading.provider.clone(),
+        place: reading.place.clone(),
+        sky: sky(reading.sky),
+        description: reading.description.clone(),
+        temp: reading.temp,
+        feels_like: reading.feels_like,
+        hi: reading.hi,
+        lo: reading.lo,
+        humidity_pct: reading.humidity_pct,
+        wind: reading.wind,
+        units: match reading.units {
+            UnitsView::Metric | UnitsView::Unknown => Units::Metric,
+            UnitsView::Imperial => Units::Imperial,
+        },
+        fetched_at: reading.fetched_at,
+        forecast: reading
+            .forecast
+            .iter()
+            .filter_map(|day| {
+                Some(ForecastDay {
+                    date: day.date.parse().ok()?,
+                    hi: day.hi,
+                    lo: day.lo,
+                    sky: sky(day.sky),
+                })
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 #[path = "weather_tests.rs"]
 mod tests;

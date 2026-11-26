@@ -1,0 +1,58 @@
+window "thegn"
+  group "Masthead"
+    button "Open command palette" (actionable)
+    button "Enter TUI mode" (actionable)
+    button "Toggle sidebar" [expanded] (actionable)
+    button "Toggle details panel" [expanded] (actionable)
+  group "Sidebar"
+    tree "Projects, worktrees and sessions"
+      treeitem "Project muse, 2 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 0 live sessions" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session cargo · test-9d0c, Exited" (actionable)
+        treeitem "Worktree feat/agent-session, 1 live session" (actionable)
+          button "New session in worktree feat/agent-session" (actionable)
+          treeitem "Session zsh · shell-0001, Live" (actionable)
+      treeitem "Project thegn, 3 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 1 live session" [selected] (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session btop · top-a1b2, Live" (actionable)
+        treeitem "Worktree tg/merry-stream, 2 live sessions" (actionable)
+          button "New session in worktree tg/merry-stream" (actionable)
+          treeitem "Session claude · agent-2c91, Active" (actionable)
+          treeitem "Session cargo · build-7f3a, Live" (actionable)
+        treeitem "Worktree tg/quiet-river, 1 live session" (actionable)
+          button "New session in worktree tg/quiet-river" (actionable)
+          treeitem "Session tail · logs-55e0, Live" (actionable)
+  tablist "Tabs"
+    tab "shell-0002" [selected] (actionable)
+    button "Close tab shell-0002" (actionable)
+    button "New tab" (actionable)
+  group "Terminal panes"
+    group "Terminal: shell-0002" [focused] (actionable)
+      button "Pane interaction mode: interactive, keys go to the program" (actionable)
+      button "Fit terminal to pane, shell-0002" [disabled]
+      button "Split pane right, shell-0002" (actionable)
+      button "Split pane down, shell-0002" (actionable)
+      button "Close pane, shell-0002" (actionable)
+      log "shell-0002 output" [focused] (35 lines)
+        | alpha needle beta
+        | gamma delta
+        | the needle again
+        | epsilon
+      text "Cursor at row 6, column 1"
+      textfield "Search terminal output" [focused] (actionable) = "needle"
+  group "Details panel"
+    text "Worktree panel"
+    text "WORKTREE"
+    text "main"
+    text "/home/demo/code/thegn/main"
+    text "Loading…"
+  group "Status bar"
+    text "shell-0002  86×36"
+    text "INTERACTIVE"
+  group "Resize handles"
+    splitter "Resize sidebar" (actionable)
+    splitter "Resize details panel" (actionable)
+  group "Application controls"
+    textfield "Search this pane" (actionable) = "needle"

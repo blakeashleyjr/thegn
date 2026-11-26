@@ -53,6 +53,10 @@ All of these are ordinary actions — bind a chord to any of them with
 `[keybinds]` (e.g. `connect-root = "Alt ."`).
 
 - Account / bundle / profile / **identity** / font / theme switchers.
+- **Switch font** (`Alt-f`) — the GUI reports that only one bundled monospace face
+  (DejaVu Sans Mono) is available; its regular, bold and oblique files are
+  styles of that same family, not selectable terminal families. The Display
+  settings tab shows the same status.
 - **Switch identity** — pin a named per-tool identity (git config, git SSH
   key, `gh` config, GnuPG home, agent accounts) at the focused scope; each
   tool it sets overrides that credential for panes launched afterward, and

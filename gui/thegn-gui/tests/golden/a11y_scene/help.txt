@@ -1,0 +1,38 @@
+window "thegn"
+  dialog "Help" [modal]
+    button "Close" (actionable)
+    textfield "Search the help" (actionable) = ""
+    listbox "Help pages"
+      listboxoption "Welcome" (actionable)
+      listboxoption "Keybindings" (actionable)
+      listboxoption "Getting started" (actionable)
+      listboxoption "Projects & worktrees" (actionable)
+      listboxoption "Programs (multi-repo groups)" (actionable)
+      listboxoption "Sidebar" (actionable)
+      listboxoption "Terminal & panes" [focused, selected] (actionable)
+      listboxoption "Copy & select" (actionable)
+      listboxoption "Right panel" (actionable)
+      listboxoption "Drawer & corner pin" (actionable)
+      listboxoption "Masthead & status bar" (actionable)
+      listboxoption "AI account usage" (actionable)
+      listboxoption "Calendar & clocks" (actionable)
+      listboxoption "Command palette" (actionable)
+      listboxoption "System monitor" (actionable)
+      listboxoption "Search" (actionable)
+      listboxoption "Git & diffs" (actionable)
+    group "Terminal & panes"
+      text "Terminal & panes"
+      text "The center is a real terminal multiplexer: each worktree tab holds a tree of PTY panes."
+      text "Tabs"
+      text "Alt-t — new tab on the same worktree; Alt-T — a standalone terminal tab (no worktree)."
+      text "Alt-←/→ — move to the pane on the left / right (see Splits); at the pane edge, with no pane left in that direction, it switches to the previous / next tab. It never focuses the sidebar / panel — that is Ctrl-←/→."
+      text "Falling off the pane edge is the usual way to change tabs, so next-tab and prev-tab carry no chord of their own. Bind them in [keybinds] if you want a direct key."
+      text "Splits"
+      text "Alt-p — smart split (along the pane's longer dimension)"
+      ... 44 more text lines
+    link "sidebar" (actionable)
+    link "panel" (actionable)
+    link "sidebar" (actionable)
+    link "panel" (actionable)
+    link "sidebar" (actionable)
+    link "panel" (actionable)

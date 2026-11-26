@@ -67,3 +67,31 @@ pub(super) async fn ci_logs(
         Err(error) => error.into_response(),
     }
 }
+
+pub(super) async fn ci_rerun(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiRerunReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiRerun, &body.worktree) {
+        return response;
+    }
+    match state.api.ci_rerun(body).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn ci_cancel(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiCancelReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiCancel, &body.worktree) {
+        return response;
+    }
+    match state.api.ci_cancel(body).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}

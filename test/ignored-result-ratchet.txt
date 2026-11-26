@@ -69,7 +69,7 @@ crates/thegn-core/src/config.rs
 crates/thegn-core/src/config_tests_coverage.rs
 crates/thegn-core/src/config_tests.rs
 crates/thegn-core/src/connectivity.rs
-crates/thegn-core/src/control_wire.rs
+crates/thegn-proto/src/control_wire.rs
 crates/thegn-core/src/db_cache.rs
 crates/thegn-core/src/db_calendar.rs
 crates/thegn-core/src/db_iroh.rs
@@ -119,7 +119,7 @@ crates/thegn-core/src/sandbox_tests.rs
 crates/thegn-core/src/semantic.rs
 crates/thegn-core/src/ssh_creds.rs
 crates/thegn-core/src/startup.rs
-crates/thegn-core/src/termcaps.rs
+crates/thegn-proto/src/termcaps.rs
 crates/thegn-core/src/test_support/ratchet.rs
 crates/thegn-core/src/util.rs
 crates/thegn-core/src/worktree.rs
@@ -189,7 +189,6 @@ crates/thegn-host/src/detail/usage_dash.rs
 # registration, each annotated `// best-effort:` in-file.
 crates/thegn-host/src/diff_watch.rs
 crates/thegn-host/src/drawer_state.rs
-crates/thegn-host/src/emulator.rs
 crates/thegn-host/src/env_ui.rs
 crates/thegn-host/src/fff_backend.rs
 crates/thegn-host/src/font.rs
@@ -219,7 +218,6 @@ crates/thegn-host/src/handlers/sidebar_actions.rs
 crates/thegn-host/src/handlers/sidebar_folder.rs
 crates/thegn-host/src/handlers/sidebar_keys.rs
 crates/thegn-host/src/handlers/sidebar_mouse.rs
-crates/thegn-host/src/handlers/sidebar_persist.rs
 # THE-29: the async pane-fork request pulses the compositor waker best-effort;
 # the daemon result remains authoritative and a failed pulse only delays UI
 # refresh.
@@ -266,11 +264,9 @@ crates/thegn-host/src/media_ctl.rs
 crates/thegn-host/src/menu.rs
 crates/thegn-host/src/merge_cleanup.rs
 crates/thegn-host/src/merge_lifecycle.rs
-crates/thegn-host/src/metrics.rs
 crates/thegn-host/src/model_proxy_daemon.rs
 crates/thegn-host/src/monitor_action.rs
 crates/thegn-host/src/monitor.rs
-crates/thegn-host/src/monitor/state.rs
 crates/thegn-host/src/notify.rs
 # THE-35: config reload and legacy command playback are advisory; failures leave
 # the prior snapshot or simply omit the optional sound.
@@ -393,6 +389,7 @@ crates/thegn-host/src/preview_watch.rs
 crates/thegn-host/src/voice.rs
 crates/thegn-host/src/worktree_lifecycle.rs
 crates/thegn-svc/src/voice.rs
+crates/thegn-term/src/emulator.rs
 #
 # DB cache writes (`Db::open().ok()`, put/prune/del of cached rows). The DB is
 # a cache and git/the forge is the source of truth, so a failed write costs a

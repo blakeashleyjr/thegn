@@ -430,29 +430,9 @@ pub(crate) enum RefreshKind {
     /// [`crate::detail::apply_calendar`]. Boxed so a page of events doesn't
     /// bloat every `RefreshKind`.
     CalendarMonth(Box<crate::detail::CalendarPayload>),
-    /// Time to re-gather AI-account usage. Emitted by the ticker on `[usage]
-    /// poll_interval_secs` (and once shortly after launch); inert when `[usage]
-    /// enabled = false`, which is gated at the ticker so a disabled feature
-    /// emits no slot at all.
-    UsagePoll,
-    /// The result of a usage gather (per-account rate-limit windows). Lands in
-    /// the model — feeding the statusbar badge and the panel section — and is
-    /// also delivered into the usage overlay if it happens to be open.
-    Usage(Box<crate::detail::UsagePayload>),
     /// The Info screen's report, built off the loop when it opens (applied iff
     /// that screen is still open).
     Info(Box<crate::detail::info::InfoPayload>),
-    /// Time to consider a weather refresh: read the cache, and fetch if stale.
-    /// Emitted by the ticker on `[weather] refresh_interval_secs` (floored at
-    /// 600) plus a one-shot slot shortly after launch. No slot at all when
-    /// disabled.
-    WeatherPoll,
-    /// A weather reading — from the cache (immediately, at launch) or from a
-    /// successful fetch. Boxed to keep `RefreshKind` small.
-    /// The `String` is the cache key the poll ran for; the loop drops a reading
-    /// whose key no longer matches the live `[weather]` config (a poll in flight
-    /// across a reload, THE-2006).
-    Weather(Box<thegn_core::weather::WeatherSnapshot>, String),
     /// Time to consider a fleet read (the masthead `fleet` burn badge).
     /// Emitted by the ticker at [`FLEET_FIRST_SLOT`] and then every five
     /// minutes, only while `fleet` is placed in a bar AND a provider
@@ -462,11 +442,6 @@ pub(crate) enum RefreshKind {
     /// A priced fleet read (`fleet_read::read`), errors folded into
     /// `view.partial`. Boxed to keep `RefreshKind` small.
     Fleet(Box<crate::fleet_read::FleetSnapshot>),
-    /// The host-wide transcript token rollup. A separate slot from [`Self::Usage`]
-    /// because the scan behind it reads thousands of files: sending them
-    /// together meant the windows waited on the rollup, which is the whole
-    /// feature waiting on a footnote.
-    UsageTokens(Box<crate::detail::TokenRollupView>),
     /// A fresh agent-dispatch roster sample for the monitor's Pipeline board,
     /// read off-loop (the roster is a DB table; `Db` is not `Send`, so the read
     /// happens on its own thread and the result is sent here).
@@ -648,42 +623,10 @@ pub(crate) const DISK_PUMP_FLOOR_SECS: u64 = 15;
 /// floor because a tokei walk costs more than a `du`.
 pub(crate) const LOC_PUMP_FLOOR_SECS: u64 = 60;
 
-/// Ticker slot of the one-shot first usage poll — 4s in. Same reasoning as
-/// [`STARTUP_FETCH_SLOT`]: the statusbar badge should fill promptly rather than
-/// after a whole `[usage] poll_interval_secs`, but a live HTTP request must
-/// never sit on the launch→first-frame path.
-const USAGE_FIRST_SLOT: u64 = 8;
-
-/// Ticker slot of the one-shot first weather poll — 5s in. Same reasoning as
-/// [`USAGE_FIRST_SLOT`], with more at stake: the weather cadence is floored at
-/// ten minutes and defaults to thirty, so without a startup slot the widget
-/// would stay empty for half an hour after launch even though the cache could
-/// have filled it instantly. Deliberately **not** tick 0 — nothing
-/// network-shaped is ever on the launch→first-frame path.
-const WEATHER_FIRST_SLOT: u64 = 10;
-
-/// Ticker slot of the one-shot first fleet poll — 15s in. Later than weather:
-/// the read is a provider API round trip per env (20 s budget each), and
+/// Ticker slot of the one-shot first fleet poll — 15s in. A provider API round
+/// trip per env (20 s budget each) rides it: the read is a provider API round trip per env (20 s budget each), and
 /// nothing about a VM bill is urgent in the first seconds of a session.
 const FLEET_FIRST_SLOT: u64 = 30;
-
-/// Ticker slots between weather polls, or `None` when `[weather]` is inert — in
-/// which case no weather slot is emitted at all, which is the 0%-idle contract
-/// for this feature.
-///
-/// `WeatherConfig::refresh_secs` already floors the interval; the `.max()` here
-/// is the same belt-and-braces as [`spawn_refresh_ticker`]'s calendar slot, so
-/// the one place that loops cannot be made to spin from config.
-// Test-only since the scheduler refactor: production now calls the
-// generation-aware form directly, and this wrapper keeps the existing
-// unfenced regressions meaningful.
-#[cfg(test)]
-fn weather_every_slots(poll_secs: Option<u64>) -> Option<u64> {
-    poll_secs.map(|s| {
-        thegn_core::time_policy::cadence_slots(s, thegn_core::config_weather::MIN_REFRESH_SECS, 500)
-            .get()
-    })
-}
 
 /// Background ticker: emits a `Model` refresh every [`model_refresh_interval`]
 /// and a `Pr` refresh every `[watch] pr_interval_secs`, pulsing the waker so an idle loop
@@ -3378,7 +3321,9 @@ pub(crate) fn build_panel(
 ) -> crate::panel::PanelData {
     use thegn_core::remote::GitLoc;
 
-    let loc = GitLoc::for_worktree(cwd);
+    // Through the caller's handle: `for_worktree` opens a SECOND connection,
+    // which doubled the descriptors every in-flight panel build held.
+    let loc = GitLoc::for_worktree_in(db, cwd);
 
     // Section-gate flags precomputed as plain `Copy` values so the fan-out
     // closures below never capture `&HydrateHints` (keeps them trivially `Send`).
@@ -4547,6 +4492,43 @@ pub(crate) fn spawn_model_hydration(
     });
 }
 
+/// Most background panel prefetches that may hold a state-DB handle at once.
+/// Each holds a connection (a main-file, WAL and shm descriptor) for the whole
+/// of its git reads; with every one of the eight background slots prefetching
+/// on a large roster the descriptor count depended on scheduling (the
+/// `bench-idle` `db_fds` ceiling flaked on it). Prefetch only seeds the switch
+/// cache, so queueing behind three costs warm-up latency, never correctness.
+const PREFETCH_DB_SLOTS: usize = 3;
+
+static PREFETCH_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A held prefetch slot; released on drop.
+struct PrefetchDbSlot;
+
+impl PrefetchDbSlot {
+    /// Wait for a free slot. Runs on a blocking worker, so parking is fine.
+    fn take() -> Self {
+        let (held, free) = &PREFETCH_SLOTS;
+        let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *held >= PREFETCH_DB_SLOTS {
+            held = free
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held += 1;
+        Self
+    }
+}
+
+impl Drop for PrefetchDbSlot {
+    fn drop(&mut self) {
+        let (held, free) = &PREFETCH_SLOTS;
+        *held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        free.notify_one();
+    }
+}
+
 /// Warm a not-yet-focused worktree's panel into the switch cache. Builds only
 /// the path-keyed [`build_panel`] data (no sidebar/tab work, no `git log`
 /// refresh) on a blocking worker, plus that worktree's cached LOC/disk numbers,
@@ -4574,6 +4556,11 @@ pub(crate) fn spawn_panel_prefetch(
         if !cwd.is_dir() {
             return;
         }
+        // The prefetch holds its connection across the git reads `build_panel`
+        // does, so the number of prefetches holding one at once is bounded.
+        // Taken before the shared background slot: a prefetch queued here holds
+        // no background slot, so it cannot starve the other background workers.
+        let _slot = PrefetchDbSlot::take();
         let _db_slot = crate::sched::bg_db_slot();
         let Ok(db) = thegn_core::db::Db::open() else {
             return;
@@ -6294,3 +6281,34 @@ fn across_from_rows(
 #[cfg(test)]
 #[path = "hydrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prefetch_slot_tests {
+    use super::{PREFETCH_DB_SLOTS, PrefetchDbSlot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn at_most_the_configured_number_of_prefetches_hold_a_slot() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _slot = PrefetchDbSlot::take();
+                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                    PEAK.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker finished");
+        }
+        assert!(PEAK.load(Ordering::SeqCst) <= PREFETCH_DB_SLOTS);
+        assert!(PEAK.load(Ordering::SeqCst) >= 1);
+        // Every slot was released: a full set can be taken again at once.
+        let held: Vec<_> = (0..PREFETCH_DB_SLOTS).map(|_| PrefetchDbSlot::take()).collect();
+        assert_eq!(held.len(), PREFETCH_DB_SLOTS);
+    }
+}

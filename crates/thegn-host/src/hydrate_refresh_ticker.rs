@@ -3,7 +3,7 @@
 use super::{
     CONTAINER_DF_EVERY_TICKS, CONTAINER_SLOT_MAX_BYTES, ContainerDemand, ContainerRefresh,
     DAEMON_REFRESH_INTERVAL, FLEET_FIRST_SLOT, ISSUE_REFRESH_INTERVAL, RefreshKind,
-    STARTUP_FETCH_SLOT, STARTUP_MEASURE_SLOT, StatsTick, USAGE_FIRST_SLOT, WEATHER_FIRST_SLOT,
+    STARTUP_FETCH_SLOT, STARTUP_MEASURE_SLOT, StatsTick,
 };
 use crate::hydrate_schedule::ScheduleConfig;
 use std::num::NonZeroU64;
@@ -144,8 +144,6 @@ struct Cadences {
     calendar_reminders: bool,
     disk_every_slots: u64,
     loc_every_slots: Option<u64>,
-    usage_every_slots: Option<u64>,
-    weather_every_slots: Option<u64>,
     fleet_every_slots: Option<u64>,
     pr_every_slots: u64,
 }
@@ -161,8 +159,6 @@ impl Cadences {
             calendar_reminders: schedule.calendar_reminders,
             disk_every_slots: schedule.disk_every_slots,
             loc_every_slots: schedule.loc_every_slots,
-            usage_every_slots: schedule.usage_every_slots,
-            weather_every_slots: schedule.weather_every_slots,
             fleet_every_slots: schedule.fleet_every_slots,
             pr_every_slots: schedule.pr_every_slots,
         }
@@ -250,8 +246,6 @@ fn spawn_worker_inner(
             calendar_reminders,
             disk_every_slots,
             loc_every_slots,
-            usage_every_slots,
-            weather_every_slots,
             fleet_every_slots,
             pr_every_slots,
         } = cadences;
@@ -263,8 +257,6 @@ fn spawn_worker_inner(
         let mut calendar_reminders = calendar_reminders;
         let mut disk_every_slots = disk_every_slots;
         let mut loc_every_slots = loc_every_slots;
-        let mut usage_every_slots = usage_every_slots;
-        let mut weather_every_slots = weather_every_slots;
         let mut fleet_every_slots = fleet_every_slots;
         // The 500ms refresh ticker: it only decides when to *ask* for work, and
         // every consumer is off the render path.
@@ -294,11 +286,6 @@ fn spawn_worker_inner(
         // lateness is irrelevant for a "10 minutes before" alert, and the check
         // is pure, so this is far cheaper than a per-reminder timer.
         let reminder_every = 60u64;
-        // `UsageConfig::effective_poll_secs` already floors this at 60; the
-        // `.max(60)` here is the same belt-and-braces as the calendar slot, so
-        // the one place that loops can't be made to spin from config.
-        let mut usage_every = usage_every_slots;
-        let mut weather_every = weather_every_slots;
         let mut fleet_every = fleet_every_slots;
         let container_every = |demand: ContainerDemand| {
             thegn_core::time_policy::cadence_millis_slots(demand.interval().as_millis(), 500).get()
@@ -317,8 +304,6 @@ fn spawn_worker_inner(
         let mut reminder_after = 0;
         let mut disk_after = 0;
         let mut loc_after = 0;
-        let mut usage_after = 0;
-        let mut weather_after = 0;
         let mut fleet_after = 0;
         let mut active_generation = generation;
         let mut last_container_demand = ContainerDemand::None;
@@ -354,8 +339,6 @@ fn spawn_worker_inner(
                     let calendar_changed = calendar_every_slots != next.calendar_every_slots;
                     let disk_changed = disk_every_slots != next.disk_every_slots;
                     let loc_changed = loc_every_slots != next.loc_every_slots;
-                    let usage_changed = usage_every_slots != next.usage_every_slots;
-                    let weather_changed = weather_every_slots != next.weather_every_slots;
                     let fleet_changed = fleet_every_slots != next.fleet_every_slots;
                     let rearm = |old: u64, new: u64, tick: u64| {
                         (old != new).then_some(tick.saturating_add(new))
@@ -387,10 +370,6 @@ fn spawn_worker_inner(
                         rearm(disk_every_slots, next.disk_every_slots, ticks).unwrap_or(disk_after);
                     loc_after = rearm_opt(loc_every_slots, next.loc_every_slots, ticks)
                         .unwrap_or(loc_after);
-                    usage_after = rearm_opt(usage_every_slots, next.usage_every_slots, ticks)
-                        .unwrap_or(usage_after);
-                    weather_after = rearm_opt(weather_every_slots, next.weather_every_slots, ticks)
-                        .unwrap_or(weather_after);
                     fleet_after = rearm_opt(fleet_every_slots, next.fleet_every_slots, ticks)
                         .unwrap_or(fleet_after);
                     ci_every_slots = next.ci_every_slots;
@@ -403,8 +382,6 @@ fn spawn_worker_inner(
                     calendar_reminders = next.calendar_reminders;
                     disk_every_slots = next.disk_every_slots;
                     loc_every_slots = next.loc_every_slots;
-                    usage_every_slots = next.usage_every_slots;
-                    weather_every_slots = next.weather_every_slots;
                     fleet_every_slots = next.fleet_every_slots;
                     ci_every = ci_every_slots;
                     fetch_every = auto_fetch_every_slots;
@@ -412,8 +389,6 @@ fn spawn_worker_inner(
                     calendar_every = calendar_every_slots;
                     disk_every = disk_every_slots;
                     loc_every = loc_every_slots;
-                    usage_every = usage_every_slots;
-                    weather_every = weather_every_slots;
                     fleet_every = fleet_every_slots;
                     // PR is phase-free (`tick % pr_every`), so a new cadence
                     // simply takes over at its next multiple.
@@ -436,12 +411,6 @@ fn spawn_worker_inner(
                     }
                     if loc_changed {
                         loc_after = loc_every.map(|n| ticks.saturating_add(n)).unwrap_or(0);
-                    }
-                    if usage_changed {
-                        usage_after = usage_every.map(|n| ticks.saturating_add(n)).unwrap_or(0);
-                    }
-                    if weather_changed {
-                        weather_after = weather_every.map(|n| ticks.saturating_add(n)).unwrap_or(0);
                     }
                     if fleet_changed {
                         fleet_after = fleet_every.map(|n| ticks.saturating_add(n)).unwrap_or(0);
@@ -521,31 +490,9 @@ fn spawn_worker_inner(
                 }
                 wake = true;
             }
-            // AI-account usage. The first poll rides `USAGE_FIRST_SLOT` rather
-            // than the cadence so the badge fills within seconds of launch
-            // instead of after the first full interval — but deliberately not
-            // at tick 0, so a network round trip is never on the launch path.
-            if usage_every.is_some_and(|n| {
-                (usage_after == 0 && ticks == USAGE_FIRST_SLOT) || due(ticks, n, usage_after)
-            }) {
-                if send_tick(&tx, active_generation, RefreshKind::UsagePoll).is_err() {
-                    break;
-                }
-                wake = true;
-            }
-            // Weather, on the same shape: a one-shot startup slot so the widget
-            // fills within seconds of launch (from the cache, usually with no
-            // request at all), then the floored cadence. `weather_every` is
-            // `None` while `[weather]` is off, so a disabled feature emits no
-            // slot and costs no idle wake.
-            if weather_every.is_some_and(|n| {
-                (weather_after == 0 && ticks == WEATHER_FIRST_SLOT) || due(ticks, n, weather_after)
-            }) {
-                if send_tick(&tx, active_generation, RefreshKind::WeatherPoll).is_err() {
-                    break;
-                }
-                wake = true;
-            }
+            // Weather and AI-account usage have no slot here: they are service
+            // topics (`view_feed`), refreshed by the service on their own
+            // interval while subscribed.
             // Fleet burn badge, same shape: a one-shot startup slot, then the
             // five-minute cadence. `fleet_every` is `None` unless `fleet` is
             // placed in a bar and a provider env exists, so the common machine
@@ -750,10 +697,13 @@ impl LiveIo {
             .map(|d| thegn_core::time_policy::saturating_i64(d.as_millis()))
             .unwrap_or(0);
         let scopes = crate::daemon::scope_aliases();
-        let status = thegn_core::db::Db::open().and_then(|db| {
+        let status = crate::db_task::shared_connection().and_then(|shared| {
+            let db = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let statuses = scopes
                 .iter()
-                .map(|scope| crate::handlers::status::snapshot(&db, scope, now_ms))
+                .map(|scope| crate::handlers::status::snapshot(&*db, scope, now_ms))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Ok(statuses
                 .into_iter()

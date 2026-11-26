@@ -78,6 +78,7 @@ mod tests {
             native_ids: Mutex::new(HashMap::new()),
             spawning_relaunches: Arc::new(Mutex::new(HashSet::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: crate::daemon::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
             grace_ms: 0,
@@ -85,7 +86,7 @@ mod tests {
             shutdown: tokio_util::sync::CancellationToken::new(),
             config: Arc::new(thegn_core::config::Config::default()),
             profile_root: profile.path().to_path_buf(),
-            endpoint: "/tmp/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         };
         (svc, profile)
     }

@@ -1537,9 +1537,28 @@ pub(super) fn rm(cfg: &Config, target: &str, delete_branch: bool, force: bool) -
 pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
+    delete_branch: bool,
+    force: bool,
+    announce: bool,
+) -> Result<()> {
+    rm_core(cfg, target, delete_branch, force, announce, true)
+}
+
+/// The control API's `worktrees.remove` (delete leg): the same transaction as
+/// `wt rm`, never prompting and never printing. `force` keeps its `wt rm`
+/// meaning for hooks (a failing pre-destroy hook does not block) but is not what
+/// skips the confirmation: the caller has already confirmed.
+pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
+    rm_core(cfg, target, false, force, false, false)
+}
+
+fn rm_core(
+    cfg: &Config,
+    target: &str,
     mut delete_branch: bool,
     force: bool,
     announce: bool,
+    prompt: bool,
 ) -> Result<()> {
     let db = Db::open()?;
     let rows = db.worktrees()?;
@@ -1745,7 +1764,7 @@ pub(super) fn rm_with(
     if root_s == path {
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
-    if !force {
+    if !force && prompt {
         let prompt = format!(
             "remove worktree {path} (branch {branch}{})?",
             if delete_branch {

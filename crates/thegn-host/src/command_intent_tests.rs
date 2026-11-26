@@ -83,6 +83,7 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Serve { .. }, ["serve"]);
     case!(Command::Session { .. }, ["session", "list"]);
     case!(Command::Events { .. }, ["events", "tail"]);
+    case!(Command::Views { .. }, ["views", "tail"]);
     case!(Command::Attach { .. }, ["attach"]);
     case!(Command::Pair { .. }, ["pair", "list"]);
     case!(Command::Daemon { .. }, ["daemon"]);

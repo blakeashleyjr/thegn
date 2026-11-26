@@ -1,0 +1,395 @@
+//! The request/response half of the client, and stream construction.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+use serde::Serialize;
+use thegn_proto::control_wire::FeedFilter;
+use thegn_proto::view::{TopicId, ViewReply};
+
+use crate::backoff::ReconnectPolicy;
+use crate::dto::{
+    AttachKind, DetachBody, InputBody, ResizeBody, SessionInfo, SessionRoster, WorktreeList,
+};
+use crate::error::ClientError;
+use crate::http::{error_for, escape};
+use crate::stream::{LiveStream, StreamTarget};
+use crate::transport::{HttpRequest, Transport};
+use crate::views::ViewStream;
+
+/// Per-request controls for [`Client::call_json_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallOptions {
+    /// Override the platform transport's request timeout.
+    pub timeout: Option<std::time::Duration>,
+    /// Send an `Idempotency-Key` header. Server-side deduplication depends on
+    /// the daemon route supporting idempotency keys.
+    pub idempotency_key: Option<String>,
+}
+
+/// POST routes whose capability needs only the `read` scope: they carry a body
+/// but change nothing that matters (a minted WebSocket ticket is single-use and
+/// a retry just mints another), so a timeout on one is a plain timeout. Pinned
+/// against the daemon's route table and scope policy by
+/// `tests/mutating_classification.rs`.
+const READ_ONLY_POSTS: &[&str] = &[
+    "/v1/search/query",
+    "/v1/automations/test",
+    "/v1/preview/fetch",
+    "/v1/auth/ws-ticket",
+];
+
+/// Whether `method` + `path` is a request that may change daemon state, so a
+/// timeout leaves its outcome unknown ([`ClientError::OutcomeUnknown`]).
+pub fn is_mutating_request(method: &str, path: &str) -> bool {
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        return false;
+    }
+    let route = path.split('?').next().unwrap_or(path);
+    if READ_ONLY_POSTS.contains(&route) {
+        return false;
+    }
+    let segments: Vec<_> = route.split('/').collect();
+    !(segments.len() == 5
+        && segments[1] == "v1"
+        && segments[2] == "sessions"
+        && segments[4] == "wait")
+}
+
+/// Where the daemon listens and how to authenticate to it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// The local daemon's unix socket; the daemon authenticates the peer's
+    /// uid, so no token is sent.
+    Unix(PathBuf),
+    /// A `thegn serve` listener (`host:port`); every request carries the
+    /// bearer token.
+    Tcp { addr: String, token: String },
+    /// A `thegn serve` listener named by a web origin (`http://host:port` or
+    /// `https://host[:port]`, normalised by [`Endpoint::web`]) — the browser
+    /// transport's endpoint. HTTP requests carry the bearer token; WebSockets
+    /// authenticate with a fresh single-use ticket minted per connect (a
+    /// browser cannot set headers on a WebSocket). An empty `token` sends no
+    /// credential (only `POST /v1/pair` and `/health` accept that). Native
+    /// builds accept an `http://` origin as plain TCP.
+    Web { origin: String, token: String },
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unix(path) => f.debug_tuple("Unix").field(path).finish(),
+            Self::Tcp { addr, .. } => f
+                .debug_struct("Tcp")
+                .field("addr", addr)
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::Web { origin, .. } => f
+                .debug_struct("Web")
+                .field("origin", origin)
+                .field("token", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+/// A control-plane client. Cheap to clone; clones share the transport.
+#[derive(Clone)]
+pub struct Client {
+    transport: Arc<dyn Transport>,
+    policy: ReconnectPolicy,
+    client_prefix: String,
+    next_client: Arc<AtomicU64>,
+}
+
+impl Client {
+    /// A client over `transport`.
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            transport,
+            policy: ReconnectPolicy::default(),
+            client_prefix: crate::platform::client_id_prefix(),
+            next_client: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// A client over the platform's default transport for `endpoint`.
+    pub fn connect(endpoint: Endpoint) -> Result<Self, ClientError> {
+        Ok(Self::new(crate::platform::default_transport(endpoint)?))
+    }
+
+    /// [`Self::connect`] with the caller's [`crate::TransportOptions`].
+    pub fn connect_with(
+        endpoint: Endpoint,
+        options: crate::TransportOptions,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::new(crate::platform::default_transport_with(
+            endpoint, options,
+        )?))
+    }
+
+    /// Replace the reconnect policy for streams opened from now on.
+    pub fn with_reconnect(mut self, policy: ReconnectPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn reconnect_policy(&self) -> ReconnectPolicy {
+        self.policy
+    }
+
+    /// A fresh attach client id, unique within this process.
+    fn client_id(&self) -> String {
+        let n = self.next_client.fetch_add(1, Ordering::Relaxed);
+        format!("{}-{n}", self.client_prefix)
+    }
+
+    /// Create a key for one logical mutation. Keep the key with the request
+    /// if the same operation is replayed.
+    pub fn new_idempotency_key() -> Result<String, ClientError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| {
+            ClientError::InvalidRequestOption("could not generate an idempotency key")
+        })?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    async fn call<B: Serialize>(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<&B>,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.call_with(method, path, body, CallOptions::default())
+            .await
+    }
+
+    async fn call_with<B: Serialize>(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<&B>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, ClientError> {
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| ClientError::InvalidResponse(format!("request body: {e}")))?;
+        let capability = path.clone();
+        let mutating = is_mutating_request(method, &path);
+        let resp = self
+            .transport
+            .request(HttpRequest {
+                method,
+                path,
+                body,
+                timeout: options.timeout,
+                idempotency_key: options.idempotency_key,
+            })
+            .await
+            .map_err(|error| match error {
+                ClientError::RequestTimeout { .. } if mutating => {
+                    ClientError::OutcomeUnknown { capability }
+                }
+                other => other,
+            })?;
+        if (200..300).contains(&resp.status) {
+            Ok(resp.body)
+        } else {
+            Err(error_for(&resp))
+        }
+    }
+
+    /// `GET /v1/sessions`.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, ClientError> {
+        let body = self.call::<()>("GET", "/v1/sessions".into(), None).await?;
+        let roster: SessionRoster = serde_json::from_slice(&body)
+            .map_err(|e| ClientError::InvalidResponse(format!("session roster: {e}")))?;
+        Ok(roster.sessions)
+    }
+
+    /// `POST /v1/sessions/{session}/input` — raw bytes, outside any attach.
+    pub async fn send_input(&self, session: &str, bytes: &[u8]) -> Result<(), ClientError> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        self.call(
+            "POST",
+            format!("/v1/sessions/{}/input", escape(session)),
+            Some(&InputBody { b64: &b64 }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /v1/sessions/{session}/resize`.
+    pub async fn resize(&self, session: &str, rows: u16, cols: u16) -> Result<(), ClientError> {
+        self.call(
+            "POST",
+            format!("/v1/sessions/{}/resize", escape(session)),
+            Some(&ResizeBody { rows, cols }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /v1/sessions/{session}/detach` for `client_id`. A
+    /// [`LiveStream`] detaches itself on [`LiveStream::detach`]; this is for
+    /// clearing a subscription whose connection is gone.
+    pub async fn detach(&self, session: &str, client_id: &str) -> Result<(), ClientError> {
+        self.call(
+            "POST",
+            format!("/v1/sessions/{}/detach", escape(session)),
+            Some(&DetachBody { client_id }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Attach to `session`. Resolves once the daemon has greeted, so a refusal
+    /// or a version mismatch surfaces here; the returned stream yields that
+    /// `Hello` first, then the snapshot and deltas.
+    pub async fn attach(
+        &self,
+        session: &str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+    ) -> Result<LiveStream, ClientError> {
+        let target = StreamTarget::Attach {
+            session: session.to_owned(),
+            client_id: self.client_id(),
+            kind,
+            rows,
+            cols,
+        };
+        LiveStream::open(self.transport.clone(), target, self.policy).await
+    }
+
+    /// One control API call answering JSON: `method` + `path` (with any query
+    /// string already escaped) and an optional JSON body. For routes without a
+    /// typed helper; non-2xx statuses come back as [`ClientError::Http`].
+    pub async fn call_json(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call_json_with(method, path, body, CallOptions::default())
+            .await
+    }
+
+    /// Like [`Self::call_json`], with a per-call timeout and optional
+    /// idempotency key. A timed-out mutating request returns
+    /// [`ClientError::OutcomeUnknown`]: the daemon may have completed it.
+    pub async fn call_json_with(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<&serde_json::Value>,
+        options: CallOptions,
+    ) -> Result<serde_json::Value, ClientError> {
+        if options
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(ClientError::InvalidRequestOption(
+                "idempotency key must contain printable ASCII",
+            ));
+        }
+        let bytes = self.call_with(method, path, body, options).await?;
+        if bytes.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ClientError::InvalidResponse(format!("response body: {e}")))
+    }
+
+    /// `GET /v1/worktrees` — every registered worktree.
+    pub async fn list_worktrees(
+        &self,
+    ) -> Result<Vec<thegn_proto::control_dto::WorktreeInfo>, ClientError> {
+        let body = self.call::<()>("GET", "/v1/worktrees".into(), None).await?;
+        let list: WorktreeList = serde_json::from_slice(&body)
+            .map_err(|e| ClientError::InvalidResponse(format!("worktree list: {e}")))?;
+        Ok(list.worktrees)
+    }
+
+    /// `POST /v1/sessions` — open a fresh session; answers its roster row.
+    pub async fn open_session(
+        &self,
+        spec: &thegn_proto::control_dto::OpenSpec,
+    ) -> Result<SessionInfo, ClientError> {
+        let body = self.call("POST", "/v1/sessions".into(), Some(spec)).await?;
+        serde_json::from_slice(&body)
+            .map_err(|e| ClientError::InvalidResponse(format!("opened session: {e}")))
+    }
+
+    /// `DELETE /v1/sessions/{session}` — kill the session's process.
+    pub async fn kill_session(&self, session: &str) -> Result<(), ClientError> {
+        self.call::<()>("DELETE", format!("/v1/sessions/{}", escape(session)), None)
+            .await
+            .map(drop)
+    }
+
+    /// `GET /v1/git/status?worktree=…` — `{"files":[{"code","path"}…]}`.
+    pub async fn git_status(&self, worktree: &str) -> Result<serde_json::Value, ClientError> {
+        self.call_json(
+            "GET",
+            format!("/v1/git/status?worktree={}", escape(worktree)),
+            None,
+        )
+        .await
+    }
+
+    /// `GET /v1/pr/status` — `{"prs":[…]}`, the cached PR row per worktree.
+    pub async fn pr_status(&self) -> Result<serde_json::Value, ClientError> {
+        self.call_json("GET", "/v1/pr/status".into(), None).await
+    }
+
+    /// `GET /v1/ci/runs?worktree=…&limit=…` — the cached CI run history.
+    pub async fn ci_runs(
+        &self,
+        worktree: &str,
+        limit: usize,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call_json(
+            "GET",
+            format!("/v1/ci/runs?worktree={}&limit={limit}", escape(worktree)),
+            None,
+        )
+        .await
+    }
+
+    /// Follow the observer event feed (`GET /v1/events`). Resolves once
+    /// greeted. After a reconnect the stream yields a fresh `Hello`; events
+    /// in the gap are lost, so a consumer re-lists on every `Hello`.
+    pub async fn subscribe_events(&self, filter: &FeedFilter) -> Result<LiveStream, ClientError> {
+        let target = StreamTarget::Events {
+            filter: filter.clone(),
+        };
+        LiveStream::open(self.transport.clone(), target, self.policy).await
+    }
+
+    /// Follow view topics (`GET /v1/views`). Resolves once greeted and
+    /// subscribed; the stream yields the greeting, then every topic's snapshot
+    /// and changes. An empty `topics` opens the stream with nothing subscribed
+    /// ([`ViewStream::subscribe`] adds topics later). Needs a daemon that
+    /// advertises `views.v1`; an older one refuses the connection.
+    pub async fn subscribe_views(&self, topics: &[TopicId]) -> Result<ViewStream, ClientError> {
+        let target = StreamTarget::Views {
+            topics: topics.to_vec(),
+        };
+        let live = LiveStream::open(self.transport.clone(), target, self.policy).await?;
+        Ok(ViewStream::new(live))
+    }
+
+    /// `GET /v1/views/{topic}` — one topic's current body, without subscribing.
+    pub async fn view(&self, topic: &TopicId) -> Result<ViewReply, ClientError> {
+        let path = format!("/v1/views/{}", escape(&topic.wire()));
+        let body = self.call::<()>("GET", path, None).await?;
+        serde_json::from_slice(&body)
+            .map_err(|e| ClientError::InvalidResponse(format!("view reply: {e}")))
+    }
+}

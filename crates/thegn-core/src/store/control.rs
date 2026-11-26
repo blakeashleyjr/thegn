@@ -60,6 +60,8 @@ pub struct PairingRow {
     pub token_hash: String,
     /// [`crate::control::ScopeSet`] in csv form, e.g. `"read,git"`.
     pub scope: String,
+    /// User-level view topics granted to the token minted from this pairing.
+    pub allow_topics: Vec<String>,
     pub label: String,
     pub parent_id: Option<String>,
     pub created_at: i64,
@@ -77,7 +79,12 @@ pub struct PairingRow {
 /// Sync like every store seam (`thegn-core` carries no tokio); the daemon
 /// and clients call it off their hot paths. `now_ms` is always injected so the
 /// time-dependent queries stay deterministic under test.
-pub trait ControlStore {
+///
+/// It extends [`super::IdempotencyStore`]: the control API keeps its durable
+/// idempotency rows in the same database as its pairings (a key is scoped to a
+/// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
+/// HTTP layer holds is all R1b needs.
+pub trait ControlStore: super::IdempotencyStore {
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;
@@ -128,6 +135,10 @@ pub trait ControlStore {
     // --- pairings ---
     fn put_pairing(&self, row: &PairingRow) -> Result<()>;
     fn pairings(&self) -> Result<Vec<PairingRow>>;
+    /// Parked token lookup by primary key for the pending-approval response.
+    fn pending_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
+    /// Pairing-code lookup by primary key before its atomic single-use redeem.
+    fn pairing_code(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
     /// Live-token lookup by public id for request auth: `kind = "token"`,
     /// approved, unrevoked, unexpired at `now_ms`. The caller compares the
     /// secret hash.

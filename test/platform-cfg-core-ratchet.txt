@@ -1,4 +1,4 @@
-# Files in crates/thegn-core/src (outside termcaps.rs / sandbox*) that carry a
+# Files in crates/thegn-core/src (outside sandbox*) that carry a
 # platform #[cfg]. thegn-core is substrate-agnostic; per-OS behaviour should be
 # data handed in by the host or a platform table. Debt to burn down.
 #
@@ -57,3 +57,9 @@ devcontainer_select.rs
 # production identity code routes platform bytes through util.rs.
 repo.rs
 worktree.rs
+
+# TEST-ONLY cfg(unix) (usage wire): one fixture builds a raw non-UTF-8 home path
+# with std::os::unix::ffi::OsStringExt to prove it crosses the wire lossily
+# instead of being dropped. std has no portable way to construct invalid
+# UTF-8 OsStrings; the production codec (to_string_lossy) is platform-free.
+usage_wire_tests.rs

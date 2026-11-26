@@ -16,6 +16,7 @@ use thegn_core::skills::{
     ExistingFile, GateState, SeedPhase, SkillDocument, SkillRegistry, SkillSource, WriteReason,
     inspect_managed, parse_document, plan_seed, render_document, validate_name,
 };
+use thegn_core::store::WorkspaceStore;
 
 const MAX_PACKAGES_PER_DIR: usize = 1024;
 
@@ -1021,12 +1022,12 @@ pub fn seed_persisted_worktrees(cfg: &Config) {
     let cfg = cfg.clone();
     let _ = thegn_core::thread_name::try_spawn_named("thegn-skillseed", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        if let Ok(db) = thegn_core::db::Db::open() {
-            use thegn_core::store::WorkspaceStore;
-            for worktree in db.worktrees().unwrap_or_default() {
-                if worktree.location.is_empty() {
-                    let _ = seed(&cfg, Path::new(&worktree.worktree), SeedPhase::Startup); // best-effort: startup reconciliation is diagnostic-only
-                }
+        let worktrees = thegn_core::db::Db::open()
+            .and_then(|db| db.worktrees())
+            .unwrap_or_default();
+        for worktree in worktrees {
+            if worktree.location.is_empty() {
+                let _ = seed(&cfg, Path::new(&worktree.worktree), SeedPhase::Startup); // best-effort: startup reconciliation is diagnostic-only
             }
         }
     }); // best-effort: a failed background spawn only skips reconciliation

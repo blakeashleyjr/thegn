@@ -533,9 +533,57 @@ pub(crate) fn control_stage(worktree: &std::path::Path, paths: &[String]) -> any
     Ok(())
 }
 
+/// The index differs from the one the caller looked at, so a commit would
+/// record something other than what they reviewed (an agent staged or
+/// unstaged a path in between).
+#[derive(Debug)]
+pub(crate) struct IndexChanged {
+    pub(crate) expected: String,
+    pub(crate) found: String,
+}
+
+impl std::fmt::Display for IndexChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the staged index changed since it was read (expected tree {}, found {}); review the staged files again",
+            self.expected, self.found
+        )
+    }
+}
+
+impl std::error::Error for IndexChanged {}
+
+/// The tree id of the worktree's staged index (`git write-tree`), or `None`
+/// when git cannot say (an unmerged index, an unreadable location). Writes at
+/// most the tree objects of the index, which `git commit` would write anyway.
+pub(crate) fn index_tree(worktree: &std::path::Path) -> Option<String> {
+    let loc = GitLoc::for_worktree_op(worktree, "git index").ok()?;
+    loc.git_text(&["write-tree"])
+        .ok()
+        .filter(|tree| !tree.is_empty())
+}
+
 /// Resolve the worktree placement before committing through the control API.
-pub(crate) fn control_commit(worktree: &std::path::Path, message: &str) -> anyhow::Result<String> {
+/// With `expected_index_tree`, refuse (with [`IndexChanged`], before anything
+/// is committed) unless the staged index is exactly that tree.
+pub(crate) fn control_commit(
+    worktree: &std::path::Path,
+    message: &str,
+    expected_index_tree: Option<&str>,
+) -> anyhow::Result<String> {
     let loc = GitLoc::for_worktree_op(worktree, "git commit").map_err(anyhow::Error::msg)?;
+    if let Some(expected) = expected_index_tree {
+        let found = loc
+            .git_text(&["write-tree"])
+            .map_err(|error| anyhow::anyhow!("could not read the staged index: {error}"))?;
+        if found != expected {
+            return Err(anyhow::Error::new(IndexChanged {
+                expected: expected.to_owned(),
+                found,
+            }));
+        }
+    }
     CliGit.commit(&loc, message, false, None)?;
     let head = loc
         .git_text(&["rev-parse", "HEAD"])
@@ -1906,6 +1954,42 @@ timeout_secs = 1
         assert!(git_out(&dir, &["diff", "--cached", "--name-only"]).is_empty());
     }
 
+    /// M16 (daemon half): a commit guarded by the index tree the caller read
+    /// lands only on that index; a path staged or unstaged in between refuses
+    /// it before anything is committed.
+    #[test]
+    fn control_commit_guarded_by_the_index_tree_refuses_a_changed_index() {
+        let _state = crate::testenv::IsolatedState::new();
+        thegn_core::db::Db::open().unwrap();
+        let dir = tmp_repo("commit-guard");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git_out(&dir, &["add", "a.txt"]);
+        let seen = index_tree(&dir).expect("a staged index has a tree");
+        assert_eq!(seen, git_out(&dir, &["write-tree"]));
+
+        // An agent stages another file after the caller looked.
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git_out(&dir, &["add", "b.txt"]);
+        let head = git_out(&dir, &["rev-parse", "HEAD"]);
+        let error = control_commit(&dir, "msg", Some(&seen)).unwrap_err();
+        let changed = error
+            .downcast_ref::<IndexChanged>()
+            .expect("a typed refusal");
+        assert_eq!(changed.expected, seen);
+        assert_ne!(changed.found, seen);
+        assert_eq!(
+            git_out(&dir, &["rev-parse", "HEAD"]),
+            head,
+            "nothing was committed"
+        );
+
+        // The caller looks again and commits exactly what they saw.
+        let now = index_tree(&dir).unwrap();
+        let commit = control_commit(&dir, "msg", Some(&now)).unwrap();
+        assert_eq!(commit, git_out(&dir, &["rev-parse", "HEAD"]));
+        assert_ne!(commit, head);
+    }
+
     #[test]
     fn control_commit_refuses_when_the_location_is_unreadable() {
         let dir = tmp_repo("commit-loc-unreadable");
@@ -1914,7 +1998,7 @@ timeout_secs = 1
         let head = git_out(&dir, &["rev-parse", "HEAD"]);
         let state = crate::testenv::IsolatedState::new();
         std::fs::create_dir_all(state.state_home().join("thegn/thegn.db")).unwrap();
-        let result = control_commit(&dir, "msg");
+        let result = control_commit(&dir, "msg", None);
         assert!(
             matches!(result, Err(error) if format!("{error:#}").contains("git commit refused"))
         );
@@ -1947,7 +2031,7 @@ timeout_secs = 1
 
         std::fs::write(remote.join("new.txt"), "remote change\n").unwrap();
         git_out(&remote, &["add", "new.txt"]);
-        let head = control_commit(&host, "msg").unwrap();
+        let head = control_commit(&host, "msg", None).unwrap();
         assert_eq!(head, git_out(&remote, &["rev-parse", "HEAD"]));
         assert_ne!(head, git_out(&host, &["rev-parse", "HEAD"]));
     }

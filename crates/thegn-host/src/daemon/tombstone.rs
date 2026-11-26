@@ -124,6 +124,7 @@ pub(crate) mod tests {
             created_at_ms: 0,
             pid: Some(4242),
             forked_from: None,
+            parent_session: None,
         }
     }
 

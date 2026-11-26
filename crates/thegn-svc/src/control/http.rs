@@ -15,28 +15,38 @@ use axum::{
         ConnectInfo, FromRequestParts, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap as HttpHeaderMap, StatusCode, header, request::Parts},
+    http::{HeaderMap as HttpHeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response, sse},
 };
 use base64::Engine as _;
-use futures_util::{SinkExt as _, StreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use thegn_core::control::{ScopeSet, TokenKind, Verb, required_scope};
+use thegn_core::control::{
+    Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
+};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
+use super::stream_guard::{PairingWatch, ReauthCache, revokes, still_authorised};
+use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
-    AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec, OpenSpec,
-    PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
+    AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec,
+    LaunchOpenReq, OpenSpec, PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
+
+const MAX_ATTACH_INPUT_BYTES: usize = 64 * 1024;
+
+fn attach_input_allowed(bytes: usize) -> bool {
+    bytes <= MAX_ATTACH_INPUT_BYTES
+}
 
 /// Shared state for the control router. One instance per listener, so the
 /// unix-socket listener can carry `local_admin` while the TCP one never does.
@@ -69,7 +79,14 @@ pub struct ControlState {
     pub lead_token_ttl_secs: u64,
 }
 
-/// Test-visible lifecycle counters shared by clones of one control listener.
+/// Per-listener state shared by clones of one control listener: the event
+/// stream lifecycle counters (test-visible) and the listener's [`HostPolicy`].
+///
+/// The Host policy rides here rather than as a `ControlState` field because
+/// `ControlState` is built by struct literal in several external test rigs, so
+/// a new field would break them; `Default` (no policy) keeps every existing
+/// literal valid and means "no Host check", which is what the unix-socket
+/// listener wants.
 #[derive(Clone, Default)]
 pub struct EventStreamMetrics(Arc<EventStreamCounts>);
 
@@ -77,9 +94,24 @@ pub struct EventStreamMetrics(Arc<EventStreamCounts>);
 struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
+    host_policy: Option<HostPolicy>,
 }
 
 impl EventStreamMetrics {
+    /// Counters for a listener that refuses requests whose `Host` is not
+    /// allowed by `policy` (DNS-rebinding defence for the TCP listener).
+    pub fn with_host_policy(policy: HostPolicy) -> Self {
+        Self(Arc::new(EventStreamCounts {
+            host_policy: Some(policy),
+            ..Default::default()
+        }))
+    }
+
+    /// The Host policy this listener enforces, if any.
+    pub fn host_policy(&self) -> Option<&HostPolicy> {
+        self.0.host_policy.as_ref()
+    }
+
     pub fn active(&self) -> usize {
         self.0.active.load(Ordering::Relaxed)
     }
@@ -88,7 +120,10 @@ impl EventStreamMetrics {
         self.0.rejected.load(Ordering::Relaxed)
     }
 
-    fn try_admit(&self) -> Option<EventStreamGuard> {
+    fn try_admit(&self, ctx: &AuthCtx) -> Option<EventStreamGuard> {
+        if ctx.is_local() {
+            return Some(EventStreamGuard(None));
+        }
         let mut active = self.0.active.load(Ordering::Relaxed);
         loop {
             if active >= EVENT_STREAM_CONNECTION_CAP {
@@ -101,7 +136,7 @@ impl EventStreamMetrics {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(EventStreamGuard(self.clone())),
+                Ok(_) => return Some(EventStreamGuard(Some(self.clone()))),
                 Err(observed) => active = observed,
             }
         }
@@ -112,11 +147,13 @@ impl EventStreamMetrics {
 // bounding per-connection sockets, tasks, and broadcast receivers on a listener.
 const EVENT_STREAM_CONNECTION_CAP: usize = 128;
 
-struct EventStreamGuard(EventStreamMetrics);
+struct EventStreamGuard(Option<EventStreamMetrics>);
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        self.0.0.active.fetch_sub(1, Ordering::AcqRel);
+        if let Some(metrics) = &self.0 {
+            metrics.0.active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -125,9 +162,9 @@ impl Drop for EventStreamGuard {
 /// unknown (and therefore fails closed to token auth), not as an extractor
 /// rejection.
 pub(super) struct RequestAuth {
-    headers: HttpHeaderMap,
+    pub(super) headers: HttpHeaderMap,
     pub(super) peer: Option<PeerIdentity>,
-    admitted_capability: Option<String>,
+    pub(super) admitted_capability: Option<String>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -183,7 +220,65 @@ pub fn router(state: ControlState) -> Router {
         Some(layer) => router.layer(layer),
         None => router,
     };
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::idempotency_http::middleware,
+    ));
+    // Outermost, so a rebound Host is refused before CORS or any handler runs.
+    let router = match state.event_streams.host_policy().cloned() {
+        Some(policy) => router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let policy = policy.clone();
+                async move {
+                    let host = req
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .or_else(|| req.uri().authority().map(|a| a.to_string()));
+                    if policy.allows(host.as_deref()) {
+                        next.run(req).await
+                    } else {
+                        error_json(
+                            StatusCode::MISDIRECTED_REQUEST,
+                            ControlErrorCode::BadRequest,
+                            "this host name is not served by this daemon",
+                        )
+                    }
+                }
+            },
+        )),
+        None => router,
+    };
     router.with_state(state)
+}
+
+/// Apply the required TCP Host policy after all HTTP and gRPC routes have been
+/// merged. Keeping this as an explicit outer wrapper prevents newly merged
+/// services from escaping the rebinding check.
+pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let policy = policy.clone();
+            async move {
+                let host = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .or_else(|| req.uri().authority().map(|a| a.to_string()));
+                if policy.allows(host.as_deref()) {
+                    next.run(req).await
+                } else {
+                    error_json(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        ControlErrorCode::BadRequest,
+                        "this host name is not served by this daemon",
+                    )
+                }
+            }
+        },
+    ))
 }
 
 /// Build the CORS layer for a `cors_origins` allowlist, or `None` when it is
@@ -206,19 +301,62 @@ fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(allowed))
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+            // `Idempotency-Key` is sent by the client library on a mutation that
+            // asks for one (R8 A); without it a browser's preflight refuses the
+            // call. `Retry-After` must be exposed or a browser cannot read the
+            // 429/503 hint the error envelope also carries.
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("idempotency-key"),
+            ])
+            .expose_headers([header::RETRY_AFTER]),
     )
 }
 
-fn error_json(status: StatusCode, code: ControlErrorCode, message: &str) -> Response {
-    (
+pub(super) fn error_json(status: StatusCode, code: ControlErrorCode, message: &str) -> Response {
+    let retryable = matches!(
+        code,
+        ControlErrorCode::InProgress | ControlErrorCode::RateLimited
+    );
+    let retry_after_ms = retryable.then_some(1_000);
+    error_json_with_retry(status, code, message, retryable, retry_after_ms)
+}
+
+pub(super) fn error_json_with_retry(
+    status: StatusCode,
+    code: ControlErrorCode,
+    message: &str,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+) -> Response {
+    let mut response = (
         status,
         axum::Json(super::ErrorBody {
             error: message.to_string(),
             code,
+            retryable,
+            retry_after_ms,
         }),
     )
-        .into_response()
+        .into_response();
+    if let Some(delay) = retry_after_ms {
+        let seconds = delay.saturating_add(999) / 1000;
+        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
+fn rate_limited_response(message: &str) -> Response {
+    error_json_with_retry(
+        StatusCode::TOO_MANY_REQUESTS,
+        ControlErrorCode::RateLimited,
+        message,
+        true,
+        Some(1_000),
+    )
 }
 
 /// Maximum bytes read back from an in-process dispatch response body — the same
@@ -260,6 +398,8 @@ pub async fn dispatch_local(
             serde_json::to_value(super::ErrorBody {
                 error: "could not build request".into(),
                 code: ControlErrorCode::BadRequest,
+                retryable: false,
+                retry_after_ms: None,
             })
             .expect("ErrorBody serialization is infallible"),
         );
@@ -280,6 +420,8 @@ pub async fn dispatch_local(
                 serde_json::to_value(super::ErrorBody {
                     error: "dispatch failed".into(),
                     code: ControlErrorCode::Internal,
+                    retryable: false,
+                    retry_after_ms: None,
                 })
                 .expect("ErrorBody serialization is infallible"),
             );
@@ -304,9 +446,25 @@ impl IntoResponse for ControlError {
             ControlError::ResourceExhausted(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ControlError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Unimplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            ControlError::ActionRouteRefused { .. } => StatusCode::NOT_IMPLEMENTED,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        error_json(status, self.code(), &self.to_string())
+        let message = self.to_string();
+        if matches!(&self, ControlError::Unavailable(_))
+            && message.contains(super::SEARCH_BUSY_MESSAGE)
+        {
+            return rate_limited_response(&message);
+        }
+        if matches!(&self, ControlError::Internal(_))
+            && message.to_ascii_lowercase().contains("nothing to commit")
+        {
+            return error_json(
+                StatusCode::PRECONDITION_FAILED,
+                ControlErrorCode::FailedPrecondition,
+                &format!("failed precondition: {message}"),
+            );
+        }
+        error_json(status, self.code(), &message)
     }
 }
 
@@ -355,9 +513,9 @@ pub(super) fn authed_target(
 /// [`authed_target`] for the verbs whose Lead confinement depends on the
 /// request body (`sessions.open`, `dispatches.put`): the handler describes the
 /// parsed body as a [`RequestShape`]. Every authenticated route reaches the
-/// Lead check through here, so a Lead-confined caller ([`AuthCtx::lead_confined`])
-/// is held to [`thegn_core::lead_confine::check`] on every verb; any other
-/// caller is untouched.
+/// Lead check through [`authed_with`], so a Lead-confined caller
+/// ([`AuthCtx::lead_confined`]) is held to [`thegn_core::lead_confine::check`]
+/// on every verb; any other caller is untouched.
 #[allow(clippy::result_large_err)]
 pub(super) fn authed_shaped(
     state: &ControlState,
@@ -366,12 +524,170 @@ pub(super) fn authed_shaped(
     target: &str,
     shape: &RequestShape<'_>,
 ) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[required_scope(verb)],
+        target,
+        false,
+        shape,
+    )
+}
+
+/// [`authed_target`] for a WebSocket upgrade: additionally accepts a
+/// single-use ticket (`auth.ws_ticket`) offered in `Sec-WebSocket-Protocol`
+/// when no bearer header is present — the only credential a browser can attach
+/// to a WebSocket. Never reads the URL: a token or ticket in a query string is
+/// not a credential.
+#[allow(clippy::result_large_err)]
+pub(super) fn authed_ws(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    target: &str,
+) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[required_scope(verb)],
+        target,
+        true,
+        &RequestShape::Opaque,
+    )
+}
+
+/// [`authed_ws`] with the scope decided by the caller — only for a verb whose
+/// requirement depends on the request, which today is attach
+/// ([`required_attach_scope`]). Everything else goes through the verb table.
+#[allow(clippy::result_large_err)]
+fn authed_ws_needing(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    need: Scope,
+    target: &str,
+) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[need],
+        target,
+        true,
+        &RequestShape::Opaque,
+    )
+}
+
+/// Refuse a WebSocket upgrade whose `Origin` is a browser page this listener
+/// does not trust (cross-site WebSocket hijacking). Runs before the ticket is
+/// redeemed, so a refused page does not even learn whether its ticket was good.
+#[allow(clippy::result_large_err)]
+fn check_ws_origin(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    target: &str,
+) -> Result<(), Response> {
+    let get = |name: header::HeaderName| headers.headers.get(name).and_then(|v| v.to_str().ok());
+    if origin_allowed(
+        get(header::ORIGIN),
+        get(header::HOST),
+        &state.cors_origins,
+        state.event_streams.host_policy(),
+    ) {
+        return Ok(());
+    }
+    audit_anon(verb, target, AuditOutcome::Unauthorized);
+    Err(error_json(
+        StatusCode::FORBIDDEN,
+        ControlErrorCode::BadRequest,
+        "this web origin may not open a control WebSocket",
+    ))
+}
+
+/// Close a stream whose credential has been revoked, expired or un-approved.
+async fn close_revoked(socket: &mut WebSocket) {
+    // best-effort: the peer may already be gone, and the pump returns immediately afterward
+    let _ = super::http_liveness::send(
+        socket,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: "credential revoked".into(),
+        })),
+    )
+    .await;
+}
+
+/// Redeem a WebSocket ticket offered in the subprotocol list. `None` when no
+/// ticket was offered; `Some(Err)` when one was offered and refused (unknown,
+/// already used, expired, or its minting token has since been revoked). The
+/// ticket is consumed by this call whatever happens next.
+fn ws_ticket_auth(state: &ControlState, headers: &HeaderMap) -> Option<Result<AuthCtx, ()>> {
+    let offered = headers
+        .headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    let ticket = super::ws_ticket::ticket_from_subprotocols(offered)?;
+    let now = now_ms();
+    let Some(grant) = state
+        .api
+        .ws_tickets()
+        .and_then(|tickets| tickets.redeem(ticket, now).ok())
+    else {
+        return Some(Err(()));
+    };
+    if grant.token_backed {
+        let store = state.store.lock().expect("control store lock");
+        if !matches!(
+            store.pairing_for_auth(&grant.ctx.pairing_id, now),
+            Ok(Some(_))
+        ) {
+            return Some(Err(()));
+        }
+    }
+    Some(Ok(grant.ctx))
+}
+
+/// Authenticate the caller of `verb` without deciding its scope: the
+/// credential check, and the admitted-capability check, but not the
+/// requirement list. For the one verb whose requirement depends on the request
+/// body and is decided by [`super::action_authz`] — which also audits it.
+#[allow(clippy::result_large_err)]
+pub(super) fn authenticate(
+    state: &ControlState,
+    headers: &RequestAuth,
+    verb: Verb,
+    target: &str,
+    allow_ticket: bool,
+) -> Result<AuthCtx, Response> {
+    let ticket_ctx = if allow_ticket && bearer(headers).is_none() {
+        ws_ticket_auth(state, headers)
+    } else {
+        None
+    };
     let ctx = if auth::implicit_local_admin(
         state.local_admin,
         state.daemon_euid,
         headers.peer.as_ref(),
     ) {
         AuthCtx::local_admin()
+    } else if let Some(ticket) = ticket_ctx {
+        match ticket {
+            // A ticket redeemed on the Lead's dedicated listener is confined
+            // too (only ever tightens; the minting token's own bit is carried).
+            Ok(ctx) => ctx.on_listener(state.lead_listener),
+            Err(()) => {
+                audit_anon(verb, target, AuditOutcome::Unauthorized);
+                return Err(error_json(
+                    StatusCode::UNAUTHORIZED,
+                    ControlErrorCode::Unauthorized,
+                    "invalid, expired or already-used websocket ticket",
+                ));
+            }
+        }
     } else {
         let Some(token) = bearer(headers) else {
             audit_anon(verb, target, AuditOutcome::Unauthorized);
@@ -383,22 +699,29 @@ pub(super) fn authed_shaped(
         };
         let store = state.store.lock().expect("control store lock");
         let now = now_ms();
-        match auth::verify(&*store, &token, now) {
-            Some(ctx) => {
+        match auth::verify_detailed(&*store, &token, now) {
+            Ok(ctx) => {
                 let ctx = ctx.on_listener(state.lead_listener);
                 if ctx.lead_confined && state.lead_token_ttl_secs > 0 {
                     auth::slide_lead_expiry(&*store, &ctx, now, state.lead_token_ttl_secs);
                 }
                 ctx
             }
-            None => {
+            Err(failure) => {
                 drop(store);
                 audit_anon(verb, target, AuditOutcome::Unauthorized);
-                return Err(error_json(
-                    StatusCode::UNAUTHORIZED,
-                    ControlErrorCode::Unauthorized,
-                    "invalid or revoked token",
-                ));
+                return Err(match failure {
+                    auth::AuthFailure::PendingApproval => error_json(
+                        StatusCode::UNAUTHORIZED,
+                        ControlErrorCode::PendingApproval,
+                        "this token is awaiting operator approval",
+                    ),
+                    auth::AuthFailure::Invalid => error_json(
+                        StatusCode::UNAUTHORIZED,
+                        ControlErrorCode::Unauthorized,
+                        "invalid or revoked token",
+                    ),
+                });
             }
         }
     };
@@ -412,9 +735,25 @@ pub(super) fn authed_shaped(
             "admitted capability does not match the routed method",
         ));
     }
-    if let Err(e) = ctx.require(required_scope(verb)) {
-        audit(&ctx, verb, target, AuditOutcome::NoScope);
-        return Err(e.into_response());
+    Ok(ctx)
+}
+
+#[allow(clippy::result_large_err)]
+fn authed_with(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    needs: &[Scope],
+    target: &str,
+    allow_ticket: bool,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
+    let ctx = authenticate(state, headers, verb, target, allow_ticket)?;
+    for need in needs {
+        if let Err(error) = ctx.require(*need) {
+            audit(&ctx, verb, target, AuditOutcome::NoScope);
+            return Err(error.into_response());
+        }
     }
     if matches!(verb, Verb::MergeAdd | Verb::MergeDrain)
         && !thegn_core::control::route_to_host_token_allows_worktree(ctx.scopes, &ctx.label, target)
@@ -426,16 +765,7 @@ pub(super) fn authed_shaped(
             "route-to-host token is not authorized for this worktree",
         ));
     }
-    if ctx.lead_confined
-        && let Err(refusal) = thegn_core::lead_confine::check(verb, shape)
-    {
-        audit(&ctx, verb, target, AuditOutcome::LeadConfined);
-        return Err(error_json(
-            StatusCode::FORBIDDEN,
-            ControlErrorCode::NoScope,
-            &refusal.to_string(),
-        ));
-    }
+    lead_gate(&ctx, verb, target, shape)?;
     // A mutating call that authorized: record its attribution. (The action's
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
@@ -443,6 +773,32 @@ pub(super) fn authed_shaped(
         audit(&ctx, verb, target, AuditOutcome::Ok);
     }
     Ok(ctx)
+}
+
+/// The Lead confinement for one authenticated caller: a Lead-confined caller
+/// ([`AuthCtx::lead_confined`]) is held to [`thegn_core::lead_confine::check`]
+/// for `verb` and the request `shape`; any other caller passes untouched.
+/// Every route reaches this through [`authed_with`]; the one handler that
+/// authenticates without it (`actions.invoke`, whose scope is decided by
+/// [`super::action_authz`]) calls it directly, so no authenticated verb skips it.
+#[allow(clippy::result_large_err)]
+fn lead_gate(
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<(), Response> {
+    if ctx.lead_confined
+        && let Err(refusal) = thegn_core::lead_confine::check(verb, shape)
+    {
+        audit(ctx, verb, target, AuditOutcome::LeadConfined);
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            &refusal.to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Small adapter helper shared by the split-out CI handlers.
@@ -471,6 +827,24 @@ pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &st
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::Ok);
+}
+
+pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
+    RequestAuth {
+        headers: parts.headers.clone(),
+        peer: parts
+            .extensions
+            .get::<ConnectInfo<IpcConnectInfo>>()
+            .map(|ConnectInfo(info)| info.peer.clone()),
+        admitted_capability: parts
+            .extensions
+            .get::<AdmittedCapability>()
+            .map(|cap| cap.0.clone()),
+    }
+}
+
+pub(super) fn audit_replayed(ctx: &AuthCtx, verb: Verb, target: &str) {
+    audit(ctx, verb, target, AuditOutcome::Replayed);
 }
 
 /// Emit an audit record for a rejected request with no resolvable caller (no
@@ -780,11 +1154,28 @@ pub(super) async fn revoke_pairing(
     }
     let res = {
         let store = state.store.lock().expect("control store lock");
-        store.revoke_pairing(&id, now_ms())
+        let rows = match store.pairings() {
+            Ok(rows) => rows,
+            Err(error) => return ControlError::Internal(error).into_response(),
+        };
+        let mut revoked = vec![id.clone()];
+        if rows
+            .iter()
+            .any(|row| row.pairing_id == id && row.kind == "code")
+        {
+            revoked.extend(
+                rows.iter()
+                    .filter(|row| row.parent_id.as_deref() == Some(id.as_str()))
+                    .map(|row| row.pairing_id.clone()),
+            );
+        }
+        store.revoke_pairing(&id, now_ms()).map(|()| revoked)
     };
     match res {
-        Ok(()) => {
-            publish_pairing_state(&state, &id, PairingState::Revoked);
+        Ok(revoked) => {
+            for pairing_id in revoked {
+                publish_pairing_state(&state, &pairing_id, PairingState::Revoked);
+            }
             axum::Json(json!({ "revoked": id })).into_response()
         }
         Err(e) => ControlError::Internal(e).into_response(),
@@ -812,6 +1203,57 @@ pub(super) async fn approve_pairing(
     }
 }
 
+// ── browser websocket tickets ───────────────────────────────────────────────
+
+/// `POST /v1/auth/ws-ticket` (`auth.ws_ticket`): exchange the presented bearer
+/// credential for a single-use WebSocket ticket carrying the caller's own
+/// identity and scopes. A ticket is never accepted here (`authed`, not
+/// `authed_ws`), so tickets cannot mint tickets. The ticket appears only in
+/// this response body — never in an audit record or log line.
+pub(super) async fn mint_ws_ticket(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match authed(&state, &headers, Verb::WsTicket) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    if !super::ws_ticket::may_mint_ticket(&ctx) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            "websocket tickets require a pairing token",
+        );
+    }
+    // The push inbox dispatches in-process as local admin; a ticket minted
+    // there would launder an inbox grant into an admin WebSocket credential.
+    if headers.admitted_capability.is_some() {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            "websocket tickets cannot be minted through in-process dispatch",
+        );
+    }
+    let Some(tickets) = state.api.ws_tickets() else {
+        return ControlError::Unimplemented("websocket tickets").into_response();
+    };
+    let token_backed = bearer(&headers).is_some()
+        && !auth::implicit_local_admin(state.local_admin, state.daemon_euid, headers.peer.as_ref());
+    let minted = tickets.mint(
+        super::ws_ticket::TicketGrant { ctx, token_backed },
+        now_ms(),
+    );
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({
+            "protocols": super::ws_ticket::subprotocols_for(&minted.ticket),
+            "ticket": minted.ticket,
+            "expires_at": minted.expires_at_ms,
+        })),
+    )
+        .into_response()
+}
+
 // ── identity & listing ──────────────────────────────────────────────────────
 
 pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) -> Response {
@@ -823,6 +1265,79 @@ pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) ->
         }))
         .into_response(),
         Err(r) => r,
+    }
+}
+
+/// `GET /v1/hello` (`hello`): the same greeting a stream sends first, as a
+/// plain JSON reply — `{proto, server, features, scopes}` with `scopes` the
+/// caller's own, listed as `Hello.scopes` is. Read scope.
+pub(super) async fn hello(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    let ctx = match authed(&state, &headers, Verb::Hello) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    axum::Json(hello_body(&state, &ctx)).into_response()
+}
+
+/// `GET /v1/actions`: palette metadata joined with the action-route audit.
+pub(super) async fn actions_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::ActionsList) {
+        return response;
+    }
+    match state.api.list_actions().await {
+        Ok(actions) => axum::Json(actions).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /v1/actions/invoke`: invoke an action only after the one shared
+/// authorise-and-audit step ([`super::action_authz::authorize_invoke`]) — the
+/// same call the in-process handle makes — has checked `write` plus the scope
+/// of the capability the action routes to and recorded who invoked what
+/// against which worktree.
+pub(super) async fn actions_invoke(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: super::ActionInvokeReq = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(error) => return bad_request(&format!("invalid ActionInvokeReq: {error}")),
+    };
+    let ctx = match authenticate(&state, &headers, Verb::ActionsInvoke, &req.id, false) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    // The push inbox dispatches in-process as local admin, and the inbox admits
+    // `actions.invoke` at Write scope only: letting that through would judge the
+    // target action (Git, Admin) against admin authority and defeat the inbox's
+    // unconditional admin deny. The in-process path never invokes actions.
+    if headers.admitted_capability.is_some() {
+        audit(&ctx, Verb::ActionsInvoke, &req.id, AuditOutcome::NoScope);
+        return error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            "actions cannot be invoked through in-process dispatch",
+        );
+    }
+    // Authenticate -> Lead confinement -> the action's effective scope. The
+    // verb is Refuse for a Lead, so a Lead never reaches the target action.
+    if let Err(response) = lead_gate(&ctx, Verb::ActionsInvoke, &req.id, &RequestShape::Opaque) {
+        return response;
+    }
+    if let Err(error) =
+        super::action_authz::authorize_invoke(&ctx, &req, &mut |verb, target, outcome| {
+            audit(&ctx, verb, target, outcome);
+        })
+    {
+        return error.into_response();
+    }
+    match state.api.invoke_action(req).await {
+        Ok(result) => axum::Json(result).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -886,6 +1401,33 @@ pub(super) async fn list_skills(State(state): State<ControlState>, headers: Head
     }
 }
 
+pub(super) async fn launch_catalog(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::LaunchCatalog) {
+        return response;
+    }
+    match state.api.launch_catalog().await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn launch_open(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<LaunchOpenReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::LaunchOpen, &body.worktree) {
+        return response;
+    }
+    match state.api.launch_open(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 pub(super) async fn leases(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::LeaseStatus) {
         return r;
@@ -928,6 +1470,29 @@ pub(super) async fn open_session(
         Err(r) => return r,
     };
     let opened = if ctx.lead_confined {
+        // `lead_open_shape` predates the daemon-resolved `program` and the
+        // `parent_session` lineage hint, so the transport refuses both for a
+        // Lead here, on top of the shape check above: the Lead opens a
+        // configured agent by name and nothing else.
+        for (field, set) in [
+            ("program", body.program.is_some()),
+            ("parent_session", body.parent_session.is_some()),
+        ] {
+            if set {
+                let refusal = thegn_core::lead_confine::ConfineRefusal::Field(field);
+                audit(
+                    &ctx,
+                    Verb::OpenSession,
+                    body.worktree.as_deref().unwrap_or_default(),
+                    AuditOutcome::LeadConfined,
+                );
+                return error_json(
+                    StatusCode::FORBIDDEN,
+                    ControlErrorCode::NoScope,
+                    &refusal.to_string(),
+                );
+            }
+        }
         // The shape passed; the daemon still proves the worktree is
         // registered and the launch sandboxed (and audits a refusal).
         let caller = super::LeadCaller {
@@ -1201,10 +1766,16 @@ pub(super) async fn detach(
     Path(s): Path<String>,
     body: axum::Json<DetachBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::Detach, &s) {
-        return r;
-    }
-    match state.api.detach(&body.client_id, &s).await {
+    let ctx = match authed_target(&state, &headers, Verb::Detach, &s) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    // Only this caller's own subscription: a client id is not a capability.
+    match state
+        .api
+        .detach_as(&ctx.principal(), &body.client_id, &s)
+        .await
+    {
         Ok(()) => axum::Json(json!({ "detached": true })).into_response(),
         Err(e) => e.into_response(),
     }
@@ -1374,6 +1945,298 @@ pub(super) async fn set_worktree_sandbox_profile(
     }
     match state.api.set_worktree_sandbox_profile(body.0).await {
         Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+// ── rows behind the TUI's own actions (native-client lane K) ─────────────────
+//
+// Each handler authorises through `authed_target` (so a mutating call is
+// audited with its worktree, repo or notification as the target) and then calls
+// the one `ControlApi` method; bodies are bounded by axum's default JSON limit.
+
+/// `git.sync` (git scope): push, pull or fetch a worktree's current branch.
+pub(super) async fn git_sync(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::GitSyncReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitSync, &body.0.worktree) {
+        return r;
+    }
+    match state.api.git_sync(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `git.diff` (read scope): a worktree's changed files, or one file's hunks.
+pub(super) async fn git_diff(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<super::GitDiffQuery>,
+) -> Response {
+    if let Err(r) = authed(&state, &headers, Verb::GitDiff) {
+        return r;
+    }
+    match state.api.git_diff(q).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `git.unstage` (Git scope): remove selected paths or the whole index.
+pub(super) async fn git_unstage(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::GitUnstageReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitUnstage, &body.worktree) {
+        return r;
+    }
+    match state.api.git_unstage(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `git.discard` (Git scope): recheck every reviewed file before discarding.
+pub(super) async fn git_discard(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::GitDiscardReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitDiscard, &body.worktree) {
+        return r;
+    }
+    match state.api.git_discard(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `search.query` (read scope): bounded worktree text search.
+pub(super) async fn search_query(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::SearchQueryReq>,
+) -> Response {
+    if body.all_worktrees && body.worktree.is_some() {
+        return ControlError::InvalidArgument(
+            "worktree and all_worktrees are mutually exclusive".into(),
+        )
+        .into_response();
+    }
+    let auth = if let Some(worktree) = body.worktree.as_deref() {
+        authed_target(&state, &headers, Verb::SearchQuery, worktree)
+    } else {
+        authed(&state, &headers, Verb::SearchQuery)
+    };
+    if let Err(r) = auth {
+        return r;
+    }
+    match state.api.search_query(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `search.replace` (git scope): preview without `plan_id`, guarded apply with it.
+pub(super) async fn search_replace(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::SearchReplaceReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SearchReplace, &body.worktree) {
+        return r;
+    }
+    match state.api.search_replace(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `git.stage_lines` (Git scope): apply selected reviewed lines to the index.
+pub(super) async fn git_stage_lines(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::GitStageLinesReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitStageLines, &body.worktree) {
+        return r;
+    }
+    match state.api.git_stage_lines(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `bindings.list` (read scope).
+pub(super) async fn bindings_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<super::BindingsQuery>,
+) -> Response {
+    if let Err(r) = authed(&state, &headers, Verb::BindingsList) {
+        return r;
+    }
+    match state.api.bindings_list(q).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `bindings.set` (write scope).
+pub(super) async fn bindings_set(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::BindingSetReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::BindingsSet, &body.0.worktree) {
+        return r;
+    }
+    match state.api.bindings_set(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `workspaces.list` (read scope).
+pub(super) async fn workspaces_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = authed(&state, &headers, Verb::WorkspacesList) {
+        return r;
+    }
+    match state.api.workspaces_list().await {
+        Ok(workspaces) => axum::Json(json!({ "workspaces": workspaces })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `workspaces.add` (write scope).
+pub(super) async fn workspace_add(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::WorkspaceAddReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::WorkspacesAdd, &body.0.path) {
+        return r;
+    }
+    match state.api.workspace_add(body.0).await {
+        Ok(info) => axum::Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `workspaces.remove` (write scope).
+pub(super) async fn workspace_remove(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::WorkspaceRemoveReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::WorkspacesRemove, &body.0.repo) {
+        return r;
+    }
+    match state.api.workspace_remove(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `worktrees.remove` (git scope).
+pub(super) async fn worktree_remove(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::WorktreeRemoveReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::WorktreeRemove, &body.0.worktree) {
+        return r;
+    }
+    match state.api.worktree_remove(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `worktrees.rename` (git scope).
+pub(super) async fn worktree_rename(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::WorktreeRenameReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::WorktreeRename, &body.0.worktree) {
+        return r;
+    }
+    match state.api.worktree_rename(body.0).await {
+        Ok(info) => axum::Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `sidebar.reorder` (write scope).
+pub(super) async fn sidebar_reorder(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::SidebarReorderReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SidebarReorder, body.0.target()) {
+        return r;
+    }
+    match state.api.sidebar_reorder(body.0).await {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `pool.target_adjust` (write scope).
+pub(super) async fn pool_target_adjust(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::PoolTargetReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::PoolTargetAdjust, &body.0.worktree) {
+        return r;
+    }
+    match state.api.pool_target_adjust(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `notify.mark_read` (write scope).
+pub(super) async fn notify_mark_read(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::NotifyMarkReadReq>,
+) -> Response {
+    if let Err(r) = authed_target(
+        &state,
+        &headers,
+        Verb::NotifyMarkRead,
+        &body.0.id.to_string(),
+    ) {
+        return r;
+    }
+    match state.api.notify_mark_read(body.0).await {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `notify.mark_all_read` (write scope).
+pub(super) async fn notify_mark_all_read(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::NotifyMarkAllReadReq>,
+) -> Response {
+    let target = body.0.worktree.clone().unwrap_or_default();
+    if let Err(r) = authed_target(&state, &headers, Verb::NotifyMarkAllRead, &target) {
+        return r;
+    }
+    match state.api.notify_mark_all_read(body.0).await {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -1738,6 +2601,10 @@ pub(super) async fn git_stage(
 pub struct CommitBody {
     worktree: String,
     message: String,
+    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
+    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
+    #[serde(default)]
+    expected_index_tree: Option<String>,
 }
 
 pub(super) async fn git_commit(
@@ -1748,7 +2615,15 @@ pub(super) async fn git_commit(
     if let Err(r) = authed_target(&state, &headers, Verb::GitCommit, &body.worktree) {
         return r;
     }
-    match state.api.git_commit(&body.worktree, &body.message).await {
+    match state
+        .api
+        .git_commit_guarded(
+            &body.worktree,
+            &body.message,
+            body.expected_index_tree.as_deref(),
+        )
+        .await
+    {
         Ok(commit) => axum::Json(json!({ "commit": commit })).into_response(),
         Err(e) => e.into_response(),
     }
@@ -1875,6 +2750,26 @@ pub(super) async fn pr_status(State(state): State<ControlState>, headers: Header
     }
     match state.api.pr_status().await {
         Ok(rows) => axum::Json(json!({ "prs": rows })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PrQueueQuery {
+    repo: String,
+}
+
+pub(super) async fn pr_queue_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<PrQueueQuery>,
+) -> Response {
+    if let Err(r) = authed(&state, &headers, Verb::PrQueueList) {
+        return r;
+    }
+    match state.api.pr_queue_list(&query.repo).await {
+        Ok(reply) => axum::Json(reply).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -2018,6 +2913,11 @@ pub(super) async fn shutdown(State(state): State<ControlState>, headers: HeaderM
 // ── streams ─────────────────────────────────────────────────────────────────
 
 fn hello_frame(state: &ControlState, ctx: &AuthCtx) -> EventFrame {
+    EventFrame::Hello(hello_body(state, ctx))
+}
+
+/// The greeting every stream opens with and `GET /v1/hello` returns.
+fn hello_body(state: &ControlState, ctx: &AuthCtx) -> Hello {
     let mut scopes = Vec::new();
     for s in [
         thegn_core::control::Scope::Read,
@@ -2031,11 +2931,278 @@ fn hello_frame(state: &ControlState, ctx: &AuthCtx) -> EventFrame {
             scopes.push(s);
         }
     }
-    EventFrame::Hello(Hello {
+    let mut features = control_features(&*state.api);
+    features.retain(|feature| feature != thegn_core::control_wire::FEATURE_INPUT_ACK_V1);
+    Hello {
         proto: PROTO_VERSION,
+        proto_min: PROTO_VERSION,
+        proto_max: PROTO_VERSION,
         server: state.server_label.clone(),
+        features,
         scopes,
-    })
+    }
+}
+
+pub(super) fn control_features(api: &dyn ControlApi) -> Vec<String> {
+    let mut features = api.features();
+    if !features.iter().any(|feature| feature == "idempotency.v1") {
+        features.push("idempotency.v1".to_owned());
+    }
+    features
+}
+
+// ── view stream ─────────────────────────────────────────────────────────────
+
+/// Close a view socket with a policy-violation reason.
+async fn close_views(socket: &mut WebSocket, reason: impl Into<axum::extract::ws::Utf8Bytes>) {
+    // best-effort: the peer may already be gone, and the pump returns immediately afterward
+    super::http_liveness::send(
+        socket,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: reason.into(),
+        })),
+    )
+    .await;
+}
+
+/// Largest text message a view socket accepts. A subscribe of the topic cap
+/// at the longest topic length fits with room to spare; anything bigger is a
+/// peer trying to make the server parse megabytes of topic names.
+const MAX_VIEW_COMMAND_BYTES: usize = 256 * 1024;
+
+/// Most topics one view command may name. Well above what a client holds
+/// ([`thegn_core::view::MAX_TOPICS_PER_CONNECTION`]) so a full resubscribe
+/// always fits, and far below what a hostile message could carry.
+const MAX_TOPICS_PER_VIEW_COMMAND: usize = 256;
+
+/// How often a view socket is pinged. A peer that has not answered the
+/// previous ping by the next tick is half-open and is closed, so a dead
+/// connection cannot hold its topic tasks until the kernel's keepalive.
+/// `GET /v1/views` — the view stream over WebSocket. The server greets with
+/// `Hello`; the client then sends JSON text messages
+/// (`{"type":"subscribe","topics":[…]}`, `{"type":"unsubscribe",…}`,
+/// `{"type":"refresh",…}`) and receives one binary [`EventFrame`] per
+/// snapshot, delta or gone. Read scope.
+pub(super) async fn views_ws(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(r) = check_ws_origin(&state, &headers, Verb::ViewsSubscribe, "") {
+        return r;
+    }
+    let ctx = match authed_ws(&state, &headers, Verb::ViewsSubscribe, "") {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    ws.max_message_size(MAX_VIEW_COMMAND_BYTES)
+        .protocols([super::ws_ticket::WS_SUBPROTOCOL])
+        .on_upgrade(move |socket| pump_views(socket, state, ctx))
+}
+
+/// The one place a view stream is admitted. Today it shares the event-stream
+/// connection cap; the guard it returns is held for the stream's life, so
+/// per-pairing admission (`AttachAdmission`) for every long-lived remote
+/// stream replaces the body of this function and nothing else.
+fn admit_view_stream(state: &ControlState, ctx: &AuthCtx) -> Option<EventStreamGuard> {
+    state.event_streams.try_admit(ctx)
+}
+
+async fn pump_views(mut socket: WebSocket, state: ControlState, ctx: AuthCtx) {
+    let _stream_slot = match state
+        .api
+        .feed_admission()
+        .map(|admission| admission.admit(&ctx))
+        .transpose()
+    {
+        Ok(slot) => slot,
+        Err(_) => {
+            refuse_ws_rate_limited(&mut socket, "view stream connection limit reached").await;
+            return;
+        }
+    };
+    let Some(_connection) = admit_view_stream(&state, &ctx) else {
+        tracing::warn!(
+            target: "thegn::control::views",
+            pairing_id = %ctx.pairing_id,
+            "view stream rejected at connection cap"
+        );
+        refuse_ws_rate_limited(&mut socket, "view stream connection limit reached").await;
+        return;
+    };
+    let mut subscription = match state.api.subscribe_views().await {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            tracing::warn!(target: "thegn::control::views", %error, "view stream refused");
+            close_views(&mut socket, "view stream unavailable").await;
+            return;
+        }
+    };
+    // Subscribe to the revocation signal before the first frame, then check
+    // once: a token revoked between the upgrade and now must not get a stream.
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    if !still_authorised(&state.store, &ctx, now_ms()) {
+        close_revoked(&mut socket).await;
+        return;
+    }
+    let hello = hello_frame(&state, &ctx);
+    if !super::http_liveness::send(&mut socket, Message::Binary(hello.encode().into())).await {
+        return;
+    }
+    // The ping clock exists only while this stream is open.
+    let mut liveness = super::http_liveness::LivenessClock::new();
+    let heard = liveness.heard_flag();
+    loop {
+        tokio::select! {
+            () = watch.changed() => {
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    return;
+                }
+            }
+            alive = super::http_liveness::liveness_tick(&mut liveness) => {
+                if !alive {
+                    // Drop the half-open socket now; a close-frame write could itself block.
+                    return;
+                }
+                // The authorisation is re-checked on the same clock: the
+                // revocation signal is the fast path, this is the backstop
+                // for a pairing that lapses by expiry without an event.
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    return;
+                }
+                if !super::http_liveness::send(&mut socket, Message::Ping(Default::default())).await {
+                    return;
+                }
+            }
+            incoming = socket.next() => {
+                if incoming.is_some() {
+                    heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                match incoming {
+                Some(Ok(Message::Close(_))) => {
+                    // best-effort: complete the handshake the peer started
+                    super::http_liveness::close(&mut socket).await;
+                    return;
+                }
+                None | Some(Err(_)) => return,
+                Some(Ok(Message::Ping(payload))) => {
+                    if !super::http_liveness::send(&mut socket, Message::Pong(payload)).await {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Text(text))) => {
+                    let command = serde_json::from_str::<thegn_core::view::ViewCommand>(&text);
+                    let Ok(command) = command else {
+                        close_views(&mut socket, "malformed view command").await;
+                        return;
+                    };
+                    let topics = match &command {
+                        thegn_core::view::ViewCommand::Subscribe { topics }
+                        | thegn_core::view::ViewCommand::Unsubscribe { topics }
+                        | thegn_core::view::ViewCommand::Refresh { topics } => topics,
+                    };
+                    if topics.len() > MAX_TOPICS_PER_VIEW_COMMAND {
+                        close_views(&mut socket, "too many topics in one view command").await;
+                        return;
+                    }
+                    match command {
+                        thegn_core::view::ViewCommand::Subscribe { topics } => {
+                            if let Some(topic) = topics.iter().find(|topic| !view_topic_allowed(&state, &ctx, topic)) {
+                                close_views(&mut socket, &format!("forbidden_topic:{}", topic.wire())).await;
+                                return;
+                            }
+                            subscription.control.subscribe(&topics);
+                        }
+                        thegn_core::view::ViewCommand::Unsubscribe { topics } => {
+                            subscription.control.unsubscribe(&topics);
+                        }
+                        thegn_core::view::ViewCommand::Refresh { topics } => {
+                            // A refresh makes the daemon rebuild the topic, so it is held
+                            // to the same grant as reading it.
+                            if let Some(topic) = topics.iter().find(|topic| !view_topic_allowed(&state, &ctx, topic)) {
+                                close_views(&mut socket, &format!("forbidden_topic:{}", topic.wire())).await;
+                                return;
+                            }
+                            subscription.control.refresh(&topics);
+                        }
+                    }
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    close_views(&mut socket, "the view stream takes JSON text commands").await;
+                    return;
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                }
+            },
+            frame = subscription.frames.recv() => match frame {
+                Some(frame) => {
+                    if !super::http_liveness::send(&mut socket, Message::Binary(frame.encode().into())).await {
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+/// The `403 forbidden_topic` envelope for a pairing that may not read a
+/// user-level topic. Shared by `views.get` and the verbs that read the same
+/// data through another route (`notifications.list`, `overview.get`).
+pub(super) fn forbidden_topic_response(topic: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "code": ControlErrorCode::ForbiddenTopic,
+            "error": format!("pairing is not allowed to read topic {topic}"),
+            "topic": topic
+        })),
+    )
+        .into_response()
+}
+
+/// Keep a Lead's token alive while its event stream is open. The token slides
+/// only when it is used ([`auth::slide_lead_expiry`]), and a Lead that only
+/// waits on `/v1/events` makes no other call, so without this the stream's own
+/// re-check would close it at the TTL ("credential revoked") and the
+/// reconnect would fail on the expired token. Call after the credential is
+/// confirmed live; a no-op for anyone but a confined caller with a TTL.
+fn slide_lead_on_recheck(store: &Mutex<dyn ControlStore + Send>, ctx: &AuthCtx, ttl_secs: u64) {
+    if ctx.lead_confined && ttl_secs > 0 {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        auth::slide_lead_expiry(&*store, ctx, now_ms(), ttl_secs);
+    }
+}
+
+/// `GET /v1/views/{topic}` — one topic's current body as JSON. Read scope.
+pub(super) async fn view_get(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(topic): Path<String>,
+) -> Response {
+    let ctx = match authed(&state, &headers, Verb::ViewsGet) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    let topic = thegn_core::view::TopicId::parse(&topic);
+    if !view_topic_allowed(&state, &ctx, &topic) {
+        return forbidden_topic_response(&topic.wire());
+    }
+    match state.api.view_get(&topic).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+fn view_topic_allowed(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    topic: &thegn_core::view::TopicId,
+) -> bool {
+    !state.api.view_topic_user_level(topic) || ctx.allows_user_topic(&topic.wire())
 }
 
 /// The broadcast event feed over WebSocket: one binary message per encoded
@@ -2071,7 +3238,10 @@ pub(super) async fn events_ws(
     Query(q): Query<EventsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed(&state, &headers, Verb::Events) {
+    if let Err(r) = check_ws_origin(&state, &headers, Verb::Events, "") {
+        return r;
+    }
+    let ctx = match authed_ws(&state, &headers, Verb::Events, "") {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2085,11 +3255,25 @@ pub(super) async fn events_ws(
             );
         }
     };
-    ws.on_upgrade(move |socket| pump_events(socket, state, ctx, filter))
+    ws.max_message_size(super::MAX_PASTE_BYTES * 4 / 3 + 1024)
+        .protocols([super::ws_ticket::WS_SUBPROTOCOL])
+        .on_upgrade(move |socket| pump_events(socket, state, ctx, filter))
 }
 
 async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, filter: FeedFilter) {
-    let Some(_connection) = state.event_streams.try_admit() else {
+    let _stream_slot = match state
+        .api
+        .feed_admission()
+        .map(|admission| admission.admit(&ctx))
+        .transpose()
+    {
+        Ok(slot) => slot,
+        Err(_) => {
+            refuse_ws_rate_limited(&mut socket, "event stream connection limit reached").await;
+            return;
+        }
+    };
+    let Some(_connection) = state.event_streams.try_admit(&ctx) else {
         tracing::warn!(
             target: "thegn::control::events",
             pairing_id = %ctx.pairing_id,
@@ -2097,12 +3281,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
             rejected = state.event_streams.rejected(),
             "event stream rejected at connection cap"
         );
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: axum::extract::ws::close_code::POLICY,
-                reason: "event stream connection limit reached".into(),
-            })))
-            .await;
+        refuse_ws_rate_limited(&mut socket, "event stream connection limit reached").await;
         return;
     };
     tracing::info!(
@@ -2116,17 +3295,56 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
-    let hello = hello_frame(&state, &ctx);
-    if socket
-        .send(Message::Binary(hello.encode().into()))
-        .await
-        .is_err()
-    {
+    // A token revoked between the upgrade and now must not get a stream. After
+    // this, the feed itself carries the revocation (see `revokes`), so no
+    // second receiver is needed; the timer covers a revocation no frame
+    // announced.
+    let mut watch = PairingWatch::timer_only(&ctx);
+    if !still_authorised(&state.store, &ctx, now_ms()) {
+        close_revoked(&mut socket).await;
         return;
     }
+    let hello = hello_frame(&state, &ctx);
+    if !super::http_liveness::send(&mut socket, Message::Binary(hello.encode().into())).await {
+        return;
+    }
+    let mut liveness = (!ctx.is_local()).then(super::http_liveness::LivenessClock::new);
+    let heard = liveness
+        .as_ref()
+        .map(super::http_liveness::LivenessClock::heard_flag);
     loop {
         tokio::select! {
-            incoming = socket.next() => match incoming {
+            () = watch.changed() => {
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    return;
+                }
+                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs);
+            }
+            alive = super::http_liveness::next_remote_tick(&mut liveness) => {
+                if alive == Some(false) {
+                    // Drop the half-open socket now; a close-frame write could itself block.
+                    return;
+                }
+                if alive != Some(true) {
+                    continue;
+                }
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    return;
+                }
+                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs);
+                if !super::http_liveness::send(&mut socket, Message::Ping(Default::default())).await {
+                    return;
+                }
+            }
+            incoming = socket.next() => {
+                if incoming.is_some()
+                    && let Some(heard) = &heard
+                {
+                    heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                match incoming {
                 Some(Ok(Message::Close(_))) => {
                     // COMPLETE the handshake before dropping the socket.
                     // tungstenite does not write the Close echo when it reads
@@ -2135,23 +3353,28 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                     // the socket with the echo unsent, so a peer sitting in
                     // `ClosedByUs` sees EOF and reports
                     // `ResetWithoutClosingHandshake` rather than a clean close.
-                    let _ = socket.close().await; // best-effort: the peer already asked to close; a failed echo changes nothing
+                    super::http_liveness::close(&mut socket).await;
                     return;
                 }
                 None | Some(Err(_)) => return,
                 Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+                    if !super::http_liveness::send(&mut socket, Message::Pong(payload)).await {
                         return;
                     }
                 }
                 // This endpoint is strictly read-only. Data frames are
                 // consumed only to keep the peer's receive side drained.
                 Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {}
+                }
             },
             received = rx.recv() => match received {
                 Ok(frame) => {
+                    if revokes(&frame, &ctx) && !still_authorised(&state.store, &ctx, now_ms()) {
+                        close_revoked(&mut socket).await;
+                        return;
+                    }
                     if filter.matches(&frame)
-                        && socket.send(Message::Binary(frame.encode().into())).await.is_err()
+                        && !super::http_liveness::send(&mut socket, Message::Binary(frame.encode().into())).await
                     {
                         return;
                     }
@@ -2159,9 +3382,15 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 // The bounded broadcast drops lagging receivers without
                 // blocking publication to other listeners or consumers.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    // The frame that revoked this credential may be among the
+                    // missed ones.
+                    if !still_authorised(&state.store, &ctx, now_ms()) {
+                        close_revoked(&mut socket).await;
+                        return;
+                    }
                     if filter.signal_lag {
                         let frame = EventFrame::Lagged { missed };
-                        if socket.send(Message::Binary(frame.encode().into())).await.is_err() {
+                        if !super::http_liveness::send(&mut socket, Message::Binary(frame.encode().into())).await {
                             return;
                         }
                     }
@@ -2183,6 +3412,15 @@ pub(super) async fn events_sse(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let slot = match state
+        .api
+        .feed_admission()
+        .map(|admission| admission.admit(&ctx))
+        .transpose()
+    {
+        Ok(slot) => slot,
+        Err(error) => return rate_limited_response(&error.to_string()),
+    };
     let filter = match q.into_filter() {
         Ok(filter) => filter,
         Err(message) => {
@@ -2202,32 +3440,71 @@ pub(super) async fn events_sse(
         )
     });
     let rx = state.api.subscribe();
-    let events = futures_util::stream::unfold((rx, filter), |(mut rx, filter)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(frame) => {
-                    if !filter.matches(&frame) {
-                        continue;
+    let store = state.store.clone();
+    let local_peer = ctx.is_local();
+    let watch = PairingWatch::timer_only(&ctx);
+    let lead_ttl = state.lead_token_ttl_secs;
+    let events = futures_util::stream::unfold(
+        (rx, filter, store, ctx, watch, slot),
+        move |(mut rx, filter, store, ctx, mut watch, slot)| async move {
+            loop {
+                let received = tokio::select! {
+                    received = rx.recv() => received,
+                    // A revocation no frame announced (see `REAUTH_PERIOD`).
+                    () = watch.changed() => {
+                        if still_authorised(&store, &ctx, now_ms()) {
+                            slide_lead_on_recheck(&store, &ctx, lead_ttl);
+                            continue;
+                        }
+                        return None;
                     }
-                    let ev = sse::Event::default()
-                        .event(frame.kind())
-                        .data(frame_json(&frame).to_string());
-                    return Some((Ok::<_, std::convert::Infallible>(ev), (rx, filter)));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    if filter.signal_lag {
-                        let frame = EventFrame::Lagged { missed };
+                };
+                match received {
+                    Ok(frame) => {
+                        // The credential was revoked: end the stream, the SSE
+                        // equivalent of the WebSocket's policy close.
+                        if revokes(&frame, &ctx) && !still_authorised(&store, &ctx, now_ms()) {
+                            return None;
+                        }
+                        if !filter.matches(&frame) {
+                            continue;
+                        }
                         let ev = sse::Event::default()
                             .event(frame.kind())
                             .data(frame_json(&frame).to_string());
-                        return Some((Ok::<_, std::convert::Infallible>(ev), (rx, filter)));
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(ev),
+                            (rx, filter, store, ctx, watch, slot),
+                        ));
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        if !still_authorised(&store, &ctx, now_ms()) {
+                            return None;
+                        }
+                        if filter.signal_lag {
+                            let frame = EventFrame::Lagged { missed };
+                            let ev = sse::Event::default()
+                                .event(frame.kind())
+                                .data(frame_json(&frame).to_string());
+                            return Some((
+                                Ok::<_, std::convert::Infallible>(ev),
+                                (rx, filter, store, ctx, watch, slot),
+                            ));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
-    sse::Sse::new(initial.chain(events)).into_response()
+        },
+    );
+    let stream = sse::Sse::new(initial.chain(events));
+    if local_peer {
+        stream.into_response()
+    } else {
+        stream
+            .keep_alive(super::http_liveness::sse_keep_alive())
+            .into_response()
+    }
 }
 
 /// The JSON envelope of an [`EventFrame`] for SSE / `--json` consumers.
@@ -2265,6 +3542,12 @@ mod error_tests {
                 "conflict: session s1",
             ),
             (
+                ControlError::ResourceExhausted("request exceeds limit".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ControlErrorCode::ResourceExhausted,
+                "resource exhausted: request exceeds limit",
+            ),
+            (
                 ControlError::Unimplemented("wait"),
                 StatusCode::NOT_IMPLEMENTED,
                 ControlErrorCode::Unimplemented,
@@ -2275,6 +3558,14 @@ mod error_tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ControlErrorCode::Internal,
                 "database failed",
+            ),
+            (
+                ControlError::Internal(anyhow::anyhow!(
+                    "git: nothing to commit, working tree clean"
+                )),
+                StatusCode::PRECONDITION_FAILED,
+                ControlErrorCode::FailedPrecondition,
+                "failed precondition: git: nothing to commit, working tree clean",
             ),
         ];
 
@@ -2287,7 +3578,45 @@ mod error_tests {
             let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
+            assert!(!body.retryable);
+            assert_eq!(body.retry_after_ms, None);
         }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_envelope_is_retryable_and_sets_retry_after() {
+        let response = rate_limited_response("too many searches are running");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code, ControlErrorCode::RateLimited);
+        assert!(body.retryable);
+        assert_eq!(body.retry_after_ms, Some(1_000));
+    }
+
+    #[tokio::test]
+    async fn search_permit_exhaustion_uses_rate_limit_envelope() {
+        let response =
+            ControlError::Unavailable(super::super::SEARCH_BUSY_MESSAGE.into()).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code, ControlErrorCode::RateLimited);
+        assert!(body.retryable);
+    }
+
+    #[test]
+    fn error_body_accepts_legacy_envelopes_without_retry_fields() {
+        let body: super::super::ErrorBody =
+            serde_json::from_str(r#"{"error":"missing","code":"not_found"}"#).unwrap();
+        assert!(!body.retryable);
+        assert_eq!(body.retry_after_ms, None);
     }
 
     #[tokio::test]
@@ -2389,10 +3718,20 @@ mod control_events {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct AttachQuery {
     client_id: String,
+    /// Optional wire capabilities understood by this client.
+    #[serde(default)]
+    caps: Option<String>,
+    /// Attach as a read-only observer: needs only read scope (an interactive
+    /// attach needs write), never resizes the PTY, and every input or resize
+    /// message on the connection is refused with a `no_scope` error frame.
     #[serde(default)]
     observer: bool,
     rows: Option<u16>,
     cols: Option<u16>,
+    /// `keep`: a reconnect that must not resize the shared PTY (feature
+    /// `attach-keep-size`). Overrides `rows`/`cols`; any other value is ignored.
+    #[serde(default)]
+    resize: Option<String>,
     /// Include the scrollback history tail in the warm-attach snapshot.
     /// Defaults to true (a fresh client emulator wants the context); reconnect
     /// paths pass `false` so the tail isn't duplicated into scrollback the
@@ -2401,20 +3740,54 @@ pub struct AttachQuery {
     history: bool,
 }
 
+/// The size an attach asks for. `resize=keep` is `0x0`, which the session
+/// actor reads as "leave the shared PTY as it is".
+fn attach_rows(q: &AttachQuery) -> u16 {
+    if q.resize.as_deref() == Some("keep") {
+        0
+    } else {
+        q.rows.unwrap_or(24)
+    }
+}
+
+fn attach_cols(q: &AttachQuery) -> u16 {
+    if q.resize.as_deref() == Some("keep") {
+        0
+    } else {
+        q.cols.unwrap_or(80)
+    }
+}
+
 /// Client → daemon messages on an attach WebSocket (JSON text frames; the
 /// daemon → client direction is binary [`EventFrame`]s).
+///
+/// `input` and raw binary frames are **raw keystrokes** by design: whatever the
+/// bytes are, the program reads them as typed. A client forwarding clipboard
+/// text must send it as `paste` instead, which the daemon brackets and
+/// sanitises for the session's current mode.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum AttachClientMsg {
-    Input { b64: String },
+    Input {
+        b64: String,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
     Resize { rows: u16, cols: u16 },
+    Paste { text: String },
 }
 
 /// Warm-attach over WebSocket: the snapshot frame arrives first, then live
-/// deltas; input/resize ride back as JSON text frames. Write scope (an
-/// attached client holds the session and can resize it); observers should
-/// still hold write for now — the read-only view is `snapshot` + the event
-/// feed.
+/// deltas; input/resize/paste ride back as JSON text frames (or raw binary
+/// stdin).
+///
+/// The required scope follows the attach mode ([`required_attach_scope`]): an
+/// interactive attach holds the session, types into it and resizes it, so it
+/// needs write; an observer attach is a read-only view and needs read. The
+/// observer boundary is enforced in the pump too — its input, resize and paste
+/// messages are refused there and never reach the PTY. **Read scope therefore
+/// includes the live contents of every terminal** (snapshot, scrollback and
+/// output), which can include secrets typed or echoed in a session.
 pub(super) async fn attach_ws(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -2422,11 +3795,233 @@ pub(super) async fn attach_ws(
     Query(q): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::Attach, &s) {
+    if let Err(r) = check_ws_origin(&state, &headers, Verb::Attach, &s) {
+        return r;
+    }
+    let need = required_attach_scope(q.observer);
+    let ctx = match authed_ws_needing(&state, &headers, Verb::Attach, need, &s) {
         Ok(c) => c,
         Err(r) => return r,
     };
-    ws.on_upgrade(move |socket| pump_attach(socket, state, ctx, s, q))
+    ws.max_message_size(super::MAX_PASTE_BYTES * 4 / 3 + 1024)
+        .protocols([super::ws_ticket::WS_SUBPROTOCOL])
+        .on_upgrade(move |socket| pump_attach(socket, state, ctx, s, q))
+}
+
+/// One upstream request decoded from an attach connection's client message.
+#[derive(Debug, PartialEq, Eq)]
+enum AttachUpstream {
+    Input { bytes: Vec<u8>, seq: Option<u64> },
+    Resize { rows: u16, cols: u16 },
+    Paste(String),
+}
+
+/// Decode a client text message. Malformed frames (and undecodable base64)
+/// are ignored, exactly as before the observer boundary existed.
+fn attach_upstream_from_text(text: &str) -> Option<AttachUpstream> {
+    match serde_json::from_str::<AttachClientMsg>(text).ok()? {
+        AttachClientMsg::Input { b64, seq } => base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .ok()
+            .map(|bytes| AttachUpstream::Input { bytes, seq }),
+        AttachClientMsg::Resize { rows, cols } => Some(AttachUpstream::Resize { rows, cols }),
+        AttachClientMsg::Paste { text } => Some(AttachUpstream::Paste(text)),
+    }
+}
+
+/// A typed error as a JSON text frame: the same `{error, code}` envelope the
+/// HTTP routes return, so a socket client and an in-process one see the same
+/// refusal.
+fn error_frame(error: &str, code: ControlErrorCode) -> String {
+    serde_json::to_string(&super::ErrorBody {
+        error: error.to_owned(),
+        code,
+        retryable: false,
+        retry_after_ms: None,
+    })
+    .expect("ErrorBody serialization is infallible")
+}
+
+async fn refuse_ws_rate_limited(socket: &mut WebSocket, message: &str) {
+    let body = serde_json::to_string(&super::ErrorBody {
+        error: message.to_owned(),
+        code: ControlErrorCode::RateLimited,
+        retryable: true,
+        retry_after_ms: Some(1_000),
+    })
+    .expect("ErrorBody serialization is infallible");
+    // best-effort: admission failed, so report it before closing the socket.
+    if !super::http_liveness::send(socket, Message::Text(body.into())).await {
+        return;
+    }
+    super::http_liveness::send(
+        socket,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: "rate_limited".into(),
+        })),
+    )
+    .await;
+}
+
+/// The error envelope an observer attach receives, as a JSON text frame, for
+/// each input, resize or paste message it sends. The stream stays open: the
+/// message is refused, the view continues.
+fn observer_upstream_refusal() -> String {
+    error_frame(
+        "observer attach is read-only: input, resize and paste are refused",
+        ControlErrorCode::NoScope,
+    )
+}
+
+/// What the pump does after one upstream message.
+#[derive(Debug, PartialEq, Eq)]
+enum UpstreamOutcome {
+    Continue,
+    /// The socket is gone or the credential was revoked: stop.
+    Stop,
+}
+
+/// Per-connection state `apply_attach_upstream` threads between messages.
+#[derive(Default)]
+struct UpstreamGate {
+    /// Throttles the credential re-check to once per period.
+    reauth: ReauthCache,
+    /// An observer's first refused message is audited; later ones are not.
+    refused_once: bool,
+    /// Highest applied input waiting for the coalesced acknowledgement frame.
+    input_ack: Option<u64>,
+    input_ack_deadline: Option<tokio::time::Instant>,
+}
+
+fn queue_input_ack(gate: &mut UpstreamGate, seq: u64, now: tokio::time::Instant) {
+    gate.input_ack = Some(gate.input_ack.unwrap_or(0).max(seq));
+    gate.input_ack_deadline
+        .get_or_insert(now + std::time::Duration::from_millis(50));
+}
+
+/// Who an attach connection is and what it negotiated: everything
+/// `apply_attach_upstream` needs besides the socket and the message.
+struct AttachPeer<'a> {
+    principal: &'a str,
+    client_id: &'a str,
+    session: &'a str,
+    observer: bool,
+    /// The client advertised `input-ack.v1` and the daemon supports it.
+    acknowledge_input: bool,
+}
+
+/// Apply (interactive) or refuse (observer) one upstream message.
+///
+/// The credential is re-checked first: a revoked, expired or un-approved
+/// token must not keep typing into a PTY through a stream it opened earlier.
+async fn apply_attach_upstream(
+    socket: &mut WebSocket,
+    state: &ControlState,
+    ctx: &AuthCtx,
+    gate: &mut UpstreamGate,
+    peer: &AttachPeer<'_>,
+    upstream: AttachUpstream,
+) -> UpstreamOutcome {
+    let AttachPeer {
+        principal,
+        client_id,
+        session,
+        observer,
+        acknowledge_input,
+    } = *peer;
+    if !gate.reauth.still_authorised(&state.store, ctx, now_ms()) {
+        close_revoked(socket).await;
+        return UpstreamOutcome::Stop;
+    }
+    let sent = |ok: bool| {
+        if ok {
+            UpstreamOutcome::Continue
+        } else {
+            UpstreamOutcome::Stop
+        }
+    };
+    if observer {
+        // Audit the first refusal only: one record proves the attempt without
+        // letting a chatty client flood the audit target.
+        if !gate.refused_once {
+            gate.refused_once = true;
+            let verb = match upstream {
+                AttachUpstream::Input { .. } | AttachUpstream::Paste(_) => Verb::SendInput,
+                AttachUpstream::Resize { .. } => Verb::Resize,
+            };
+            audit(ctx, verb, session, AuditOutcome::NoScope);
+        }
+        return sent(
+            super::http_liveness::send(socket, Message::Text(observer_upstream_refusal().into()))
+                .await,
+        );
+    }
+    match upstream {
+        AttachUpstream::Input { bytes, seq } => {
+            if !attach_input_allowed(bytes.len()) {
+                let refusal = error_frame(
+                    "input frame exceeds 64 KiB",
+                    ControlErrorCode::ResourceExhausted,
+                );
+                return sent(
+                    super::http_liveness::send(socket, Message::Text(refusal.into())).await,
+                );
+            }
+            if let Some(seq) = seq {
+                if let Ok(last_applied) = state
+                    .api
+                    .send_input_sequenced(principal, client_id, session, seq, bytes)
+                    .await
+                    && last_applied >= seq
+                    && acknowledge_input
+                {
+                    queue_input_ack(gate, last_applied, tokio::time::Instant::now());
+                }
+            } else {
+                let _ = state.api.send_input(session, bytes).await; // best-effort: session may be gone; loop exits on next frame
+            }
+        }
+        AttachUpstream::Resize { rows, cols } => {
+            let _ = state.api.resize(session, rows, cols).await; // best-effort: session may be gone; loop exits on next frame
+        }
+        AttachUpstream::Paste(text) => {
+            let refusal = if text.len() > super::MAX_PASTE_BYTES {
+                Some(error_frame(
+                    "paste exceeds the maximum paste size",
+                    ControlErrorCode::ResourceExhausted,
+                ))
+            } else {
+                state
+                    .api
+                    .paste(session, text)
+                    .await
+                    .err()
+                    .map(|e| error_frame(&e.to_string(), e.code()))
+            };
+            if let Some(frame) = refusal {
+                return sent(super::http_liveness::send(socket, Message::Text(frame.into())).await);
+            }
+        }
+    }
+    UpstreamOutcome::Continue
+}
+
+/// Tell an attach client why it was refused, as the typed JSON envelope.
+async fn refuse_attach(socket: &mut WebSocket, error: &ControlError) {
+    // best-effort: best we can do is try to report; client may be gone
+    let text = if matches!(error, ControlError::ResourceExhausted(_)) {
+        serde_json::to_string(&super::ErrorBody {
+            error: error.to_string(),
+            code: ControlErrorCode::RateLimited,
+            retryable: true,
+            retry_after_ms: Some(1_000),
+        })
+        .expect("ErrorBody serialization is infallible")
+    } else {
+        error_frame(&error.to_string(), error.code())
+    };
+    let _ = super::http_liveness::send(socket, Message::Text(text.into())).await;
 }
 
 async fn pump_attach(
@@ -2441,80 +4036,265 @@ async fn pump_attach(
     } else {
         AttachKind::Interactive
     };
+    // Bound what one pairing (and all remote pairings together) can hold open;
+    // the slot is released when this function returns, whatever the path.
+    let _slot = match state
+        .api
+        .attach_admission()
+        .map(|admission| admission.admit(&ctx))
+        .transpose()
+    {
+        Ok(slot) => slot,
+        Err(e) => {
+            refuse_attach(&mut socket, &e).await;
+            return;
+        }
+    };
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut gate = UpstreamGate::default();
+    if !gate.reauth.still_authorised(&state.store, &ctx, now_ms()) {
+        close_revoked(&mut socket).await;
+        return;
+    }
+    let principal = ctx.principal();
     let reply = match state
         .api
-        .attach(
+        .attach_as(
+            &principal,
             &q.client_id,
             &session,
             kind,
-            q.rows.unwrap_or(24),
-            q.cols.unwrap_or(80),
+            attach_rows(&q),
+            attach_cols(&q),
             q.history,
         )
         .await
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = socket // best-effort: best we can do is try to report; client may be gone
-                .send(Message::Text(
-                    json!({ "error": e.to_string() }).to_string().into(),
-                ))
-                .await;
+            refuse_attach(&mut socket, &e).await;
             return;
         }
     };
-    let hello = hello_frame(&state, &ctx);
-    let _ = socket.send(Message::Binary(hello.encode().into())).await; // best-effort: client may have disconnected already
-    if socket
-        .send(Message::Binary(reply.snapshot.encode().into()))
-        .await
-        .is_err()
+    // This connection detaches only the subscription it created: if the same
+    // client id reattaches on another socket, closing this one must not
+    // detach the replacement.
+    let subscription = reply.subscription;
+    let client_advertised_input_ack = q
+        .caps
+        .as_deref()
+        .is_some_and(|caps| caps.split(',').any(|cap| cap == thegn_core::control_wire::FEATURE_INPUT_ACK_V1));
+    let acknowledge_input = client_advertised_input_ack
+        && state.api.features().iter().any(|feature| {
+            feature == thegn_core::control_wire::FEATURE_INPUT_ACK_V1
+        });
+    let mut hello = hello_body(&state, &ctx);
+    if acknowledge_input {
+        hello.features.push(thegn_core::control_wire::FEATURE_INPUT_ACK_V1.to_owned());
+    }
+    let hello = EventFrame::Hello(hello);
+    if !super::http_liveness::send(&mut socket, Message::Binary(hello.encode().into())).await
+        || !super::http_liveness::send(&mut socket, Message::Binary(reply.snapshot.encode().into()))
+            .await
     {
-        let _ = state.api.detach(&q.client_id, &session).await; // best-effort: socket already broken
+        drop(_slot);
+        let _ = state // best-effort: socket already broken
+            .api
+            .detach_subscription_as(&principal, &q.client_id, &session, subscription)
+            .await;
         return;
     }
+    let mut liveness = (!ctx.is_local()).then(super::http_liveness::LivenessClock::new);
+    let heard = liveness
+        .as_ref()
+        .map(super::http_liveness::LivenessClock::heard_flag);
     let mut frames = reply.frames;
     loop {
+        let input_ack_deadline = gate.input_ack_deadline;
         tokio::select! {
+            () = watch.changed() => {
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    break;
+                }
+            }
+            alive = super::http_liveness::next_remote_tick(&mut liveness) => {
+                if alive == Some(false) {
+                    // Drop the half-open socket now; a close-frame write could itself block.
+                    break;
+                }
+                if alive != Some(true) {
+                    continue;
+                }
+                if !still_authorised(&state.store, &ctx, now_ms()) {
+                    close_revoked(&mut socket).await;
+                    break;
+                }
+                if !super::http_liveness::send(&mut socket, Message::Ping(Default::default())).await {
+                    break;
+                }
+            }
+            () = async {
+                if let Some(deadline) = input_ack_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if gate.input_ack.is_some() => {
+                gate.input_ack_deadline = None;
+                if let Some(seq) = gate.input_ack.take()
+                    && !super::http_liveness::send(
+                        &mut socket,
+                        Message::Binary(EventFrame::InputAck { seq }.encode().into()),
+                    ).await
+                {
+                    break;
+                }
+            }
             frame = frames.recv() => match frame {
                 Some(f) => {
-                    if socket.send(Message::Binary(f.encode().into())).await.is_err() {
+                    if !super::http_liveness::send(&mut socket, Message::Binary(f.encode().into())).await {
                         break;
                     }
                 }
                 None => break, // session ended / daemon dropped the subscriber
             },
-            msg = socket.next() => match msg {
-                Some(Ok(Message::Text(text))) => {
-                    match serde_json::from_str::<AttachClientMsg>(&text) {
-                        Ok(AttachClientMsg::Input { b64 }) => {
-                            if let Ok(bytes) =
-                                base64::engine::general_purpose::STANDARD.decode(&b64)
-                            {
-                                let _ = state.api.send_input(&session, bytes).await; // best-effort: session may be gone; loop exits on next frame
-                            }
-                        }
-                        Ok(AttachClientMsg::Resize { rows, cols }) => {
-                            let _ = state.api.resize(&session, rows, cols).await; // best-effort: session may be gone; loop exits on next frame
-                        }
-                        Err(_) => {} // ignore malformed client frames
-                    }
+            msg = socket.next() => {
+                if msg.is_some()
+                    && let Some(heard) = &heard
+                {
+                    heard.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                // Raw binary from the client = stdin bytes (the CLI's path).
-                Some(Ok(Message::Binary(bytes))) => {
-                    let _ = state.api.send_input(&session, bytes.to_vec()).await; // best-effort: session may be gone; loop exits on next frame
+                let upstream = match msg {
+                    Some(Ok(Message::Text(text))) => attach_upstream_from_text(&text),
+                    // Raw binary from the client = stdin bytes (the CLI's path).
+                    Some(Ok(Message::Binary(bytes))) => Some(AttachUpstream::Input { bytes: bytes.to_vec(), seq: None }),
+                    Some(Ok(_)) => None, // ping/pong handled by axum
+                    Some(Err(_)) | None => break, // client gone
+                };
+                if let Some(upstream) = upstream
+                    && apply_attach_upstream(
+                        &mut socket,
+                        &state,
+                        &ctx,
+                        &mut gate,
+                        &AttachPeer {
+                            principal: &principal,
+                            client_id: &q.client_id,
+                            session: &session,
+                            observer: q.observer,
+                            acknowledge_input,
+                        },
+                        upstream,
+                    )
+                    .await
+                        == UpstreamOutcome::Stop
+                {
+                    break;
                 }
-                Some(Ok(_)) => {} // ping/pong handled by axum
-                Some(Err(_)) | None => break, // client gone
-            },
+            }
         }
     }
-    let _ = state.api.detach(&q.client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
+    drop(_slot);
+    let _ = state // best-effort: detach on the way out; nothing to surface to a closing socket
+        .api
+        .detach_subscription_as(&principal, &q.client_id, &session, subscription)
+        .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt as _;
+
+    #[test]
+    fn resize_keep_overrides_the_attach_geometry() {
+        let q = |rows, cols, resize: Option<&str>| AttachQuery {
+            client_id: "c".into(),
+            caps: None,
+            observer: false,
+            rows,
+            cols,
+            resize: resize.map(str::to_owned),
+            history: true,
+        };
+        let plain = q(Some(40), Some(120), None);
+        assert_eq!((attach_rows(&plain), attach_cols(&plain)), (40, 120));
+        let keep = q(Some(40), Some(120), Some("keep"));
+        assert_eq!((attach_rows(&keep), attach_cols(&keep)), (0, 0));
+        let other = q(Some(40), Some(120), Some("later"));
+        assert_eq!((attach_rows(&other), attach_cols(&other)), (40, 120));
+        let bare = q(None, None, None);
+        assert_eq!((attach_rows(&bare), attach_cols(&bare)), (24, 80));
+    }
+
+    #[test]
+    fn attach_input_sequence_is_additive() {
+        assert_eq!(
+            attach_upstream_from_text(r#"{"type":"input","b64":"eQ==","seq":7}"#),
+            Some(AttachUpstream::Input {
+                bytes: b"y".to_vec(),
+                seq: Some(7),
+            })
+        );
+        assert_eq!(
+            attach_upstream_from_text(r#"{"type":"input","b64":"eQ=="}"#),
+            Some(AttachUpstream::Input {
+                bytes: b"y".to_vec(),
+                seq: None,
+            })
+        );
+    }
+
+    #[test]
+    fn attach_input_ack_coalesces_to_highest_sequence_per_50ms_window() {
+        let start = tokio::time::Instant::now();
+        let mut gate = UpstreamGate::default();
+        queue_input_ack(&mut gate, 3, start);
+        queue_input_ack(&mut gate, 8, start + std::time::Duration::from_millis(20));
+        assert_eq!(gate.input_ack, Some(8));
+        assert_eq!(
+            gate.input_ack_deadline,
+            Some(start + std::time::Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn attach_input_frames_are_capped_at_64_kib() {
+        assert!(attach_input_allowed(MAX_ATTACH_INPUT_BYTES));
+        assert!(!attach_input_allowed(MAX_ATTACH_INPUT_BYTES + 1));
+    }
+
+    #[tokio::test]
+    async fn outer_host_policy_covers_routes_merged_after_the_control_router() {
+        let app = apply_host_policy(
+            Router::new().route("/grpc", axum::routing::get(|| async { "ok" })),
+            HostPolicy::new(["daemon.example".to_string()]),
+        );
+        let refused = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("http://evil.example/grpc")
+                    .header(header::HOST, "evil.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
+        let allowed = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("http://daemon.example/grpc")
+                    .header(header::HOST, "daemon.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
 
     #[test]
     fn expiry_defaults_to_15_minutes() {

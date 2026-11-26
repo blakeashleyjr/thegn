@@ -1,0 +1,820 @@
+//! Deltas, requests, acknowledgements, serde forms and the optimistic replica.
+
+use crate::center::{Dir, Move, Side};
+
+use super::net::{Msg, Net};
+use super::*;
+
+fn origin(client: ClientId, seq: u64) -> OpOrigin {
+    OpOrigin { client, seq }
+}
+
+// ---------------------------------------------------------------- deltas
+
+#[test]
+fn a_follower_fed_the_deltas_converges() {
+    let mut auth = SessionModel::new();
+    let mut follower = SessionModel::new();
+    let mut ops = vec![SessionOp::AddGroup {
+        group: Group::new(
+            0,
+            "g",
+            GroupKind::Branch,
+            "/g",
+            Tab::single(0, "1", 0, live("s0")),
+        ),
+        activate: true,
+    }];
+    ops.push(SessionOp::SplitPane {
+        pane: 0,
+        dir: Dir::Row,
+        new: 1,
+        slot: slot(),
+    });
+    ops.push(SessionOp::SwapPanes { a: 0, b: 1 });
+    ops.push(SessionOp::SetPaneSession {
+        pane: 1,
+        session: "s1".into(),
+    });
+    for op in ops {
+        let (fx, delta) = auth.apply_with_delta(&op).unwrap();
+        assert!(!fx.is_empty());
+        let delta = delta.expect("a changing op has a delta");
+        assert_eq!(
+            (delta.base_rev + 1, delta.origin, delta.ids.is_empty()),
+            (delta.rev, None, true)
+        );
+        // A follower is handed view effects only: spawning and persisting are
+        // the authority's, and the type has no way to say otherwise.
+        let view: Vec<ViewEffect> = follower.apply_delta(&delta).unwrap();
+        assert_eq!(view, fx.view);
+        assert_eq!(follower, auth);
+    }
+    // An op that changes nothing has no delta.
+    let (fx, delta) = auth
+        .apply_with_delta(&SessionOp::FocusPane { pane: 1 })
+        .unwrap();
+    assert!(fx.is_empty() && delta.is_none());
+    // An error has neither.
+    assert!(
+        auth.apply_with_delta(&SessionOp::FocusPane { pane: 99 })
+            .is_err()
+    );
+}
+
+#[test]
+fn deltas_that_do_not_extend_the_revision_need_a_snapshot() {
+    let mut auth = two_groups();
+    let mut follower = auth.clone();
+    let delta = |auth: &mut SessionModel, op| auth.apply_with_delta(&op).unwrap().1.unwrap();
+    let d1 = delta(&mut auth, SessionOp::ActivateGroup { group: 0 });
+    let d2 = delta(&mut auth, SessionOp::ActivateGroup { group: 1 });
+    let snapshot = follower.clone();
+    // A gap: d2 before d1.
+    assert_eq!(
+        follower.apply_delta(&d2),
+        Err(DeltaError::NeedsSnapshot {
+            have: follower.rev,
+            base_rev: d2.base_rev
+        })
+    );
+    assert_eq!(follower, snapshot);
+    follower.apply_delta(&d1).unwrap();
+    follower.apply_delta(&d2).unwrap();
+    // A replay.
+    let after = follower.clone();
+    assert!(matches!(
+        follower.apply_delta(&d1),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    assert_eq!(follower, after);
+    // A delta whose own revisions disagree (the old second `NeedsSnapshot`
+    // branch, now checked before anything is applied) — including overflow.
+    let mut lying = d2.clone();
+    lying.base_rev = follower.rev;
+    lying.rev = follower.rev + 5;
+    assert!(matches!(
+        follower.apply_delta(&lying),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    let mut huge = d2.clone();
+    huge.base_rev = u64::MAX;
+    follower.rev = u64::MAX;
+    assert!(matches!(
+        follower.apply_delta(&huge),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    follower.rev = after.rev;
+    // An op that changes nothing on this follower but claimed a revision: the
+    // follower has diverged, and is left as it was.
+    let mut noop = d2.clone();
+    noop.base_rev = follower.rev;
+    noop.rev = follower.rev + 1;
+    noop.op = SessionOp::ActivateGroup {
+        group: follower.active().unwrap().id,
+    };
+    assert!(matches!(
+        follower.apply_delta(&noop),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    // An op that errors on this follower: diverged.
+    let mut bad = d2.clone();
+    bad.base_rev = follower.rev;
+    bad.rev = follower.rev + 1;
+    bad.op = SessionOp::ClosePane { pane: 99 };
+    assert_eq!(
+        follower.apply_delta(&bad),
+        Err(DeltaError::Diverged(OpError::UnknownPane(99)))
+    );
+    assert_eq!(follower, after);
+}
+
+#[test]
+fn delta_errors_display() {
+    assert!(
+        DeltaError::NeedsSnapshot {
+            have: 1,
+            base_rev: 4
+        }
+        .to_string()
+        .contains("needs snapshot")
+    );
+    assert!(
+        DeltaError::Diverged(OpError::EmptyTitle)
+            .to_string()
+            .contains("did not apply")
+    );
+}
+
+// ----------------------------------------------------------------- serde
+
+fn every_op() -> Vec<SessionOp> {
+    let g = Group::new(
+        3,
+        "g",
+        GroupKind::Terminal,
+        "",
+        Tab::single(4, "main", 5, live("s")),
+    );
+    vec![
+        SessionOp::AddTab {
+            group: 1,
+            tab: 2,
+            pane: 3,
+            title: Some("t".into()),
+            slot: PaneSlot {
+                tool: Some("lazygit".into()),
+                startup_input: Some("x".into()),
+                title: Some("n".into()),
+                ..slot()
+            },
+        },
+        SessionOp::CloseTab {
+            tab: 1,
+            policy: ClosePolicy::Exited,
+        },
+        SessionOp::ClosePane { pane: 1 },
+        SessionOp::DetachPane { pane: 1 },
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Col,
+            new: 2,
+            slot: live("a"),
+        },
+        SessionOp::FocusPane { pane: 1 },
+        SessionOp::ActivateStackMember { pane: 1 },
+        SessionOp::ResizePane {
+            pane: 1,
+            dir: Move::Left,
+            drag: true,
+        },
+        SessionOp::SwapPanes { a: 1, b: 2 },
+        SessionOp::AnchorPane {
+            dragged: 1,
+            target: 2,
+            side: Side::Top,
+        },
+        SessionOp::SelectTab { group: 1, tab: 2 },
+        SessionOp::ActivateGroup { group: 1 },
+        SessionOp::AddGroup {
+            group: g,
+            activate: false,
+        },
+        SessionOp::CloseGroup {
+            group: 1,
+            mode: ReleaseMode::Detach,
+        },
+        SessionOp::RenameTab {
+            tab: 1,
+            title: "x".into(),
+        },
+        SessionOp::RenamePane {
+            pane: 1,
+            title: None,
+        },
+        SessionOp::RenameGroup {
+            group: 1,
+            name: "n".into(),
+            path: Some("/p".into()),
+        },
+        SessionOp::ReorderGroups { order: vec![2, 1] },
+        SessionOp::SetGroupCreating {
+            group: 1,
+            creating: true,
+        },
+        SessionOp::SetPaneSession {
+            pane: 1,
+            session: "s".into(),
+        },
+        SessionOp::RespawnPane { pane: 1 },
+        layout(1, row(vec![leaf(1), stack(&[2, 3], 1)]), 2),
+    ]
+}
+
+#[test]
+fn ops_requests_and_replies_round_trip_through_json() {
+    let ops = every_op();
+    // Every op is covered once, by name.
+    let mut names: Vec<&str> = ops.iter().map(SessionOp::name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), ops.len());
+    for op in ops {
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SessionOp>(&json).unwrap(),
+            op,
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!("\"op\":\"{}\"", op.name())),
+            "{json}"
+        );
+        let req = OpRequest {
+            origin: origin(9, 3),
+            base_rev: 7,
+            op,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<OpRequest>(&json).unwrap(), req);
+    }
+    let delta = SessionDelta {
+        base_rev: 1,
+        rev: 2,
+        op: SessionOp::FocusPane { pane: 1 },
+        origin: Some(origin(1, 1)),
+        ids: vec![IdBinding {
+            kind: IdKind::Pane,
+            local: LOCAL_ID_BASE,
+            id: 5,
+        }],
+    };
+    let json = serde_json::to_string(&delta).unwrap();
+    assert_eq!(serde_json::from_str::<SessionDelta>(&json).unwrap(), delta);
+    // A client-less delta stays small and old payloads still parse.
+    let plain = SessionDelta {
+        origin: None,
+        ids: vec![],
+        ..delta
+    };
+    let json = serde_json::to_string(&plain).unwrap();
+    assert!(!json.contains("origin") && !json.contains("ids"), "{json}");
+    assert_eq!(serde_json::from_str::<SessionDelta>(&json).unwrap(), plain);
+    let ack = Ack {
+        origin: origin(1, 2),
+        rev: 3,
+        ids: vec![],
+    };
+    let s = serde_json::to_string(&ack).unwrap();
+    assert_eq!(serde_json::from_str::<Ack>(&s).unwrap(), ack);
+    let rejected = Rejected {
+        origin: origin(1, 2),
+        error: OpError::PaneLimit { tab: 4 },
+    };
+    let s = serde_json::to_string(&rejected).unwrap();
+    assert_eq!(serde_json::from_str::<Rejected>(&s).unwrap(), rejected);
+}
+
+#[test]
+fn op_defaults_keep_old_payloads_working() {
+    let op: SessionOp = serde_json::from_str(r#"{"op":"close_tab","tab":1}"#).unwrap();
+    assert_eq!(op, close_tab(1));
+    let op: SessionOp = serde_json::from_str(r#"{"op":"close_group","group":1}"#).unwrap();
+    assert_eq!(
+        op,
+        SessionOp::CloseGroup {
+            group: 1,
+            mode: ReleaseMode::Kill
+        }
+    );
+    let op: SessionOp =
+        serde_json::from_str(r#"{"op":"resize_pane","pane":1,"dir":"Left"}"#).unwrap();
+    assert_eq!(
+        op,
+        SessionOp::ResizePane {
+            pane: 1,
+            dir: Move::Left,
+            drag: false
+        }
+    );
+    let op: SessionOp =
+        serde_json::from_str(r#"{"op":"add_group","group":{"id":1,"name":"g","tabs":[]}}"#)
+            .unwrap();
+    assert!(matches!(op, SessionOp::AddGroup { activate: true, .. }));
+    // The ops that were removed are gone from the vocabulary, not silently accepted.
+    for gone in ["close_focused", "cycle_tab", "set_grow", "set_pane_slot"] {
+        assert!(
+            serde_json::from_str::<SessionOp>(&format!(r#"{{"op":"{gone}"}}"#)).is_err(),
+            "{gone}"
+        );
+    }
+}
+
+pub(super) fn all_errors() -> Vec<OpError> {
+    vec![
+        OpError::UnknownGroup(1),
+        OpError::UnknownTab(2),
+        OpError::UnknownPane(3),
+        OpError::IdNotFresh {
+            kind: IdKind::Pane,
+            id: 1,
+            next: 2,
+        },
+        OpError::ReservedId {
+            kind: IdKind::Tab,
+            id: u32::MAX,
+        },
+        OpError::DuplicateGroupName("g".into()),
+        OpError::LastPane { tab: 1 },
+        OpError::LastTab { group: 1 },
+        OpError::PaneLimit { tab: 1 },
+        OpError::NotSplittable(1),
+        OpError::NotRemovable(1),
+        OpError::CrossTab { a: 1, b: 2 },
+        OpError::NoActiveTab,
+        OpError::EmptyTitle,
+        OpError::TextTooLong,
+        OpError::UnresolvedId {
+            kind: IdKind::Group,
+            id: LOCAL_ID_BASE,
+        },
+        OpError::IdSpaceExhausted(IdKind::Tab),
+        OpError::NotLocalId {
+            kind: IdKind::Pane,
+            id: 4,
+        },
+        OpError::UnknownLocalId(LOCAL_ID_BASE),
+        OpError::LocalIdReused(LOCAL_ID_BASE),
+        OpError::TooManyLocalIds,
+        OpError::SessionInUse("s".into()),
+        OpError::SessionConflict(1),
+        OpError::AuthorityOnly,
+        OpError::TabLimit { group: 1 },
+        OpError::GroupLimit,
+        OpError::BadOrder,
+        OpError::RevisionExhausted,
+        OpError::Malformed(Violation::EmptyGroup(1)),
+        OpError::NoEffect(NoEffect::SamePane),
+        OpError::NoEffect(NoEffect::AtLimit),
+        OpError::NoEffect(NoEffect::NoTarget),
+        OpError::NoEffect(NoEffect::NotRearrangeable),
+    ]
+}
+
+pub(super) fn all_violations() -> Vec<Violation> {
+    vec![
+        Violation::UnsupportedSchema(9),
+        Violation::ActiveGroupOutOfRange { active: 3, len: 1 },
+        Violation::DuplicateGroupName("g".into()),
+        Violation::EmptyGroup(1),
+        Violation::ActiveTabOutOfRange {
+            group: 1,
+            active: 3,
+            len: 1,
+        },
+        Violation::DuplicateId {
+            kind: IdKind::Group,
+            id: 1,
+        },
+        Violation::ReservedId {
+            kind: IdKind::Tab,
+            id: u32::MAX,
+        },
+        Violation::MalformedTree {
+            tab: 1,
+            fault: TreeFault::EmptySplit,
+        },
+        Violation::LeafWithoutSlot { tab: 1, pane: 2 },
+        Violation::SlotWithoutLeaf { tab: 1, pane: 2 },
+        Violation::FocusNotLive { tab: 1, pane: 2 },
+        Violation::CounterBehind {
+            kind: IdKind::Pane,
+            next: 1,
+            used: 5,
+        },
+        Violation::CounterOverflow {
+            kind: IdKind::Pane,
+            next: u32::MAX,
+        },
+        Violation::DuplicateSession("s".into()),
+        Violation::EmptyGroupName(1),
+        Violation::EmptyTabTitle(1),
+        Violation::TextTooLong,
+        Violation::TooManyGroups(5000),
+        Violation::TooManyTabs(1),
+        Violation::TooManyPanes(1),
+        Violation::StaleWorkspaceActive("w".into()),
+    ]
+}
+
+#[test]
+fn errors_and_violations_display_and_round_trip() {
+    let mut shown = std::collections::BTreeSet::new();
+    for e in all_errors() {
+        let s = e.to_string();
+        assert!(!s.is_empty());
+        shown.insert(s);
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<OpError>(&json).unwrap(), e, "{json}");
+    }
+    assert_eq!(shown.len(), all_errors().len(), "every message is distinct");
+    let mut shown = std::collections::BTreeSet::new();
+    for v in all_violations() {
+        shown.insert(v.to_string());
+        let json = serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Violation>(&json).unwrap(),
+            v,
+            "{json}"
+        );
+    }
+    assert_eq!(shown.len(), all_violations().len());
+    for k in [IdKind::Group, IdKind::Tab, IdKind::Pane] {
+        assert!(!k.to_string().is_empty());
+    }
+}
+
+// --------------------------------------------------------------- replica
+
+fn net(clients: &[ClientId]) -> Net {
+    Net::new(two_groups(), clients)
+}
+
+#[test]
+fn submit_predicts_at_once_and_sends_a_request() {
+    let mut n = net(&[1]);
+    let l = n.client(1).mint_pane().unwrap();
+    let sent = n
+        .client(1)
+        .submit(SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: l,
+            slot: slot(),
+        })
+        .unwrap();
+    // The prediction shows the new pane (under its placeholder) already.
+    assert_eq!(sent.request.origin, origin(1, 1));
+    assert_eq!(sent.request.base_rev, n.auth.rev);
+    assert!(sent.view.contains(&ViewEffect::LayoutChanged { tab: 1 }));
+    let auth = n.auth.clone();
+    let r = n.client(1);
+    assert_eq!(r.pending(), 1);
+    assert!(r.model().pane(l).is_some());
+    assert_eq!(r.model().validate_predicted(), Ok(()));
+    assert!(
+        r.model().validate().is_err(),
+        "a placeholder is not an authoritative id"
+    );
+    assert_eq!(r.confirmed(), &auth, "the confirmed model has not moved");
+    // The prediction refuses what it already knows is wrong; nothing is queued.
+    assert_eq!(
+        r.submit(SessionOp::ClosePane { pane: 99 }).unwrap_err(),
+        OpError::UnknownPane(99)
+    );
+    assert_eq!(r.pending(), 1);
+}
+
+#[test]
+fn the_authority_numbers_the_placeholder_and_the_client_learns_it() {
+    let mut n = net(&[1]);
+    let l = n.client(1).mint_pane().unwrap();
+    n.submit(
+        1,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: l,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    assert!(n.serve(1));
+    // The delta carries the binding; the client rewrites its prediction.
+    let delta = match n.inbox_front(1) {
+        Msg::Delta(d) => d,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        delta.ids,
+        vec![IdBinding {
+            kind: IdKind::Pane,
+            local: l,
+            id: 2
+        }]
+    );
+    let update = n.client(1).on_delta(&delta).unwrap();
+    assert_eq!(update.bound, delta.ids);
+    assert!(update.dropped.is_empty());
+    assert_eq!(n.client(1).pending(), 0);
+    assert_eq!(n.client(1).model().pane(2).map(|_| ()), Some(()));
+    assert!(n.client(1).model().pane(l).is_none());
+    assert_eq!(
+        n.client(1).translate(l),
+        l,
+        "aliases are not kept once nothing is in flight"
+    );
+    n.pop_front(1);
+    n.assert_converged();
+}
+
+#[test]
+fn ops_pipelined_on_a_placeholder_are_rewritten_when_it_is_numbered() {
+    let mut n = net(&[1]);
+    let l = n.client(1).mint_pane().unwrap();
+    n.submit(
+        1,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: l,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    // Before any answer, act on the pane that does not exist yet.
+    n.submit(
+        1,
+        SessionOp::ResizePane {
+            pane: l,
+            dir: Move::Left,
+            drag: false,
+        },
+    )
+    .unwrap();
+    n.submit(
+        1,
+        SessionOp::RenamePane {
+            pane: l,
+            title: Some("new".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(n.client(1).model().pane(l).map(|_| ()), Some(()));
+    n.drain();
+    n.assert_converged();
+    assert_eq!(n.rejected, 0);
+    assert_eq!(tab_of(&n.auth, 2).panes[&2].title.as_deref(), Some("new"));
+}
+
+#[test]
+fn two_clients_that_split_at_once_both_get_a_pane_and_neither_is_confused() {
+    let mut n = net(&[1, 2]);
+    let (a, b) = (
+        n.client(1).mint_pane().unwrap(),
+        n.client(2).mint_pane().unwrap(),
+    );
+    assert_eq!(a, b, "both clients minted the same placeholder");
+    n.submit(
+        1,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: a,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    n.submit(
+        2,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Col,
+            new: b,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    // Interleave: authority takes client 2's op first.
+    assert!(n.serve(2) && n.serve(1));
+    n.drain();
+    n.assert_converged();
+    assert_eq!(tab_of(&n.auth, 1).panes.len(), 3);
+    assert_eq!(n.rejected, 0);
+}
+
+#[test]
+fn a_rejected_op_rolls_the_prediction_back_by_rebuilding() {
+    let mut n = net(&[1, 2]);
+    let l = n.client(1).mint_pane().unwrap();
+    // Client 1 splits pane 1; before it reaches the authority, client 2 closes
+    // pane 1's tab... which is its only tab, so close the whole group instead.
+    n.submit(
+        1,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: l,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    n.submit(
+        2,
+        SessionOp::CloseGroup {
+            group: 1,
+            mode: ReleaseMode::Kill,
+        },
+    )
+    .unwrap();
+    assert!(n.serve(2));
+    assert!(n.serve(1), "the authority refuses it");
+    assert_eq!(n.rejected, 1);
+    // Client 1 first hears the group closed: its in-flight split no longer
+    // applies, so the prediction drops it (and says so)...
+    let Msg::Delta(d) = n.inbox_front(1) else {
+        panic!()
+    };
+    let update = n.client(1).on_delta(&d).unwrap();
+    assert_eq!(update.dropped.len(), 1);
+    assert_eq!(update.dropped[0].0, 1);
+    let confirmed = n.client(1).confirmed().clone();
+    assert_eq!(n.client(1).model(), &confirmed);
+    n.pop_front(1);
+    // ...then the refusal retires it.
+    let Msg::Rejected(r) = n.inbox_front(1) else {
+        panic!()
+    };
+    assert_eq!(r.error, OpError::UnknownPane(1));
+    n.client(1).on_rejected(&r);
+    assert_eq!(n.client(1).pending(), 0);
+    n.pop_front(1);
+    n.drain();
+    n.assert_converged();
+}
+
+#[test]
+fn a_rejection_with_ops_still_behind_it_replays_the_rest() {
+    let mut n = net(&[1, 2]);
+    let l = n.client(1).mint_pane().unwrap();
+    let rename = |group, name: &str| SessionOp::RenameGroup {
+        group,
+        name: name.into(),
+        path: None,
+    };
+    n.submit(1, rename(1, "clash")).unwrap();
+    n.submit(
+        1,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: l,
+            slot: slot(),
+        },
+    )
+    .unwrap();
+    n.submit(2, rename(0, "clash")).unwrap();
+    // Client 2 gets there first, so client 1's rename is refused and its split
+    // (queued behind it) still lands.
+    assert!(n.serve(2) && n.serve(1) && n.serve(1));
+    assert_eq!(n.rejected, 1);
+    n.drain();
+    n.assert_converged();
+    assert_eq!(n.auth.group(0).unwrap().name, "clash");
+    assert_eq!(n.auth.group(1).unwrap().name, "app/feat");
+    assert_eq!(tab_of(&n.auth, 1).panes.len(), 2);
+}
+
+#[test]
+fn a_change_that_needs_no_delta_is_acknowledged() {
+    let mut n = net(&[1]);
+    n.submit(1, SessionOp::FocusPane { pane: 1 }).unwrap();
+    assert_eq!(n.client(1).pending(), 1);
+    n.drain();
+    assert_eq!(n.client(1).pending(), 0, "the ack retired it");
+    n.assert_converged();
+}
+
+#[test]
+fn another_clients_delta_does_not_retire_my_pending_op() {
+    let mut n = net(&[1, 2]);
+    n.submit(1, SessionOp::ActivateGroup { group: 0 }).unwrap();
+    n.submit(
+        2,
+        SessionOp::RenameTab {
+            tab: 0,
+            title: "x".into(),
+        },
+    )
+    .unwrap();
+    assert!(n.serve(2));
+    assert!(n.deliver(1));
+    assert_eq!(n.client(1).pending(), 1);
+    n.drain();
+    n.assert_converged();
+}
+
+#[test]
+fn a_gap_needs_a_snapshot_and_the_resync_replays_what_is_still_in_flight() {
+    let mut n = net(&[1, 2]);
+    n.submit(
+        2,
+        SessionOp::RenameTab {
+            tab: 0,
+            title: "a".into(),
+        },
+    )
+    .unwrap();
+    n.submit(
+        2,
+        SessionOp::RenameTab {
+            tab: 0,
+            title: "b".into(),
+        },
+    )
+    .unwrap();
+    assert!(n.serve(2) && n.serve(2));
+    // Client 1 loses the first delta.
+    n.pop_front(1);
+    let Msg::Delta(d) = n.inbox_front(1) else {
+        panic!()
+    };
+    assert!(matches!(
+        n.client(1).on_delta(&d),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    // An op of its own is in flight while it resyncs, and not in the snapshot.
+    n.submit(
+        1,
+        SessionOp::RenameTab {
+            tab: 1,
+            title: "mine".into(),
+        },
+    )
+    .unwrap();
+    let auth = n.auth.clone();
+    let update = n.client(1).resync(Resync {
+        model: auth.clone(),
+        applied: 0,
+        ids: vec![],
+    });
+    assert_eq!(update.view, vec![ViewEffect::GroupsChanged]);
+    assert_eq!(n.client(1).confirmed(), &auth);
+    assert_eq!(n.client(1).model().tab(1).unwrap().1.title, "mine");
+    assert_eq!(n.client(1).pending(), 1);
+    // An op the snapshot already includes is not replayed.
+    n.client(1).resync(Resync {
+        model: auth,
+        applied: 1,
+        ids: vec![],
+    });
+    assert_eq!(n.client(1).pending(), 0);
+}
+
+#[test]
+fn the_replica_bounds_what_it_will_queue_and_mint() {
+    let mut n = net(&[1]);
+    let r = n.client(1);
+    for _ in 0..MAX_PENDING {
+        r.submit(SessionOp::FocusPane { pane: 1 }).unwrap();
+    }
+    assert_eq!(
+        r.submit(SessionOp::FocusPane { pane: 1 }).unwrap_err(),
+        OpError::TooManyLocalIds
+    );
+    // An op built elsewhere with a placeholder near the top raises the
+    // counter past it, and the id space then runs out rather than wrapping.
+    let mut r = Replica::new(1, two_groups());
+    r.submit(SessionOp::SplitPane {
+        pane: 1,
+        dir: Dir::Row,
+        new: u32::MAX - 2,
+        slot: slot(),
+    })
+    .unwrap();
+    assert_eq!(r.mint_pane(), Err(OpError::IdSpaceExhausted(IdKind::Pane)));
+    assert_eq!(r.mint_tab(), Err(OpError::IdSpaceExhausted(IdKind::Tab)));
+    assert_eq!(
+        r.mint_group(),
+        Err(OpError::IdSpaceExhausted(IdKind::Group))
+    );
+    assert_eq!(r.client(), 1);
+    // Fresh replicas mint distinct placeholders in the placeholder range.
+    let mut r = Replica::new(2, SessionModel::new());
+    let ids = [
+        r.mint_group().unwrap(),
+        r.mint_tab().unwrap(),
+        r.mint_pane().unwrap(),
+    ];
+    assert!(ids.iter().all(|i| is_local_id(*i)) && ids[0] != ids[1] && ids[1] != ids[2]);
+}

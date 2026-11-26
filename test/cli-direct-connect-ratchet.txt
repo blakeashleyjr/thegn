@@ -1,0 +1,14 @@
+# CLI verbs must open the ControlHandle with control_handle::open_for_cli,
+# never connect via cmd::session::connect/connect_daemon or construct a
+# ControlClient directly. Route each caller through the handle and delete its
+# path; the coordinator seeds the ten known baseline files with
+# `just ratchet-update` on the gate box.
+
+crates/thegn-host/src/cmd/agent_spawn.rs
+crates/thegn-host/src/cmd/attach.rs
+crates/thegn-host/src/cmd/dispatch.rs
+crates/thegn-host/src/cmd/doctor.rs
+crates/thegn-host/src/cmd/events.rs
+crates/thegn-host/src/cmd/merge.rs
+crates/thegn-host/src/cmd/session_move.rs
+crates/thegn-host/src/cmd/wt.rs
