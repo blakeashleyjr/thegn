@@ -39,6 +39,7 @@ use crate::net::{ConnState, NetCmd, NetEvent, PaneStatus, PaneTerm, PanelData, T
 use crate::surfaces::stale::Stale;
 use crate::theme::Theme;
 use crate::ui::hit_map::SharedHitMap;
+use crate::ui::list::VirtualList;
 
 /// A pointer button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +375,8 @@ pub struct App {
     pub collapsed: HashSet<String>,
     /// Sidebar rows.
     pub rows: Vec<SidebarRow>,
+    /// Cached sidebar row geometry, rebuilt only when rows or scale change.
+    pub(crate) sidebar_geometry: VirtualList,
     /// Selected sidebar row.
     pub selected: Option<RowKey>,
     /// What the pointer is over.
@@ -599,6 +602,7 @@ impl App {
             activity: HashMap::new(),
             collapsed: HashSet::new(),
             rows: Vec::new(),
+            sidebar_geometry: VirtualList::new(),
             selected: None,
             hover: Hit::None,
             pressed: Hit::None,
@@ -742,7 +746,12 @@ impl App {
     pub fn layout(&self) -> Layout {
         // A fullscreen-zoomed pane takes the window: the side zones step away.
         let wide = self.session.zoom() != Grow::Fullscreen;
-        let l = layout::compute(
+        let selected = match self.focus {
+            Focus::Sidebar => layout::NarrowZone::Sidebar,
+            Focus::Center => layout::NarrowZone::Center,
+            Focus::Panel => layout::NarrowZone::Panel,
+        };
+        let l = layout::compute_adaptive(
             &LayoutInput {
                 size: self.size,
                 scale: self.scale,
@@ -756,6 +765,7 @@ impl App {
                 },
             },
             self.tab().map(|t| &t.tree),
+            selected,
         );
         self.tui_layout(l)
     }
@@ -1139,6 +1149,7 @@ impl App {
             UiEvent::ScaleFactor(s) => {
                 if s > 0.0 && s != self.scale {
                     self.scale = s;
+                    self.rebuild_sidebar_geometry();
                     self.geometry();
                 }
             }
@@ -1306,8 +1317,17 @@ impl App {
     fn max_scroll(&self) -> f32 {
         let l = self.layout();
         let Some(side) = l.sidebar else { return 0.0 };
-        let (_, total) = layout::sidebar_rows(&self.rows, side, self.scale);
+        let total = self.sidebar_geometry.content_height()
+            + (crate::ui::tokens::space::SM * self.scale).round();
         (total - layout::sidebar_list(side, self.scale).h).max(0.0)
+    }
+
+    fn rebuild_sidebar_geometry(&mut self) {
+        self.sidebar_geometry.set_heights(
+            self.rows
+                .iter()
+                .map(|row| (layout::row_height(&row.kind) * self.scale).round()),
+        );
     }
 
     fn rebuild_rows(&mut self) {
@@ -1317,6 +1337,7 @@ impl App {
             filter: self.sb.filter.text(),
         };
         self.rows = build_sidebar_with(&self.worktrees, &self.sessions, &self.activity, opts);
+        self.rebuild_sidebar_geometry();
         let max = self.max_scroll();
         self.scroll_target = self.scroll_target.min(max);
         self.scroll = self.scroll.min(max);
@@ -1805,6 +1826,82 @@ impl App {
         self.sync_panel(fx);
     }
 
+    /// Focus a sidebar row by its model index. Accessibility can target rows
+    /// outside the painted virtual window, so this path cannot depend on a
+    /// pointer hit region.
+    pub(crate) fn focus_sidebar_row(&mut self, index: usize) -> Vec<Effect> {
+        let Some(key) = self.rows.get(index).map(|row| row.key.clone()) else {
+            return Vec::new();
+        };
+        self.focus = Focus::Sidebar;
+        let mut effects = Vec::new();
+        self.select(key, &mut effects);
+        self.ensure_selected_visible();
+        self.input_chrome();
+        effects
+    }
+
+    /// Focus a sidebar row by its stable daemon identity. Accessibility events
+    /// can arrive while the retained hit map still contains pre-update indices.
+    pub(crate) fn focus_sidebar_key(&mut self, key: &crate::model::RowKey) -> Vec<Effect> {
+        let Some(index) = self.rows.iter().position(|row| &row.key == key) else {
+            return Vec::new();
+        };
+        self.focus_sidebar_row(index)
+    }
+
+    /// Activate a sidebar row by its model index. Native accessibility can
+    /// request a row outside the painted virtual window, so activation must
+    /// use the current model rather than the retained hit map.
+    pub(crate) fn activate_sidebar_row(&mut self, index: usize) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.focus = Focus::Sidebar;
+        self.activate_row(index, false, &mut effects);
+        self.ensure_selected_visible();
+        self.input_chrome();
+        effects
+    }
+
+    /// Activate a sidebar row by stable identity, ignoring a stale painted index.
+    pub(crate) fn activate_sidebar_key(&mut self, key: &crate::model::RowKey) -> Vec<Effect> {
+        if !self.sidebar_a11y_actions_available() {
+            return Vec::new();
+        }
+        let Some(index) = self.rows.iter().position(|row| &row.key == key) else {
+            return Vec::new();
+        };
+        self.activate_sidebar_row(index)
+    }
+
+    /// Open the worktree's new-session action represented by its stable plus button.
+    pub(crate) fn activate_sidebar_plus(&mut self, key: &crate::model::RowKey) -> Vec<Effect> {
+        if !self.sidebar_a11y_actions_available() {
+            return Vec::new();
+        }
+        let Some(row) = self.rows.iter().find(|row| &row.key == key) else {
+            return Vec::new();
+        };
+        let crate::model::RowKind::Worktree { path, .. } = &row.kind else {
+            return Vec::new();
+        };
+        let path = path.clone();
+        let mut effects = Vec::new();
+        self.open_shell(Some(path), None, &mut effects);
+        effects
+    }
+
+    /// Whether a delayed browser accessibility action may still target the
+    /// sidebar in the current UI state. The published browser tree can lag a
+    /// frame behind modal, layout, and daemon updates.
+    pub(crate) fn sidebar_a11y_actions_available(&self) -> bool {
+        self.layout().sidebar.is_some()
+            && self.palette.is_none()
+            && !self.overlay_open()
+            && self.pair.is_none()
+            && self.surfaces.overlay.is_none()
+            && self.search.is_none()
+    }
+
     fn ensure_selected_visible(&mut self) {
         let Some(sel) = &self.selected else { return };
         let Some(i) = self.rows.iter().position(|r| &r.key == sel) else {
@@ -1812,11 +1909,9 @@ impl App {
         };
         let l = self.layout();
         let Some(side) = l.sidebar else { return };
-        let (rects, _) = layout::sidebar_rows(&self.rows, side, self.scale);
         let list = layout::sidebar_list(side, self.scale);
-        let r = rects[i];
-        let top = r.y - list.y;
-        let bottom = top + r.h;
+        let top = self.sidebar_geometry.top(i);
+        let bottom = top + self.sidebar_geometry.height(i);
         if top < self.scroll_target {
             self.scroll_target = top.max(0.0);
         } else if bottom > self.scroll_target + list.h {

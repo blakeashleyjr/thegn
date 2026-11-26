@@ -244,9 +244,10 @@ pub fn attributes(title: &str, restore: Option<WindowGeometry>) -> WindowAttribu
     let attrs = {
         let _restore = restore;
         use winit::platform::web::WindowAttributesExtWebSys;
-        // preventDefault on canvas key events, so chords the page
-        // handles do not also reach the browser (where it allows).
-        attrs.with_append(true).with_prevent_default(true)
+        // Keep browser Tab traversal available between the canvas and the
+        // accessibility mirror. Winit still delivers the key to the app, so
+        // a focused interactive terminal retains its Tab input binding.
+        attrs.with_append(true).with_prevent_default(false)
     };
     attrs
 }

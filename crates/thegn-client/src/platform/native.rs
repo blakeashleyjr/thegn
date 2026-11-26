@@ -1,5 +1,5 @@
 //! The native transport: tokio + tokio-tungstenite over the daemon's unix
-//! socket, or TCP with a bearer token.
+//! socket / Windows named pipe, or TCP with a bearer token.
 //!
 //! Mirrors `thegn_svc::control::client`: the WebSocket handshake is a manual
 //! upgrade request over an already-connected stream (`client_async_with_config`),
@@ -80,7 +80,7 @@ impl NativeTransport {
     /// The `Host` header value (and the authority of the WebSocket URL).
     fn host(&self) -> String {
         match &self.endpoint {
-            Endpoint::Unix(_) => "localhost".into(),
+            Endpoint::Unix(_) | Endpoint::Pipe(_) => "localhost".into(),
             Endpoint::Tcp { addr, .. } => addr.clone(),
             Endpoint::Web { origin, .. } => WebOrigin::parse(origin)
                 .map(|o| o.authority().to_owned())
@@ -90,7 +90,7 @@ impl NativeTransport {
 
     fn token(&self) -> Option<&str> {
         match &self.endpoint {
-            Endpoint::Unix(_) => None,
+            Endpoint::Unix(_) | Endpoint::Pipe(_) => None,
             Endpoint::Tcp { token, .. } => Some(token),
             // An empty web token is the unauthenticated pairing endpoint.
             Endpoint::Web { token, .. } => (!token.is_empty()).then_some(token.as_str()),
@@ -110,7 +110,7 @@ impl NativeTransport {
 
     /// Whether this is a network peer (pinged, read-idle bounded).
     fn remote(&self) -> bool {
-        !matches!(self.endpoint, Endpoint::Unix(_))
+        !matches!(self.endpoint, Endpoint::Unix(_) | Endpoint::Pipe(_))
     }
 
     /// The TCP address for an `http://` web origin. A native build has no TLS
@@ -137,6 +137,7 @@ impl NativeTransport {
         let dial = async {
             match &self.endpoint {
                 Endpoint::Unix(path) => dial_unix(path).await,
+                Endpoint::Pipe(name) => dial_pipe(name).await,
                 Endpoint::Tcp { addr, .. } => {
                     Self::tcp_addr(addr, self.allow_plaintext_non_loopback)?;
                     dial_tcp(addr).await
@@ -283,6 +284,39 @@ async fn dial_unix(path: &std::path::Path) -> Result<BoxIo, ClientError> {
 async fn dial_unix(_path: &std::path::Path) -> Result<BoxIo, ClientError> {
     Err(ClientError::Unsupported(
         "unix-socket endpoints on this platform (use TCP)",
+    ))
+}
+
+#[cfg(windows)]
+async fn dial_pipe(name: &str) -> Result<BoxIo, ClientError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    // ERROR_PIPE_BUSY means the daemon is alive and all instances are busy;
+    // retry briefly while its listener creates the next instance.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut delay_ms = 1u64;
+    loop {
+        match ClientOptions::new().open(name) {
+            Ok(pipe) => return Ok(Box::new(pipe) as BoxIo),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && delay_ms <= 64 => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms *= 2;
+            }
+            Err(error) => {
+                return Err(ClientError::Connect(format!("{name}: {error}")));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn dial_pipe(name: &str) -> Result<BoxIo, ClientError> {
+    Err(ClientError::Unsupported(
+        if name.starts_with(r"\\.\pipe\") {
+            "Windows named-pipe endpoints on this platform"
+        } else {
+            "named-pipe endpoints on this platform"
+        },
     ))
 }
 

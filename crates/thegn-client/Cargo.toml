@@ -16,10 +16,10 @@ description = "Reconnecting thegn control-plane client for graphical frontends"
 # The core is runtime-agnostic and depends on `thegn-proto` only — never on
 # `thegn-core` or `thegn-svc`, which carry a database and native substrates.
 # `src/platform/native.rs` is the tokio + tokio-tungstenite transport (unix
-# socket, or TCP with a bearer token); `src/platform/web.rs` is the browser
-# transport (fetch + WebSocket, authenticated per connect with a single-use
-# ticket). tokio is native-only and the web-sys stack wasm-only, so each
-# target links just its own substrate.
+# socket / Windows named pipe, or TCP with a bearer token);
+# `src/platform/web.rs` is the browser transport (fetch + WebSocket,
+# authenticated per connect with a single-use ticket). tokio is native-only;
+# the web-sys stack is wasm-only, so each target links just its own substrate.
 
 [lints]
 workspace = true

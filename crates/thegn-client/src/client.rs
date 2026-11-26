@@ -72,6 +72,9 @@ pub enum Endpoint {
     /// The local daemon's unix socket; the daemon authenticates the peer's
     /// uid, so no token is sent.
     Unix(PathBuf),
+    /// The local daemon's Windows named pipe. Like [`Self::Unix`], the host
+    /// authenticates the local peer and no token is sent.
+    Pipe(String),
     /// A `thegn serve` listener (`host:port`); every request carries the
     /// bearer token.
     Tcp { addr: String, token: String },
@@ -89,6 +92,7 @@ impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unix(path) => f.debug_tuple("Unix").field(path).finish(),
+            Self::Pipe(name) => f.debug_tuple("Pipe").field(name).finish(),
             Self::Tcp { addr, .. } => f
                 .debug_struct("Tcp")
                 .field("addr", addr)

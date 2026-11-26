@@ -23,6 +23,7 @@ struct Contact {
     start: (f32, f32),
     current: (f32, f32),
     started_ms: u64,
+    moved_beyond_slop: bool,
 }
 
 /// Pointer event supplied by a platform shell.
@@ -61,6 +62,7 @@ impl TouchRecognizer {
                         start: (x, y),
                         current: (x, y),
                         started_ms: at_ms,
+                        moved_beyond_slop: false,
                     },
                 );
                 self.previous_pair = self.pair();
@@ -69,6 +71,8 @@ impl TouchRecognizer {
             TouchEvent::Move { id, x, y, .. } => {
                 let c = self.contacts.get_mut(&id)?;
                 c.current = (x, y);
+                c.moved_beyond_slop |=
+                    distance(c.start, c.current) > crate::ui::tokens::touch::TAP_SLOP;
                 let pair = self.pair()?;
                 let old = self.previous_pair.replace(pair)?;
                 let before = distance(old.0, old.1);
@@ -88,12 +92,13 @@ impl TouchRecognizer {
             }
             TouchEvent::End { id, x, y, at_ms } => {
                 let c = self.contacts.remove(&id)?;
-                let moved = distance(c.start, (x, y));
+                let moved = c.moved_beyond_slop
+                    || distance(c.start, (x, y)) > crate::ui::tokens::touch::TAP_SLOP;
                 self.previous_pair = self.pair();
                 if self.contacts.is_empty() {
                     let was_multi = std::mem::take(&mut self.multi_touch);
                     self.long_press_sent = false;
-                    if was_multi || moved > crate::ui::tokens::touch::TAP_SLOP {
+                    if was_multi || moved {
                         return None;
                     }
                     let held = at_ms.saturating_sub(c.started_ms);
@@ -124,7 +129,7 @@ impl TouchRecognizer {
             return None;
         }
         let c = *self.contacts.values().next()?;
-        if distance(c.start, c.current) > crate::ui::tokens::touch::TAP_SLOP
+        if c.moved_beyond_slop
             || now_ms.saturating_sub(c.started_ms) < crate::ui::tokens::touch::LONG_PRESS_MS
         {
             return None;
@@ -143,7 +148,7 @@ impl TouchRecognizer {
             return None;
         }
         let contact = self.contacts.values().next()?;
-        (distance(contact.start, contact.current) <= crate::ui::tokens::touch::TAP_SLOP).then_some(
+        (!contact.moved_beyond_slop).then_some(
             contact
                 .started_ms
                 .saturating_add(crate::ui::tokens::touch::LONG_PRESS_MS),
@@ -151,6 +156,9 @@ impl TouchRecognizer {
     }
 
     fn pair(&self) -> Option<((f32, f32), (f32, f32))> {
+        if self.contacts.len() != 2 {
+            return None;
+        }
         let mut it = self.contacts.values();
         Some((it.next()?.current, it.next()?.current))
     }
@@ -254,6 +262,73 @@ mod tests {
             at_ms: 2,
         });
         assert_eq!(g.feed(TouchEvent::Cancel { id: 5 }), None);
+    }
+
+    #[test]
+    fn returning_within_slop_does_not_restore_tap_or_long_press_eligibility() {
+        let mut recognizer = TouchRecognizer::default();
+        recognizer.feed(TouchEvent::Start {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        recognizer.feed(TouchEvent::Move {
+            id: 1,
+            x: touch::TAP_SLOP + 1.0,
+            y: 0.0,
+            at_ms: 10,
+        });
+        recognizer.feed(TouchEvent::Move {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            at_ms: 20,
+        });
+
+        assert_eq!(recognizer.next_deadline_ms(), None);
+        assert_eq!(recognizer.tick(touch::LONG_PRESS_MS), None);
+        assert_eq!(
+            recognizer.feed(TouchEvent::End {
+                id: 1,
+                x: 0.0,
+                y: 0.0,
+                at_ms: 30,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn three_contacts_do_not_emit_two_finger_gestures() {
+        let mut recognizer = TouchRecognizer::default();
+        for (id, x) in [(1, 0.0), (2, 20.0), (3, 40.0)] {
+            recognizer.feed(TouchEvent::Start {
+                id,
+                x,
+                y: 0.0,
+                at_ms: 0,
+            });
+        }
+
+        assert_eq!(
+            recognizer.feed(TouchEvent::Move {
+                id: 1,
+                x: 0.0,
+                y: 20.0,
+                at_ms: 1,
+            }),
+            None
+        );
+        assert_eq!(
+            recognizer.feed(TouchEvent::Move {
+                id: 2,
+                x: 30.0,
+                y: 20.0,
+                at_ms: 2,
+            }),
+            None
+        );
     }
 
     #[test]

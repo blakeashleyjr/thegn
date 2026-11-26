@@ -90,9 +90,9 @@ h SidebarRow(8) 0.0,785.0 721.0x74.0
 h SidebarPlus(8) 642.0,791.0 64.0x64.0
 h SidebarRow(9) 0.0,859.0 721.0x64.0
 h SidebarRow(10) 0.0,923.0 721.0x64.0
-h SidebarRow(11) 0.0,987.0 721.0x29.0
-h SidebarPlus(11) 642.0,993.0 64.0x23.0
-h SidebarRow(12) 0.0,1061.0 721.0x0.0
+h SidebarRow(11) 0.0,987.0 721.0x74.0
+h SidebarPlus(11) 642.0,993.0 64.0x64.0
+h SidebarRow(12) 0.0,1061.0 721.0x64.0
 
 === tabs
 z=0 clip=721.0,106.0 1199.0x95.0 translate=0.0,0.0

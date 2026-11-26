@@ -13,10 +13,14 @@ use accesskit::{
 };
 
 use super::{Action, NodeId, Role, Tree};
+use crate::hit::Hit;
 use crate::ui::id::ElementId;
 
 /// Zone tag for the per-line children of a terminal log.
 const LINE_ZONE: u32 = 0xA16;
+/// UIA marker consumed by the Windows package launch fixture to distinguish
+/// the AccessKit tree from native non-client window controls.
+pub const WINDOWS_UIA_APP_MARKER: &str = "thegn application";
 
 /// The adapter plus the model it last published.
 pub struct NativeA11y {
@@ -83,13 +87,45 @@ impl NativeA11y {
 pub fn tree_update(tree: &Tree) -> TreeUpdate {
     let root = tree.root();
     let mut nodes = Vec::with_capacity(tree.nodes().count());
+    // Build the ordered adjacency list once. Calling `children_of` for each
+    // node scans the entire tree, making publication quadratic in row count.
+    let mut children: std::collections::BTreeMap<NodeId, Vec<&super::Node>> =
+        std::collections::BTreeMap::new();
+    for node in tree.nodes() {
+        if let Some(parent) = node.parent {
+            children.entry(parent).or_default().push(node);
+        }
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by_key(|node| (node.order, node.id));
+    }
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         let Some(node) = tree.get(id) else { continue };
         let mut access = AccessNode::new(role(node));
-        access.set_label(node.name.clone());
+        let pane_id = match node.hit {
+            Some(Hit::Pane(pane_id)) => Some(pane_id),
+            _ => None,
+        };
+        let label = match pane_id {
+            Some(pane_id) => format!(
+                "Terminal pane {pane_id}: {}",
+                node.name.strip_prefix("Terminal: ").unwrap_or(&node.name)
+            ),
+            _ => node.name.clone(),
+        };
+        access.set_label(label);
+        if id == root {
+            access.set_description(WINDOWS_UIA_APP_MARKER.to_owned());
+        }
         if let Some(description) = &node.description {
             access.set_description(description.clone());
+        }
+        if node.role == Role::Log
+            && let Some(parent) = node.parent.and_then(|parent| tree.get(parent))
+            && let Some(Hit::Pane(pane_id)) = parent.hit
+        {
+            access.set_label(format!("Terminal pane {pane_id} output"));
         }
         if node.role != Role::Log
             && let Some(value) = &node.value
@@ -119,7 +155,7 @@ pub fn tree_update(tree: &Tree) -> TreeUpdate {
             access.add_action(AccessAction::Focus);
         }
         let mut kids: Vec<AccessNodeId> = Vec::new();
-        for child in tree.children_of(id) {
+        for child in children.get(&id).into_iter().flatten() {
             kids.push(access_id(child.id));
             stack.push(child.id);
         }
@@ -140,7 +176,12 @@ pub fn tree_update(tree: &Tree) -> TreeUpdate {
     }
     let focus = tree
         .nodes()
-        .find(|node| node.states.focused)
+        .find(|node| node.states.focused && node.role == Role::TextField)
+        .or_else(|| {
+            tree.nodes()
+                .find(|node| node.states.focused && node.role == Role::Log)
+        })
+        .or_else(|| tree.nodes().find(|node| node.states.focused))
         .map_or(root, |node| node.id);
     let mut info = TreeInfo::new(access_id(root));
     info.toolkit_name = Some("thegn-gui".into());
@@ -185,12 +226,18 @@ fn role(node: &super::Node) -> AccessRole {
 
 /// What an `accesskit` request means to the app: the node's own action, if
 /// it has one and the request is one we honour.
-pub fn action_for_request(tree: &Tree, request: &accesskit::ActionRequest) -> Option<NodeId> {
+pub fn action_for_request(
+    tree: &Tree,
+    request: &accesskit::ActionRequest,
+) -> Option<(NodeId, AccessAction)> {
     let id = NodeId(request.target_node.0);
     let node = tree.get(id)?;
     match (request.action, node.action?) {
-        (AccessAction::Click, _) => Some(id),
-        (AccessAction::Focus, Action::Focus(_)) => Some(id),
+        (AccessAction::Click, _) => Some((id, AccessAction::Click)),
+        (
+            AccessAction::Focus,
+            Action::Focus(_) | Action::Activate(crate::hit::Hit::SidebarRow(_)),
+        ) => Some((id, AccessAction::Focus)),
         _ => None,
     }
 }
@@ -243,6 +290,8 @@ mod tests {
         let ids: std::collections::BTreeSet<_> = update.nodes.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids.len(), update.nodes.len(), "no node listed twice");
         assert!(ids.contains(&root));
+        let app_root = update.nodes.iter().find(|(id, _)| *id == root).unwrap();
+        assert_eq!(app_root.1.description(), Some(WINDOWS_UIA_APP_MARKER));
         for (_, node) in &update.nodes {
             for child in node.children() {
                 assert!(ids.contains(child), "a child is part of the update");
@@ -287,6 +336,79 @@ mod tests {
     }
 
     #[test]
+    fn visible_panes_keep_distinct_names_output_mode_and_focused_log() {
+        let mut tree = tree_with(&[Hit::Tab(0)]);
+        let panes_group = tree.ensure_group(14);
+        for (pane_id, title, description, log_id, focused) in [
+            (
+                21,
+                "build-7f3a",
+                "Observer terminal: output is readable; keyboard input is not sent to this program.",
+                201,
+                false,
+            ),
+            (
+                22,
+                "shell-0000",
+                "Interactive terminal: keyboard input is sent to this program.",
+                202,
+                true,
+            ),
+        ] {
+            let mut pane = super::super::Node::new(
+                NodeId(100 + pane_id as u64),
+                Some(panes_group),
+                pane_id as u64,
+                Role::Group,
+                &format!("Terminal: {title}"),
+            );
+            pane.hit = Some(Hit::Pane(pane_id));
+            pane.action = Some(Action::Activate(Hit::Pane(pane_id)));
+            pane.description = Some(description.into());
+            tree.insert(pane);
+
+            let mut log = super::super::Node::new(
+                NodeId(log_id),
+                Some(NodeId(100 + pane_id as u64)),
+                1,
+                Role::Log,
+                &format!("{title} output"),
+            );
+            log.value = Some(format!("output from {title}"));
+            log.states.focused = focused;
+            tree.insert(log);
+        }
+
+        let update = tree_update(&tree);
+        let pane = |id| {
+            update
+                .nodes
+                .iter()
+                .find(|(node_id, _)| node_id.0 == id)
+                .map(|(_, node)| node)
+                .unwrap()
+        };
+        assert_eq!(pane(121).label(), Some("Terminal pane 21: build-7f3a"));
+        assert_eq!(
+            pane(121).description(),
+            Some(
+                "Observer terminal: output is readable; keyboard input is not sent to this program."
+            )
+        );
+        assert_eq!(pane(122).label(), Some("Terminal pane 22: shell-0000"));
+        assert_eq!(
+            pane(122).description(),
+            Some("Interactive terminal: keyboard input is sent to this program.")
+        );
+        assert_eq!(pane(201).label(), Some("Terminal pane 21 output"));
+        let observer_lines = pane(201).children();
+        assert_eq!(observer_lines.len(), 1);
+        assert_eq!(pane(observer_lines[0].0).value(), Some("output from build-7f3a"));
+        assert_eq!(pane(202).label(), Some("Terminal pane 22 output"));
+        assert_eq!(update.focus, AccessNodeId(202));
+    }
+
+    #[test]
     fn only_a_node_s_own_action_is_honoured() {
         let tree = tree_with(&[Hit::Tab(0)]);
         let id = tree
@@ -300,7 +422,10 @@ mod tests {
             target_node: AccessNodeId(id.0),
             data: None,
         };
-        assert_eq!(action_for_request(&tree, &click), Some(id));
+        assert_eq!(
+            action_for_request(&tree, &click),
+            Some((id, AccessAction::Click))
+        );
         let focus = accesskit::ActionRequest {
             action: AccessAction::Focus,
             ..click.clone()
@@ -315,5 +440,33 @@ mod tests {
             ..click
         };
         assert_eq!(action_for_request(&tree, &gone), None);
+    }
+
+    #[test]
+    fn virtual_sidebar_rows_support_focus_and_activation_independently() {
+        let mut tree = tree_with(&[Hit::Tab(0)]);
+        let root = tree.root();
+        let id = NodeId(0x1234);
+        let mut row = super::super::Node::new(id, Some(root), 5, Role::TreeItem, "Worktree tail");
+        row.action = Some(Action::Activate(Hit::SidebarRow(99)));
+        tree.insert(row);
+        let focus = accesskit::ActionRequest {
+            action: AccessAction::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: AccessNodeId(id.0),
+            data: None,
+        };
+        let click = accesskit::ActionRequest {
+            action: AccessAction::Click,
+            ..focus.clone()
+        };
+        assert_eq!(
+            action_for_request(&tree, &focus),
+            Some((id, AccessAction::Focus))
+        );
+        assert_eq!(
+            action_for_request(&tree, &click),
+            Some((id, AccessAction::Click))
+        );
     }
 }

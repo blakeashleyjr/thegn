@@ -1060,9 +1060,15 @@ impl App {
         };
         let l = self.layout();
         let Some(side) = l.sidebar else { return };
-        let (rects, _) = layout::sidebar_rows(&self.rows, side, self.scale);
-        let Some(r) = rects.get(i) else { return };
-        let anchor = (r.x + r.w * 0.4, r.y + r.h - self.scroll.round());
+        if self.rows.get(i).is_none() {
+            return;
+        }
+        let list = layout::sidebar_list(side, self.scale);
+        let top = list.y + self.sidebar_geometry.top(i);
+        let anchor = (
+            side.x + side.w * 0.4,
+            top + self.sidebar_geometry.height(i) - self.scroll.round(),
+        );
         self.open_row_menu(i, anchor, fx);
     }
 

@@ -30,19 +30,29 @@ window "thegn"
     button "Close tab shell-0003, and 2 more panes" (actionable)
     button "New tab" (actionable)
   group "Terminal panes"
-    group "Terminal: cargo · build-7f3a" (actionable)
+    group "Terminal: cargo · build-7f3a" (actionable) -- "Observer terminal: output is readable; keyboard input is not sent to this program."
       button "Pane interaction mode: observer, keys do not reach the program" (actionable)
       button "Fit terminal to pane, cargo · build-7f3a" (actionable)
       button "Split pane right, cargo · build-7f3a" (actionable)
       button "Split pane down, cargo · build-7f3a" (actionable)
       button "Close pane, cargo · build-7f3a" (actionable)
-    group "Terminal: shell-0002" (actionable)
+      log "cargo · build-7f3a output" (29 lines)
+        | $ cargo build --release
+        |    Compiling proc-macro2 v0.20.2
+        |    Compiling unicode-ident v0.6.8
+        |    Compiling quote v0.28.10
+      text "Cursor at row 16, column 1"
+    group "Terminal: shell-0002" (actionable) -- "Interactive terminal: keyboard input is sent to this program."
       button "Pane interaction mode: interactive, keys go to the program" (actionable)
       button "Fit terminal to pane, shell-0002" [disabled]
       button "Split pane right, shell-0002" (actionable)
       button "Split pane down, shell-0002" (actionable)
       button "Close pane, shell-0002" (actionable)
-    group "Terminal: shell-0003" [focused] (actionable)
+      log "shell-0002 output" (16 lines)
+        | thegn demo shell — type `help`
+        | merry-stream ❯
+      text "Cursor at row 2, column 16"
+    group "Terminal: shell-0003" [focused] (actionable) -- "Interactive terminal: keyboard input is sent to this program."
       button "Pane interaction mode: interactive, keys go to the program" (actionable)
       button "Fit terminal to pane, shell-0003" [disabled]
       button "Split pane right, shell-0003" (actionable)

@@ -135,6 +135,7 @@ fn demo_and_each_current_overlay_match_accessibility_text_goldens() {
     type Scene = fn(&mut Rig);
     let cases: &[(&str, Scene)] = &[
         ("demo", scenes::one_pane),
+        ("two_panes", scenes::two_panes_accessibility),
         ("palette", scenes::palette),
         ("palette_detach", scenes::palette_detach),
         ("dialog", dialog),
@@ -391,6 +392,325 @@ fn app_focus_is_exposed_on_the_focused_terminal_pane() {
     let focused: Vec<_> = sidebar.nodes().filter(|n| n.states.focused).collect();
     assert_eq!(focused.len(), 1);
     assert_eq!(focused[0].role, thegn_gui::a11y::Role::TreeItem);
+}
+
+#[test]
+fn every_visible_pane_has_output_and_only_the_focused_pane_owns_terminal_focus() {
+    let (_, tree) = tree_of("two_panes", scenes::two_panes_accessibility);
+    let panes: Vec<_> = tree
+        .nodes()
+        .filter(|node| matches!(node.hit, Some(Hit::Pane(_))))
+        .collect();
+    assert_eq!(
+        panes.len(),
+        2,
+        "both visible pane containers are present: {}",
+        tree.dump()
+    );
+    let modes: Vec<_> = tree
+        .nodes()
+        .filter(|node| matches!(node.hit, Some(Hit::PaneMode(_))))
+        .collect();
+    assert!(modes.iter().any(|node| node.name.contains("observer")));
+    assert!(modes.iter().any(|node| node.name.contains("interactive")));
+
+    let logs: Vec<_> = tree
+        .nodes()
+        .filter(|node| node.role == thegn_gui::a11y::Role::Log)
+        .collect();
+    assert_eq!(
+        logs.len(),
+        2,
+        "both panes expose their screen text: {}",
+        tree.dump()
+    );
+    assert!(logs.iter().any(|node| {
+        node.value
+            .as_deref()
+            .is_some_and(|value| value.contains("observer-pane-marker"))
+    }));
+    assert!(logs.iter().any(|node| {
+        node.value
+            .as_deref()
+            .is_some_and(|value| value.contains("interactive-pane-marker"))
+    }));
+    assert_eq!(logs.iter().filter(|node| node.states.focused).count(), 1);
+    assert!(logs
+        .iter()
+        .find(|node| node.states.focused)
+        .unwrap()
+        .value
+        .as_deref()
+        .unwrap()
+        .contains("interactive-pane-marker"));
+}
+
+#[test]
+fn chipless_observer_mode_and_output_are_exposed_in_single_and_split_layouts() {
+    let mut rig = Rig::new(64, 640, 1.0);
+    rig.view.set_a11y_names(true);
+    rig.act(UiAction::ToggleSidebar);
+    rig.act(UiAction::TogglePanel);
+    let observer = rig.attach_demo("build-7f3a", 0);
+    rig.output(observer, b"\nobs1\r\n");
+    rig.settle(80);
+
+    let neutral_tree = |rig: &Rig| {
+        let map = rig.view.hit_map().lock().clone();
+        Tree::from_app(&rig.app, &map)
+    };
+    let single = neutral_tree(&rig);
+    let single_pane = single
+        .nodes()
+        .find(|node| node.hit == Some(Hit::Pane(observer)))
+        .expect("the single observer pane is projected");
+    assert_eq!(
+        single_pane.description.as_deref(),
+        Some("Observer terminal: output is readable; keyboard input is not sent to this program.")
+    );
+    assert!(!single.nodes().any(|node| node.hit == Some(Hit::PaneMode(observer))));
+    let single_log = single
+        .nodes()
+        .find(|node| node.role == thegn_gui::a11y::Role::Log)
+        .expect("the observer output is projected");
+    assert!(single_log
+        .value
+        .as_deref()
+        .is_some_and(|value| value.contains("obs1")));
+
+    // Widen the window so the interactive shell has room to render its marker;
+    // the initial state above specifically exercises the chipless width.
+    rig.resize(120, 640);
+    let interactive = rig.open_demo_shell(UiAction::SplitRight);
+    rig.output(observer, b"\nobs2\r\n");
+    rig.output(interactive, b"\nsh2\r\n");
+    rig.settle(80);
+    let split = neutral_tree(&rig);
+    let pane_description = |pane| {
+        split
+            .nodes()
+            .find(|node| node.hit == Some(Hit::Pane(pane)))
+            .and_then(|node| node.description.as_deref())
+    };
+    assert_eq!(
+        pane_description(observer),
+        Some("Observer terminal: output is readable; keyboard input is not sent to this program.")
+    );
+    assert_eq!(
+        pane_description(interactive),
+        Some("Interactive terminal: keyboard input is sent to this program.")
+    );
+    assert!(!split.nodes().any(|node| node.hit == Some(Hit::PaneMode(observer))));
+    let logs: Vec<_> = split
+        .nodes()
+        .filter(|node| node.role == thegn_gui::a11y::Role::Log)
+        .collect();
+    assert_eq!(logs.len(), 2);
+    assert!(logs
+        .iter()
+        .any(|node| node.value.as_deref().is_some_and(|v| v.contains("obs2"))));
+    assert!(logs
+        .iter()
+        .any(|node| node.value.as_deref().is_some_and(|v| v.contains("sh2"))));
+    assert_eq!(logs.iter().filter(|node| node.states.focused).count(), 1);
+}
+
+#[test]
+#[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() {
+    use thegn_gui::a11y::native::tree_update;
+    use thegn_gui::net::PaneId;
+
+    fn tree_and_update(rig: &Rig) -> (Tree, accesskit::TreeUpdate) {
+        let map = rig.view.hit_map().lock().clone();
+        let tree = Tree::from_app(&rig.app, &map);
+        let update = tree_update(&tree);
+        (tree, update)
+    }
+
+    fn pane_access_node<'a>(
+        tree: &Tree,
+        update: &'a accesskit::TreeUpdate,
+        pane: PaneId,
+    ) -> (NodeId, &'a accesskit::Node) {
+        let id = tree
+            .nodes()
+            .find(|node| node.hit == Some(Hit::Pane(pane)))
+            .expect("visible pane node")
+            .id;
+        let node = update
+            .nodes
+            .iter()
+            .find(|(access_id, _)| access_id.0 == id.0)
+            .map(|(_, node)| node)
+            .expect("pane in native tree update");
+        (id, node)
+    }
+
+    fn native_log_marker(
+        update: &accesskit::TreeUpdate,
+        pane: &accesskit::Node,
+        expected_marker: &str,
+    ) -> accesskit::NodeId {
+        let log_id = pane
+            .children()
+            .iter()
+            .find(|child_id| {
+                update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| id.0 == child_id.0)
+                    .is_some_and(|(_, node)| node.role() == accesskit::Role::Log)
+            })
+            .copied()
+            .expect("pane owns a native log");
+        let (_, log) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == log_id.0)
+            .expect("pane log is in native tree update");
+        let pane_id = pane
+            .label()
+            .and_then(|label| label.strip_prefix("Terminal pane "))
+            .and_then(|label| label.split_once(": "))
+            .map(|(pane_id, _)| pane_id)
+            .expect("pane native label includes its stable pane ID");
+        assert_eq!(
+            log.label(),
+            Some(format!("Terminal pane {pane_id} output").as_str())
+        );
+        let marker_is_in_own_log = log.children().iter().any(|line_id| {
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| id.0 == line_id.0)
+                .and_then(|(_, line)| line.value())
+                .is_some_and(|line| line.contains(expected_marker))
+        });
+        assert!(marker_is_in_own_log, "native pane log lacks {expected_marker:?}");
+        log_id
+    }
+
+    let mut rig = Rig::new(64, 640, 1.0);
+    rig.view.set_a11y_names(true);
+    rig.act(UiAction::ToggleSidebar);
+    rig.act(UiAction::TogglePanel);
+    let observer = rig.attach_demo("build-7f3a", 0);
+    rig.settle(80);
+    let (single_tree, single_update) = tree_and_update(&rig);
+    let (survivor_id, single_pane) = pane_access_node(&single_tree, &single_update, observer);
+    let survivor_title = rig.app.panes[&observer].display_title().to_string();
+    assert_eq!(
+        single_pane.label(),
+        Some(format!("Terminal pane {observer}: {survivor_title}").as_str())
+    );
+    assert_eq!(
+        single_pane.description(),
+        Some("Observer terminal: output is readable; keyboard input is not sent to this program.")
+    );
+    assert!(
+        !single_tree
+            .nodes()
+            .any(|node| node.hit == Some(Hit::PaneMode(observer))),
+        "the narrow single observer has no mode chip"
+    );
+    rig.resize(120, 640);
+    let neighbor = rig.open_demo_shell(UiAction::SplitRight);
+    rig.output(observer, b"\nobs1\r\n");
+    rig.output(neighbor, b"\nsh2\r\n");
+    rig.settle(80);
+    let (split_tree, split_update) = tree_and_update(&rig);
+    let (split_survivor_id, split_survivor) = pane_access_node(&split_tree, &split_update, observer);
+    assert_eq!(split_survivor_id, survivor_id);
+    assert_eq!(split_survivor.label(), single_pane.label());
+    assert_eq!(
+        split_survivor.description(),
+        Some("Observer terminal: output is readable; keyboard input is not sent to this program.")
+    );
+    let (_, interactive_pane) = pane_access_node(&split_tree, &split_update, neighbor);
+    assert_eq!(
+        interactive_pane.description(),
+        Some("Interactive terminal: keyboard input is sent to this program.")
+    );
+    assert!(
+        !split_tree
+            .nodes()
+            .any(|node| node.hit == Some(Hit::PaneMode(observer))),
+        "the narrow observer has no mode chip"
+    );
+    let logs: Vec<_> = split_tree
+        .nodes()
+        .filter(|node| node.role == thegn_gui::a11y::Role::Log)
+        .collect();
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().any(|node| {
+        node.value
+            .as_deref()
+            .is_some_and(|v| v.contains("obs1"))
+    }));
+    assert!(logs.iter().any(|node| {
+        node.value
+            .as_deref()
+            .is_some_and(|v| v.contains("sh2"))
+    }));
+    let observer_log = native_log_marker(
+        &split_update,
+        pane_access_node(&split_tree, &split_update, observer).1,
+        "obs1",
+    );
+    let interactive_log = native_log_marker(
+        &split_update,
+        pane_access_node(&split_tree, &split_update, neighbor).1,
+        "sh2",
+    );
+    assert_eq!(
+        split_update.focus.0,
+        logs.iter().find(|node| node.states.focused).unwrap().id.0
+    );
+    assert_eq!(split_update.focus, interactive_log);
+    assert!(logs
+        .iter()
+        .find(|node| node.states.focused)
+        .unwrap()
+        .value
+        .as_deref()
+        .unwrap()
+        .contains("sh2"));
+
+    rig.act(UiAction::FocusPane(thegn_ui_core::center::Move::Left));
+    rig.settle(80);
+    let (focused_tree, focused_update) = tree_and_update(&rig);
+    let focused_logs: Vec<_> = focused_tree
+        .nodes()
+        .filter(|node| node.role == thegn_gui::a11y::Role::Log && node.states.focused)
+        .collect();
+    assert_eq!(focused_logs.len(), 1);
+    assert_eq!(focused_update.focus.0, focused_logs[0].id.0);
+    let focused_observer = pane_access_node(&focused_tree, &focused_update, observer).1;
+    assert_eq!(
+        native_log_marker(&focused_update, focused_observer, "obs1"),
+        observer_log
+    );
+    assert_eq!(focused_update.focus, observer_log);
+    assert!(focused_logs[0]
+        .value
+        .as_deref()
+        .unwrap()
+        .contains("obs1"));
+
+    rig.act(UiAction::FocusPane(thegn_ui_core::center::Move::Right));
+    rig.act(UiAction::ClosePane);
+    rig.settle(80);
+    let (closed_tree, closed_update) = tree_and_update(&rig);
+    let (closed_survivor_id, closed_survivor) =
+        pane_access_node(&closed_tree, &closed_update, observer);
+    assert_eq!(closed_survivor_id, survivor_id);
+    assert_eq!(closed_survivor.label(), single_pane.label());
+    assert_eq!(
+        native_log_marker(&closed_update, closed_survivor, "obs1"),
+        observer_log
+    );
+    assert_eq!(closed_update.focus, observer_log);
 }
 
 #[test]

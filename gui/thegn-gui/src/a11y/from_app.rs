@@ -69,6 +69,14 @@ impl Tree {
                     node.name = format!("Terminal: {}", pane_title(app, id));
                     node.states.focused =
                         app.focus == Focus::Center && focused_pane(app) == Some(id);
+                    node.description = app.panes.get(&id).map(|pane| {
+                        if pane.interactive {
+                            "Interactive terminal: keyboard input is sent to this program."
+                        } else {
+                            "Observer terminal: output is readable; keyboard input is not sent to this program."
+                        }
+                        .to_string()
+                    });
                 }
                 Hit::PaneMode(id) => {
                     let mode = if app.panes.get(&id).is_some_and(|p| p.interactive) {
@@ -124,8 +132,8 @@ impl Tree {
         }
     }
 
-    /// One group per pane, its toolbar inside it, and for the focused pane
-    /// its screen as a log plus its cursor and search field.
+    /// One group per pane, its toolbar inside it, and each visible pane's
+    /// screen as a log plus its cursor and search field.
     fn add_panes(&mut self, app: &App) {
         let pane_nodes: Vec<(NodeId, PaneId)> = self
             .nodes
@@ -147,9 +155,6 @@ impl Tree {
         }
         let focused = focused_pane(app);
         for (parent, id) in pane_nodes {
-            if Some(id) != focused {
-                continue;
-            }
             let Some(pane) = app.panes.get(&id) else {
                 continue;
             };
@@ -176,7 +181,7 @@ impl Tree {
                 &format!("{} output", pane.display_title()),
             );
             node.value = Some(lines.join("\n"));
-            node.states.focused = app.focus == Focus::Center;
+            node.states.focused = app.focus == Focus::Center && Some(id) == focused;
             self.insert(node);
             if snapshot.cursor_visible && snapshot.display_offset == 0 {
                 let cursor = NodeId::from_element(ElementId::new(0xA12, &(id, "cursor")));
@@ -253,15 +258,66 @@ impl Tree {
     /// Nest the sidebar rows by depth (project, worktree, session) and hang
     /// each row's "+" button inside its row.
     fn add_sidebar_tree(&mut self, app: &App) {
+        // The hit map can survive a sidebar visibility/layout change until
+        // the next paint. Drop its index-backed row controls before any early
+        // return so delayed native requests cannot target hidden rows.
+        self.nodes
+            .retain(|_, node| !matches!(node.hit, Some(Hit::SidebarRow(_) | Hit::SidebarPlus(_))));
+        // Do not materialize the daemon-owned list while the sidebar is
+        // hidden, squeezed out of the layout, or excluded by a modal layer.
+        // A visible empty sidebar still needs a tree node so the projection
+        // remains rooted when there are no painted row hits.
+        if app.layout().sidebar.is_none() || modal_zone(app).is_some() {
+            return;
+        }
         let tree_group = Self::group_id(12);
-        let rows: Vec<(usize, NodeId)> = self
-            .nodes
-            .values()
-            .filter_map(|n| match n.hit {
-                Some(Hit::SidebarRow(i)) => Some((i, n.id)),
-                _ => None,
-            })
-            .collect();
+        self.ensure_group(12);
+        let mut rows: Vec<(usize, NodeId)> = Vec::with_capacity(app.rows.len());
+        // Painted rows are virtualised. Keep the whole daemon-projected tree
+        // available to assistive technology, using the same stable identity
+        // as the row will have when it enters the painted window.
+        for (index, row) in app.rows.iter().enumerate() {
+            let hit = Hit::SidebarRow(index);
+            let id = NodeId::from_element(ElementId::new(12, &row.key));
+            let mut node = Node::new(
+                id,
+                Some(tree_group),
+                zone_order(12) | ((index as u64 + 1) << 8),
+                Role::TreeItem,
+                "",
+            );
+            name_row(app, index, &mut node);
+            // Both native Focus and Click are dispatched against this stable
+            // row identity. The request kind selects focus versus activation.
+            node.action = Some(Action::Activate(hit));
+            node.hit = Some(hit);
+            node.sidebar_key = Some(row.key.clone());
+            node.states.focused = app.focus == Focus::Sidebar
+                && app.menu.is_none()
+                && app.pair.is_none()
+                && app.selected.as_ref() == Some(&row.key);
+            self.insert(node);
+            rows.push((index, id));
+            if matches!(&row.kind, crate::model::RowKind::Worktree { .. }) {
+                let plus_id = NodeId::from_element(ElementId::new(12, &row.key).child("plus"));
+                let mut plus = Node::new(
+                    plus_id,
+                    Some(id),
+                    1,
+                    Role::Button,
+                    &format!("New session in {}", short_row_name(row)),
+                );
+                plus.action = Some(Action::Activate(Hit::SidebarPlus(index)));
+                plus.hit = Some(Hit::SidebarPlus(index));
+                plus.sidebar_key = Some(row.key.clone());
+                self.insert(plus);
+            }
+        }
+        for (index, id) in &rows {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.order = zone_order(12) | ((*index as u64 + 1) << 8);
+            }
+        }
         let mut by_order: Vec<_> = rows.clone();
         by_order.sort_by_key(|(i, _)| *i);
         let mut ancestors: Vec<(u8, NodeId)> = Vec::new();
@@ -280,18 +336,6 @@ impl Tree {
                 node.parent = Some(parent);
             }
             ancestors.push((row.depth, id));
-        }
-        let names: std::collections::BTreeMap<usize, (NodeId, String)> = rows
-            .iter()
-            .filter_map(|(i, id)| Some((*i, (*id, short_row_name(app.rows.get(*i)?)))))
-            .collect();
-        for node in self.nodes.values_mut() {
-            if let Some(Hit::SidebarPlus(i)) = node.hit
-                && let Some((row, name)) = names.get(&i)
-            {
-                node.parent = Some(*row);
-                node.name = format!("New session in {name}");
-            }
         }
     }
 

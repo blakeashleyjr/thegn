@@ -437,6 +437,13 @@ pub mod scenes {
         panel(r, "thegn/merry-stream", panel_ready());
     }
 
+    pub fn two_panes_accessibility(r: &mut Rig) {
+        let observer = r.attach_demo("build-7f3a", 0);
+        let interactive = r.open_demo_shell(UiAction::SplitRight);
+        r.output(observer, b"\r\nobserver-pane-marker\r\n");
+        r.output(interactive, b"\r\ninteractive-pane-marker\r\n");
+    }
+
     pub fn one_pane_high_contrast(r: &mut Rig) {
         one_pane(r);
         r.app.theme = r.app.theme.high_contrast();

@@ -106,7 +106,7 @@ impl NetThread {
                         }
                     }
                     NetKind::Live { socket } => {
-                        match Client::connect(Endpoint::Unix(socket.clone())) {
+                        match Client::connect(crate::cli::local_endpoint(&socket)) {
                             Ok(c) => {
                                 let client = c.with_reconnect(ReconnectPolicy::default());
                                 local.block_on(

@@ -63,7 +63,7 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "HtmlElement", "CssStyleDeclaration", "EventTarget", "Event", "KeyboardEvent", "Location", "History", "Storage", "MediaQueryList", "console"] }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "NodeList", "HtmlElement", "CssStyleDeclaration", "EventTarget", "Event", "KeyboardEvent", "Location", "History", "Storage", "MediaQueryList", "console"] }
 console_error_panic_hook = "0.1"
 
 # Tests only: property tests, and the software renderer (`cpu`) so the app can

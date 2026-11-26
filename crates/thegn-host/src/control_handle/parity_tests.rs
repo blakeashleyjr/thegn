@@ -910,6 +910,123 @@ async fn a_handle_from_a_selection_runs_calls_for_every_choice_that_needs_no_dae
 }
 
 #[tokio::test]
+async fn a_tui_session_open_uses_the_same_control_api_with_daemon_disabled_or_enabled() {
+    let state = IsolatedState::new();
+    let waker: Arc<dyn Waker> = Arc::new(NoWake);
+
+    // Exercise the TUI's selected entry point with a disposable disabled-mode
+    // profile. The enabled-mode fixture is reached through the same socket a
+    // TUI would use after ensure_daemon finds or starts the local daemon.
+    let mut disabled_seed = super::fixture::seed(&state, "tui-disabled");
+    Arc::make_mut(&mut disabled_seed.config).daemon.enabled = false;
+    let disabled = ControlHandle::from_choice(
+        select_transport(&SelectInputs {
+            caller: Caller::Tui,
+            daemon_enabled: disabled_seed.config.daemon.enabled,
+            ..Default::default()
+        })
+        .unwrap(),
+        waker.clone(),
+        || disabled_seed,
+        || async { panic!("disabled mode must not start or connect to a daemon") },
+    )
+    .await
+    .unwrap();
+
+    let mut enabled_seed = super::fixture::seed(&state, "daemon-fixture");
+    Arc::make_mut(&mut enabled_seed.config).daemon.enabled = true;
+    let enabled_route = enabled_seed.config.daemon.enabled;
+    let daemon_host = ControlHandle::in_process(enabled_seed, Arc::new(NoWake));
+    daemon_host.try_bind().await;
+    let daemon = daemon_host.over_its_socket(Arc::new(NoWake)).await;
+    let Transport::Socket(client) = &*daemon.transport else {
+        unreachable!("the enabled fixture is a local-socket service");
+    };
+    let client = client.clone();
+    let enabled = ControlHandle::from_choice(
+        select_transport(&SelectInputs {
+            caller: Caller::Tui,
+            daemon_enabled: enabled_route,
+            ..Default::default()
+        })
+        .unwrap(),
+        waker,
+        || panic!("enabled mode must use the daemon service"),
+        || async move { Ok(client) },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(disabled.transport_kind(), TransportKind::InProcess);
+    assert_eq!(enabled.transport_kind(), TransportKind::LocalSocket);
+
+    let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+    let spec = OpenSpec {
+        argv: vec![sh, "-c".into(), "exec cat".into()],
+        rows: 24,
+        cols: 80,
+        ..Default::default()
+    };
+    let local_session = disabled.open(spec.clone()).await.unwrap();
+    let daemon_session = enabled.open(spec).await.unwrap();
+    assert_ne!(local_session.id, daemon_session.id);
+    for (name, handle, session) in [
+        ("in-process", &disabled, &local_session.id),
+        ("daemon socket", &enabled, &daemon_session.id),
+    ] {
+        let rows = handle.sessions().await.unwrap();
+        assert!(
+            rows.iter().any(|row| row.id == *session),
+            "{name} returned a session id owned by the service"
+        );
+    }
+
+    // Close through the API on both transports. UI teardown then has no
+    // outstanding child to leave behind, matching the daemon fixture's kill.
+    disabled.kill(&local_session.id).await.unwrap();
+    enabled.kill(&daemon_session.id).await.unwrap();
+    for (name, handle, session) in [
+        ("in-process", &disabled, &local_session.id),
+        ("daemon socket", &enabled, &daemon_session.id),
+    ] {
+        wait_for_exited_session(handle, session, name).await;
+    }
+    let disabled_socket = disabled.hosted_control_socket().unwrap().to_path_buf();
+    assert!(disabled.hosted_control_socket_bound().await);
+    disabled.shutdown().await;
+    assert!(
+        !disabled_socket.exists(),
+        "disabled TUI service unlinks its listener on exit"
+    );
+    daemon_host.shutdown().await;
+}
+
+/// Wait for the service's durable exited roster row instead of the `wait`
+/// endpoint. Session teardown publishes the tombstone and exit event before it
+/// removes the live child entry; `wait` can observe that gap and answer
+/// `NotFound` even though the child was successfully reaped.
+async fn wait_for_exited_session(handle: &ControlHandle, session: &str, name: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let rows = handle
+            .sessions()
+            .await
+            .unwrap_or_else(|error| panic!("{name} session roster failed: {error}"));
+        if rows
+            .iter()
+            .any(|row| row.id == session && row.exited_at_ms.is_some())
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{name} child was not reaped before the deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn an_unreachable_unix_socket_is_a_transport_failure_not_a_refusal() {
     let state = IsolatedState::new();
     let handle = ControlHandle::socket(

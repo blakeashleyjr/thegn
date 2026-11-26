@@ -284,7 +284,7 @@ impl GitFactsWatch {
     }
 
     #[cfg(test)]
-    fn wait_for_registration(&self) {
+    pub(super) fn wait_for_registration(&self) {
         let (done, ready) = mpsc::channel();
         self.running
             .lock()

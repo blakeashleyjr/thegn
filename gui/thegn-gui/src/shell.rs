@@ -151,6 +151,12 @@ pub enum UserEvent {
     /// Browser accessibility activation for a stable model node.
     #[cfg(target_arch = "wasm32")]
     A11yActivate(crate::a11y::NodeId),
+    #[cfg(target_arch = "wasm32")]
+    A11ySidebarMove(crate::actions::SidebarKey),
+    #[cfg(target_arch = "wasm32")]
+    A11yFocusSidebar,
+    #[cfg(target_arch = "wasm32")]
+    A11yFocusCenter,
     /// Desktop: the platform accessibility adapter wants something (a
     /// screen reader connected, asked for an action, or left).
     #[cfg(all(
@@ -403,6 +409,9 @@ pub struct Shell {
     #[cfg(target_arch = "wasm32")]
     layout_frozen: bool,
     window_requested: bool,
+    /// Optional native fixture receipt, written only after a frame is presented.
+    #[cfg(not(target_arch = "wasm32"))]
+    render_receipt: Option<std::path::PathBuf>,
     facts: StatusFacts,
     facts_at: Option<Instant>,
     keys: keys::ChordGate,
@@ -648,6 +657,10 @@ impl Shell {
             #[cfg(target_arch = "wasm32")]
             layout_frozen: false,
             window_requested: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            render_receipt: std::env::var_os("THEGN_GUI_RENDER_RECEIPT")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from),
             facts: StatusFacts::default(),
             facts_at: None,
             keys,
@@ -828,6 +841,11 @@ impl Shell {
             .and_then(|m| m.refresh_rate_millihertz());
         self.core.pacer.set_refresh_millihertz(mhz);
         gfx.view.set_reduced_motion(self.opts.config.reduced_motion);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.render_receipt.is_some() {
+            // The fixture receipt uses the same names captured beside painted text.
+            gfx.view.set_a11y_names(true);
+        }
         // The browser mirrors the tree into the DOM from the first frame.
         #[cfg(target_arch = "wasm32")]
         gfx.view.set_a11y_names(true);
@@ -1177,8 +1195,12 @@ impl Shell {
             A11yEvent::ActionRequested(request) => {
                 let map = self.app.hit_map().lock().clone();
                 let tree = crate::a11y::Tree::from_app(&self.app, &map);
-                if let Some(id) = crate::a11y::native::action_for_request(&tree, &request) {
-                    let effects = tree.activate(id, &mut self.app);
+                if let Some((id, action)) = crate::a11y::native::action_for_request(&tree, &request) {
+                    let effects = if action == accesskit::Action::Focus {
+                        tree.focus(id, &mut self.app)
+                    } else {
+                        tree.activate(id, &mut self.app)
+                    };
                     self.apply(effects, Some(event_loop));
                 }
             }
@@ -1487,6 +1509,30 @@ impl ApplicationHandler<UserEvent> for Shell {
                 let effects = self.a11y_tree.activate(id, &mut self.app);
                 self.apply(effects, Some(event_loop));
             }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11ySidebarMove(direction) => {
+                let mut effects = self.app.update(crate::app::UiEvent::Action(
+                    crate::actions::UiAction::FocusSidebar,
+                ));
+                effects.extend(self.app.update(crate::app::UiEvent::Action(
+                    crate::actions::UiAction::Sidebar(direction),
+                )));
+                self.apply(effects, Some(event_loop));
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11yFocusSidebar => {
+                let effects = self.app.update(crate::app::UiEvent::Action(
+                    crate::actions::UiAction::FocusSidebar,
+                ));
+                self.apply(effects, Some(event_loop));
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::A11yFocusCenter => {
+                let effects = self.app.update(crate::app::UiEvent::Action(
+                    crate::actions::UiAction::FocusCenter,
+                ));
+                self.apply(effects, Some(event_loop));
+            }
             #[cfg(all(
                 feature = "a11y",
                 not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
@@ -1667,16 +1713,18 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.facts_at = Some(now);
                 }
                 let Some(g) = &mut self.gfx else { return };
-                let mut painter = FramePainter {
-                    gfx: g,
-                    app: &self.app,
-                    facts: &self.facts,
-                    refresh_status,
-                    log_stats: self.opts.log_stats,
-                    mode: self.core.pacer.mode(),
-                };
                 let before = self.core.counters().presents;
-                self.core.frame(now, &mut painter);
+                {
+                    let mut painter = FramePainter {
+                        gfx: g,
+                        app: &self.app,
+                        facts: &self.facts,
+                        refresh_status,
+                        log_stats: self.opts.log_stats,
+                        mode: self.core.pacer.mode(),
+                    };
+                    self.core.frame(now, &mut painter);
+                }
                 if let Some(why) = self.core.take_fatal() {
                     log::error!("{why}");
                     event_loop.exit();
@@ -1684,6 +1732,16 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 if self.core.counters().presents > before && self.app.animating() {
                     self.update(UiEvent::FramePresented, event_loop);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.core.counters().presents > before {
+                    if let Some(path) = &self.render_receipt {
+                        let map = self.app.hit_map().lock().clone();
+                        let tree = crate::a11y::Tree::from_app(&self.app, &map);
+                        if let Err(error) = std::fs::write(path, tree.dump()) {
+                            log::warn!("could not write native render receipt: {error}");
+                        }
+                    }
                 }
                 #[cfg(any(
                     target_arch = "wasm32",

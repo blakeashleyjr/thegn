@@ -545,6 +545,33 @@ async fn the_git_watcher_follows_the_sidebar_subscription() {
     assert!(!hub.git_watch_running(), "the last unsubscribe tears it down");
 }
 
+/// A GUI whole-panel subscription includes the Git section. The watcher stays
+/// subscribed when another GUI route leaves, then stops on the final leave.
+#[tokio::test]
+async fn the_whole_panel_route_keeps_the_watcher_until_its_last_git_subscriber_leaves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = fake_checkout(tmp.path(), "a");
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    hub.register_paths(&roster_of(&[&a]));
+
+    let sidebar = hub.connect();
+    let panel = hub.connect();
+    sidebar.control.subscribe(&[TopicId::Sidebar]);
+    panel.control.subscribe(&[TopicId::Panel(a.clone())]);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(hub.git_watch_running(), "sidebar and whole-panel route are interested");
+
+    sidebar.control.unsubscribe(&[TopicId::Sidebar]);
+    assert!(hub.git_watch_running(), "the whole-panel Git section still needs the watcher");
+
+    panel.control.unsubscribe(&[TopicId::Panel(a)]);
+    assert!(!hub.git_watch_running(), "the final Git subscriber stops the watcher");
+}
+
 /// A git-state file change rebuilds the sidebar and forgets exactly that
 /// worktree's cached glyph facts; an idle hub with no events never rebuilds.
 #[tokio::test]
