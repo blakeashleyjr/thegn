@@ -143,6 +143,8 @@ schema.GitSyncReq.op
 schema.GitSyncReq.worktree
 schema.GitUnstageReply.unstaged
 schema.GitUnstageReq.worktree
+schema.InfoReply.report
+schema.InfoReply.schema
 schema.LaunchCatalogEntry.description
 schema.LaunchCatalogEntry.id
 schema.LaunchCatalogEntry.kind
@@ -176,6 +178,11 @@ schema.PluginsStatusReply.published
 schema.PoolTargetReply.target
 schema.PoolTargetReq.delta
 schema.PoolTargetReq.worktree
+schema.PrQueueAddReply.base_branch
+schema.PrQueueAddReply.branch
+schema.PrQueueAddReply.number
+schema.PrQueueAddReply.repo_root
+schema.PrQueueAddReq.worktree
 schema.PrQueueChecks.failed
 schema.PrQueueChecks.passed
 schema.PrQueueChecks.pending
@@ -193,6 +200,10 @@ schema.PrQueueListRow.state
 schema.PrQueueListRow.title
 schema.PrQueueListRow.updated_at
 schema.PrQueueQuery.repo
+schema.PrQueueRefreshReply.already_running
+schema.PrQueueRefreshReply.configured
+schema.PrQueueRefreshReply.started
+schema.PrQueueRefreshReq.repo
 schema.PrStatusRow.branch
 schema.PrStatusRow.fetched_at
 schema.PrStatusRow.number

@@ -71,34 +71,177 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
         return TickOutcome::Skipped("no queued PR rows");
     }
     for root in &repos {
-        drive_blocking(&ctx.cfg, root, DriveMode::Daemon, |msg| match msg {
-            PrqMsg::Failed(reason) => tracing::warn!(
-                target: "thegn::producers",
-                repo = %root.display(),
-                %reason,
-                "daemon pr queue pass failed"
-            ),
-            PrqMsg::Step {
-                key,
-                number,
-                branch,
-                status,
-                detail,
-            } => {
-                let wt = worktrees.get(key.as_str()).copied().unwrap_or_default();
-                crate::handlers::pr_queue::record_settled_step(
-                    &db, &key, wt, number, &branch, &status, &detail,
-                );
-            }
-            PrqMsg::Done(out) => {
-                for warning in &out.warnings {
-                    tracing::warn!(target: "thegn::producers", repo = %root.display(), %warning, "daemon pr queue pass");
-                }
-            }
-            PrqMsg::Note(_) | PrqMsg::ReviewTask { .. } => {}
-        });
+        // A repository a `pr_queue.refresh` is already driving is skipped, not
+        // driven twice at the same forge.
+        let Some(_pass) = PassGuard::try_begin(root) else {
+            continue;
+        };
+        run_pass(&ctx.cfg, root, &db, &worktrees);
     }
     TickOutcome::Done { work: repos.len() }
+}
+
+/// What a repository's pass slot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// A pass is running.
+    Running,
+    /// The last pass ended at this instant. Kept so a manual refresh can be
+    /// given a rate floor without a timer: the floor is read off the clock when
+    /// the next request arrives.
+    Finished(std::time::Instant),
+}
+
+/// The pass slots by canonical repository root, and the condvar a shutdown
+/// waits on until none is running.
+struct Passes {
+    slots: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Slot>>,
+    idle: std::sync::Condvar,
+}
+
+/// Repositories with a headless PR queue pass in flight (the tick's, or a
+/// `pr_queue.refresh`'s): one pass per repository at a time, so two never race
+/// the same rows and the same forge.
+static PASSES: std::sync::LazyLock<Passes> = std::sync::LazyLock::new(|| Passes {
+    slots: Default::default(),
+    idle: std::sync::Condvar::new(),
+});
+
+/// The shortest time between two passes over one repository when a person
+/// asks for the second (`pr_queue.refresh`). The producer's own cadence is
+/// not held to it.
+pub(crate) const MANUAL_REFRESH_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// RAII claim on one repository's pass; released on drop.
+pub(crate) struct PassGuard(PathBuf);
+
+/// The answer to a request for a repository's pass slot.
+pub(crate) enum Begin {
+    /// The slot is yours.
+    Started(PassGuard),
+    /// A pass is already running.
+    Running,
+    /// A pass ended too recently for a manual request; ask again in this long.
+    Cooling(std::time::Duration),
+}
+
+/// The slot key: the canonical root, so a symlinked or differently spelled
+/// path cannot claim a second slot for one repository. Blocking (filesystem).
+fn slot_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+impl PassGuard {
+    /// Claim `root` for the producer tick: `None` when a pass for it is
+    /// already running. Not held to the manual floor.
+    pub(crate) fn try_begin(root: &Path) -> Option<PassGuard> {
+        match Self::begin(root, None, std::time::Instant::now()) {
+            Begin::Started(guard) => Some(guard),
+            Begin::Running | Begin::Cooling(_) => None,
+        }
+    }
+
+    /// Claim `root` for a manual request, held to `floor` since the last pass.
+    pub(crate) fn begin_manual(root: &Path, floor: std::time::Duration) -> Begin {
+        Self::begin(root, Some(floor), std::time::Instant::now())
+    }
+
+    /// [`Self::begin_manual`] with the clock passed in.
+    fn begin(root: &Path, floor: Option<std::time::Duration>, now: std::time::Instant) -> Begin {
+        let key = slot_key(root);
+        let mut slots = PASSES
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slots.get(&key).copied() {
+            Some(Slot::Running) => return Begin::Running,
+            Some(Slot::Finished(at)) => {
+                if let Some(floor) = floor {
+                    let since = now.saturating_duration_since(at);
+                    if since < floor {
+                        return Begin::Cooling(floor - since);
+                    }
+                }
+            }
+            None => {}
+        }
+        slots.insert(key.clone(), Slot::Running);
+        Begin::Started(PassGuard(key))
+    }
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        PASSES
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.0.clone(), Slot::Finished(std::time::Instant::now()));
+        PASSES.idle.notify_all();
+    }
+}
+
+/// Wait, at most `deadline`, for every running pass to end; `true` when none
+/// is running. A graceful shutdown calls this before it releases the
+/// producer leases, so a pass is not left acting at the forge without one.
+/// Blocking.
+pub(crate) fn wait_for_passes_idle(deadline: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + deadline;
+    let mut slots = PASSES
+        .slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if !slots.values().any(|slot| *slot == Slot::Running) {
+            return true;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        slots = PASSES
+            .idle
+            .wait_timeout(slots, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+}
+
+/// One headless pass over `root`'s queue, in [`DriveMode::Daemon`]: the body of
+/// both the tick and `pr_queue.refresh`. `worktrees` maps a queue key to the
+/// worktree its settled-step notification names. **Blocking** (forge and DB).
+pub(crate) fn run_pass(
+    cfg: &Config,
+    root: &Path,
+    db: &Db,
+    worktrees: &std::collections::HashMap<&str, &str>,
+) {
+    drive_blocking(cfg, root, DriveMode::Daemon, |msg| match msg {
+        PrqMsg::Failed(reason) => tracing::warn!(
+            target: "thegn::producers",
+            repo = %root.display(),
+            %reason,
+            "daemon pr queue pass failed"
+        ),
+        PrqMsg::Step {
+            key,
+            number,
+            branch,
+            status,
+            detail,
+        } => {
+            let wt = worktrees.get(key.as_str()).copied().unwrap_or_default();
+            crate::handlers::pr_queue::record_settled_step(
+                db, &key, wt, number, &branch, &status, &detail,
+            );
+        }
+        PrqMsg::Done(out) => {
+            for warning in &out.warnings {
+                tracing::warn!(target: "thegn::producers", repo = %root.display(), %warning, "daemon pr queue pass");
+            }
+        }
+        PrqMsg::Note(_) | PrqMsg::ReviewTask { .. } => {}
+    });
 }
 
 /// The distinct repo roots with at least one row the driver would still
@@ -178,7 +321,7 @@ fn daemon_pickup_with(
 
 /// The automation pause flag, fail-closed: a DB that cannot be opened or read
 /// counts as paused.
-fn automation_paused() -> bool {
+pub(crate) fn automation_paused() -> bool {
     match Db::open() {
         Ok(db) => thegn_core::automation_control::paused_fail_closed(&db),
         Err(error) => {
@@ -205,6 +348,86 @@ mod tests {
             issues,
             from_assignee_me: true,
         }
+    }
+
+    #[test]
+    fn one_pass_per_repository_at_a_time() {
+        let a = Path::new("/guard/test/a");
+        let b = Path::new("/guard/test/b");
+        let first = PassGuard::try_begin(a).expect("first claim");
+        assert!(PassGuard::try_begin(a).is_none(), "the same repo is busy");
+        let other = PassGuard::try_begin(b).expect("another repo is independent");
+        drop(first);
+        let again = PassGuard::try_begin(a).expect("released on drop");
+        drop((other, again));
+        assert!(PassGuard::try_begin(a).is_some());
+    }
+
+    #[test]
+    fn a_manual_request_is_held_to_the_floor_but_the_tick_is_not() {
+        use std::time::{Duration, Instant};
+        let root = Path::new("/guard/test/floor");
+        let floor = Duration::from_secs(30);
+        let t0 = Instant::now();
+        let Begin::Started(first) = PassGuard::begin(root, Some(floor), t0) else {
+            panic!("a repo never passed over starts at once");
+        };
+        assert!(matches!(
+            PassGuard::begin(root, Some(floor), t0),
+            Begin::Running
+        ));
+        drop(first);
+        // Just finished: a manual request waits out the rest of the floor.
+        match PassGuard::begin(root, Some(floor), Instant::now()) {
+            Begin::Cooling(left) => assert!(left <= floor && left > Duration::from_secs(25)),
+            _ => panic!("a manual request right after a pass must cool down"),
+        }
+        // The producer's own cadence is not held to the floor.
+        drop(PassGuard::try_begin(root).expect("the tick may start at once"));
+        // Past the floor a manual request starts again.
+        let later = Instant::now() + floor + Duration::from_secs(1);
+        assert!(matches!(
+            PassGuard::begin(root, Some(floor), later),
+            Begin::Started(_)
+        ));
+    }
+
+    #[test]
+    fn one_repository_spelled_two_ways_has_one_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("repo");
+        std::fs::create_dir(&real).unwrap();
+        let spelled = dir.path().join("repo").join("..").join("repo");
+        let first = PassGuard::try_begin(&real).expect("first claim");
+        assert!(
+            PassGuard::try_begin(&spelled).is_none(),
+            "the same directory by another path is the same slot"
+        );
+        drop(first);
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_running_pass_and_wakes_when_it_ends() {
+        use std::time::Duration;
+        let root = Path::new("/guard/test/shutdown");
+        let guard = PassGuard::try_begin(root).expect("claim");
+        assert!(
+            !wait_for_passes_idle(Duration::from_millis(30)),
+            "a running pass is not idle"
+        );
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(guard);
+        });
+        // Another test's pass may be running too, so the answer is not asserted;
+        // the wait must return (woken or timed out), and ours must be over.
+        let _ = wait_for_passes_idle(Duration::from_secs(10));
+        ender.join().unwrap();
+        let slots = PASSES.slots.lock().unwrap();
+        assert!(matches!(
+            slots.get(&slot_key(root)),
+            Some(Slot::Finished(_))
+        ));
     }
 
     #[test]

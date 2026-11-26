@@ -21,9 +21,9 @@ with the helper or picker commit it calls. The machine-readable twin is
 | ---------------- | ------- |
 | `Local`          | 51      |
 | `Session`        | 49      |
-| `Catalog`        | 24      |
-| `CatalogMissing` | 21      |
-| `HostOnly`       | 13      |
+| `Catalog`        | 27      |
+| `CatalogMissing` | 16      |
+| `HostOnly`       | 15      |
 | **Total**        | **158** |
 
 `ACTION_SPECS` has 158 ids, not ~300 (150 at the audit base; main added
@@ -53,7 +53,7 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 128 of the 158 ids. The eight that closed the Local, Session
+The GUI implements 131 of the 158 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
@@ -62,17 +62,17 @@ covers three different things:
 | ---------------- | ----------- | ------- |
 | `Local`          | 51          | 51      |
 | `Session`        | 49          | 49      |
-| `Catalog`        | 24          | 24      |
-| `CatalogMissing` | 1           | 21      |
-| `HostOnly`       | 3           | 13      |
-| **Total**        | **128**     | **158** |
+| `Catalog`        | 27          | 27      |
+| `CatalogMissing` | 1           | 16      |
+| `HostOnly`       | 3           | 15      |
+| **Total**        | **131**     | **158** |
 
 | Kind                       | Count | Ids                                                                    |
 | -------------------------- | ----- | ---------------------------------------------------------------------- |
-| Implemented                | 128   | every id in the table above                                            |
+| Implemented                | 131   | every id in the table above                                            |
 | of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`       |
-| of which partial           | 5     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` |
-| The TUI's own, in full     | 119   | the rest                                                               |
+| of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
+| The TUI's own, in full     | 121   | the rest                                                               |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -181,9 +181,10 @@ The reasons:
 - `plugin-app-drafts`, `plugin-app-requests`: plugin app tabs are hosted by
   the UI process today. They stay `HostOnly` until plugin hosting has a
   client story.
-- `notify-dnd-toggle`, `notify-mode-cycle`: `NotifyState` is in-process. If
-  notification routing stays per-client they are `Local`; if it moves to the
-  daemon with hydration they need `notify.route_set`.
+- `notify-dnd-toggle`, `notify-mode-cycle`: `NotifyState` is the delivering
+  process's own routing (desktop toast, terminal bell, sound, push); the
+  daemon records without routing. Decided in lane V1: `HostOnly`, not a daemon
+  verb (see "Landed (lane V1)" under (b)).
 - `move-item-up`, `move-item-down`: sidebar order is DB positions, shared by
   every client, so it is a catalog write rather than a `SessionOp`; the
   worktree branch of the arm also re-files across folders.
@@ -340,6 +341,9 @@ The reasons:
 | `git-fetch`                  | Git fetch (all remotes, prune)       | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                         |
 | `mark-all-read`              | Notifications: Mark all as read      | `notify.mark_all_read`          | 28666: `attention::mark_all_read` — DB marks read + attention acks off-loop                                                         |
 | `rollback`                   | Rollback / discard changes…          | `git.discard`                   | `RollbackModal` selection routed through `git.discard`; daemon re-hashes every reviewed file before mutation                        |
+| `open-info`                  | Info screen                          | `info.get`                      | 27460: `detail::info::target_for` + `detail::info::spawn` → `cmd::info::gather`, now also the daemon's `info.get` (same `InfoReport`; redacted for a caller that is not admin) |
+| `pr-queue-add`               | PR queue: watch this PR              | `pr_queue.add`                  | 26413: `pr_queue::spawn_add` → `queue_pr` (also the daemon's `pr_queue.add`)                                                        |
+| `pr-queue-refresh`           | PR queue: refresh now                | `pr_queue.refresh`              | 26426: `pr_queue::spawn_drive`; the daemon's `pr_queue.refresh` starts the producer's own headless pass                             |
 
 ## CatalogMissing
 
@@ -356,15 +360,10 @@ The reasons:
 | `sweep-merged`          | Merge queue: sweep merged worktrees                  | `merge.sweep`             | 26650: `merge_queue::dispatch_sweep_merged` → `merge_sweep::spawn`                                                                                                                                                                                                          |
 | `merge-drain`           | Merge queue: drain (agent autopilot)                 | `merge.drain`             | 26663: `merge_queue::dispatch_drain` → agent-autopilot drain off-loop                                                                                                                                                                                                       |
 | `save-layout`           | Save layout as…                                      | `layouts.save`            | 27272 → commit 20160: `db.put_layout(name, spec_json)`                                                                                                                                                                                                                      |
-| `pr-queue-add`          | PR queue: watch this PR                              | `pr_queue.add`            | 26413: `pr_queue::spawn_add(active worktree)`                                                                                                                                                                                                                               |
-| `pr-queue-refresh`      | PR queue: refresh now                                | `pr_queue.refresh`        | 26426: `pr_queue::spawn_drive` (forge + DB pass)                                                                                                                                                                                                                            |
 | `pr-review-task-handle` | PR review task: handle queued                        | `pr_queue.handle_review`  | 26451: picks a queued review task; `pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                                                                                                                                 |
 | `share-worktree-port`   | Share worktree port                                  | `shares.start`            | 26491: `share_panel::begin_share_port` prompt; commit starts a tunnel on the UI-owned `ShareSupervisor`                                                                                                                                                                     |
 | `stop-worktree-share`   | Stop worktree shares                                 | `shares.stop`             | 26498: `host::stop_worktree_share` → `share_supervisor.stop` + DB row deletes                                                                                                                                                                                               |
-| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb                 | `notify.route_set`        | 28621: `notify_state.toggle_dnd()` — in-process routing override _(low)_                                                                                                                                                                                                    |
-| `notify-mode-cycle`     | Notifications: Cycle routing mode                    | `notify.route_set`        | 28629: `notify_state.cycle_mode()` — in-process routing mode _(low)_                                                                                                                                                                                                        |
 | `jump-lead`             | Jump to the Lead                                     | `lead.open`               | 29622 → `jump_lead!` (8902): `lead::group::jump` reads `[lead]` and the setup facts (bubblewrap, daemon Lead listener, login), then opens the guided setup menu, activates the Lead terminal group, or writes the `lead` terminal registry row and pushes the group _(low)_ |
-| `open-info`             | Info screen                                          | `info.get`                | 27460: `detail::info::target_for` + `detail::info::spawn` gather an `InfoReport` (identity, git, live sessions, effective sandbox, backend, overrides) from the DB and config off-loop; no view topic carries it                                                            |
 | `retry-pullbacks`       | Retry failed pull-backs                              | `env.sync_retry`          | 27045: `cmd::env_sync_retry::spawn_retry` reads the provider sync journal and pulls retained sandbox data back into worktrees off-loop; never tears a sandbox down                                                                                                          |
 
 ## HostOnly
@@ -384,6 +383,8 @@ The reasons:
 | `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
 | `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
 | `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
+| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb  | -      | 28621: `notify_state.toggle_dnd()` — the delivering process's routing override; no daemon producer reads it (lane V1) |
+| `notify-mode-cycle`     | Notifications: Cycle routing mode     | -      | 28629: `notify_state.cycle_mode()` — the delivering process's routing mode; no daemon producer reads it (lane V1)     |
 
 ## (a) Proposed `SessionOp`
 
@@ -481,7 +482,7 @@ by calling it. Scope uses the existing `control::Scope` levels.
 | `workspaces.list`                                    | read  | `palette::build_workspace_switch_palette`, `workspace_picker::picker_seed`                                                                                                  | 2: `switch-project`, `new-project` (pickers)            |
 | `pool.target_adjust`                                 | write | `handlers/provision.rs` `adjust_pool_target` (via `queue_pool_target_adjust`)                                                                                               | 2: `warm-pool-increment`, `warm-pool-decrement`         |
 | `sidebar.reorder`                                    | write | `handlers/sidebar_reorder.rs` `move_cursor_worktree`, `move_selected_workspace`, `move_folder_id`, `move_cursor_terminal`                                                   | 2: `move-item-up`, `move-item-down`                     |
-| `notify.route_set` (`dnd`, `mode`)                   | write | `notify.rs` `NotifyState::toggle_dnd` (361), `cycle_mode` (382)                                                                                                             | 2: `notify-dnd-toggle`, `notify-mode-cycle`             |
+| `notify.route_set` (`dnd`, `mode`) — NOT ADDED (V1)  | write | `notify.rs` `NotifyState::toggle_dnd` (361), `cycle_mode` (382)                                                                                                             | 2: `notify-dnd-toggle`, `notify-mode-cycle`             |
 | `git.discard`                                        | git   | `gitmut::execute_for_worktree(GitOp::DiscardFiles)` (run.rs:20418)                                                                                                          | 1: `rollback`                                           |
 | `layouts.save`                                       | write | `db.put_layout` (run.rs:20160)                                                                                                                                              | 1: `save-layout`                                        |
 | `layouts.get` (and a list form)                      | read  | `db.list_layouts`, the loader in `run_pending_db::queue_apply_layout` (438)                                                                                                 | 1: `apply-layout`                                       |
@@ -527,6 +528,90 @@ Two rows proposed elsewhere were deliberately **not** added:
   daemon state nothing reads would be inert; it needs the routing decision to
   move into the service first (`notify-dnd-toggle`, `notify-mode-cycle` stay
   `CatalogMissing`).
+
+**Landed (lane V1).** `info.get` (read, `GET /v1/info`), `pr_queue.add` and
+`pr_queue.refresh` (both `git`, `POST /v1/pr_queue/add|refresh`) are catalog
+rows on HTTP and CLI, each reusing the host function the TUI runs for the same
+action (see `docs/superpowers/specs/control-api.md`, "Rows behind the TUI's own
+actions"). That moved `open-info`, `pr-queue-add` and `pr-queue-refresh` from
+`CatalogMissing` to `Catalog`. The two proposals marked `write` above went in at
+`git`: queueing a pull request and refreshing the queue talk to the forge and
+can end in an auto-merge request, so the scope is the one of `git.sync`, never
+`write` and never the worktree-bound `merge_add`. `info.get` is `read` with a
+redaction decision, below. Not added, and why:
+
+- `notify.route_set`: `notify-dnd-toggle` and `notify-mode-cycle` act on the
+  delivering process's own routing (`NotifyState`: desktop toast, terminal bell,
+  sound command, push publisher). The daemon records notifications without
+  routing them, so a verb that set daemon state would be read by nothing. They
+  are re-routed `HostOnly`: a native client keeps its own do-not-disturb with
+  its own delivery. Routing moving into the service is the other design; it is an
+  owner decision, not part of this lane.
+- `layouts.save`: `save-layout` stores `active_tab_layout_spec(&session, &panes)`
+  built from the TUI's in-process `Session`. The daemon does not own the session
+  (`session.apply` is unimplemented), so there is nothing for it to store; the
+  action stays `CatalogMissing`.
+
+`info.get` redaction. The report's whole text (effective settings, backend
+candidates, overrides, notes, the origin URL, the worktree location, the last
+agent) goes to the local admin and to a pairing holding `admin` only. Every other
+caller gets an allowlist of facts a `read` token already reaches through another
+verb (`workspaces.list`, `worktrees.list`, `sessions.list`, `git.status`,
+`pr.status`, `ci.runs`, `merge.list`, `worktrees.sandbox_profile`), a read failure
+inside a kept field is reported as `unavailable` without its cause, and the reply
+names every withheld key in `redacted`. A key nobody vetted is withheld, so a
+field added later is redacted until someone decides. A Lead is refused. Through
+`actions.invoke` the report is always the redacted one: the dispatcher has no
+caller identity.
+
+**Review R14 follow-ups (lane V1, round 2).** Applied with the conservative
+default on every open question:
+
+- `pr_queue.refresh` honours the gates of the daemon's own producer tick, in the
+  tick's order: the global and repository `[pr_queue] enabled`, the automation
+  pause (fail-closed; a remote refresh never overrides it and is refused with a
+  non-retryable `failed_precondition`), and the PR queue producer lease (when
+  this daemon does not hold it the reply says `driven_by_ui` and nothing starts,
+  so a terminal UI pass and a daemon pass never drive the same rows). A manual
+  request within 30 s of the last pass answers `retry_after_ms`. With the
+  daemon's headless producers off (the default) the verb therefore answers
+  `driven_by_ui`.
+- `info.get`: an envelope the push inbox admitted is never "full"; at most two
+  run at once (a third is `429`); the redaction destructures the report
+  exhaustively and drops the `source` of a kept field unless its layer is
+  vetted; a remote caller is never told the cause of an internal failure.
+- `pr_queue.add`: an explicit `pr` needs the worktree at the pull request's head
+  COMMIT as well as its head branch; under `own_prs_only` (default on) the forge
+  account must have authored the pull request and the repository must be the
+  worktree's own; the worktree path is stored canonical; a forge that is not
+  installed, configured or authenticated is `failed_precondition`, a rate
+  limited one is `429`. The audit record names `<worktree>#<pr>`. Behaviour
+  change in the TUI: its own add (same function) now also refuses a pull
+  request whose URL does not name a repository, as the CLI always did.
+
+Owner decisions, with the default applied (the owner has not ruled):
+
+1. Scope of `pr_queue.add` and `pr_queue.refresh`: `git` (the proposal said
+   `write`).
+2. A remote refresh never overrides the automation pause. An override, if
+   wanted, would be `admin` only.
+3. A remote caller may queue only a pull request its forge account authored
+   (`own_prs_only`, default on), and only from a worktree at its head commit.
+4. `info.get` is whole only for the local admin and an `admin` pairing; a
+   per-pairing `--allow-topic info` is the alternative. In-process admitted
+   dispatch (the push inbox) is never "local" for this entitlement. The same
+   class exists for every `is_local()`-keyed entitlement, including
+   `allows_user_topic`; making the admitted bit part of `is_local` is a wider
+   change, not made here.
+5. Do-not-disturb stays `HostOnly`. Design note for a follow-up (not
+   implemented): daemon-owned routing state. A persisted do-not-disturb
+   override with an expiry in the state database, read by every notification
+   router on each routing decision (a database read on an event, not a poller:
+   each terminal UI's `NotifyState`, and a future daemon-hosted push publisher
+   for GUI-only sessions), written by a `notify.dnd_set {until|off}` verb at
+   `write`. Until then a GUI-only setup (no terminal UI) has no routing at all.
+6. `save-layout` stays `CatalogMissing` until the daemon owns the session
+   (`session.apply`).
 
 Scope cautions for the three rows proposed with the eight actions added after
 the branch point (review R12, F8 and F9):

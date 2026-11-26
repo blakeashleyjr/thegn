@@ -321,6 +321,8 @@ pub enum Purpose {
     },
     /// Say what a discard left alone and why; nothing to confirm.
     DiscardReport,
+    /// The Info report, read-only; one button closes it.
+    InfoReport,
     /// Confirm cancelling a CI run.
     CancelCiRun {
         /// The worktree whose provider owns the run.
@@ -601,6 +603,23 @@ impl Dialog {
             buttons: vec![button("Close", Role::Plain, true)],
             focus: Focus::Button(0),
             purpose: Purpose::DiscardReport,
+            busy: None,
+            error: None,
+        };
+        d.sync();
+        d
+    }
+
+    /// The Info report: the lines already formatted, one button which closes it.
+    pub fn info_report(title: &str, lines: Vec<String>) -> Self {
+        let mut d = Self {
+            title: title.into(),
+            lines,
+            fields: Vec::new(),
+            pick: None,
+            buttons: vec![button("Close", Role::Plain, true)],
+            focus: Focus::Button(0),
+            purpose: Purpose::InfoReport,
             busy: None,
             error: None,
         };
@@ -1026,6 +1045,7 @@ impl Dialog {
             | Purpose::DiscardFiles { .. }
             | Purpose::CancelCiRun { .. }
             | Purpose::DiscardReport
+            | Purpose::InfoReport
             | Purpose::SandboxProfile { .. }
             | Purpose::SandboxConfirm { .. }
             | Purpose::KillSession { .. } => true,

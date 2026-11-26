@@ -471,7 +471,7 @@ decision or touches the first-frame budget).
 - **Lines**: 23 (DB 17, git 1, forge 5).
 - **Reads or does**: inbox rows, unread counts, route, do-not-disturb, mode, mark read, delivery (desktop, sound, push).
 - **Covered today**: `notify.push` (write only).
-- **Needs**: `notifications` topic; `notify.mark_read`, `notify.mark_all_read`, `notify.route_set`; delivery stays local (section 6).
+- **Needs**: `notifications` topic; `notify.mark_read`, `notify.mark_all_read`; delivery, do-not-disturb and the routing mode stay with the delivering process (section 6). `notify.route_set` was not added: the daemon records without routing, so nothing would read it (lane V1; `notify-dnd-toggle` and `notify-mode-cycle` are `HostOnly`).
 - **Difficulty**: S-M.
 
 #### Masthead: daemon chip, program chip, state-DB banner

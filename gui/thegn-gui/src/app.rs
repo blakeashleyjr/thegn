@@ -2096,6 +2096,11 @@ impl App {
                 worktree,
                 result,
             } => self.on_sandbox_profile_read(req, worktree, result, fx),
+            NetEvent::InfoRead {
+                req,
+                worktree,
+                result,
+            } => self.on_info_read(req, &worktree, result),
             NetEvent::PaneSession { pane, session } => {
                 if self.pending_pin_kills.remove(&pane) {
                     fx.push(Effect::Net(NetCmd::Kill { session }));
@@ -2662,9 +2667,12 @@ impl App {
             | UiAction::OpenInIde
             | UiAction::WarmPoolIncrement
             | UiAction::WarmPoolDecrement
+            | UiAction::PrQueueAdd
+            | UiAction::PrQueueRefresh
             | UiAction::SandboxProfile => {
                 self.dispatch_session_action(&action, fx);
             }
+            UiAction::OpenInfo => self.open_info(fx),
             UiAction::OpenHelp
             | UiAction::OpenSettings
             | UiAction::OpenKeymap
@@ -3246,6 +3254,9 @@ impl App {
             UiAction::FocusPrevRegion,
             UiAction::WarmPoolIncrement,
             UiAction::WarmPoolDecrement,
+            UiAction::OpenInfo,
+            UiAction::PrQueueAdd,
+            UiAction::PrQueueRefresh,
         ];
         for m in [Move::Left, Move::Right, Move::Up, Move::Down] {
             all.push(UiAction::FocusPane(m));
@@ -4040,6 +4051,7 @@ mod diff_git;
 mod diff_keys;
 pub mod drawer_ops;
 mod git_ops;
+mod info_ops;
 pub mod input;
 mod launch_menu;
 pub mod layout_restore;

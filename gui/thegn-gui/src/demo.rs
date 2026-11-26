@@ -1271,6 +1271,23 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     result: Ok(None),
                 });
             }
+            NetCmd::ReadInfo { req, worktree } => {
+                sink.send(NetEvent::InfoRead {
+                    req,
+                    worktree,
+                    result: Ok(serde_json::json!({
+                        "schema": 1,
+                        "report": {
+                            "schema": 1,
+                            "workspace": [{"key": "workspace.name", "label": "Name",
+                                "shown": {"state": "value", "value": "demo"}, "warn": false}],
+                            "worktree": [], "workspace_stats": [], "settings": [],
+                            "backends": [], "overrides": [], "notes": []
+                        },
+                        "redacted": ["settings"]
+                    })),
+                });
+            }
             NetCmd::Shutdown => break,
         }
     }

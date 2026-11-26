@@ -459,6 +459,96 @@ fn warm_pool_steps_are_signed_and_aimed_at_the_selected_worktree() {
 }
 
 #[test]
+fn pr_queue_actions_aim_at_the_selected_worktree_in_the_tuis_words() {
+    let mut a = app();
+    let wt = a.panel_worktree().expect("a selected worktree");
+    assert_eq!(UiAction::PrQueueAdd.label(), "PR queue: watch this PR");
+    assert_eq!(UiAction::PrQueueRefresh.label(), "PR queue: refresh now");
+    assert_eq!(UiAction::OpenInfo.label(), "Info screen");
+    for (action, id) in [
+        (UiAction::PrQueueAdd, "pr-queue-add"),
+        (UiAction::PrQueueRefresh, "pr-queue-refresh"),
+    ] {
+        assert_eq!(action.tui_id(), Some(id));
+        let (got, session, worktree, args, _) =
+            session_action(&act(&mut a, action)).expect("a request");
+        assert_eq!(got, id);
+        assert_eq!(session, None);
+        assert_eq!(worktree.as_deref(), Some(wt.as_str()));
+        assert_eq!(args, serde_json::json!({}));
+    }
+}
+
+#[test]
+fn open_info_reads_the_selected_worktree_and_shows_the_report_in_a_closeable_dialog() {
+    let mut a = app();
+    let wt = a.panel_worktree().expect("a selected worktree");
+    let fx = act(&mut a, UiAction::OpenInfo);
+    let (req, worktree) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadInfo { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("an info read");
+    assert_eq!(worktree, wt);
+    assert!(a.dialog.is_none(), "nothing opens before the answer");
+    a.update(UiEvent::Net(NetEvent::InfoRead {
+        req,
+        worktree,
+        result: Ok(serde_json::json!({
+            "schema": 1,
+            "report": {"workspace": [{"key": "workspace.name", "label": "Name",
+                "shown": {"state": "value", "value": "demo"}, "warn": false}]},
+            "redacted": ["settings"]
+        })),
+    }));
+    let dialog = a.dialog.as_ref().expect("the report opens");
+    assert!(dialog.title.starts_with("Info: "), "{}", dialog.title);
+    assert!(matches!(dialog.purpose, Purpose::InfoReport));
+    assert!(dialog.lines.iter().any(|l| l == "  Name: demo"));
+    assert!(
+        dialog
+            .lines
+            .last()
+            .is_some_and(|l| l.starts_with("1 fact withheld")),
+        "{:?}",
+        dialog.lines
+    );
+}
+
+#[test]
+fn a_superseded_or_failed_info_read_opens_no_dialog() {
+    let mut a = app();
+    let first = nets(&act(&mut a, UiAction::OpenInfo))
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadInfo { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("a read");
+    let second = nets(&act(&mut a, UiAction::OpenInfo))
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadInfo { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("another read");
+    a.update(UiEvent::Net(NetEvent::InfoRead {
+        req: first.0,
+        worktree: first.1,
+        result: Ok(serde_json::json!({"report": {}})),
+    }));
+    assert!(a.dialog.is_none(), "the late answer is ignored");
+    a.update(UiEvent::Net(NetEvent::InfoRead {
+        req: second.0,
+        worktree: second.1,
+        result: Err("the daemon refused".into()),
+    }));
+    assert!(a.dialog.is_none(), "a refusal is a notice, not a dialog");
+}
+
+#[test]
 fn mark_all_read_is_global_and_clears_the_badge_only_when_the_daemon_confirms() {
     let mut a = app();
     a.notify(crate::surfaces::toast::Level::Warn, "build failed");

@@ -124,6 +124,13 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("merge.clear", "MergeBody", "{cleared}"),
     ("pr.status", "—", "{prs:[PrStatusRow]}"),
     ("pr_queue.list", "PrQueueQuery", "PrQueueListReply"),
+    ("pr_queue.add", "PrQueueAddReq", "PrQueueAddReply"),
+    (
+        "pr_queue.refresh",
+        "PrQueueRefreshReq",
+        "PrQueueRefreshReply",
+    ),
+    ("info.get", "InfoQuery", "InfoReply"),
     ("ci.runs", "{worktree, limit}", "CiRunsReply"),
     ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
     ("ci.rerun", "CiRerunReq", "CiRerunReply"),

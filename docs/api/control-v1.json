@@ -2597,6 +2597,55 @@
       ],
       "type": "string"
     },
+    "InfoQuery": {
+      "additionalProperties": false,
+      "description": "`info.get`: which registered workspace or worktree to describe. At least one is required; a daemon has no working directory to default to.",
+      "properties": {
+        "workspace": {
+          "default": null,
+          "description": "A registered workspace: its slug, name or absolute repository path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "default": null,
+          "description": "A registered worktree: its absolute path or its branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InfoReply": {
+      "description": "The Info report for one target. `report` is the document `thegn info --json` prints (`INFO_SCHEMA` 1: every value carries the layer that set it, or says it was not measured or is unknown). A caller that is not the local admin gets a subset: the facts withheld are named in `redacted`, never silently dropped.",
+      "properties": {
+        "redacted": {
+          "description": "Field keys and section names withheld from this caller.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "report": {
+          "description": "The report document."
+        },
+        "schema": {
+          "description": "The report layout version (`report.schema`).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "report",
+        "schema"
+      ],
+      "type": "object"
+    },
     "InputBody": {
       "properties": {
         "b64": {
@@ -3264,6 +3313,59 @@
       ],
       "type": "object"
     },
+    "PrQueueAddReply": {
+      "description": "What `pr_queue.add` queued.",
+      "properties": {
+        "base_branch": {
+          "description": "The pull request's base branch.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "The pull request's head branch.",
+          "type": "string"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "repo_root": {
+          "description": "The repository root the row is filed under.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_branch",
+        "branch",
+        "number",
+        "repo_root"
+      ],
+      "type": "object"
+    },
+    "PrQueueAddReq": {
+      "additionalProperties": false,
+      "description": "`pr_queue.add`: queue a pull request on a registered worktree's repository.",
+      "properties": {
+        "pr": {
+          "default": null,
+          "description": "An explicit pull request number. The worktree is bound to the queue row only when it is on that pull request's head branch; any other worktree is refused, never silently left unbound.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "worktree": {
+          "description": "Absolute path of a registered worktree. Without `pr`, the pull request open for the branch this worktree is on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
     "PrQueueChecks": {
       "description": "Cached check counts displayed beside a PR queue row.",
       "properties": {
@@ -3402,6 +3504,57 @@
       "description": "`?repo=/absolute/repository/root` — read the persisted PR queue for one repo.",
       "properties": {
         "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "PrQueueRefreshReply": {
+      "description": "The outcome of asking for a refresh pass. The pass runs in the daemon after the reply; its result is the queue itself (`pr_queue.list`).",
+      "properties": {
+        "already_running": {
+          "description": "A pass for this repository was already running; this call joined it instead of starting a second.",
+          "type": "boolean"
+        },
+        "configured": {
+          "description": "The effective policy for this repository enables the queue. When `false` nothing ran.",
+          "type": "boolean"
+        },
+        "driven_by_ui": {
+          "default": false,
+          "description": "This daemon does not own the PR queue's producer (a terminal UI drives the queue, or the daemon's headless producers are off): nothing was started, so the queue is never driven twice at the forge.",
+          "type": "boolean"
+        },
+        "retry_after_ms": {
+          "description": "A pass for this repository finished too recently; nothing was started. Ask again after this many milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "started": {
+          "description": "A pass was started by this call.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "already_running",
+        "configured",
+        "started"
+      ],
+      "type": "object"
+    },
+    "PrQueueRefreshReq": {
+      "additionalProperties": false,
+      "description": "`pr_queue.refresh`: start one refresh pass over a repository's queue.",
+      "properties": {
+        "repo": {
+          "description": "Absolute path of a registered repository or one of its worktrees.",
           "type": "string"
         }
       },
@@ -5834,6 +5987,21 @@
       "path": "/v1/pr_queue"
     },
     {
+      "cap": "pr_queue.add",
+      "method": "POST",
+      "path": "/v1/pr_queue/add"
+    },
+    {
+      "cap": "pr_queue.refresh",
+      "method": "POST",
+      "path": "/v1/pr_queue/refresh"
+    },
+    {
+      "cap": "info.get",
+      "method": "GET",
+      "path": "/v1/info"
+    },
+    {
       "cap": "ci.runs",
       "method": "GET",
       "path": "/v1/ci/runs"
@@ -6218,6 +6386,12 @@
     "GitUnstageReq": {
       "$ref": "#/definitions/GitUnstageReq"
     },
+    "InfoQuery": {
+      "$ref": "#/definitions/InfoQuery"
+    },
+    "InfoReply": {
+      "$ref": "#/definitions/InfoReply"
+    },
     "InputBody": {
       "$ref": "#/definitions/InputBody"
     },
@@ -6284,6 +6458,12 @@
     "PoolTargetReq": {
       "$ref": "#/definitions/PoolTargetReq"
     },
+    "PrQueueAddReply": {
+      "$ref": "#/definitions/PrQueueAddReply"
+    },
+    "PrQueueAddReq": {
+      "$ref": "#/definitions/PrQueueAddReq"
+    },
     "PrQueueChecks": {
       "$ref": "#/definitions/PrQueueChecks"
     },
@@ -6295,6 +6475,12 @@
     },
     "PrQueueQuery": {
       "$ref": "#/definitions/PrQueueQuery"
+    },
+    "PrQueueRefreshReply": {
+      "$ref": "#/definitions/PrQueueRefreshReply"
+    },
+    "PrQueueRefreshReq": {
+      "$ref": "#/definitions/PrQueueRefreshReq"
     },
     "PrStatusRow": {
       "$ref": "#/definitions/PrStatusRow"

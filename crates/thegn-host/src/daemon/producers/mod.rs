@@ -386,6 +386,15 @@ pub(crate) fn release_all() {
     if INSTALLED.get().is_none() {
         return;
     }
+    // A PR queue pass (the tick's or a `pr_queue.refresh`'s) may be acting at
+    // the forge: let it end, within a bound, before the lease that licenses it
+    // is released.
+    if !queues::wait_for_passes_idle(std::time::Duration::from_secs(10)) {
+        tracing::warn!(
+            target: "thegn::producers",
+            "a PR queue pass was still running at shutdown; releasing its lease anyway"
+        );
+    }
     let pid = i64::from(std::process::id());
     let _ops = lock(&LEASE_OPS);
     if let Ok(db) = thegn_core::db::Db::open() {

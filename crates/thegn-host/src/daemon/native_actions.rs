@@ -4,9 +4,10 @@
 use thegn_svc::control::{
     ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry, ActionRouteKind, ActionsListReply,
     BindingSetReq, ControlApi, ControlError, ControlResult, EditorOpenRequest, FolderAssignReq,
-    ForkSpec, GitDiffQuery, GitDiscardReq, GitStageLinesReq, GitSyncReq, NotifyMarkAllReadReq,
-    OpenSpec, PoolTargetReq, SandboxProfileSetReq, SidebarReorderReq, WorkspaceAddReq,
-    WorkspaceRemoveReq, WorktreeCreateReq, WorktreeRemoveReq,
+    ForkSpec, GitDiffQuery, GitDiscardReq, GitStageLinesReq, GitSyncReq, InfoQuery,
+    NotifyMarkAllReadReq, OpenSpec, PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq,
+    SandboxProfileSetReq, SidebarReorderReq, WorkspaceAddReq, WorkspaceRemoveReq,
+    WorktreeCreateReq, WorktreeRemoveReq,
 };
 
 /// Every audited Catalog action has one explicit dispatch row. This is kept
@@ -27,7 +28,10 @@ const CATALOG_DISPATCH: &[(&str, &str)] = &[
     ("new-worktree", "worktrees.create"),
     ("new-worktree-from-template", "worktrees.create"),
     ("open-in-ide", "editor.open"),
+    ("open-info", "info.get"),
     ("paste-register", "sessions.input"),
+    ("pr-queue-add", "pr_queue.add"),
+    ("pr-queue-refresh", "pr_queue.refresh"),
     ("quit-kill", "sessions.kill"),
     ("rollback", "git.discard"),
     ("sandbox-profile", "worktrees.sandbox_profile_set"),
@@ -73,6 +77,9 @@ fn has_catalog_dispatch(target: &str) -> bool {
             | "pool.target_adjust"
             | "notify.mark_all_read"
             | "bindings.set"
+            | "info.get"
+            | "pr_queue.add"
+            | "pr_queue.refresh"
     )
 }
 
@@ -441,6 +448,47 @@ pub(crate) async fn invoke(
                 .await?;
                 serde_json::json!({"ok": true})
             }
+            // The dispatcher has no caller identity, so this door always gets
+            // the redacted report; the full one is `GET /v1/info` as the local
+            // admin or an `admin` pairing.
+            "info.get" => {
+                let mut args = action_object(&req)?;
+                if args.get("worktree").is_none()
+                    && args.get("workspace").is_none()
+                    && let Some(worktree) = &req.worktree
+                {
+                    args["worktree"] = worktree.clone().into();
+                }
+                if args.get("worktree").is_none()
+                    && args.get("workspace").is_none()
+                    && let Some(path) = &req.path
+                {
+                    args["workspace"] = path.clone().into();
+                }
+                let typed: InfoQuery = serde_json::from_value(args).map_err(|e| {
+                    ControlError::InvalidArgument(format!(
+                        "action {} has invalid args: {e}",
+                        req.id
+                    ))
+                })?;
+                value(api.info_get(typed, false).await?)?
+            }
+            "pr_queue.add" => value(
+                api.pr_queue_add(action_args_with::<PrQueueAddReq>(
+                    &req,
+                    "worktree",
+                    req.worktree.as_deref(),
+                )?)
+                .await?,
+            )?,
+            "pr_queue.refresh" => value(
+                api.pr_queue_refresh(action_args_with::<PrQueueRefreshReq>(
+                    &req,
+                    "repo",
+                    req.path.as_deref().or(req.worktree.as_deref()),
+                )?)
+                .await?,
+            )?,
             "bindings.set" => {
                 let typed =
                     action_args_with::<BindingSetReq>(&req, "worktree", req.worktree.as_deref())?;

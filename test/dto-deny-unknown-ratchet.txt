@@ -10,10 +10,13 @@ crates/thegn-proto/src/control_dto.rs::GitStageHunk
 crates/thegn-proto/src/control_dto.rs::GitStageLinesReq
 crates/thegn-proto/src/control_dto.rs::GitSyncReq
 crates/thegn-proto/src/control_dto.rs::GitUnstageReq
+crates/thegn-proto/src/control_dto.rs::InfoQuery
 crates/thegn-proto/src/control_dto.rs::LaunchOpenReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkAllReadReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkReadReq
 crates/thegn-proto/src/control_dto.rs::PoolTargetReq
+crates/thegn-proto/src/control_dto.rs::PrQueueAddReq
+crates/thegn-proto/src/control_dto.rs::PrQueueRefreshReq
 crates/thegn-proto/src/control_dto.rs::SearchQueryReq
 crates/thegn-proto/src/control_dto.rs::SearchReplaceReq
 crates/thegn-proto/src/control_dto.rs::SidebarReorderReq

@@ -3035,6 +3035,28 @@ impl ControlApi for DaemonService {
         Box::pin(async move { self.native_pr_queue_list(repo).await })
     }
 
+    fn pr_queue_add(
+        &self,
+        req: thegn_svc::control::PrQueueAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrQueueAddReply>> {
+        Box::pin(async move { self.native_pr_queue_add(req).await })
+    }
+
+    fn pr_queue_refresh(
+        &self,
+        req: thegn_svc::control::PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrQueueRefreshReply>> {
+        Box::pin(async move { self.native_pr_queue_refresh(req).await })
+    }
+
+    fn info_get(
+        &self,
+        query: thegn_svc::control::InfoQuery,
+        full: bool,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::InfoReply>> {
+        Box::pin(async move { self.native_info_get(query, full).await })
+    }
+
     /// `ci.runs`: cache-first run history. A provider miss is deliberately
     /// isolated in `spawn_blocking`; control requests must never make the
     /// daemon's async runtime wait on `gh`/`glab`.

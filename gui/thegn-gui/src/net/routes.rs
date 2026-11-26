@@ -69,6 +69,12 @@ pub fn sandbox_profile(worktree: &str) -> String {
     )
 }
 
+/// `GET /v1/info?worktree=…`: the Info report (read scope; the daemon redacts
+/// it for a caller that is not an admin).
+pub fn info(worktree: &str) -> String {
+    format!("/v1/info?worktree={}", escape(worktree))
+}
+
 /// `DELETE /v1/sessions/{id}`: kill one session.
 pub fn session(id: &str) -> String {
     format!("/v1/sessions/{}", escape(id).replace('/', "%2F"))
@@ -164,6 +170,7 @@ mod tests {
         assert_eq!(ci_runs("/w"), "/v1/ci/runs?worktree=/w&limit=100");
         assert_eq!(merge_list("/w"), "/v1/merge/list?worktree=/w");
         assert_eq!(pr_queue("/r"), "/v1/pr_queue?repo=/r");
+        assert_eq!(info("/r/a b"), "/v1/info?worktree=/r/a%20b");
         assert_eq!(
             ci_logs("/w", "1&2", "j"),
             "/v1/ci/logs?worktree=/w&run=1%262&job=j&tail_lines=2000"

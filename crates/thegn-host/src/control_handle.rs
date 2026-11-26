@@ -76,9 +76,10 @@ use thegn_svc::control::{
     AttachKind, BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq,
     CiRerunReply, CiRerunReq, ControlError, ControlErrorCode, GitDiffQuery, GitDiffReply,
     GitDiscardReply, GitDiscardReq, GitStageLinesReply, GitStageLinesReq, GitSyncReply, GitSyncReq,
-    GitUnstageReply, GitUnstageReq, LaunchCatalogReply, LaunchOpenReply, LaunchOpenReq,
-    NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PoolTargetReply, PoolTargetReq,
-    PrQueueListReply, SessionInfo, SidebarReorderReq, WaitCondition, WaitOutcome, WorkspaceAddReq,
+    GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogReply, LaunchOpenReply,
+    LaunchOpenReq, NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PoolTargetReply,
+    PoolTargetReq, PrQueueAddReply, PrQueueAddReq, PrQueueListReply, PrQueueRefreshReply,
+    PrQueueRefreshReq, SessionInfo, SidebarReorderReq, WaitCondition, WaitOutcome, WorkspaceAddReq,
     WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq, WorktreeInfo, WorktreeRemoveReply,
     WorktreeRemoveReq, WorktreeRenameReq,
 };
@@ -814,6 +815,62 @@ impl ControlHandle {
                 host.authorize_verb(Verb::PrQueueList, repo)?;
                 host.api()
                     .pr_queue_list(repo)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Queue a pull request on a registered worktree's repository
+    /// (`pr_queue.add`).
+    pub(crate) async fn pr_queue_add(&self, req: PrQueueAddReq) -> HandleResult<PrQueueAddReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "pr_queue.add", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::PrQueueAdd, &req.worktree)?;
+                host.api()
+                    .pr_queue_add(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Start one refresh pass over a repository's PR queue
+    /// (`pr_queue.refresh`).
+    pub(crate) async fn pr_queue_refresh(
+        &self,
+        req: PrQueueRefreshReq,
+    ) -> HandleResult<PrQueueRefreshReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "pr_queue.refresh", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::PrQueueRefresh, &req.repo)?;
+                host.api()
+                    .pr_queue_refresh(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// The Info report for a workspace or worktree (`info.get`). The socket is
+    /// the local admin, so the whole report; in-process it is whatever the
+    /// hosted authority is entitled to.
+    pub(crate) async fn info_get(&self, query: InfoQuery) -> HandleResult<InfoReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "info.get", &query).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(
+                    Verb::InfoGet,
+                    query
+                        .worktree
+                        .as_deref()
+                        .or(query.workspace.as_deref())
+                        .unwrap_or_default(),
+                )?;
+                host.api()
+                    .info_get(query, host.info_full())
                     .await
                     .map_err(HandleError::from_control)
             }

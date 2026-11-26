@@ -200,6 +200,13 @@ pub static ROUTES: &[Route] = &[
     route("/v1/pr_queue", &["pr_queue.list"], || {
         get(http::pr_queue_list)
     }),
+    route("/v1/pr_queue/add", &["pr_queue.add"], || {
+        post(http::pr_queue_add)
+    }),
+    route("/v1/pr_queue/refresh", &["pr_queue.refresh"], || {
+        post(http::pr_queue_refresh)
+    }),
+    route("/v1/info", &["info.get"], || get(http::info_get)),
     route("/v1/ci/runs", &["ci.runs"], || get(http_ci::ci_runs)),
     route("/v1/ci/logs", &["ci.logs"], || get(http_ci::ci_logs)),
     route("/v1/ci/rerun", &["ci.rerun"], || post(http_ci::ci_rerun)),
@@ -394,6 +401,9 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("merge.clear", "POST", "/v1/merge/clear"),
     ("pr.status", "GET", "/v1/pr/status"),
     ("pr_queue.list", "GET", "/v1/pr_queue"),
+    ("pr_queue.add", "POST", "/v1/pr_queue/add"),
+    ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
+    ("info.get", "GET", "/v1/info"),
     ("ci.runs", "GET", "/v1/ci/runs"),
     ("ci.logs", "GET", "/v1/ci/logs"),
     ("ci.rerun", "POST", "/v1/ci/rerun"),

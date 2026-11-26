@@ -86,12 +86,12 @@ new-worktree-from-template	Catalog	worktrees.create
 next-project	Session	SwitchWorkspace
 next-tab	Session	SelectTab
 next-worktree	Session	ActivateGroup
-notify-dnd-toggle	CatalogMissing	notify.route_set
-notify-mode-cycle	CatalogMissing	notify.route_set
+notify-dnd-toggle	HostOnly	-
+notify-mode-cycle	HostOnly	-
 open-calendar	Local	-
 open-ci	Local	-
 open-in-ide	Catalog	editor.open
-open-info	CatalogMissing	info.get
+open-info	Catalog	info.get
 open-merge-queue	Local	-
 open-monitor	Local	-
 open-pipeline-board	Local	-
@@ -103,8 +103,8 @@ paste-image	CatalogMissing	files.paste_image
 paste-register	Catalog	sessions.input
 plugin-app-drafts	HostOnly	-
 plugin-app-requests	HostOnly	-
-pr-queue-add	CatalogMissing	pr_queue.add
-pr-queue-refresh	CatalogMissing	pr_queue.refresh
+pr-queue-add	Catalog	pr_queue.add
+pr-queue-refresh	Catalog	pr_queue.refresh
 pr-review-task-handle	CatalogMissing	pr_queue.handle_review
 prev-project	Session	SwitchWorkspace
 prev-tab	Session	SelectTab

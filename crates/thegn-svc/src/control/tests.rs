@@ -453,6 +453,63 @@ impl ControlApi for FakeApi {
         self.record(&format!("notify_mark_all_read:{:?}", req.worktree));
         Box::pin(async { Ok(()) })
     }
+    fn pr_queue_add(
+        &self,
+        req: super::PrQueueAddReq,
+    ) -> BoxFuture<'_, ControlResult<super::PrQueueAddReply>> {
+        self.record(&format!("pr_queue_add:{}:{:?}", req.worktree, req.pr));
+        Box::pin(async move {
+            Ok(super::PrQueueAddReply {
+                repo_root: "/r".into(),
+                number: req.pr.unwrap_or(1),
+                branch: "feat".into(),
+                base_branch: "main".into(),
+            })
+        })
+    }
+    fn pr_queue_refresh(
+        &self,
+        req: super::PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<super::PrQueueRefreshReply>> {
+        self.record(&format!("pr_queue_refresh:{}", req.repo));
+        Box::pin(async {
+            Ok(super::PrQueueRefreshReply {
+                configured: true,
+                started: true,
+                already_running: false,
+                driven_by_ui: false,
+                retry_after_ms: None,
+            })
+        })
+    }
+    fn info_get(
+        &self,
+        query: super::InfoQuery,
+        full: bool,
+    ) -> BoxFuture<'_, ControlResult<super::InfoReply>> {
+        self.record(&format!(
+            "info_get:{:?}:{:?}:full={full}",
+            query.worktree, query.workspace
+        ));
+        if query.worktree.as_deref() == Some("busy") {
+            return Box::pin(async {
+                Err(super::ControlError::Unavailable(
+                    super::INFO_BUSY_MESSAGE.into(),
+                ))
+            });
+        }
+        Box::pin(async move {
+            Ok(super::InfoReply {
+                schema: 1,
+                report: serde_json::json!({"schema": 1}),
+                redacted: if full {
+                    Vec::new()
+                } else {
+                    vec!["settings".into()]
+                },
+            })
+        })
+    }
     fn worktree_sandbox_profile(
         &self,
         query: super::SandboxProfileQuery,
@@ -1147,6 +1204,10 @@ fn default_body(path: &str) -> &'static str {
         r#"{"worktree":"/w","paths":["a"]}"#
     } else if path.contains("/git/commit") {
         r#"{"worktree":"/w","message":"m"}"#
+    } else if path.contains("/pr_queue/add") {
+        r#"{"worktree":"/w"}"#
+    } else if path.contains("/pr_queue/refresh") {
+        r#"{"repo":"/r"}"#
     } else if path.contains("/merge/add") || path.contains("/merge/clear") {
         r#"{"worktree":"/w"}"#
     } else if path.ends_with("/v1/notify") {
@@ -1545,6 +1606,30 @@ const NATIVE_ROWS: &[NativeRow] = &[
         refused_with: "read",
         body: r#"{"worktree":"/w"}"#,
         recorded: "notify_mark_all_read:Some(\"/w\")",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/pr_queue/add",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","pr":7}"#,
+        recorded: "pr_queue_add:/w:Some(7)",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/pr_queue/refresh",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"repo":"/r"}"#,
+        recorded: "pr_queue_refresh:/r",
+    },
+    NativeRow {
+        method: "GET",
+        path: "/v1/info?worktree=%2Fw",
+        needs: "read",
+        refused_with: "",
+        body: "",
+        recorded: "info_get:Some(\"/w\"):None:full=false",
     },
 ];
 
@@ -3094,6 +3179,80 @@ async fn idempotency_key_replays_a_mutation_without_applying_it_twice() {
     );
 }
 
+/// `pr_queue.add` is keyed: a retry with the same key replays the reply
+/// without a second forge call, and the same key with another body is refused.
+/// `pr_queue.refresh` is naturally idempotent (single-flight in the daemon), so
+/// a key does not turn a second request into a replay.
+#[tokio::test]
+async fn pr_queue_add_is_replayed_by_key_and_refresh_is_not() {
+    let r = rig(false);
+    let bearer = token(&r, "git");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let send = |uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let count = |prefix: &str| {
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    };
+
+    let add = serde_json::json!({"worktree": "/w", "pr": 7});
+    let first = app
+        .clone()
+        .oneshot(send("/v1/pr_queue/add", add.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let replay = app
+        .clone()
+        .oneshot(send("/v1/pr_queue/add", add))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(
+        count("pr_queue_add:"),
+        1,
+        "one forge call however many retries"
+    );
+    let mismatch = app
+        .clone()
+        .oneshot(send(
+            "/v1/pr_queue/add",
+            serde_json::json!({"worktree": "/w", "pr": 8}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(count("pr_queue_add:"), 1);
+
+    // Refresh is not keyed: both requests reach the API (it answers the second
+    // with `already_running` itself).
+    for _ in 0..2 {
+        let status = app
+            .clone()
+            .oneshot(send(
+                "/v1/pr_queue/refresh",
+                serde_json::json!({"repo": "/r"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+    }
+    assert_eq!(count("pr_queue_refresh:"), 2);
+}
+
 /// One keyed `POST /v1/worktrees` through the real router.
 fn keyed_create(
     bearer: Option<&str>,
@@ -4171,6 +4330,39 @@ async fn mutating_calls_and_rejections_emit_audit_records() {
     }
 }
 
+/// A queued pull request is audited with its number, so the trail says WHICH
+/// PR a remote token queued, not just which worktree.
+#[tokio::test]
+async fn pr_queue_add_audit_names_the_pull_request() {
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let r = rig(false);
+    let git = token(&r, "git");
+    let (status, _) = post_json(
+        &r,
+        "/v1/pr_queue/add",
+        &git,
+        serde_json::json!({"worktree": "/w", "pr": 42}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(
+        &r,
+        "/v1/pr_queue/add",
+        &git,
+        serde_json::json!({"worktree": "/w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resources: Vec<String> = captured
+        .records()
+        .iter()
+        .filter(|m| m.get("capability").map(String::as_str) == Some("pr_queue.add"))
+        .filter_map(|m| m.get("resource").cloned())
+        .collect();
+    assert_eq!(resources, ["/w#42", "/w"]);
+}
+
 /// Use the shipping client encoder and the real Axum extractor/handlers. In
 /// particular a literal `%2F` in an opaque plugin key must survive one decode.
 #[tokio::test]
@@ -5105,6 +5297,127 @@ async fn lead_confined_merge_add_and_drain_are_refused_whatever_the_scopes() {
                 && text.contains("owner approval"),
             "{path}: {body}"
         );
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+/// The PR queue writes reach the forge and the Info report describes the
+/// sandbox the Lead is confined by: a Lead gets neither, whatever its scopes
+/// (`git` included), and the API is never called.
+#[tokio::test]
+async fn lead_confined_pr_queue_writes_and_info_are_refused_whatever_the_scopes() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write,git,admin", LEAD_LABEL.to_string());
+    for (path, body) in [
+        ("/v1/pr_queue/add", serde_json::json!({"worktree": "/w"})),
+        ("/v1/pr_queue/refresh", serde_json::json!({"repo": "/r"})),
+    ] {
+        let (status, body) = post_json(&r, path, &lead, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert!(
+            refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+            "{path}: {body}"
+        );
+    }
+    assert_eq!(
+        call(&r, "GET", "/v1/info?worktree=%2Fw", Some(&lead)).await,
+        StatusCode::FORBIDDEN
+    );
+    // The read the Lead is allowed stays allowed.
+    assert_eq!(
+        call(&r, "GET", "/v1/pr_queue?repo=%2Fr", Some(&lead)).await,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+/// `info.get` hands the whole report only to the local admin and to a pairing
+/// holding `admin`; every other reader is told what was withheld.
+#[tokio::test]
+async fn info_get_is_full_only_for_the_local_admin_and_admin_pairings() {
+    let path = "/v1/info?worktree=%2Fw";
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write_git = token(&r, "read,write,git");
+    let admin = token(&r, "admin");
+    for bearer in [&read, &write_git, &admin] {
+        assert_eq!(call(&r, "GET", path, Some(bearer)).await, StatusCode::OK);
+    }
+    assert_eq!(
+        r.api.calls(),
+        [
+            "info_get:Some(\"/w\"):None:full=false",
+            "info_get:Some(\"/w\"):None:full=false",
+            "info_get:Some(\"/w\"):None:full=true",
+        ]
+    );
+    // A token holder is not the local admin because it dials from the
+    // daemon's own machine; and with no credential at all it is refused.
+    assert_eq!(call(&r, "GET", path, None).await, StatusCode::UNAUTHORIZED);
+
+    // The implicit local admin (`[serve] local_admin`, same-uid peer): whole.
+    let local = rig(true);
+    assert_eq!(call(&local, "GET", path, None).await, StatusCode::OK);
+    assert_eq!(local.api.calls(), ["info_get:Some(\"/w\"):None:full=true"]);
+}
+
+/// The push inbox dispatches in-process as the local admin on behalf of a
+/// remote sender: an admitted `info.get` must get the redacted report, never the
+/// whole one (the same guard `actions.invoke` has).
+#[tokio::test]
+async fn an_admitted_in_process_info_get_is_never_the_full_report() {
+    let r = rig(true);
+    let (status, body) = dispatch_local(
+        r.state.clone(),
+        "info.get",
+        "GET",
+        "/v1/info?worktree=%2Fw",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["info_get:Some(\"/w\"):None:full=false"]);
+    assert_eq!(body["redacted"], serde_json::json!(["settings"]));
+}
+
+/// A saturated `info.get` answers `429 rate_limited` with a retry hint, like a
+/// saturated search.
+#[tokio::test]
+async fn a_saturated_info_get_is_rate_limited_with_a_retry_hint() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/info?worktree=busy", &read).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["retryable"], true);
+    assert_eq!(body["retry_after_ms"], 1000);
+}
+
+/// The two PR queue writes are strict about their bodies: an unknown field,
+/// a missing target and a wrong type are client errors that never reach the
+/// forge-calling API.
+#[tokio::test]
+async fn pr_queue_write_bodies_are_strict() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    let add = NATIVE_ROWS
+        .iter()
+        .find(|row| row.path == "/v1/pr_queue/add")
+        .unwrap();
+    let refresh = NATIVE_ROWS
+        .iter()
+        .find(|row| row.path == "/v1/pr_queue/refresh")
+        .unwrap();
+    for (row, body) in [
+        (add, r#"{"worktree":"/w","base":"main"}"#),
+        (add, r#"{"pr":1}"#),
+        (add, r#"{"worktree":"/w","pr":"seven"}"#),
+        (add, "{}"),
+        (refresh, r#"{"repo":"/r","force":true}"#),
+        (refresh, "{}"),
+    ] {
+        let status = send_native(&r, row, Some(&git), body).await;
+        assert!(status.is_client_error(), "{} {body} -> {status}", row.path);
     }
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }

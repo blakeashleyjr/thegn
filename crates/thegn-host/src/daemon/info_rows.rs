@@ -1,0 +1,281 @@
+//! `info.get`: the Info screen's report, built in the daemon.
+//!
+//! The report is the one `thegn info --json` prints and the TUI's Info popup
+//! renders ([`crate::cmd::info::gather`]); this module only resolves the
+//! target against the registry, hands `gather` the daemon's own live sessions,
+//! and — for a caller that is not entitled to the whole report — applies
+//! [`thegn_core::info_model::redact_for_remote`]. Everything blocking (the
+//! database, git) runs on `spawn_blocking`.
+
+use std::path::{Path, PathBuf};
+
+use thegn_core::config::Config;
+use thegn_core::db::Db;
+use thegn_core::info_model::{self, InfoTarget, LiveFacts, SessionRow, Source};
+use thegn_svc::control::{ControlApi, ControlError, ControlResult, InfoQuery, InfoReply};
+
+use super::service::DaemonService;
+
+/// `info.get` calls running at once in this process: each runs git over the
+/// whole worktree, so a `read` token must not be able to fill the blocking pool.
+pub(crate) const MAX_CONCURRENT_INFO: usize = 2;
+
+static INFO_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_INFO);
+
+/// The longest workspace or worktree selector accepted.
+const MAX_SELECTOR_BYTES: usize = 4096;
+
+/// Take an info slot or refuse (answered `429 rate_limited`). The permit is
+/// moved into the blocking task, so the slot is held until the work really ends.
+fn acquire() -> ControlResult<tokio::sync::SemaphorePermit<'static>> {
+    INFO_PERMITS
+        .try_acquire()
+        .map_err(|_| ControlError::Unavailable(thegn_svc::control::INFO_BUSY_MESSAGE.into()))
+}
+
+impl DaemonService {
+    /// `info.get`. `full` is the transport's decision from the authenticated
+    /// caller; `false` returns the redacted subset and names what it withheld.
+    pub(crate) async fn native_info_get(
+        &self,
+        query: InfoQuery,
+        full: bool,
+    ) -> ControlResult<InfoReply> {
+        let InfoQuery {
+            workspace,
+            worktree,
+        } = query;
+        if workspace.is_none() && worktree.is_none() {
+            return Err(ControlError::InvalidArgument(
+                "info.get needs a workspace or a worktree".into(),
+            ));
+        }
+        if [&workspace, &worktree]
+            .into_iter()
+            .flatten()
+            .any(|selector| selector.len() > MAX_SELECTOR_BYTES)
+        {
+            return Err(ControlError::InvalidArgument(
+                "info.get: a selector is too long".into(),
+            ));
+        }
+        let permit = acquire()?;
+        // The live sessions are the daemon's own table, read here (on the
+        // async side) and handed to the blocking build: `thegn info` has to
+        // ask a daemon for them, this one is the daemon.
+        let sessions: Vec<SessionRow> = self
+            .list_sessions()
+            .await?
+            .iter()
+            .filter(|session| session.exited_at_ms.is_none())
+            .map(crate::cmd::info::session_row)
+            .collect();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            build_reply(&config, workspace, worktree, sessions, full)
+        })
+        .await
+        .map_err(|e| ControlError::Internal(anyhow::anyhow!("info.get: task join: {e}")))?
+    }
+}
+
+/// Whether a failure from target resolution means "nothing registered matches"
+/// (`not_found`) rather than "the request contradicts itself"
+/// (`invalid_argument`). The resolver speaks in sentences; its two lookups both
+/// open with "no ". Pure.
+fn target_not_found(message: &str) -> bool {
+    message.starts_with("no workspace ") || message.starts_with("no worktree ")
+}
+
+/// What a remote caller is told when the report could not be built: the cause
+/// (a state-database path, a database or forge error) stays in the daemon log.
+const REMOTE_BUILD_FAILED: &str = "info.get: the report could not be built";
+
+/// Hide an internal failure's cause from a caller that is not entitled to the
+/// whole report. Other classes (not found, bad selector) name only registry
+/// paths and pass through.
+fn scrub_for_remote(error: ControlError, full: bool) -> ControlError {
+    match error {
+        ControlError::Internal(cause) if !full => {
+            tracing::warn!(target: "thegn::info", error = %format!("{cause:#}"), "info.get failed");
+            ControlError::Internal(anyhow::anyhow!(REMOTE_BUILD_FAILED))
+        }
+        other => other,
+    }
+}
+
+fn build_reply(
+    config: &Config,
+    workspace: Option<String>,
+    worktree: Option<String>,
+    sessions: Vec<SessionRow>,
+    full: bool,
+) -> ControlResult<InfoReply> {
+    build_reply_inner(config, workspace, worktree, sessions, full)
+        .map_err(|error| scrub_for_remote(error, full))
+}
+
+fn build_reply_inner(
+    config: &Config,
+    workspace: Option<String>,
+    worktree: Option<String>,
+    sessions: Vec<SessionRow>,
+    full: bool,
+) -> ControlResult<InfoReply> {
+    let db = Db::open().map_err(ControlError::Internal)?;
+    // `here` only matters when neither selector is given, which the caller has
+    // already refused: a daemon has no working directory to default to.
+    let target: InfoTarget = thegn_core::info_facts::resolve_target(
+        &db,
+        workspace.as_deref(),
+        worktree.as_deref(),
+        Path::new("/"),
+    )
+    .map_err(|error| {
+        let message = format!("{error:#}");
+        if target_not_found(&message) {
+            ControlError::NotFound(message)
+        } else {
+            ControlError::InvalidArgument(message)
+        }
+    })?;
+    let live = LiveFacts {
+        read_git: true,
+        git: None,
+        git_source: None,
+        activity: None,
+        pipeline_stage: None,
+        devcontainer: None,
+        sessions: Some(sessions),
+        sessions_source: Some(Source::Daemon),
+        workspace_ahead: None,
+    };
+    let config_path: Option<PathBuf> =
+        Some(crate::hydrate::config_source_path().unwrap_or_else(thegn_core::config::Config::path));
+    let mut report = crate::cmd::info::gather(config, config_path, &target, live)
+        .map_err(ControlError::Internal)?;
+    let redacted = if full {
+        Vec::new()
+    } else {
+        info_model::redact_for_remote(&mut report)
+    };
+    let schema = report.schema;
+    let report = serde_json::to_value(&report).map_err(|e| ControlError::Internal(e.into()))?;
+    Ok(InfoReply {
+        schema,
+        report,
+        redacted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn a_remote_caller_never_sees_the_cause_of_an_internal_failure() {
+        let cause = || ControlError::Internal(anyhow::anyhow!("open /state/thegn.db: locked"));
+        let remote = scrub_for_remote(cause(), false).to_string();
+        assert!(remote.contains(REMOTE_BUILD_FAILED), "{remote}");
+        assert!(!remote.contains("thegn.db"), "{remote}");
+        // The entitled caller keeps the cause; other classes pass through.
+        assert!(
+            scrub_for_remote(cause(), true)
+                .to_string()
+                .contains("thegn.db")
+        );
+        assert!(matches!(
+            scrub_for_remote(ControlError::NotFound("no worktree".into()), false),
+            ControlError::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn info_slots_are_bounded_and_released_when_the_permit_drops() {
+        let first = acquire().expect("a slot");
+        let second = acquire().expect("a second slot");
+        let busy = acquire().expect_err("the third is refused").to_string();
+        assert!(
+            busy.contains(thegn_svc::control::INFO_BUSY_MESSAGE),
+            "{busy}"
+        );
+        drop(first);
+        let again = acquire().expect("released on drop");
+        drop((second, again));
+    }
+
+    #[test]
+    fn only_the_two_lookups_that_found_nothing_are_not_found() {
+        assert!(target_not_found(
+            "no workspace with path, slug, or name app"
+        ));
+        assert!(target_not_found("no worktree with path or branch feat"));
+        assert!(!target_not_found(
+            "branch feat matches several worktrees: /a, /b"
+        ));
+        assert!(!target_not_found(
+            "worktree /w does not belong to workspace /r"
+        ));
+    }
+
+    #[test]
+    fn a_registered_worktree_reports_in_full_and_a_remote_caller_gets_the_subset() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let db = Db::open().unwrap();
+        db.put_workspace(&root, "demo", "repo").unwrap();
+        db.put_worktree("demo/feat", &root, &root, "feat", None, None)
+            .unwrap();
+        let sessions = vec![SessionRow {
+            id: "s1".into(),
+            program: "codex".into(),
+            worktree: Some(root.clone()),
+            attached: 1,
+        }];
+
+        let full = build_reply(
+            &Config::default(),
+            None,
+            Some(root.clone()),
+            sessions.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(full.schema, 1);
+        assert!(full.redacted.is_empty());
+        let has = |reply: &InfoReply, section: &str, key: &str| {
+            reply.report[section]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|f| f["key"] == key))
+        };
+        assert!(has(
+            &full,
+            "settings",
+            info_model::keys::SANDBOX_SELECTED_BACKEND
+        ));
+
+        let remote = build_reply(&Config::default(), None, Some(root), sessions, false).unwrap();
+        assert!(remote.redacted.contains(&"settings".to_string()));
+        assert_eq!(remote.report["settings"], serde_json::json!([]));
+        assert_eq!(remote.report["backends"], serde_json::json!([]));
+        assert!(remote.report["sessions"].is_array(), "sessions are kept");
+    }
+
+    #[test]
+    fn an_unregistered_target_is_not_found_and_no_selector_is_refused_upstream() {
+        let _state = crate::testenv::IsolatedState::new();
+        let error = build_reply(
+            &Config::default(),
+            None,
+            Some("/not/registered".into()),
+            Vec::new(),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ControlError::NotFound(_)), "{error:?}");
+    }
+}

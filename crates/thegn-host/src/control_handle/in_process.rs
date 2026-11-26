@@ -213,6 +213,13 @@ impl InProcessHost {
         .map_err(HandleError::from_control)
     }
 
+    /// Whether the host's authority may read the whole Info report: the local
+    /// admin, or an authority holding `admin` (the rule the HTTP route applies
+    /// to a caller). A narrower in-process authority gets the redacted report.
+    pub(super) fn info_full(&self) -> bool {
+        self.authority.is_local() || self.authority.scopes.allows(Scope::Admin)
+    }
+
     /// [`Self::authorize`] for a verb whose scope is the catalogue's.
     pub(super) fn authorize_verb(&self, verb: Verb, target: &str) -> Result<(), HandleError> {
         self.authorize(verb, required_scope(verb), target)
