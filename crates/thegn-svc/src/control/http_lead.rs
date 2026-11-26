@@ -54,11 +54,12 @@ fn lead_target(verb: Verb, body: &Value) -> String {
 const INBOX_TOPIC: &str = "notifications";
 
 /// Whether `ctx` may not call `verb` because it would read the notification
-/// inbox without the pairing's `--allow-topic notifications` grant. A local
-/// peer and the Lead (confined by design, never topic-scoped) are exempt.
+/// inbox without the pairing's `--allow-topic notifications` grant. The local
+/// OWNER and the Lead (confined by design, never topic-scoped) are exempt; an
+/// in-process dispatch admitted for a remote sender is neither.
 fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
     matches!(verb, Verb::NotificationsList | Verb::OverviewGet)
-        && !ctx.is_local()
+        && !ctx.is_local_owner()
         && !ctx.lead_confined
         && !ctx.allows_user_topic(INBOX_TOPIC)
 }
@@ -91,15 +92,11 @@ async fn lead_post(
         )
     {
         return ControlError::FailedPrecondition(
-            "approvals.redeem is answered only through the signed push inbox".into(),
+            "approvals.redeem is answered only on the local transport or through the signed push inbox; a token cannot redeem".into(),
         )
         .into_response();
     }
-    if matches!(verb, Verb::MergeDrain)
-        && !thegn_core::control::route_to_host_token_allows_worktree(
-            ctx.scopes, &ctx.label, &target,
-        )
-    {
+    if matches!(verb, Verb::MergeDrain) && !ctx.may_route_merge(&target) {
         return ControlError::NoScope { need: Scope::Git }.into_response();
     }
     if !body.is_object() {
@@ -204,6 +201,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined,
             allow_topics: allow_topics.iter().map(|t| (*t).to_string()).collect(),
+            admitted: None,
         }
     }
 
@@ -223,6 +221,11 @@ mod tests {
             // The local peer and the Lead are exempt by design.
             assert!(!inbox_refused(verb, &AuthCtx::local_admin()));
             assert!(!inbox_refused(verb, &pairing("lead:g/0", true, &[])));
+            // An envelope admitted for a remote sender is neither: refused.
+            assert!(inbox_refused(
+                verb,
+                &AuthCtx::admitted(verb_capability(verb))
+            ));
         }
         // Verbs that do not read the inbox are never refused here.
         assert!(!inbox_refused(
@@ -231,10 +234,21 @@ mod tests {
         ));
     }
 
+    fn verb_capability(verb: Verb) -> &'static str {
+        match verb {
+            Verb::NotificationsList => "notifications.list",
+            Verb::OverviewGet => "overview.get",
+            other => panic!("no capability fixture for {other:?}"),
+        }
+    }
+
     #[test]
     fn profile_env_caller_comes_from_the_token_only() {
         let admin = profile_env_caller(&AuthCtx::local_admin());
         assert!(admin.admin && admin.lead_label.is_none());
+        // An envelope admitted for a remote sender never overrides as admin.
+        let admitted = profile_env_caller(&AuthCtx::admitted("mcp_proxy.profile_env"));
+        assert!(!admitted.admin && admitted.lead_label.is_none());
         let lead = profile_env_caller(&AuthCtx {
             pairing_id: "p".into(),
             label: "lead:g/0".into(),
@@ -242,6 +256,7 @@ mod tests {
             device: None,
             lead_confined: true,
             allow_topics: Vec::new(),
+            admitted: None,
         });
         assert_eq!(lead.lead_label.as_deref(), Some("lead:g/0"));
         assert!(!lead.admin);
@@ -252,6 +267,7 @@ mod tests {
             device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         });
         assert!(!phone.admin && phone.lead_label.is_none());
         // A confined caller is never admin, even with an admin grant.
@@ -262,6 +278,7 @@ mod tests {
             device: None,
             lead_confined: true,
             allow_topics: Vec::new(),
+            admitted: None,
         });
         assert!(!odd.admin);
     }

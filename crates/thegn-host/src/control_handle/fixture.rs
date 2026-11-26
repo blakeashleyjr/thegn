@@ -55,13 +55,11 @@ pub(super) fn hosted_with_scopes(
     name: &str,
     scopes: &[thegn_core::control::Scope],
 ) -> ControlHandle {
-    let authority = thegn_svc::control::auth::AuthCtx {
-        pairing_id: "0123456789abcdef".into(),
-        label: "scoped test token".into(),
-        scopes: thegn_core::control::ScopeSet::of(scopes),
-        lead_confined: false,
-        allow_topics: Vec::new(),
-    };
+    let authority = thegn_svc::control::auth::AuthCtx::scoped_token(
+        "0123456789abcdef",
+        "scoped test token",
+        thegn_core::control::ScopeSet::of(scopes),
+    );
     ControlHandle {
         transport: Arc::new(Transport::InProcess(
             super::in_process::InProcessHost::new(seed(state, name)).with_authority(authority),

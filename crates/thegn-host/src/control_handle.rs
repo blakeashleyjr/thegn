@@ -1095,13 +1095,14 @@ impl ControlHandle {
                 // methods: run the router's own handler, which checks the scope,
                 // audits and publishes the frame.
                 debug_assert!(matches!(verb, Verb::ApprovePairing | Verb::RevokePairing));
+                host.require_verb(verb, id)?;
                 let params = match serde_json::json!({ "id": id }) {
                     serde_json::Value::Object(params) => params,
                     _ => serde_json::Map::new(),
                 };
                 let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
                     .map_err(|error| HandleError::Transport(anyhow::anyhow!(error)))?;
-                let (status, value) = thegn_svc::control::http::dispatch_local(
+                let (status, value) = thegn_svc::control::http::dispatch_owner(
                     host.control_state(),
                     cap,
                     method,

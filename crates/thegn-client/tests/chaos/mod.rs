@@ -3,9 +3,12 @@
 //! Run the chaos checks with:
 //! `cargo nextest run -p thegn-client --test views_integration --test attach_integration chaos_`
 //!
-//! The tests marked `#[ignore = "R8 P1: ..."]` state invariants that are not
-//! true yet (exactly-once mutations, no replayed or lost keystrokes); they are
-//! compiled and listed so the gap is counted, and run with `--run-ignored all`.
+//! The exactly-once checks (a keyed mutation applied once after a lost
+//! response, no input byte delivered twice, lost or stale across a reconnect)
+//! run in the default suite: `idempotency.v1` and `input-ack.v1` are
+//! implemented, so none is `#[ignore]`d. A new invariant whose server half is
+//! missing is the only reason to ignore a chaos test, and the reason must name
+//! exactly what is missing.
 
 // Each integration target uses a different subset of the controls.
 #[allow(dead_code)]

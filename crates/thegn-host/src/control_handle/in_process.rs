@@ -217,7 +217,18 @@ impl InProcessHost {
     /// admin, or an authority holding `admin` (the rule the HTTP route applies
     /// to a caller). A narrower in-process authority gets the redacted report.
     pub(super) fn info_full(&self) -> bool {
-        self.authority.is_local() || self.authority.scopes.allows(Scope::Admin)
+        self.authority.is_local_owner() || self.authority.scopes.allows(Scope::Admin)
+    }
+
+    /// Refuse `verb` when the host's authority lacks its catalogue scope,
+    /// auditing only the refusal: for the router handlers that run (and audit)
+    /// the call themselves, so a granted call is not recorded twice.
+    pub(super) fn require_verb(&self, verb: Verb, target: &str) -> Result<(), HandleError> {
+        if let Err(error) = self.authority.require(required_scope(verb)) {
+            self.audit(verb, target, AuditOutcome::NoScope);
+            return Err(HandleError::from_control(error));
+        }
+        Ok(())
     }
 
     /// [`Self::authorize`] for a verb whose scope is the catalogue's.

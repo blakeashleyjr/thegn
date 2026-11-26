@@ -33,6 +33,11 @@ pub fn still_authorised(
     ctx: &AuthCtx,
     now_ms: i64,
 ) -> bool {
+    // An admitted in-process dispatch holds no stream: fail closed rather than
+    // let "no pairing row" read as "always authorised".
+    if ctx.admitted.is_some() {
+        return false;
+    }
     if ctx.is_local() {
         return true;
     }
@@ -86,6 +91,9 @@ impl ReauthCache {
         ctx: &AuthCtx,
         now_ms: i64,
     ) -> bool {
+        if ctx.admitted.is_some() {
+            return false;
+        }
         if ctx.is_local() {
             return true;
         }
@@ -259,7 +267,7 @@ impl AttachAdmission {
     /// [`ControlError::ResourceExhausted`]. The slot is released when the
     /// returned guard drops, so hold it for the stream's whole life.
     pub fn admit(&self, ctx: &AuthCtx) -> Result<AttachSlot, ControlError> {
-        if ctx.is_local() {
+        if ctx.is_local_owner() {
             return Ok(AttachSlot(None));
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -321,7 +329,44 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         }
+    }
+
+    /// The attach/feed caps exempt the local OWNER only: an in-process dispatch
+    /// admitted for a remote sender is counted like any remote caller.
+    #[test]
+    fn the_stream_caps_exempt_the_owner_but_not_an_admitted_caller() {
+        let admission = AttachAdmission::with_caps(1, 1);
+        let owner = AuthCtx::local_admin();
+        let slots = (0..4)
+            .map(|_| admission.admit(&owner).expect("the owner is never capped"))
+            .collect::<Vec<_>>();
+        drop(slots);
+        let admitted = AuthCtx::admitted("sessions.list");
+        let first = admission.admit(&admitted).expect("first slot");
+        assert!(
+            matches!(
+                admission.admit(&admitted),
+                Err(ControlError::ResourceExhausted(_))
+            ),
+            "an admitted caller is capped like a remote one"
+        );
+        drop(first);
+    }
+
+    /// "No pairing row" must never read as "still authorised" for an admitted
+    /// in-process caller: it holds no stream, so a re-check fails closed.
+    #[test]
+    fn an_admitted_caller_is_never_still_authorised_but_the_owner_always_is() {
+        let store = Mutex::new(thegn_core::db::Db::open_memory().unwrap());
+        let admitted = AuthCtx::admitted("sessions.list");
+        let owner = AuthCtx::local_admin();
+        assert!(!still_authorised(&store, &admitted, 1));
+        assert!(still_authorised(&store, &owner, 1));
+        let mut cache = ReauthCache::default();
+        assert!(!cache.still_authorised(&store, &admitted, 1));
+        assert!(cache.still_authorised(&store, &owner, 1));
     }
 
     #[test]

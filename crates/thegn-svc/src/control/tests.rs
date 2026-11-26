@@ -22,7 +22,8 @@ use thegn_core::store::LeaseRow;
 
 use super::auth;
 use super::http::{
-    ControlState, dispatch_local, layout_model_matches_session, matching_layout_delta, router,
+    ControlState, dispatch_local, dispatch_owner, layout_model_matches_session,
+    matching_layout_delta, router,
 };
 use super::{
     AttachKind, AttachReply, ControlApi, ControlResult, GitFileStatus, OpenSpec, PreviewFetchReply,
@@ -1276,6 +1277,35 @@ impl ControlApi for FakeApi {
     }
     fn ws_tickets(&self) -> Option<&super::ws_ticket::WsTicketStore> {
         Some(&self.tickets)
+    }
+    /// Only the personal inbox is user-level in the fake; every other topic is
+    /// open to any reader (the locality tests need one of each).
+    fn view_topic_user_level(&self, topic: &thegn_core::view::TopicId) -> bool {
+        topic.wire() == "notifications"
+    }
+    /// Reaches the "API" only for the locality probe nonce; every other call
+    /// keeps the trait's `Unimplemented` default the older tests rely on.
+    fn approvals_redeem(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        if req["nonce"] == "phone-nonce" {
+            self.record("approvals_redeem");
+            return Box::pin(async { Ok(serde_json::json!({ "redeemed": true })) });
+        }
+        Box::pin(async { Err(super::ControlError::Unimplemented("approvals.redeem")) })
+    }
+    /// Records whether the transport called as an admin, for the probe profile.
+    fn mcp_proxy_profile_env(
+        &self,
+        req: serde_json::Value,
+        caller: super::ProfileEnvCaller,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        if req["profile"] == "probe" {
+            self.record(&format!("profile_env:admin={}", caller.admin));
+            return Box::pin(async { Ok(serde_json::json!({})) });
+        }
+        Box::pin(async { Err(super::ControlError::Unimplemented("mcp_proxy.profile_env")) })
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
         self.events
@@ -8489,9 +8519,11 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
-/// cannot redeem (the code alone must not approve; only the signed inbox,
-/// dispatching as implicit local admin, may). The API is never reached for
-/// the token caller; a same-uid implicit-local-admin caller reaches it.
+/// cannot redeem (the code alone must not approve; only the signed inbox, or
+/// the local owner's same-uid transport, may). The API is never reached for
+/// the token caller; a same-uid implicit-local-admin caller reaches it. (The
+/// same-uid peer being allowed is an open owner decision: the approval is then
+/// recorded as `push` although it did not come through the inbox.)
 #[tokio::test]
 async fn approvals_redeem_refuses_token_callers_but_not_implicit_local_admin() {
     let r = rig(false);
@@ -12668,4 +12700,300 @@ async fn one_pairing_holds_feeds_and_twelve_pane_attaches_within_the_split_budge
     .await
     .expect("every closed stream releases its slot");
     server.abort();
+}
+
+// --- R14: an admitted in-process dispatch is never the local owner ----------
+//
+// The push inbox runs an envelope from a REMOTE sender through `dispatch_local`.
+// Every entitlement that is "the caller is the local owner" must treat it as a
+// remote caller: refused or redacted, while a genuine local caller (the unix
+// peer) and a token caller are unchanged. One test per entitlement site.
+
+/// `GET`/`POST` through the inbox executor as an admitted `capability`.
+async fn admitted(
+    r: &Rig,
+    capability: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    dispatch_local(r.state.clone(), capability, method, path, body).await
+}
+
+/// A read token that holds `--allow-topic notifications` (when `topic`).
+fn read_token_with_topic(r: &Rig, topic: bool) -> String {
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        None,
+        1_000,
+    );
+    if topic {
+        minted.row.allow_topics = vec!["notifications".into()];
+    }
+    use thegn_core::store::ControlStore;
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    minted.token
+}
+
+/// Site: the user-level view topic allowlist (`views.get notifications`).
+#[tokio::test]
+async fn an_admitted_dispatch_is_refused_user_level_view_topics() {
+    let r = rig(true);
+    let (status, body) = admitted(&r, "views.get", "GET", "/v1/views/notifications", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "forbidden_topic");
+    // The admission still reaches the one capability it was admitted for: a
+    // non-user-level topic is not refused (the fake has no view body: 501).
+    let (status, body) = admitted(&r, "views.get", "GET", "/v1/views/weather", None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+
+    // A genuine local caller is unchanged (reaches the handler: 501).
+    assert_eq!(
+        call(&r, "GET", "/v1/views/notifications", None).await,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    // Token callers are unchanged: refused without the grant, allowed with it.
+    let rt = rig(false);
+    let plain = read_token_with_topic(&rt, false);
+    let granted = read_token_with_topic(&rt, true);
+    assert_eq!(
+        get_json(&rt, "/v1/views/notifications", &plain).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_json(&rt, "/v1/views/notifications", &granted).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+}
+
+/// Site: the inbox-backed Lead-surface verbs (`notifications.list`,
+/// `overview.get`), gated on the same topic.
+#[tokio::test]
+async fn an_admitted_dispatch_is_refused_the_notification_inbox_verbs() {
+    let r = rig(true);
+    for (capability, path) in [
+        ("notifications.list", "/v1/notifications/list"),
+        ("overview.get", "/v1/overview"),
+    ] {
+        let (status, body) =
+            admitted(&r, capability, "POST", path, Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{capability}: {body}");
+        assert_eq!(body["code"], "forbidden_topic", "{capability}");
+        // Genuine local caller: unchanged (the fake leaves the verb
+        // unimplemented, so an authorized call answers 501).
+        assert_eq!(
+            call(&r, "POST", path, None).await,
+            StatusCode::NOT_IMPLEMENTED,
+            "{capability}"
+        );
+    }
+    // Token callers: unchanged.
+    let rt = rig(false);
+    let plain = read_token_with_topic(&rt, false);
+    let granted = read_token_with_topic(&rt, true);
+    for path in ["/v1/notifications/list", "/v1/overview"] {
+        assert_eq!(
+            call(&rt, "POST", path, Some(&plain)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&rt, "POST", path, Some(&granted)).await,
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+}
+
+/// Site: `merge.add` for an admitted capability still works (the route-to-host
+/// binding exists to confine provider tokens, not the inbox's own admission),
+/// but the admission is the one capability only: it cannot reach another verb.
+#[tokio::test]
+async fn an_admitted_dispatch_holds_exactly_its_one_capability() {
+    let r = rig(true);
+    let (status, body) = admitted(
+        &r,
+        "merge.add",
+        "POST",
+        "/v1/merge/add",
+        Some(serde_json::json!({ "worktree": "/w" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["merge_add"]);
+
+    // A Read-scope admission does not hold Write: the verb routed is not the
+    // one admitted, so it is refused before the API.
+    let r = rig(true);
+    for (capability, method, path) in [
+        ("info.get", "POST", "/v1/merge/add"),
+        ("sessions.list", "POST", "/v1/merge/add"),
+    ] {
+        let (status, _) = admitted(
+            &r,
+            capability,
+            method,
+            path,
+            Some(serde_json::json!({ "worktree": "/w" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{capability}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
+/// Site: the ws-ticket mint (an inbox grant must not become a WebSocket
+/// credential) and the hello/me scopes the admitted caller reports.
+#[tokio::test]
+async fn an_admitted_dispatch_reports_only_its_capability_scope_and_mints_no_ticket() {
+    let r = rig(true);
+    let (status, body) = admitted(&r, "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["scopes"], "read",
+        "an admitted read capability holds read only"
+    );
+    assert_ne!(body["label"], "local unix-socket peer");
+    let (status, _) = admitted(&r, "auth.ws_ticket", "POST", "/v1/auth/ws-ticket", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The owner is unchanged: whole scope on `me`.
+    assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+/// The phone approval flow: the push inbox executes `approvals.redeem` as an
+/// admitted caller, which must reach the API and succeed.
+#[tokio::test]
+async fn an_admitted_approvals_redeem_reaches_the_api_and_succeeds() {
+    let r = rig(true);
+    let (status, body) = admitted(
+        &r,
+        "approvals.redeem",
+        "POST",
+        "/v1/approvals/redeem",
+        Some(serde_json::json!({ "nonce": "phone-nonce", "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["redeemed"], true);
+    assert_eq!(r.api.calls(), ["approvals_redeem"]);
+}
+
+/// `mcp_proxy.profile_env` through the inbox executor is never an admin call.
+#[tokio::test]
+async fn an_admitted_profile_env_call_is_not_admin() {
+    let r = rig(true);
+    let body = Some(serde_json::json!({ "profile": "probe" }));
+    let (status, reply) = admitted(
+        &r,
+        "mcp_proxy.profile_env",
+        "POST",
+        "/v1/mcp_proxy/profile_env",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "mcp_proxy.profile_env",
+        "POST",
+        "/v1/mcp_proxy/profile_env",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        r.api.calls(),
+        ["profile_env:admin=false", "profile_env:admin=true"]
+    );
+}
+
+/// The owner's in-process handle is the local admin; the same cross-check on
+/// the routed verb applies, and a mismatch is a 400 before the API.
+#[tokio::test]
+async fn dispatch_owner_is_the_local_admin_and_cross_checks_the_route() {
+    let r = rig(true);
+    let (status, body) = dispatch_owner(r.state.clone(), "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["scopes"].as_str().unwrap().contains("admin"), "{body}");
+    assert_eq!(body["label"], "local unix-socket peer");
+    // The owner is the whole Info report (the admitted caller never is).
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "info.get",
+        "GET",
+        "/v1/info?worktree=%2Fw",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r.api.calls(), ["info_get:Some(\"/w\"):None:full=true"]);
+    // A capability that is not the routed verb: refused before the API.
+    let r = rig(true);
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "info.get",
+        "POST",
+        "/v1/merge/add",
+        Some(serde_json::json!({ "worktree": "/w" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(r.api.calls().is_empty());
+}
+
+/// An admitted capability on a listener that does not trust in-process
+/// dispatch (`local_admin = false`) is refused outright, never downgraded to a
+/// token or a local caller.
+#[tokio::test]
+async fn a_stray_admitted_extension_on_a_network_listener_is_a_401() {
+    let r = rig(false);
+    let (status, _) = admitted(&r, "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(r.api.calls().is_empty());
+}
+
+/// An admitted `sessions.detach` is its own principal: it cannot detach the
+/// owner's subscriptions (the owner is `local`).
+#[tokio::test]
+async fn an_admitted_detach_never_acts_as_the_owner() {
+    let r = rig(true);
+    let body = Some(serde_json::json!({ "client_id": "owner-client" }));
+    let (status, _) = admitted(
+        &r,
+        "sessions.detach",
+        "POST",
+        "/v1/sessions/s1/detach",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(&r, "POST", "/v1/sessions/s1/detach", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.api.principals.lock().unwrap().as_slice(),
+        ["detach:a:sessions.detach", "detach:local"]
+    );
+}
+
+/// A streaming capability is refused in-process (it would never complete under
+/// `oneshot` and would pin the sequential inbox executor).
+#[tokio::test]
+async fn in_process_dispatch_refuses_streaming_capabilities() {
+    let r = rig(true);
+    for capability in ["events.subscribe", "sessions.attach", "views.subscribe"] {
+        let (status, _) = admitted(&r, capability, "GET", "/v1/events/sse", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{capability}");
+    }
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "events.subscribe",
+        "GET",
+        "/v1/events/sse",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

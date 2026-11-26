@@ -61,6 +61,7 @@ mod tests {
             scopes: ScopeSet::of(scopes),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         }
     }
 

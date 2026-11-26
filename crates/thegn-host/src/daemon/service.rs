@@ -13989,13 +13989,11 @@ esac
     #[tokio::test]
     async fn layout_authority_is_pruned_once_its_session_ends() {
         let (svc, _rx) = service(0);
-        let ctx = thegn_svc::control::auth::AuthCtx {
-            pairing_id: "pair-1".into(),
-            label: "remote client".into(),
-            scopes: thegn_core::control::ScopeSet::parse("write"),
-            device: None,
-            lead_confined: false,
-        };
+        let ctx = thegn_svc::control::auth::AuthCtx::scoped_token(
+            "pair-1",
+            "remote client",
+            thegn_core::control::ScopeSet::parse("write"),
+        );
         for id in ["ended", "alive"] {
             let (msg_tx, _msg_rx) = mpsc::channel(1);
             svc.sessions
@@ -14062,13 +14060,11 @@ esac
     #[tokio::test]
     async fn stale_layout_admission_release_preserves_replacement() {
         let (svc, _rx) = service(0);
-        let ctx = thegn_svc::control::auth::AuthCtx {
-            pairing_id: "pair-1".into(),
-            label: "remote client".into(),
-            scopes: thegn_core::control::ScopeSet::parse("write"),
-            device: None,
-            lead_confined: false,
-        };
+        let ctx = thegn_svc::control::auth::AuthCtx::scoped_token(
+            "pair-1",
+            "remote client",
+            thegn_core::control::ScopeSet::parse("write"),
+        );
         let (msg_tx, _msg_rx) = mpsc::channel(1);
         svc.sessions
             .lock()
@@ -14774,6 +14770,49 @@ esac
             .await
             .unwrap();
         assert_eq!(updated.status, St::Running);
+    }
+
+    /// An envelope executed by the push inbox is an ADMITTED caller (one
+    /// capability at its scope), never the local owner; the owner's own
+    /// in-process handle (`dispatch_owner`) still is.
+    #[tokio::test]
+    async fn an_envelope_executed_by_the_inbox_is_admitted_not_the_owner() {
+        use thegn_core::control::Scope;
+        let (svc, _rx) = service(0);
+        let state = dispatch_put_http_state(Arc::new(svc));
+        let acc = thegn_core::push_inbox::Accepted {
+            id: "1".into(),
+            cap: "me".into(),
+            params: serde_json::json!({}),
+            scope: Scope::Read,
+        };
+        let (status, body) = crate::daemon::inbox::execute_admitted(&state, &acc)
+            .await
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["scopes"], "read", "{body}");
+        assert!(
+            body["label"].as_str().unwrap().starts_with("push inbox"),
+            "{body}"
+        );
+        let (status, owner) =
+            thegn_svc::control::http::dispatch_owner(state.clone(), "me", "GET", "/v1/me", None)
+                .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{owner}");
+        assert!(
+            owner["scopes"].as_str().unwrap().contains("admin"),
+            "the owner's handle is local admin: {owner}"
+        );
+        // An unknown capability is a build error, never a dispatch.
+        let unknown = thegn_core::push_inbox::Accepted {
+            cap: "no.such.capability".into(),
+            ..acc
+        };
+        assert!(
+            crate::daemon::inbox::execute_admitted(&state, &unknown)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
