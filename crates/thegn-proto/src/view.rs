@@ -102,7 +102,7 @@ pub const MAX_SECTION_DETAIL: usize = 2048;
 
 /// The name of one view topic.
 ///
-/// Wire form is a string: `sessions`, `worktrees`, `status`, `weather`,
+/// Wire form is a string: `sessions`, `worktrees`, `status`, `config`, `weather`,
 /// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
 /// malformed `panel:` topic) is [`TopicId::Unknown`] and keeps its raw text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,6 +132,8 @@ pub enum TopicId {
     Usage,
     /// The signed-in user's notification inbox.
     Notifications,
+    /// The daemon's normal keybinding overrides.
+    Config,
     /// One month of the signed-in user's calendar.
     Calendar { year: i32, month: u32 },
     /// The agent pipeline board.
@@ -157,6 +159,7 @@ impl TopicId {
             "metrics" => TopicId::Metrics,
             "usage" => TopicId::Usage,
             "notifications" => TopicId::Notifications,
+            "config" => TopicId::Config,
             _ if raw.strip_prefix("calendar:").is_some() => {
                 let month = raw.strip_prefix("calendar:").unwrap_or_default();
                 let bytes = month.as_bytes();
@@ -222,6 +225,7 @@ impl TopicId {
             TopicId::Metrics => "metrics".into(),
             TopicId::Usage => "usage".into(),
             TopicId::Notifications => "notifications".into(),
+            TopicId::Config => "config".into(),
             TopicId::Calendar { year, month } => format!("calendar:{year:04}-{month:02}"),
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
@@ -256,6 +260,7 @@ impl TopicId {
             TopicId::Metrics => "metrics",
             TopicId::Usage => "usage",
             TopicId::Notifications => "notifications",
+            TopicId::Config => "config",
             TopicId::Calendar { .. } => "calendar",
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
@@ -346,7 +351,7 @@ impl JsonSchema for TopicId {
     fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
         let mut schema = generator.subschema_for::<String>().into_object();
         schema.metadata().description = Some(
-            "A view topic: `sessions`, `worktrees`, `status`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or \
+            "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or \
              `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
                 .into(),
         );
@@ -1289,6 +1294,23 @@ pub struct StatusView {
     pub truncated: bool,
 }
 
+/// Full normal action-to-chord projection from the daemon's effective
+/// configuration. Each body replaces the previous projection, so omitted
+/// actions return to the client's fallback bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigView {
+    pub keybinds: std::collections::BTreeMap<String, String>,
+    /// Ordered normal binding layers, lowest precedence first. Empty on older
+    /// daemons; clients then use `keybinds` as the legacy flattened view.
+    #[serde(default)]
+    pub keybind_layers: Vec<std::collections::BTreeMap<String, String>>,
+    /// Normal binding layers for each registered worktree, keyed by its stable
+    /// worktree id. Each stack is profile → global → workspace → repository.
+    #[serde(default)]
+    pub worktree_keybind_layers: std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+}
+
 // --- fitting a body into one frame ----------------------------------------------------
 
 /// A view body that can be cut down to fit one wire frame.
@@ -1512,6 +1534,14 @@ impl ViewBody for StatusView {
     }
 }
 
+impl ViewBody for ConfigView {
+    fn shrink(&mut self) -> bool {
+        false
+    }
+
+    fn mark_truncated(&mut self) {}
+}
+
 /// Serialize `body`, cutting rows (and flagging `truncated`) until it fits
 /// [`MAX_VIEW_BODY`]. Falls back to [`TRUNCATED_BODY`] when nothing is left to
 /// cut, so the result is always a valid body that fits one frame.
@@ -1545,6 +1575,7 @@ pub enum ViewData {
     Metrics(MetricsView),
     Usage(UsageView),
     Notifications(NotificationsView),
+    Config(ConfigView),
     Calendar(CalendarView),
     Pipeline(PipelineView),
     Shares(SharesView),
@@ -1596,6 +1627,7 @@ impl ViewData {
             TopicId::Metrics => ViewData::Metrics(typed(body)?),
             TopicId::Usage => ViewData::Usage(typed(body)?),
             TopicId::Notifications => ViewData::Notifications(typed(body)?),
+            TopicId::Config => ViewData::Config(typed(body)?),
             TopicId::Calendar { .. } => ViewData::Calendar(typed(body)?),
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
@@ -1960,6 +1992,7 @@ mod tests {
             TopicId::Sessions,
             TopicId::Worktrees,
             TopicId::Status,
+            TopicId::Config,
             TopicId::Weather,
             TopicId::Metrics,
             TopicId::Usage,
@@ -2058,6 +2091,15 @@ mod tests {
         };
         assert_eq!(notifications.items[0].id, 7);
         assert_eq!(notifications.unread, 1);
+        let config = ViewData::parse(
+            &TopicId::parse("config"),
+            br#"{"keybinds":{"toggle-sidebar":"Ctrl Alt s"}}"#,
+        )
+        .unwrap();
+        let ViewData::Config(config) = config else {
+            panic!("config topic was not typed")
+        };
+        assert_eq!(config.keybinds["toggle-sidebar"], "Ctrl Alt s");
         let calendar = ViewData::parse(
             &TopicId::Calendar { year: 2026, month: 3 },
             br#"{"year":2026,"month":3,"grid_start":"2026-02-22","days":[{"date":"2026-02-22","events":[{"uid":"event","reminders":[{"minutes_before":5}]}]}],"clocks":[{"label":"local","zone":"UTC","is_home":true}]}"#,

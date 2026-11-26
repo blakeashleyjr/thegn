@@ -1,0 +1,5 @@
+- [x] Route both terminal renderer outputs through the composed-frame recorder.
+- [x] Flush the cast on stop and show the finalized path only after flush succeeds.
+- [x] Surface start, frame-write and finalization failures in the UI.
+- [x] Cover valid asciicast output and repeated start/stop with distinct files.
+- [ ] Run focused Mac-hosted recorder tests and the native GUI build gate.

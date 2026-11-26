@@ -72,6 +72,8 @@ pub enum Topic {
     Shares,
     /// The daemon's notification inbox.
     Notifications,
+    /// The daemon's normal keybinding overrides.
+    Config,
     /// One worktree's panel (or one section of it).
     Panel {
         /// The worktree (its path; an opaque id once the daemon has them).
@@ -120,6 +122,7 @@ impl std::fmt::Display for Topic {
             Self::Pipeline => f.write_str("pipeline"),
             Self::Shares => f.write_str("shares"),
             Self::Notifications => f.write_str("notifications"),
+            Self::Config => f.write_str("config"),
             Self::Panel { worktree, section } => write!(f, "panel:{worktree}:{section:?}"),
             Self::Other(raw) => f.write_str(raw),
         }
@@ -179,6 +182,8 @@ pub enum ViewBody {
     Shares(SharesView),
     /// Notifications from the daemon.
     Notifications(NotificationsData),
+    /// Full daemon keybinding projection.
+    Config(ConfigData),
     /// Rich PR review details for one worktree.
     PanelReview(Box<crate::net::review::ReviewSnapshot>),
     /// A body of a topic this build does not know; never stored.
@@ -188,6 +193,15 @@ pub enum ViewBody {
     /// unreadable, so the surface says so instead of loading or showing
     /// nothing (see [`crate::app::view_store::ViewStore::unreadable`]).
     Malformed,
+}
+
+/// Normal daemon keybinds, retaining precedence layers when sent by a current
+/// daemon and the flattened map for older daemon compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigData {
+    pub keybinds: std::collections::BTreeMap<String, String>,
+    pub keybind_layers: Vec<std::collections::BTreeMap<String, String>>,
+    pub worktree_keybind_layers: std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
 }
 
 /// Notification rows and their authoritative unread total.

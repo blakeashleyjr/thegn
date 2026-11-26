@@ -709,8 +709,10 @@ Frontend-local, with the reason:
 - **Dictation capture** (`voice.rs`): the microphone is the seat's. The
   transcription backend is configuration, not a frontend process.
 - **Media player control and cover art** (`media_art.rs`, the `media-*` actions):
-  the user's own player. If the intent is to control a player on the service
-  host, that is one `media.control` row, as `action-routes.md` notes.
+  the user's own player. The native GUI's first playback slice calls the
+  seat-local `thegn-media` backend; remaining panel, chapter, fullscreen and
+  chooser actions need follow-up. If control of a service-host player is
+  required, that is one `media.control` row, as `action-routes.md` notes.
 - **Per-client preferences**: panel and sidebar width, keymap preset, palette
   usage rank, which sections are collapsed, selection, scroll, filter, zone
   focus, overlays, theme choice, locale. Stored in a client-local file (or the
@@ -872,8 +874,9 @@ Decisions the migration needs from the owner:
 4. **Multi-user identity for user-level topics.** `weather`, `calendar`, `usage`
    and `work` are about a person, not a workspace. A daemon with several tokens
    needs a rule for whose calendar a token sees.
-5. **`HostOnly` actions that are really remote-control.** `media-*` and `voice-*`
-   in `action-routes.md`: seat-local (this document) or one `media.control` row.
+5. **`HostOnly` actions that are really remote-control.** Remaining `media-*`
+   and `voice-*` in `action-routes.md`: seat-local (this document) or one
+   `media.control` row.
 6. **Admin-scoped writes from a GUI token**: `worktrees.sandbox_profile_set`,
    `environments.create`, `config.set`, `repo_trust.approve`. `action-routes.md`
    already flags the first as a policy question.

@@ -34,10 +34,24 @@ impl App {
             return;
         }
         match action {
-            UiAction::ShowDiff => {
+            UiAction::Rollback | UiAction::ShowDiff => {
+                let rollback = matches!(action, UiAction::Rollback);
+                if rollback && !self.daemon_features.git_index_v1 {
+                    self.notify(
+                        Level::Warn,
+                        "rollback unavailable: this daemon does not support reviewed git changes",
+                    );
+                    return;
+                }
                 self.close_overlay();
-                self.surfaces.overlay =
-                    Some(Overlay::Diff(Box::new(DiffState::new(worktree.clone()))));
+                let against = if rollback {
+                    GitDiffAgainst::Index
+                } else {
+                    GitDiffAgainst::Base
+                };
+                let mut diff = DiffState::new(worktree.clone());
+                diff.against = against;
+                self.surfaces.overlay = Some(Overlay::Diff(Box::new(diff)));
                 self.motion
                     .palette_opened(self.now);
                 // A new surface: nothing it was waiting for under the last one
@@ -47,7 +61,7 @@ impl App {
                 if self.daemon_features.git_index_v1 {
                     fx.push(Effect::Net(NetCmd::GitDiffListAgainst {
                         worktree,
-                        against: GitDiffAgainst::Base,
+                        against,
                         offset: 0,
                         req,
                     }));

@@ -19,11 +19,11 @@ with the helper or picker commit it calls. The machine-readable twin is
 
 | Route            | Actions |
 | ---------------- | ------- |
-| `Local`          | 41      |
+| `Local`          | 51      |
 | `Session`        | 44      |
 | `Catalog`        | 24      |
 | `CatalogMissing` | 18      |
-| `HostOnly`       | 23      |
+| `HostOnly`       | 13      |
 | **Total**        | **150** |
 
 `ACTION_SPECS` has 150 ids, not ~300: the summon families
@@ -37,8 +37,15 @@ picker and changes only per-client presentation.
 `redraw` remains `HostOnly`: it acts on the host GUI window without a daemon
 verb. The native GUI registers the shared action id and marks full render
 damage; the normal frame loop then rebuilds the scene and requests a window
-redraw. Other HostOnly actions still need their own native behavior before
-they can count as implemented.
+redraw. `switch-profile` opens a native profile picker and starts a separate
+client window with profile-scoped settings and state. The browser reports that
+switching requires the desktop client when the action itself is activated.
+Local profile endpoints are checked against the selected state root; an
+explicit forwarded Unix socket remains usable as a remote transport. Profile
+isolation and runtime evidence remain coordinator acceptance work.
+`toggle-corner` retains explicit limitation feedback only and is excluded from
+behavioral coverage until a native equivalent exists; `toggle-recorder` records
+the composed GUI view natively (its audited route stays `HostOnly`).
 
 Catalog coverage is what bounds GUI parity: 18 actions
 need a catalog row that does not exist yet, against
@@ -78,10 +85,9 @@ The reasons:
   PTY but its runtime (`drawer_runtime`) lives in the loop, not in `Session`.
   `SetDrawer` assumes R1 moves the drawer into the session model; if it does
   not, these become `sessions.open` plus local placement.
-- `media-*` (15), `voice-*` (2): they drive the host machine's media player
-  and microphone. They are `HostOnly` because a GUI on another machine should
-  drive its own OS facilities; if the intent is remote control of the host's
-  player, they become one `media.control` row.
+- Remaining media controls (6) and `voice-*` (2): chapter/fullscreen/panel and
+  chooser actions still need their GUI follow-up; voice drives microphone
+  capture. The first nine playback actions are seat-local in the native GUI.
 - `plugin-app-drafts`, `plugin-app-requests`: plugin app tabs are hosted by
   the UI process today. They stay `HostOnly` until plugin hosting has a
   client story.
@@ -111,6 +117,7 @@ The reasons:
 | ---------------------- | ---------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------- |
 | `enter-replay`         | Replay pane history                      | -      | 28500: `ReplayOverlay` over the pane's in-process `recording()` _(low)_                                           |
 | `export-cast`          | Export pane replay as cast               | -      | 28524 → `cast_export::export_pane_cast`: writes the in-process recording to `[recording] dir` _(low)_             |
+| `toggle-recorder`      | Toggle GUI composed-view recorder        | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
 | `sync-panes`           | Toggle sync-panes (broadcast input)      | -      | 27262: toggles loop `sync_panes`, which fans typed input to every pane of the tab                                 |
 | `export-layout`        | Export layout to file…                   | -      | 27319 → commit 20221: serialises `active_tab_layout_spec(&session,&panes)` and `fs::write`s a typed path _(low)_  |
 | `cycle-theme`          | Cycle theme                              | -      | 27210: `chrome::set_palette` on the next catalog theme                                                            |
@@ -228,6 +235,15 @@ The reasons:
 | `git-fetch`             | Git fetch (all remotes, prune)                       | `git.sync`                | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                        |
 | `mark-all-read`         | Notifications: Mark all as read                      | `notify.mark_all_read`    | 28666: `attention::mark_all_read` — DB marks read + attention acks off-loop                                                        |
 | `rollback`              | Rollback / discard changes…                          | `git.discard`             | `RollbackModal` selection routed through `git.discard`; daemon re-hashes every reviewed file before mutation                     |
+| `media-play-pause`      | Media: Play/Pause                                    | -                         | Native GUI calls the seat-local `thegn-media` backend; no daemon route                                      |
+| `media-next`            | Media: Next track                                    | -                         | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_next`                               |
+| `media-previous`        | Media: Previous track                                | -                         | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_previous`                           |
+| `media-shuffle-toggle`  | Media: Toggle shuffle                                | -                         | Native GUI uses backend shuffle capability and known current state                                          |
+| `media-loop-cycle`      | Media: Cycle repeat                                  | -                         | Native GUI uses backend repeat capability and known current state                                           |
+| `media-volume-up`       | Media: Volume up                                     | -                         | Native GUI uses backend volume capability                                                                   |
+| `media-volume-down`     | Media: Volume down                                   | -                         | Native GUI uses backend volume capability                                                                   |
+| `media-seek-forward`    | Media: Skip forward                                  | -                         | Native GUI uses backend seek capability and current track state                                             |
+| `media-seek-back`       | Media: Skip back                                     | -                         | Native GUI uses backend seek capability and current track state                                             |
 
 ## CatalogMissing
 
@@ -251,27 +267,16 @@ The reasons:
 | `stop-worktree-share`   | Stop worktree shares                                 | `shares.stop`             | 26498: `host::stop_worktree_share` → `share_supervisor.stop` + DB row deletes                                                      |
 | `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb                 | `notify.route_set`        | 28621: `notify_state.toggle_dnd()` — in-process routing override _(low)_                                                           |
 | `notify-mode-cycle`     | Notifications: Cycle routing mode                    | `notify.route_set`        | 28629: `notify_state.cycle_mode()` — in-process routing mode _(low)_                                                               |
-
 ## HostOnly
 
 | Action id               | Label                                 | Target | Evidence                                                                                               |
 | ----------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------ |
-| `toggle-recorder`       | Toggle session recorder               | -      | 28497: `toggle_recorder` — `Recorder::new(cols, rows)` records the composed TUI frame (run.rs:17168)   |
 | `redraw`                | Redraw screen                         | -      | 27252: `full_repaint = true` — heals the outer terminal's diff baseline                                |
 | `switch-profile`        | Switch profile                        | -      | 25980: profile palette; pick 21810 spawns a new terminal window running `thegn` on that profile        |
 | `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`) |
 | `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_ |
 | `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_ |
-| `media-play-pause`      | Media: Play/Pause                     | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-next`            | Media: Next track                     | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-previous`        | Media: Previous track                 | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-shuffle-toggle`  | Media: Toggle shuffle                 | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-loop-cycle`      | Media: Cycle repeat                   | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-volume-up`       | Media: Volume up                      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-volume-down`     | Media: Volume down                    | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-seek-forward`    | Media: Skip forward                   | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-seek-back`       | Media: Skip back                      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-open-panel`      | Media: Now-Playing panel…             | -      | 28598: `open_media_panel!` over the host media backend _(low)_                                         |
+| `media-open-panel`      | Media: Now-Playing panel…             | -      | Native GUI opens a seat-local now-playing surface; snapshot reads use the local `thegn-media` backend |
 | `media-chapter-next`    | Media: Next chapter (video)           | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
 | `media-chapter-prev`    | Media: Previous chapter (video)       | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
 | `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |

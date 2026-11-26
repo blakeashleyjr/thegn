@@ -5,7 +5,8 @@
 //! - [`Scene`] — retained display lists keyed by [`ListId`] (a chrome zone or
 //!   a pane): quads, glyphs, a clip and a generation counter. Pure CPU data.
 //! - [`TextSystem`] — the shaping seam; [`CosmicText`] implements it over
-//!   cosmic-text with bundled fonts, rasterising into the [`GlyphAtlas`].
+//!   cosmic-text with bundled and native system fonts, rasterising into the
+//!   [`GlyphAtlas`].
 //! - [`GridRenderer`] — a terminal [`GridSource`] into one pane list, with a
 //!   shape cache, run-length backgrounds and row-level damage.
 //! - [`Renderer`] — uploads only what changed (`prepare`, planned by the

@@ -231,8 +231,10 @@ z=0 clip=0.0,1056.0 1920.0x24.0 translate=0.0,0.0
 q 0.0,1056.0 1920.0x24.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
 q 0.0,1056.0 1920.0x1.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
 q 8.0,1058.0 89.0x20.0 fill=#6ee7d829 border=#00000000 bw=0.0 r=10.0 style=0
+q 105.0,1058.0 56.0x20.0 fill=#7fb4ec29 border=#00000000 bw=0.0 r=10.0 style=0
 t "INTERACTIVE" @16.0,1058.0 #6ee7d8ff
-t "opening…  82×52" @105.0,1056.0 #c6ccdbff
+t "NORMAL" @113.0,1058.0 #91bfefff
+t "opening…  82×52" @169.0,1056.0 #c6ccdbff
 h Status 0.0,1056.0 1920.0x24.0
 
 === handles

@@ -162,6 +162,76 @@ fn redraw_requests_a_full_frame_without_refreshing_daemon_state() {
 }
 
 #[test]
+fn native_host_only_actions_report_the_platform_gap_without_network_effects() {
+    let cases = [
+        (
+            UiAction::ToggleCorner,
+            "toggle corner overlay",
+            "Corner video pins are unavailable in the native GUI; they require the TUI's local terminal graphics path.",
+        ),
+        // `toggle-recorder` is no longer here: the GUI records its composed
+        // view itself (`Effect::ToggleRecorder`), so it has no platform gap.
+    ];
+    for (action, query, expected) in cases {
+        let mut a = app();
+        a.update(UiEvent::Action(UiAction::OpenPalette));
+        for c in query.chars() {
+            a.update(key(c, Mods::NONE));
+        }
+        let items = &a.palette.as_ref().expect("palette open").items;
+        assert_eq!(items.first().map(|item| &item.action), Some(&action));
+        let fx = a.update(named(Key::Enter));
+        assert!(a.palette.is_none(), "palette activation closes normally");
+        assert_eq!(a.notice.as_deref(), Some(expected));
+        assert!(nets(&fx).is_empty(), "host-only feedback must not call the daemon");
+        let (damage, urgent) = a.take_damage();
+        assert!(damage.statusbar, "feedback must repaint the status area");
+        assert!(urgent, "feedback must be visible immediately");
+    }
+}
+
+#[test]
+fn profile_picker_opens_injected_choices_and_emits_only_the_selected_profile() {
+    let mut a = app();
+    a.set_profile_actions(
+        "work".into(),
+        vec![
+            UiAction::SwitchProfileTo("default".into()),
+            UiAction::SwitchProfileTo("work".into()),
+        ],
+    );
+    a.update(UiEvent::Action(UiAction::SwitchProfile));
+    let items = &a.palette.as_ref().expect("profile picker open").items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].label, "Profile: work ✓ (current)");
+    for c in "default".chars() {
+        a.update(key(c, Mods::NONE));
+    }
+    let fx = a.update(named(Key::Enter));
+    assert!(a.palette.is_none(), "selection closes the palette");
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, Effect::OpenProfile(name) if name == "default"))
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+#[test]
+fn browser_profile_action_reports_its_platform_limit_immediately() {
+    let mut a = app();
+    let fx = a.update(UiEvent::Action(UiAction::SwitchProfile));
+    assert!(a.palette.is_none(), "the browser has no native profile picker");
+    assert_eq!(
+        a.notice.as_deref(),
+        Some("Profile switching requires the native desktop client.")
+    );
+    assert!(nets(&fx).is_empty());
+    let (damage, urgent) = a.take_damage();
+    assert!(damage.statusbar);
+    assert!(urgent);
+}
+
+#[test]
 fn redraw_is_searchable_and_dispatches_from_the_palette_by_keyboard_and_pointer() {
     let mut a = app();
     a.update(UiEvent::Action(UiAction::OpenPalette));
@@ -496,6 +566,136 @@ fn pane_output_is_a_panes_plan_and_never_chrome() {
             sidebar: false
         }
     );
+}
+
+#[test]
+fn hidden_terminal_output_updates_content_without_pane_damage() {
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
+    let id = a.tab().unwrap().focus;
+    a.update(UiEvent::Resized {
+        width: 500,
+        height: 700,
+    });
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    assert!(a.layout().panes.is_empty(), "the sidebar replaces the panes");
+    plan_of(&mut a);
+
+    let term = a.panes[&id].term.clone();
+    term.feed(b"hidden terminal update\r\n");
+    term.publish();
+    term.mark_dirty();
+    a.update(UiEvent::PaneOutput {
+        now: Instant::now(),
+    });
+
+    assert_eq!(plan_of(&mut a), RenderPlan::Skip);
+    let mut snapshot = thegn_term::rich::RichSnapshot::default();
+    term.snapshot_full(&mut snapshot);
+    assert!(
+        crate::app::selection::snapshot_text(&snapshot).contains("hidden terminal update"),
+        "hidden output remains in the terminal contents"
+    );
+}
+
+#[test]
+fn leaving_the_narrow_terminal_zone_closes_its_live_search() {
+    let mut a = app();
+    a.update(UiEvent::Resized {
+        width: 500,
+        height: 700,
+    });
+    a.update(UiEvent::Action(UiAction::NewSession));
+    a.update(UiEvent::Action(UiAction::SearchPane));
+    for c in "needle".chars() {
+        a.update(key(c, Mods::NONE));
+    }
+    assert_eq!(
+        a.search().map(|s| s.input.text().to_string()).as_deref(),
+        Some("needle")
+    );
+
+    a.update(UiEvent::Action(UiAction::ToggleSidebar));
+
+    assert_eq!(a.focus, Focus::Sidebar);
+    assert!(a.layout().sidebar.is_some());
+    assert!(a.search().is_none(), "hidden pane no longer owns search input");
+
+    a.update(UiEvent::Action(UiAction::ToggleSidebar));
+    assert_eq!(a.focus, Focus::Center);
+    a.update(UiEvent::Action(UiAction::SearchPane));
+    assert!(a.search().is_some());
+    a.update(UiEvent::Action(UiAction::TogglePanel));
+    assert_eq!(a.focus, Focus::Panel);
+    assert!(a.search().is_none(), "details also hides the searched pane");
+}
+
+#[test]
+fn search_pane_does_not_open_for_a_pane_hidden_by_the_narrow_zone() {
+    let mut a = app();
+    a.update(UiEvent::Resized {
+        width: 500,
+        height: 700,
+    });
+    a.update(UiEvent::Action(UiAction::NewSession));
+    a.update(UiEvent::Action(UiAction::ToggleSidebar));
+    assert!(a.layout().panes.is_empty(), "the terminal pane is hidden");
+
+    a.update(UiEvent::Action(UiAction::SearchPane));
+
+    assert!(a.search().is_none());
+}
+
+#[test]
+fn hidden_sidebar_update_preserves_and_reclamps_scroll() {
+    let mut a = app();
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Resized {
+        width: 500,
+        height: 300,
+    });
+    a.update(UiEvent::Action(UiAction::NewSession));
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    let old_max = a.max_scroll();
+    assert!(old_max > 0.0);
+    a.scroll = old_max;
+    a.scroll_target = old_max;
+    a.update(UiEvent::Action(UiAction::FocusCenter));
+    assert!(a.layout().sidebar.is_none(), "the sidebar is off screen");
+    assert!(a.touch_accessory_visible());
+
+    let mut shorter_roster = demo::worktrees();
+    shorter_roster.truncate(2);
+    a.update(UiEvent::Net(NetEvent::worktrees(shorter_roster)));
+
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    let new_max = a.max_scroll();
+    assert!(new_max > 0.0, "the hidden sidebar still has scrollable rows");
+    assert!(new_max < old_max, "the roster update shortened the list");
+    assert_eq!(a.scroll, new_max);
+    assert_eq!(a.scroll_target, new_max);
+}
+
+#[test]
+fn closing_last_tab_with_hidden_sidebar_does_not_repeat_chrome_damage() {
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
+    a.update(UiEvent::Action(UiAction::ToggleSidebar));
+    assert!(!a.sidebar_visible);
+
+    a.update(UiEvent::Action(UiAction::CloseTab(0)));
+    assert!(a.tabs.is_empty());
+    assert_eq!(a.focus, Focus::Center);
+    plan_of(&mut a);
+
+    a.update(UiEvent::PaneOutput {
+        now: Instant::now(),
+    });
+    assert_eq!(plan_of(&mut a), RenderPlan::Skip);
 }
 
 #[test]
@@ -1151,7 +1351,26 @@ fn paste_reads_the_clipboard_and_brackets_when_asked() {
     assert!(
         matches!(nets(&fx).as_slice(), [NetCmd::Input { bytes, .. }] if bytes == b"\x1b[200~x\x1b[201~")
     );
+    // The active tab retains its pane while a narrow chrome zone replaces it
+    // visually. A late clipboard response must not type into that hidden pane.
+    a.update(UiEvent::Resized {
+        width: 400,
+        height: 600,
+    });
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    assert!(a.layout().panes.is_empty());
+    let fx = a.update(UiEvent::Action(UiAction::Paste));
+    assert!(fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)));
+    let fx = a.update(UiEvent::Paste("hidden terminal".into()));
+    assert!(nets(&fx).is_empty());
+    a.update(UiEvent::Action(UiAction::FocusCenter));
+    let fx = a.update(UiEvent::Action(UiAction::Paste));
+    assert!(fx.iter().any(|effect| matches!(effect, Effect::ReadClipboard)));
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    let fx = a.update(UiEvent::Paste("late clipboard response".into()));
+    assert!(nets(&fx).is_empty());
     // Observers never receive a paste.
+    a.update(UiEvent::Action(UiAction::FocusCenter));
     a.update(UiEvent::Action(UiAction::AttachSession("logs-55e0".into())));
     let fx = a.update(UiEvent::Paste("rm -rf".into()));
     assert!(nets(&fx).is_empty());
@@ -1203,19 +1422,180 @@ fn zoom_changes_the_font_and_resizes_each_interactive_pane_once() {
 }
 
 #[test]
-fn switch_font_reports_the_single_bundled_monospace_face_without_layout_changes() {
+fn switch_font_opens_a_picker_and_selection_changes_the_local_font() {
     let mut a = app();
-    a.update(UiEvent::Action(UiAction::OpenPalette));
-    assert!(a.palette.as_ref().is_some_and(|p| {
-        p.items.iter().any(|item| item.action == UiAction::SwitchFont)
+    a.update(UiEvent::Action(UiAction::NewSession));
+    let pane = a.tabs[0].focus;
+    a.update(UiEvent::Action(UiAction::SplitRight));
+    let observer = a.tabs[0].focus;
+    a.update(UiEvent::Net(NetEvent::PaneSession {
+        pane,
+        session: "font-session".into(),
     }));
-    let fx = a.update(UiEvent::Action(UiAction::SwitchFont));
-    assert_eq!(
-        a.notice.as_deref(),
-        Some("only one bundled monospace face is available: DejaVu Sans Mono")
+    a.update(UiEvent::Net(NetEvent::PaneSession {
+        pane: observer,
+        session: "font-observer".into(),
+    }));
+    a.update(UiEvent::Action(UiAction::ToggleInteractive));
+    a.update(UiEvent::Action(UiAction::FocusPane(Move::Left)));
+    assert_eq!(a.focused().map(|p| p.id), Some(pane));
+    assert!(!a.panes[&observer].interactive);
+    let observer_size = a.panes[&observer].term.size();
+
+    let cols = usize::from(a.panes[&pane].term.size().1);
+    let oldest_marker = "oldest-retained-font-reflow-marker";
+    let wrapped_row_len = cols + 1;
+    assert!(oldest_marker.len() < wrapped_row_len);
+    let output = (0..2500)
+        .map(|row| {
+            let prefix = if row == 0 {
+                oldest_marker.to_owned()
+            } else {
+                format!("wrapped-row-{row:04}")
+            };
+            format!(
+                "{}{}\r\n",
+                prefix,
+                "x".repeat(wrapped_row_len - prefix.len())
+            )
+        })
+        .collect::<String>();
+    a.panes[&pane].term.feed(output.as_bytes());
+    a.panes[&pane].term.publish();
+    // The visible screen holds the newest rows, so the wrapped rows alone leave
+    // the history a screenful short of its budget. Pad with one-row lines
+    // (after the oldest marker, so it stays the oldest) until it is full.
+    while a.panes[&pane].term.meta().history_len < 5000 {
+        a.panes[&pane].term.feed(b"pad\r\n");
+        a.panes[&pane].term.publish();
+    }
+    let history = a.panes[&pane].term.meta().history_len;
+    assert_eq!(history, 5000, "fixture fills the retained history budget");
+    let bounded_history = i32::try_from(history).expect("fixture history fits in i32");
+    assert_eq!(a.panes[&pane].term.scroll_by(bounded_history), history);
+    let mut snapshot = thegn_term::rich::RichSnapshot::default();
+    a.panes[&pane].term.snapshot_full(&mut snapshot);
+    let text = snapshot
+        .cells
+        .iter()
+        .map(|cell| cell.ch)
+        .collect::<String>();
+    assert!(
+        text.contains(oldest_marker),
+        "oldest marker is visible before resize"
     );
-    assert!(nets(&fx).is_empty(), "no PTY resize without a font change");
-    assert!(!fx.iter().any(|e| matches!(e, Effect::SetFontPx(_))));
+    a.update(UiEvent::FontFamilies {
+        families: vec!["DejaVu Sans Mono".into(), "Test Wide Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    // Ctrl+Shift+P is reserved for the palette while the interactive pane is
+    // focused; Ctrl+K belongs to the running terminal program in this context.
+    a.update(key('p', cs()));
+    for ch in "Switch font".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    let fx = a.update(named(Key::Enter));
+    assert!(a.palette.is_some());
+    assert!(nets(&fx).is_empty());
+    assert!(a.palette.as_ref().is_some_and(|p| {
+        p.items
+            .iter()
+            .any(|item| item.action == UiAction::SelectFont("Test Wide Mono".into()))
+    }));
+    for ch in "Test Wide Mono".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    let fx = a.update(named(Key::Enter));
+    assert_eq!(a.mono_family, "Test Wide Mono");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::SetFontFamily(name) if name == "Test Wide Mono"))
+    );
+    assert!(fx.iter().any(|e| matches!(e, Effect::PersistConfig { cfg, .. } if cfg.font_family.as_deref() == Some("Test Wide Mono"))));
+    assert!(
+        nets(&fx).is_empty(),
+        "font changes do not replace or detach terminal sessions"
+    );
+    // A wider face leaves fewer columns, so existing wrapped content must
+    // reflow without evicting the oldest row that was already retained.
+    let fx = a.update(UiEvent::CellSize { w: 18.0, h: 20.0 });
+    let content = a
+        .layout()
+        .panes
+        .iter()
+        .find(|g| g.id == pane)
+        .unwrap()
+        .content;
+    let expected = a.fit(content);
+    let resizes: Vec<_> = nets(&fx)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            NetCmd::Resize { pane, rows, cols } => Some((*pane, *rows, *cols)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resizes, [(pane, expected.0, expected.1)]);
+    assert_eq!(a.panes[&pane].term.size(), expected);
+    assert_eq!(a.panes[&observer].term.size(), observer_size);
+    assert_eq!(
+        a.panes[&observer].sent, None,
+        "observer PTY size is untouched"
+    );
+    let history_after_reflow = a.panes[&pane].term.meta().history_len;
+    assert!(history_after_reflow >= history);
+    let history_after_reflow =
+        i32::try_from(history_after_reflow).expect("fixture history fits in i32");
+    assert_eq!(
+        a.panes[&pane].term.scroll_by(history_after_reflow),
+        history_after_reflow as usize
+    );
+    assert!(a.panes[&pane].term.display_offset() > 0);
+    snapshot = thegn_term::rich::RichSnapshot::default();
+    a.panes[&pane].term.snapshot_full(&mut snapshot);
+    let text = snapshot
+        .cells
+        .iter()
+        .map(|cell| cell.ch)
+        .collect::<String>();
+    assert!(
+        text.contains(oldest_marker),
+        "oldest retained marker survives reflow"
+    );
+}
+
+#[test]
+fn singleton_font_picker_can_replace_an_unavailable_saved_family() {
+    let mut a = app();
+    a.surfaces.prefs.font_family = Some("Unavailable Mono".into());
+    a.update(UiEvent::FontFamilies {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Unavailable Mono"))
+    );
+    a.update(key('p', cs()));
+    for ch in "Switch font".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    a.update(named(Key::Enter));
+    assert!(a.palette.as_ref().is_some_and(|palette| {
+        palette
+            .items
+            .iter()
+            .any(|item| item.action == UiAction::SelectFont("DejaVu Sans Mono".into()))
+    }));
+    for ch in "DejaVu Sans Mono".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    let fx = a.update(named(Key::Enter));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::PersistConfig { cfg: config, .. }
+            if config.font_family.as_deref() == Some("DejaVu Sans Mono")
+    )));
 }
 
 // ---- browser round: input-path regressions ------------------------------------
@@ -1360,7 +1740,9 @@ fn every_default_chord_resolves_with_the_key_shapes_a_browser_sends() {
     let km = Keymap::new();
     let now = Instant::now();
     let mut checked = 0;
-    for b in km.bindings() {
+    // `feed` resolves in the ordinary mode: the Vim and Emacs defaults resolve
+    // only in their own mode, so they are not part of this walk.
+    for b in km.bindings().iter().filter(|b| b.mode.is_none()) {
         let [Step::Chord(c)] = b.seq.as_slice() else {
             continue;
         };

@@ -57,6 +57,8 @@ pub enum Hit {
     MastSidebar,
     /// The masthead's panel toggle.
     MastPanel,
+    /// The masthead's narrow-layout terminal zone selector.
+    MastTerminal,
     /// The masthead's "TUI mode" button.
     MastTui,
     /// The sidebar's title row.
@@ -83,6 +85,8 @@ pub enum Hit {
     TabBar,
     /// A pane's terminal area.
     Pane(PaneId),
+    /// A pane in the client's pin strip.
+    PinPane(PaneId),
     /// A pane's header strip.
     PaneHeader(PaneId),
     /// A pane's observer/interactive chip.
@@ -166,6 +170,7 @@ impl Hit {
             self,
             Hit::MastSidebar
                 | Hit::MastPanel
+                | Hit::MastTerminal
                 | Hit::MastTui
                 | Hit::NewTab
                 | Hit::TabClose(_)

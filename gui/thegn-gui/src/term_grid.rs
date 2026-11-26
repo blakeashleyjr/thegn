@@ -294,6 +294,37 @@ impl TermGrid {
         true
     }
 
+    /// The exact text cells consumed by the pane renderer's latest sync.
+    /// Wide continuations stay empty so terminal playback advances by the
+    /// wide glyph's display width, and combining marks remain attached.
+    pub(crate) fn recording_rows(&self) -> Vec<Vec<String>> {
+        (0..self.view.snap.rows)
+            .map(|row| {
+                (0..self.view.snap.cols)
+                    .map(|col| {
+                        let cell = self.view.snap.get(row, col).unwrap_or_default();
+                        if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                            return String::new();
+                        }
+                        let mut text = self
+                            .texts
+                            .get(row)
+                            .map_or(" ", |t| t.text_at(col, &cell))
+                            .to_string();
+                        if let Some(marks) = self.texts.get(row).map(|t| t.marks_at(col)) {
+                            text.push_str(marks);
+                        }
+                        if text.chars().any(char::is_control) {
+                            " ".into()
+                        } else {
+                            text
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// What the renderer must re-read: everything, or the changed rows.
     pub fn damage(&self) -> RowDamage<'_> {
         if self.all {

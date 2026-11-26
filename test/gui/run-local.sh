@@ -95,7 +95,7 @@ remote)
     exit 1
   }
   # No `exec`: the trap above must run when the window closes.
-  (gui --socket "$local_sock" "$@")
+  (gui --forwarded-socket "$local_sock" "$@")
   ;;
 *)
   usage

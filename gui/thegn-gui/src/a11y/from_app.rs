@@ -34,6 +34,13 @@ impl Tree {
         if let Some(banner) = app.tui_banner() {
             tree.add_banner(&banner);
         }
+        let input_mode = match app.input_mode() {
+            crate::actions::InputMode::Normal => "Normal",
+            crate::actions::InputMode::VimNormal => "Vim normal",
+            crate::actions::InputMode::VimInsert => "Vim insert",
+            crate::actions::InputMode::Emacs => "Emacs",
+        };
+        tree.add_status_note(27, "Keyboard mode", input_mode);
         tree.add_stale_notes(app);
         if app.sync_panes {
             tree.add_status_note(
@@ -79,6 +86,12 @@ impl Tree {
                         }
                         .to_string()
                     });
+                }
+                Hit::PinPane(id) => {
+                    node.name = format!("Pinned terminal: {}", pane_title(app, id));
+                    node.states.selected = app.session_pin_strip().selected == Some(id);
+                    node.states.focused =
+                        app.focus == Focus::Center && focused_pane(app) == Some(id);
                 }
                 Hit::PaneMode(id) => {
                     let mode = if app.panes.get(&id).is_some_and(|p| p.interactive) {
@@ -446,6 +459,8 @@ impl Tree {
             Overlay::Search(_) => Some("Global search results"),
             Overlay::Launch(_) => Some("Launch catalog"),
             Overlay::ThemeBuilder(_) => Some("Theme colour roles"),
+            Overlay::SetupWizard(_) => None,
+            Overlay::Media(_) => None,
             Overlay::PullRequest(_)
             | Overlay::Queues(_)
             | Overlay::Usage(_)
@@ -539,10 +554,23 @@ impl Tree {
                     lines.push("The theme is edited and not saved; Escape puts the old one back".into());
                 }
             }
+            Overlay::SetupWizard(state) => {
+                lines.push(format!("Step {} of 8: {}", state.current + 1, state.step().title()));
+                lines.push(state.step().body().into());
+                lines.push(format!("Step {} of 8; checkpoint is kept if you cancel.", state.current + 1));
+            }
             Overlay::Launch(state) => {
                 if let Some(error) = &state.error { lines.push(error.clone()); }
                 if state.loading { lines.push("Loading launch catalog".into()); }
                 if state.launching { lines.push("Launching selected entry".into()); }
+            }
+            Overlay::Media(state) => {
+                if state.loading { lines.push("Checking the local media adapter".into()); }
+                if let Some(error) = &state.error { lines.push(format!("Media adapter: {error}")); }
+                if let Some(snapshot) = &state.snapshot {
+                    lines.push(format!("Player: {}", snapshot.state.player));
+                    lines.push(format!("Now playing: {}", snapshot.state.now_playing()));
+                }
             }
             _ => {}
         }
@@ -762,6 +790,8 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
         Overlay::Search(state) => if state.mode != crate::surfaces::search::Mode::Search { "Search and replace" } else { "Global search" },
         Overlay::Launch(_) => "Launch menu",
         Overlay::ThemeBuilder(_) => "Theme builder",
+        Overlay::SetupWizard(_) => "Setup wizard",
+        Overlay::Media(_) => "Now Playing",
     }
 }
 
@@ -1221,6 +1251,7 @@ fn name_action_reason(app: &App, index: u8, node: &mut Node) {
                 &files,
                 &crate::app::panel_git::Env {
                     index_v1,
+                    reviewed_discard: app.daemon_features.git_discard_v1,
                     stale,
                     git_busy: busy.as_deref(),
                 },
@@ -1263,6 +1294,7 @@ fn overlay_selected_row(app: &App) -> Option<usize> {
         Overlay::Pipeline(state) => Some(state.selected),
         Overlay::Shares(state) => Some(state.selected),
         Overlay::Calendar(state) => Some(calendar_slot(app, state)),
+        Overlay::SetupWizard(_) | Overlay::Media(_) => None,
         Overlay::PullRequest(_) | Overlay::Queues(_) | Overlay::Usage(_) | Overlay::Monitor(_) => {
             None
         }
@@ -1318,6 +1350,8 @@ fn focus_for(app: &App) -> FocusTarget {
                     SurfaceHit::Action(crate::app::theme_builder_ops::code::NAME)
                 }
             })),
+            Overlay::SetupWizard(state) => Some(Hit::Surface(SurfaceHit::Action(state.focused_action()))),
+            Overlay::Media(_) => None,
         };
     } else if app.focus == Focus::Sidebar && app.menu.is_none() && app.pair.is_none() {
         focus.hit = app

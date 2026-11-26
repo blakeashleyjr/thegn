@@ -190,6 +190,7 @@ pub fn parse(spec: &str) -> Result<Vec<Step>, String> {
                 } else {
                     ChordKey::Key(match other {
                         "space" => Key::Char(' '),
+                        "plus" => Key::Char('+'),
                         "enter" | "return" => Key::Enter,
                         "escape" | "esc" => Key::Escape,
                         "backspace" | "bs" => Key::Backspace,

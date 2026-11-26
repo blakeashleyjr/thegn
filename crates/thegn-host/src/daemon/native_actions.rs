@@ -590,6 +590,10 @@ mod tests {
             ("help", thegn_svc::control::ControlErrorCode::ActionLocal),
             (
                 "media-next",
+                thegn_svc::control::ControlErrorCode::ActionLocal,
+            ),
+            (
+                "media-open-panel",
                 thegn_svc::control::ControlErrorCode::ActionHostOnly,
             ),
             (
@@ -894,6 +898,10 @@ mod tests {
             ("help", thegn_svc::control::ControlErrorCode::ActionLocal),
             (
                 "media-next",
+                thegn_svc::control::ControlErrorCode::ActionLocal,
+            ),
+            (
+                "media-open-panel",
                 thegn_svc::control::ControlErrorCode::ActionHostOnly,
             ),
             (

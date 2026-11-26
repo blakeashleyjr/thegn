@@ -17,10 +17,11 @@
 //! # The model
 //!
 //! ```text
-//! SessionModel { rev, groups[], active_group, workspace_active{}, next_* }
+//! SessionModel { rev, groups[], pins[], pin_strip_visible, pin_strip_ratio,
+//!                active_group, workspace_active{}, next_* }
 //!   Group { id, name, kind, path, workspace, creating, tabs[], active_tab, drawer }
 //!     Tab { id, title, tree: CenterTree, focused, panes{} }
-//!       PaneSlot { session, sandbox, tool, provider, startup_input, title }   one per tree leaf
+//!       PaneSlot { session, sandbox, tool, provider, startup_input, title }   one per tree leaf or pin
 //! ```
 //!
 //! This is the host's `Session` / `WorktreeGroup` / `Tab` with these changes:
@@ -64,7 +65,7 @@
 //!    [`MAX_PANES_PER_TAB`] of them.
 //! 5. `focused` is a leaf of the tab. (It may be a *collapsed* stack member:
 //!    the host's close-pane can leave focus there, so the model accepts it.)
-//! 6. A daemon session is attached to at most one pane.
+//! 6. A daemon session is attached to at most one tab pane or pin.
 //! 7. `workspace_active` names only groups that exist in that workspace.
 //!
 //! # How a frontend uses it
@@ -236,6 +237,22 @@ pub struct ProviderSession {
 /// (`snapshot::capture_pane_sessions` writes `provider_session()` of a
 /// daemon-backed stream). The model maps it to [`PaneSlot::session`].
 pub const DAEMON_PROVIDER: &str = "daemon";
+
+/// Default height fraction for the shared pin strip.
+pub const DEFAULT_PIN_STRIP_RATIO: f32 = 0.24;
+/// Lowest supported pin strip height fraction.
+pub const MIN_PIN_STRIP_RATIO: f32 = 0.08;
+/// Highest supported pin strip height fraction.
+pub const MAX_PIN_STRIP_RATIO: f32 = 0.55;
+
+/// A pane transferred out of a tab into the shared pin strip. `pane` is its
+/// stable identity and `slot` retains its process/provider identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPane {
+    pub pane: PaneId,
+    #[serde(default)]
+    pub slot: PaneSlot,
+}
 
 /// What backs one tree leaf.
 ///
@@ -469,6 +486,22 @@ pub struct SessionModel {
     pub next_tab: TabId,
     /// See `next_group`.
     pub next_pane: PaneId,
+    /// Panes owned by the persistent pin strip, in strip order.
+    #[serde(default)]
+    pub pins: Vec<PinnedPane>,
+    /// Whether the pin strip is shown by connected clients.
+    #[serde(default = "default_pin_strip_visible")]
+    pub pin_strip_visible: bool,
+    /// Pin strip height as a fraction of the client content area.
+    #[serde(default = "default_pin_strip_ratio")]
+    pub pin_strip_ratio: f32,
+}
+
+const fn default_pin_strip_visible() -> bool {
+    true
+}
+const fn default_pin_strip_ratio() -> f32 {
+    DEFAULT_PIN_STRIP_RATIO
 }
 
 impl Default for SessionModel {
@@ -482,6 +515,9 @@ impl Default for SessionModel {
             next_group: 0,
             next_tab: 0,
             next_pane: 0,
+            pins: Vec::new(),
+            pin_strip_visible: true,
+            pin_strip_ratio: DEFAULT_PIN_STRIP_RATIO,
         }
     }
 }
@@ -569,6 +605,12 @@ impl SessionModel {
         })
     }
 
+    /// Whether a pane id is still owned by the session, either in a tab or in
+    /// the pin strip. A promoted pane keeps its identity until it is unpinned.
+    pub fn owns_pane(&self, pane: PaneId) -> bool {
+        self.find_pane(pane).is_some() || self.pins.iter().any(|pin| pin.pane == pane)
+    }
+
     /// Positions of the tab `id`.
     pub(crate) fn find_tab(&self, id: TabId) -> Option<(usize, usize)> {
         self.groups
@@ -584,14 +626,17 @@ impl SessionModel {
 
     /// Every pane or drawer session in model order.
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &SessionId> {
-        self.groups.iter().flat_map(|g| {
-            g.drawer.session.iter().chain(
-                g.tabs
-                    .iter()
-                    .flat_map(|t| t.panes.values())
-                    .filter_map(|s| s.session.as_ref()),
-            )
-        })
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.drawer.session.iter().chain(
+                    g.tabs
+                        .iter()
+                        .flat_map(|t| t.panes.values())
+                        .filter_map(|s| s.session.as_ref()),
+                )
+            })
+            .chain(self.pins.iter().filter_map(|pin| pin.slot.session.as_ref()))
     }
 
     /// Check every invariant listed in the [module docs](self); the full list
@@ -634,6 +679,25 @@ impl SessionModel {
         };
         for g in &self.groups {
             g.collect_violations(&mut seen, &mut out);
+        }
+        for pin in &self.pins {
+            check_id(
+                IdKind::Pane,
+                pin.pane,
+                allow_local,
+                &mut seen.panes,
+                &mut out,
+            );
+            if let Some(session) = &pin.slot.session
+                && !seen.sessions.insert(session.clone())
+            {
+                out.push(Violation::DuplicateSession(session.clone()));
+            }
+        }
+        if !self.pin_strip_ratio.is_finite()
+            || !(MIN_PIN_STRIP_RATIO..=MAX_PIN_STRIP_RATIO).contains(&self.pin_strip_ratio)
+        {
+            out.push(Violation::BadPinStripRatio);
         }
         let used = |ids: &BTreeSet<u32>| ids.iter().rfind(|i| !is_local_id(**i)).copied();
         for (kind, next, max) in [

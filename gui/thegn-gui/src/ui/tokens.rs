@@ -169,6 +169,9 @@ pub mod size {
     pub const MAST_BUTTON_W: f32 = 28.0;
     /// The masthead's "TUI mode" button.
     pub const MAST_TUI_W: f32 = 44.0;
+    /// The masthead's "terminal" button, shown only while a narrow window is
+    /// showing one zone at a time.
+    pub const MAST_TERMINAL_W: f32 = 48.0;
     /// The masthead shows the TUI button only in windows at least this wide
     /// (logical px); below it the palette and toggles keep the room.
     pub const MAST_TUI_MIN_WINDOW: f32 = 700.0;

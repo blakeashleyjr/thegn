@@ -414,28 +414,27 @@ impl Dialog {
         d
     }
 
-    /// The confirmation for discarding worktree changes. It names every file
-    /// (a long list is cut with a count), says it cannot be undone, and starts
-    /// on Cancel: Enter on a fresh dialog discards nothing.
+    /// The confirmation names every file and its disposition, says it cannot
+    /// be undone, and starts on Cancel: Enter on a fresh dialog discards
+    /// nothing.
     pub fn confirm_discard(worktree: &str, files: &[crate::surfaces::diff_bar::Discard]) -> Self {
-        const SHOWN: usize = 6;
         let n = files.len();
         let mut lines = vec![
             "This cannot be undone.".to_string(),
             format!(
-                "{n} file{} in {worktree} will lose its changes:",
+                "{n} file{} in {worktree} will be discarded:",
                 if n == 1 { "" } else { "s" }
             ),
         ];
-        for f in files.iter().take(SHOWN) {
+        for f in files {
             lines.push(if f.untracked {
                 format!("{} (untracked: it will be deleted)", f.path)
             } else {
-                f.path.clone()
+                format!(
+                    "{} (tracked: restored from HEAD; staged content is also reset)",
+                    f.path
+                )
             });
-        }
-        if n > SHOWN {
-            lines.push(format!("and {} more", n - SHOWN));
         }
         let verb = if n == 1 {
             "Discard file".to_string()
@@ -1890,7 +1889,7 @@ mod tests {
                 let all = g.text.join(" ");
                 assert!(all.contains("This cannot be undone."), "{w}x{h}@{s}: {all}");
                 assert!(
-                    all.contains("will lose its changes:"),
+                    all.contains("will be discarded:"),
                     "{w}x{h}@{s}: the sentence that says what is destroyed: {all}"
                 );
                 assert!(!all.contains('…'), "{w}x{h}@{s}: nothing was cut: {all}");

@@ -50,6 +50,10 @@ pub struct MprisZbus {
     /// playing/paused so the badge doesn't flicker between them on every D-Bus
     /// signal. Interior-mutable because `snapshot`/controls take `&self`.
     last: std::sync::Mutex<Option<String>>,
+    /// Unique D-Bus owner that produced the most recent snapshot. Mutations
+    /// following that read stay on this process and fail stale if the well-
+    /// known name is transferred in the meantime.
+    snapshot_owner: std::sync::Mutex<Option<(String, String)>>,
     playlist_warned: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -64,6 +68,7 @@ impl MprisZbus {
             conn,
             priority,
             last: std::sync::Mutex::new(None),
+            snapshot_owner: std::sync::Mutex::new(None),
             playlist_warned: std::sync::Mutex::new(HashSet::new()),
         })
     }
@@ -135,13 +140,23 @@ impl MprisZbus {
     /// Resolve and read the selected player once for either snapshot API.
     async fn active_snapshot_data(
         &self,
-    ) -> Result<Option<(String, HashMap<String, OwnedValue>)>, MediaError> {
+    ) -> Result<Option<(String, String, HashMap<String, OwnedValue>)>, MediaError> {
         let Some(bus) = self.active_player().await? else {
             tracing::debug!(target: "thegn::media", "MPRIS: no active player on the bus");
+            if let Ok(mut target) = self.snapshot_owner.lock() {
+                *target = None;
+            }
             return Ok(None);
         };
-        let props = self.player_props(&bus).await?;
-        Ok(Some((bus, props)))
+        let owner = self.owner_of(&bus).await?;
+        let props = self.player_props(&owner).await?;
+        if self.owner_of(&bus).await? != owner {
+            return Err(MediaError::Stale(format!("{bus} changed during snapshot")));
+        }
+        if let Ok(mut target) = self.snapshot_owner.lock() {
+            *target = Some((bus.clone(), owner.clone()));
+        }
+        Ok(Some((bus, owner, props)))
     }
 
     async fn root_props(&self, bus: &str) -> Result<HashMap<String, OwnedValue>, MediaError> {
@@ -218,6 +233,22 @@ impl MprisZbus {
         Ok((bus, owner))
     }
 
+    /// Use the target selected by the preceding snapshot. Falling back to a
+    /// fresh selection preserves the backend's standalone control API, while
+    /// GUI read-then-write flows are pinned to the exact D-Bus process read.
+    async fn control_owner(&self) -> Result<(String, String), MediaError> {
+        let target = self.snapshot_owner.lock().ok().and_then(|g| g.clone());
+        let Some((bus, owner)) = target else {
+            return self.selected_owner().await;
+        };
+        if self.owner_of(&bus).await? != owner {
+            return Err(MediaError::Stale(format!(
+                "{bus} owner changed after snapshot"
+            )));
+        }
+        Ok((bus, owner))
+    }
+
     /// Invoke a no-argument `Player` method (PlayPause / Next / Previous).
     async fn player_call(&self, bus: &str, member: &str) -> Result<(), MediaError> {
         self.conn
@@ -272,7 +303,7 @@ impl MprisZbus {
 impl MediaBackend for MprisZbus {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
-            let Some((bus, props)) = self.active_snapshot_data().await? else {
+            let Some((bus, _owner, props)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
             let state = parse_state(tail(&bus), &props);
@@ -287,10 +318,11 @@ impl MediaBackend for MprisZbus {
 
     fn snapshot_with_caps(&self) -> BoxFuture<'_, Result<Option<MediaSnapshot>, MediaError>> {
         Box::pin(async move {
-            let Some((bus, player)) = self.active_snapshot_data().await? else {
+            let Some((bus, owner, player)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
-            let (root, playlists) = futures::join!(self.root_props(&bus), self.has_playlists(&bus));
+            let (root, playlists) =
+                futures::join!(self.root_props(&owner), self.has_playlists(&owner));
             let root = match root {
                 Ok(props) => Some(props),
                 Err(error) => {
@@ -309,6 +341,9 @@ impl MediaBackend for MprisZbus {
             };
             let state = parse_state(tail(&bus), &player);
             let caps = caps_from_props(&player, root.as_ref(), playlists);
+            if self.owner_of(&bus).await? != owner {
+                return Err(MediaError::Stale(format!("{bus} changed during snapshot")));
+            }
             tracing::debug!(
                 target: "thegn::media",
                 bus = %bus, state = ?state.state, title = %state.title, artist = %state.artist,
@@ -320,38 +355,38 @@ impl MediaBackend for MprisZbus {
 
     fn play_pause(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             self.player_call(&owner, "PlayPause").await
         })
     }
     fn next(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             self.player_call(&owner, "Next").await
         })
     }
     fn previous(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             self.player_call(&owner, "Previous").await
         })
     }
     fn set_shuffle(&self, on: bool) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             self.player_set(&owner, "Shuffle", Value::Bool(on)).await
         })
     }
     fn set_loop(&self, mode: LoopMode) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             self.player_set(&owner, "LoopStatus", Value::from(mode.as_mpris()))
                 .await
         })
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (bus, owner) = self.selected_owner().await?;
+            let (bus, owner) = self.control_owner().await?;
             let props = self.player_props_for_mutation(&owner).await?;
             // A missing Volume must not be replaced by a guess and written back.
             let next = stepped_volume(f64_of(&props, "Volume"), delta)?;
@@ -425,7 +460,7 @@ impl MediaBackend for MprisZbus {
 
     fn activate_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             let path =
                 OwnedObjectPath::try_from(id).map_err(|e| MediaError::Backend(e.to_string()))?;
             self.conn
@@ -444,7 +479,7 @@ impl MediaBackend for MprisZbus {
 
     fn seek(&self, offset: Duration, forward: bool) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             let micros = offset.as_micros().min(i64::MAX as u128) as i64;
             let signed = if forward { micros } else { -micros };
             // Player.Seek(Offset: x)
@@ -468,7 +503,7 @@ impl MediaBackend for MprisZbus {
         track_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             // Resolve the track id: prefer the caller's, else read it fresh.
             let tid = match track_id {
                 Some(t) => t.to_string(),
@@ -498,7 +533,7 @@ impl MediaBackend for MprisZbus {
 
     fn set_volume(&self, level: u8) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             let v = (level.min(100) as f64) / 100.0;
             self.player_set(&owner, "Volume", Value::F64(v)).await
         })
@@ -580,7 +615,7 @@ impl MediaBackend for MprisZbus {
 
     fn play_queue_item<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (_, owner) = self.control_owner().await?;
             let path =
                 OwnedObjectPath::try_from(id).map_err(|e| MediaError::Backend(e.to_string()))?;
             let proxy = self.props_proxy(&owner).await?;
@@ -614,7 +649,7 @@ impl MediaBackend for MprisZbus {
 
     fn toggle_fullscreen(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (bus, owner) = self.selected_owner().await?;
+            let (bus, owner) = self.control_owner().await?;
             // Root MediaPlayer2.Fullscreen (writable when CanSetFullscreen); read the
             // current value and set its inverse so the op is a self-contained toggle.
             let proxy = self.props_proxy(&owner).await?;

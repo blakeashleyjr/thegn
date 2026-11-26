@@ -58,10 +58,9 @@ fn kind(a: &App) -> Option<Kind> {
 fn persisted(fx: &[Effect]) -> Vec<&crate::shell::ClientConfig> {
     fx.iter()
         .filter_map(|e| {
-            if let Effect::PersistConfig(c) = e {
-                Some(&**c)
-            } else {
-                None
+            match e {
+                Effect::PersistConfig { cfg, .. } | Effect::PersistSetupProgress(cfg) => Some(&**cfg),
+                _ => None,
             }
         })
         .collect()
@@ -86,6 +85,7 @@ fn each_surface_opens_from_its_action_toggles_closed_and_only_one_is_open() {
         (UiAction::OpenPipelineBoard, Kind::Pipeline),
         (UiAction::OpenShares, Kind::Shares),
         (UiAction::OpenCalendar, Kind::Calendar),
+        (UiAction::SetupWizard, Kind::SetupWizard),
     ] {
         act(&mut a, action.clone());
         assert_eq!(kind(&a), Some(want), "{action:?}");
@@ -102,6 +102,511 @@ fn each_surface_opens_from_its_action_toggles_closed_and_only_one_is_open() {
     assert_eq!(kind(&a), Some(Kind::Keymap));
     key(&mut a, Key::Escape, Mods::NONE);
     assert_eq!(kind(&a), None, "Esc closes an overlay with no query");
+}
+
+#[test]
+fn daemon_config_replaces_and_removes_bindings_through_focused_input() {
+    let mut a = app();
+    assert_eq!(a.focus, Focus::Sidebar, "ordinary chrome focus");
+    assert!(a.sidebar_visible);
+    key(&mut a, Key::Char('B'), Mods::CTRL | Mods::SHIFT);
+    assert!(!a.sidebar_visible, "the shipped binding dispatches before override");
+    let config = |rev, chord: Option<&str>| UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 1,
+        rev,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            keybinds: chord.map(|chord| std::collections::BTreeMap::from([("toggle-sidebar".to_owned(), chord.to_owned())])).unwrap_or_default(),
+            keybind_layers: chord.map(|chord| vec![std::collections::BTreeMap::from([("toggle-sidebar".to_owned(), chord.to_owned())])]).unwrap_or_default(),
+            worktree_keybind_layers: Default::default(),
+        }),
+    });
+    let panel_before = a.panel_visible;
+    a.set_prefs(crate::shell::ClientConfig {
+        keybinds: vec![
+            ("toggle-sidebar".into(), "Ctrl Alt l".into()),
+            ("toggle-panel".into(), "Ctrl Alt F9".into()),
+        ],
+        ..Default::default()
+    });
+    a.update(config(1, Some("Ctrl Alt F9")));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "daemon binding dispatches with ordinary chrome focus");
+    assert_eq!(a.panel_visible, panel_before, "daemon chord displaces the conflicting local action");
+    a.update(config(2, Some("Ctrl Alt F10")));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the previous daemon chord is retired");
+    assert_ne!(a.panel_visible, panel_before, "the displaced local chord is restored");
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the second daemon chord dispatches ToggleSidebar");
+
+    a.update(config(3, None));
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the removed daemon chord is retired");
+    key(&mut a, Key::Char('l'), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "removal restores the local preference fallback");
+    key(&mut a, Key::Char('b'), Mods::CTRL | Mods::SHIFT);
+    assert!(a.sidebar_visible, "the shipped chord remains replaced by the local fallback");
+}
+
+#[test]
+fn daemon_layers_keep_global_precedence_for_equivalent_chords() {
+    let mut a = app();
+    a.set_prefs(crate::shell::ClientConfig::default());
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Config, epoch: 1, rev: 1, stale: None, stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            keybinds: std::collections::BTreeMap::from([
+                ("toggle-panel".into(), "Ctrl Alt F9".into()),
+                ("toggle-sidebar".into(), "Control Alt F9".into()),
+            ]),
+            keybind_layers: vec![
+                std::collections::BTreeMap::from([("toggle-panel".into(), "Ctrl Alt F9".into())]),
+                std::collections::BTreeMap::from([("toggle-sidebar".into(), "Control Alt F9".into())]),
+            ],
+            worktree_keybind_layers: Default::default(),
+        }),
+    }));
+    let panel_before = a.panel_visible;
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the higher-precedence global binding wins");
+    assert_eq!(a.panel_visible, panel_before, "the profile action is displaced");
+}
+
+#[test]
+fn focused_worktree_switches_workspace_keybind_layers() {
+    let mut a = app();
+    a.set_prefs(crate::shell::ClientConfig::default());
+    let first = a.worktrees[0].clone();
+    let second = a.worktrees[1].clone();
+    a.explicit_wt = Some(first.path.clone());
+    let per_worktree = std::collections::BTreeMap::from([
+        (first.id, vec![std::collections::BTreeMap::from([("toggle-sidebar".into(), "Ctrl Alt F9".into())])]),
+        (second.id, vec![std::collections::BTreeMap::from([("toggle-sidebar".into(), "Ctrl Alt F10".into())])]),
+    ]);
+    let update = |rev| UiEvent::Net(NetEvent::View {
+        topic: Topic::Config, epoch: 1, rev, stale: None, stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            keybinds: Default::default(),
+            keybind_layers: Vec::new(),
+            worktree_keybind_layers: per_worktree.clone(),
+        }),
+    });
+    a.update(update(1));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the focused worktree binding dispatches");
+
+    a.explicit_wt = Some(second.path);
+    a.update(UiEvent::Focused(true));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the previous worktree binding is retired");
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the newly focused worktree binding dispatches");
+}
+
+#[test]
+fn selected_workspace_config_refresh_is_generation_ordered_for_native_keys() {
+    let mut a = app();
+    a.set_prefs(crate::shell::ClientConfig::default());
+    let first = a.worktrees[0].clone();
+    let second = a.worktrees[1].clone();
+    // The explicit sidebar selection scopes this config to the first workspace.
+    a.explicit_wt = Some(first.path.clone());
+    let opened = act(&mut a, UiAction::NewSession);
+    let pane = nets(&opened)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::Open { pane, .. } => Some(*pane),
+            _ => None,
+        })
+        .expect("the native app opened an interactive pane");
+    a.update(UiEvent::Net(NetEvent::PaneSession {
+        pane,
+        session: "vim-or-emacs".into(),
+    }));
+
+    let bind = |chord: &str| {
+        std::collections::BTreeMap::from([("toggle-sidebar".to_owned(), chord.to_owned())])
+    };
+    let inherited = bind("Ctrl Alt F9");
+    let event = |rev, first_workspace_chord: &str| UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 7,
+        rev,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            // This shared inherited binding is the lower-precedence value.
+            keybinds: inherited.clone(),
+            keybind_layers: vec![inherited.clone()],
+            // Per-worktree stacks are the complete inherited + explicit projection.
+            worktree_keybind_layers: std::collections::BTreeMap::from([
+                (first.id.clone(), vec![inherited.clone(), bind(first_workspace_chord)]),
+                (second.id.clone(), vec![inherited.clone(), bind("Ctrl Alt F11")]),
+            ]),
+        }),
+    });
+
+    a.update(event(10, "Ctrl Alt F10"));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the selected workspace override displaces its inherited binding");
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "ordinary decoded input dispatches the selected workspace action");
+
+    // A delayed event from the prior workspace-config generation must not
+    // replace the newer keymap held by the config topic.
+    a.update(event(9, "Ctrl Alt F12"));
+    key(&mut a, Key::F(12), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "the stale workspace binding is rejected");
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the latest workspace binding remains active");
+
+    // Clearing the daemon config retires its chord and restores the shipped
+    // normal GUI keymap. Vim/Emacs-specific maps are outside this projection.
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 7,
+        rev: 11,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData::default()),
+    }));
+    key(&mut a, Key::F(10), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the cleared workspace chord is retired");
+    key(&mut a, Key::Char('B'), Mods::CTRL | Mods::SHIFT);
+    assert!(!a.sidebar_visible, "clearing restores the shipped Ctrl+Shift+B action");
+    let editor_input = key(&mut a, Key::Char('j'), Mods::NONE);
+    assert!(matches!(nets(&editor_input).as_slice(), [NetCmd::Input { bytes, .. }] if bytes == b"j"),
+        "an unbound Vim/Emacs character still reaches the interactive program");
+}
+
+#[test]
+fn removing_daemon_binding_restores_the_shipped_focused_binding() {
+    let mut a = app();
+    a.set_prefs(crate::shell::ClientConfig::default());
+    key(&mut a, Key::Char('B'), Mods::CTRL | Mods::SHIFT);
+    assert!(!a.sidebar_visible, "the shipped chord works before override");
+    let config = |rev, bind: Option<&str>| UiEvent::Net(NetEvent::View {
+        topic: Topic::Config, epoch: 1, rev, stale: None, stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            keybinds: bind.map(|s| std::collections::BTreeMap::from([("toggle-sidebar".into(), s.into())])).unwrap_or_default(),
+            keybind_layers: bind.map(|s| vec![std::collections::BTreeMap::from([("toggle-sidebar".into(), s.into())])]).unwrap_or_default(),
+            worktree_keybind_layers: Default::default(),
+        }),
+    });
+    a.update(config(1, Some("Ctrl Alt F9")));
+    key(&mut a, Key::Char('B'), Mods::CTRL | Mods::SHIFT);
+    assert!(!a.sidebar_visible, "the shipped chord is retired");
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the daemon chord dispatches");
+    a.update(config(2, None));
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "the removed daemon chord is inactive");
+    key(&mut a, Key::Char('B'), Mods::CTRL | Mods::SHIFT);
+    assert!(!a.sidebar_visible, "removal restores the shipped binding");
+}
+
+#[test]
+fn daemon_config_refreshes_the_open_keymap_labels() {
+    let mut a = app();
+    act(&mut a, UiAction::OpenKeymap);
+    let update = |rev, chord: &str| UiEvent::Net(NetEvent::View {
+        topic: Topic::Config, epoch: 1, rev, stale: None, stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            keybinds: std::collections::BTreeMap::from([("toggle-sidebar".into(), chord.into())]),
+            keybind_layers: vec![std::collections::BTreeMap::from([("toggle-sidebar".into(), chord.into())])],
+            worktree_keybind_layers: Default::default(),
+        }),
+    });
+    a.update(update(1, "Ctrl Alt F9"));
+    assert!(matches!(a.overlay(), Some(Overlay::Keymap(s)) if s.rows.iter().any(|r| r.id.as_deref() == Some("toggle-sidebar") && r.keys.contains("Ctrl+Alt+F9"))));
+    a.update(update(2, "Ctrl Alt F10"));
+    assert!(matches!(a.overlay(), Some(Overlay::Keymap(s)) if s.rows.iter().any(|r| r.id.as_deref() == Some("toggle-sidebar") && r.keys.contains("Ctrl+Alt+F10"))));
+}
+
+#[test]
+fn removing_daemon_binding_restores_the_gui_preference_fallback() {
+    let mut a = app();
+    a.set_prefs(crate::shell::ClientConfig {
+        keybinds: vec![("toggle-sidebar".into(), "Ctrl Alt l".into())],
+        ..Default::default()
+    });
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData { keybinds: std::collections::BTreeMap::from([(
+            "toggle-sidebar".to_owned(),
+            "Ctrl Alt s".to_owned(),
+        )]), keybind_layers: vec![std::collections::BTreeMap::from([("toggle-sidebar".to_owned(), "Ctrl Alt s".to_owned())])], worktree_keybind_layers: Default::default() }),
+    }));
+    key(&mut a, Key::Char('l'), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "daemon value replaces local fallback");
+    key(&mut a, Key::Char('s'), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible);
+
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 1,
+        rev: 2,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData::default()),
+    }));
+    key(&mut a, Key::Char('s'), Mods::CTRL | Mods::ALT);
+    assert!(!a.sidebar_visible, "removed daemon chord is retired");
+    key(&mut a, Key::Char('l'), Mods::CTRL | Mods::ALT);
+    assert!(a.sidebar_visible, "GUI preference fallback is restored");
+}
+
+#[test]
+fn config_keymap_refresh_clears_a_canceled_sequence_hint() {
+    let mut a = app();
+    key(&mut a, Key::Char(' '), Mods::CTRL | Mods::SHIFT);
+    assert!(a.pending_keys().is_some());
+    assert!(a.notice.as_deref().is_some_and(|notice| notice.contains("Esc cancels")));
+
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData { keybinds: std::collections::BTreeMap::from([(
+            "palette".to_owned(),
+            "Ctrl Alt F9".to_owned(),
+        )]), keybind_layers: vec![std::collections::BTreeMap::from([("palette".to_owned(), "Ctrl Alt F9".to_owned())])], worktree_keybind_layers: Default::default() }),
+    }));
+    assert!(a.pending_keys().is_none());
+    assert!(a.notice.is_none(), "the canceled sequence hint is removed");
+    key(&mut a, Key::F(9), Mods::CTRL | Mods::ALT);
+    assert!(a.palette.is_some(), "the updated chord opens the palette");
+}
+
+#[test]
+fn setup_wizard_steps_cancel_and_resume_persisting_its_step() {
+    let mut a = app();
+    act(&mut a, UiAction::OpenPalette);
+    assert!(a.palette.as_ref().is_some_and(|p| p.items.iter().any(|item| item.action == UiAction::SetupWizard)));
+    act(&mut a, UiAction::ClosePalette);
+    act(&mut a, UiAction::SetupWizard);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Welcome));
+    key(&mut a, Key::Right, Mods::NONE);
+    key(&mut a, Key::Right, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge));
+
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert_eq!(kind(&a), None);
+    act(&mut a, UiAction::SetupWizard);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge));
+
+    key(&mut a, Key::Left, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths));
+    assert_eq!(persisted(&key(&mut a, Key::Right, Mods::NONE))[0].setup_step, 2);
+}
+
+#[test]
+fn setup_cancel_then_palette_reopen_resumes_with_continue_focused() {
+    let mut a = app();
+    act(&mut a, UiAction::SetupWizard);
+    key(&mut a, Key::Right, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths));
+    a.surface_click(SurfaceHit::Action(12), &mut Vec::new());
+    assert_eq!(kind(&a), None);
+
+    act(&mut a, UiAction::OpenPalette);
+    for ch in "Setup wizard".chars() {
+        key(&mut a, Key::Char(ch), Mods::NONE);
+    }
+    let palette = a.palette.as_ref().unwrap();
+    assert_eq!(palette.items[palette.selected].action, UiAction::SetupWizard);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths && state.focused_action() == 11));
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge));
+}
+
+#[test]
+fn setup_first_run_cancel_resume_finish_and_manual_reopen_persist_in_client_config() {
+    let mut existing = app();
+    existing.start_setup(false);
+    assert_eq!(kind(&existing), None, "an existing profile is not auto-opened");
+
+    let mut fresh = app();
+    fresh.start_setup(true);
+    assert_eq!(kind(&fresh), Some(Kind::SetupWizard));
+    key(&mut fresh, Key::Right, Mods::NONE);
+    let saved = persisted(&key(&mut fresh, Key::Right, Mods::NONE))[0].clone();
+    assert_eq!(saved.setup_step, 2);
+    assert!(saved.setup_started);
+    key(&mut fresh, Key::Escape, Mods::NONE);
+
+    let mut resumed = app();
+    resumed.set_prefs(saved.clone());
+    resumed.start_setup(false);
+    assert_eq!(kind(&resumed), None, "relaunch after cancel waits for manual opening");
+    act(&mut resumed, UiAction::SetupWizard);
+    assert!(matches!(resumed.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge));
+    for _ in 0..5 {
+        key(&mut resumed, Key::Right, Mods::NONE);
+    }
+    assert!(matches!(resumed.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Tour));
+    let finished = persisted(&key(&mut resumed, Key::Enter, Mods::NONE))[0].clone();
+    assert!(finished.setup_complete);
+    assert_eq!(kind(&resumed), None);
+
+    let mut relaunched = app();
+    relaunched.set_prefs(finished);
+    relaunched.start_setup(true);
+    assert_eq!(kind(&relaunched), None, "completion suppresses first-run reopening");
+    act(&mut relaunched, UiAction::OpenPalette);
+    for ch in "Setup wizard".chars() {
+        key(&mut relaunched, Key::Char(ch), Mods::NONE);
+    }
+    let palette = relaunched.palette.as_ref().unwrap();
+    assert_eq!(palette.items[palette.selected].action, UiAction::SetupWizard);
+    key(&mut relaunched, Key::Enter, Mods::NONE);
+    assert!(matches!(relaunched.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Welcome && state.focused_action() == 11), "palette restarts completed walkthrough at Welcome");
+    let rerun_checkpoint = persisted(&key(&mut relaunched, Key::Right, Mods::NONE))[0].clone();
+    key(&mut relaunched, Key::Escape, Mods::NONE);
+    act(&mut relaunched, UiAction::SetupWizard);
+    assert!(matches!(relaunched.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths));
+    key(&mut relaunched, Key::Escape, Mods::NONE);
+    let mut after_rerun_cancel = app();
+    after_rerun_cancel.set_prefs(rerun_checkpoint);
+    after_rerun_cancel.start_setup(true);
+    assert_eq!(kind(&after_rerun_cancel), None, "past completion still suppresses auto-open");
+    act(&mut after_rerun_cancel, UiAction::SetupWizard);
+    assert!(matches!(after_rerun_cancel.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths));
+}
+
+#[test]
+fn setup_cancel_at_tour_resumes_manual_rerun_after_palette_reopen_and_relaunch() {
+    let mut completed = app();
+    completed.start_setup(true);
+    for _ in 0..7 {
+        key(&mut completed, Key::Right, Mods::NONE);
+    }
+    let first_finish = persisted(&key(&mut completed, Key::Enter, Mods::NONE))[0].clone();
+    assert!(first_finish.setup_complete && first_finish.setup_run_complete);
+
+    let mut rerun = app();
+    rerun.set_prefs(first_finish);
+    rerun.start_setup(false);
+    act(&mut rerun, UiAction::OpenPalette);
+    for ch in "Setup wizard".chars() { key(&mut rerun, Key::Char(ch), Mods::NONE); }
+    key(&mut rerun, Key::Enter, Mods::NONE);
+    assert!(matches!(rerun.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Welcome));
+    for _ in 0..6 { key(&mut rerun, Key::Right, Mods::NONE); }
+    let checkpoint = persisted(&key(&mut rerun, Key::Right, Mods::NONE))[0].clone();
+    assert!(matches!(rerun.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Tour));
+    assert_eq!(checkpoint.setup_step, 7);
+    assert!(checkpoint.setup_complete);
+    assert!(!checkpoint.setup_run_complete);
+    key(&mut rerun, Key::Escape, Mods::NONE);
+    assert_eq!(kind(&rerun), None, "cancel closes the Tour overlay");
+    let canceled = rerun.prefs().clone();
+    assert_eq!(canceled.setup_step, 7);
+    assert!(canceled.setup_complete);
+    assert!(!canceled.setup_run_complete);
+
+    act(&mut rerun, UiAction::OpenPalette);
+    for ch in "Setup wizard".chars() { key(&mut rerun, Key::Char(ch), Mods::NONE); }
+    key(&mut rerun, Key::Enter, Mods::NONE);
+    assert!(matches!(rerun.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Tour));
+    key(&mut rerun, Key::Escape, Mods::NONE);
+
+    let mut relaunched = app();
+    relaunched.set_prefs(canceled);
+    relaunched.start_setup(true);
+    assert_eq!(kind(&relaunched), None, "the first-run suppression marker remains set");
+    act(&mut relaunched, UiAction::OpenPalette);
+    for ch in "Setup wizard".chars() { key(&mut relaunched, Key::Char(ch), Mods::NONE); }
+    key(&mut relaunched, Key::Enter, Mods::NONE);
+    assert!(matches!(relaunched.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Tour));
+    let finished_effects = key(&mut relaunched, Key::Enter, Mods::NONE);
+    let finished = persisted(&finished_effects)[0];
+    assert!(finished.setup_complete && finished.setup_run_complete);
+}
+
+#[test]
+fn setup_checkpoint_progress_matches_after_back_cancel_and_relaunch() {
+    let mut a = app();
+    a.start_setup(false);
+    act(&mut a, UiAction::SetupWizard);
+    key(&mut a, Key::Right, Mods::NONE);
+    key(&mut a, Key::Right, Mods::NONE);
+    key(&mut a, Key::Left, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.current == 1));
+    key(&mut a, Key::Escape, Mods::NONE);
+    let checkpoint = a.prefs().clone();
+    assert_eq!(checkpoint.setup_step, 1);
+
+    let mut relaunched = app();
+    relaunched.set_prefs(checkpoint);
+    relaunched.start_setup(false);
+    act(&mut relaunched, UiAction::SetupWizard);
+    assert!(matches!(relaunched.overlay(), Some(Overlay::SetupWizard(state)) if state.current == 1));
+}
+
+#[test]
+fn settings_persistence_effect_marks_deliberately_edited_override() {
+    let mut a = app();
+    a.osc52_write = true;
+    let mut fx = Vec::new();
+    a.apply_change(crate::surfaces::settings::Change::Osc52Write(false), &mut fx);
+    assert!(matches!(fx.as_slice(), [Effect::PersistConfig { edited: Some(crate::shell::ConfigSetting::Osc52Write), .. }]));
+}
+
+#[test]
+fn setup_checkpoint_restores_before_the_first_event_in_both_shells() {
+    let cfg = crate::shell::ClientConfig {
+        setup_step: 2,
+        setup_started: true,
+        app_first: true,
+        ..crate::shell::ClientConfig::default()
+    };
+    let mut restored = app();
+    restored.set_prefs(cfg);
+    restored.start_setup(false);
+    assert_eq!(kind(&restored), None, "restoration never auto-opens on a browser shell");
+    act(&mut restored, UiAction::SetupWizard);
+    assert!(matches!(restored.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge && state.visited.count_ones() == 2));
+    key(&mut restored, Key::Escape, Mods::NONE);
+    assert_eq!(restored.prefs().setup_step, 2, "the first App event cannot erase the restored checkpoint");
+    assert!(restored.prefs().app_first, "restoring progress keeps unrelated preferences intact");
+}
+
+#[test]
+fn setup_controls_advance_by_keyboard_and_pointer_and_return_from_settings() {
+    let mut a = app();
+    act(&mut a, UiAction::SetupWizard);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Paths));
+    a.surface_click(SurfaceHit::Action(11), &mut Vec::new());
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Forge));
+    for _ in 0..3 { key(&mut a, Key::Right, Mods::NONE); }
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Sandbox));
+    key(&mut a, Key::Right, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Appearance));
+    a.surface_click(SurfaceHit::Action(13), &mut Vec::new());
+    assert_eq!(kind(&a), Some(Kind::Settings));
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Appearance));
+}
+
+#[test]
+fn setup_tab_moves_control_focus_without_changing_the_step() {
+    let mut a = app();
+    act(&mut a, UiAction::SetupWizard);
+    key(&mut a, Key::Tab, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Welcome && state.focused_action() == 12));
+    key(&mut a, Key::Tab, Mods::SHIFT);
+    assert!(matches!(a.overlay(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Welcome && state.focused_action() == 11));
 }
 
 #[test]
@@ -459,6 +964,17 @@ fn a_pending_key_sequences_hint_is_not_a_toast() {
     assert!(a.pending_keys().is_some());
     assert!(a.notice.is_some());
     assert!(a.surfaces.toasts.is_empty() && a.surfaces.inbox.is_empty());
+}
+
+#[test]
+fn recorder_failures_are_not_suppressed_by_a_pending_key_sequence() {
+    let mut a = app();
+    key(&mut a, Key::Char(' '), Mods::CTRL | Mods::SHIFT);
+    assert!(a.pending_keys().is_some());
+    a.update(UiEvent::RecorderNotice("GUI recording failed: injected write error".into()));
+    assert_eq!(a.surfaces.toasts.items().len(), 1);
+    assert_eq!(a.surfaces.inbox.len(), 1);
+    assert!(a.surfaces.toasts.items()[0].text.contains("injected write error"));
 }
 
 #[test]
@@ -963,7 +1479,11 @@ fn the_daemon_serving_views_makes_the_app_follow_the_widget_topics_once() {
         "an older daemon has none"
     );
     let fx = a.update(UiEvent::Net(feat(true)));
-    assert_eq!(subs(&fx), [Topic::Weather, Topic::Metrics, Topic::Usage]);
+    assert_eq!(
+        subs(&fx),
+        [Topic::Weather, Topic::Metrics, Topic::Usage, Topic::Config],
+        "the widgets' topics, then the daemon's keybinding projection"
+    );
     assert!(
         subs(&a.update(UiEvent::Net(feat(true)))).is_empty(),
         "a repeat greeting does not resubscribe"

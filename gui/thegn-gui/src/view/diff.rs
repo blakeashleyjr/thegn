@@ -32,6 +32,7 @@ pub(super) struct DiffCtx<'a> {
     /// The staged paths the panel reported (`None`: not known).
     pub staged: Option<Vec<String>>,
     pub git_index_v1: bool,
+    pub git_discard_v1: bool,
 }
 
 impl<'a> DiffCtx<'a> {
@@ -39,6 +40,7 @@ impl<'a> DiffCtx<'a> {
     fn env(&'a self) -> Env<'a> {
         Env {
             index_v1: self.git_index_v1,
+            reviewed_discard: self.git_discard_v1,
             stale: self.stale.is_some(),
             git_busy: self.git_busy,
             staged: self.staged.as_deref(),

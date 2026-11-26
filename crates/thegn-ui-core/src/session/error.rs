@@ -155,6 +155,8 @@ pub enum Violation {
     /// One daemon session attached to two panes: closing either would kill
     /// the other's process.
     DuplicateSession(String),
+    /// The strip ratio is non-finite or outside its supported range.
+    BadPinStripRatio,
     /// A group with an empty name.
     EmptyGroupName(GroupId),
     /// A tab with an empty title.
@@ -214,6 +216,7 @@ impl fmt::Display for Violation {
             Violation::TooManyGroups(n) => write!(f, "{n} groups is past the limit"),
             Violation::TooManyTabs(g) => write!(f, "group {g} has too many tabs"),
             Violation::TooManyPanes(t) => write!(f, "tab {t} has too many panes"),
+            Violation::BadPinStripRatio => f.write_str("pin strip ratio is out of range"),
             Violation::StaleWorkspaceActive(w) => {
                 write!(f, "workspace {w:?} remembers a group it does not hold")
             }

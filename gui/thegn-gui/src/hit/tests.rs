@@ -50,6 +50,85 @@ fn zones_and_edges() {
 }
 
 #[test]
+fn phone_width_selects_full_width_zones_and_preserves_the_focused_pane() {
+    let mut a = app(390, 844);
+    a.update(UiEvent::Action(UiAction::AttachSession(
+        "shell-0001".into(),
+    )));
+    let pane = a.tab().unwrap().focus;
+
+    a.update(UiEvent::Action(UiAction::FocusSidebar));
+    assert!(a.layout().sidebar.is_some());
+    assert!(a.layout().panes.is_empty());
+    a.update(UiEvent::Action(UiAction::FocusCenter));
+    assert!(a.layout().panes.iter().any(|p| p.id == pane));
+
+    let l = a.layout();
+    assert!(l.sidebar.is_none() && l.panel.is_none());
+    assert_eq!(l.panes.len(), 1);
+    assert_eq!(l.panes[0].id, pane);
+    assert_eq!(
+        probe(&a, l.mast_terminal.x + 3.0, l.mast_terminal.y + 3.0).0,
+        Hit::MastTerminal
+    );
+
+    a.update(UiEvent::PointerMoved {
+        x: l.mast_sidebar.x + 3.0,
+        y: l.mast_sidebar.y + 3.0,
+    });
+    a.update(UiEvent::Button {
+        button: crate::app::PointerButton::Left,
+        pressed: true,
+    });
+    let l = a.layout();
+    let sidebar = l.sidebar.expect("selected sidebar fills the phone width");
+    assert_eq!(sidebar.x, 0.0);
+    assert_eq!(sidebar.w, 390.0);
+    assert!(l.panes.is_empty());
+    assert_eq!(
+        probe(&a, sidebar.x + 12.0, sidebar.y + 8.0).0,
+        Hit::SidebarHeader
+    );
+
+    a.update(UiEvent::PointerMoved {
+        x: l.mast_panel.x + 3.0,
+        y: l.mast_panel.y + 3.0,
+    });
+    a.update(UiEvent::Button {
+        button: crate::app::PointerButton::Left,
+        pressed: true,
+    });
+    let l = a.layout();
+    let panel = l.panel.expect("selected panel fills the phone width");
+    assert_eq!(panel.x, 0.0);
+    assert_eq!(panel.w, 390.0);
+    assert!(l.sidebar.is_none());
+    assert_eq!(
+        probe(&a, panel.x + 12.0, panel.y + panel.h - 8.0).0,
+        Hit::Panel
+    );
+
+    // The visible way back, from the details zone.
+    a.update(UiEvent::PointerMoved {
+        x: l.mast_terminal.x + 3.0,
+        y: l.mast_terminal.y + 3.0,
+    });
+    a.update(UiEvent::Button {
+        button: crate::app::PointerButton::Left,
+        pressed: true,
+    });
+    assert_eq!(a.layout().panes[0].id, pane);
+    a.update(UiEvent::Resized {
+        width: 1280,
+        height: 844,
+    });
+    let wide = a.layout();
+    assert!(wide.sidebar.is_some() && wide.panel.is_some());
+    assert!(wide.panes.iter().any(|p| p.id == pane));
+    assert_eq!(wide.mast_terminal.w, 0.0, "no terminal button when every zone fits");
+}
+
+#[test]
 fn a_scrolled_sidebar_moves_its_rows_with_the_pixels() {
     let mut a = app(1600, 260);
     let side = a.layout().sidebar.unwrap();

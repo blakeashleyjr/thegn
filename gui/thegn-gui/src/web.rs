@@ -488,6 +488,50 @@ pub(crate) fn save_config(json: &str) -> Result<(), String> {
         .map_err(|_| "localStorage refused the write".to_string())
 }
 
+/// Update only setup progress in stored config so URL overrides stay transient.
+pub(crate) fn save_setup_progress(cfg: &crate::shell::ClientConfig) -> Result<(), String> {
+    let storage = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .ok_or("localStorage is unavailable")?;
+    let stored = storage
+        .get_item("thegn.config")
+        .map_err(|_| "localStorage refused the read".to_string())?;
+    let mut value = match stored {
+        Some(json) => serde_json::from_str::<serde_json::Value>(&json)
+            .map_err(|e| format!("stored config is invalid: {e}"))?,
+        None => serde_json::json!({}),
+    };
+    let object = value.as_object_mut().ok_or("stored config is not an object")?;
+    if cfg.setup_step == 0 {
+        object.remove("setup_step");
+    } else {
+        object.insert("setup_step".into(), cfg.setup_step.into());
+    }
+    if cfg.setup_complete {
+        object.insert("setup_complete".into(), true.into());
+    } else {
+        object.remove("setup_complete");
+    }
+    if cfg.setup_started {
+        object.insert("setup_started".into(), true.into());
+    } else {
+        object.remove("setup_started");
+    }
+    if cfg.setup_run_complete {
+        object.insert("setup_run_complete".into(), true.into());
+    } else {
+        object.remove("setup_run_complete");
+    }
+    if cfg.setup_run_complete {
+        object.insert("setup_run_complete".into(), true.into());
+    } else {
+        object.remove("setup_run_complete");
+    }
+    storage
+        .set_item("thegn.config", &value.to_string())
+        .map_err(|_| "localStorage refused the write".to_string())
+}
+
 /// Start the app in the page.
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
@@ -546,6 +590,7 @@ pub fn start() -> Result<(), JsValue> {
         low_power: false,
         allow_software: true,
         config,
+        launch_overrides: crate::shell::ClientConfig::default(),
         window: None,
     };
     run(opts).map_err(|e| {

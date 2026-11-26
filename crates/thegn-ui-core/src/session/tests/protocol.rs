@@ -80,6 +80,159 @@ fn a_layout_delta_requests_a_view_relayout() {
 }
 
 #[test]
+fn pin_snapshot_restore_and_interleaved_deltas_preserve_unrelated_layout() {
+    let mut auth = two_groups();
+    let pane = auth.next_pane_id();
+    auth.apply(&SessionOp::SplitPane {
+        pane: 1,
+        dir: Dir::Row,
+        new: pane,
+        slot: live("pin-session"),
+    })
+    .unwrap();
+    let mut follower = auth.clone();
+
+    let apply_both = |auth: &mut SessionModel, follower: &mut SessionModel, op| {
+        let (_, delta) = auth.apply_with_delta(&op).unwrap();
+        follower.apply_delta(&delta.unwrap()).unwrap();
+    };
+    apply_both(
+        &mut auth,
+        &mut follower,
+        SessionOp::PromotePaneToPin { pane },
+    );
+    let json = serde_json::to_string(&auth).unwrap();
+    let restored: SessionModel = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, auth);
+    assert_eq!(
+        restored.pins[0].slot.session.as_deref(),
+        Some("pin-session")
+    );
+
+    // A concurrent tab layout delta lands between pin state changes. Since
+    // deltas replay reducer ops, the pin membership and split both survive.
+    let unrelated_pane = auth.next_pane_id();
+    apply_both(
+        &mut auth,
+        &mut follower,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: unrelated_pane,
+            slot: slot(),
+        },
+    );
+    apply_both(&mut auth, &mut follower, SessionOp::GrowPinStrip);
+    apply_both(&mut auth, &mut follower, SessionOp::TogglePinStrip);
+    assert_eq!(follower, auth);
+    assert!(!follower.pin_strip_visible);
+    assert_ne!(
+        follower.tab(1).unwrap().1.tree,
+        restored.tab(1).unwrap().1.tree
+    );
+    let (effects, delta) = auth
+        .apply_with_delta(&SessionOp::UnpinPane { pane })
+        .unwrap();
+    assert_eq!(effects.released(), vec![pane]);
+    assert_eq!(
+        effects
+            .authority
+            .iter()
+            .filter(|effect| matches!(effect, AuthorityEffect::Release { .. }))
+            .count(),
+        1
+    );
+    follower.apply_delta(&delta.unwrap()).unwrap();
+    assert!(follower.pins.is_empty());
+    assert_eq!(follower, auth);
+
+    let old: SessionModel = serde_json::from_str("{}").unwrap();
+    assert!(old.pins.is_empty());
+    assert!(old.pin_strip_visible);
+    assert_eq!(old.pin_strip_ratio, DEFAULT_PIN_STRIP_RATIO);
+}
+
+#[test]
+fn pin_controls_submit_through_the_replica_request_path() {
+    let mut replica = Replica::new(7, two_groups());
+    for (op, visible, ratio) in [
+        (SessionOp::TogglePinStrip, false, DEFAULT_PIN_STRIP_RATIO),
+        (
+            SessionOp::GrowPinStrip,
+            false,
+            DEFAULT_PIN_STRIP_RATIO + 0.04,
+        ),
+        (SessionOp::ShrinkPinStrip, false, DEFAULT_PIN_STRIP_RATIO),
+    ] {
+        let submitted = replica.submit(op.clone()).expect("control request applies");
+        assert_eq!(submitted.request.op, op);
+        assert_eq!(replica.model().pin_strip_visible, visible);
+        assert!((replica.model().pin_strip_ratio - ratio).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn pin_changes_resync_after_missed_promotion_and_unpin_deltas() {
+    let mut auth = two_groups();
+    let pane = auth.next_pane_id();
+    auth.apply(&SessionOp::SplitPane {
+        pane: 1,
+        dir: Dir::Row,
+        new: pane,
+        slot: slot(),
+    })
+    .unwrap();
+    let mut follower = Replica::new(8, auth.clone());
+
+    // Miss promotion and a strip resize. The resize exposes the revision gap;
+    // installing the authority snapshot restores the pin identity and state.
+    auth.apply_with_delta(&SessionOp::PromotePaneToPin { pane })
+        .unwrap();
+    let (_, resize) = auth.apply_with_delta(&SessionOp::GrowPinStrip).unwrap();
+    assert!(matches!(
+        follower.on_delta(&resize.unwrap()),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    follower.resync(Resync {
+        model: auth.clone(),
+        applied: 0,
+        ids: Vec::new(),
+    });
+    assert_eq!(follower.confirmed(), &auth);
+    assert_eq!(follower.confirmed().pins[0].pane, pane);
+    assert_eq!(
+        follower.confirmed().pin_strip_ratio,
+        DEFAULT_PIN_STRIP_RATIO + 0.04
+    );
+
+    // Miss unpin and another unrelated center-layout update. A fresh snapshot
+    // removes the pin without rolling back the other layout change.
+    auth.apply_with_delta(&SessionOp::UnpinPane { pane })
+        .unwrap();
+    let other = auth.next_pane_id();
+    let (_, layout) = auth
+        .apply_with_delta(&SessionOp::SplitPane {
+            pane: 0,
+            dir: Dir::Row,
+            new: other,
+            slot: slot(),
+        })
+        .unwrap();
+    assert!(matches!(
+        follower.on_delta(&layout.unwrap()),
+        Err(DeltaError::NeedsSnapshot { .. })
+    ));
+    follower.resync(Resync {
+        model: auth.clone(),
+        applied: 0,
+        ids: Vec::new(),
+    });
+    assert_eq!(follower.confirmed(), &auth);
+    assert!(follower.confirmed().pins.is_empty());
+    assert!(follower.confirmed().tab(0).unwrap().1.has_pane(other));
+}
+
+#[test]
 fn deltas_that_do_not_extend_the_revision_need_a_snapshot() {
     let mut auth = two_groups();
     let mut follower = auth.clone();

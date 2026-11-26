@@ -112,7 +112,8 @@ impl Zone for StatusBar {
         // A notice is a toast now; the bar keeps only a pending key sequence's hint.
         h.rect(cx.layout.status)
             .put(&a.pending_keys().and(a.notice.as_ref()))
-            .put(&a.sync_panes);
+            .put(&a.sync_panes)
+            .put(&a.input_mode());
         h.put(&a.widget_chips());
         ix_hash(h, cx, |x| x == Hit::Surface(SurfaceHit::InboxBadge));
         match a.focused() {
@@ -155,6 +156,16 @@ impl Zone for StatusBar {
         };
         let b = p.badge(mode, &over, x, r.y, r.h, tone);
         x = b.x + b.w + p.sp(space::SM);
+        let mode_badge = match a.input_mode() {
+            crate::actions::InputMode::Normal => Some(("NORMAL", roles.info)),
+            crate::actions::InputMode::VimNormal => Some(("VIM NORMAL", roles.info)),
+            crate::actions::InputMode::VimInsert => Some(("VIM INSERT", roles.teal)),
+            crate::actions::InputMode::Emacs => Some(("EMACS", roles.info)),
+        };
+        if let Some((mode_label, mode_tone)) = mode_badge {
+            let b = p.badge(mode_label, &over, x, r.y, r.h, mode_tone);
+            x = b.x + b.w + p.sp(space::SM);
+        }
         if let Some(pn) = focused {
             let (rows, cols) = pn.term.size();
             let sess = pn.session.as_deref().unwrap_or("opening…");

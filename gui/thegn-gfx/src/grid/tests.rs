@@ -9,6 +9,7 @@ use crate::text::{LineMetrics, PlacedGlyph};
 struct FakeText {
     calls: usize,
     seen: Vec<String>,
+    generation: u64,
     /// Glyph bitmap size to hand out (default 4x6).
     size: Option<(u32, u32)>,
 }
@@ -27,11 +28,25 @@ impl TextSystem for FakeText {
     }
     fn metrics(&mut self, _: &TextStyle) -> LineMetrics {
         LineMetrics {
-            line_height: 10.0,
+            line_height: 10.0 + self.generation as f32,
             baseline: 8.0,
             cell_advance: 6.0,
         }
     }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+#[test]
+fn font_generation_refreshes_grid_metrics_without_a_size_change() {
+    let mut text = FakeText::default();
+    let mut grid = GridRenderer::new(&mut text, 10.0, RED);
+    assert_eq!(grid.cell_size(), (6.0, 10.0));
+    text.generation = 1;
+    grid.set_font_size(&mut text, 10.0);
+    assert_eq!(grid.cell_size(), (6.0, 11.0));
 }
 
 #[derive(Clone)]

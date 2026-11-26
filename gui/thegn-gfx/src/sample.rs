@@ -520,7 +520,7 @@ impl DemoScene {
 /// screenshots and golden images.
 #[derive(Debug)]
 pub struct Showcase {
-    /// The text system (bundled fonts only).
+    /// The text system (bundled default face; native system fonts are loaded).
     pub text: crate::text::CosmicText,
     /// The atlas the scene's glyphs live in.
     pub atlas: GlyphAtlas,

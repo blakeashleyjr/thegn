@@ -23,8 +23,9 @@ path-depends on), so GUI edits never rebuild the TUI and the reverse. The binary
 carries the window-system and GPU libraries it `dlopen`s (Vulkan loader,
 Wayland, xkbcommon, X11, EGL) in its own `RUNPATH`, plus
 `/run/opengl-driver/lib`, so **no `LD_LIBRARY_PATH` is needed**: the system's
-Mesa/NVIDIA driver and ICD files are found the NixOS way. Fonts are bundled
-(DejaVu), so there is no fontconfig dependency. A desktop entry
+Mesa/NVIDIA driver and ICD files are found the NixOS way. DejaVu is bundled as
+the always-available font choice; on Linux, the native font picker also reads
+installed monospace families from the host fontconfig configuration. A desktop entry
 (`thegn-gui.desktop`, `StartupWMClass=thegn-gui` = the window's app id) and an
 icon are installed under `share/`. The desktop entry launches `thegn-gui`
 without file or URI arguments because the GUI does not yet implement a
@@ -544,9 +545,13 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   as you type. Esc puts the old theme back; Save stores the theme in `gui.toml` as
   a `[theme.NAME]` table (every role), selects it, and offers it in Settings, the
   palette and the theme cycle beside the presets.
-- **Switch font** (`switch-font`, `Alt+F`) reports the one bundled monospace face
-  (DejaVu Sans Mono); there is nothing to switch to, so it is not counted as
-  implemented.
+- **Switch font** (`switch-font`, `Alt+F`) lists usable installed monospaced
+  families plus bundled DejaVu Sans Mono in the native client. The browser
+  offers the bundled face. Picking a face reshapes the terminal and recomputes
+  cell metrics without replacing emulator state or scrollback; the choice is
+  saved in `gui.toml` (or browser `localStorage`). If a saved native family is
+  unavailable, the client uses the bundled face and reports the fallback; the
+  bundled face remains selectable even when it is the only choice.
 
 ## Sidebar: worktree lifecycle and parity
 
@@ -907,11 +912,12 @@ run means pixels were drawn.
   — e.g. lazy-fetch Noto Color Emoji (OFL, bitmap CBDT, ~10.7 MB; swash
   renders it) — and caches keyed on `TextSystem::generation()` reshape.
 - **Fonts and fallback.** Bundled: DejaVu Sans Mono (regular/bold/oblique) and
-  DejaVu Sans, no system fonts, fixed `en-US` locale, so shaping is
-  deterministic (`fonts/LICENSE-DejaVu`). A glyph missing from the mono face
-  falls back through the other loaded faces (tested: Arabic in a mono cell
-  draws a real glyph, not the notdef box). No Nerd-font symbols or CJK face is
-  bundled; register one at runtime.
+  DejaVu Sans (`fonts/LICENSE-DejaVu`). Native builds also load installed
+  system faces for the monospace picker; the default remains bundled DejaVu.
+  Web builds use bundled faces. A glyph missing from the mono face falls back
+  through the other loaded faces (tested: Arabic in a mono cell draws a real
+  glyph, not the notdef box). No Nerd-font symbols or CJK face is bundled;
+  register one at runtime.
 - **The atlas grows, then evicts, and never caches a miss.** A full page
   doubles (instances address texels, so every slot stays valid) up to 4096² (the
   colour page 2048², and the device's `max_texture_dimension_2d`). At the

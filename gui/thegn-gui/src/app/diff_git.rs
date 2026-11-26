@@ -25,6 +25,7 @@ use crate::surfaces::toast::Level;
 /// can follow.
 pub(crate) struct EnvParts {
     index_v1: bool,
+    reviewed_discard: bool,
     stale: bool,
     git_busy: Option<String>,
     staged: Option<Vec<String>>,
@@ -35,6 +36,7 @@ impl EnvParts {
     pub(super) fn env(&self) -> Env<'_> {
         Env {
             index_v1: self.index_v1,
+            reviewed_discard: self.reviewed_discard,
             stale: self.stale,
             git_busy: self.git_busy.as_deref(),
             staged: self.staged.as_deref(),
@@ -48,6 +50,7 @@ impl App {
     pub(crate) fn diff_env_parts(&self, worktree: &str) -> EnvParts {
         EnvParts {
             index_v1: self.daemon_features.git_index_v1,
+            reviewed_discard: self.daemon_features.git_discard_v1,
             stale: self.git_stale(worktree).is_some(),
             git_busy: self.surfaces.git_busy.clone(),
             staged: self.staged_for(worktree),
@@ -240,6 +243,17 @@ impl App {
         let Some(Ok(files)) = self.with_diff(diff_bar::discard_plan) else {
             return;
         };
+        let safe = matches!(self.panel.get(worktree), Some(super::PanelState::Ready(data))
+            if matches!(&data.git, Ok(rows) if rows.iter().any(|row| {
+                row.path == files[0].path && (row.code == " M" || row.is_untracked())
+            })));
+        if !safe {
+            self.notify(
+                Level::Info,
+                "discard is limited to a listed unstaged-only tracked file or an untracked file",
+            );
+            return;
+        }
         self.confirm_discard(worktree, &files);
     }
 
@@ -260,6 +274,12 @@ impl App {
         files: Vec<Discard>,
         fx: &mut Vec<Effect>,
     ) {
+        if !self.daemon_features.git_discard_v1 {
+            if let Some(d) = self.dialog.as_mut() {
+                d.fail(diff_bar::NEEDS_REVIEWED_DISCARD.into());
+            }
+            return;
+        }
         let Some(req) = self.begin_git_op(&worktree, "discard") else {
             if let Some(d) = self.dialog.as_mut() {
                 d.fail("another git operation is running, or the data is stale".into());
@@ -437,10 +457,14 @@ mod tests {
         let d = super::super::dialog::Dialog::confirm_discard("/w/x", &files);
         let text = d.lines.join("\n");
         assert!(text.contains("cannot be undone"));
-        assert!(text.contains("src/f0.rs") && text.contains("src/f5.rs"));
-        assert!(!text.contains("src/f6.rs"), "a long list is cut");
-        assert!(text.contains("and 3 more"));
+        // A destructive confirmation names every path (the dialog wraps a long
+        // list, it never cuts one): all nine files are in the text.
+        for i in 0..9 {
+            assert!(text.contains(&format!("src/f{i}.rs")), "f{i} is named: {text}");
+        }
+        assert!(!text.contains("more"), "no path is summarised away");
         assert!(text.contains("untracked: it will be deleted"));
+        assert!(text.contains("tracked: restored from HEAD"));
         assert_eq!(d.buttons[0].label, "Cancel");
         assert_eq!(d.focus, super::super::dialog::Focus::Button(0));
         assert_eq!(d.buttons[1].role, super::super::dialog::Role::Danger);

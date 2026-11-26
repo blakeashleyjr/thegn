@@ -186,8 +186,11 @@ workspace = true` is already enforced for every member.
 
 - [ ] 7.1 Static bundle serving from a configured directory: the config key,
       its example, generated help, env-overlay coverage and ratchets.
-- [ ] 7.2 Hidden text area for IME and mobile keyboards; clipboard; refusal of
-      a non-loopback plaintext origin with an explanation.
+- [ ] 7.2a Browser/mobile IME composition through the hidden input: preedit,
+      committed text and reconnect/resnapshot, with the candidate anchor kept
+      at the focused pane's real caret geometry.
+- [ ] 7.2b Clipboard; refusal of a non-loopback plaintext origin with an
+      explanation.
 - [ ] 7.3 Browser smoke test: pair, attach, type, drop the connection,
       reconnect and resnapshot.
 

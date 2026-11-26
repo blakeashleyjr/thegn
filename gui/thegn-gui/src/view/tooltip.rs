@@ -32,6 +32,7 @@ fn label(cx: &BuildCx<'_>, hit: Hit) -> Option<String> {
     Some(match hit {
         Hit::MastSidebar => with("Toggle sidebar", UiAction::ToggleSidebar),
         Hit::MastPanel => with("Toggle panel", UiAction::TogglePanel),
+        Hit::MastTerminal => with("Terminal zone", UiAction::FocusCenter),
         Hit::MastTui => with("TUI mode", UiAction::EnterTuiMode),
         Hit::NewTab => with("New session", UiAction::NewSession),
         Hit::TabClose(_) => "Close tab".to_string(),

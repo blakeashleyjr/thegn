@@ -261,6 +261,9 @@ pub struct PersistedSession {
     /// restored session re-attaches them as it left them.
     #[serde(default)]
     pub interactive: Vec<PaneId>,
+    /// Mirrored pin membership and strip controls plus this client's selection.
+    #[serde(default)]
+    pub pin_strip: super::pin_strip::PinStripState,
 }
 
 /// Current client-side session document version.
@@ -271,9 +274,12 @@ pub const MAX_PERSISTED_SESSION_BYTES: usize = 256 * 1024;
 /// Deterministic key for one daemon API base. The input must never contain a
 /// bearer token; hashing keeps arbitrary origins out of storage key names.
 pub fn layout_storage_key(api_base: &str) -> String {
-    let hash = api_base.as_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    });
+    let hash = api_base
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
     format!("thegn.layout.v1:{hash:016x}")
 }
 
@@ -302,12 +308,14 @@ pub fn restore_persisted_session(
     let mut dropped = 0;
     for group in &mut p.model.groups {
         for tab in &mut group.tabs {
-            let missing: Vec<PaneId> = tab.panes.iter().filter_map(|(pane, slot)| {
-                match slot.session.as_ref() {
+            let missing: Vec<PaneId> = tab
+                .panes
+                .iter()
+                .filter_map(|(pane, slot)| match slot.session.as_ref() {
                     Some(id) if existing_sessions.contains(id) => None,
                     _ => Some(*pane),
-                }
-            }).collect();
+                })
+                .collect();
             for pane in missing {
                 dropped += 1;
                 if tab.panes.len() > 1 {
@@ -320,7 +328,10 @@ pub fn restore_persisted_session(
             if !tab.panes.is_empty() {
                 let leaves = tab.tree.pane_ids();
                 if !tab.panes.contains_key(&tab.focused) {
-                    tab.focused = leaves.first().copied().unwrap_or_else(|| *tab.panes.keys().next().unwrap_or(&0));
+                    tab.focused = leaves
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| *tab.panes.keys().next().unwrap_or(&0));
                 }
             }
         }
@@ -332,18 +343,53 @@ pub fn restore_persisted_session(
         }
     }
     p.model.groups.retain(|group| !group.tabs.is_empty());
-    p.model.active_group = if p.model.groups.is_empty() { 0 } else { p.model.active_group.min(p.model.groups.len() - 1) };
-    let active_groups: HashSet<(String, GroupId)> = p.model.groups.iter()
-        .map(|group| (group.workspace.clone(), group.id)).collect();
-    p.model.workspace_active.retain(|workspace, id| active_groups.contains(&(workspace.clone(), *id)));
-    let surviving: HashSet<PaneId> = p.model.groups.iter().flat_map(|g| &g.tabs).flat_map(|t| t.panes.keys().copied()).collect();
+    p.model.active_group = if p.model.groups.is_empty() {
+        0
+    } else {
+        p.model.active_group.min(p.model.groups.len() - 1)
+    };
+    let active_groups: HashSet<(String, GroupId)> = p
+        .model
+        .groups
+        .iter()
+        .map(|group| (group.workspace.clone(), group.id))
+        .collect();
+    p.model
+        .workspace_active
+        .retain(|workspace, id| active_groups.contains(&(workspace.clone(), *id)));
+    p.model.pins.retain(|pin| {
+        let survives = pin
+            .slot
+            .session
+            .as_ref()
+            .is_some_and(|id| existing_sessions.contains(id));
+        if !survives {
+            dropped += 1;
+        }
+        survives
+    });
+    let surviving: HashSet<PaneId> = p
+        .model
+        .groups
+        .iter()
+        .flat_map(|g| &g.tabs)
+        .flat_map(|t| t.panes.keys().copied())
+        .chain(p.model.pins.iter().map(|pin| pin.pane))
+        .collect();
     p.interactive.retain(|pane| surviving.contains(pane));
+    p.pin_strip.sync_model(
+        p.model.pins.iter().map(|pin| pin.pane),
+        p.model.pin_strip_visible,
+        p.model.pin_strip_ratio,
+    );
     if p.model.validate().is_err() {
         return None;
     }
     let interactive = p.interactive;
+    let pin_strip = p.pin_strip;
     let mut host = SessionHost::with_authority(Box::new(LocalAuthority::from_model(p.model)));
     host.view = p.view;
+    host.pin_strip = pin_strip;
     reconcile(host.replica.model(), &mut host.view);
     Some((host, interactive, dropped))
 }
@@ -354,6 +400,7 @@ pub struct SessionHost {
     replica: Replica,
     authority: Box<dyn SessionAuthority>,
     view: ClientView,
+    pin_strip: super::pin_strip::PinStripState,
     /// A splitter drag in progress: the tab and the tree being reshaped. The
     /// model sees one `ApplyLayout` when the drag ends.
     drag: Option<(TabId, CenterTree)>,
@@ -372,6 +419,7 @@ impl SessionHost {
             replica,
             authority,
             view: ClientView::default(),
+            pin_strip: super::pin_strip::PinStripState::default(),
             drag: None,
         };
         reconcile(host.replica.model(), &mut host.view);
@@ -393,6 +441,12 @@ impl SessionHost {
         }
         let mut host = Self::with_authority(Box::new(LocalAuthority::from_model(p.model)));
         host.view = p.view;
+        host.pin_strip = p.pin_strip;
+        host.pin_strip.sync_model(
+            host.replica.model().pins.iter().map(|pin| pin.pane),
+            host.replica.model().pin_strip_visible,
+            host.replica.model().pin_strip_ratio,
+        );
         reconcile(host.replica.model(), &mut host.view);
         Some((host, p.interactive))
     }
@@ -405,6 +459,7 @@ impl SessionHost {
             model: self.replica.confirmed().clone(),
             view: self.view.clone(),
             interactive,
+            pin_strip: self.pin_strip.clone(),
         };
         // A model the reducer built always serialises; an empty document is
         // refused by `restore`, so a failure here costs only the save.
@@ -419,6 +474,16 @@ impl SessionHost {
     /// This client's view.
     pub fn view(&self) -> &ClientView {
         &self.view
+    }
+
+    /// The pin-strip projection, including this client's selected pane.
+    pub fn pin_strip(&self) -> &super::pin_strip::PinStripState {
+        &self.pin_strip
+    }
+
+    /// Mutate this client's selected pin.
+    pub fn pin_strip_mut(&mut self) -> &mut super::pin_strip::PinStripState {
+        &mut self.pin_strip
     }
 
     /// The ids the authority will mint next.
@@ -612,7 +677,9 @@ impl SessionHost {
             .tab
             .and_then(|t| model.tab(t).map(|(_, t)| t))
             .or_else(|| model.active_tab());
-        tab.map(|t| t.tree.pane_ids()).unwrap_or_default()
+        let mut shown = tab.map(|t| t.tree.pane_ids()).unwrap_or_default();
+        shown.extend(model.pins.iter().map(|pin| pin.pane));
+        shown
     }
 
     /// This view's focused pane of `tab`.

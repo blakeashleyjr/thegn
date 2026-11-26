@@ -231,6 +231,17 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         time_driven: false,
         user_level: false,
     },
+    TopicSpec {
+        kind: "config",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_millis(250),
+            max_wait: Duration::from_secs(2),
+        },
+        feed: None,
+        time_driven: false,
+        user_level: false,
+    },
     // A scrape pass per build, on the configured interval while subscribed
     // (`TopicBuilder::next_refresh`). Targets are workspace services, so the
     // body is not user-level data.
@@ -1956,6 +1967,9 @@ impl TopicBuilder for ServiceBuilder {
                             wt.id = worktree_id(&wt.path);
                         }
                         svc.views.inner.set_registered(&worktrees);
+                        // The config projection is scoped to registered
+                        // worktrees; refresh it when that context set changes.
+                        svc.views.poke(&TopicId::Config);
                         fitted(WorktreesView {
                             worktrees,
                             truncated: false,
@@ -1974,6 +1988,27 @@ impl TopicBuilder for ServiceBuilder {
                         features: features(),
                         truncated: false,
                     })
+                }
+                TopicId::Config => {
+                    super::view_config::ensure_watching(&svc);
+                    let config = super::view_config::current(&svc);
+                    let worktrees = svc
+                        .with_db(thegn_core::store::WorkspaceStore::worktrees)
+                        .await
+                        .unwrap_or_default();
+                    let contexts: Vec<_> = worktrees
+                        .iter()
+                        .filter(|row| !row.repo_root.is_empty())
+                        .map(|row| {
+                            let root = std::path::PathBuf::from(&row.repo_root);
+                            (
+                                worktree_id(&row.worktree),
+                                root.clone(),
+                                thegn_core::config::workspace_slug(&root),
+                            )
+                        })
+                        .collect();
+                    fitted(super::view_config::keybind_projection(&config, &contexts))
                 }
                 TopicId::Weather => {
                     super::view_config::ensure_watching(&svc);
@@ -2024,7 +2059,7 @@ impl TopicBuilder for ServiceBuilder {
             TopicId::Usage => {
                 super::view_usage::next_refresh(&super::view_config::current(&svc).usage)
             }
-            TopicId::Notifications => None,
+            TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.

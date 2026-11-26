@@ -537,8 +537,21 @@ pub fn diff_side_by_side_open(r: &mut Rig) {
 /// staged set under the editor, the first file's hunks read under a
 /// fingerprint, the keyboard on the diff.
 fn diff_indexed(r: &mut Rig, against: thegn_proto::control_dto::GitDiffAgainst) {
-    panel_staged(r);
+    // A discard from the diff is limited to a file the panel lists as
+    // unstaged-only, at the content id the diff list carries: list the scene's
+    // first file that way.
+    let worktree = r.app.panel_worktree().expect("a selected worktree");
+    let mut data = super::panel_ready();
+    if let Ok(rows) = &mut data.git {
+        rows.push(thegn_gui::net::GitFile {
+            code: " M".into(),
+            path: "src/main.rs".into(),
+            blob: "blob-src/main.rs".into(),
+        });
+    }
+    r.update(UiEvent::Net(NetEvent::panel(worktree, data)));
     r.app.daemon_features.git_index_v1 = true;
+    r.app.daemon_features.git_discard_v1 = true;
     diff_open(r);
     if let Some(thegn_gui::surfaces::Overlay::Diff(state)) = r.app.surfaces.overlay.as_mut() {
         state.against = against;
@@ -1121,6 +1134,7 @@ pub fn panel_discard_confirm(r: &mut Rig) {
     super::scenes::one_pane(r);
     calm(r);
     r.app.daemon_features.git_index_v1 = true;
+    r.app.daemon_features.git_discard_v1 = true;
     r.act(UiAction::FocusPanel);
     // The sync buttons, "Unstage all", then the four files: the last is untracked.
     for _ in 0..8 {

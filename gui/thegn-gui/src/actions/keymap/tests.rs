@@ -49,6 +49,11 @@ fn reserved_chords_reach_the_app_from_an_interactive_pane() {
             "{key:?} {mods:?} -> {want:?}"
         );
     }
+    assert_eq!(
+        once(I, Key::Char('r'), Mods::CTRL | Mods::ALT),
+        act(UiAction::ToggleRecorder),
+        "Ctrl+Alt+R toggles the native GUI recorder"
+    );
 }
 
 #[test]
@@ -82,7 +87,11 @@ fn the_same_keys_are_app_chords_wherever_no_program_is_typing() {
     for ctx in [Ctx::Chrome, Ctx::PaneObserver] {
         for (key, mods, want) in [
             (Key::Char('b'), Mods::ALT, UiAction::ToggleSidebar),
-            (Key::Char('b'), Mods::CTRL | Mods::ALT, UiAction::OpenPipelineBoard),
+            (
+                Key::Char('b'),
+                Mods::CTRL | Mods::ALT,
+                UiAction::OpenPipelineBoard,
+            ),
             (Key::Char('w'), Mods::ALT, UiAction::ClosePane),
             (Key::Char('1'), Mods::ALT, UiAction::SwitchTab(0)),
             (Key::Left, Mods::ALT, UiAction::FocusPane(Move::Left)),
@@ -348,6 +357,7 @@ fn a_complete_binding_beats_a_longer_one_it_prefixes() {
             Binding {
                 seq: vec![Step::Chord(Chord::ch(Mods::CTRL, 'x'))],
                 when: Ctxs::GLOBAL,
+                mode: None,
                 yields: false,
                 action: UiAction::Quit,
                 source: Source::User,
@@ -358,6 +368,7 @@ fn a_complete_binding_beats_a_longer_one_it_prefixes() {
                     Step::Chord(Chord::ch(Mods::NONE, 'c')),
                 ],
                 when: Ctxs::GLOBAL,
+                mode: None,
                 yields: false,
                 action: UiAction::Refresh,
                 source: Source::User,
@@ -385,6 +396,7 @@ fn bind(seq: &str, when: Ctxs, action: UiAction) -> Binding {
     Binding {
         seq: parse(seq).unwrap(),
         when,
+        mode: None,
         yields: false,
         action,
         source: Source::User,
@@ -463,6 +475,23 @@ fn a_user_binding_is_reserved_and_claims_its_trigger_from_a_default() {
     assert_eq!(
         once_with(&km, Ctx::PaneInteractive, Key::Char('b'), Mods::ALT),
         act(UiAction::Refresh)
+    );
+}
+
+#[test]
+fn shared_setup_wizard_id_resolves_a_user_binding() {
+    let mut km = Keymap::new();
+    let report = km.apply_overrides(&[("setup-wizard", "Alt Shift z")]);
+
+    assert!(report.errors.is_empty(), "{:#?}", report.errors);
+    assert_eq!(
+        once_with(
+            &km,
+            Ctx::PaneInteractive,
+            Key::Char('z'),
+            Mods::ALT | Mods::SHIFT
+        ),
+        act(UiAction::SetupWizard)
     );
 }
 
@@ -560,5 +589,41 @@ fn the_leader_can_be_rebound_and_sequences_follow() {
     assert!(
         km.labels_for(&UiAction::ToggleSidebar)
             .contains(&"Ctrl+Alt+A B".to_string())
+    );
+}
+
+#[test]
+fn a_mode_override_applied_after_a_daemon_layer_survives_it() {
+    // The order `App::refresh_keymap_from_config` rebuilds in: shipped
+    // defaults, local flat overrides, the daemon's layers (which replace an
+    // action in every mode), then the local mode-scoped overrides.
+    let now = Instant::now();
+    let mut km = Keymap::new();
+    let report = km.apply_preferred_overrides(&[("toggle-sidebar", "Ctrl Alt F9")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let report = km.apply_mode_overrides(
+        crate::actions::InputMode::VimNormal,
+        &[("mode-vim-insert", "none")],
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    let feed = |km: &Keymap, key, mods| {
+        km.feed_in_mode(
+            &mut SeqState::default(),
+            key,
+            mods,
+            q(Ctx::PaneInteractive),
+            crate::actions::InputMode::VimNormal,
+            now,
+        )
+    };
+    assert_eq!(
+        feed(&km, Key::Char('i'), Mods::NONE),
+        Feed::Pass,
+        "the unbound mode selector reaches the program"
+    );
+    assert_eq!(
+        feed(&km, Key::F(9), Mods::CTRL | Mods::ALT),
+        act(UiAction::ToggleSidebar),
+        "the daemon layer still dispatches in the mode"
     );
 }

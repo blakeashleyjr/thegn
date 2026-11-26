@@ -199,7 +199,8 @@ impl Zone for SurfaceBox {
                     .put(&format!("{:?}", a.shares_snapshot()))
                     .put(&(a.wall_now_ms() / 60_000));
             }
-            Overlay::Help(_) | Overlay::Keymap(_) | Overlay::ThemeBuilder(_) => {}
+            Overlay::Help(_) | Overlay::Keymap(_) | Overlay::ThemeBuilder(_) | Overlay::SetupWizard(_) => {}
+            Overlay::Help(_) | Overlay::Keymap(_) | Overlay::ThemeBuilder(_) | Overlay::Media(_) => {}
         }
         ix_hash(h, cx, owns);
     }
@@ -221,6 +222,7 @@ impl Zone for SurfaceBox {
                     now_ms: a.wall_now_ms(),
                     staged: a.staged_for(&s.worktree),
                     git_index_v1: a.daemon_features.git_index_v1,
+                    git_discard_v1: a.daemon_features.git_discard_v1,
                 };
                 super::diff::paint(p, &g, s, &ctx)
             }
@@ -298,6 +300,8 @@ impl Zone for SurfaceBox {
             Overlay::Pipeline(st) => super::pipeline::paint(p, &g, a, st),
             Overlay::Shares(st) => super::shares::paint(p, &g, a, st),
             Overlay::ThemeBuilder(b) => super::theme_builder::paint(p, &g, b, a),
+            Overlay::SetupWizard(s) => setup_box(p, &g, s),
+            Overlay::Media(s) => super::media::paint(p, &g, s),
         }
     }
 }
@@ -374,6 +378,79 @@ pub(super) fn frame(p: &mut Painter<'_>, g: &Geom, title: &str, crumb: Option<&s
         (g.footer.w - 2.0 * pad).max(0.0),
         roles.text_3,
     );
+}
+
+fn setup_box(p: &mut Painter<'_>, g: &Geom, state: &crate::surfaces::setup::SetupState) {
+    let step = state.step();
+    let index = state.current + 1;
+    frame(
+        p,
+        g,
+        "Setup wizard",
+        Some(&format!("step {index} of 8")),
+        "Enter activates the focused control · S skips this step · Esc cancels and keeps your place",
+    );
+    let roles = p.roles();
+    let pad = p.sp(space::LG);
+    let title = p.bold(Type::Title);
+    let body = p.style(Type::Body);
+    let label = p.style(Type::Label);
+    let x = g.body.x;
+    let w = g.body.w;
+    let mut y = g.body.y + pad;
+    let line = p.line(Type::Title);
+    p.text_fit(step.title(), &title, x, y, line, w, roles.text);
+    y += line + p.sp(space::MD);
+    let h = p.px(size::CONTROL_H);
+    let gap = p.sp(space::SM);
+    let bottom = g.body.y + g.body.h - h;
+    let appearance = step == crate::surfaces::setup::Step::Appearance;
+    let content_bottom = bottom - if appearance { h + gap } else { 0.0 };
+    let progress_h = p.line(Type::Label);
+    let body_bottom = content_bottom - progress_h - p.sp(space::LG);
+    for text in p.wrap(step.body(), &body, w, 8) {
+        if y + p.line(Type::Body) > body_bottom {
+            break;
+        }
+        p.text_fit(&text, &body, x, y, p.line(Type::Body), w, roles.text_2);
+        y += p.line(Type::Body) + p.sp(space::SM);
+    }
+    let progress = format!("Step {} of 8; checkpoint is kept if you cancel.", state.current + 1);
+    let progress_y = (body_bottom + p.sp(space::SM)).max(y);
+    if progress_y + progress_h <= content_bottom {
+        p.text_fit(&progress, &label, x, progress_y, progress_h, w, roles.text_3);
+    }
+
+    let next_label = if step == crate::surfaces::setup::Step::Tour { "Finish" } else { "Continue" };
+    let buttons = [("Back", 10), (next_label, 11), ("Cancel", 12)];
+    let button_w = ((w - 2.0 * gap) / buttons.len() as f32).max(0.0);
+    for (i, (text, code)) in buttons.into_iter().enumerate() {
+        let r = Rect::new(x + i as f32 * (button_w + gap), bottom, button_w, h);
+        let id = p.id(&("setup-button", code));
+        let control = Control::new(id, r, Hit::Surface(SurfaceHit::Action(code)));
+        let control = if code == 10 && state.current == 0 {
+            Control {
+                sense: Sense { enabled: false, focusable: false },
+                ..control
+            }
+        } else {
+            control
+        };
+        p.button(
+            control,
+            text,
+            if code == 11 { ButtonKind::Filled } else { ButtonKind::Outline },
+        );
+    }
+    if appearance {
+        let r = Rect::new(x, bottom - h - gap, w, h);
+        let id = p.id("setup-appearance");
+        p.button(
+            Control::new(id, r, Hit::Surface(SurfaceHit::Action(13))),
+            "Open appearance settings",
+            ButtonKind::Outline,
+        );
+    }
 }
 
 /// The search or filter field.

@@ -266,8 +266,39 @@ pub fn resolve(f: &KeyFact, ms: ModState, p: KeyPolicy) -> KeyInput {
         .text
         .as_deref()
         .filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
-    let option_types = ms.alt && p.host == Host::Mac && !p.option_as_meta;
-    let layer = !ms.sup && (ms.altgr || (ms.ctrl && ms.alt) || option_types);
+    // winit exposes printable Ctrl+Alt browser key values as text. On macOS,
+    // it also derives `KeyEvent.text` from the logical key, so Ctrl+Option
+    // letters carry text even though the user pressed a shortcut. Recognize
+    // selectors from the physical key when possible and discard that
+    // synthesized text. A real AltGr key still owns its layout layer.
+    let selector_key = f.physical.or_else(|| match f.key {
+        Some(TKey::Char(c)) => Some(c),
+        _ => None,
+    });
+    let mode_selector = (cfg!(target_arch = "wasm32") || p.host == Host::Mac)
+        && ms.ctrl
+        && ms.alt
+        && !ms.altgr
+        && matches!(selector_key, Some('n' | 'v' | 'e'));
+    // Ctrl+Alt is a shortcut chord unless the platform identified a real
+    // AltGr layer. Do not turn configured selectors such as Ctrl+Alt+J into
+    // layout text merely because the browser supplied a printable glyph.
+    let ctrl_alt_chord =
+        ms.ctrl && ms.alt && !ms.altgr && (p.host == Host::Mac || cfg!(target_arch = "wasm32"));
+    // The selector chord takes precedence over synthesized Option text. A
+    // plain Option press still owns its layout layer, and real AltGr remains
+    // a text layer even when its physical key is N, V, or E.
+    let option_as_text = ms.alt && !ms.ctrl && p.host == Host::Mac && !p.option_as_meta;
+    // A dead Option key has no text yet. Do not turn its physical key into an
+    // Alt chord: the next key (or an IME commit) will carry the composition.
+    if option_as_text && f.key.is_none() && printable.is_none() {
+        return KeyInput {
+            key: None,
+            text: None,
+            mods: Mods::NONE,
+        };
+    }
+    let layer = !ms.sup && (ms.altgr || (ms.ctrl && ms.alt && !ctrl_alt_chord));
     if let (true, Some(t)) = (layer, printable) {
         let mut cs = t.chars();
         let key = match (cs.next(), cs.next()) {
@@ -295,6 +326,17 @@ pub fn resolve(f: &KeyFact, ms: ModState, p: KeyPolicy) -> KeyInput {
         mods |= Mods::SUPER;
     }
     let mut key = f.key;
+    // macOS can report Ctrl+Option selectors as dead keys on some layouts.
+    // The physical key is still the selector even when winit has no logical
+    // key or committed text for that press.
+    if ctrl_alt_chord && let Some(c) = f.physical {
+        key = Some(TKey::Char(c));
+    } else if mode_selector && let Some(c) = selector_key {
+        key = Some(TKey::Char(c));
+    }
+    if option_as_text && let Some(c) = f.physical {
+        key = Some(TKey::Char(c));
+    }
     // Ctrl chords are about the key, not the glyph (Ctrl+С on a Russian layout
     // is Ctrl+C); Option-as-Meta wants the base letter, not `∫`.
     let base = mods.contains(Mods::CTRL)
@@ -310,11 +352,14 @@ pub fn resolve(f: &KeyFact, ms: ModState, p: KeyPolicy) -> KeyInput {
     // attach no text to it, while every text field types from `text`. Space is
     // the one printable key whose text is knowable from the key alone, so it is
     // supplied here, once, for an unmodified press: no consumer has to know.
-    let text = f.text.clone().or_else(|| {
-        let chord =
-            mods.contains(Mods::CTRL) || mods.contains(Mods::ALT) || mods.contains(Mods::SUPER);
-        (key == Some(TKey::Char(' ')) && !chord).then(|| " ".to_string())
-    });
+    let text = (!mode_selector && !ctrl_alt_chord)
+        .then(|| f.text.clone())
+        .flatten()
+        .or_else(|| {
+            let chord =
+                mods.contains(Mods::CTRL) || mods.contains(Mods::ALT) || mods.contains(Mods::SUPER);
+            (key == Some(TKey::Char(' ')) && !chord).then(|| " ".to_string())
+        });
     KeyInput { key, text, mods }
 }
 
@@ -463,22 +508,30 @@ impl ChordGate {
 
 /// Feed a winit key event through `gate`.
 pub fn gate_key(gate: &mut ChordGate, ev: &KeyEvent) -> Option<KeyInput> {
-    let pressed = ev.state == ElementState::Pressed;
-    let text = ev
-        .text
-        .as_ref()
-        .map(|t| t.to_string())
-        .filter(|t| !t.is_empty());
     let physical = match ev.physical_key {
-        PhysicalKey::Code(c) => physical_char(c),
+        PhysicalKey::Code(c) => Some(c),
         PhysicalKey::Unidentified(_) => None,
     };
-    let fact = KeyFact {
-        key: translate(&ev.logical_key, ev.location),
-        text,
-        physical,
-    };
-    gate.on_key(fact, modifier_key(&ev.logical_key, ev.location), pressed)
+    let fact = key_fact(&ev.logical_key, ev.location, ev.text.as_deref(), physical);
+    gate.on_key(
+        fact,
+        modifier_key(&ev.logical_key, ev.location),
+        ev.state == ElementState::Pressed,
+    )
+}
+
+/// Normalize the parts of a winit key event used by the chord gate.
+fn key_fact(
+    logical: &Key,
+    location: KeyLocation,
+    text: Option<&str>,
+    physical: Option<KeyCode>,
+) -> KeyFact {
+    KeyFact {
+        key: translate(logical, location),
+        text: text.filter(|t| !t.is_empty()).map(str::to_string),
+        physical: physical.and_then(physical_char),
+    }
 }
 
 /// winit IME event → the app event, if it carries one. Composition is

@@ -37,6 +37,7 @@ use crate::ui::zone::{BuildCx, Engine, PaneDrawn};
 
 mod accessory;
 mod bindings;
+mod calendar;
 mod center;
 mod checks;
 mod dialog;
@@ -45,21 +46,22 @@ mod empty;
 mod handles;
 pub(crate) mod masthead;
 mod monitor;
+mod media;
 mod palette;
 mod panel;
-mod calendar;
+mod pins;
 mod pipeline;
 mod pr;
 mod queues;
 mod readout;
 mod search;
 mod search_global;
-mod sidebar;
 mod shares;
+mod sidebar;
 mod statusbar;
 mod surface;
-mod theme_builder;
 mod tabs;
+mod theme_builder;
 mod toasts;
 mod tooltip;
 mod tui_banner;
@@ -86,6 +88,8 @@ pub mod ids {
     pub const CENTER: ListId = ListId::Zone(14);
     /// Focus ring over the panes.
     pub const CENTER_TOP: ListId = ListId::Zone(15);
+    /// Client-local pin strip.
+    pub const PIN_STRIP: ListId = ListId::Zone(63);
     /// Right panel.
     pub const PANEL: ListId = ListId::Zone(16);
     /// Status bar.
@@ -131,7 +135,7 @@ pub mod ids {
     /// they exist only while one is open.
     pub const SIDEBAR_OVERLAYS: [ListId; 3] = [DIALOG_SCRIM, DIALOG, MENU];
     /// Every chrome zone.
-    pub const ALL: [ListId; 14] = [
+    pub const ALL: [ListId; 15] = [
         MASTHEAD,
         SIDEBAR,
         SIDEBAR_ROWS,
@@ -139,6 +143,7 @@ pub mod ids {
         TABBAR,
         CENTER,
         CENTER_TOP,
+        PIN_STRIP,
         PANEL,
         STATUS,
         HANDLES,
@@ -283,6 +288,7 @@ struct Zones {
     tabbar: tabs::TabBar,
     center: center::Center,
     center_top: center::CenterTop,
+    pin_strip: pins::PinStrip,
     pane_overlay: search::PaneOverlay,
     panel: panel::Panel,
     status: statusbar::StatusBar,
@@ -386,6 +392,145 @@ impl View {
         self.engine.trace(list)
     }
 
+    /// Enable paint-input capture for the next successful frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_recording_capture(&mut self, on: bool) {
+        self.engine.set_trace(on);
+    }
+
+    /// A bounded text projection of the pane snapshots and paint inputs used
+    /// to build the current scene. Called only after a successful present.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recording_frame(
+        &self,
+        app: &App,
+        scene: &Scene,
+        width: usize,
+        height: usize,
+    ) -> String {
+        let mut canvas = vec![vec![" ".to_string(); width]; height];
+        let layout = app.layout();
+        for geom in layout.panes.iter().chain(&layout.pin_panes) {
+            let Some(pane) = app.panes.get(&geom.id) else {
+                continue;
+            };
+            let (cell_w, cell_h) = pane.drawn_cell.get().unwrap_or(app.cell);
+            let (cell_w, cell_h) = (cell_w.max(1.0), cell_h.max(1.0));
+            let glide = (pane.scroll_frac * cell_h).round();
+            if let Some(view) = self.panes.get(&geom.id) {
+                let pane_list = scene.list(pane_list(geom.id));
+                let clip = pane_list.and_then(|list| list.clip).unwrap_or(geom.content);
+                let translate = pane_list.map_or([0.0, 0.0], |list| list.translate);
+                for (dy, cells) in view.grid.recording_rows().into_iter().enumerate() {
+                    let y_px = geom.content.y + glide + dy as f32 * cell_h + translate[1];
+                    if y_px >= clip.y + clip.h {
+                        break;
+                    }
+                    if y_px < clip.y || y_px + cell_h > clip.y + clip.h {
+                        continue;
+                    }
+                    let row_index = (y_px / app.cell.1.max(1.0)).floor().max(0.0) as usize;
+                    let Some(row) = canvas.get_mut(row_index) else {
+                        continue;
+                    };
+                    let mut source_x = 0usize;
+                    for glyph in cells {
+                        if glyph.is_empty() {
+                            // A wide glyph already occupies its continuation
+                            // cell in terminal playback.
+                            continue;
+                        }
+                        let glyph_width =
+                            unicode_width::UnicodeWidthStr::width(glyph.as_str()).max(1);
+                        let x_px = geom.content.x + source_x as f32 * cell_w + translate[0];
+                        let right_px = x_px + glyph_width as f32 * cell_w;
+                        source_x += glyph_width;
+                        if x_px >= clip.x + clip.w {
+                            break;
+                        }
+                        if x_px < clip.x || right_px > clip.x + clip.w {
+                            continue;
+                        }
+                        let Some((col, end_col)) =
+                            recording_glyph_span(x_px, app.cell.0.max(1.0), glyph_width, row.len())
+                        else {
+                            continue;
+                        };
+                        if end_col > row.len() || end_col <= col {
+                            continue;
+                        }
+                        clear_recording_span(row, col, end_col);
+                        row[col] = glyph;
+                        for slot in row.iter_mut().skip(col + 1).take(end_col - col - 1) {
+                            *slot = String::new();
+                        }
+                    }
+                }
+            }
+        }
+
+        // The retained scene's text runs are the strings actually painted by
+        // chrome and overlays. Apply each list's current clip and stacking
+        // order so hidden text beneath a modal does not leak into the cast.
+        let mut painted = self.engine.traces().collect::<Vec<_>>();
+        painted.sort_by_key(|(id, _)| scene.list(*id).map_or(i32::MIN, |list| list.z));
+        let cell_w = app.cell.0.max(1.0);
+        let cell_h = app.cell.1.max(1.0);
+        for (id, runs) in painted {
+            let Some(list) = scene.list(id) else { continue };
+            if list.opacity <= 0.0 {
+                continue;
+            }
+            let overlay_box = match id {
+                ListId::Zone(ids::SURFACE_ZONE) => app.surface_geom().map(|g| g.panel),
+                ListId::Zone(ids::PALETTE_ZONE) => app.palette_geom().map(|g| g.panel),
+                ListId::Zone(ids::DIALOG_ZONE) => app
+                    .dialog
+                    .as_ref()
+                    .map(|d| d.geom(layout.window, app.scale).panel),
+                ListId::Zone(ids::MENU_ZONE) => app
+                    .menu
+                    .as_ref()
+                    .map(|m| m.geom(layout.window, app.scale).panel),
+                _ => None,
+            };
+            if let Some(rect) = overlay_box {
+                let rect = rect.translated(list.translate[0], list.translate[1]);
+                let rect = list.clip.map_or(rect, |clip| intersect(rect, clip));
+                clear_recording_rect(&mut canvas, rect, cell_w, cell_h);
+            }
+            for run in runs {
+                let x_px = run.x + list.translate[0];
+                let y_px = run.y + (run.band_h / 2.0) + list.translate[1];
+                let row = (y_px / cell_h).floor().max(0.0) as usize;
+                // TextRun::text is the fitted string actually shaped by the
+                // painter; applying terminal-cell metrics here would fit it a
+                // second time using a different font.
+                let text = run.text.clone();
+                let (col, text) = if let Some(clip) = list.clip {
+                    if y_px < clip.y
+                        || x_px >= clip.x + clip.w
+                        || y_px >= clip.y + clip.h
+                    {
+                        continue;
+                    }
+                    let Some(projected) = clip_recording_run(&text, x_px, clip, cell_w) else {
+                        continue;
+                    };
+                    projected
+                } else {
+                    ((x_px / cell_w).floor().max(0.0) as usize, text)
+                };
+                put_recording_text(&mut canvas, row, col, &text);
+            }
+        }
+        canvas
+            .into_iter()
+            .map(|line| line.into_iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
     /// The hit map the zones were painted into.
     pub fn hit_map(&self) -> SharedHitMap {
         self.engine.hits.clone()
@@ -449,7 +594,7 @@ impl View {
         let m = self
             .engine
             .cache
-            .metrics(text, &TextStyle::new(thegn_gfx::FontFamily::Mono, px));
+            .metrics(text, &TextStyle::new(thegn_gfx::FontFamily::TerminalMono, px));
         (
             m.cell_advance.round().max(1.0),
             m.line_height.round().max(1.0),
@@ -502,7 +647,11 @@ impl View {
     }
 
     fn interaction(app: &App) -> Interaction {
-        let focus = if app.palette.is_some() || app.overlay().is_some() {
+        let focus = if app.palette.is_some() {
+            Hit::None
+        } else if let Some(crate::surfaces::Overlay::SetupWizard(state)) = app.overlay() {
+            Hit::Surface(crate::surfaces::SurfaceHit::Action(state.focused_action()))
+        } else if app.overlay().is_some() {
             Hit::None
         } else if let Some(h) = app.overlay_focus() {
             h
@@ -581,6 +730,7 @@ impl View {
             e.run(&mut z.tabbar, &cx, text, atlas, scene);
             e.run(&mut z.center, &cx, text, atlas, scene);
             e.run(&mut z.center_top, &cx, text, atlas, scene);
+            e.run(&mut z.pin_strip, &cx, text, atlas, scene);
             e.run(&mut z.pane_overlay, &cx, text, atlas, scene);
             e.run(&mut z.panel, &cx, text, atlas, scene);
         }
@@ -680,7 +830,7 @@ impl View {
         // Panes first (their fitted font sizes feed the chrome): drop lists
         // for panes no longer shown (they rebuild whole when shown again), and
         // views for panes that are gone.
-        let now: Vec<PaneId> = l.panes.iter().map(|p| p.id).collect();
+        let now: Vec<PaneId> = l.panes.iter().chain(&l.pin_panes).map(|p| p.id).collect();
         for id in std::mem::take(&mut self.visible) {
             if !now.contains(&id) {
                 scene.remove(pane_list(id));
@@ -692,7 +842,7 @@ impl View {
             }
         }
         self.panes.retain(|id, _| app.panes.contains_key(id));
-        for g in &l.panes {
+        for g in l.panes.iter().chain(&l.pin_panes) {
             self.update_pane(app, g, text, atlas, scene);
         }
         self.visible = now;
@@ -717,7 +867,7 @@ impl View {
         self.link(app);
         let l = app.layout();
         for id in panes {
-            if let Some(g) = l.panes.iter().find(|p| p.id == *id) {
+            if let Some(g) = l.panes.iter().chain(&l.pin_panes).find(|p| p.id == *id) {
                 self.update_pane(app, g, text, atlas, scene);
             }
         }
@@ -821,6 +971,117 @@ impl View {
         list.clip = Some(intersect(grid, g.content));
         self.stats.pane_updates += 1;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn put_recording_text(canvas: &mut [Vec<String>], y: usize, x: usize, text: &str) {
+    let Some(row) = canvas.get_mut(y) else { return };
+    let mut col = x;
+    let mut last_base: Option<usize> = None;
+    for ch in text.chars() {
+        if ch.is_control() {
+            if col < row.len() {
+                row[col] = " ".into();
+            }
+            col = col.saturating_add(1);
+            last_base = None;
+            continue;
+        }
+        let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cells == 0 {
+            if let Some(base) = last_base.filter(|base| *base < row.len()) {
+                row[base].push(ch);
+            }
+            continue;
+        }
+        if col >= row.len() || col.saturating_add(cells) > row.len() {
+            break;
+        }
+        clear_recording_span(row, col, col + cells);
+        row[col] = ch.to_string();
+        last_base = Some(col);
+        for slot in row.iter_mut().skip(col + 1).take(cells - 1) {
+            *slot = String::new();
+        }
+        col += cells;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_recording_span(row: &mut [String], start: usize, end: usize) {
+    let start = start.min(row.len());
+    let end = end.min(row.len());
+    if start >= end {
+        return;
+    }
+    // Remove a previous glyph if this cell is its continuation.
+    if start > 0 && row[start].is_empty() {
+        let mut base = start - 1;
+        while base > 0 && row[base].is_empty() {
+            base -= 1;
+        }
+        row[base] = " ".into();
+    }
+    let mut end = end;
+    while end < row.len() && row[end].is_empty() {
+        end += 1;
+    }
+    for cell in row.iter_mut().take(end).skip(start) {
+        *cell = " ".into();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_recording_rect(canvas: &mut [Vec<String>], rect: Rect, cell_w: f32, cell_h: f32) {
+    if rect.is_empty() {
+        return;
+    }
+    let left = (rect.x / cell_w).floor().max(0.0) as usize;
+    let top = (rect.y / cell_h).floor().max(0.0) as usize;
+    let right = ((rect.x + rect.w) / cell_w).ceil().max(0.0) as usize;
+    let bottom = ((rect.y + rect.h) / cell_h).ceil().max(0.0) as usize;
+    for row in canvas.iter_mut().skip(top).take(bottom.saturating_sub(top)) {
+        clear_recording_span(row, left, right);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clip_recording_run(
+    text: &str,
+    x: f32,
+    clip: Rect,
+    cell_w: f32,
+) -> Option<(usize, String)> {
+    let mut px = x;
+    let mut start = None;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = cell_w
+            * unicode_width::UnicodeWidthChar::width(ch)
+                .unwrap_or(1)
+                .max(1) as f32;
+        if px >= clip.x + clip.w {
+            break;
+        }
+        if px >= clip.x && px + width <= clip.x + clip.w {
+            start.get_or_insert_with(|| (px / cell_w).floor().max(0.0) as usize);
+            out.push(ch);
+        }
+        px += width;
+    }
+    start.map(|col| (col, out))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn recording_glyph_span(
+    x_px: f32,
+    output_cell_w: f32,
+    glyph_width: usize,
+    row_width: usize,
+) -> Option<(usize, usize)> {
+    let col = (x_px / output_cell_w).floor().max(0.0) as usize;
+    let end = col.checked_add(glyph_width)?;
+    (end <= row_width).then_some((col, end))
 }
 
 /// Paint the pane's selection and search matches as highlight layers. The

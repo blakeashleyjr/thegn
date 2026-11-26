@@ -85,10 +85,17 @@ fn answer_reads(a: &mut App, mut fx: Vec<Effect>, diff_id: &str) {
 fn unstaged_app() -> App {
     let mut a = app();
     let wt = a.panel_worktree().expect("demo selection");
-    a.update(UiEvent::Net(NetEvent::panel(
-        wt,
-        demo::panel_for("/home/demo/code/thegn/merry-stream"),
-    )));
+    let mut data = demo::panel_for("/home/demo/code/thegn/merry-stream");
+    // A discard from the diff is limited to a file the panel lists as
+    // unstaged-only (` M`), at the content id the diff list carries.
+    if let Ok(rows) = &mut data.git {
+        rows.push(crate::net::GitFile {
+            code: " M".into(),
+            path: "a.rs".into(),
+            blob: "blob-a.rs".into(),
+        });
+    }
+    a.update(UiEvent::Net(NetEvent::panel(wt, data)));
     let fx = act(&mut a, UiAction::ShowDiff);
     answer_reads(&mut a, fx, ID1);
     feed(&mut a, &chord(Key::Char('g'), Mods::CTRL));
@@ -588,7 +595,7 @@ fn the_panel_stages_unstages_and_discards_the_focused_file_by_key() {
     let mut a = panel_app();
     focus_file(&mut a, 0);
     feed(&mut a, &letter('d'));
-    assert!(a.dialog.is_none() && said(&a, "no worktree changes"));
+    assert!(a.dialog.is_none() && said(&a, "rollback is limited"));
     // Discard on a changed file asks first, with the blob the panel listed.
     let mut a = panel_app();
     focus_file(&mut a, 1);
@@ -626,6 +633,22 @@ fn the_panel_stages_unstages_and_discards_the_focused_file_by_key() {
     act(&mut a, UiAction::FocusPanel);
     let fx = feed(&mut a, &letter('s'));
     assert!(nets(&fx).is_empty() && said(&a, "changed file"));
+}
+
+#[test]
+fn rollback_opens_the_unstaged_diff_for_single_file_review() {
+    let mut a = panel_app();
+    let fx = act(&mut a, UiAction::Rollback);
+    assert!(matches!(
+        only_net(&fx),
+        Some(NetCmd::GitDiffListAgainst { against: GitDiffAgainst::Index, .. })
+    ));
+    assert!(matches!(
+        a.surfaces.overlay,
+        Some(crate::surfaces::Overlay::Diff(ref state))
+            if state.against == GitDiffAgainst::Index
+    ));
+    assert!(a.dialog.is_none(), "rollback opens a review surface, not a batch confirm");
 }
 
 #[test]

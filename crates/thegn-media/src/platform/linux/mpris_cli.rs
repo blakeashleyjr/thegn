@@ -25,11 +25,18 @@ const FORMAT: &str = "{{markup_escape(playerName)}}\u{1f}{{markup_escape(status)
 
 pub struct MprisCli {
     priority: Vec<String>,
+    /// Pin follow-up controls to the player that produced the last snapshot.
+    /// Without this, playerctl reapplies its priority filter on every command
+    /// and can send state-derived writes to a newly active player.
+    snapshot_player: std::sync::Mutex<Option<String>>,
 }
 
 impl MprisCli {
     pub fn new(priority: Vec<String>) -> Self {
-        Self { priority }
+        Self {
+            priority,
+            snapshot_player: std::sync::Mutex::new(None),
+        }
     }
 
     /// Is the `playerctl` binary on `PATH`? One-shot probe, async and bounded so
@@ -42,6 +49,14 @@ impl MprisCli {
 
     /// `--player=a,b,c` priority list, when configured.
     fn player_arg(&self) -> Option<String> {
+        if let Some(player) = self
+            .snapshot_player
+            .lock()
+            .ok()
+            .and_then(|player| player.clone())
+        {
+            return Some(format!("--player={player}"));
+        }
         if self.priority.is_empty() {
             None
         } else {
@@ -96,7 +111,11 @@ impl MediaBackend for MprisCli {
                 Err(MediaError::NoPlayer) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            Ok(Some(parse_line(&line)?))
+            let state = parse_line(&line)?;
+            if let Ok(mut player) = self.snapshot_player.lock() {
+                *player = Some(state.player.clone());
+            }
+            Ok(Some(state))
         })
     }
 

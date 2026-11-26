@@ -39,6 +39,7 @@ pub mod keymap_view;
 pub mod keys;
 pub mod launch;
 pub mod markdown;
+pub mod media;
 pub mod monitor;
 pub mod pipeline;
 pub mod pr;
@@ -48,6 +49,7 @@ pub mod readout;
 pub mod settings;
 pub mod search;
 pub mod search_rules;
+pub mod setup;
 pub mod stale;
 pub mod toast;
 pub mod usage;
@@ -165,6 +167,10 @@ pub enum Overlay {
     Launch(Box<launch::LaunchState>),
     /// The theme builder: a draft theme edited role by role.
     ThemeBuilder(Box<theme_builder::Builder>),
+    /// Guided first-run setup. Progress is kept when the overlay is cancelled.
+    SetupWizard(setup::SetupState),
+    /// The seat-local native now-playing panel.
+    Media(media::MediaPanelState),
 }
 
 impl Overlay {
@@ -188,6 +194,8 @@ impl Overlay {
             Self::Search(_) => geom::Kind::Search,
             Self::Launch(_) => geom::Kind::Launch,
             Self::ThemeBuilder(_) => geom::Kind::ThemeBuilder,
+            Self::SetupWizard(_) => geom::Kind::SetupWizard,
+            Self::Media(_) => geom::Kind::Media,
         }
     }
 
@@ -219,6 +227,10 @@ impl Overlay {
             Self::Search(s) => s.hash_into(h),
             Self::Launch(s) => s.hash_into(h),
             Self::ThemeBuilder(s) => s.hash_into(h),
+            Self::SetupWizard(s) => s.hash_into(h),
+            Self::Media(s) => {
+                h.put(&s.loading).put(&s.error).put(&format!("{:?}", s.snapshot));
+            }
         }
     }
 }
@@ -240,6 +252,10 @@ pub struct WidgetBodies {
 pub struct Surfaces {
     /// The open overlay.
     pub overlay: Option<Overlay>,
+    /// The last setup wizard state, retained across cancel and reopen.
+    pub setup_state: setup::SetupState,
+    /// Return to the setup wizard after closing appearance settings.
+    pub setup_return: bool,
     /// The toast stack.
     pub toasts: toast::Toasts,
     /// The inbox.
@@ -264,6 +280,8 @@ impl Default for Surfaces {
     fn default() -> Self {
         Self {
             overlay: None,
+            setup_state: setup::SetupState::default(),
+            setup_return: false,
             toasts: toast::Toasts::new(),
             inbox: inbox::Inbox::new(),
             prefs: ClientConfig::default(),

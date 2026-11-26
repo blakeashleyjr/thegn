@@ -342,7 +342,8 @@ fn apply_mode_status(
 
 /// Toggles the Asciinema cast recorder. When turned on, a new `.cast` file
 /// is created in `~/.local/state/thegn/recordings/` and every frame pushed
-/// to the terminal is appended to it.
+/// to the terminal is appended to it. Stop flushes the file before reporting
+/// the saved path; write and finalization failures are shown in a toast.
 /// Yank `text` into register `name` (in memory) and, when `persist` is set
 /// (`[clipboard] persist_registers`, default off), persist the affected
 /// registers to the client preferences so they survive a restart. `name` defaults to `"`; the
@@ -420,8 +421,17 @@ fn toggle_recorder(
     toasts: &mut crate::toast::Toasts,
 ) {
     if let Some(r) = recorder.take() {
-        let p = r.path().display().to_string();
-        toasts.success(format!("Recording saved to {p}"), std::time::Instant::now());
+        match r.finish() {
+            Ok(path) => toasts.success(
+                format!("Recording saved to {}", path.display()),
+                std::time::Instant::now(),
+            ),
+            Err(e) => toasts.info_ttl(
+                format!("Failed to finalize recording: {e}"),
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(5),
+            ),
+        }
     } else {
         match Recorder::new(cols, rows) {
             Ok(r) => {
@@ -440,6 +450,40 @@ fn toggle_recorder(
             }
         }
     }
+}
+
+/// Record a composed frame from either terminal renderer. A failed frame write
+/// ends this recording and reports the failure instead of claiming success on
+/// the next toggle. A failed event may have left a partial JSON line, so remove
+/// that incomplete cast instead of presenting it as playable.
+fn record_composed_frame(
+    recorder: &mut Option<Recorder>,
+    bytes: &[u8],
+    toasts: &mut crate::toast::Toasts,
+) {
+    let Some(active) = recorder.as_mut() else {
+        return;
+    };
+    let result = std::str::from_utf8(bytes)
+        .context("terminal renderer produced a non-UTF-8 frame")
+        .and_then(|frame| active.write_frame(frame));
+    let Err(error) = result else {
+        return;
+    };
+
+    let failed = recorder.take().expect("active recorder was just borrowed");
+    let path = failed.path().display().to_string();
+    let message = match failed.abort() {
+        Ok(()) => format!("Recording failed: {error}; incomplete cast removed"),
+        Err(remove) => format!(
+            "Recording failed: {error}; could not remove incomplete cast at {path}: {remove}"
+        ),
+    };
+    toasts.info_ttl(
+        message,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(5),
+    );
 }
 
 /// Fetch the git section's heat/velocity/log payload off the loop (skipped
@@ -17444,6 +17488,7 @@ async fn event_loop<T: Terminal>(
             let flush_t0 = std::time::Instant::now();
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes = frames.render(&wire, cols, rows)?;
+                record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -17458,9 +17503,7 @@ async fn event_loop<T: Terminal>(
                 // gate reserved the slot (only the writer drains the queue).
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
-                if let Some(rec) = &mut recorder {
-                    let _ = rec.write_frame(&cells); // best-effort: recorder write: recording is advisory; a lost frame degrades replay fidelity only
-                }
+                record_composed_frame(&mut recorder, cells.as_bytes(), &mut toasts);
                 if !writer.submit_frame(
                     cells.into_bytes(),
                     crate::perf_timing::FrameStamp::capture(frame_input_at),

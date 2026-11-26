@@ -176,9 +176,15 @@ impl App {
         if self.palette.is_some() || self.pair.is_some() {
             return;
         }
+        if self.focus != super::Focus::Center {
+            return;
+        }
         let Some(id) = self.tab().map(|t| t.focus) else {
             return;
         };
+        if !self.layout().panes.iter().any(|pane| pane.id == id) {
+            return;
+        }
         if let Some(s) = self.search.as_mut()
             && s.pane == id
         {
@@ -361,6 +367,11 @@ impl App {
 
     /// Forget a search whose pane is gone.
     pub(super) fn sync_search(&mut self) {
+        // A narrow window can put the sidebar or the details where the
+        // searched pane was: it no longer owns the keys, so its search ends.
+        if self.search.is_some() && self.is_narrow() && self.focus != super::Focus::Center {
+            self.close_search(false);
+        }
         if self
             .search
             .as_ref()

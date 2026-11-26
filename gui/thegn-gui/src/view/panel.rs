@@ -366,6 +366,7 @@ impl Zone for Panel {
                 }
                 let penv = panel_git::Env {
                     index_v1: cx.app.daemon_features.git_index_v1,
+                    reviewed_discard: cx.app.daemon_features.git_discard_v1,
                     stale: git_stale,
                     git_busy: cx.app.surfaces.git_busy.as_deref(),
                 };

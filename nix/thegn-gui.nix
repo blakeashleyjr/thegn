@@ -49,9 +49,11 @@
 #   why the flake builds it from `nixpkgs-gui` (pinned to the nixpkgs revision
 #   of the desktop's system) and not from the TUI's older `nixpkgs` pin.
 #
-# Fonts: not fontconfig. cosmic-text is built without its `fontconfig` feature
-# and `thegn-gfx` embeds DejaVu (gui/thegn-gfx/fonts) via include_bytes!, so no
-# font files or fontconfig libraries are needed at run time.
+# Fonts: `thegn-gfx` embeds DejaVu (gui/thegn-gfx/fonts) via include_bytes!,
+# so the bundled face remains available without host fonts. On Linux,
+# cosmic-text's `fontconfig` feature reads the host's font configuration for
+# the native font picker; fontconfig is parsed in-process and is not linked as
+# a runtime library.
 {
   lib,
   craneLib,

@@ -79,6 +79,14 @@ impl App {
     /// Everything after an outcome: panes for the model's panes (and none for
     /// the ones it dropped), attaches for what is shown, repaint, save.
     pub(super) fn finish(&mut self, out: Outcome, fx: &mut Vec<Effect>) {
+        let model = self.session.model();
+        let model_pins: Vec<PaneId> = model.pins.iter().map(|pin| pin.pane).collect();
+        let strip_visible = model.pin_strip_visible;
+        let strip_ratio = model.pin_strip_ratio;
+        self.session
+            .pin_strip_mut()
+            .sync_model(model_pins, strip_visible, strip_ratio);
+
         self.sync_runtimes(fx);
         self.project();
         if let Some(g) = self
@@ -156,6 +164,9 @@ impl App {
                 }
             }
         }
+        for pin in &self.session.model().pins {
+            want.insert(pin.pane, (None, pin.slot.session.clone()));
+        }
         let tui = self.tui_pane();
         let gone: Vec<PaneId> = self
             .panes
@@ -209,13 +220,25 @@ impl App {
 
     /// Open (no session yet) or attach (one is known) `pane`'s session.
     fn spawn_pane(&mut self, pane: PaneId, fx: &mut Vec<Effect>) {
-        let Some((group, tab)) = self.session.model().pane(pane) else {
+        let (slot, worktree) = if let Some((group, tab)) = self.session.model().pane(pane) {
+            let Some(slot) = tab.panes.get(&pane).cloned() else {
+                return;
+            };
+            (
+                slot,
+                (group.kind != GroupKind::Terminal).then(|| group.path.clone()),
+            )
+        } else if let Some(pin) = self
+            .session
+            .model()
+            .pins
+            .iter()
+            .find(|pin| pin.pane == pane)
+        {
+            (pin.slot.clone(), None)
+        } else {
             return;
         };
-        let Some(slot) = tab.panes.get(&pane).cloned() else {
-            return;
-        };
-        let worktree = (group.kind != GroupKind::Terminal).then(|| group.path.clone());
         let fit = self.content_of(pane).map(|c| self.fit(c));
         let info = slot
             .session
@@ -266,6 +289,29 @@ impl App {
                     cols,
                     kind,
                 }));
+            }
+        }
+    }
+
+    /// Remove a pin through the authority and end its process once. A pin
+    /// whose Open is still pending is reaped when its stable pane id replies.
+    pub(super) fn unpin(&mut self, pane: PaneId, fx: &mut Vec<Effect>) {
+        let session = self
+            .session
+            .model()
+            .pins
+            .iter()
+            .find(|pin| pin.pane == pane)
+            .and_then(|pin| pin.slot.session.clone());
+        let awaiting_open =
+            session.is_none() && self.panes.get(&pane).is_some_and(|runtime| runtime.spawned);
+        if let Some(out) = self.run_op(SessionOp::UnpinPane { pane }) {
+            if awaiting_open {
+                self.pending_pin_kills.insert(pane);
+            }
+            self.finish(out, fx);
+            if let Some(session) = session {
+                fx.push(Effect::Net(NetCmd::Kill { session }));
             }
         }
     }
@@ -527,6 +573,17 @@ impl App {
 
     /// Put keyboard focus on `id` (a click, or a header's button).
     pub(super) fn focus_pane(&mut self, id: PaneId) {
+        // Visible in the layout the keyboard would give it: a window showing
+        // one zone at a time puts the panes on screen only once they have it.
+        let layout = self.layout_for(Focus::Center);
+        let visible = layout.panes.iter().any(|pane| pane.id == id)
+            || layout.pin_panes.iter().any(|pane| pane.id == id);
+        if !visible {
+            return;
+        }
+        if self.session.pin_strip().panes.contains(&id) {
+            self.session.pin_strip_mut().select(id);
+        }
         if self.tab().is_some_and(|t| t.focus != id) || self.focus != Focus::Center {
             self.session.navigate(Navigate::ClickPane(id));
             self.project();
@@ -535,11 +592,52 @@ impl App {
         }
     }
 
-    /// The panes of the shown tab as cell rects (for directional moves).
-    fn pane_cells(&self) -> Vec<(PaneId, CellRect)> {
-        self.layout()
+    /// Restore center focus only to a pane currently rendered by the layout.
+    /// A pin hidden with the strip must never become a keyboard or input target.
+    pub(super) fn focus_visible_pane(&mut self, fx: &mut Vec<Effect>) {
+        // The layout the panes would have with the keyboard on them: in a
+        // window showing one zone at a time, the zone on screen now (the
+        // sidebar, say) is not where the panes are.
+        let layout = self.layout_for(Focus::Center);
+        let visible: Vec<PaneId> = layout
             .panes
             .iter()
+            .chain(&layout.pin_panes)
+            .map(|pane| pane.id)
+            .collect();
+        let Some(id) = self
+            .tab()
+            .map(|tab| tab.focus)
+            .filter(|id| visible.contains(id))
+            .or_else(|| visible.first().copied())
+        else {
+            self.focus = Focus::Sidebar;
+            self.input_chrome();
+            return;
+        };
+        if self.session.pin_strip().panes.contains(&id) {
+            self.session.pin_strip_mut().select(id);
+        }
+        self.focus_pane(id);
+        let wanted = self.session.shown_panes();
+        self.materialize(&wanted, fx);
+    }
+
+    /// Focus a pin, including one restored from an inactive tab, and attach
+    /// every pane needed by the newly shown tab.
+    pub(super) fn focus_pin(&mut self, id: PaneId, fx: &mut Vec<Effect>) {
+        self.focus_pane(id);
+        let wanted = self.session.shown_panes();
+        self.materialize(&wanted, fx);
+    }
+
+    /// The panes of the shown tab as cell rects (for directional moves).
+    fn pane_cells(&self) -> Vec<(PaneId, CellRect)> {
+        let layout = self.layout();
+        layout
+            .panes
+            .iter()
+            .chain(&layout.pin_panes)
             .map(|p| {
                 let r = p.outer;
                 (
@@ -563,6 +661,9 @@ impl App {
         if let Some(n) = neighbor(&self.pane_cells(), from, m) {
             self.session.navigate(Navigate::KeyboardPane(n));
             self.project();
+            if self.session.pin_strip().panes.contains(&n) {
+                self.session.pin_strip_mut().select(n);
+            }
             self.focus = Focus::Center;
             self.input_chrome();
         }
@@ -893,11 +994,7 @@ impl App {
         }
         let mut fx = Vec::new();
         self.finish(Outcome::default(), &mut fx);
-        self.focus = if self.tabs.is_empty() {
-            Focus::Sidebar
-        } else {
-            Focus::Center
-        };
+        self.focus_visible_pane(&mut fx);
         fx
     }
 
@@ -928,7 +1025,7 @@ impl App {
         }
         let mut fx = Vec::new();
         self.finish(Outcome::default(), &mut fx);
-        self.focus = if self.tabs.is_empty() { Focus::Sidebar } else { Focus::Center };
+        self.focus_visible_pane(&mut fx);
         (fx, dropped)
     }
 

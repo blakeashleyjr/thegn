@@ -9,7 +9,7 @@
 //! border sits exactly on the boundary between the panes it separates.
 
 use thegn_gfx::Rect;
-use thegn_ui_core::center::{CenterTree, Dir};
+use thegn_ui_core::center::{Branch, CenterTree, Dir};
 use thegn_ui_core::{PaneId, Rect as CellRect};
 
 use crate::model::{RowKind, SidebarRow};
@@ -211,6 +211,10 @@ pub struct Layout {
     pub tabbar: Rect,
     /// The pane area.
     pub center: Rect,
+    /// Top pin strip, when this client has visible pinned panes.
+    pub pin_strip: Option<Rect>,
+    /// Pinned panes laid out side by side in the strip.
+    pub pin_panes: Vec<PaneGeom>,
     /// The full-width band above the status bar reserved by
     /// [`LayoutInput::bottom_band`] (empty when none).
     pub bottom_band: Rect,
@@ -236,6 +240,9 @@ pub struct Layout {
     pub mast_panel: Rect,
     /// Masthead: the "TUI mode" button; an empty rect in a narrow window.
     pub mast_tui: Rect,
+    /// Masthead: the "terminal" button that returns to the panes from the
+    /// zone a narrow window is showing; an empty rect when every zone fits.
+    pub mast_terminal: Rect,
 }
 
 fn snap(v: f32) -> f32 {
@@ -244,6 +251,17 @@ fn snap(v: f32) -> f32 {
 
 /// Compute the layout.
 pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
+    compute_with_pins(input, tree, &[], true, 0.24)
+}
+
+/// Compute the regular layout plus this client's local pin strip.
+pub fn compute_with_pins(
+    input: &LayoutInput,
+    tree: Option<&CenterTree>,
+    pinned: &[PaneId],
+    strip_visible: bool,
+    strip_ratio: f32,
+) -> Layout {
     let s = input.scale.max(0.25);
     let (w, h) = (input.size.0.max(1.0), input.size.1.max(1.0));
     let mh = snap(MASTHEAD_H * s).min(h);
@@ -286,7 +304,20 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
     let main_w = (w - sw - pw).max(0.0);
     let th = snap(TABBAR_H * s).min(body_h);
     let tabbar = Rect::new(main_x, body_y, main_w, th);
-    let center = Rect::new(main_x, body_y + th, main_w, (body_h - th).max(0.0));
+    let center_all = Rect::new(main_x, body_y + th, main_w, (body_h - th).max(0.0));
+    let strip_h = if !pinned.is_empty() && strip_visible {
+        snap((center_all.h * strip_ratio.clamp(0.08, 0.55)).max(snap(PANE_HEADER_H * s)))
+            .min(center_all.h)
+    } else {
+        0.0
+    };
+    let pin_strip = (strip_h > 0.0).then(|| Rect::new(center_all.x, center_all.y, center_all.w, strip_h));
+    let center = Rect::new(
+        center_all.x,
+        center_all.y + strip_h,
+        center_all.w,
+        (center_all.h - strip_h).max(0.0),
+    );
     let bottom_band = Rect::new(0.0, body_y + body_h, w, band);
 
     let new_w = snap(NEW_TAB_W * s);
@@ -338,6 +369,15 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
         Some(t) => center_layout(t, center, s),
         None => (Vec::new(), Vec::new()),
     };
+    let pin_panes = pin_strip.map_or_else(Vec::new, |strip| {
+        let count = pinned.len().max(1) as f32;
+        let gap = snap(space::XS * s);
+        let widths = (strip.w - gap * (count - 1.0)).max(0.0) / count;
+        pinned.iter().enumerate().map(|(i, id)| {
+            let outer = Rect::new(strip.x + i as f32 * (widths + gap), strip.y, widths, strip.h);
+            pane_geom(*id, outer, snap(PANE_HEADER_H * s), snap(PANE_PAD * s), s)
+        }).collect()
+    });
     Layout {
         scale: s,
         window: Rect::new(0.0, 0.0, w, h),
@@ -346,6 +386,8 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
         sidebar_edge,
         tabbar,
         center,
+        pin_strip,
+        pin_panes,
         bottom_band,
         panel,
         panel_edge,
@@ -358,6 +400,7 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
         mast_sidebar,
         mast_panel,
         mast_tui,
+        mast_terminal: Rect::new(mast_sidebar.x, by, 0.0, 0.0),
     }
 }
 
@@ -390,8 +433,22 @@ pub fn compute_adaptive(
     tree: Option<&CenterTree>,
     selected: NarrowZone,
 ) -> Layout {
+    compute_adaptive_with_pins(input, tree, selected, &[], true, 0.24)
+}
+
+/// [`compute_adaptive`] with this client's pin strip: shown with the panes
+/// (the wide layout, or the center zone of a narrow window), never over the
+/// sidebar or the details.
+pub fn compute_adaptive_with_pins(
+    input: &LayoutInput,
+    tree: Option<&CenterTree>,
+    selected: NarrowZone,
+    pinned: &[PaneId],
+    strip_visible: bool,
+    strip_ratio: f32,
+) -> Layout {
     if !is_narrow(input) {
-        return compute(input, tree);
+        return compute_with_pins(input, tree, pinned, strip_visible, strip_ratio);
     }
 
     let selected = match selected {
@@ -399,25 +456,43 @@ pub fn compute_adaptive(
         NarrowZone::Panel if input.panel.is_some() => selected,
         _ => NarrowZone::Center,
     };
-    if selected == NarrowZone::Center {
-        return compute(
+    let mut layout = if selected == NarrowZone::Center {
+        compute_with_pins(
             &LayoutInput {
                 sidebar: None,
                 panel: None,
                 ..*input
             },
             tree,
-        );
+            pinned,
+            strip_visible,
+            strip_ratio,
+        )
+    } else {
+        compute(
+            &LayoutInput {
+                sidebar: None,
+                panel: None,
+                ..*input
+            },
+            None,
+        )
+    };
+    // The way back to the panes: a masthead button beside the zone toggles,
+    // present in every zone of a narrow window so the one on screen is never
+    // a dead end (and the panes' own zone shows which one is current).
+    let s = input.scale.max(0.25);
+    let terminal_w = snap(size::MAST_TERMINAL_W * s);
+    layout.mast_terminal = Rect::new(
+        layout.mast_sidebar.x - snap(space::XS * s) - terminal_w,
+        layout.mast_sidebar.y,
+        terminal_w,
+        layout.mast_sidebar.h,
+    );
+    if selected == NarrowZone::Center {
+        return layout;
     }
 
-    let mut layout = compute(
-        &LayoutInput {
-            sidebar: None,
-            panel: None,
-            ..*input
-        },
-        None,
-    );
     let body_y = layout.masthead.y + layout.masthead.h;
     let body_h = (layout.status.y - body_y - layout.bottom_band.h).max(0.0);
     let body = Rect::new(0.0, body_y, layout.window.w, body_h);
@@ -668,6 +743,86 @@ pub fn drag_splitter(tree: &mut CenterTree, sp: &Splitter, pos: f32) -> bool {
     true
 }
 
+/// Drag a splitter drawn from a pin-filtered view of `tree`. Removing pinned
+/// panes can shift child indexes or collapse an ancestor split, so the path in
+/// `sp` cannot be applied directly to the authoritative tree. Resolve the
+/// visible split back to the source split and resize the two surviving source
+/// branches that form the displayed pair.
+pub fn drag_projected_splitter(tree: &mut CenterTree, pinned: &[PaneId], sp: &Splitter, pos: f32) -> bool {
+    let mut visible = tree.clone();
+    for pane in pinned { visible.remove(*pane); }
+    let Some(wanted) = split_at_path(&visible, &sp.path) else { return false; };
+    let Some(source_path) = find_projected_split(tree, pinned, wanted) else { return false; };
+    let Some(source) = split_mut_at_path(tree, &source_path) else { return false; };
+    let CenterTree::Split { children, .. } = source else { return false; };
+    let Some(left_ids) = split_at_path(&visible, &sp.path).and_then(|node| match node {
+        CenterTree::Split { children, .. } => children.get(sp.index).map(|b| b.child.pane_ids()),
+        _ => None,
+    }) else { return false; };
+    let Some(right_ids) = split_at_path(&visible, &sp.path).and_then(|node| match node {
+        CenterTree::Split { children, .. } => children.get(sp.index + 1).map(|b| b.child.pane_ids()),
+        _ => None,
+    }) else { return false; };
+    let branch_ids = |branch: &Branch| {
+        let mut projected = branch.child.clone();
+        for pane in pinned { projected.remove(*pane); }
+        projected.pane_ids()
+    };
+    let left = children.iter().position(|branch| branch_ids(branch) == left_ids);
+    let right = children.iter().position(|branch| branch_ids(branch) == right_ids);
+    let (Some(left), Some(right)) = (left, right) else { return false; };
+    if left == right { return false; }
+
+    let len = (sp.span.1 - sp.span.0).max(1.0);
+    let f = ((pos - sp.span.0) / len).clamp(0.1, 0.9);
+    let pair = children[left].weight.max(0.0) + children[right].weight.max(0.0);
+    let pair = if pair <= 0.0 { 2.0 } else { pair };
+    let (a, b) = (pair * f, pair * (1.0 - f));
+    if (children[left].weight - a).abs() < 1e-4 { return false; }
+    children[left].weight = a;
+    children[right].weight = b;
+    true
+}
+
+fn split_at_path<'a>(tree: &'a CenterTree, path: &[usize]) -> Option<&'a CenterTree> {
+    let mut node = tree;
+    for &i in path {
+        node = match node {
+            CenterTree::Split { children, .. } => &children.get(i)?.child,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+fn split_mut_at_path<'a>(tree: &'a mut CenterTree, path: &[usize]) -> Option<&'a mut CenterTree> {
+    let mut node = tree;
+    for &i in path {
+        node = match node {
+            CenterTree::Split { children, .. } => &mut children.get_mut(i)?.child,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+fn find_projected_split(tree: &CenterTree, pinned: &[PaneId], wanted: &CenterTree) -> Option<Vec<usize>> {
+    fn walk(node: &CenterTree, pinned: &[PaneId], wanted: &CenterTree, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+        let mut projected = node.clone();
+        for pane in pinned { projected.remove(*pane); }
+        if let CenterTree::Split { children, .. } = node {
+            for (i, branch) in children.iter().enumerate() {
+                path.push(i);
+                if let Some(found) = walk(&branch.child, pinned, wanted, path) { return Some(found); }
+                path.pop();
+            }
+        }
+        if &projected == wanted { return Some(path.clone()); }
+        None
+    }
+    walk(tree, pinned, wanted, &mut Vec::new())
+}
+
 /// A sidebar row's height (logical px).
 pub fn row_height(kind: &RowKind) -> f32 {
     match kind {
@@ -793,11 +948,16 @@ impl Layout {
             .rect(self.center)
             .rect(self.status)
             .rect(self.new_tab);
+        h.opt_rect(self.pin_strip);
         h.rect(self.mast_palette)
             .rect(self.mast_sidebar)
             .rect(self.mast_panel)
-            .rect(self.mast_tui);
+            .rect(self.mast_tui)
+            .rect(self.mast_terminal);
         for p in &self.panes {
+            h.put(&p.id).rect(p.outer);
+        }
+        for p in &self.pin_panes {
             h.put(&p.id).rect(p.outer);
         }
         for t in &self.tabs {
@@ -928,6 +1088,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn client_local_pin_strip_reserves_height_and_lays_panes_side_by_side() {
+        let tree = three_way();
+        let l = compute_with_pins(&input(1600.0, 1000.0), Some(&tree), &[4, 5], true, 0.25);
+        let strip = l.pin_strip.expect("visible pins reserve a strip");
+        assert_eq!(l.pin_panes.iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
+        assert!(strip.y + strip.h <= l.center.y);
+        assert_eq!(l.pin_panes[0].outer.y, strip.y);
+        assert!(l.pin_panes[0].outer.x + l.pin_panes[0].outer.w <= l.pin_panes[1].outer.x);
+        assert!((l.center.h + strip.h - 900.0).abs() <= 1.0);
+
+        let hidden = compute_with_pins(&input(1600.0, 1000.0), Some(&tree), &[4, 5], false, 0.25);
+        assert!(hidden.pin_strip.is_none());
+        assert!(hidden.pin_panes.is_empty());
+        assert_eq!(hidden.center.h, 900.0);
+    }
+
     fn three_way() -> CenterTree {
         // [1 | (2 / 3)]
         let mut t = CenterTree::single(1);
@@ -1040,6 +1217,63 @@ mod tests {
             let sum: f32 = children.iter().map(|b: &Branch| b.weight).sum();
             assert!((sum - 2.0).abs() < 1e-4, "pair weight conserved");
         }
+    }
+
+    /// Weights are f32 products: equal within rounding, not bit for bit.
+    fn assert_weights(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-4, "{got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn projected_splitter_skips_a_pinned_leading_branch_and_preserves_it_on_unpin() {
+        let mut tree = CenterTree::Split { dir: Dir::Row, children: vec![
+            Branch { weight: 1.0, child: CenterTree::single(1) },
+            Branch { weight: 1.0, child: CenterTree::single(2) },
+            Branch { weight: 1.0, child: CenterTree::single(3) },
+        ] };
+        let pinned = [1];
+        let mut visible = tree.clone();
+        visible.remove(pinned[0]);
+        let center = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let (_, splitters) = center_layout(&visible, center, 1.0);
+        let splitter = splitters.iter().find(|s| s.dir == Dir::Row).unwrap().clone();
+
+        assert!(drag_projected_splitter(&mut tree, &pinned, &splitter, 600.0));
+        let CenterTree::Split { children, .. } = &tree else { panic!("source row stays split"); };
+        assert_weights(&children.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[1.0, 4.0 / 3.0, 2.0 / 3.0]);
+        let (panes, _) = center_layout(&tree, center, 1.0);
+        assert_eq!(panes.iter().map(|pane| (pane.id, pane.outer.w)).collect::<Vec<_>>(), [(1, 300.0), (2, 400.0), (3, 200.0)]);
+    }
+
+    #[test]
+    fn projected_splitter_follows_a_nested_split_collapsed_to_the_root() {
+        let mut tree = CenterTree::Split { dir: Dir::Row, children: vec![
+            Branch { weight: 1.0, child: CenterTree::single(1) },
+            Branch { weight: 2.0, child: CenterTree::Split { dir: Dir::Row, children: vec![
+                Branch { weight: 1.0, child: CenterTree::single(2) },
+                Branch { weight: 1.0, child: CenterTree::single(3) },
+                Branch { weight: 1.0, child: CenterTree::single(4) },
+            ] } },
+        ] };
+        let pinned = [1];
+        let mut visible = tree.clone();
+        visible.remove(pinned[0]);
+        let center = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let (_, splitters) = center_layout(&visible, center, 1.0);
+        let splitter = splitters.iter().find(|s| s.dir == Dir::Row).unwrap().clone();
+        assert!(splitter.path.is_empty(), "the nested split is now the visible root");
+
+        // The first border separates panes 2 and 3 (span 0..600 of the
+        // three-pane row): x = 400 puts it two thirds of the way across them.
+        assert_eq!(splitter.span, (0.0, 600.0));
+        assert!(drag_projected_splitter(&mut tree, &pinned, &splitter, 400.0));
+        let CenterTree::Split { children, .. } = &tree else { panic!("outer split remains in source"); };
+        let CenterTree::Split { children: nested, .. } = &children[1].child else { panic!("nested split remains in source"); };
+        assert_weights(&nested.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[4.0 / 3.0, 2.0 / 3.0, 1.0]);
+        assert_weights(&children.iter().map(|branch| branch.weight).collect::<Vec<_>>(), &[1.0, 2.0]);
     }
 
     #[test]

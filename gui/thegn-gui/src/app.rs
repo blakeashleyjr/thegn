@@ -82,6 +82,13 @@ pub enum UiEvent {
         /// Height.
         h: f32,
     },
+    /// Monospaced families exposed by the renderer and its active family.
+    FontFamilies {
+        /// Picker entries.
+        families: Vec<String>,
+        /// Current terminal family.
+        selected: String,
+    },
     /// Window focus.
     Focused(bool),
     /// Whether the shell is running on a touch-capable input device.
@@ -126,6 +133,9 @@ pub enum UiEvent {
     },
     /// A driver result.
     Net(NetEvent),
+    /// Seat-local media snapshot returned by the native media worker (the
+    /// browser build answers a media command with an error through it).
+    MediaSnapshot(Result<Option<thegn_media::MediaSnapshot>, String>),
     /// The loop woke: collect pane output (dirty flags).
     PaneOutput {
         /// The loop's clock.
@@ -140,6 +150,8 @@ pub enum UiEvent {
     Paste(String),
     /// A one-line status message from the shell.
     Notice(String),
+    /// A recorder lifecycle message must reach notifications during key sequences.
+    RecorderNotice(String),
     /// The help pages the shell fetched (`Effect::LoadHelp`), or why it could
     /// not.
     HelpPages(Result<Vec<String>, String>),
@@ -172,8 +184,12 @@ pub enum Effect {
     Net(NetCmd),
     /// Exit the app.
     Quit,
+    /// Open a separately initialized desktop client for a process profile.
+    OpenProfile(String),
     /// Cycle the frame-latency mode (the pacer and surface live in the shell).
     CycleLatency,
+    /// Toggle the desktop-local composed-view recorder.
+    ToggleRecorder,
     /// Use this frame-latency mode (the settings; the pacer and surface live
     /// in the shell).
     SetLatency(thegn_gfx::LatencyMode),
@@ -181,7 +197,11 @@ pub enum Effect {
     SetOptionAsMeta(bool),
     /// Save the client's settings: `gui.toml` on the desktop (edited in
     /// place), `localStorage` in the browser.
-    PersistConfig(Box<crate::shell::ClientConfig>),
+    PersistConfig {
+        cfg: Box<crate::shell::ClientConfig>,
+        edited: Option<crate::shell::ConfigSetting>,
+    },
+    PersistSetupProgress(Box<crate::shell::ClientConfig>),
     /// Change the mouse cursor.
     Cursor(CursorKind),
     /// Read the clipboard and answer with [`UiEvent::Paste`].
@@ -189,6 +209,9 @@ pub enum Effect {
     /// The terminal font size changed (logical px): the shell re-sizes the
     /// view and reports the new [`UiEvent::CellSize`].
     SetFontPx(f32),
+    /// The terminal monospace family changed: the shell refreshes metrics and
+    /// reports the resulting cell size without replacing terminal contents.
+    SetFontFamily(String),
     /// The user answered the pairing confirmation: `true` pairs with the
     /// origin it showed, `false` cancels. Sent exactly once per prompt.
     PairDecision(bool),
@@ -206,6 +229,34 @@ pub enum Effect {
     /// client's own storage: a file on the desktop, `localStorage` in the
     /// browser. The text is JSON; [`App::restore_session`] reads it back.
     PersistSession(String),
+    /// Run a seat-local media transport command (desktop builds only).
+    Media(MediaCommand),
+}
+
+/// The first native media-control slice. Commands target this GUI seat, never
+/// the connected daemon's machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    /// Toggle play/pause.
+    PlayPause,
+    /// Advance to the next track.
+    Next,
+    /// Return to the previous track.
+    Previous,
+    /// Toggle shuffle based on the current state.
+    ShuffleToggle,
+    /// Advance the repeat mode.
+    LoopCycle,
+    /// Raise volume by the default step.
+    VolumeUp,
+    /// Lower volume by the default step.
+    VolumeDown,
+    /// Seek forward by the default step for the loaded media kind.
+    SeekForward,
+    /// Seek backward by the default step for the loaded media kind.
+    SeekBack,
+    /// Read the selected platform's current player and track.
+    Refresh,
 }
 
 /// One pane: an attached (or attaching) session view.
@@ -429,8 +480,13 @@ pub struct App {
     help_fetching: bool,
     /// The worktree whose panel topic is followed.
     subscribed_panel: Option<String>,
+    /// The worktree whose daemon keybind layer is currently applied.
+    keymap_context: Option<String>,
     /// What a pane about to be created will be: `(interactive, owned)`.
     intents: HashMap<PaneId, session_app::Intent>,
+    /// Sessions whose pin was removed while its Open reply was still in flight.
+    /// Pane ids are model identities and are never reused within a session.
+    pending_pin_kills: HashSet<PaneId>,
     /// The worktree group to return to from the terminals.
     region_return: Option<GroupId>,
     /// `import-layout` asked for the clipboard at this moment: the paste that
@@ -442,6 +498,10 @@ pub struct App {
     persist_now: bool,
     /// The palette, when open.
     pub palette: Option<PaletteState>,
+    /// Native profile choices supplied by the shell's filesystem/config adapter.
+    /// The state machine itself never reads profile paths or process env.
+    profile_actions: Vec<UiAction>,
+    profile_current: String,
     /// A sidebar dialog (new worktree, close, folder, rename...), when open.
     pub dialog: Option<dialog::Dialog>,
     /// The row context menu, when open.
@@ -519,6 +579,10 @@ pub struct App {
     git_last: HashMap<String, Instant>,
     /// Terminal font size (logical px).
     pub mono_px: f32,
+    /// Monospaced families available to the native font picker.
+    pub font_families: Vec<String>,
+    /// Active terminal family.
+    pub mono_family: String,
     /// Let a program set the system clipboard (OSC 52). Off by default:
     /// terminal output is attacker-influenced.
     pub osc52_write: bool,
@@ -588,6 +652,12 @@ const MONO_PX_RANGE: (f32, f32) = (7.0, 36.0);
 const WHEEL_LINES: f32 = 3.0;
 
 impl App {
+    /// Inject the native profile picker model assembled by the shell adapter.
+    pub fn set_profile_actions(&mut self, current: String, actions: Vec<UiAction>) {
+        self.profile_current = current;
+        self.profile_actions = actions;
+    }
+
     /// A fresh app. `now` and `wall_ms` are the moment it starts; every later
     /// event brings its own ([`App::update_at`]).
     pub fn new_at(theme: Theme, demo: bool, now: Instant, wall_ms: u64) -> Self {
@@ -627,12 +697,16 @@ impl App {
             throttle_notice: None,
             help_fetching: false,
             subscribed_panel: None,
+            keymap_context: None,
             intents: HashMap::new(),
+            pending_pin_kills: HashSet::new(),
             region_return: None,
             layout_import: None,
             persist_due: None,
             persist_now: false,
             palette: None,
+            profile_actions: Vec::new(),
+            profile_current: "default".into(),
             dialog: None,
             menu: None,
             sb: sidebar_ops::SidebarUi::default(),
@@ -674,6 +748,8 @@ impl App {
             git_due: HashMap::new(),
             git_last: HashMap::new(),
             mono_px: MONO_PX_DEFAULT,
+            font_families: Vec::new(),
+            mono_family: "DejaVu Sans Mono".into(),
             osc52_write: false,
             focus_reported: None,
             daemon_features: crate::net::DaemonFeatures::default(),
@@ -725,6 +801,11 @@ impl App {
         self.tabs.get(self.active)
     }
 
+    /// The shared pin-strip projection and this client's selected pane.
+    pub fn session_pin_strip(&self) -> &pin_strip::PinStripState {
+        self.session.pin_strip()
+    }
+
     /// The focused pane of the active tab.
     pub fn focused(&self) -> Option<&Pane> {
         self.tab().and_then(|t| self.panes.get(&t.focus))
@@ -773,10 +854,26 @@ impl App {
             Focus::Center => layout::NarrowZone::Center,
             Focus::Panel => layout::NarrowZone::Panel,
         };
-        let l = layout::compute_adaptive(
+        let pins = self.session.pin_strip();
+        let mut center_tree = self.tab().map(|t| t.tree.clone());
+        let all_pinned = center_tree.as_ref().is_some_and(|tree| {
+            let leaves = tree.pane_ids();
+            !leaves.is_empty() && leaves.iter().all(|pane| pins.panes.contains(pane))
+        });
+        if all_pinned {
+            center_tree = None;
+        } else if let Some(tree) = &mut center_tree {
+            for pane in &pins.panes {
+                tree.remove(*pane);
+            }
+        }
+        let l = layout::compute_adaptive_with_pins(
             &self.layout_input(),
-            self.tab().map(|t| &t.tree),
+            center_tree.as_ref(),
             selected,
+            &pins.panes,
+            self.session.model().pin_strip_visible,
+            self.session.model().pin_strip_ratio,
         );
         self.tui_layout(l)
     }
@@ -785,6 +882,22 @@ impl App {
     /// zone is shown at a time (the one the keyboard is in).
     pub fn is_narrow(&self) -> bool {
         layout::is_narrow(&self.layout_input())
+    }
+
+    /// [`Self::is_narrow`], counting `zone` as configured even while hidden:
+    /// showing a hidden zone in a window that cannot hold it beside the panes
+    /// is the same narrow case, and the toggle must bring that zone up at once
+    /// rather than flip a preference whose effect is not on screen.
+    pub(crate) fn is_narrow_with(&self, zone: Focus) -> bool {
+        let mut input = self.layout_input();
+        if self.session.zoom() != Grow::Fullscreen {
+            match zone {
+                Focus::Sidebar => input.sidebar = input.sidebar.or(Some(self.sidebar_w)),
+                Focus::Panel => input.panel = input.panel.or(Some(self.panel_w)),
+                Focus::Center => {}
+            }
+        }
+        layout::is_narrow(&input)
     }
 
     /// Whether the sidebar is on screen now (visible, and given room).
@@ -939,7 +1052,10 @@ impl App {
             .chain(self.surfaces_deadline())
             .chain(self.calendar_due)
             .chain(self.outcome_deadline())
-            .chain(match &self.surfaces.overlay { Some(crate::surfaces::Overlay::Pipeline(s)) => s.next_tick, _ => None })
+            .chain(match &self.surfaces.overlay {
+                Some(crate::surfaces::Overlay::Pipeline(s)) => s.next_tick,
+                _ => None,
+            })
             .chain(self.motion.deadline())
             .min()
     }
@@ -962,7 +1078,10 @@ impl App {
             self.pipeline_arm();
         }
         if self.calendar_due.is_some_and(|due| due <= now)
-            && matches!(self.surfaces.overlay, Some(crate::surfaces::Overlay::Calendar(_)))
+            && matches!(
+                self.surfaces.overlay,
+                Some(crate::surfaces::Overlay::Calendar(_))
+            )
         {
             self.damage.chrome = true;
             self.calendar_due = Some(now + self.calendar_wait());
@@ -1082,6 +1201,12 @@ impl App {
             self.search_insert(text, true);
             return;
         }
+        // A narrow window can keep the tab's focused pane while the sidebar or
+        // the details replace it on screen. A paste is explicit input, so it
+        // goes to a pane only when that pane is on screen with the keyboard.
+        if !self.focused_pane_on_screen() {
+            return;
+        }
         let Some(p) = self.focused() else { return };
         if !p.interactive {
             self.notice = Some("paste: the focused pane is an observer".into());
@@ -1100,6 +1225,36 @@ impl App {
             fx.push(Effect::SetFontPx(px));
             self.geometry();
         }
+    }
+
+    fn select_font(&mut self, name: String, fx: &mut Vec<Effect>) {
+        if !self.font_families.iter().any(|family| family == &name) {
+            self.notice = Some(format!("monospaced font is no longer available: {name}"));
+            self.damage.statusbar = true;
+            return;
+        }
+        self.palette = None;
+        if self.mono_family == name {
+            if self.surfaces.prefs.font_family.as_deref() != Some(name.as_str()) {
+                self.surfaces.prefs.font_family = Some(name.clone());
+                fx.push(Effect::PersistConfig {
+                    cfg: Box::new(self.surfaces.prefs.clone()),
+                    edited: None,
+                });
+            }
+            self.notice = Some(format!("font: {name}"));
+            self.damage.statusbar = true;
+            return;
+        }
+        self.mono_family = name.clone();
+        fx.push(Effect::SetFontFamily(name.clone()));
+        self.surfaces.prefs.font_family = Some(name.clone());
+        fx.push(Effect::PersistConfig {
+            cfg: Box::new(self.surfaces.prefs.clone()),
+            edited: None,
+        });
+        self.notice = Some(format!("font: {name}"));
+        self.geometry();
     }
 
     /// Live (non-exited) session count.
@@ -1127,6 +1282,26 @@ impl App {
             && self.search.is_none()
             && self.focus == Focus::Center
             && self.focused().is_some_and(|p| p.interactive)
+    }
+
+    /// Whether the tab's focused pane is on screen and has the keyboard. A
+    /// narrow window shows one zone at a time, so the pane the tab still
+    /// remembers as focused can be off screen.
+    fn focused_pane_on_screen(&self) -> bool {
+        if self.focus != Focus::Center {
+            return false;
+        }
+        let Some(id) = self.tab().map(|t| t.focus) else {
+            return false;
+        };
+        let layout = self.layout();
+        layout.panes.iter().chain(&layout.pin_panes).any(|pane| pane.id == id)
+    }
+
+    /// Whether the focused interactive pane is on screen with the keyboard
+    /// (see [`Self::focused_pane_on_screen`]): the one place pasted bytes may go.
+    pub(super) fn terminal_visible_and_focused(&self) -> bool {
+        self.focused_pane_on_screen() && self.focused().is_some_and(|pane| pane.interactive)
     }
 
     /// Whether a sidebar scroll animation is in flight.
@@ -1165,6 +1340,10 @@ impl App {
         self.now = now;
         self.wall_ms = wall_ms;
         let mut fx = Vec::new();
+        let saved_setup_step = self.surfaces.prefs.setup_step;
+        let saved_setup_complete = self.surfaces.prefs.setup_complete;
+        let saved_setup_started = self.surfaces.prefs.setup_started;
+        let saved_setup_run_complete = self.surfaces.prefs.setup_run_complete;
         match ev {
             UiEvent::Resized { width, height } => {
                 let s = (width as f32, height as f32);
@@ -1184,6 +1363,24 @@ impl App {
                 if (w, h) != self.cell {
                     self.cell = (w, h);
                     self.geometry();
+                }
+            }
+            UiEvent::FontFamilies { families, selected } => {
+                self.font_families = families;
+                let unavailable = self
+                    .surfaces
+                    .prefs
+                    .font_family
+                    .as_deref()
+                    .filter(|saved| *saved != selected.as_str())
+                    .map(str::to_owned);
+                self.mono_family = selected;
+                if let Some(saved) = unavailable {
+                    self.notice = Some(format!(
+                        "saved monospace font is unavailable: {saved}; using {}",
+                        self.mono_family
+                    ));
+                    self.damage.statusbar = true;
                 }
             }
             UiEvent::Focused(f) => {
@@ -1221,14 +1418,42 @@ impl App {
             UiEvent::Deadline { now } => self.fire_deadlines(now, &mut fx),
             UiEvent::Paste(text) => self.paste(&text, &mut fx),
             UiEvent::Notice(n) => {
+                self.reset_notice_dedupe();
                 self.notice = Some(n);
                 self.damage.statusbar = true;
+                self.urgent = true;
+            }
+            UiEvent::MediaSnapshot(result) => {
+                let error_notice = result.as_ref().err().cloned();
+                if let Some(crate::surfaces::Overlay::Media(state)) = &mut self.surfaces.overlay {
+                    state.loading = false;
+                    match result {
+                        Ok(snapshot) => {
+                            state.snapshot = snapshot;
+                            state.error = None;
+                        }
+                        Err(error) => state.error = Some(error),
+                    }
+                    self.damage.chrome = true;
+                    self.urgent = true;
+                }
+                if let Some(error) = error_notice {
+                    self.notice = Some(format!("Media: {error}"));
+                    self.damage.statusbar = true;
+                    self.urgent = true;
+                }
+            }
+            UiEvent::RecorderNotice(n) => {
+                self.notice = Some(n.clone());
+                self.damage.statusbar = true;
+                self.notify_recorder(&n);
                 self.urgent = true;
             }
             UiEvent::HelpPages(result) => self.on_help_pages(result),
             UiEvent::FramePresented => self.step_animation(),
             UiEvent::Action(a) => self.dispatch(a, &mut fx),
         }
+        self.settle_focus();
         let center = (self.focus == Focus::Center)
             .then(|| self.tab().map(|t| t.focus))
             .flatten();
@@ -1247,8 +1472,28 @@ impl App {
             self.damage.bars = true;
         }
         self.sync_search();
+        let keymap_context = self.panel_worktree().and_then(|path| {
+            self.store.worktrees()?.iter()
+                .find(|worktree| worktree.path == path)
+                .map(|worktree| worktree.id.clone())
+        });
+        if keymap_context != self.keymap_context {
+            self.refresh_keymap_from_config();
+        }
         self.sync_blink();
         self.surfaces_epilogue();
+        let active_setup_step = match self.surfaces.overlay.as_ref() {
+            Some(crate::surfaces::Overlay::SetupWizard(state)) => state.current,
+            _ => self.surfaces.setup_state.current,
+        };
+        self.surfaces.prefs.setup_step = active_setup_step;
+        if self.surfaces.prefs.setup_step != saved_setup_step
+            || self.surfaces.prefs.setup_complete != saved_setup_complete
+            || self.surfaces.prefs.setup_started != saved_setup_started
+            || self.surfaces.prefs.setup_run_complete != saved_setup_run_complete
+        {
+            fx.push(Effect::PersistSetupProgress(Box::new(self.surfaces.prefs.clone())));
+        }
         if self.damage.full || self.damage.chrome || self.damage.switch {
             self.sync_sizes(&mut fx);
         }
@@ -1273,7 +1518,16 @@ impl App {
     }
 
     fn collect_output(&mut self, now: Instant) {
-        let visible: Vec<PaneId> = self.tab().map(|t| t.tree.pane_ids()).unwrap_or_default();
+        // The panes on screen: a narrow window can hide the active tab's own
+        // panes behind the sidebar or the details, and their output must not
+        // wake a repaint of a zone that is not drawn.
+        let layout = self.layout();
+        let visible: Vec<PaneId> = layout
+            .panes
+            .iter()
+            .chain(&layout.pin_panes)
+            .map(|pane| pane.id)
+            .collect();
         let watched = self
             .panel_visible
             .then(|| self.panel_shown.clone())
@@ -1341,8 +1595,30 @@ impl App {
         }
     }
 
+    /// The layout with the sidebar in it, for scroll bounds: a narrow window
+    /// shows another zone, but the roster still changes underneath, and its
+    /// saved scroll must be clamped against the sidebar's own geometry.
+    fn sidebar_layout(&self) -> Layout {
+        let current = self.layout();
+        if current.sidebar.is_some()
+            || !self.is_narrow()
+            || self.session.zoom() == Grow::Fullscreen
+        {
+            return current;
+        }
+        let l = layout::compute_adaptive(
+            &LayoutInput {
+                bottom_band: 0.0,
+                ..self.layout_input()
+            },
+            self.tab().map(|t| &t.tree),
+            layout::NarrowZone::Sidebar,
+        );
+        self.tui_layout(l)
+    }
+
     fn max_scroll(&self) -> f32 {
-        let l = self.layout();
+        let l = self.sidebar_layout();
         let Some(side) = l.sidebar else { return 0.0 };
         let total = self.sidebar_geometry.content_height()
             + (crate::ui::tokens::space::SM * self.scale).round();
@@ -1388,9 +1664,12 @@ impl App {
                         && self.store.mark_all_stale(self.wall_now_ms()) > 0
                     {
                         let stale = self.worktrees_stale();
-                        if let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay {
+                        if let Some(crate::surfaces::Overlay::Search(state)) =
+                            &mut self.surfaces.overlay
+                        {
                             state.stale = stale;
-                            state.message = Some("worktree data is stale; waiting for a live update".into());
+                            state.message =
+                                Some("worktree data is stale; waiting for a live update".into());
                         }
                         self.input_chrome();
                     }
@@ -1423,14 +1702,31 @@ impl App {
             NetEvent::SearchReplaceResult { generation, result } => {
                 self.search_replace_result(generation, result, fx);
             }
-            NetEvent::LaunchCatalogResult { generation, result } => self.launch_catalog_result(generation, result),
-            NetEvent::LaunchOpenResult { generation, result } => self.launch_open_result(generation, result, fx),
+            NetEvent::LaunchCatalogResult { generation, result } => {
+                self.launch_catalog_result(generation, result)
+            }
+            NetEvent::LaunchOpenResult { generation, result } => {
+                self.launch_open_result(generation, result, fx)
+            }
             NetEvent::LaunchFeature(available) => {
                 let was_available = self.launch_v1;
                 self.launch_v1 = available;
                 if let Some(crate::surfaces::Overlay::Launch(state)) = &mut self.surfaces.overlay {
-                    if !available { self.launch_generation = self.launch_generation.wrapping_add(1); state.generation = self.launch_generation; state.launching = false; state.loading = false; state.error = Some("not available on this daemon".into()); }
-                    else if !was_available { self.launch_generation = self.launch_generation.wrapping_add(1); state.generation = self.launch_generation; state.loading = true; state.error = None; fx.push(Effect::Net(NetCmd::LaunchCatalog { generation: state.generation })); }
+                    if !available {
+                        self.launch_generation = self.launch_generation.wrapping_add(1);
+                        state.generation = self.launch_generation;
+                        state.launching = false;
+                        state.loading = false;
+                        state.error = Some("not available on this daemon".into());
+                    } else if !was_available {
+                        self.launch_generation = self.launch_generation.wrapping_add(1);
+                        state.generation = self.launch_generation;
+                        state.loading = true;
+                        state.error = None;
+                        fx.push(Effect::Net(NetCmd::LaunchCatalog {
+                            generation: state.generation,
+                        }));
+                    }
                 }
                 self.input_chrome();
             }
@@ -1451,7 +1747,8 @@ impl App {
                 let notifications_new =
                     f.notifications_v1 && !self.daemon_features.notifications_v1;
                 let calendar_new = f.calendar_v1 && !self.daemon_features.calendar_v1;
-                let calendar_was_ready = self.daemon_features.calendar_v1 && self.daemon_features.views_v1;
+                let calendar_was_ready =
+                    self.daemon_features.calendar_v1 && self.daemon_features.views_v1;
                 let pipeline_new = f.pipeline_v1 && !self.daemon_features.pipeline_v1;
                 let shares_new = f.shares_v1 && !self.daemon_features.shares_v1;
                 let search_new = f.search_v1 && !self.daemon_features.search_v1;
@@ -1479,15 +1776,29 @@ impl App {
                     })));
                 }
                 self.on_notifications_feature(f.notifications_v1, notifications_new, fx);
-                if pipeline_new && matches!(self.surfaces.overlay, Some(crate::surfaces::Overlay::Pipeline(_))) {
+                if pipeline_new
+                    && matches!(
+                        self.surfaces.overlay,
+                        Some(crate::surfaces::Overlay::Pipeline(_))
+                    )
+                {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Pipeline)));
                 }
-                if shares_new && matches!(self.surfaces.overlay, Some(crate::surfaces::Overlay::Shares(_))) {
+                if shares_new
+                    && matches!(
+                        self.surfaces.overlay,
+                        Some(crate::surfaces::Overlay::Shares(_))
+                    )
+                {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Shares)));
                 }
-                if let Some(crate::surfaces::Overlay::Calendar(state)) = &mut self.surfaces.overlay {
+                if let Some(crate::surfaces::Overlay::Calendar(state)) = &mut self.surfaces.overlay
+                {
                     let ready = f.calendar_v1 && f.views_v1;
-                    let topic = Topic::Calendar { year: state.year, month: state.month };
+                    let topic = Topic::Calendar {
+                        year: state.year,
+                        month: state.month,
+                    };
                     state.available = ready;
                     if ready && (calendar_new || !calendar_was_ready) {
                         fx.push(Effect::Net(NetCmd::Subscribe(topic)));
@@ -1535,8 +1846,14 @@ impl App {
                 // the daemon's current word on it: it ends a wait on it.
                 self.settle_outcomes_for_topic(&topic);
             }
-            NetEvent::OutcomeUnknown { affects, what } => self.on_outcome_unknown(affects, what, fx),
-            NetEvent::Throttled { what, retry_in_ms, attempt } => {
+            NetEvent::OutcomeUnknown { affects, what } => {
+                self.on_outcome_unknown(affects, what, fx)
+            }
+            NetEvent::Throttled {
+                what,
+                retry_in_ms,
+                attempt,
+            } => {
                 if retry_in_ms == 0 {
                     // The wait is over (the repeat is on its way): take the
                     // countdown away, unless something newer replaced it.
@@ -1569,24 +1886,27 @@ impl App {
                 }
             }
             NetEvent::PaneSession { pane, session } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.label = session.clone();
-                    p.session = Some(session.clone());
-                    self.damage.chrome = true;
-                }
-                // The pane's session is part of the shared model (and so of
-                // what is saved): only the authority records it.
-                if self.tui_pane() != Some(pane) && self.session.model().pane(pane).is_some() {
-                    match self
-                        .session
-                        .author(thegn_ui_core::session::SessionOp::SetPaneSession { pane, session })
-                    {
-                        Ok(out) => {
-                            if out.changed() {
-                                self.schedule_persist();
+                if self.pending_pin_kills.remove(&pane) {
+                    fx.push(Effect::Net(NetCmd::Kill { session }));
+                } else {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.label = session.clone();
+                        p.session = Some(session.clone());
+                        self.damage.chrome = true;
+                    }
+                    // The pane's session is part of the shared model (and so of
+                    // what is saved): only the authority records it.
+                    if self.tui_pane() != Some(pane) && self.session.model().owns_pane(pane) {
+                        match self.session.author(
+                            thegn_ui_core::session::SessionOp::SetPaneSession { pane, session },
+                        ) {
+                            Ok(out) => {
+                                if out.changed() {
+                                    self.schedule_persist();
+                                }
                             }
+                            Err(e) => log::debug!("pane {pane}: its session was not recorded: {e}"),
                         }
-                        Err(e) => log::debug!("pane {pane}: its session was not recorded: {e}"),
                     }
                 }
             }
@@ -1639,23 +1959,23 @@ impl App {
                 {
                     self.damage.statusbar = true;
                 }
-                if crate::app::overlay_data::refusal_for(
-                    "notifications",
-                    self.notice.as_deref(),
-                )
-                .is_some()
+                if crate::app::overlay_data::refusal_for("notifications", self.notice.as_deref())
+                    .is_some()
                     && self.refused_topics.insert(Topic::Notifications)
                 {
                     self.input_chrome();
                 }
                 for (name, topic) in [("pipeline", Topic::Pipeline), ("shares", Topic::Shares)] {
-                    if crate::app::overlay_data::refusal_for(name, self.notice.as_deref()).is_some() {
+                    if crate::app::overlay_data::refusal_for(name, self.notice.as_deref()).is_some()
+                    {
                         self.refused_topics.insert(topic);
                         self.damage.chrome = true;
                     }
                 }
-                if crate::app::overlay_data::refusal_for("pipeline", self.notice.as_deref()).is_some()
-                    && let Some(crate::surfaces::Overlay::Pipeline(state)) = &mut self.surfaces.overlay
+                if crate::app::overlay_data::refusal_for("pipeline", self.notice.as_deref())
+                    .is_some()
+                    && let Some(crate::surfaces::Overlay::Pipeline(state)) =
+                        &mut self.surfaces.overlay
                 {
                     state.next_tick = None;
                 }
@@ -1675,7 +1995,11 @@ impl App {
                         }
                     }
                     Some(crate::surfaces::Overlay::Calendar(s)) => {
-                        if let Some(reason) = crate::surfaces::calendar::refusal(s.year, s.month, self.notice.as_deref()) {
+                        if let Some(reason) = crate::surfaces::calendar::refusal(
+                            s.year,
+                            s.month,
+                            self.notice.as_deref(),
+                        ) {
                             s.refusal = Some(reason);
                         }
                     }
@@ -1702,7 +2026,12 @@ impl App {
                 let stale = self.worktrees_stale();
                 if let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay {
                     state.stale = stale;
-                    if !stale && state.message.as_deref().is_some_and(|m| m.contains("stale")) {
+                    if !stale
+                        && state
+                            .message
+                            .as_deref()
+                            .is_some_and(|m| m.contains("stale"))
+                    {
                         state.message = None;
                     }
                 }
@@ -1747,6 +2076,7 @@ impl App {
                 }
             }
             Topic::Status => self.input_bars(),
+            Topic::Config => self.refresh_keymap_from_config(),
             Topic::Panel { worktree, section } => {
                 if *section == crate::net::PanelSection::Review {
                     self.on_review_topic(worktree);
@@ -1791,9 +2121,13 @@ impl App {
                 self.damage.chrome = true;
             }
             Topic::Calendar { year, month } => {
-                self.refused_topics.remove(&Topic::Calendar { year: *year, month: *month });
+                self.refused_topics.remove(&Topic::Calendar {
+                    year: *year,
+                    month: *month,
+                });
                 if let Some(crate::surfaces::Overlay::Calendar(state)) = &mut self.surfaces.overlay
-                    && state.year == *year && state.month == *month
+                    && state.year == *year
+                    && state.month == *month
                 {
                     state.refusal = None;
                 }
@@ -1808,8 +2142,13 @@ impl App {
 
     /// The daemon ended `topic`.
     fn on_view_gone(&mut self, topic: &Topic) {
+        if matches!(topic, Topic::Config) {
+            self.refresh_keymap_from_config();
+        }
         self.on_widget_view_gone(topic);
-        if matches!(topic, Topic::Pipeline | Topic::Shares) { self.damage.chrome = true; }
+        if matches!(topic, Topic::Pipeline | Topic::Shares) {
+            self.damage.chrome = true;
+        }
         if topic == &Topic::Pipeline
             && let Some(crate::surfaces::Overlay::Pipeline(state)) = &mut self.surfaces.overlay
         {
@@ -2013,9 +2352,11 @@ impl App {
     }
 
     fn content_of(&self, pane: PaneId) -> Option<Rect> {
-        self.layout()
+        let layout = self.layout();
+        layout
             .panes
             .iter()
+            .chain(&layout.pin_panes)
             .find(|p| p.id == pane)
             .map(|p| p.content)
     }
@@ -2024,7 +2365,7 @@ impl App {
     /// layout change). Observers are never resized.
     fn sync_sizes(&mut self, fx: &mut Vec<Effect>) {
         let l = self.layout();
-        for g in &l.panes {
+        for g in l.panes.iter().chain(&l.pin_panes) {
             let fit = self.fit(g.content);
             if self.tui_pane() == Some(g.id) {
                 // The TUI's PTY follows the window after a debounce.
@@ -2056,6 +2397,8 @@ impl App {
     /// Run one action. The single dispatch point for keys, clicks and the
     /// palette.
     pub fn dispatch(&mut self, action: UiAction, fx: &mut Vec<Effect>) {
+        // A prefix belongs to the current keyboard owner; any dispatched UI
+        // action may change that owner or put a modal surface above it.
         if locala_lifecycle::dispatch(self, &action, fx) {
             return;
         }
@@ -2064,7 +2407,39 @@ impl App {
         {
             return;
         }
+        if matches!(
+            &action,
+            UiAction::MediaPlayPause
+                | UiAction::MediaNext
+                | UiAction::MediaPrevious
+                | UiAction::MediaShuffleToggle
+                | UiAction::MediaLoopCycle
+                | UiAction::MediaVolumeUp
+                | UiAction::MediaVolumeDown
+                | UiAction::MediaSeekForward
+                | UiAction::MediaSeekBack
+        ) && let Some(crate::surfaces::Overlay::Media(state)) = &mut self.surfaces.overlay
+        {
+            state.loading = true;
+            state.error = None;
+        }
         match action {
+            UiAction::SetInputMode(mode) => {
+                self.input.mode = mode;
+                self.input.seq.clear();
+                self.damage.statusbar = true;
+                self.urgent = true;
+            }
+            UiAction::MediaPlayPause => fx.push(Effect::Media(MediaCommand::PlayPause)),
+            UiAction::MediaNext => fx.push(Effect::Media(MediaCommand::Next)),
+            UiAction::MediaPrevious => fx.push(Effect::Media(MediaCommand::Previous)),
+            UiAction::MediaShuffleToggle => fx.push(Effect::Media(MediaCommand::ShuffleToggle)),
+            UiAction::MediaLoopCycle => fx.push(Effect::Media(MediaCommand::LoopCycle)),
+            UiAction::MediaVolumeUp => fx.push(Effect::Media(MediaCommand::VolumeUp)),
+            UiAction::MediaVolumeDown => fx.push(Effect::Media(MediaCommand::VolumeDown)),
+            UiAction::MediaSeekForward => fx.push(Effect::Media(MediaCommand::SeekForward)),
+            UiAction::MediaSeekBack => fx.push(Effect::Media(MediaCommand::SeekBack)),
+            UiAction::MediaOpenPanel => self.dispatch_surface(&action, fx),
             UiAction::SwitchAccount | UiAction::SwitchBundle | UiAction::SwitchIdentity => {
                 self.dispatch_bindings_action(&action, fx);
             }
@@ -2093,8 +2468,10 @@ impl App {
             | UiAction::OpenPipelineBoard
             | UiAction::OpenShares
             | UiAction::OpenCalendar
+            | UiAction::SetupWizard
             | UiAction::ThemeBuilderOpen
             | UiAction::ShowDiff
+            | UiAction::Rollback
             | UiAction::GitFetch
             | UiAction::GitPull
             | UiAction::GitPush
@@ -2104,6 +2481,7 @@ impl App {
                 if matches!(
                     action,
                     UiAction::ShowDiff
+                        | UiAction::Rollback
                         | UiAction::GitFetch
                         | UiAction::GitPull
                         | UiAction::GitPush
@@ -2149,9 +2527,83 @@ impl App {
                     self.close_pane(id, fx);
                 }
             }
+            UiAction::PinFocused => {
+                if let Some(id) = self.tab().map(|tab| tab.focus)
+                    && self.panes.contains_key(&id)
+                    && !self.session.model().pins.iter().any(|pin| pin.pane == id)
+                {
+                    let op = thegn_ui_core::session::SessionOp::PromotePaneToPin { pane: id };
+                    if let Some(out) = self.run_op(op) {
+                        // `finish` mirrors the model's pins into the client's
+                        // strip (and drops a selection it does not list yet):
+                        // select the new pin only after it is there.
+                        self.finish(out, fx);
+                        self.session.pin_strip_mut().select(id);
+                        // The keyboard stays with the pane just pinned.
+                        self.focus_pin(id, fx);
+                    }
+                }
+            }
+            UiAction::Unpin => {
+                let selected = self.session.pin_strip().selected;
+                if let Some(id) = selected {
+                    self.unpin(id, fx);
+                }
+            }
+            UiAction::PromotePin => {
+                let selected = self.session.pin_strip().selected;
+                if let (Some(id), Some(tab)) = (
+                    selected.filter(|id| self.panes.contains_key(id)),
+                    self.tab().and_then(|tab| tab.id),
+                ) {
+                    let op =
+                        thegn_ui_core::session::SessionOp::PromotePinToCenter { pane: id, tab };
+                    if let Some(out) = self.run_op(op) {
+                        self.finish(out, fx);
+                        self.focus_pane(id);
+                        self.focus = Focus::Center;
+                        self.input_chrome();
+                    }
+                }
+            }
+            UiAction::ToggleStrip => {
+                if let Some(out) = self.run_op(thegn_ui_core::session::SessionOp::TogglePinStrip) {
+                    self.finish(out, fx);
+                    if !self.session.model().pin_strip_visible
+                        && self
+                            .tab()
+                            .is_some_and(|tab| self.session.pin_strip().panes.contains(&tab.focus))
+                    {
+                        if let Some(visible) = self.layout().panes.first().map(|pane| pane.id) {
+                            self.focus_pane(visible);
+                        } else {
+                            // No terminal is visible to receive input while the
+                            // strip is hidden. Keep keyboard and paste off the
+                            // hidden focused pane.
+                            self.focus = Focus::Sidebar;
+                        }
+                    }
+                    self.geometry();
+                }
+            }
+            UiAction::GrowStrip | UiAction::ShrinkStrip => {
+                let op = if action == UiAction::GrowStrip {
+                    thegn_ui_core::session::SessionOp::GrowPinStrip
+                } else {
+                    thegn_ui_core::session::SessionOp::ShrinkPinStrip
+                };
+                if let Some(out) = self.run_op(op) {
+                    self.finish(out, fx);
+                    self.geometry();
+                }
+            }
             UiAction::SyncPanes => self.toggle_sync_panes(),
-            UiAction::ToggleSidebar if self.is_narrow() => self.narrow_toggle(Focus::Sidebar, fx),
-            UiAction::TogglePanel if self.is_narrow() => self.narrow_toggle(Focus::Panel, fx),
+            UiAction::ToggleSidebar if self.is_narrow_with(Focus::Sidebar) => {
+                self.narrow_toggle(Focus::Sidebar, fx)
+            }
+            UiAction::TogglePanel if self.is_narrow_with(Focus::Panel) => {
+                self.narrow_toggle(Focus::Panel, fx)
+            }
             UiAction::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 if self.sidebar_visible {
@@ -2174,6 +2626,13 @@ impl App {
             UiAction::FocusNextRegion => self.focus_region(true, fx),
             UiAction::FocusPrevRegion => self.focus_region(false, fx),
             UiAction::FocusSidebar => {
+                if self.session.zoom() == Grow::Fullscreen {
+                    // A fullscreen pane takes the window: the sidebar has no
+                    // room, so the keyboard stays with the pane.
+                    self.focus = Focus::Center;
+                    self.input_chrome();
+                    return;
+                }
                 if !self.sidebar_visible {
                     self.sidebar_visible = true;
                     self.geometry();
@@ -2188,10 +2647,7 @@ impl App {
                 self.input_chrome();
             }
             UiAction::FocusCenter => {
-                if !self.tabs.is_empty() {
-                    self.focus = Focus::Center;
-                    self.input_chrome();
-                }
+                self.focus_visible_pane(fx);
             }
             UiAction::NextTab | UiAction::PrevTab => {
                 let n = self.tabs.len();
@@ -2216,13 +2672,20 @@ impl App {
                 self.damage.statusbar = true;
                 self.urgent = true;
             }
+            UiAction::ToggleRecorder => fx.push(Effect::ToggleRecorder),
             UiAction::SwitchFont => {
-                self.notice = Some(
-                    "only one bundled monospace face is available: DejaVu Sans Mono".into(),
+                let mut fonts = self.font_families.clone();
+                fonts.sort_by_key(|name| name.to_lowercase());
+                let mut actions = vec![UiAction::SelectFont(self.mono_family.clone())];
+                actions.extend(
+                    fonts
+                        .into_iter()
+                        .filter(|name| name != &self.mono_family)
+                        .map(UiAction::SelectFont),
                 );
-                self.damage.statusbar = true;
-                self.urgent = true;
+                self.open_palette_with(actions);
             }
+            UiAction::SelectFont(name) => self.select_font(name, fx),
             UiAction::ToggleInteractive => self.toggle_interactive(fx),
             UiAction::FocusPane(m) | UiAction::NavPane(m) => self.move_focus(m),
             UiAction::Close => self.close_focused(fx),
@@ -2263,6 +2726,25 @@ impl App {
                 self.damage.full = true;
                 self.urgent = true;
             }
+            UiAction::SwitchProfile => {
+                #[cfg(target_arch = "wasm32")]
+                self.native_action_unavailable(
+                    "Profile switching requires the native desktop client.",
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                self.open_palette_with(self.profile_actions.clone());
+            }
+            UiAction::SwitchProfileTo(name) => {
+                if name == self.profile_current {
+                    self.notice = Some(format!("Profile {name} is already active."));
+                    self.input_chrome();
+                } else {
+                    fx.push(Effect::OpenProfile(name));
+                }
+            }
+            UiAction::ToggleCorner => self.native_action_unavailable(
+                "Corner video pins are unavailable in the native GUI; they require the TUI's local terminal graphics path.",
+            ),
             UiAction::SetTheme(name) => match self.resolve_theme(&name) {
                 Some(t) => {
                     self.theme = t;
@@ -2278,19 +2760,24 @@ impl App {
             UiAction::Paste if self.search.is_some() || self.palette.is_some() => {
                 fx.push(Effect::ReadClipboard)
             }
-            UiAction::Paste => match self.focused() {
-                Some(p) if p.interactive => fx.push(Effect::ReadClipboard),
-                _ => {
+            UiAction::Paste => {
+                if self.terminal_visible_and_focused() {
+                    fx.push(Effect::ReadClipboard);
+                } else {
                     self.notice = Some("paste: focus an interactive pane first".into());
                     self.damage.statusbar = true;
                     self.urgent = true;
                 }
-            },
+            }
             UiAction::CopySelection => self.copy_selection(fx),
             UiAction::CopyPane => self.copy_pane(fx),
             UiAction::SearchPane => self.open_search(),
-            UiAction::SearchFiles => self.open_search_overlay(crate::surfaces::search::Mode::Search, fx),
-            UiAction::SearchReplaceOpen => self.open_search_overlay(crate::surfaces::search::Mode::Replace, fx),
+            UiAction::SearchFiles => {
+                self.open_search_overlay(crate::surfaces::search::Mode::Search, fx)
+            }
+            UiAction::SearchReplaceOpen => {
+                self.open_search_overlay(crate::surfaces::search::Mode::Replace, fx)
+            }
             UiAction::LaunchMenu => self.open_launch_menu(fx),
             UiAction::CloseSearch => self.close_search(true),
             UiAction::SearchNext => self.search_step(thegn_term::select::SearchDirection::Forward),
@@ -2346,6 +2833,14 @@ impl App {
         }
     }
 
+    /// Surface a host-only action gap in the normal GUI status area instead of
+    /// accepting a key or palette activation as a silent no-op.
+    fn native_action_unavailable(&mut self, message: &str) {
+        self.notice = Some(message.to_string());
+        self.damage.statusbar = true;
+        self.urgent = true;
+    }
+
     fn toggle_interactive(&mut self, fx: &mut Vec<Effect>) {
         let Some(id) = self.tab().map(|t| t.focus) else {
             return;
@@ -2391,12 +2886,20 @@ impl App {
             UiAction::SplitRight,
             UiAction::SplitDown,
             UiAction::ClosePane,
+            UiAction::PinFocused,
+            UiAction::PromotePin,
+            UiAction::Unpin,
+            UiAction::ToggleStrip,
+            UiAction::GrowStrip,
+            UiAction::ShrinkStrip,
             UiAction::CloseActiveTab,
             UiAction::ToggleSidebar,
             UiAction::TogglePanel,
             UiAction::FocusPanel,
             UiAction::SyncPanes,
             UiAction::TogglePerfHud,
+            UiAction::ToggleRecorder,
+            UiAction::MediaOpenPanel,
             UiAction::FocusSidebar,
             UiAction::NextTab,
             UiAction::PrevTab,
@@ -2415,12 +2918,23 @@ impl App {
             UiAction::OpenPipelineBoard,
             UiAction::OpenShares,
             UiAction::OpenCalendar,
+            UiAction::SetupWizard,
             UiAction::ThemeBuilderOpen,
             UiAction::ShowDiff,
+            UiAction::Rollback,
             UiAction::GitFetch,
             UiAction::GitPull,
             UiAction::GitPush,
             UiAction::GitUnstageAll,
+            UiAction::MediaPlayPause,
+            UiAction::MediaNext,
+            UiAction::MediaPrevious,
+            UiAction::MediaShuffleToggle,
+            UiAction::MediaLoopCycle,
+            UiAction::MediaVolumeUp,
+            UiAction::MediaVolumeDown,
+            UiAction::MediaSeekForward,
+            UiAction::MediaSeekBack,
             UiAction::ToggleAppKeys,
             UiAction::DismissToasts,
             UiAction::Paste,
@@ -2438,9 +2952,15 @@ impl App {
             UiAction::ToggleFit,
             UiAction::Refresh,
             UiAction::Redraw,
+            UiAction::SwitchProfile,
+            UiAction::ToggleCorner,
             UiAction::Quit,
             UiAction::Detach,
             UiAction::ToggleKeyLock,
+            UiAction::SetInputMode(crate::actions::InputMode::Normal),
+            UiAction::SetInputMode(crate::actions::InputMode::VimNormal),
+            UiAction::SetInputMode(crate::actions::InputMode::VimInsert),
+            UiAction::SetInputMode(crate::actions::InputMode::Emacs),
             UiAction::ScrollUp,
             UiAction::ScrollDown,
             UiAction::SidebarNarrower,
@@ -2537,6 +3057,16 @@ impl App {
                             .map(session_label)
                             .unwrap_or_default();
                         format!("Attach session: {label}")
+                    }
+                    UiAction::SwitchProfileTo(name) => {
+                        if *name == self.profile_current {
+                            format!("Profile: {name} ✓ (current)")
+                        } else {
+                            format!("Profile: {name}")
+                        }
+                    }
+                    UiAction::SelectFont(name) if name == &self.mono_family => {
+                        format!("Current font: {name}")
                     }
                     other => other.label(),
                 };
@@ -2696,18 +3226,31 @@ impl App {
     }
 
     fn send_input(&mut self, bytes: Vec<u8>, mirror: bool, fx: &mut Vec<Effect>) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.focus != Focus::Center {
             return;
         }
+        let layout = self.layout();
+        let visible: HashSet<PaneId> = layout
+            .panes
+            .iter()
+            .chain(&layout.pin_panes)
+            .map(|pane| pane.id)
+            .collect();
         let Some((focused, tab_panes)) = self.tab().map(|tab| (tab.focus, tab.tree.pane_ids()))
         else {
             return;
         };
+        if !visible.contains(&focused) {
+            return;
+        }
         let interactive = |id: PaneId| self.panes.get(&id).is_some_and(|pane| pane.interactive);
         let ids = sync_panes::destinations(
             mirror,
             (focused, interactive(focused)),
-            tab_panes.into_iter().map(|id| (id, interactive(id))),
+            tab_panes
+                .into_iter()
+                .filter(|id| visible.contains(id))
+                .map(|id| (id, interactive(id))),
         );
         let sent_any = !ids.is_empty();
         for id in ids {
@@ -2873,6 +3416,7 @@ impl App {
             | Hit::MastPalette
             | Hit::MastSidebar
             | Hit::MastPanel
+            | Hit::MastTerminal
             | Hit::MastTui => CursorKind::Pointer,
             Hit::Pane(id) if self.panes.get(&id).is_some_and(|p| p.hover_link.is_some()) => {
                 CursorKind::Pointer
@@ -2901,6 +3445,7 @@ impl App {
             | Hit::MastPalette
             | Hit::MastSidebar
             | Hit::MastPanel
+            | Hit::MastTerminal
             | Hit::MastTui
             | Hit::Surface(_) => 2,
             _ => 0,
@@ -2918,7 +3463,7 @@ impl App {
     }
 
     fn pane_cell(&self, l: &Layout, id: PaneId, x: f32, y: f32) -> Option<(u16, u16)> {
-        let g = l.panes.iter().find(|p| p.id == id)?;
+        let g = l.panes.iter().chain(&l.pin_panes).find(|p| p.id == id)?;
         let p = self.panes.get(&id)?;
         let (rows, cols) = p.term.size();
         let (cw, ch) = (self.cell.0.max(1.0), self.cell.1.max(1.0));
@@ -2978,8 +3523,9 @@ impl App {
             }
             Some(Drag::Split(sp)) => {
                 let pos = if sp.dir == Dir::Row { x } else { y };
+                let pinned = self.session.pin_strip().panes.clone();
                 if let Some(tree) = self.session.drag_tree()
-                    && layout::drag_splitter(tree, &sp, pos)
+                    && layout::drag_projected_splitter(tree, &pinned, &sp, pos)
                 {
                     self.project();
                     self.geometry();
@@ -3103,7 +3649,7 @@ impl App {
             }
             (Hit::Tab(i), PointerButton::Left) => {
                 self.switch_tab(i);
-                self.focus = Focus::Center;
+                self.focus_visible_pane(fx);
             }
             (Hit::Tab(i), PointerButton::Middle) | (Hit::TabClose(i), PointerButton::Left) => {
                 self.close_tab(i, fx)
@@ -3113,10 +3659,16 @@ impl App {
             (Hit::MastPalette, PointerButton::Left) => self.dispatch(UiAction::OpenPalette, fx),
             (Hit::MastSidebar, PointerButton::Left) => self.dispatch(UiAction::ToggleSidebar, fx),
             (Hit::MastPanel, PointerButton::Left) => self.dispatch(UiAction::TogglePanel, fx),
+            (Hit::MastTerminal, PointerButton::Left) => self.narrow_return(),
             (Hit::MastTui, PointerButton::Left) => self.dispatch(UiAction::EnterTuiMode, fx),
             (Hit::PaneMode(id), PointerButton::Left) => {
                 self.focus_pane(id);
                 self.dispatch(UiAction::ToggleInteractive, fx);
+            }
+            (Hit::PinPane(id), PointerButton::Left) => {
+                self.session.pin_strip_mut().select(id);
+                self.focus_pin(id, fx);
+                self.input_chrome();
             }
             (Hit::PaneButton(id, b), PointerButton::Left) => {
                 self.focus_pane(id);
@@ -3133,7 +3685,11 @@ impl App {
             (Hit::Pane(id) | Hit::PaneHeader(id), _) => {
                 let focus_click =
                     self.tab().is_some_and(|t| t.focus != id) || self.focus != Focus::Center;
-                if focus_click {
+                if self.session.pin_strip().panes.contains(&id) {
+                    self.session.pin_strip_mut().select(id);
+                    self.focus_pin(id, fx);
+                    self.input_chrome();
+                } else if focus_click {
                     self.focus_pane(id);
                 }
                 if matches!(h, Hit::Pane(_)) {
@@ -3220,35 +3776,35 @@ impl App {
 }
 
 mod bindings_ops;
-mod calendar_ops;
-pub mod theme_builder_ops;
-mod pipeline_ops;
 pub mod blink;
-pub mod dialog;
+mod calendar_ops;
 mod ci_ops;
+pub mod dialog;
 mod diff_git;
 mod diff_keys;
 mod git_ops;
-mod launch_menu;
-pub mod outcome;
 pub mod input;
+mod launch_menu;
 pub mod layout_restore;
 pub mod links;
 mod locala_lifecycle;
 pub mod menu;
 pub mod motion;
 pub mod net_hooks;
+pub mod outcome;
 pub mod overlay_data;
 pub mod pair;
 pub mod panel_focus;
 pub mod panel_git;
 pub mod panel_scroll;
+pub mod pin_strip;
+mod pipeline_ops;
 mod registers_ops;
 pub mod reqs;
 mod review_ops;
-mod search_global;
 pub mod scroll;
 pub mod search;
+mod search_global;
 pub mod selection;
 pub mod session;
 mod session_actions;
@@ -3256,6 +3812,7 @@ mod session_app;
 pub mod sidebar_ops;
 mod surfaces_app;
 pub mod sync_panes;
+pub mod theme_builder_ops;
 pub mod tui_mode;
 pub mod view_store;
 

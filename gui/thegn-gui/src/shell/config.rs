@@ -54,15 +54,38 @@ pub struct ClientConfig {
     pub theme: Option<String>,
     /// The terminal font size, logical px; `None` is the default.
     pub font_px: Option<f32>,
+    /// The terminal monospaced family; `None` selects bundled DejaVu Sans Mono.
+    pub font_family: Option<String>,
     /// The frame-latency mode; `None` is the default (balanced).
     pub latency: Option<LatencyMode>,
     /// `(action id, chord)` overrides, in file order.
     pub keybinds: Vec<(String, String)>,
+    /// `(mode, action id, chord)` overrides from nested `[keybinds.*]` tables.
+    pub mode_keybinds: Vec<(String, String, String)>,
     /// Named registers ([`crate::registers`]): text the user copied into one.
     pub registers: crate::registers::Registers,
     /// Themes made in the theme builder, offered beside the presets and
     /// selectable by name through `theme`.
     pub themes: Vec<CustomTheme>,
+    /// Last setup walkthrough step, retained when the user cancels.
+    pub setup_step: usize,
+    /// Whether the first-run walkthrough was finished.
+    pub setup_complete: bool,
+    /// Whether an eligible profile has already opened the first-run walkthrough.
+    pub setup_started: bool,
+    /// Whether the currently active walkthrough run reached Finish. This is
+    /// independent of `setup_complete`, which suppresses first-run opening.
+    pub setup_run_complete: bool,
+}
+
+/// A preference key deliberately changed in Settings. Launch overrides for all
+/// other keys stay transient when a different setting is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSetting {
+    OptionAsMeta,
+    AppFirst,
+    Osc52Write,
+    ReducedMotion,
 }
 
 /// The word a latency mode is written as.
@@ -110,10 +133,51 @@ fn check_latency(word: &str) -> Result<LatencyMode, String> {
 }
 
 impl ClientConfig {
+    /// Recover only the durable walkthrough checkpoint from a damaged
+    /// preference file. A bad unrelated preference must not erase the user's
+    /// place in setup when the normal all-or-nothing parse fails.
+    pub fn setup_progress_from_toml(src: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw in src.lines() {
+            let line = strip_comment(raw).trim();
+            if line.starts_with('[') {
+                break;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match unquote(key.trim()) {
+                "setup_step" => {
+                    if let Ok(step) = value.trim().parse() {
+                        cfg.setup_step = step;
+                    }
+                }
+                "setup_complete" => match value.trim() {
+                    "true" => cfg.setup_complete = true,
+                    "false" => cfg.setup_complete = false,
+                    _ => {}
+                },
+                "setup_started" => match value.trim() {
+                    "true" => cfg.setup_started = true,
+                    "false" => cfg.setup_started = false,
+                    _ => {}
+                },
+                "setup_run_complete" => match value.trim() {
+                    "true" => cfg.setup_run_complete = true,
+                    "false" => cfg.setup_run_complete = false,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        cfg
+    }
+
     /// Parse the `gui.toml` subset. Errors name the line.
     pub fn parse_toml(src: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut in_keybinds = false;
+        let mut keybind_mode: Option<String> = None;
         let mut in_registers = false;
         // The `[theme.NAME]` table being read, and where `theme = ` was said.
         let mut in_theme: Option<usize> = None;
@@ -122,8 +186,7 @@ impl ClientConfig {
             let at = |msg: &str| format!("line {}: {msg}", n + 1);
             // A register's text is a JSON string, whose `\"` the comment
             // scanner would misread: those lines are parsed whole.
-            if in_registers && !raw.trim_start().starts_with(['#', '[']) && !raw.trim().is_empty()
-            {
+            if in_registers && !raw.trim_start().starts_with(['#', '[']) && !raw.trim().is_empty() {
                 let (key, value) = raw
                     .split_once('=')
                     .ok_or_else(|| at("expected `name = \"text\"`"))?;
@@ -137,7 +200,15 @@ impl ClientConfig {
                 cfg.registers.insert(name, text);
                 continue;
             }
-            let line = strip_comment(raw).trim();
+            // Key chords are intentionally literal: `Alt \` is represented
+            // as `"Alt \"` in this TOML subset, so its final quote must
+            // close the value even though a TOML string would escape it.
+            let line = if in_keybinds {
+                strip_literal_comment(raw)
+            } else {
+                strip_comment(raw)
+            }
+            .trim();
             if line.is_empty() {
                 continue;
             }
@@ -146,7 +217,14 @@ impl ClientConfig {
                     .strip_suffix(']')
                     .ok_or_else(|| at("unterminated table header"))?
                     .trim();
-                (in_keybinds, in_registers, in_theme) = (name == "keybinds", name == "registers", None);
+                in_keybinds = name == "keybinds" || name.starts_with("keybinds.");
+                keybind_mode = name.strip_prefix("keybinds.").map(str::to_string);
+                if let Some(mode) = &keybind_mode {
+                    if !["vim_normal", "vim_insert", "emacs"].contains(&mode.as_str()) {
+                        return Err(at(&format!("unknown keybind mode `{mode}`")));
+                    }
+                }
+                (in_registers, in_theme) = (name == "registers", None);
                 if let Some(theme) = name.strip_prefix("theme.") {
                     let theme = unquote(theme.trim());
                     if let Some(why) = crate::theme::custom_name_problem(theme) {
@@ -178,8 +256,8 @@ impl ClientConfig {
                     }
                     cfg.themes[i].base = base.to_string();
                 } else if let Some(role) = Role::from_key(key) {
-                    let color = saved_color(value)
-                        .ok_or_else(|| at("expected a quoted #rrggbb colour"))?;
+                    let color =
+                        saved_color(value).ok_or_else(|| at("expected a quoted #rrggbb colour"))?;
                     cfg.themes[i].colors.push((role, color));
                 } else {
                     return Err(at(&format!("unknown theme key `{key}`")));
@@ -191,7 +269,12 @@ impl ClientConfig {
                     .strip_prefix('"')
                     .and_then(|v| v.strip_suffix('"'))
                     .ok_or_else(|| at("a chord must be a quoted string"))?;
-                cfg.keybinds.push((key.to_string(), chord.to_string()));
+                if let Some(mode) = &keybind_mode {
+                    cfg.mode_keybinds
+                        .push((mode.clone(), key.to_string(), chord.to_string()));
+                } else {
+                    cfg.keybinds.push((key.to_string(), chord.to_string()));
+                }
                 continue;
             }
             let flag = || match value {
@@ -213,6 +296,14 @@ impl ClientConfig {
                 "steady_cursor" => cfg.steady_cursor = flag()?,
                 "reduced_motion" => cfg.reduced_motion = flag()?,
                 "high_contrast" => cfg.high_contrast = flag()?,
+                "setup_step" => {
+                    cfg.setup_step = value
+                        .parse()
+                        .map_err(|_| at("expected a setup step number"))?;
+                }
+                "setup_complete" => cfg.setup_complete = flag()?,
+                "setup_started" => cfg.setup_started = flag()?,
+                "setup_run_complete" => cfg.setup_run_complete = flag()?,
                 "theme" => {
                     let name = text()?.to_string();
                     chosen = Some((name.clone(), n + 1));
@@ -221,6 +312,12 @@ impl ClientConfig {
                 "font_px" => {
                     let px: f32 = value.parse().map_err(|_| at("expected a number"))?;
                     cfg.font_px = Some(check_font(px).map_err(|e| at(&e))?);
+                }
+                "font_family" => {
+                    cfg.font_family = Some(
+                        serde_json::from_str(value)
+                            .map_err(|_| at("font_family must be a quoted string"))?,
+                    )
                 }
                 "latency" => cfg.latency = Some(check_latency(text()?).map_err(|e| at(&e))?),
                 other => return Err(at(&format!("unknown key `{other}`"))),
@@ -268,15 +365,47 @@ impl ClientConfig {
                     let px = v.as_f64().ok_or("font_px: expected a number")? as f32;
                     cfg.font_px = Some(check_font(px)?);
                 }
+                "font_family" => {
+                    cfg.font_family = Some(word("font_family")?.to_string())
+                }
                 "latency" => cfg.latency = Some(check_latency(word("latency")?)?),
+                "setup_step" => {
+                    cfg.setup_step = v.as_u64().ok_or("setup_step: expected an integer")? as usize
+                }
+                "setup_complete" => cfg.setup_complete = flag("setup_complete")?,
+                "setup_started" => cfg.setup_started = flag("setup_started")?,
+                "setup_run_complete" => cfg.setup_run_complete = flag("setup_run_complete")?,
                 "keybinds" => {
                     let m = v.as_object().ok_or("keybinds: expected an object")?;
                     for (id, chord) in m {
+                        if let Some(mode_table) = chord.as_object() {
+                            if !["vim_normal", "vim_insert", "emacs"].contains(&id.as_str()) {
+                                return Err(format!("keybinds.{id}: unknown mode"));
+                            }
+                            for (action, chord) in mode_table {
+                                let chord = chord.as_str().ok_or_else(|| {
+                                    format!("keybinds.{id}.{action}: expected a string")
+                                })?;
+                                cfg.mode_keybinds.push((
+                                    id.clone(),
+                                    action.clone(),
+                                    chord.to_string(),
+                                ));
+                            }
+                            continue;
+                        }
                         let chord = chord
                             .as_str()
                             .ok_or_else(|| format!("keybinds.{id}: expected a string"))?;
                         cfg.keybinds.push((id.clone(), chord.to_string()));
                     }
+                    // A JSON object has no order: restore the order `to_json`
+                    // writes (and TOML files conventionally use).
+                    cfg.mode_keybinds.sort_by_key(|(mode, _, _)| match mode.as_str() {
+                        "vim_normal" => 0,
+                        "vim_insert" => 1,
+                        _ => 2,
+                    });
                 }
                 "registers" => {
                     let m = v.as_object().ok_or("registers: expected an object")?;
@@ -321,15 +450,43 @@ impl ClientConfig {
         if let Some(px) = self.font_px {
             o.insert("font_px".into(), f64::from(px).into());
         }
+        if let Some(family) = &self.font_family {
+            o.insert("font_family".into(), family.clone().into());
+        }
         if let Some(l) = self.latency {
             o.insert("latency".into(), latency_word(l).into());
         }
         if !self.keybinds.is_empty() {
-            let m: serde_json::Map<String, serde_json::Value> = self
+            let mut m: serde_json::Map<String, serde_json::Value> = self
                 .keybinds
                 .iter()
                 .map(|(a, c)| (a.clone(), c.clone().into()))
                 .collect();
+            for mode in ["vim_normal", "vim_insert", "emacs"] {
+                let entries: serde_json::Map<String, serde_json::Value> = self
+                    .mode_keybinds
+                    .iter()
+                    .filter(|(m, _, _)| m == mode)
+                    .map(|(_, action, chord)| (action.clone(), chord.clone().into()))
+                    .collect();
+                if !entries.is_empty() {
+                    m.insert(mode.into(), entries.into());
+                }
+            }
+            o.insert("keybinds".into(), m.into());
+        } else if !self.mode_keybinds.is_empty() {
+            let mut m = serde_json::Map::new();
+            for mode in ["vim_normal", "vim_insert", "emacs"] {
+                let entries: serde_json::Map<String, serde_json::Value> = self
+                    .mode_keybinds
+                    .iter()
+                    .filter(|(m, _, _)| m == mode)
+                    .map(|(_, action, chord)| (action.clone(), chord.clone().into()))
+                    .collect();
+                if !entries.is_empty() {
+                    m.insert(mode.into(), entries.into());
+                }
+            }
             o.insert("keybinds".into(), m.into());
         }
         if !self.registers.is_empty() {
@@ -348,6 +505,18 @@ impl ClientConfig {
                 .collect();
             o.insert("themes".into(), m.into());
         }
+        if self.setup_step != 0 {
+            o.insert("setup_step".into(), self.setup_step.into());
+        }
+        if self.setup_complete {
+            o.insert("setup_complete".into(), true.into());
+        }
+        if self.setup_started {
+            o.insert("setup_started".into(), true.into());
+        }
+        if self.setup_run_complete {
+            o.insert("setup_run_complete".into(), true.into());
+        }
         serde_json::Value::Object(o).to_string()
     }
 
@@ -359,6 +528,15 @@ impl ClientConfig {
     /// not in the file is not written (the file only says what differs from
     /// the defaults, or what it already said).
     pub fn patch_toml(&self, src: &str) -> String {
+        self.patch_toml_except(src, &[])
+    }
+
+    /// Write preferences while retaining selected source keys verbatim.
+    pub fn patch_toml_preserving(&self, src: &str, preserve: &[&str]) -> String {
+        self.patch_toml_except(src, preserve)
+    }
+
+    fn patch_toml_except(&self, src: &str, preserve: &[&str]) -> String {
         let flags = [
             ("option_as_meta", self.option_as_meta),
             ("app_first", self.app_first),
@@ -377,9 +555,65 @@ impl ClientConfig {
         if let Some(px) = self.font_px {
             wanted.push(("font_px", format!("{px}"), true));
         }
+        if let Some(family) = &self.font_family {
+            wanted.push((
+                "font_family",
+                serde_json::to_string(family).expect("string serialization cannot fail"),
+                true,
+            ));
+        }
         if let Some(l) = self.latency {
             wanted.push(("latency", format!("\"{}\"", latency_word(l)), true));
         }
+        wanted.push((
+            "setup_step",
+            self.setup_step.to_string(),
+            self.setup_step != 0,
+        ));
+        wanted.push((
+            "setup_complete",
+            self.setup_complete.to_string(),
+            self.setup_complete,
+        ));
+        wanted.push((
+            "setup_started",
+            self.setup_started.to_string(),
+            self.setup_started,
+        ));
+        wanted.push((
+            "setup_run_complete",
+            self.setup_run_complete.to_string(),
+            self.setup_run_complete,
+        ));
+        self.patch_keys(src, wanted, true, preserve)
+    }
+
+    /// Patch only walkthrough progress so live launch overrides remain transient.
+    pub fn patch_setup_progress_toml(&self, src: &str) -> String {
+        self.patch_keys(
+            src,
+            vec![
+                ("setup_step", self.setup_step.to_string(), self.setup_step != 0),
+                ("setup_complete", self.setup_complete.to_string(), self.setup_complete),
+                ("setup_started", self.setup_started.to_string(), self.setup_started),
+                (
+                    "setup_run_complete",
+                    self.setup_run_complete.to_string(),
+                    self.setup_run_complete,
+                ),
+            ],
+            false,
+            &[],
+        )
+    }
+
+    fn patch_keys(
+        &self,
+        src: &str,
+        wanted: Vec<(&str, String, bool)>,
+        patch_other: bool,
+        skip: &[&str],
+    ) -> String {
         let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
         let first_table = lines
             .iter()
@@ -387,6 +621,9 @@ impl ClientConfig {
             .unwrap_or(lines.len());
         let mut added: Vec<String> = Vec::new();
         for (key, value, force) in wanted {
+            if skip.contains(&key) {
+                continue;
+            }
             let found = lines[..first_table].iter().position(|l| {
                 let code = strip_comment(l);
                 code.split_once('=')
@@ -416,11 +653,76 @@ impl ClientConfig {
             }
             lines.splice(at..at, block);
         }
-        self.patch_registers(&mut lines);
-        self.patch_themes(&mut lines);
+        if patch_other {
+            self.patch_registers(&mut lines);
+            self.patch_themes(&mut lines);
+            self.patch_mode_keybinds(&mut lines);
+        }
         let mut out = lines.join("\n");
         out.push('\n');
         out
+    }
+
+    fn patch_mode_keybinds(&self, lines: &mut Vec<String>) {
+        if self.mode_keybinds.is_empty() {
+            return;
+        }
+        for mode in ["vim_normal", "vim_insert", "emacs"] {
+            let entries: Vec<_> = self
+                .mode_keybinds
+                .iter()
+                .filter(|(m, _, _)| m == mode)
+                .collect();
+            let header = format!("[keybinds.{mode}]");
+            let start = lines.iter().position(|line| line.trim() == header);
+            if entries.is_empty() {
+                if let Some(start) = start {
+                    let end = lines[start + 1..]
+                        .iter()
+                        .position(|line| line.trim_start().starts_with('['))
+                        .map_or(lines.len(), |n| start + 1 + n);
+                    lines.drain(start..end);
+                }
+                continue;
+            }
+            if let Some(start) = start {
+                let end = lines[start + 1..]
+                    .iter()
+                    .position(|line| line.trim_start().starts_with('['))
+                    .map_or(lines.len(), |n| start + 1 + n);
+                let mut added = Vec::new();
+                for (_, action, chord) in entries {
+                    let found = lines[start + 1..end].iter().position(|line| {
+                        let code = strip_comment(line);
+                        code.split_once('=')
+                            .is_some_and(|(key, _)| unquote(key.trim()) == action)
+                    });
+                    match found {
+                        Some(offset) => {
+                            let i = start + 1 + offset;
+                            let comment = comment_at(&lines[i]).map(|c| lines[i][c..].to_string());
+                            lines[i] = match comment {
+                                Some(comment) => format!("{action} = {chord:?} {comment}"),
+                                None => format!("{action} = {chord:?}"),
+                            };
+                        }
+                        None => added.push(format!("{action} = {chord:?}")),
+                    }
+                }
+                lines.splice(end..end, added);
+            } else {
+                let mut block = vec![header];
+                block.extend(
+                    entries
+                        .into_iter()
+                        .map(|(_, action, chord)| format!("{action} = {chord:?}")),
+                );
+                if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.extend(block);
+            }
+        }
     }
 
     /// Replace the `[registers]` table of `lines` with this configuration's
@@ -479,7 +781,11 @@ impl ClientConfig {
             lines.push(format!("base = \"{}\"", theme.base));
             for role in Role::ALL {
                 if let Some((_, color)) = theme.colors.iter().find(|(r, _)| *r == role) {
-                    lines.push(format!("{} = \"{}\"", role.key(), crate::theme::hex(*color)));
+                    lines.push(format!(
+                        "{} = \"{}\"",
+                        role.key(),
+                        crate::theme::hex(*color)
+                    ));
                 }
             }
         }
@@ -516,8 +822,11 @@ impl ClientConfig {
         self.high_contrast |= over.high_contrast;
         self.theme = over.theme.clone().or(self.theme);
         self.font_px = over.font_px.or(self.font_px);
+        self.font_family = over.font_family.clone().or(self.font_family);
         self.latency = over.latency.or(self.latency);
         self.keybinds.extend(over.keybinds.iter().cloned());
+        self.mode_keybinds
+            .extend(over.mode_keybinds.iter().cloned());
         self.registers
             .extend(over.registers.iter().map(|(n, t)| (*n, t.clone())));
         for theme in &over.themes {
@@ -554,10 +863,14 @@ impl ClientConfig {
         if let Some(px) = self.font_px {
             app.mono_px = px;
         }
+        if let Some(family) = &self.font_family {
+            app.mono_family = family.clone();
+        }
         if let Some(l) = self.latency {
             app.note_latency(l);
         }
-        let mut km = app.bindings().clone();
+        // Reapplying a config snapshot drops overrides removed from `[keybinds]`.
+        let mut km = crate::actions::Keymap::new();
         km.app_first = self.app_first;
         app.set_keymap(km);
         let pairs: Vec<(&str, &str)> = self
@@ -566,15 +879,48 @@ impl ClientConfig {
             .map(|(a, c)| (a.as_str(), c.as_str()))
             .collect();
         let report = app.apply_keybinds(&pairs);
-        app.set_prefs(self.clone());
-        report
+        let mut errors: Vec<String> = report
             .errors
             .iter()
             .map(|e| match e {
                 OverrideError::UnknownAction(id) => format!("keybinds: unknown action `{id}`"),
                 OverrideError::BadChord { id, reason } => format!("keybinds: `{id}`: {reason}"),
             })
-            .collect()
+            .collect();
+        for (mode_name, mode_pairs) in
+            ["vim_normal", "vim_insert", "emacs"]
+                .into_iter()
+                .map(|mode| {
+                    (
+                        mode,
+                        self.mode_keybinds
+                            .iter()
+                            .filter(|(m, _, _)| m == mode)
+                            .map(|(_, a, c)| (a.as_str(), c.as_str()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+        {
+            if mode_pairs.is_empty() {
+                continue;
+            }
+            let mode = match mode_name {
+                "vim_normal" => crate::actions::InputMode::VimNormal,
+                "vim_insert" => crate::actions::InputMode::VimInsert,
+                _ => crate::actions::InputMode::Emacs,
+            };
+            let report = app.apply_mode_keybinds(mode, &mode_pairs);
+            errors.extend(report.errors.iter().map(|e| match e {
+                OverrideError::UnknownAction(id) => {
+                    format!("keybinds.{mode_name}: unknown action `{id}`")
+                }
+                OverrideError::BadChord { id, reason } => {
+                    format!("keybinds.{mode_name}: `{id}`: {reason}")
+                }
+            }));
+        }
+        app.set_prefs(self.clone());
+        errors
     }
 }
 
@@ -636,6 +982,25 @@ fn theme_to_json(theme: &CustomTheme) -> serde_json::Value {
 /// Where the first unquoted `#` is.
 fn comment_at(line: &str) -> Option<usize> {
     let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if quoted && escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '#' if !quoted => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Keybind chords use a literal backslash syntax rather than TOML escapes.
+fn literal_comment_at(line: &str) -> Option<usize> {
+    let mut quoted = false;
     for (i, c) in line.char_indices() {
         match c {
             '"' => quoted = !quoted,
@@ -649,6 +1014,10 @@ fn comment_at(line: &str) -> Option<usize> {
 /// The part of `line` before an unquoted `#`.
 fn strip_comment(line: &str) -> &str {
     comment_at(line).map_or(line, |i| &line[..i])
+}
+
+fn strip_literal_comment(line: &str) -> &str {
+    literal_comment_at(line).map_or(line, |i| &line[..i])
 }
 
 fn unquote(s: &str) -> &str {
@@ -684,6 +1053,38 @@ mod tests {
     }
 
     #[test]
+    fn mode_scoped_keybinds_parse_and_round_trip_through_json() {
+        let cfg = ClientConfig::parse_toml(
+            "[keybinds]\nmode-vim-normal = \"Ctrl Alt v\"\n[keybinds.vim_normal]\nmode-vim-insert = \"x\"\n[keybinds.emacs]\nmode-emacs = \"Ctrl Shift Space e\"\n",
+        ).unwrap();
+        assert_eq!(
+            cfg.keybinds,
+            vec![("mode-vim-normal".into(), "Ctrl Alt v".into())]
+        );
+        assert_eq!(
+            cfg.mode_keybinds,
+            vec![
+                ("vim_normal".into(), "mode-vim-insert".into(), "x".into()),
+                (
+                    "emacs".into(),
+                    "mode-emacs".into(),
+                    "Ctrl Shift Space e".into()
+                ),
+            ]
+        );
+        assert_eq!(ClientConfig::from_json(&cfg.to_json()).unwrap(), cfg);
+        let source = "[keybinds]\nmode-vim-normal = \"Ctrl Alt v\"\n\n[keybinds.vim_normal]\n# keep this note\nmode-vim-insert = \"old\" # preserve comment\n\n[keybinds.emacs]\nmode-emacs = \"Ctrl Shift Space e\"\n";
+        let saved = cfg.patch_toml(source);
+        // The note under the header and the trailing comment survive the edit
+        // in place (the old fixture asserted the header and key were adjacent
+        // although the note sits between them).
+        assert!(saved.contains(
+            "[keybinds.vim_normal]\n# keep this note\nmode-vim-insert = \"x\" # preserve comment"
+        ));
+        assert_eq!(ClientConfig::parse_toml(&saved).unwrap(), cfg);
+    }
+
+    #[test]
     fn the_theme_font_and_latency_parse_and_are_validated() {
         let c = ClientConfig::parse_toml("theme = \"nord\"\nfont_px = 15\nlatency = \"low\"\n")
             .unwrap();
@@ -704,6 +1105,110 @@ mod tests {
     }
 
     #[test]
+    fn setup_progress_round_trips_through_the_client_config_file() {
+        let cfg = ClientConfig {
+            setup_step: 6,
+            setup_complete: true,
+            setup_started: true,
+            setup_run_complete: true,
+            ..ClientConfig::default()
+        };
+        let saved = cfg.patch_toml("# retained\n");
+        assert!(saved.contains("setup_step = 6"));
+        assert!(saved.contains("setup_complete = true"));
+        assert!(saved.contains("setup_started = true"));
+        assert!(saved.contains("setup_run_complete = true"));
+        let loaded = ClientConfig::parse_toml(&saved).unwrap();
+        assert_eq!(
+            (
+                loaded.setup_step,
+                loaded.setup_complete,
+                loaded.setup_started,
+                loaded.setup_run_complete
+            ),
+            (6, true, true, true)
+        );
+    }
+
+    #[test]
+    fn setup_checkpoint_survives_an_invalid_unrelated_preference() {
+        let source = "setup_step = 3\nsetup_started = true\nfont_px = nope\n";
+        assert!(ClientConfig::parse_toml(source).is_err());
+        let progress = ClientConfig::setup_progress_from_toml(source);
+        assert_eq!(progress.setup_step, 3);
+        assert!(progress.setup_started);
+        assert!(!progress.setup_complete);
+        let saved = progress.patch_setup_progress_toml(source);
+        assert!(saved.contains("font_px = nope"));
+        assert_eq!(ClientConfig::setup_progress_from_toml(&saved).setup_step, 3);
+    }
+
+    #[test]
+    fn setup_progress_patch_does_not_persist_live_launch_overrides() {
+        let cfg = ClientConfig {
+            osc52_write: true,
+            app_first: true,
+            setup_step: 2,
+            setup_started: true,
+            ..ClientConfig::default()
+        };
+        let saved = cfg.patch_setup_progress_toml("osc52_write = false\napp_first = false\n");
+        assert!(saved.contains("osc52_write = false"));
+        assert!(saved.contains("app_first = false"));
+        assert!(saved.contains("setup_step = 2"));
+        assert!(saved.contains("setup_started = true"));
+        assert!(!saved.contains("osc52_write = true"));
+        assert!(!saved.contains("option_as_meta ="));
+    }
+
+    #[test]
+    fn transient_launch_override_survives_unrelated_save_and_explicit_edit_is_written() {
+        let cfg = ClientConfig {
+            osc52_write: true,
+            font_px: Some(16.0),
+            ..ClientConfig::default()
+        };
+        let source = "osc52_write = false\nfont_px = 1\n";
+        let unrelated = cfg.patch_toml_preserving(source, &["osc52_write"]);
+        assert!(unrelated.contains("osc52_write = false"), "{unrelated}");
+        assert!(unrelated.contains("font_px = 16"), "{unrelated}");
+
+        let explicit = cfg.patch_toml_preserving(source, &[]);
+        assert!(explicit.contains("osc52_write = true"), "{explicit}");
+    }
+
+    #[test]
+    fn font_family_round_trips_through_client_settings() {
+        let family = "Lab \"Mono #1\\ East";
+        let cfg = ClientConfig {
+            font_family: Some(family.into()),
+            app_first: true,
+            keybinds: vec![("toggle-sidebar".into(), "Alt s".into())],
+            ..ClientConfig::default()
+        };
+        let source = "font_family = \"old\" # keep this comment\n\n[keybinds]\ntoggle-sidebar = \"Alt s\" # keep keybind comment\n";
+        let toml = cfg.patch_toml(source);
+        assert!(toml.contains("# keep this comment"));
+        assert!(toml.contains("# keep keybind comment"));
+        let parsed = ClientConfig::parse_toml(&toml).unwrap();
+        assert_eq!(parsed.font_family.as_deref(), Some(family));
+        assert!(parsed.app_first);
+        assert_eq!(parsed.keybinds, cfg.keybinds);
+        assert_eq!(ClientConfig::from_json(&cfg.to_json()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn keybind_backslash_is_literal_before_an_inline_comment() {
+        let c = ClientConfig::parse_toml(
+            r#"[keybinds]
+split-right = "Alt \" # keep this comment
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.keybinds, vec![("split-right".into(), "Alt \\".into())]);
+    }
+
+    #[test]
     fn custom_themes_survive_a_save_and_a_load_and_may_be_the_chosen_theme() {
         let dusk = CustomTheme {
             name: "dusk".into(),
@@ -718,22 +1223,37 @@ mod tests {
             themes: vec![dusk.clone()],
             ..ClientConfig::default()
         };
-        let file = cfg.patch_toml("# mine
+        let file = cfg.patch_toml(
+            "# mine
 font_px = 15
 
 [keybinds]
 x = \"Ctrl y\"
-");
-        assert!(file.contains("[theme.dusk]\nbase = \"nord\"\nbg0 = \"#010203\"\naccent = \"#fa6414\""), "{file}");
-        assert!(file.starts_with("# mine\nfont_px = 15\ntheme = \"dusk\"\n"), "{file}");
+",
+        );
+        assert!(
+            file.contains("[theme.dusk]\nbase = \"nord\"\nbg0 = \"#010203\"\naccent = \"#fa6414\""),
+            "{file}"
+        );
+        assert!(
+            file.starts_with("# mine\nfont_px = 15\ntheme = \"dusk\"\n"),
+            "{file}"
+        );
         let back = ClientConfig::parse_toml(&file).unwrap();
-        assert_eq!((back.theme.as_deref(), &back.themes), (Some("dusk"), &vec![dusk.clone()]));
+        assert_eq!(
+            (back.theme.as_deref(), &back.themes),
+            (Some("dusk"), &vec![dusk.clone()])
+        );
         assert_eq!(back.keybinds.len(), 1, "other tables are untouched");
         // Saving again replaces the table instead of adding a second.
         let again = cfg.patch_toml(&file);
         assert_eq!(again.matches("[theme.dusk]").count(), 1, "{again}");
         // Dropping the theme removes its table (and the blank line before it).
-        let gone = ClientConfig { theme: Some("nord".into()), ..ClientConfig::default() }.patch_toml(&file);
+        let gone = ClientConfig {
+            theme: Some("nord".into()),
+            ..ClientConfig::default()
+        }
+        .patch_toml(&file);
         assert!(!gone.contains("[theme.") && !gone.contains("bg0"), "{gone}");
         assert!(ClientConfig::parse_toml(&gone).unwrap().themes.is_empty());
         // The JSON copy round-trips them in their own order.
@@ -742,8 +1262,16 @@ x = \"Ctrl y\"
         // Two themes keep their order, and a table before another table works.
         let two = ClientConfig {
             themes: vec![
-                CustomTheme { name: "a".into(), base: "prism".into(), colors: vec![] },
-                CustomTheme { name: "b".into(), base: "nord".into(), colors: vec![(Role::Red, thegn_gfx::Rgba::rgb8(9, 9, 9))] },
+                CustomTheme {
+                    name: "a".into(),
+                    base: "prism".into(),
+                    colors: vec![],
+                },
+                CustomTheme {
+                    name: "b".into(),
+                    base: "nord".into(),
+                    colors: vec![(Role::Red, thegn_gfx::Rgba::rgb8(9, 9, 9))],
+                },
             ],
             ..ClientConfig::default()
         };
@@ -773,7 +1301,9 @@ x = \"Ctrl y\"
         assert!(ClientConfig::from_json(r#"{"themes":{"a":{"bg0":"nope"}}}"#).is_err());
         assert!(ClientConfig::from_json(r#"{"themes":{"a":{"base":"x"}}}"#).is_err());
         assert!(ClientConfig::from_json(r#"{"themes":{"A":{}}}"#).is_err());
-        assert!(ClientConfig::from_json(r##"{"themes":{"a":{"bg0":"#123456"}},"theme":"a"}"##).is_ok());
+        assert!(
+            ClientConfig::from_json(r##"{"themes":{"a":{"bg0":"#123456"}},"theme":"a"}"##).is_ok()
+        );
     }
 
     #[test]
@@ -783,8 +1313,14 @@ x = \"Ctrl y\"
             base: "prism".into(),
             colors: vec![(Role::Red, thegn_gfx::Rgba::rgb8(color, 0, 0))],
         };
-        let base = ClientConfig { themes: vec![theme(1)], ..ClientConfig::default() };
-        let over = ClientConfig { themes: vec![theme(2)], ..ClientConfig::default() };
+        let base = ClientConfig {
+            themes: vec![theme(1)],
+            ..ClientConfig::default()
+        };
+        let over = ClientConfig {
+            themes: vec![theme(2)],
+            ..ClientConfig::default()
+        };
         assert_eq!(base.merged(&over).themes, vec![theme(2)]);
     }
 
@@ -843,10 +1379,16 @@ x = \"Ctrl y\"
             ..ClientConfig::default()
         };
         let out = cfg.patch_toml(src);
-        assert!(out.starts_with("# my settings\ntheme = \"nord\" # keep\n"), "{out}");
+        assert!(
+            out.starts_with("# my settings\ntheme = \"nord\" # keep\n"),
+            "{out}"
+        );
         assert!(out.contains("[keybinds]\nx = \"Ctrl y\""), "{out}");
         assert_eq!(out.matches("[registers]").count(), 1, "{out}");
-        assert!(out.contains("a = \"new\"") && !out.contains("old") && !out.contains("gone"), "{out}");
+        assert!(
+            out.contains("a = \"new\"") && !out.contains("old") && !out.contains("gone"),
+            "{out}"
+        );
         let back = ClientConfig::parse_toml(&out).unwrap();
         assert_eq!(back.registers, cfg.registers);
         assert_eq!(back.keybinds.len(), 1);
@@ -856,7 +1398,10 @@ x = \"Ctrl y\"
     fn clearing_every_register_removes_the_table() {
         let file = with_registers().patch_toml("theme = \"nord\"\n");
         let out = ClientConfig::default().patch_toml(&file);
-        assert!(!out.contains("[registers]") && !out.contains("tabbed"), "{out}");
+        assert!(
+            !out.contains("[registers]") && !out.contains("tabbed"),
+            "{out}"
+        );
         assert!(out.contains("theme"), "{out}");
     }
 
@@ -866,7 +1411,10 @@ x = \"Ctrl y\"
         let cfg = ClientConfig::parse_toml(src).unwrap();
         let out = cfg.patch_toml(src);
         let back = ClientConfig::parse_toml(&out).unwrap();
-        assert_eq!((back.registers, back.keybinds), (cfg.registers, cfg.keybinds));
+        assert_eq!(
+            (back.registers, back.keybinds),
+            (cfg.registers, cfg.keybinds)
+        );
     }
 
     #[test]
@@ -880,8 +1428,15 @@ x = \"Ctrl y\"
             let e = ClientConfig::parse_toml(src).unwrap_err();
             assert!(e.contains(needle), "{src:?} -> {e}");
         }
-        let huge = format!("[registers]\na = \"{}\"", "x".repeat(crate::registers::MAX_BYTES + 1));
-        assert!(ClientConfig::parse_toml(&huge).unwrap_err().contains("too large"));
+        let huge = format!(
+            "[registers]\na = \"{}\"",
+            "x".repeat(crate::registers::MAX_BYTES + 1)
+        );
+        assert!(
+            ClientConfig::parse_toml(&huge)
+                .unwrap_err()
+                .contains("too large")
+        );
         assert!(ClientConfig::from_json(r#"{"registers":{"nope":"x"}}"#).is_err());
         assert!(ClientConfig::from_json(r#"{"registers":{"a":1}}"#).is_err());
     }
@@ -929,8 +1484,10 @@ x = \"Ctrl y\"
             high_contrast: true,
             theme: Some("dracula".into()),
             font_px: Some(16.0),
+            font_family: Some("DejaVu Sans Mono".into()),
             latency: Some(LatencyMode::PowerSaver),
             keybinds: vec![("toggle-sidebar".into(), "Alt s".into())],
+            mode_keybinds: vec![("vim_normal".into(), "mode-vim-insert".into(), "none".into())],
             registers: [('a', "line one\nline \"two\" # \\".to_string())]
                 .into_iter()
                 .collect(),
@@ -942,6 +1499,10 @@ x = \"Ctrl y\"
                     (Role::Accent, thegn_gfx::Rgba::rgb8(250, 100, 20)),
                 ],
             }],
+            setup_step: 4,
+            setup_complete: true,
+            setup_started: true,
+            setup_run_complete: true,
         };
         assert_eq!(ClientConfig::from_json(&c.to_json()).unwrap(), c);
         assert_eq!(
@@ -1040,13 +1601,19 @@ x = \"Ctrl y\"
             high_contrast: true,
             theme: Some("nord".into()),
             font_px: Some(17.0),
+            font_family: None,
             latency: Some(LatencyMode::LowLatency),
             keybinds: vec![
                 ("toggle-sidebar".into(), "Ctrl Alt s".into()),
                 ("no-such-action".into(), "x".into()),
             ],
+            mode_keybinds: vec![("vim_normal".into(), "mode-vim-insert".into(), "none".into())],
             registers: Default::default(),
             themes: Vec::new(),
+            setup_step: 0,
+            setup_complete: false,
+            setup_started: false,
+            setup_run_complete: false,
         };
         let problems = cfg.apply(&mut app, &mut gate);
         assert!(

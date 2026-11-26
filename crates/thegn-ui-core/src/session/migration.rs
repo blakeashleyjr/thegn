@@ -26,7 +26,9 @@
 //! | background worktree creation `creating.rs:81-86` | [`AddGroup`](super::SessionOp::AddGroup) `activate: false`, `creating: true` | then [`SetGroupCreating`](super::SessionOp::SetGroupCreating) |
 //! | warm adoption `session.rs:965-979` | [`SessionModel::adopt_group_op`](super::SessionModel::adopt_group_op) with `activate: false` | |
 //! | apply/import layout `run.rs:6389-6420` | [`ApplyLayout`](super::SessionOp::ApplyLayout) with all-new ids and `startup_input` | old panes released (killed) |
-//! | promote to pin `run.rs:28439-28470` | [`DetachPane`](super::SessionOp::DetachPane) | `Release { mode: Detach }`; the pin runtime is not modelled |
+//! | promote to pin `run.rs:28439-28470` | [`PromotePaneToPin`](super::SessionOp::PromotePaneToPin) | moves pane identity and slot into shared pin membership |
+//! | unpin | [`UnpinPane`](super::SessionOp::UnpinPane) | one process release |
+//! | pin strip visibility / sizing | `TogglePinStrip`, `GrowPinStrip`, `ShrinkPinStrip` | shared snapshot and delta state |
 //! | sole pane died `pty_drain.rs:1609-1655`, `panes.rs:1660-1673` | [`RespawnPane`](super::SessionOp::RespawnPane) | the id is kept |
 //! | park a workspace `workspace_pool.rs` | [`CloseGroup`](super::SessionOp::CloseGroup) `Detach` | |
 //! | worktree rename `worktree_rename.rs:304-305`, `creating.rs:194-204` | [`RenameGroup`](super::SessionOp::RenameGroup) | |
@@ -114,10 +116,11 @@
 //!
 //! * **Drawer runtime** (`DrawerRuntime`, `drawer::toggle_files`, the
 //!   `drawer_state` file): occupant per worktree and its pane.
-//! * **Pin strip and corner** (`PinSupervisor`, `pins.rs`): instances,
-//!   placements, `strip_visible`, `strip_ratio`, `persist_pin_state`. This
-//!   crate provides the exit ([`DetachPane`](super::SessionOp::DetachPane));
-//!   summon, unpin, toggle and ratio ops go with the pin cut.
+//! * **Pin process supervisor and corner** (`PinSupervisor`, `pins.rs`):
+//!   restart policy, placements, summon and persistence integration. Shared
+//!   pane membership plus strip visibility and ratio are represented by
+//!   [`SessionModel`](super::SessionModel); GUI/TUI routing and runtime handoff
+//!   remain in the client integration lane.
 //! * **Plugin app tabs** (`AppTabDescriptor`, `handlers/plugins.rs:277`): tabs
 //!   that are not PTYs.
 //! * **Workspace sessions and the resident pool** (`workspace_pool`,

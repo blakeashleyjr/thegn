@@ -571,6 +571,7 @@ impl EventListener for EventProxy {
 
 pub struct AlacrittyEmulator {
     term: Arc<FairMutex<Term<EventProxy>>>,
+    config: Config,
     /// The loop-side parser (see [`AlacrittyFeeder`], which it shares a type
     /// with: one drives a given stream, never both).
     feed: AlacrittyFeeder,
@@ -641,10 +642,11 @@ impl AlacrittyEmulator {
         let proxy = EventProxy::new();
         let title = Arc::clone(&proxy.title);
         let shared = Arc::clone(&proxy.shared);
-        let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy)));
+        let term = Arc::new(FairMutex::new(Term::new(config.clone(), &size, proxy)));
         Self {
             feed: AlacrittyFeeder::new(Arc::clone(&term), Arc::clone(&shared)),
             term,
+            config,
             title,
             shared,
             snap_cursor: AtomicU32::new(NO_SNAP_CURSOR),
@@ -784,9 +786,31 @@ impl PaneEmulator for AlacrittyEmulator {
 
     fn resize(&mut self, rows: u16, cols: u16) {
         let mut term = self.term.lock();
+        let old_cols = term.columns();
+        let old_rows = term.screen_lines();
+        let old_history = term.grid().total_lines().saturating_sub(old_rows);
+        let new_cols = cols as usize;
+        let new_rows = rows as usize;
+
+        // Reflowing a full history to fewer columns can turn each retained row
+        // into several rows. Give the reflow enough history capacity to keep
+        // all the content that was present before the resize; otherwise the
+        // grid's normal scrollback limit silently discards its oldest rows.
+        if new_cols > 0 && new_cols < old_cols {
+            let old_buffer_rows = old_history.saturating_add(old_rows);
+            let reflowed_rows = old_buffer_rows
+                .saturating_mul(old_cols)
+                .saturating_add(new_cols - 1)
+                / new_cols;
+            let required_history = reflowed_rows.saturating_sub(new_rows);
+            if required_history > self.config.scrolling_history {
+                self.config.scrolling_history = required_history;
+                term.set_options(self.config.clone());
+            }
+        }
         let size = PaneSize {
-            cols: cols as usize,
-            rows: rows as usize,
+            cols: new_cols,
+            rows: new_rows,
         };
         term.resize(size);
     }

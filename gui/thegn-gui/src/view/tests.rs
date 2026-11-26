@@ -1,9 +1,10 @@
 use super::*;
-use crate::app::{Effect, UiEvent};
+use crate::app::{Effect, KeyInput, UiEvent};
 mod golden;
 use crate::actions::UiAction;
 use crate::demo;
 use crate::net::{NetCmd, NetEvent};
+use thegn_term::input::{Key, Mods};
 use thegn_gfx::{CosmicText, FontFamily};
 use thegn_ui_core::render_plan::{RenderPlan, plan};
 
@@ -95,6 +96,22 @@ impl Rig {
     fn act(&mut self, a: UiAction) -> Vec<Effect> {
         self.app.update(UiEvent::Action(a))
     }
+
+    fn palette_run(&mut self, query: &str) -> Vec<Effect> {
+        self.act(UiAction::OpenPalette);
+        for c in query.chars() {
+            self.app.update(UiEvent::Key(KeyInput {
+                key: Some(Key::Char(c)),
+                text: Some(c.to_string()),
+                mods: Mods::NONE,
+            }));
+        }
+        self.app.update(UiEvent::Key(KeyInput {
+            key: Some(Key::Enter),
+            text: None,
+            mods: Mods::NONE,
+        }))
+    }
 }
 
 fn changed(a: &[(ListId, u64)], b: &[(ListId, u64)]) -> Vec<ListId> {
@@ -128,6 +145,133 @@ fn an_unchanged_full_frame_changes_no_list() {
         "zero uploads for unchanged lists"
     );
     assert_eq!(r.view.stats.shaped, shaped, "a warm frame shapes nothing");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_projection_uses_the_painted_overlay_text() {
+    let mut r = Rig::new();
+    r.frame();
+    // An overlay fades in; the projection reads what is painted, so show the
+    // end state at once.
+    r.app.set_reduced_motion(true);
+    r.act(UiAction::OpenHelp);
+    assert!(r.app.overlay().is_some(), "the help overlay opened");
+    r.frame();
+    let cast = r.view.recording_frame(&r.app, &r.scene, 160, 60);
+    assert!(
+        cast.contains("Help"),
+        "the visible overlay title is captured: {cast:?}"
+    );
+    assert!(!cast.contains("OVERLAY:"), "no synthetic overlay label");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_text_keeps_wide_cells_and_replaces_controls() {
+    let mut canvas = vec![vec![" ".to_string(); 7]];
+    put_recording_text(&mut canvas, 0, 0, "A日e\u{301}\u{1b}B");
+    assert_eq!(canvas[0], ["A", "日", "", "e\u{301}", " ", "B", " "]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_projection_reserves_terminal_glyph_spans_at_fractional_origins() {
+    // Fractional origins must not make adjacent one-cell glyphs overlap in
+    // the projected terminal grid. Wide cells reserve both continuation slots.
+    assert_eq!(recording_glyph_span(45.0, 10.0, 1, 16), Some((4, 5)));
+    assert_eq!(recording_glyph_span(55.0, 10.0, 1, 16), Some((5, 6)));
+    assert_eq!(recording_glyph_span(65.0, 10.0, 2, 16), Some((6, 8)));
+    assert_eq!(recording_glyph_span(155.0, 10.0, 2, 16), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn translated_overlay_mask_clears_whole_wide_glyph_without_touching_neighbor() {
+    let mut canvas = vec![vec![
+        "A".into(),
+        "日".into(),
+        String::new(),
+        "B".into(),
+        "C".into(),
+    ]];
+    let translated = Rect::new(1.0, 0.0, 1.0, 1.0).translated(1.0, 0.0);
+    clear_recording_rect(&mut canvas, translated, 1.0, 1.0);
+    assert_eq!(canvas[0], ["A", " ", " ", "B", "C"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_projection_tracks_resized_window_bounds() {
+    let mut r = Rig::sized(1200, 800, 1.0);
+    r.frame();
+    let (rows, cols) = r.app.fit(r.app.layout().window);
+    let first = r
+        .view
+        .recording_frame(&r.app, &r.scene, cols as usize, rows as usize);
+    assert_eq!(first.matches("\r\n").count(), rows as usize - 1);
+
+    r.app.update(UiEvent::Resized {
+        width: 820,
+        height: 540,
+    });
+    r.frame();
+    let (rows, cols) = r.app.fit(r.app.layout().window);
+    let resized = r
+        .view
+        .recording_frame(&r.app, &r.scene, cols as usize, rows as usize);
+    assert_eq!(resized.matches("\r\n").count(), rows as usize - 1);
+    assert_ne!(first, resized);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_projection_captures_pane_graphemes_and_replay_rows() {
+    let mut r = Rig::new();
+    let fx = r.act(UiAction::AttachSession("recording-fixture".into()));
+    let term = fx
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Net(NetCmd::Attach { term, .. }) => Some(term.clone()),
+            _ => None,
+        })
+        .expect("attached pane terminal");
+    r.frame();
+    term.feed("top 界 e\u{301}\r\nlast".as_bytes());
+    term.mark_dirty();
+    r.frame();
+    let (rows, cols) = r.app.fit(r.app.layout().window);
+    let cast = r
+        .view
+        .recording_frame(&r.app, &r.scene, cols as usize, rows as usize);
+    assert!(cast.contains("top 界 e\u{301}"));
+    assert!(cast.contains("last"));
+    assert_eq!(cast.matches("\r\n").count(), rows as usize - 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_projection_keeps_offset_pane_text() {
+    let mut r = Rig::new();
+    r.act(UiAction::AttachSession("recording-left".into()));
+    r.frame();
+    r.act(UiAction::SplitRight);
+    let fx = r.act(UiAction::AttachSession("recording-right".into()));
+    let term = fx
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Net(NetCmd::Attach { term, .. }) => Some(term.clone()),
+            _ => None,
+        })
+        .expect("right pane terminal");
+    term.feed(b"OFFSET_RIGHT_EDGE");
+    term.mark_dirty();
+    r.frame();
+    let right = *r.app.layout().panes.last().expect("right pane");
+    let cast = r.view.recording_frame(&r.app, &r.scene, 160, 60);
+    let marker = cast.find("OFFSET_RIGHT_EDGE").expect("offset pane text");
+    assert!(marker > 60, "right pane starts at a nonzero window column");
+    assert!(right.content.x > 0.0);
 }
 
 #[test]
@@ -168,6 +312,194 @@ fn pane_output_rebuilds_only_that_pane() {
     );
     // Nothing more to do: the next wake is a Skip.
     assert_eq!(r.frame(), RenderPlan::Skip);
+}
+
+#[test]
+fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture() {
+    let mut r = Rig::new();
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    // Three panes: the shared model keeps a tab's last pane in the center
+    // (`OpError::LastPane`), so two can be pinned and one stays.
+    r.act(UiAction::SplitRight);
+    r.act(UiAction::SplitRight);
+    r.act(UiAction::FocusPane(thegn_ui_core::center::Move::Right));
+    r.palette_run("pin focused pane");
+    let second_pin = r.app.session_pin_strip().selected.unwrap();
+    // The newly pinned pane renders above the remaining center pane. Move
+    // through that actual vertical adjacency rather than the source tree's
+    // horizontal split direction.
+    r.act(UiAction::FocusPane(thegn_ui_core::center::Move::Down));
+    assert_ne!(r.app.tab().unwrap().focus, second_pin);
+    r.act(UiAction::from_id("promote-pin").expect("audited promote-pin route"));
+    assert_eq!(r.frame(), RenderPlan::Full);
+    assert_ne!(
+        r.app.session_pin_strip().selected,
+        Some(second_pin),
+        "notice: {:?}",
+        r.app.notice
+    );
+    assert_eq!(r.app.layout().pin_panes.len(), 2);
+    assert_eq!(r.app.layout().panes.len(), 1, "the last pane stays in the center");
+    let action_target = r.app.tab().unwrap().focus;
+    assert_eq!(r.app.session_pin_strip().selected, Some(action_target));
+    let other = r
+        .app
+        .session_pin_strip()
+        .panes
+        .iter()
+        .copied()
+        .find(|pane| *pane != action_target)
+        .unwrap();
+    let target_x = r
+        .app
+        .layout()
+        .pin_panes
+        .iter()
+        .find(|pane| pane.id == action_target)
+        .unwrap()
+        .outer
+        .x;
+    let other_x = r
+        .app
+        .layout()
+        .pin_panes
+        .iter()
+        .find(|pane| pane.id == other)
+        .unwrap()
+        .outer
+        .x;
+    let toward_other = if other_x < target_x {
+        thegn_ui_core::center::Move::Left
+    } else {
+        thegn_ui_core::center::Move::Right
+    };
+    r.act(UiAction::FocusPane(toward_other));
+    assert_eq!(r.app.tab().unwrap().focus, other);
+    assert_eq!(
+        r.app.session_pin_strip().selected,
+        Some(other),
+        "pin actions follow keyboard focus"
+    );
+    let key = r.app.update(UiEvent::Key(KeyInput {
+        key: Some(Key::Char('k')),
+        text: Some("k".into()),
+        mods: Mods::NONE,
+    }));
+    assert!(key.iter().any(|effect| matches!(effect,
+        Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"k"
+    )), "typing follows the focused pin");
+    let paste = r.app.update(UiEvent::Paste("paste-to-pin".into()));
+    assert!(paste.iter().any(|effect| matches!(effect,
+        Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"paste-to-pin"
+    )), "paste follows the focused pin");
+    r.act(UiAction::from_id("gui-promote-pin-to-center").expect("GUI return action"));
+    assert!(r.app.layout().panes.iter().any(|pane| pane.id == other));
+    assert_eq!(r.app.session_pin_strip().panes, vec![action_target]);
+    r.frame();
+    assert!(
+        r.scene.list(pane_list(second_pin)).is_some(),
+        "strip panes use the normal terminal renderer"
+    );
+    assert!(
+        !r.view.trace(ids::PIN_STRIP).is_empty(),
+        "the strip is part of the retained scene"
+    );
+    let live_pin_hits = r.view.hit_map().lock().zone(63).unwrap().regions.clone();
+    let dry_pin_hits = View::dry_hit_map(&r.app).zone(63).unwrap().regions.clone();
+    assert_eq!(
+        live_pin_hits, dry_pin_hits,
+        "pin strip hit targets match the normal dry-map path"
+    );
+
+    let initial_ratio = r.app.session_pin_strip().ratio;
+    r.act(UiAction::GrowStrip);
+    assert!((r.app.session_pin_strip().ratio - (initial_ratio + 0.04)).abs() < 0.0001);
+    r.act(UiAction::ShrinkStrip);
+    assert!((r.app.session_pin_strip().ratio - initial_ratio).abs() < 0.0001);
+
+    let strip = r.app.layout().pin_strip.unwrap();
+    r.app.update(UiEvent::PointerMoved {
+        x: strip.x + 8.0,
+        y: strip.y + 8.0,
+    });
+    r.app.update(UiEvent::Button {
+        button: crate::app::PointerButton::Left,
+        pressed: true,
+    });
+    assert_eq!(r.app.session_pin_strip().selected, Some(action_target));
+    assert_eq!(r.app.tab().unwrap().focus, action_target);
+
+    r.act(UiAction::from_id("gui-promote-pin-to-center").expect("GUI return action"));
+    assert!(r.app.session_pin_strip().panes.is_empty());
+    assert!(r.app.layout().panes.iter().any(|p| p.id == second_pin));
+}
+
+#[test]
+fn promote_pin_route_refuses_to_pin_the_sole_center_pane() {
+    let mut r = Rig::new();
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    let pane = r.app.tab().unwrap().focus;
+    r.act(UiAction::from_id("promote-pin").expect("audited promote-pin route"));
+    assert!(r.app.session_pin_strip().panes.is_empty());
+    assert!(r.app.layout().panes.iter().any(|visible| visible.id == pane));
+    assert!(r.app.session_model().owns_pane(pane));
+}
+
+#[test]
+fn hidden_pin_strip_keeps_local_placement_and_unpin_restores_the_pane() {
+    let mut r = Rig::new();
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    r.act(UiAction::SplitRight);
+    // The shared model keeps a tab's last pane in the center, so pin the
+    // attached pane (it has a session to end on unpin) and keep the new one.
+    r.act(UiAction::FocusPane(thegn_ui_core::center::Move::Left));
+    r.act(UiAction::PinFocused);
+    r.frame();
+    let pane = r.app.session_pin_strip().selected.unwrap();
+    r.act(UiAction::ToggleStrip);
+    assert_eq!(r.app.layout().pin_strip, None);
+    assert_eq!(r.app.session_pin_strip().panes, vec![pane]);
+    let to_pin = |fx: &[Effect]| {
+        fx.iter().any(|effect| {
+            matches!(effect, Effect::Net(NetCmd::Input { pane: target, .. }) if *target == pane)
+        })
+    };
+    assert_ne!(
+        r.app.tab().unwrap().focus,
+        pane,
+        "a hidden pin must not remain the focused pane"
+    );
+    let key = r.app.update(UiEvent::Key(KeyInput {
+        key: Some(Key::Char('k')),
+        text: Some("k".into()),
+        mods: Mods::NONE,
+    }));
+    assert!(!to_pin(&key), "a hidden pin must not remain the typing target");
+    r.act(UiAction::FocusCenter);
+    assert_ne!(
+        r.app.tab().unwrap().focus,
+        pane,
+        "Focus panes cannot restore a hidden terminal"
+    );
+    let paste = r.app.update(UiEvent::Paste("not-to-the-pin".into()));
+    assert!(!to_pin(&paste), "a paste never reaches a hidden pin");
+    r.act(UiAction::ToggleStrip);
+    let unpin = r.act(UiAction::Unpin);
+    assert!(r.app.session_pin_strip().panes.is_empty());
+    assert!(!r.app.layout().panes.iter().any(|p| p.id == pane));
+    assert_eq!(
+        unpin
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Net(NetCmd::Kill { .. })))
+            .count(),
+        1,
+        "unpin ends the pinned process once"
+    );
+}
+
+#[test]
+fn pin_strip_and_tui_banner_use_distinct_retained_zones() {
+    assert_ne!(ids::PIN_STRIP, super::tui_banner::TUI_BANNER);
 }
 
 #[test]
@@ -314,7 +646,10 @@ fn fit_to_pane_shrinks_an_observer_font_until_the_grid_fits() {
         width: 900,
         height: 700,
     });
-    r.act(UiAction::AttachSession("build-7f3a".into()));
+    let effects = r.act(UiAction::AttachSession("build-7f3a".into()));
+    if let Some(Effect::Net(NetCmd::Attach { term, .. })) = effects.first() {
+        term.feed(b"FITTED_OBSERVER_TEXT");
+    }
     r.frame();
     let g = r.app.layout().panes[0];
     let base = (MONO_PX * 1.0).round();
@@ -323,6 +658,11 @@ fn fit_to_pane_shrinks_an_observer_font_until_the_grid_fits() {
     let l = r.scene.list(pane_list(g.id)).unwrap();
     let clip = l.clip.unwrap();
     assert!(clip.w < g.content.w + 0.5 && clip.h <= g.content.h + 0.5);
+    let (rows, cols) = r.app.fit(r.app.layout().window);
+    let cast = r
+        .view
+        .recording_frame(&r.app, &r.scene, cols as usize, rows as usize);
+    assert!(cast.contains("FITTED_OBSERVER_TEXT"), "{cast:?}");
     // The whole grid fits: the clip is the grid itself.
     let (rows, cols) = r.app.panes[&g.id].term.size();
     let pv_cell = (clip.w / f32::from(cols), clip.h / f32::from(rows));
