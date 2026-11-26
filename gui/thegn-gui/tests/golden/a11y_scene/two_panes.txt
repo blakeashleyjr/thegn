@@ -1,4 +1,5 @@
 window "thegn"
+  status "Keyboard mode" [live] = "Normal"
   group "Masthead"
     button "Open command palette" (actionable)
     button "Enter TUI mode" (actionable)
@@ -58,7 +59,7 @@ window "thegn"
     text "Loading…"
   group "Status bar"
     text "shell-0002  42×36"
-    text "INTERACTIVE"
+    text "INTERACTIVE NORMAL"
   group "Resize handles"
     splitter "Resize pane divider 1" (actionable)
     splitter "Resize sidebar" (actionable)

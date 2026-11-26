@@ -10,13 +10,15 @@
 
 use thegn_gfx::pacing::Instant;
 use thegn_term::emulator::{MouseMode, PaneEmulator};
-use thegn_term::input::{Mods, MouseButton, MouseKind};
+use thegn_term::input::{Key, Mods, MouseButton, MouseKind};
 use thegn_ui_core::PaneId;
 
 use super::search::{KeyEdit, edit_for_key};
 use super::{App, Drag, Effect, Focus, KeyInput, PointerButton, UiAction};
 use crate::actions::help::{HelpGroup, help};
-use crate::actions::{Ctx, Feed, Keymap, OverrideReport, PaletteKey, Query, SeqState, SidebarKey};
+use crate::actions::{
+    Ctx, Feed, InputMode, Keymap, OverrideReport, PaletteKey, Query, SeqState, SidebarKey,
+};
 use crate::layout;
 use crate::net::NetCmd;
 use crate::ui::text_input::Edit;
@@ -39,6 +41,7 @@ const SIDEBAR_STEP: f32 = 20.0;
 pub struct InputState {
     keymap: Keymap,
     pub(super) seq: SeqState,
+    pub(super) mode: InputMode,
     key_lock: bool,
     pub(super) preedit: Option<Preedit>,
     /// The status-bar hint this module put up for a pending sequence.
@@ -54,6 +57,11 @@ impl InputState {
 }
 
 impl App {
+    /// The current keyboard layer.
+    pub fn input_mode(&self) -> InputMode {
+        self.input.mode
+    }
+
     /// The keymap in force (the name predates user keymaps: this is what
     /// `hints` and `primary_hint` read).
     pub fn bindings(&self) -> &Keymap {
@@ -64,12 +72,23 @@ impl App {
     pub fn set_keymap(&mut self, keymap: Keymap) {
         self.input.keymap = keymap;
         self.input.seq.clear();
+        self.sync_pending_notice();
     }
 
     /// Apply `[keybinds]`-style `(action-id, chord)` overrides to the keymap.
     pub fn apply_keybinds(&mut self, pairs: &[(&str, &str)]) -> OverrideReport {
         self.input.seq.clear();
         self.input.keymap.apply_overrides(pairs)
+    }
+
+    /// Apply overrides to one named input mode.
+    pub fn apply_mode_keybinds(
+        &mut self,
+        mode: InputMode,
+        pairs: &[(&str, &str)],
+    ) -> OverrideReport {
+        self.input.seq.clear();
+        self.input.keymap.apply_mode_overrides(mode, pairs)
     }
 
     /// Whether the key lock is on.
@@ -97,12 +116,13 @@ impl App {
 
     /// The keys that would continue the pending sequence, with what each does.
     pub fn which_key(&self) -> Vec<(String, UiAction)> {
-        self.input.keymap.continuations(
+        self.input.keymap.continuations_in_mode(
             &self.input.seq,
             Query {
                 ctx: self.key_ctx(),
                 locked: self.input.key_lock,
             },
+            self.input.mode,
         )
     }
 
@@ -131,6 +151,18 @@ impl App {
                 .map_or(ImeTarget::Nowhere, |t| ImeTarget::Pane(t.focus))
         } else {
             ImeTarget::Nowhere
+        }
+    }
+
+    /// Whether the current IME target can accept input right now. Keep a pane
+    /// target selected across reconnects, but suspend its browser input until
+    /// the fresh terminal snapshot is attached.
+    pub fn ime_target_ready(&self) -> bool {
+        match self.ime_target() {
+            ImeTarget::Pane(id) => self.panes.get(&id).is_some_and(|pane| {
+                matches!(&pane.status, crate::net::PaneStatus::Attached { .. })
+            }),
+            ImeTarget::Nowhere | ImeTarget::Palette | ImeTarget::Dialog | ImeTarget::Search => true,
         }
     }
 
@@ -166,8 +198,45 @@ impl App {
 
     // ---- keys -------------------------------------------------------------
 
-    pub(super) fn on_key(&mut self, k: KeyInput, fx: &mut Vec<Effect>) {
+    pub(super) fn on_key(&mut self, mut k: KeyInput, fx: &mut Vec<Effect>) {
         self.mods = k.mods;
+        #[cfg(target_os = "macos")]
+        let option_text = !self.prefs.option_as_meta
+            && k.mods.contains(Mods::ALT)
+            && !k.mods.contains(Mods::CTRL)
+            && !k.mods.contains(Mods::SUPER)
+            && k.text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
+        #[cfg(not(target_os = "macos"))]
+        let option_text = false;
+        // Keep the one editor shortcut that intentionally uses Option as
+        // Meta. Other Option presses belong to the layout text layer, so do
+        // not let their physical keys trigger global, surface, or mode binds.
+        let option_meta_binding = option_text
+            && self.input.mode == crate::actions::InputMode::Emacs
+            && k.key == Some(Key::Char('x'))
+            && !self.tui_active()
+            && self.pair.is_none()
+            && self.dialog.is_none()
+            && self.surfaces.overlay.is_none()
+            && self.menu.is_none()
+            && !self.sb.filter_editing
+            && self.input.preedit.is_none()
+            && self.search.is_none()
+            && self.palette.is_none();
+        if option_text && !option_meta_binding {
+            k = KeyInput {
+                key: None,
+                text: k.text.clone(),
+                mods: Mods::NONE,
+            };
+            self.mods = Mods::NONE;
+        }
+        // Timers are delivered as separate events. A key may arrive after its
+        // deadline but before that timer event, so expire synchronously before
+        // trying either matcher.
+        self.expire_input(self.now);
         // A pending pairing question takes every key.
         if self.pair.is_some() {
             self.pair_key(&k, fx);
@@ -204,18 +273,35 @@ impl App {
                 ctx,
                 locked: self.input.key_lock,
             };
-            let feed = self
-                .input
-                .keymap
-                .feed(&mut self.input.seq, key, k.mods, q, self.now);
+            let feed = self.input.keymap.feed_in_mode(
+                &mut self.input.seq,
+                key,
+                k.mods,
+                q,
+                self.input.mode,
+                self.now,
+            );
             self.sync_pending_notice();
             match feed {
                 Feed::Action(a) => {
                     self.dispatch(a, fx);
                     return;
                 }
-                Feed::Pending | Feed::Aborted => return,
-                Feed::Pass => {}
+                Feed::Pending => {
+                    // Only one prefix may own the next key. The keymap wins
+                    // when a GUI chord starts while an editor prefix is live.
+                    return;
+                }
+                Feed::Aborted => return,
+                Feed::Pass => {
+                    // The Emacs M-x binding gets first chance to match. An
+                    // unclaimed Option press falls back to layout text instead
+                    // of sending an ESC-prefixed key.
+                    if option_meta_binding {
+                        k.key = None;
+                        k.mods = Mods::NONE;
+                    }
+                }
             }
         }
         match ctx {

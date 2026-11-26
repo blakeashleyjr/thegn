@@ -302,6 +302,426 @@ fn input_modes_table() {
     );
 }
 
+#[test]
+fn editor_modes_use_the_desktop_key_path_and_keep_ime_text() {
+    let (mut app, _term) = app_in_mode("normal");
+    let key = |key, text, mods| {
+        UiEvent::Key(KeyInput {
+            key: Some(key),
+            text,
+            mods,
+        })
+    };
+
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::Normal);
+    // M-x belongs to Emacs mode; Alt+x remains terminal input in Normal.
+    assert_eq!(
+        sent(&mut app, key(Key::Char('x'), None, Mods::ALT)),
+        b"\x1bx".to_vec()
+    );
+    let browser_v = resolve(
+        &KeyFact {
+            key: Some(Key::Char('v')),
+            // This is the shape winit's web backend produces from DOM
+            // KeyboardEvent.key for a printable Ctrl+Alt keydown.
+            text: Some("v".into()),
+            physical: Some('v'),
+        },
+        ModState {
+            ctrl: true,
+            alt: true,
+            ..ModState::default()
+        },
+        KeyPolicy {
+            host: Host::Other,
+            option_as_meta: false,
+        },
+    );
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(browser_v.mods, Mods::CTRL | Mods::ALT);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(browser_v.mods, Mods::NONE);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(browser_v.text.as_deref(), Some("v"));
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(sent(&mut app, UiEvent::Key(browser_v)), Vec::<u8>::new());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(sent(&mut app, UiEvent::Key(browser_v)), b"v".to_vec());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        sent(&mut app, key(Key::Char('v'), None, Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::VimNormal);
+    assert_eq!(
+        sent(&mut app, key(Key::Char('h'), Some("h".into()), Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut app, key(Key::Char('i'), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::VimInsert);
+    assert_eq!(
+        sent(&mut app, key(Key::Char('x'), Some("x".into()), Mods::NONE)),
+        b"x".to_vec()
+    );
+    assert_eq!(
+        sent(&mut app, key(Key::Escape, None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::VimNormal);
+
+    // IME commits are text input, even while the physical-key layer is Vim normal.
+    app.update(UiEvent::ImePreedit {
+        text: "漢".into(),
+        cursor: None,
+    });
+    assert_eq!(sent(&mut app, UiEvent::Ime("漢".into())), "漢".as_bytes());
+    assert_eq!(
+        sent(&mut app, key(Key::Escape, None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::Normal);
+
+    assert_eq!(
+        sent(&mut app, key(Key::Char('e'), None, Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::Emacs);
+    assert_eq!(
+        sent(&mut app, key(Key::Char('x'), None, Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert!(app.palette.is_some(), "M-x opens the GUI command palette");
+    app.update(UiEvent::Action(UiAction::ClosePalette));
+    assert_eq!(
+        sent(&mut app, key(Key::Char('x'), None, Mods::CTRL)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut app, key(Key::Char('b'), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut app, key(Key::Char('n'), None, Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(app.input_mode(), thegn_gui::actions::InputMode::Normal);
+    assert_eq!(
+        sent(&mut app, key(Key::Char('z'), Some("z".into()), Mods::NONE)),
+        b"z".to_vec()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_option_text_dead_composition_emacs_and_selectors_use_the_app_key_path() {
+    use thegn_gui::actions::InputMode;
+
+    let adapt = |key, text: Option<&str>, physical, mods: Mods| {
+        resolve(
+            &KeyFact {
+                key,
+                text: text.map(str::to_string),
+                physical,
+            },
+            ModState {
+                shift: mods.contains(Mods::SHIFT),
+                ctrl: mods.contains(Mods::CTRL),
+                alt: mods.contains(Mods::ALT),
+                sup: mods.contains(Mods::SUPER),
+                ..ModState::default()
+            },
+            KeyPolicy {
+                host: Host::Mac,
+                option_as_meta: false,
+            },
+        )
+    };
+
+    let (mut app, _) = app_in_mode("normal");
+    let literal = adapt(Some(Key::Char('e')), Some("é"), Some('e'), Mods::ALT);
+    assert_eq!(sent(&mut app, UiEvent::Key(literal)), "é".as_bytes());
+
+    // Cmd+Option remains a chord and its layout glyph is never inserted.
+    let (mut cmd_option, _) = app_in_mode("normal");
+    let chord = adapt(
+        Some(Key::Char('p')),
+        Some("π"),
+        Some('p'),
+        Mods::SUPER | Mods::ALT,
+    );
+    assert_eq!(chord.mods, Mods::SUPER | Mods::ALT);
+    assert_ne!(
+        sent(&mut cmd_option, UiEvent::Key(chord)),
+        "π".as_bytes(),
+        "Cmd+Option must not turn its layout glyph into inserted text"
+    );
+
+    let (mut tui, _) = app_in_mode("normal");
+    tui.update(UiEvent::Action(UiAction::EnterTuiMode));
+    let literal = adapt(Some(Key::Char('e')), Some("é"), Some('e'), Mods::ALT);
+    assert_eq!(sent(&mut tui, UiEvent::Key(literal)), "é".as_bytes());
+
+    // The Option dead-key down event is consumed by the system compose state;
+    // only the later commit is sent to the PTY, exactly once.
+    let dead = adapt(None, None, Some('e'), Mods::ALT);
+    assert_eq!(sent(&mut app, UiEvent::Key(dead)), Vec::<u8>::new());
+    assert_eq!(sent(&mut app, UiEvent::Ime("é".into())), "é".as_bytes());
+
+    // The default Ctrl+Option selector still works when the layout reports a
+    // dead logical key and no committed text.
+    let selector = adapt(None, None, Some('v'), Mods::CTRL | Mods::ALT);
+    assert_eq!(sent(&mut app, UiEvent::Key(selector)), Vec::<u8>::new());
+    assert_eq!(app.input_mode(), InputMode::VimNormal);
+
+    // A rebound physical selector follows the same adapter and App path.
+    let (mut rebound, _) = app_in_mode("normal");
+    let report = rebound.apply_keybinds(&[("mode-vim-normal", "Ctrl Alt j")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let selector = adapt(None, None, Some('j'), Mods::CTRL | Mods::ALT);
+    assert_eq!(sent(&mut rebound, UiEvent::Key(selector)), Vec::<u8>::new());
+    assert_eq!(rebound.input_mode(), InputMode::VimNormal);
+
+    // Emacs M-x remains a Meta binding while unclaimed Option text stays text.
+    let (mut emacs, _) = app_in_mode("normal");
+    emacs.update(UiEvent::Action(UiAction::SetInputMode(InputMode::Emacs)));
+    let meta_x = adapt(Some(Key::Char('≈')), Some("≈"), Some('x'), Mods::ALT);
+    assert_eq!(sent(&mut emacs, UiEvent::Key(meta_x)), Vec::<u8>::new());
+    assert!(emacs.palette.is_some());
+}
+
+#[test]
+fn editor_mode_prefixes_preserve_unmatched_input_and_allow_global_selectors() {
+    let (mut emacs, _) = app_in_mode("normal");
+    emacs.update(UiEvent::Action(UiAction::SetInputMode(
+        thegn_gui::actions::InputMode::Emacs,
+    )));
+    let key = |key, mods| {
+        UiEvent::Key(KeyInput {
+            key: Some(key),
+            text: None,
+            mods,
+        })
+    };
+    assert_eq!(
+        sent(&mut emacs, key(Key::Char('x'), Mods::CTRL)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut emacs, key(Key::Char('a'), Mods::CTRL)),
+        vec![0x01]
+    );
+    assert_eq!(
+        sent(&mut emacs, key(Key::Char('x'), Mods::CTRL)),
+        Vec::<u8>::new()
+    );
+    // A GUI leader chord may start while a mode prefix is armed. Escape must
+    // cancel both owners so the next Ctrl+C reaches the PTY as an interrupt.
+    assert_eq!(
+        sent(&mut emacs, key(Key::Char(' '), Mods::CTRL | Mods::SHIFT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut emacs, key(Key::Escape, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(emacs.input_mode(), thegn_gui::actions::InputMode::Emacs);
+    assert_eq!(
+        sent(&mut emacs, key(Key::Char('c'), Mods::CTRL)),
+        vec![0x03]
+    );
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        thegn_gui::actions::InputMode::VimNormal,
+    )));
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('g'), Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('n'), Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), thegn_gui::actions::InputMode::Normal);
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        thegn_gui::actions::InputMode::VimNormal,
+    )));
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('g'), Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Escape, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), thegn_gui::actions::InputMode::VimNormal);
+
+    // An unmatched global selector aborts a pending keymap sequence and is
+    // retried as a fresh key rather than disappearing as its suffix.
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        thegn_gui::actions::InputMode::VimNormal,
+    )));
+    assert_eq!(
+        sent(&mut vim, key(Key::Char(' '), Mods::CTRL | Mods::SHIFT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('e'), Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), thegn_gui::actions::InputMode::Emacs);
+}
+
+#[test]
+fn mode_bindings_rebind_unbind_and_share_sequence_and_pty_resolution() {
+    use thegn_gui::actions::InputMode;
+    let key = |key, text, mods| {
+        UiEvent::Key(KeyInput {
+            key: Some(key),
+            text,
+            mods,
+        })
+    };
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimNormal,
+    )));
+    let report = vim.apply_mode_keybinds(
+        InputMode::VimNormal,
+        &[
+            ("mode-vim-insert", "none"),
+            // A mode selector may itself be a sequence suffix.
+            ("mode-emacs", "Ctrl Shift Space e"),
+        ],
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('i'), Some("i".into()), Mods::NONE)),
+        b"i".to_vec()
+    );
+    assert_eq!(
+        sent(
+            &mut vim,
+            key(Key::Char(' '), None, Mods::CTRL | Mods::SHIFT)
+        ),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('e'), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), InputMode::Emacs);
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimNormal,
+    )));
+    assert_eq!(
+        sent(&mut vim, key(Key::Char(' '), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert!(
+        !vim.panel_visible,
+        "Space p uses the Vim mode sequence table"
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('p'), Some("p".into()), Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert!(vim.panel_visible, "Space p toggles the panel");
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimNormal,
+    )));
+    let report = vim.apply_mode_keybinds(InputMode::VimNormal, &[("mode-emacs", "Space i")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Char(' '), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('i'), Some("i".into()), Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), InputMode::Emacs);
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimNormal,
+    )));
+    assert_eq!(
+        sent(&mut vim, key(Key::Char(' '), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('z'), Some("z".into()), Mods::NONE)),
+        b"z".to_vec()
+    );
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimInsert,
+    )));
+    let report =
+        vim.apply_mode_keybinds(InputMode::VimInsert, &[("mode-vim-normal", "Ctrl Alt v")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Escape, None, Mods::NONE)),
+        vec![0x1b]
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('v'), None, Mods::CTRL | Mods::ALT)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), InputMode::VimNormal);
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimNormal,
+    )));
+    let report = vim.apply_mode_keybinds(InputMode::VimNormal, &[("mode-vim-insert", "x")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('i'), Some("i".into()), Mods::NONE)),
+        b"i".to_vec()
+    );
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('x'), None, Mods::NONE)),
+        Vec::<u8>::new()
+    );
+    assert_eq!(vim.input_mode(), InputMode::VimInsert);
+
+    let (mut vim, _) = app_in_mode("normal");
+    let report = vim.apply_keybinds(&[("mode-vim-insert", "a")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Char('a'), Some("a".into()), Mods::NONE)),
+        Vec::<u8>::new(),
+        "a flat bare mode selector applies in an interactive pane"
+    );
+    assert_eq!(vim.input_mode(), InputMode::VimInsert);
+
+    let (mut vim, _) = app_in_mode("normal");
+    vim.update(UiEvent::Action(UiAction::SetInputMode(
+        InputMode::VimInsert,
+    )));
+    let report = vim.apply_mode_keybinds(InputMode::VimInsert, &[("mode-vim-normal", "none")]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        sent(&mut vim, key(Key::Escape, None, Mods::NONE)),
+        vec![0x1b]
+    );
+    assert_eq!(vim.input_mode(), InputMode::VimInsert);
+}
+
 fn parse_host(s: &str) -> Result<Host, String> {
     match s {
         "mac" => Ok(Host::Mac),

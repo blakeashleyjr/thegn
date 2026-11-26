@@ -208,7 +208,7 @@ impl ClientIds {
             self.bound.retain(|_, (kind, id)| match kind {
                 IdKind::Group => model.find_group(*id).is_some(),
                 IdKind::Tab => model.find_tab(*id).is_some(),
-                IdKind::Pane => model.find_pane(*id).is_some(),
+                IdKind::Pane => model.owns_pane(*id),
             });
         }
     }

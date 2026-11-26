@@ -201,6 +201,11 @@ impl Engine {
 
     /// Record every zone's text runs (goldens).
     pub fn set_trace(&mut self, on: bool) {
+        if on && !self.trace_on {
+            // Capture needs every retained list, including memoized zones, to
+            // be painted once with the recorder listening.
+            self.memo.clear();
+        }
         self.trace_on = on;
         self.traces.clear();
     }
@@ -208,6 +213,12 @@ impl Engine {
     /// The text runs of the last build of `list` (when tracing).
     pub fn trace(&self, list: ListId) -> &[TextRun] {
         self.traces.get(&list).map_or(&[], Vec::as_slice)
+    }
+
+    /// The most recently painted text inputs, keyed by retained display list.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn traces(&self) -> impl Iterator<Item = (ListId, &[TextRun])> {
+        self.traces.iter().map(|(id, runs)| (*id, runs.as_slice()))
     }
 
     /// Start a frame: drop what the text system or atlas invalidated, and

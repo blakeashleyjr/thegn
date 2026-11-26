@@ -10,7 +10,7 @@ use super::menu::{Menu, MenuAction, MenuItem};
 use super::{App, Effect, NetCmd, PanelState};
 use crate::actions::{PanelKey, UiAction};
 use crate::net::GitFile;
-use crate::surfaces::diff_bar::{Discard, NEEDS_INDEX, discard_gap};
+use crate::surfaces::diff_bar::{Discard, NEEDS_INDEX, NEEDS_REVIEWED_DISCARD, discard_gap};
 use crate::surfaces::stale;
 use crate::surfaces::toast::Level;
 
@@ -30,6 +30,8 @@ pub struct FileOps {
 pub struct Env<'a> {
     /// The daemon advertised `git-index.v1`.
     pub index_v1: bool,
+    /// The daemon safely handles reviewed discards.
+    pub reviewed_discard: bool,
     /// The worktree's git data is stale.
     pub stale: bool,
     /// A git operation is running anywhere.
@@ -60,6 +62,12 @@ pub fn file_ops(file: &GitFile, env: &Env<'_>) -> FileOps {
         }),
         discard: guard(if !env.index_v1 {
             Some(NEEDS_INDEX.to_string())
+        } else if !env.reviewed_discard {
+            Some(NEEDS_REVIEWED_DISCARD.to_string())
+        } else if file.code != " M" && !file.is_untracked() {
+            Some(
+                "rollback is limited to unstaged-only tracked files or untracked files; staged, deleted and renamed paths are not safe here".to_string(),
+            )
         } else if !file.is_unstaged() {
             Some("no worktree changes to discard".to_string())
         } else {
@@ -150,6 +158,7 @@ impl App {
             &file,
             &Env {
                 index_v1,
+                reviewed_discard: self.daemon_features.git_discard_v1,
                 stale,
                 git_busy: busy.as_deref(),
             },
@@ -273,6 +282,7 @@ impl App {
         let (index_v1, stale, busy) = self.panel_git_env(&worktree);
         let env = Env {
             index_v1,
+            reviewed_discard: self.daemon_features.git_discard_v1,
             stale,
             git_busy: busy.as_deref(),
         };
@@ -307,6 +317,7 @@ mod tests {
     fn env() -> Env<'static> {
         Env {
             index_v1: true,
+            reviewed_discard: true,
             stale: false,
             git_busy: None,
         }
@@ -324,11 +335,21 @@ mod tests {
         assert!(ops.stage.is_err() && ops.discard.is_err());
         let both = file("MM", "b");
         let ops = file_ops(&both, &env());
-        assert!(ops.stage.is_ok() && ops.unstage.is_ok() && ops.discard.is_ok());
+        assert!(ops.stage.is_ok() && ops.unstage.is_ok() && ops.discard.is_err());
         let untracked = file("??", "b");
         assert!(
             file_ops(&untracked, &env()).stage.is_ok(),
             "staging adds it"
+        );
+    }
+
+    #[test]
+    fn discard_requires_the_reviewed_discard_capability() {
+        let mut e = env();
+        e.reviewed_discard = false;
+        assert_eq!(
+            file_ops(&file(" M", "b"), &e).discard.unwrap_err(),
+            NEEDS_REVIEWED_DISCARD
         );
     }
 

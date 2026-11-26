@@ -243,12 +243,18 @@ impl App {
             self.urgent = true;
             return;
         }
-        if !self.panel_visible {
+        let fullscreen = self.session.zoom() == thegn_ui_core::center::Grow::Fullscreen;
+        if !self.panel_visible && !fullscreen {
+            // Not in fullscreen: the panel has no room there, and showing it
+            // would only silently flip the saved preference for later.
             self.panel_visible = true;
             self.motion.panel_shown(self.now);
             self.geometry();
             self.sync_panel(fx);
         }
+        // A window too narrow for every zone shows the panel on its own, over
+        // the whole window, so the "room beside the panes" check cannot apply.
+        let whole_window = whole_window || self.is_narrow();
         if !whole_window && !self.panel_present() {
             // A narrow window (or a fullscreen pane) leaves no room for it.
             self.notice = Some("panel: no room for it in this window".into());
@@ -275,15 +281,21 @@ impl App {
                 Focus::Center => true,
             };
         if up {
-            self.focus = Focus::Center;
-            self.geometry();
-            self.input_chrome();
+            self.narrow_return();
             return;
         }
         match zone {
             Focus::Panel => self.focus_panel_with(fx, true),
             _ => self.dispatch(UiAction::FocusSidebar, fx),
         }
+    }
+
+    /// Back to the panes from the zone a narrow window is showing: the second
+    /// press of a toggle and the masthead's "terminal" button both come here.
+    pub(super) fn narrow_return(&mut self) {
+        self.focus = Focus::Center;
+        self.geometry();
+        self.input_chrome();
     }
 
     /// The next (or previous) region of sidebar, panes, panel.
@@ -399,6 +411,18 @@ impl App {
     /// The panel left the screen while it had the keyboard: it goes to the panes
     /// (or the sidebar when there are none).
     pub(super) fn settle_focus(&mut self) {
+        // The sidebar was hidden while it had the keyboard (or the last tab
+        // closed with it hidden): the keyboard is not on a zone nobody sees.
+        // A fullscreen pane takes the window: no side zone has the keyboard.
+        let fullscreen = self.session.zoom() == thegn_ui_core::center::Grow::Fullscreen;
+        if fullscreen && !self.tabs.is_empty() && self.focus != Focus::Center {
+            self.focus = Focus::Center;
+            self.input_chrome();
+        }
+        if self.focus == Focus::Sidebar && !self.sidebar_visible {
+            self.focus = Focus::Center;
+            self.input_chrome();
+        }
         if self.focus == Focus::Panel && !self.panel_present() {
             self.focus = if self.tabs.is_empty() {
                 Focus::Sidebar

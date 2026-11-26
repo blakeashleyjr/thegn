@@ -90,6 +90,18 @@ pub enum SessionOp {
     /// to someone else (the pin strip). Same refusals as `ClosePane`.
     /// (promote-to-pin.)
     DetachPane { pane: PaneId },
+    /// Move a non-sole tab pane and its slot into the shared pin strip.
+    PromotePaneToPin { pane: PaneId },
+    /// Remove a pin and release its process exactly once.
+    UnpinPane { pane: PaneId },
+    /// Move a pin into `tab` beside its current tree without ending its
+    /// process. The caller names the visible destination tab explicitly.
+    PromotePinToCenter { pane: PaneId, tab: TabId },
+    /// Toggle shared pin-strip visibility.
+    TogglePinStrip,
+    /// Grow or shrink the shared strip by one step, clamped to supported bounds.
+    GrowPinStrip,
+    ShrinkPinStrip,
     /// Split `pane` along `dir`, adding `new` (backed by `slot`) beside it and
     /// focusing it. (new-pane, split-down, split-right.)
     SplitPane {
@@ -262,6 +274,12 @@ impl SessionOp {
             SessionOp::CloseTab { .. } => "close_tab",
             SessionOp::ClosePane { .. } => "close_pane",
             SessionOp::DetachPane { .. } => "detach_pane",
+            SessionOp::PromotePaneToPin { .. } => "promote_pane_to_pin",
+            SessionOp::UnpinPane { .. } => "unpin_pane",
+            SessionOp::PromotePinToCenter { .. } => "promote_pin_to_center",
+            SessionOp::TogglePinStrip => "toggle_pin_strip",
+            SessionOp::GrowPinStrip => "grow_pin_strip",
+            SessionOp::ShrinkPinStrip => "shrink_pin_strip",
             SessionOp::SplitPane { .. } => "split_pane",
             SessionOp::FocusPane { .. } => "focus_pane",
             SessionOp::ActivateStackMember { .. } => "activate_stack_member",
@@ -304,12 +322,19 @@ impl SessionOp {
             }
             SessionOp::ClosePane { pane }
             | SessionOp::DetachPane { pane }
+            | SessionOp::PromotePaneToPin { pane }
+            | SessionOp::UnpinPane { pane }
             | SessionOp::FocusPane { pane }
             | SessionOp::ActivateStackMember { pane }
             | SessionOp::ResizePane { pane, .. }
             | SessionOp::RenamePane { pane, .. }
             | SessionOp::SetPaneSession { pane, .. }
             | SessionOp::RespawnPane { pane } => *pane = f(P, E, *pane),
+            SessionOp::PromotePinToCenter { pane, tab } => {
+                *pane = f(P, E, *pane);
+                *tab = f(T, E, *tab);
+            }
+            SessionOp::TogglePinStrip | SessionOp::GrowPinStrip | SessionOp::ShrinkPinStrip => {}
             SessionOp::SplitPane { pane, new, .. } => {
                 *pane = f(P, E, *pane);
                 *new = f(P, N, *new);

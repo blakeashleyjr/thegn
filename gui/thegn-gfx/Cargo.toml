@@ -18,6 +18,12 @@ log.workspace = true
 web-time.workspace = true
 png = { version = "0.18.1", default-features = false, optional = true }
 
+# Native Linux font discovery reads the host's fontconfig configuration and
+# directories. This enables discovery in the GUI's font picker without adding
+# fontconfig support to the browser or macOS clients.
+[target.'cfg(target_os = "linux")'.dependencies]
+cosmic-text = { workspace = true, features = ["fontconfig"] }
+
 # The browser build: WebGPU where the browser has it, WebGL2 otherwise.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["webgl"] }

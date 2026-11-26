@@ -135,11 +135,11 @@ q 928.0,90.0 12.0x1.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
 q 624.0,76.0 1.0x700.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
 t "OBSERVER" @288.0,80.0 fit=80.0 #e6c264ff
 t "×" @600.0,82.0 fit=16.0 #9da2b2ff
-t "connecting… · fit 64%" @384.0,76.0 fit=128.0 #e6c264ff
+t "connecting… · fit 6…" @384.0,76.0 fit=128.0 #e6c264ff
 t "INTERACTIVE" @640.0,80.0 fit=80.0 #6ee7d8ff
 t "×" @952.0,82.0 fit=16.0 #9da2b2ff
 t "connecting…" @786.0,76.0 fit=78.4 #e6c264ff
-t "new shell" @736.0,76.0 fit=41.6 #edf0f8ff
+t "new …" @736.0,76.0 fit=41.6 #edf0f8ff
 h Center 272.0,76.0 704.0x700.0
 h Pane(1) 272.0,76.0 352.0x700.0
 h PaneHeader(1) 272.0,76.0 352.0x28.0
@@ -230,8 +230,10 @@ z=0 clip=0.0,776.0 1280.0x24.0 translate=0.0,0.0
 q 0.0,776.0 1280.0x24.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
 q 0.0,776.0 1280.0x1.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
 q 8.0,778.0 89.0x20.0 fill=#6ee7d829 border=#00000000 bw=0.0 r=10.0 style=0
+q 105.0,778.0 56.0x20.0 fill=#7fb4ec29 border=#00000000 bw=0.0 r=10.0 style=0
 t "INTERACTIVE" @16.0,778.0 #6ee7d8ff
-t "opening…  42×36" @105.0,776.0 #c6ccdbff
+t "NORMAL" @113.0,778.0 #91bfefff
+t "opening…  42×36" @169.0,776.0 #c6ccdbff
 h Status 0.0,776.0 1280.0x24.0
 
 === handles

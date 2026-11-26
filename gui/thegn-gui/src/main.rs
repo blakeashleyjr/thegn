@@ -31,6 +31,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    let profile = match cli::resolve_profile(args.profile.as_deref()) {
+        Ok(name) => name,
+        Err(error) => {
+            eprintln!("thegn-gui: could not initialize profile: {error}");
+            std::process::exit(2);
+        }
+    };
     // `--connect`: the plaintext policy and the token are settled before any
     // window opens, so a refusal is a message on stderr, not a blank client.
     let remote = match args.connect.as_deref().filter(|_| !args.demo) {
@@ -57,10 +64,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    let forwarded_socket = args
+        .forwarded_socket
+        .clone()
+        .or_else(cli::hosted_forwarded_socket);
     let socket = if args.demo || remote.is_some() {
         None
+    } else if let Some(path) = forwarded_socket.as_deref() {
+        match cli::resolve_forwarded_socket(path) {
+            Ok(s) => Some(s),
+            Err(msg) => {
+                eprintln!("thegn-gui: {msg}");
+                std::process::exit(2);
+            }
+        }
     } else {
-        match cli::resolve_socket(args.socket.as_deref()) {
+        match cli::resolve_profile_socket(&profile, args.socket.as_deref()) {
             Ok(s) => Some(s),
             Err(msg) => {
                 eprintln!("thegn-gui: {msg}");
@@ -68,7 +87,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    let config = load_config(&args);
+    let config = load_config(&args, &profile);
+    let config_file = args
+        .config
+        .clone()
+        .or_else(|| Some(profile.config_dir().join("gui.toml")));
+    let setup_first_run = first_run_eligible(
+        args.demo,
+        args.tui,
+        config_file.as_ref().is_some_and(|p| p.exists()),
+    );
+    let profile_picker = cli::profile_picker_model(&profile);
+    let mut profile_environment = profile.child_environment().to_vec();
+    if let Some(path) = forwarded_socket {
+        profile_environment.push((
+            "THEGN_GUI_FORWARDED_SOCKET".into(),
+            path.as_os_str().to_owned(),
+        ));
+    }
     let opts = shell::Options {
         demo: args.demo,
         banner: args
@@ -91,21 +127,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         low_power: std::env::var("THEGN_GUI_POWER").as_deref() == Ok("low"),
         allow_software: env_flag("THEGN_GUI_ALLOW_SOFTWARE"),
         config,
+        launch_overrides: shell::ClientConfig {
+            option_as_meta: args.option_as_meta,
+            app_first: args.app_first,
+            osc52_write: args.osc52_write,
+            reduced_motion: env_flag("THEGN_GUI_REDUCED_MOTION"),
+            ..shell::ClientConfig::default()
+        },
+        profile_picker,
+        profile_environment,
         window: None,
-        window_store: window_file()
+        window_store: Some(profile.window_file())
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| shell::WindowGeometryStore::from_json(&s))
             .unwrap_or_default(),
-        window_file: window_file(),
+        window_file: Some(profile.window_file()),
         session_doc: (!args.demo)
-            .then(session_file)
-            .flatten()
+            .then(|| profile.session_file())
             .and_then(|p| std::fs::read_to_string(p).ok()),
-        session_file: session_file(),
-        config_file: args
-            .config
-            .clone()
-            .or_else(|| config_dir().map(|d| d.join("gui.toml"))),
+        session_file: Some(profile.session_file()),
+        config_file,
+        setup_first_run,
     };
     shell::run(opts)
 }
@@ -114,18 +156,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// setting on. A missing default file is normal; an unreadable or invalid one
 /// is reported and ignored (the client must start).
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-fn load_config(args: &thegn_gui::cli::Args) -> shell::ClientConfig {
+fn load_config(
+    args: &thegn_gui::cli::Args,
+    profile: &thegn_gui::cli::ResolvedProfile,
+) -> shell::ClientConfig {
     let explicit = args.config.is_some();
     let path = args
         .config
         .clone()
-        .or_else(|| config_dir().map(|d| d.join("gui.toml")));
+        .or_else(|| Some(profile.config_dir().join("gui.toml")));
     let from_file = path.and_then(|p| match std::fs::read_to_string(&p) {
         Ok(src) => match shell::ClientConfig::parse_toml(&src) {
             Ok(c) => Some(c),
             Err(e) => {
                 log::error!("{}: {e}", p.display());
-                None
+                // Keep the independently readable setup checkpoint even
+                // when another preference makes the whole file invalid.
+                Some(shell::ClientConfig::setup_progress_from_toml(&src))
             }
         },
         Err(e) if explicit => {
@@ -145,90 +192,55 @@ fn load_config(args: &thegn_gui::cli::Args) -> shell::ClientConfig {
     from_file.unwrap_or_default().merged(&flags)
 }
 
-/// `$XDG_CONFIG_HOME/thegn` (else `~/.config/thegn`).
+/// Demo runs can create window/session state, which says nothing about
+/// whether the user has seen the real first-run walkthrough.
 #[cfg(not(target_arch = "wasm32"))]
-fn config_dir() -> Option<std::path::PathBuf> {
-    config_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn config_dir_from(
-    xdg_config_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    let base = xdg_config_home
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("thegn"))
-}
-
-/// Where the window geometry is remembered: `$XDG_STATE_HOME/thegn/gui-window.json`.
-#[cfg(not(target_arch = "wasm32"))]
-fn window_file() -> Option<std::path::PathBuf> {
-    state_dir_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
-        .map(|base| base.join("thegn/gui-window.json"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn state_dir_from(
-    xdg_state_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    xdg_state_home
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".local/state")))
-}
-
-/// Where the session (tabs, panes, the client's place in them) is kept:
-/// `$XDG_STATE_HOME/thegn/gui-session.json`.
-#[cfg(not(target_arch = "wasm32"))]
-fn session_file() -> Option<std::path::PathBuf> {
-    window_file().map(|p| p.with_file_name("gui-session.json"))
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod path_tests {
-    use super::*;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
-    #[test]
-    fn xdg_config_and_state_are_kept_in_their_respective_roots() {
-        let home = Some(OsString::from("/home/tester"));
-        let config = config_dir_from(Some(OsString::from("/tmp/config")), home.clone());
-        let state = state_dir_from(Some(OsString::from("/tmp/state")), home.clone());
-
-        assert_eq!(config, Some(PathBuf::from("/tmp/config/thegn")));
-        assert_eq!(state, Some(PathBuf::from("/tmp/state")));
-        assert_eq!(
-            state.map(|base| base.join("thegn/gui-window.json")),
-            Some(PathBuf::from("/tmp/state/thegn/gui-window.json"))
-        );
-        assert_eq!(
-            config.map(|base| base.join("gui.toml")),
-            Some(PathBuf::from("/tmp/config/thegn/gui.toml"))
-        );
-    }
-
-    #[test]
-    fn empty_xdg_values_fall_back_to_home_conventions() {
-        let home = Some(OsString::from("/home/tester"));
-        assert_eq!(
-            config_dir_from(Some(OsString::new()), home.clone()),
-            Some(PathBuf::from("/home/tester/.config/thegn"))
-        );
-        assert_eq!(
-            state_dir_from(Some(OsString::new()), home),
-            Some(PathBuf::from("/home/tester/.local/state"))
-        );
-    }
+fn first_run_eligible(demo: bool, tui: bool, config_exists: bool) -> bool {
+    !demo && !tui && !config_exists
 }
 
 /// The browser build starts from `lib.rs`'s `#[wasm_bindgen(start)]`.
 #[cfg(target_arch = "wasm32")]
 fn main() {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::first_run_eligible;
+
+    #[test]
+    fn a_demo_before_the_first_normal_launch_does_not_consume_first_run() {
+        assert!(!first_run_eligible(true, false, false), "demo never opens setup");
+        // A demo may have written window/session state, but those files do
+        // not make an otherwise fresh normal launch ineligible.
+        assert!(first_run_eligible(false, false, false));
+    }
+
+    #[test]
+    fn a_saved_profile_or_tui_launch_does_not_auto_open_setup() {
+        assert!(!first_run_eligible(false, false, true));
+        assert!(!first_run_eligible(false, true, false));
+    }
+
+    #[test]
+    fn launcher_keeps_a_saved_setup_checkpoint_when_another_preference_is_invalid() {
+        let path = std::env::temp_dir().join(format!(
+            "thegn-gui-launch-config-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "setup_step = 3\nsetup_started = true\nfont_px = nope\n",
+        )
+        .unwrap();
+        let args = thegn_gui::cli::Args {
+            config: Some(path.clone()),
+            ..Default::default()
+        };
+        // The default profile touches no directory and no environment.
+        let profile = thegn_gui::cli::resolve_profile(Some("default")).unwrap();
+        let config = super::load_config(&args, &profile);
+        assert_eq!(config.setup_step, 3);
+        assert!(config.setup_started);
+        std::fs::remove_file(path).unwrap();
+    }
+}

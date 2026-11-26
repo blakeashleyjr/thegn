@@ -5,6 +5,7 @@ window "thegn"
       listboxoption "Split right" [selected] (actionable) -- "shortcut Ctrl+Shift+E · Alt+\\"
       listboxoption "Split down" (actionable) -- "shortcut Ctrl+Shift+O · Alt+-"
       listboxoption "New pane (split the longer side)" (actionable) -- "shortcut Ctrl+Shift+Space D"
+      listboxoption "Switch profile" (actionable)
       listboxoption "Focus pane left" (actionable) -- "shortcut Alt+Left · Ctrl+Shift+Space H"
       listboxoption "Swap pane left" (actionable) -- "shortcut Ctrl+Shift+Space Ctrl+Left"
       listboxoption "Open shares panel" (actionable)

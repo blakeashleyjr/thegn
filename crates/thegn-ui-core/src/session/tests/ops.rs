@@ -546,6 +546,160 @@ fn detach_pane_leaves_the_process_alive() {
 }
 
 #[test]
+fn promote_moves_pane_and_session_into_pin_atomically() {
+    let mut m = two_groups();
+    let pane = split(&mut m, 1, Dir::Row);
+    ok(
+        &mut m,
+        SessionOp::SetPaneSession {
+            pane,
+            session: "pin-session".into(),
+        },
+    );
+
+    let fx = ok(&mut m, SessionOp::PromotePaneToPin { pane });
+    assert_eq!(
+        m.tab(1)
+            .unwrap()
+            .1
+            .panes
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        m.pins,
+        vec![PinnedPane {
+            pane,
+            slot: live("pin-session")
+        }]
+    );
+    assert_eq!(fx.released(), vec![pane]);
+    assert!(fx.authority.contains(&AuthorityEffect::Release {
+        pane,
+        session: Some("pin-session".into()),
+        mode: ReleaseMode::Detach,
+    }));
+    assert!(fx.view.contains(&ViewEffect::PinStripChanged));
+
+    assert_eq!(
+        err(&mut m, SessionOp::PromotePaneToPin { pane: 1 }),
+        OpError::LastPane { tab: 1 }
+    );
+    let unpin = ok(&mut m, SessionOp::UnpinPane { pane });
+    assert_eq!(m.pins, Vec::<PinnedPane>::new());
+    assert_eq!(unpin.released(), vec![pane]);
+    assert_eq!(
+        unpin
+            .authority
+            .iter()
+            .filter(|effect| matches!(effect, AuthorityEffect::Release { .. }))
+            .count(),
+        1
+    );
+    assert!(unpin.authority.contains(&AuthorityEffect::Release {
+        pane,
+        session: Some("pin-session".into()),
+        mode: ReleaseMode::Kill,
+    }));
+}
+
+#[test]
+fn promote_pin_to_center_preserves_process_and_existing_center_panes() {
+    let mut m = two_groups();
+    let pane = split(&mut m, 1, Dir::Row);
+    ok(
+        &mut m,
+        SessionOp::SetPaneSession {
+            pane,
+            session: "return-session".into(),
+        },
+    );
+    ok(&mut m, SessionOp::PromotePaneToPin { pane });
+    let prior_center: Vec<_> = m.active_tab().unwrap().tree.pane_ids();
+
+    let target_tab = m.active_tab().unwrap().id;
+    let fx = ok(&mut m, SessionOp::PromotePinToCenter {
+        pane,
+        tab: target_tab,
+    });
+    assert!(m.pins.is_empty());
+    let tab = m.active_tab().unwrap();
+    assert!(tab.has_pane(pane));
+    assert_eq!(tab.panes[&pane].session.as_deref(), Some("return-session"));
+    for existing in prior_center {
+        assert!(tab.has_pane(existing), "center pane {existing} survives");
+    }
+    assert!(
+        fx.released().is_empty(),
+        "promotion keeps the process alive"
+    );
+    assert!(fx.view.contains(&ViewEffect::PinStripChanged));
+}
+
+#[test]
+fn promotion_preserves_a_pending_attach_until_it_completes() {
+    let mut m = two_groups();
+    let pane = m.next_pane_id();
+    ok(
+        &mut m,
+        SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: pane,
+            slot: PaneSlot {
+                startup_input: Some("pending command".into()),
+                ..PaneSlot::default()
+            },
+        },
+    );
+    ok(&mut m, SessionOp::PromotePaneToPin { pane });
+    assert_eq!(
+        m.pins[0].slot.startup_input.as_deref(),
+        Some("pending command")
+    );
+
+    ok(
+        &mut m,
+        SessionOp::SetPaneSession {
+            pane,
+            session: "late-attach".into(),
+        },
+    );
+    assert_eq!(m.pins[0].slot.session.as_deref(), Some("late-attach"));
+    assert_eq!(m.pins[0].slot.startup_input, None);
+    assert!(m.sessions().any(|session| session == "late-attach"));
+
+    ok(&mut m, SessionOp::UnpinPane { pane });
+    assert_eq!(
+        err(
+            &mut m,
+            SessionOp::SetPaneSession {
+                pane,
+                session: "too-late".into(),
+            }
+        ),
+        OpError::UnknownPane(pane)
+    );
+}
+
+#[test]
+fn pin_strip_controls_persist_and_clamp() {
+    let mut m = SessionModel::new();
+    assert!(ok(&mut m, SessionOp::TogglePinStrip).persists());
+    assert!(!m.pin_strip_visible);
+    for _ in 0..20 {
+        ok(&mut m, SessionOp::GrowPinStrip);
+    }
+    assert_eq!(m.pin_strip_ratio, MAX_PIN_STRIP_RATIO);
+    for _ in 0..20 {
+        ok(&mut m, SessionOp::ShrinkPinStrip);
+    }
+    assert_eq!(m.pin_strip_ratio, MIN_PIN_STRIP_RATIO);
+}
+
+#[test]
 fn focus_pane_sets_the_tabs_focus_only() {
     let mut m = two_groups();
     split(&mut m, 1, Dir::Row);

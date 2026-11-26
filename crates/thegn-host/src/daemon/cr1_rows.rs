@@ -72,6 +72,43 @@ pub(crate) fn worktree_blob(git: &GitLoc, root: &Path, rel: &str) -> Result<Stri
         .map_err(|error| format!("could not re-hash file: {error}"))
 }
 
+/// Check that the path still has the classification the user reviewed.
+/// Tracked discard is only safe while the index agrees with HEAD; untracked
+/// discard is only safe while neither the index nor HEAD contains the path.
+/// This also prevents `git clean` from silently leaving a path that was staged
+/// after the user reviewed it.
+fn reviewed_discard_classification_matches(
+    git: &GitLoc,
+    path: &str,
+    untracked: bool,
+) -> Result<bool, String> {
+    let literal = format!(":(literal){path}");
+    let indexed = git
+        .git_text(&["ls-files", "--stage", "-z", "--", &literal])
+        .map_err(|error| format!("could not read index: {error}"))?;
+    let in_head = git
+        .git_text(&["ls-tree", "-z", "HEAD", "--", &literal])
+        .map_err(|error| format!("could not read HEAD tree: {error}"))?;
+    if untracked {
+        Ok(indexed.is_empty() && in_head.is_empty())
+    } else if indexed.is_empty() || in_head.is_empty() {
+        Ok(false)
+    } else {
+        let staged = git
+            .git_text(&[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "HEAD",
+                "--",
+                &literal,
+            ])
+            .map_err(|error| format!("could not compare index with HEAD: {error}"))?;
+        Ok(staged.is_empty())
+    }
+}
+
 /// [`worktree_blob`] for a listing, in ONE git call: the blob of each of
 /// `paths` (same order), `""` for a path that has none (not a regular file,
 /// through a symlink, unsafe, past [`BLOB_LISTING_CAP`], or a remote
@@ -205,11 +242,36 @@ impl DaemonService {
                 let mut discarded = 0usize;
                 let mut skipped = Vec::new();
                 for file in files {
+                    match reviewed_discard_classification_matches(&git, &file.path, file.untracked)
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            skipped.push(GitDiscardSkipped {
+                                path: file.path,
+                                reason:
+                                    "file classification or staged content changed since review"
+                                        .into(),
+                            });
+                            continue;
+                        }
+                        Err(reason) => {
+                            skipped.push(GitDiscardSkipped {
+                                path: file.path,
+                                reason,
+                            });
+                            continue;
+                        }
+                    }
                     match worktree_blob(&git, Path::new(&worktree), &file.path) {
                         Ok(hash) if hash.eq_ignore_ascii_case(&file.expected_blob) => {
                             // A failed restore is reported per file; the files already
                             // discarded stay counted, so the caller learns what happened.
-                            match CliGit.discard_file(&git, &file.path, file.untracked) {
+                            let result = if file.untracked {
+                                CliGit.discard_file(&git, &file.path, true)
+                            } else {
+                                CliGit.discard_worktree_file(&git, &file.path)
+                            };
+                            match result {
                                 Ok(()) => discarded += 1,
                                 Err(error) => skipped.push(GitDiscardSkipped {
                                     path: file.path,

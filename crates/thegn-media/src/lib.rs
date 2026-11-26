@@ -83,6 +83,12 @@ pub const MEDIA_OP_BUDGET: Duration = Duration::from_secs(5);
 /// preflight/post-operation read or by one aggregate child.
 pub const MEDIA_READ_BUDGET: Duration = Duration::from_secs(2);
 
+/// Each optional auto-discovery source gets its own short probe window. One
+/// stalled service must not consume the full GUI operation budget before a
+/// healthy source later in the list is considered.
+#[cfg(target_os = "linux")]
+const DISCOVERY_PROBE_BUDGET: Duration = Duration::from_secs(1);
+
 /// What went wrong talking to a player. Callers can distinguish a healthy empty
 /// listing from a transport or provider failure and surface this display text.
 /// Hand-rolled `Display` (no `thiserror` dep), mirroring `thegn_core::ci::CiError`.
@@ -471,15 +477,16 @@ async fn auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
 #[cfg(target_os = "linux")]
 async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
     let mut sources: Vec<MediaClient> = Vec::new();
-    if let Some(c) = mpris_client(opts).await {
+    if let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpris_client(opts)).await {
         sources.push(c);
     }
     // The implicit default endpoint is never dialled by `auto`: that probe was
     // a TCP connect to 127.0.0.1 on a first run, with no user intent behind it.
     // MPD joins `auto` only when the endpoint was configured (`[media.mpd]`
-    // socket or `MPD_HOST`); `backend = "mpd"` always dials.
+    // socket or `MPD_HOST`); `backend = "mpd"` always dials. A configured but
+    // stalled endpoint still only costs its own probe window.
     if auto_probes_mpd(&opts.mpd_socket)
-        && let Some(c) = mpd_client(opts).await
+        && let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpd_client(opts)).await
     {
         sources.push(c);
     }

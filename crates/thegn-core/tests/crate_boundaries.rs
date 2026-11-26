@@ -173,10 +173,13 @@ fn gui_crates_depend_only_on_frontend_crates() {
                         .unwrap_or(alias);
                     let local = value.get("path").is_some();
                     let allowed_local = allowed.contains(&package)
-                        || (crate_name == "thegn-gui" && package == "thegn-gfx");
+                        || (crate_name == "thegn-gui" && package == "thegn-gfx")
+                        || (crate_name == "thegn-gui"
+                            && package == "thegn-media"
+                            && section == "target cfg(not(target_arch = \"wasm32\"))");
                     if local && !allowed_local {
                         problems.push(format!(
-                            "{manifest_path} {section} depends on repo crate `{package}`; use only {allowed:?} (plus thegn-gfx inside the GUI workspace)"
+                            "{manifest_path} {section} depends on repo crate `{package}`; use only {allowed:?} (plus thegn-gfx inside the GUI workspace and thegn-media for native thegn-gui only)"
                         ));
                     }
                     if [

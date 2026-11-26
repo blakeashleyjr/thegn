@@ -12,15 +12,14 @@ use crate::surfaces::toast::Level;
 impl App {
     /// `paste-register`: choose a register to paste into the focused pane.
     pub(super) fn open_paste_register(&mut self) {
-        match self.focused() {
-            Some(p) if p.interactive => {
-                let items = registers::paste_items(&self.surfaces.prefs.registers);
-                self.open_dialog(Dialog::paste_register(items));
-            }
-            _ => self.notify(
+        if self.terminal_visible_and_focused() {
+            let items = registers::paste_items(&self.surfaces.prefs.registers);
+            self.open_dialog(Dialog::paste_register(items));
+        } else {
+            self.notify(
                 Level::Warn,
-                "paste from register: focus an interactive pane first",
-            ),
+                "paste from register: focus a visible interactive pane first",
+            );
         }
     }
 
@@ -66,6 +65,13 @@ impl App {
     }
 
     pub(super) fn paste_register(&mut self, name: char, fx: &mut Vec<Effect>) {
+        if !self.terminal_visible_and_focused() {
+            self.notify(
+                Level::Warn,
+                "paste from register: focus a visible interactive pane first",
+            );
+            return;
+        }
         if name == CLIPBOARD {
             // The ordinary paste: read the clipboard, answered by `UiEvent::Paste`.
             fx.push(Effect::ReadClipboard);
@@ -75,13 +81,7 @@ impl App {
             self.notify(Level::Warn, &format!("register {name} is empty"));
             return;
         };
-        let Some(p) = self.focused().filter(|p| p.interactive) else {
-            self.notify(
-                Level::Warn,
-                "paste from register: the focused pane is not interactive",
-            );
-            return;
-        };
+        let Some(p) = self.focused() else { return };
         let bytes = encode_paste(&text, &Self::modes(p));
         self.send_paste_to_focused(bytes, fx);
     }
@@ -89,7 +89,10 @@ impl App {
     pub(super) fn yank_register(&mut self, name: char, text: &str, fx: &mut Vec<Effect>) {
         match registers::yank(&mut self.surfaces.prefs.registers, name, text) {
             Ok(()) => {
-                fx.push(Effect::PersistConfig(Box::new(self.surfaces.prefs.clone())));
+                fx.push(Effect::PersistConfig {
+                    cfg: Box::new(self.surfaces.prefs.clone()),
+                    edited: None,
+                });
                 self.notify(
                     Level::Success,
                     &format!(

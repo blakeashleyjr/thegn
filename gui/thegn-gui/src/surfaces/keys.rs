@@ -96,7 +96,8 @@ pub fn toggle_action(km: &Keymap, key: Key, mods: Mods) -> Option<UiAction> {
             return None;
         };
         let hit = *c == press || Some(*c) == folded;
-        (hit && is_surface_action(&b.action)).then(|| b.action.clone())
+        // Mode-scoped (Vim, Emacs) bindings are not surface toggles here.
+        (hit && b.mode.is_none() && is_surface_action(&b.action)).then(|| b.action.clone())
     })
 }
 
@@ -118,7 +119,9 @@ pub fn is_surface_action(a: &UiAction) -> bool {
             | UiAction::OpenPipelineBoard
             | UiAction::OpenShares
             | UiAction::OpenCalendar
+            | UiAction::MediaOpenPanel
             | UiAction::ThemeBuilderOpen
+            | UiAction::SetupWizard
     )
 }
 

@@ -18,8 +18,8 @@ thegn-gfx = { path = "thegn-gfx" }
 wgpu = "30.0.2"
 winit = "0.30.13"
 raw-window-handle = "0.6"
-# No fontconfig: the GUI shapes only with its bundled fonts, so output is
-# deterministic and independent of the host's installed fonts.
+# fontconfig is enabled only for the native Linux renderer, where it feeds the
+# terminal font picker. Other targets keep bundled-only font discovery.
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
@@ -34,6 +34,11 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
+toml = "0.8"
+sha2 = "0.10"
+libc = "0.2"
+# Cell widths for the recorder's text projection.
+unicode-width = "0.2"
 # Dev-only: property tests (tests/prop_*.rs). `std` only: no fork/timeout
 # machinery, so the lock gains a handful of small crates.
 proptest = { version = "1", default-features = false, features = ["std"] }

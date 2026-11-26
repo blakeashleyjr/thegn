@@ -4,8 +4,7 @@
 //! Read-only on purpose. Editing waits for the daemon's `bindings.*`
 //! capability, so that a rebinding made here is the same rebinding the TUI
 //! sees; until then the viewer says where bindings are set (`gui.toml`'s
-//! `[keybinds]`). The rows are a snapshot taken when the viewer opens; the
-//! filter narrows them by action, key, context or id.
+//! `[keybinds]`). The filter narrows rows by action, key, context or id.
 
 use super::help::Out;
 use super::keys::OKey;
@@ -113,6 +112,14 @@ impl KeymapState {
             app_first: km.app_first,
             rev: 0,
         }
+    }
+
+    /// Refresh the displayed bindings after config reload, keeping the filter.
+    pub fn refresh(&mut self, km: &Keymap) {
+        let query = self.input.text().to_owned();
+        *self = Self::open(km);
+        self.input.set_text(&query);
+        self.refilter();
     }
 
     /// The query text.

@@ -670,6 +670,7 @@ same per-listener stream cap as the event feed.
 | `panel:<id>:review`       | `ReviewView` | PR base/head, mergeability, labels, description, reviews, comments and resolved review threads; provider fetch is paced at 60 s and only runs while subscribed; a worktree with no PR in the PR cache (the rows `panel:<id>:pr` projects) ends the topic with `view_gone` and makes no provider call |
 | `sidebar`                 | `SidebarView`    | worktrees in manual order with workspace identity, branch, placement, environment, git/PR/CI facts, folders and templates |
 | `status`                 | `StatusView`     | daemon version and id, live session count, features, proto    |
+| `config`                 | `ConfigView`     | full flat action-to-chord projection of the daemon's effective normal key overrides; each body replaces the previous projection |
 | `weather`                | `WeatherView`    | the reading for the service's configured location (or none)   |
 | `metrics`                | `MetricsView`    | the latest scrape of the service's `[metrics]` targets        |
 | `usage`                  | `UsageView`      | AI-account rate-limit windows, their history, the transcript token rollup and the model-proxy spend |
@@ -1009,8 +1010,8 @@ once in `crates/thegn-host/src/view_feed.rs`, is what every later slice reuses:
 **Config reload.** What a client *draws* from a section (staleness thresholds,
 which widgets exist) reloads in the client, which re-subscribes when the set of
 wanted topics changes. What the service *produces* (a weather location or
-provider, a metrics target, the usage accounts and cadence) reloads in the
-service. There is no `config.reload` verb; the service watches its own
+provider, a metrics target, the usage accounts and cadence, and normal key
+overrides) reloads in the service. There is no `config.reload` verb; the service watches its own
 configuration directory (`daemon/view_config.rs`), re-admits the file through
 `config_startup::reload` after a 200 ms trailing debounce, stores the result as
 the configuration its producers read (`view_config::current`, not the boot

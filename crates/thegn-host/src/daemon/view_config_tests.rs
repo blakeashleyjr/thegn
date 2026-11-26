@@ -100,6 +100,93 @@ fn a_change_pokes_exactly_the_topics_whose_inputs_changed() {
     let mut unrelated = base.clone();
     unrelated.ui.sidebar_width = Some(33);
     assert!(changed_topics(&base, &unrelated).is_empty());
+
+    let mut bound = base.clone();
+    bound
+        .keybinds
+        .normal
+        .insert("toggle-sidebar".into(), "Ctrl Alt s".into());
+    assert_eq!(changed_topics(&base, &bound), [TopicId::Config]);
+    let mut removed = bound.clone();
+    removed.keybinds.normal.clear();
+    assert_eq!(changed_topics(&bound, &removed), [TopicId::Config]);
+}
+
+#[test]
+fn keybind_projection_contains_only_the_flat_normal_overrides() {
+    let mut config = Config::default();
+    config
+        .keybinds
+        .normal
+        .insert("toggle-sidebar".into(), "Ctrl Alt s".into());
+    config
+        .keybinds
+        .vim_normal
+        .insert("focus-down".into(), "j".into());
+    assert_eq!(
+        keybind_projection(&config, &[]).keybinds,
+        std::collections::BTreeMap::from([("toggle-sidebar".into(), "Ctrl Alt s".into())])
+    );
+}
+
+#[test]
+fn profile_global_chord_winner_is_projected_and_invalidates_on_reload() {
+    let profile_wins = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-sidebar = \"Ctrl Alt s\"\n[keybinds]\ntoggle-panel = \"Ctrl Alt s\"\n",
+    )
+    .unwrap();
+    let global_wins = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-panel = \"Ctrl Alt s\"\n[keybinds]\ntoggle-sidebar = \"Ctrl Alt s\"\n",
+    )
+    .unwrap();
+    let old = keybind_projection(&profile_wins, &[]);
+    let new = keybind_projection(&global_wins, &[]);
+    assert_eq!(old.keybinds.get("toggle-panel").map(String::as_str), Some("Ctrl Alt s"));
+    assert_eq!(old.keybinds.get("toggle-sidebar").map(String::as_str), Some("none"));
+    assert_eq!(new.keybinds.get("toggle-sidebar").map(String::as_str), Some("Ctrl Alt s"));
+    assert_eq!(new.keybinds.get("toggle-panel").map(String::as_str), Some("none"));
+    assert_ne!(old, new);
+    assert_eq!(changed_topics(&profile_wins, &global_wins), [TopicId::Config]);
+}
+
+#[test]
+fn equivalent_chord_layer_order_is_retained_even_when_flat_projection_matches() {
+    let profile_wins = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-sidebar = \"Control Alt F9\"\n[keybinds]\ntoggle-panel = \"Ctrl Alt F9\"\n",
+    ).unwrap();
+    let global_wins = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-panel = \"Ctrl Alt F9\"\n[keybinds]\ntoggle-sidebar = \"Control Alt F9\"\n",
+    ).unwrap();
+    let profile = keybind_projection(&profile_wins, &[]);
+    let global = keybind_projection(&global_wins, &[]);
+    assert_eq!(profile.keybinds, global.keybinds);
+    assert_ne!(profile.keybind_layers, global.keybind_layers);
+    assert_eq!(changed_topics(&profile_wins, &global_wins), [TopicId::Config]);
+}
+
+#[test]
+fn worktree_projection_includes_workspace_and_repository_layers_in_order() {
+    let dir = tempfile::tempdir().expect("repo root");
+    std::fs::write(
+        dir.path().join(".thegn.toml"),
+        "[keybinds]\nfocus-down = \"Alt r\"\n",
+    )
+    .expect("repo overlay");
+    let config = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\nfocus-down = \"Alt p\"\n[keybinds]\nfocus-down = \"Alt g\"\n[workspace.repo.keybinds]\nfocus-down = \"Alt w\"\n",
+    )
+    .expect("config");
+    assert_eq!(changed_topics(&Config::default(), &config), [TopicId::Config]);
+    let projection = keybind_projection(
+        &config,
+        &[("wt-id".into(), dir.path().to_path_buf(), "repo".into())],
+    );
+    let layers = projection.worktree_keybind_layers.get("wt-id").unwrap();
+    assert_eq!(layers.len(), 4);
+    assert_eq!(layers[0].get("focus-down").map(String::as_str), Some("Alt p"));
+    assert_eq!(layers[1].get("focus-down").map(String::as_str), Some("Alt g"));
+    assert_eq!(layers[2].get("focus-down").map(String::as_str), Some("Alt w"));
+    assert_eq!(layers[3].get("focus-down").map(String::as_str), Some("Alt r"));
 }
 
 // --- the current-configuration cell -------------------------------------------------
@@ -142,9 +229,9 @@ async fn nothing_watches_until_a_topic_is_subscribed() {
     apply(&svc, Arc::new(with_weather("Oslo")));
     assert!(!is_watching(&svc.daemon_id), "no subscriber, no watcher");
 
-    // The first subscription to a config-driven topic starts exactly one.
+    // The first config subscription starts exactly one watcher.
     let sub = svc.views.connect();
-    sub.control.subscribe(&[TopicId::Metrics]);
+    sub.control.subscribe(&[TopicId::Config]);
     wait_until(|| is_watching(&svc.daemon_id)).await;
     ensure_watching(&svc);
     assert!(is_watching(&svc.daemon_id));
@@ -257,6 +344,75 @@ async fn next_metrics(sub: &mut thegn_svc::control::ViewSubscription) -> Metrics
         };
         return serde_json::from_str(&body).expect("a metrics body");
     }
+}
+
+async fn next_config(
+    sub: &mut thegn_svc::control::ViewSubscription,
+) -> thegn_core::view::ConfigView {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), sub.frames.recv())
+            .await
+            .expect("a frame within 10 s")
+            .expect("the stream is open");
+        let body = match frame {
+            EventFrame::ViewSnapshot { topic, body, .. }
+            | EventFrame::ViewDelta { topic, body, .. }
+                if TopicId::parse(&topic) == TopicId::Config => body,
+            _ => continue,
+        };
+        return serde_json::from_str(&body).expect("a config body");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_topic_delivers_initial_projection_and_full_reload_values() {
+    let state = IsolatedState::new();
+    let svc = service(&state, Config::default());
+    let mut sub = svc.views.connect();
+    sub.control.subscribe(&[TopicId::Config]);
+    assert!(next_config(&mut sub).await.keybinds.is_empty());
+
+    let mut overridden = Config::default();
+    overridden
+        .keybinds
+        .normal
+        .insert("toggle-sidebar".into(), "Ctrl Alt s".into());
+    assert_eq!(apply(&svc, Arc::new(overridden)), [TopicId::Config]);
+    assert_eq!(
+        next_config(&mut sub)
+            .await
+            .keybinds
+            .get("toggle-sidebar")
+            .map(String::as_str),
+        Some("Ctrl Alt s")
+    );
+
+    assert_eq!(apply(&svc, Arc::new(Config::default())), [TopicId::Config]);
+    assert!(next_config(&mut sub).await.keybinds.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_topic_reload_carries_a_changed_profile_global_winner() {
+    let state = IsolatedState::new();
+    let first = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-sidebar = \"Ctrl Alt s\"\n[keybinds]\ntoggle-panel = \"Ctrl Alt s\"\n",
+    )
+    .unwrap();
+    let svc = service(&state, first.clone());
+    let mut sub = svc.views.connect();
+    sub.control.subscribe(&[TopicId::Config]);
+    let initial = next_config(&mut sub).await;
+    assert_eq!(initial.keybinds.get("toggle-panel").map(String::as_str), Some("Ctrl Alt s"));
+    assert_eq!(initial.keybinds.get("toggle-sidebar").map(String::as_str), Some("none"));
+
+    let second = toml::from_str::<Config>(
+        "profile = \"work\"\n[profiles.work.keybinds]\ntoggle-panel = \"Ctrl Alt s\"\n[keybinds]\ntoggle-sidebar = \"Ctrl Alt s\"\n",
+    )
+    .unwrap();
+    assert_eq!(apply(&svc, Arc::new(second)), [TopicId::Config]);
+    let updated = next_config(&mut sub).await;
+    assert_eq!(updated.keybinds.get("toggle-sidebar").map(String::as_str), Some("Ctrl Alt s"));
+    assert_eq!(updated.keybinds.get("toggle-panel").map(String::as_str), Some("none"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -26,6 +26,7 @@ web-time.workspace = true
 futures.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+unicode-width.workspace = true
 # Root-workspace crates, path-depended (they are not gui workspace members).
 thegn-term = { path = "../../crates/thegn-term" }
 thegn-client = { path = "../../crates/thegn-client" }
@@ -46,6 +47,10 @@ optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
+toml.workspace = true
+sha2.workspace = true
+libc.workspace = true
+thegn-media = { path = "../../crates/thegn-media" }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 
@@ -63,7 +68,7 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "NodeList", "HtmlElement", "CssStyleDeclaration", "EventTarget", "Event", "KeyboardEvent", "Location", "History", "Storage", "MediaQueryList", "console"] }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "NodeList", "HtmlElement", "HtmlCanvasElement", "HtmlTextAreaElement", "CompositionEvent", "InputEvent", "CssStyleDeclaration", "EventTarget", "Event", "PointerEvent", "KeyboardEvent", "KeyboardEventInit", "Location", "History", "Storage", "MediaQueryList", "VisibilityState", "console"] }
 console_error_panic_hook = "0.1"
 
 # Tests only: property tests, and the software renderer (`cpu`) so the app can

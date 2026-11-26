@@ -1,4 +1,5 @@
 window "thegn"
+  status "Keyboard mode" [live] = "Normal"
   status "Synchronized panes" [live] = "On. Typed input is sent to interactive panes in the active tab; observer panes are excluded."
   group "Masthead"
     button "Open command palette" (actionable)
@@ -71,7 +72,7 @@ window "thegn"
   group "Status bar"
     button "1 new" (actionable)
     text "shell-0003  42×17"
-    text "INTERACTIVE SYNC ON"
+    text "INTERACTIVE NORMAL SYNC ON"
   group "Resize handles"
     splitter "Resize pane divider 1" (actionable)
     splitter "Resize pane divider 2" (actionable)

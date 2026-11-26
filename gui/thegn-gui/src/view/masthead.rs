@@ -24,6 +24,7 @@ fn owns(h: Hit) -> bool {
         Hit::MastPalette
             | Hit::MastSidebar
             | Hit::MastPanel
+            | Hit::MastTerminal
             | Hit::MastTui
             | Hit::Surface(crate::surfaces::SurfaceHit::AppKeys)
     )
@@ -53,7 +54,7 @@ pub(crate) fn palette_hint(app: &App) -> String {
     let mut usable: Vec<_> = km
         .bindings()
         .iter()
-        .filter(|b| b.action == UiAction::OpenPalette && !(typing && b.yields))
+        .filter(|b| b.mode.is_none() && b.action == UiAction::OpenPalette && !(typing && b.yields))
         .collect();
     if IN_BROWSER {
         usable.sort_by_key(|b| !browser_safe(b));
@@ -98,7 +99,8 @@ impl Zone for Masthead {
             .rect(l.mast_palette)
             .rect(l.mast_sidebar)
             .rect(l.mast_panel)
-            .rect(l.mast_tui);
+            .rect(l.mast_tui)
+            .rect(l.mast_terminal);
         hash_conn(h, &a.conn);
         // What is on screen, not the stored preference: a narrow window shows
         // one zone at a time, so the toggle states follow the layout.
@@ -154,7 +156,9 @@ impl Zone for Masthead {
         // that does not fit there is dropped, not drawn under them. Priority:
         // name, connection chip, daemon origin, banner / identity, counts last.
         // The leftmost right-hand control: the TUI button when it is shown.
-        let controls_left = if l.mast_tui.w > 0.0 {
+        let controls_left = if l.mast_terminal.w > 0.0 {
+            l.mast_terminal.x
+        } else if l.mast_tui.w > 0.0 {
             l.mast_tui.x
         } else {
             l.mast_sidebar.x
@@ -240,6 +244,21 @@ impl Zone for Masthead {
                 Control::new(tid, l.mast_tui, Hit::MastTui),
                 "TUI",
                 ButtonKind::Ghost,
+            );
+        }
+        if l.mast_terminal.w > 0.0 {
+            // A narrow window shows one zone: this is the visible way back to
+            // the panes from the sidebar or the details (the toggles above
+            // return too, but a button named for the panes says where to go).
+            let id = p.id("terminal-zone");
+            p.button(
+                Control::new(id, l.mast_terminal, Hit::MastTerminal),
+                "Term",
+                if l.sidebar.is_none() && l.panel.is_none() {
+                    ButtonKind::Filled
+                } else {
+                    ButtonKind::Ghost
+                },
             );
         }
         for (rect, key, hit, on, ic) in [

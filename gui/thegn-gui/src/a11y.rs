@@ -669,6 +669,7 @@ fn hit_role(hit: Hit, painted: bool, switch: bool) -> Role {
         Hit::SidebarRow(_) => Role::TreeItem,
         Hit::Tab(_) | Hit::Surface(S::Tab(_)) => Role::Tab,
         Hit::Pane(_) => Role::Group,
+        Hit::PinPane(_) => Role::ListBoxOption,
         Hit::PaletteItem(_) | Hit::DialogItem(_) | Hit::Surface(S::Row(_)) => Role::ListBoxOption,
         Hit::MenuItem(_) => Role::MenuItem,
         Hit::DialogField(_) | Hit::Surface(S::Search) => Role::TextField,
@@ -697,6 +698,7 @@ fn static_name(hit: Hit) -> Option<String> {
         Hit::MastPalette => "Open command palette".into(),
         Hit::MastSidebar => "Toggle sidebar".into(),
         Hit::MastPanel => "Toggle details panel".into(),
+        Hit::MastTerminal => "Show terminal zone".into(),
         Hit::MastTui => "Enter TUI mode".into(),
         Hit::SidebarPlus(_) => "New session".into(),
         Hit::SidebarEdge => "Resize sidebar".into(),
@@ -833,6 +835,32 @@ mod tests {
             hit,
             enabled: true,
             focusable: true,
+        }
+    }
+
+    #[test]
+    fn keyboard_mode_status_remains_present_across_all_mode_transitions() {
+        use crate::actions::{InputMode, UiAction};
+        use crate::app::{App, UiEvent};
+
+        let expected = [
+            (InputMode::Normal, "Normal"),
+            (InputMode::VimNormal, "Vim normal"),
+            (InputMode::VimInsert, "Vim insert"),
+            (InputMode::Emacs, "Emacs"),
+        ];
+        let mut app = App::new(crate::theme::Theme::default(), true);
+        let map = HitMap::new();
+        for (mode, label) in expected {
+            app.update(UiEvent::Action(UiAction::SetInputMode(mode)));
+            let tree = Tree::from_app(&app, &map);
+            let status = tree
+                .nodes()
+                .find(|node| node.name == "Keyboard mode")
+                .expect("keyboard mode is always announced");
+            assert_eq!(status.role, Role::Status);
+            assert!(status.states.live);
+            assert_eq!(status.value.as_deref(), Some(label));
         }
     }
 

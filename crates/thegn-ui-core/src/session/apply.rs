@@ -20,8 +20,9 @@ use crate::center::{CenterTree, Dir, Move, PaneId, RESIZE_STEP, ResizeOutcome, S
 use super::ids::LOCAL_ID_BASE;
 use super::{
     AuthorityEffect, ClosePolicy, Effects, Group, GroupId, IdKind, MAX_GROUPS, MAX_PANES_PER_TAB,
-    MAX_TABS_PER_GROUP, MAX_TEXT_LEN, NoEffect, OpError, PaneSlot, PersistWhen, ReleaseMode, Seen,
-    SessionId, SessionModel, SessionOp, Tab, TabId, TreeFault, ViewEffect, Violation, is_local_id,
+    MAX_PIN_STRIP_RATIO, MAX_TABS_PER_GROUP, MAX_TEXT_LEN, MIN_PIN_STRIP_RATIO, NoEffect, OpError,
+    PaneSlot, PersistWhen, PinnedPane, ReleaseMode, Seen, SessionId, SessionModel, SessionOp, Tab,
+    TabId, TreeFault, ViewEffect, Violation, is_local_id,
 };
 
 type Done = Result<Effects, OpError>;
@@ -112,6 +113,17 @@ impl SessionModel {
             SessionOp::CloseTab { tab, policy } => self.close_tab(*tab, *policy),
             SessionOp::ClosePane { pane } => self.remove_pane(*pane, ReleaseMode::Kill),
             SessionOp::DetachPane { pane } => self.remove_pane(*pane, ReleaseMode::Detach),
+            SessionOp::PromotePaneToPin { pane } => self.promote_pane_to_pin(*pane),
+            SessionOp::UnpinPane { pane } => self.unpin_pane(*pane),
+            SessionOp::PromotePinToCenter { pane, tab } => {
+                self.promote_pin_to_center(*pane, *tab)
+            }
+            SessionOp::TogglePinStrip => {
+                self.pin_strip_visible = !self.pin_strip_visible;
+                Ok(view(ViewEffect::PinStripChanged).persist_layout(PersistWhen::Now))
+            }
+            SessionOp::GrowPinStrip => self.adjust_pin_strip_ratio(0.04),
+            SessionOp::ShrinkPinStrip => self.adjust_pin_strip_ratio(-0.04),
             SessionOp::SplitPane {
                 pane,
                 dir,
@@ -215,7 +227,7 @@ impl SessionModel {
         let in_use = |id: u32| match kind {
             IdKind::Group => self.find_group(id).is_some(),
             IdKind::Tab => self.find_tab(id).is_some(),
-            IdKind::Pane => self.find_pane(id).is_some(),
+            IdKind::Pane => self.owns_pane(id),
         };
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
@@ -376,6 +388,98 @@ impl SessionModel {
         }
         fx.release(pane, slot.session, mode);
         Ok(fx.persist_layout(PersistWhen::Now))
+    }
+
+    fn promote_pane_to_pin(&mut self, pane: PaneId) -> Done {
+        let (gi, ti) = self.find_pane(pane).ok_or(OpError::UnknownPane(pane))?;
+        let tab = self
+            .groups
+            .get_mut(gi)
+            .and_then(|g| g.tabs.get_mut(ti))
+            .ok_or(OpError::UnknownPane(pane))?;
+        if tab.panes.len() <= 1 {
+            return Err(OpError::LastPane { tab: tab.id });
+        }
+        let mut tree = tab.tree.clone();
+        let mut expected = keys(tab);
+        expected.remove(&pane);
+        if !tree.remove(pane) || !tree_ok(&tree, &expected) {
+            return Err(OpError::NotRemovable(pane));
+        }
+        let slot = tab.panes.remove(&pane).ok_or(OpError::UnknownPane(pane))?;
+        tab.tree = tree;
+        let tab_id = tab.id;
+        let mut fx =
+            view(ViewEffect::LayoutChanged { tab: tab_id }).with_view(ViewEffect::PinStripChanged);
+        if tab.focused == pane {
+            tab.focused = tab.first_pane().unwrap_or(tab.focused);
+            fx.view.push(ViewEffect::TabFocusChanged {
+                tab: tab_id,
+                pane: tab.focused,
+            });
+        }
+        fx.release(pane, slot.session.clone(), ReleaseMode::Detach);
+        self.pins.push(PinnedPane { pane, slot });
+        Ok(fx.persist_layout(PersistWhen::Now))
+    }
+
+    fn unpin_pane(&mut self, pane: PaneId) -> Done {
+        let index = self
+            .pins
+            .iter()
+            .position(|pin| pin.pane == pane)
+            .ok_or(OpError::UnknownPane(pane))?;
+        let pin = self.pins.remove(index);
+        let mut fx = view(ViewEffect::PinStripChanged);
+        fx.release(pane, pin.slot.session, ReleaseMode::Kill);
+        Ok(fx.persist_layout(PersistWhen::Now))
+    }
+
+    fn promote_pin_to_center(&mut self, pane: PaneId, target_tab: TabId) -> Done {
+        let pin_index = self
+            .pins
+            .iter()
+            .position(|pin| pin.pane == pane)
+            .ok_or(OpError::UnknownPane(pane))?;
+        let (gi, ti) = self
+            .find_tab(target_tab)
+            .ok_or(OpError::UnknownTab(target_tab))?;
+        let tab = self
+            .groups
+            .get_mut(gi)
+            .and_then(|group| group.tabs.get_mut(ti))
+            .ok_or(OpError::NoActiveTab)?;
+        if tab.panes.len() >= MAX_PANES_PER_TAB {
+            return Err(OpError::PaneLimit { tab: tab.id });
+        }
+        let target = if tab.has_pane(tab.focused) {
+            tab.focused
+        } else {
+            tab.first_pane().ok_or(OpError::NoActiveTab)?
+        };
+        let mut tree = tab.tree.clone();
+        let mut expected = keys(tab);
+        expected.insert(pane);
+        if !tree.split(target, Dir::Row, pane) || !tree_ok(&tree, &expected) {
+            return Err(OpError::NotSplittable(target));
+        }
+        let pin = self.pins.remove(pin_index);
+        tab.tree = tree;
+        tab.panes.insert(pane, pin.slot);
+        tab.focused = pane;
+        Ok(view(ViewEffect::LayoutChanged { tab: tab.id })
+            .with_view(ViewEffect::PinStripChanged)
+            .with_view(ViewEffect::TabFocusChanged { tab: tab.id, pane })
+            .persist_layout(PersistWhen::Now))
+    }
+
+    fn adjust_pin_strip_ratio(&mut self, step: f32) -> Done {
+        let ratio = (self.pin_strip_ratio + step).clamp(MIN_PIN_STRIP_RATIO, MAX_PIN_STRIP_RATIO);
+        if ratio == self.pin_strip_ratio {
+            return Ok(Effects::default());
+        }
+        self.pin_strip_ratio = ratio;
+        Ok(view(ViewEffect::PinStripChanged).persist_layout(PersistWhen::Now))
     }
 
     fn split_pane(
@@ -816,13 +920,19 @@ impl SessionModel {
     /// Attach the spawn result. The host persists nothing here; the session id
     /// reaches the database with the next layout write.
     fn set_pane_session(&mut self, pane: PaneId, session: &SessionId) -> Done {
-        let (gi, ti) = self.find_pane(pane).ok_or(OpError::UnknownPane(pane))?;
         let current = self
-            .groups
-            .get(gi)
-            .and_then(|g| g.tabs.get(ti))
-            .and_then(|t| t.panes.get(&pane))
-            .and_then(|s| s.session.clone());
+            .find_pane(pane)
+            .and_then(|(gi, ti)| self.groups.get(gi)?.tabs.get(ti)?.panes.get(&pane))
+            .or_else(|| {
+                self.pins
+                    .iter()
+                    .find(|pin| pin.pane == pane)
+                    .map(|pin| &pin.slot)
+            })
+            .and_then(|slot| slot.session.clone());
+        if !self.owns_pane(pane) {
+            return Err(OpError::UnknownPane(pane));
+        }
         if current.as_ref() == Some(session) {
             return Ok(Effects::default());
         }
@@ -832,8 +942,18 @@ impl SessionModel {
         if self.sessions().any(|s| s == session) {
             return Err(OpError::SessionInUse(session.clone()));
         }
-        let tab = self.tab_of_pane_mut(pane)?;
-        let slot = tab.panes.get_mut(&pane).ok_or(OpError::UnknownPane(pane))?;
+        let slot = if let Some((gi, ti)) = self.find_pane(pane) {
+            self.groups
+                .get_mut(gi)
+                .and_then(|g| g.tabs.get_mut(ti))
+                .and_then(|tab| tab.panes.get_mut(&pane))
+        } else {
+            self.pins
+                .iter_mut()
+                .find(|pin| pin.pane == pane)
+                .map(|pin| &mut pin.slot)
+        }
+        .ok_or(OpError::UnknownPane(pane))?;
         slot.session = Some(session.clone());
         slot.startup_input = None;
         Ok(Effects::default().persist_layout(PersistWhen::Debounced))

@@ -189,7 +189,12 @@ fn agrees(h: Hit, l: &Layout, rig: &Rig, x: f32, y: f32) -> Result<(), String> {
         | Hit::MenuBox
         | Hit::MenuItem(_) => true,
         Hit::SidebarFilterClear => opt(&l.sidebar, x, y),
-        Hit::Masthead | Hit::MastPalette | Hit::MastSidebar | Hit::MastPanel | Hit::MastTui => {
+        Hit::Masthead
+        | Hit::MastPalette
+        | Hit::MastSidebar
+        | Hit::MastPanel
+        | Hit::MastTerminal
+        | Hit::MastTui => {
             contains(&l.masthead, x, y)
         }
         Hit::SidebarHeader | Hit::SidebarRow(_) | Hit::SidebarPlus(_) | Hit::SidebarEmpty => {
@@ -240,6 +245,7 @@ fn is_control(h: Hit) -> bool {
             | Hit::MastPalette
             | Hit::MastSidebar
             | Hit::MastPanel
+            | Hit::MastTerminal
             | Hit::MastTui
             | Hit::PaneButton(..)
             | Hit::PaneMode(_)

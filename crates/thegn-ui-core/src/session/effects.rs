@@ -101,6 +101,8 @@ pub enum ViewEffect {
     /// A tab's remembered focused pane changed (which may not be the shared
     /// focus).
     TabFocusChanged { tab: TabId, pane: PaneId },
+    /// Pin membership or shared strip presentation changed.
+    PinStripChanged,
 }
 
 /// Everything one applied op asks for. Empty exactly when the op changed

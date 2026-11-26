@@ -30,6 +30,22 @@ use crate::theme::Theme;
 const WHEEL_ROWS: f32 = 3.0;
 
 impl App {
+    /// Restore setup progress and open the walkthrough on an eligible first run.
+    pub fn start_setup(&mut self, first_run: bool) {
+        let prefs = self.surfaces.prefs.clone();
+        self.surfaces.setup_state.current = prefs.setup_step.min(crate::surfaces::setup::Step::ALL.len() - 1);
+        // Progress is a checkpoint, so the steps before it were visited even
+        // after a process restart.
+        self.surfaces.setup_state.visited = (1u16
+            .checked_shl(self.surfaces.setup_state.current as u32)
+            .unwrap_or(0)
+            .saturating_sub(1)) as u8;
+        if first_run && !prefs.setup_started && !prefs.setup_complete {
+            self.surfaces.prefs.setup_started = true;
+            self.toggle_overlay(Kind::SetupWizard);
+        }
+    }
+
     // ---- reads for the view and the tests -----------------------------------
 
     /// The open overlay.
@@ -102,6 +118,7 @@ impl App {
         Values {
             theme: self.theme.name.clone(),
             font_px: self.mono_px,
+            font_family: self.mono_family.clone(),
             latency: self.surfaces.latency,
             reduced_motion: self.reduced_motion(),
             high_contrast: self.surfaces.prefs.high_contrast,
@@ -184,6 +201,12 @@ impl App {
         self.input_chrome();
     }
 
+    /// Recorder events are explicit notifications, even during a pending key sequence.
+    pub(super) fn notify_recorder(&mut self, text: &str) {
+        self.surfaces.last_notice = Some(text.to_owned());
+        self.notify(classify(text), text);
+    }
+
     /// Mirror the app's one-line notice into a toast, once. A pending key
     /// sequence's hint is a status line, not a notice: it stays in the bar.
     fn route_notice(&mut self) {
@@ -198,6 +221,12 @@ impl App {
         if self.pending_keys().is_none() {
             self.notify(classify(&n), &n);
         }
+    }
+
+    /// A new shell lifecycle attempt is a fresh notice even when its text is
+    /// identical to a prior attempt whose toast has already expired.
+    pub(super) fn reset_notice_dedupe(&mut self) {
+        self.surfaces.last_notice = None;
     }
 
     /// The connection changed from what the app showed to `new`.
@@ -254,6 +283,79 @@ impl App {
         for t in [Topic::Weather, Topic::Metrics, Topic::Usage] {
             fx.push(Effect::Net(NetCmd::Subscribe(t)));
         }
+        fx.push(Effect::Net(NetCmd::Subscribe(Topic::Config)));
+    }
+
+    /// Rebuild shipped defaults, then the local preference fallback, then the
+    /// daemon's latest full projection. Removing a daemon entry reveals the
+    /// same fallback that was active before the override arrived.
+    pub(super) fn refresh_keymap_from_config(&mut self) {
+        let mut keymap = crate::actions::Keymap::new();
+        keymap.app_first = self.surfaces.prefs.app_first;
+        let focused_id = self.panel_worktree().and_then(|path| {
+            self.store.worktrees()?.iter()
+                .find(|worktree| worktree.path == path)
+                .map(|worktree| worktree.id.clone())
+        });
+        self.keymap_context = focused_id.clone();
+        let local: Vec<(&str, &str)> = self
+            .surfaces
+            .prefs
+            .keybinds
+            .iter()
+            .map(|(action, chord)| (action.as_str(), chord.as_str()))
+            .collect();
+        keymap.apply_overrides(&local);
+        if let Some(config) = self.store.config_keybinds() {
+            let layers = focused_id
+                .as_ref()
+                .and_then(|id| config.worktree_keybind_layers.get(id))
+                .unwrap_or(&config.keybind_layers);
+            if layers.is_empty() {
+                let pairs: Vec<(&str, &str)> = config.keybinds.iter()
+                    .map(|(action, chord)| (action.as_str(), chord.as_str())).collect();
+                for error in keymap.apply_preferred_overrides(&pairs).errors {
+                    log::warn!("daemon keybind refused: {error:?}");
+                }
+            } else {
+                for layer in layers {
+                    let pairs: Vec<(&str, &str)> = layer.iter()
+                        .map(|(action, chord)| (action.as_str(), chord.as_str())).collect();
+                    for error in keymap.apply_preferred_overrides(&pairs).errors {
+                        log::warn!("daemon keybind refused: {error:?}");
+                    }
+                }
+            }
+        }
+        // Mode-scoped local overrides (`[keybinds.vim_normal]` and friends) go
+        // last: a flat override, local or daemon-supplied, replaces the action
+        // in every mode, and must not take a mode's own override with it.
+        for (mode_name, mode) in [
+            ("vim_normal", crate::actions::InputMode::VimNormal),
+            ("vim_insert", crate::actions::InputMode::VimInsert),
+            ("emacs", crate::actions::InputMode::Emacs),
+        ] {
+            let pairs: Vec<(&str, &str)> = self
+                .surfaces
+                .prefs
+                .mode_keybinds
+                .iter()
+                .filter(|(m, _, _)| m == mode_name)
+                .map(|(_, action, chord)| (action.as_str(), chord.as_str()))
+                .collect();
+            if pairs.is_empty() {
+                continue;
+            }
+            for error in keymap.apply_mode_overrides(mode, &pairs).errors {
+                log::warn!("keybinds.{mode_name} refused: {error:?}");
+            }
+        }
+        self.set_keymap(keymap);
+        let active_keymap = self.bindings().clone();
+        if let Some(Overlay::Keymap(view)) = &mut self.surfaces.overlay {
+            view.refresh(&active_keymap);
+        }
+        self.damage.chrome = true;
     }
 
     /// The store took a newer body of a widget topic.
@@ -437,6 +539,7 @@ impl App {
         let Some(o) = self.surfaces.overlay.take() else {
             return;
         };
+        let return_to_setup = matches!(&o, Overlay::Settings(_)) && self.surfaces.setup_return;
         match &o {
             Overlay::Pipeline(_) if self.daemon_features.pipeline_v1 => self.overlay_unsubscribe = Some(Topic::Pipeline),
             Overlay::Shares(_) if self.daemon_features.shares_v1 => self.overlay_unsubscribe = Some(Topic::Shares),
@@ -451,8 +554,13 @@ impl App {
             }
             Overlay::Settings(s) if s.previewing() => self.set_theme_named(&s.committed),
             Overlay::ThemeBuilder(b) => self.builder_restore(&b),
+            Overlay::SetupWizard(state) => self.surfaces.setup_state = state,
             Overlay::Inbox(_) => {}
             _ => {}
+        }
+        if return_to_setup {
+            self.surfaces.setup_return = false;
+            self.surfaces.overlay = Some(Overlay::SetupWizard(self.surfaces.setup_state.clone()));
         }
         self.input_chrome();
     }
@@ -512,6 +620,24 @@ impl App {
             ))),
             Kind::Launch => Overlay::Launch(Box::default()),
             Kind::ThemeBuilder => Overlay::ThemeBuilder(Box::new(self.new_theme_builder())),
+            Kind::SetupWizard => {
+                // A completed first run starts a fresh manual walkthrough at
+                // Welcome. Once it advances, setup_step is the rerun's durable
+                // checkpoint and cancel/reopen must resume there.
+                if self.surfaces.prefs.setup_complete
+                    && self.surfaces.prefs.setup_run_complete
+                {
+                    self.surfaces.setup_state.current = 0;
+                    self.surfaces.setup_state.visited = 0;
+                    self.surfaces.prefs.setup_run_complete = false;
+                }
+                self.surfaces.setup_state.focused = 1;
+                Overlay::SetupWizard(self.surfaces.setup_state.clone())
+            }
+            Kind::Media => Overlay::Media(crate::surfaces::media::MediaPanelState {
+                loading: true,
+                ..Default::default()
+            }),
         };
         self.open_overlay(o);
         self.pipeline_arm();
@@ -585,6 +711,7 @@ impl App {
             }
             UiAction::ShowDiff => self.dispatch_git_action(a, fx),
             UiAction::OpenSettings => self.toggle_overlay(Kind::Settings),
+            UiAction::SetupWizard => self.toggle_overlay(Kind::SetupWizard),
             UiAction::ThemeBuilderOpen => self.toggle_overlay(Kind::ThemeBuilder),
             UiAction::OpenKeymap => self.toggle_overlay(Kind::Keymap),
             UiAction::OpenInbox => {
@@ -597,6 +724,12 @@ impl App {
             }
             UiAction::OpenUsage => self.toggle_overlay(Kind::Usage),
             UiAction::OpenMonitor => self.toggle_overlay(Kind::Monitor),
+            UiAction::MediaOpenPanel => {
+                self.toggle_overlay(Kind::Media);
+                if matches!(self.surfaces.overlay, Some(Overlay::Media(_))) {
+                    fx.push(Effect::Media(super::MediaCommand::Refresh));
+                }
+            }
             UiAction::SearchFiles => self.open_search_overlay(crate::surfaces::search::Mode::Search, fx),
             UiAction::SearchReplaceOpen => self.open_search_overlay(crate::surfaces::search::Mode::Replace, fx),
             UiAction::OpenPipelineBoard => {
@@ -670,6 +803,13 @@ impl App {
 
     /// Apply one setting now and save the settings.
     pub fn apply_change(&mut self, change: Change, fx: &mut Vec<Effect>) {
+        let edited = match &change {
+            Change::OptionAsMeta(_) => Some(crate::shell::ConfigSetting::OptionAsMeta),
+            Change::AppFirst(_) => Some(crate::shell::ConfigSetting::AppFirst),
+            Change::Osc52Write(_) => Some(crate::shell::ConfigSetting::Osc52Write),
+            Change::ReducedMotion(_) => Some(crate::shell::ConfigSetting::ReducedMotion),
+            _ => None,
+        };
         match change {
             Change::Theme(name) => {
                 self.set_theme_named(&name);
@@ -726,7 +866,10 @@ impl App {
                 self.surfaces.prefs.option_as_meta = on;
             }
         }
-        fx.push(Effect::PersistConfig(Box::new(self.surfaces.prefs.clone())));
+        fx.push(Effect::PersistConfig {
+            cfg: Box::new(self.surfaces.prefs.clone()),
+            edited,
+        });
         self.input_chrome();
     }
 
@@ -765,6 +908,56 @@ impl App {
             return;
         }
         if self.search_overlay_key(k, fx) {
+            return;
+        }
+        if matches!(self.surfaces.overlay, Some(Overlay::SetupWizard(_))) {
+            if !self.diff_editor_focused()
+                && let Some(key) = k.key
+                && let Some(action) = keys::toggle_action(self.bindings(), key, k.mods)
+            {
+                self.dispatch_surface(&action, fx);
+                return;
+            }
+            let typed = k.text.as_deref().unwrap_or("");
+            if typed.eq_ignore_ascii_case("s") {
+                if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                    state.next();
+                }
+                self.input_chrome();
+                return;
+            }
+            match keys::okey(k) {
+                Some(keys::OKey::Close) => self.close_overlay(),
+                Some(keys::OKey::Tab) => {
+                    if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                        state.focus_next(false);
+                    }
+                }
+                Some(keys::OKey::BackTab) => {
+                    if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                        state.focus_next(true);
+                    }
+                }
+                Some(keys::OKey::Left | keys::OKey::Up) => {
+                    if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                        state.back();
+                    }
+                }
+                Some(keys::OKey::Right | keys::OKey::Down) => {
+                    if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                        state.next();
+                    }
+                }
+                Some(keys::OKey::Enter | keys::OKey::Space) => {
+                    let action = match &self.surfaces.overlay {
+                        Some(Overlay::SetupWizard(state)) => state.focused_action(),
+                        _ => 11,
+                    };
+                    self.setup_activate(action);
+                }
+                _ => return,
+            }
+            self.input_chrome();
             return;
         }
         // The diff's message editor, while it has focus, owns every key but
@@ -878,6 +1071,31 @@ impl App {
             return;
         }
         if self.calendar_key(k, fx) {
+            return;
+        }
+        if matches!(self.surfaces.overlay, Some(Overlay::Media(_))) {
+            if matches!(maybe_ok, Some(keys::OKey::Close)) {
+                self.close_overlay();
+            } else if k.mods == Mods::NONE {
+                let action = match k.text.as_deref() {
+                    Some(" ") => Some(UiAction::MediaPlayPause),
+                    Some("n") => Some(UiAction::MediaNext),
+                    Some("p") => Some(UiAction::MediaPrevious),
+                    Some("s") => Some(UiAction::MediaShuffleToggle),
+                    Some("L") => Some(UiAction::MediaLoopCycle),
+                    Some("+") => Some(UiAction::MediaVolumeUp),
+                    Some("-") => Some(UiAction::MediaVolumeDown),
+                    _ => match k.key {
+                        Some(Key::Right) => Some(UiAction::MediaSeekForward),
+                        Some(Key::Left) => Some(UiAction::MediaSeekBack),
+                        _ => None,
+                    },
+                };
+                if let Some(action) = action {
+                    self.dispatch(action, fx);
+                }
+            }
+            self.input_chrome();
             return;
         }
         let Some(ok) = maybe_ok else { return };
@@ -1053,8 +1271,10 @@ impl App {
             | Some(Overlay::Calendar(_))
             | Some(Overlay::Bindings(_))
             | Some(Overlay::ThemeBuilder(_))
+            | Some(Overlay::Media(_))
             | Some(Overlay::Pipeline(_))
             | Some(Overlay::Shares(_))
+            | Some(Overlay::SetupWizard(_))
             | Some(Overlay::Search(_))
             | Some(Overlay::Launch(_)) => {}
             None => {}
@@ -1380,6 +1600,15 @@ impl App {
         let (Some(g), scale) = (self.surface_geom(), self.scale) else {
             return;
         };
+        if matches!(self.surfaces.overlay, Some(Overlay::SetupWizard(_))) {
+            match s {
+                SurfaceHit::Action(code @ 10..=13) => self.setup_activate(code),
+                SurfaceHit::Close => self.close_overlay(),
+                _ => {}
+            }
+            self.input_chrome();
+            return;
+        }
         if matches!(self.surfaces.overlay, Some(Overlay::ThemeBuilder(_)))
             && !matches!(s, SurfaceHit::Close | SurfaceHit::Panel)
         {
@@ -1608,6 +1837,48 @@ impl App {
         self.input_chrome();
     }
 
+    fn setup_activate(&mut self, code: u8) {
+        if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+            state.focused = match code {
+                10 => 0,
+                12 => 2,
+                13 if state.step() == crate::surfaces::setup::Step::Appearance => 3,
+                _ => 1,
+            };
+        }
+        match code {
+            10 => {
+                if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
+                    state.back();
+                }
+            }
+            11 => {
+                let (step, finished) = match &mut self.surfaces.overlay {
+                    Some(Overlay::SetupWizard(state)) => {
+                        let step = state.step();
+                        (step, !state.next())
+                    }
+                    _ => return,
+                };
+                if finished && step == crate::surfaces::setup::Step::Tour {
+                    self.surfaces.prefs.setup_complete = true;
+                    self.surfaces.prefs.setup_run_complete = true;
+                    self.close_overlay();
+                }
+            }
+            12 => self.close_overlay(),
+            13 => {
+                if matches!(self.surfaces.overlay.as_ref(), Some(Overlay::SetupWizard(state)) if state.step() == crate::surfaces::setup::Step::Appearance) {
+                    self.surfaces.setup_return = true;
+                    self.close_overlay();
+                    self.toggle_overlay(Kind::Settings);
+                }
+            }
+            _ => return,
+        }
+        self.input_chrome();
+    }
+
     /// Show a theme chosen with a click before it is kept.
     fn set_preview(&mut self, out: settings::Out) {
         if let settings::Out::Preview(name) = out {
@@ -1620,6 +1891,9 @@ impl App {
         let (Some(g), scale) = (self.surface_geom(), self.scale) else {
             return false;
         };
+        if matches!(self.surfaces.overlay, Some(Overlay::SetupWizard(_))) {
+            return true;
+        }
         let (x, y) = self.pointer;
         let over = |r: thegn_gfx::Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         let row_h = match self.surfaces.overlay.as_ref().map(Overlay::kind) {
@@ -1640,6 +1914,8 @@ impl App {
             Some(Kind::Search) => geom::TWO_LINE_ROW_H,
             Some(Kind::Launch) => geom::TWO_LINE_ROW_H,
             Some(Kind::ThemeBuilder) => geom::BUILDER_ROW_H,
+            Some(Kind::SetupWizard) => geom::LIST_ROW_H,
+            Some(Kind::Media) => geom::LIST_ROW_H,
             None => return false,
         };
         // Rows to move: a notch is three rows, a touchpad's pixels are exact;
@@ -1766,6 +2042,7 @@ impl App {
                     search_page = Some(state.results.len());
                 }
             }
+            Some(Overlay::SetupWizard(_) | Overlay::Media(_)) => {}
             Some(Overlay::Launch(state)) => {
                 let count = state.filtered().len();
                 state.selected = (state.selected as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;

@@ -4,10 +4,13 @@
 //! a string + [`TextStyle`] into [`ShapedText`] — glyph bitmaps already packed
 //! into the [`GlyphAtlas`], positioned relative to the pen origin on the
 //! baseline. [`CosmicText`] is the implementation, over cosmic-text + swash,
-//! loading **only the bundled fonts** (DejaVu, see `fonts/LICENSE-DejaVu`) so
-//! output is identical on every machine.
+//! loading bundled DejaVu faces (see `fonts/LICENSE-DejaVu`). The native shell
+//! can opt into installed fonts for the terminal picker; fixtures and samples
+//! remain bundled-only.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Fallback, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
@@ -29,8 +32,10 @@ pub const LIGHT_TEXT_LUMINANCE: f32 = 0.18;
 /// Generic font family; the concrete faces are the text system's business.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontFamily {
-    /// The terminal / code face.
+    /// The bundled monospace face used by interface chrome and code samples.
     Mono,
+    /// The user-selected terminal face.
+    TerminalMono,
     /// The proportional UI face.
     Sans,
 }
@@ -256,6 +261,31 @@ impl Fallback for BundledFallback {
     }
 }
 
+/// Keep the bundled family binding unambiguous when the OS also provides a
+/// face with the same display family. fontdb resolves by family name, so an
+/// installed duplicate could otherwise win a weight/style tie and change the
+/// deterministic chrome or the default terminal metrics.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_installed_bundled_family_shadows(
+    db: &mut fontdb::Database,
+    bundled_face_ids: &HashSet<fontdb::ID>,
+    bundled_families: &HashSet<String>,
+) {
+    let shadows = db
+        .faces()
+        .filter(|face| !bundled_face_ids.contains(&face.id))
+        .filter(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| bundled_families.contains(name))
+        })
+        .map(|face| face.id)
+        .collect::<Vec<_>>();
+    for id in shadows {
+        db.remove_face(id);
+    }
+}
+
 /// The optional bundled colour emoji face (COLR/CPAL v0; see
 /// `fonts/LICENSE-Twemoji`). Present only with the `bundled-emoji` feature;
 /// without it, call [`CosmicText::register_font`] with any emoji font.
@@ -293,6 +323,7 @@ pub struct CosmicText {
     rasters: HashMap<CacheKey, Raster>,
     seen_epoch: u64,
     generation: u64,
+    mono_family: String,
 }
 
 impl std::fmt::Debug for CosmicText {
@@ -310,22 +341,62 @@ impl Default for CosmicText {
 }
 
 impl CosmicText {
-    /// A text system with only the bundled fonts loaded (no system fonts, a
-    /// fixed `en-US` locale), so shaping is deterministic.
+    /// A bundled-only text system, deterministic for fixtures and samples.
     pub fn new() -> Self {
+        Self::with_font_catalog(false)
+    }
+
+    /// A text system with installed native fonts available for terminal face
+    /// selection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_system_fonts() -> Self {
+        Self::with_font_catalog(true)
+    }
+
+    fn with_font_catalog(load_system_fonts: bool) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = load_system_fonts;
         let mut db = fontdb::Database::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut bundled_face_ids = HashSet::new();
         for f in FONTS {
-            db.load_font_data(f.to_vec());
+            let loaded =
+                db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(f.to_vec())));
+            #[cfg(not(target_arch = "wasm32"))]
+            bundled_face_ids.extend(loaded);
+            #[cfg(target_arch = "wasm32")]
+            let _ = loaded;
         }
         #[cfg(feature = "bundled-emoji")]
-        db.load_font_data(BUNDLED_EMOJI_FONT.to_vec());
+        {
+            let loaded = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(
+                BUNDLED_EMOJI_FONT.to_vec(),
+            )));
+            #[cfg(not(target_arch = "wasm32"))]
+            bundled_face_ids.extend(loaded);
+            #[cfg(target_arch = "wasm32")]
+            let _ = loaded;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if load_system_fonts {
+            let bundled_families = db
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                .collect::<HashSet<_>>();
+            db.load_system_fonts();
+            remove_installed_bundled_family_shadows(&mut db, &bundled_face_ids, &bundled_families);
+        }
         db.set_monospace_family(BUNDLED_MONO);
         db.set_sans_serif_family(BUNDLED_SANS);
-        let mut fonts = FontSystem::new_with_locale_and_db_and_fallback(
+        let fonts = FontSystem::new_with_locale_and_db_and_fallback(
             "en-US".to_string(),
             db,
             BundledFallback,
         );
+        Self::from_font_system(fonts)
+    }
+
+    fn from_font_system(mut fonts: FontSystem) -> Self {
         let buffer = Buffer::new(&mut fonts, Metrics::new(14.0, 17.0));
         Self {
             fonts,
@@ -334,27 +405,163 @@ impl CosmicText {
             rasters: HashMap::new(),
             seen_epoch: 0,
             generation: 0,
+            mono_family: BUNDLED_MONO.to_string(),
         }
     }
 
+    /// Installed and bundled families whose resolved terminal faces stay
+    /// fixed pitch for the printable ASCII characters and styles we render.
+    pub fn monospace_families(&mut self) -> Vec<String> {
+        let active = self.mono_family.clone();
+        let mut names = self
+            .fonts
+            .db()
+            .faces()
+            .filter(|face| face.monospaced)
+            .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            .collect::<Vec<_>>();
+        names.push(BUNDLED_MONO.to_string());
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names.retain(|name| self.usable_terminal_face(name));
+        self.mono_family = active;
+        names
+    }
+
+    /// Confirm what Cosmic Text actually selects for a regular terminal run.
+    /// Looking at the database's family list alone is insufficient: one
+    /// family can contain proportional and fixed-pitch siblings, and shaping
+    /// may choose the proportional sibling or fallback for missing ASCII.
+    fn usable_terminal_face(&mut self, family: &str) -> bool {
+        const PROBE: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+        self.mono_family = family.to_string();
+        let mut expected_advance: Option<f32> = None;
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let Some((weight, face_style)) = self.terminal_face_style(family, bold, italic) else {
+                return false;
+            };
+            let mut style = TextStyle::new(FontFamily::TerminalMono, 14.0);
+            style.bold = bold;
+            style.italic = italic;
+            for character in PROBE.chars() {
+                self.layout_with_face_style(&character.to_string(), &style, weight, face_style);
+                let mut runs = self.buffer.layout_runs();
+                let Some(run) = runs.next() else { return false };
+                if runs.next().is_some() || run.glyphs.len() != 1 {
+                    return false;
+                }
+                let glyph = &run.glyphs[0];
+                let advance = glyph.w;
+                let Some(face) = self.fonts.db().face(glyph.font_id) else {
+                    return false;
+                };
+                if !advance.is_finite()
+                    || advance <= 0.0
+                    || glyph.glyph_id == 0
+                    || !face.monospaced
+                    || !face
+                        .families
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(family))
+                    || expected_advance.is_some_and(|expected| (advance - expected).abs() >= 0.01)
+                {
+                    return false;
+                }
+                expected_advance.get_or_insert(advance);
+            }
+        }
+        true
+    }
+
+    /// Select the closest usable face in the requested family. Static fonts
+    /// often omit bold or italic siblings, so fall back within that family
+    /// instead of letting fontdb substitute a face from another family.
+    fn terminal_face_style(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(Weight, Style)> {
+        self.fonts
+            .db()
+            .faces()
+            .filter(|face| face.monospaced)
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+            })
+            .min_by_key(|face| {
+                let style_penalty = match (italic, face.style) {
+                    (false, Style::Normal) | (true, Style::Italic | Style::Oblique) => 0,
+                    _ => 1,
+                };
+                let weight_penalty = if bold {
+                    face.weight.0.abs_diff(Weight::BOLD.0)
+                } else {
+                    face.weight.0.abs_diff(Weight::NORMAL.0)
+                };
+                (style_penalty, weight_penalty)
+            })
+            .map(|face| (face.weight, face.style))
+    }
+
+    /// The active terminal family.
+    pub fn monospace_family(&self) -> &str {
+        &self.mono_family
+    }
+
+    /// Select a known monospaced family, invalidating every shaped-text cache.
+    pub fn set_monospace_family(&mut self, family: &str) -> bool {
+        if !self.monospace_families().iter().any(|name| name == family) {
+            return false;
+        }
+        if self.mono_family == family {
+            return true;
+        }
+        self.mono_family = family.to_string();
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     fn layout(&mut self, text: &str, style: &TextStyle) {
+        let (weight, face_style) = if style.family == FontFamily::TerminalMono {
+            self.terminal_face_style(&self.mono_family, style.bold, style.italic)
+                .unwrap_or((Weight::NORMAL, Style::Normal))
+        } else {
+            (
+                if style.bold {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                },
+                if style.italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                },
+            )
+        };
+        self.layout_with_face_style(text, style, weight, face_style);
+    }
+
+    fn layout_with_face_style(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        weight: Weight,
+        face_style: Style,
+    ) {
         let line_height = (style.size_px * 1.25).ceil();
         let family = match style.family {
-            FontFamily::Mono => Family::Monospace,
+            // Keep chrome on the bundled face even when installed monospace
+            // fonts are loaded for the terminal picker.
+            FontFamily::Mono => Family::Name(BUNDLED_MONO),
+            FontFamily::TerminalMono if self.mono_family == BUNDLED_MONO => Family::Monospace,
+            FontFamily::TerminalMono => Family::Name(&self.mono_family),
             FontFamily::Sans => Family::SansSerif,
         };
-        let attrs = Attrs::new()
-            .family(family)
-            .weight(if style.bold {
-                Weight::BOLD
-            } else {
-                Weight::NORMAL
-            })
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
+        let attrs = Attrs::new().family(family).weight(weight).style(face_style);
         self.buffer
             .set_metrics(Metrics::new(style.size_px, line_height));
         self.buffer.set_wrap(Wrap::None);
@@ -540,6 +747,128 @@ impl TextSystem for CosmicText {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bundled_database() -> (fontdb::Database, HashSet<fontdb::ID>, HashSet<String>) {
+        let mut db = fontdb::Database::new();
+        let mut ids = HashSet::new();
+        for bytes in FONTS {
+            ids.extend(
+                db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes.to_vec()))),
+            );
+        }
+        let families = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        (db, ids, families)
+    }
+
+    /// Change every long horizontal metric in a bundled mono face. Keeping
+    /// the fixture derived from the bundled font makes its glyph coverage and
+    /// shaping behavior deterministic while giving each fixture a distinct
+    /// cell advance.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mono_fixture(source: &[u8], advance: u16) -> Vec<u8> {
+        let mut bytes = source.to_vec();
+        let table_count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        let mut hhea = None;
+        let mut hmtx = None;
+        for i in 0..table_count {
+            let entry = 12 + i * 16;
+            let tag = &bytes[entry..entry + 4];
+            let offset =
+                u32::from_be_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) as usize;
+            match tag {
+                b"hhea" => hhea = Some(offset),
+                b"hmtx" => hmtx = Some(offset),
+                _ => {}
+            }
+        }
+        let hhea = hhea.expect("fixture hhea table");
+        let hmtx = hmtx.expect("fixture hmtx table");
+        let metric_count = u16::from_be_bytes([bytes[hhea + 34], bytes[hhea + 35]]) as usize;
+        for index in 0..metric_count {
+            let offset = hmtx + index * 4;
+            bytes[offset..offset + 2].copy_from_slice(&advance.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_mono_fixture_face(db: &mut fontdb::Database, family: &str, source: &[u8], advance: u16) {
+        add_fixture_face(db, family, source, advance, true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_fixture_face(
+        db: &mut fontdb::Database,
+        family: &str,
+        source: &[u8],
+        advance: u16,
+        monospaced: bool,
+    ) {
+        let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(mono_fixture(
+            source, advance,
+        ))));
+        for id in ids {
+            let mut info = db.face(id).expect("loaded fixture").clone();
+            db.remove_face(id);
+            let language = info
+                .families
+                .first()
+                .map(|(_, language)| *language)
+                .expect("fixture family language");
+            info.families = vec![(family.to_string(), language)];
+            info.monospaced = monospaced;
+            db.push_face_info(info);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_installed_mono_fixture(db: &mut fontdb::Database, family: &str, source: &[u8]) {
+        let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(source.to_vec())));
+        for id in ids {
+            let mut info = db.face(id).expect("loaded installed fixture").clone();
+            db.remove_face(id);
+            let language = info
+                .families
+                .first()
+                .map(|(_, language)| *language)
+                .expect("fixture family language");
+            info.families = vec![(family.to_string(), language)];
+            info.monospaced = true;
+            db.push_face_info(info);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_mono_fixture(db: &mut fontdb::Database, family: &str, advance: u16) {
+        add_mono_fixture_face(
+            db,
+            family,
+            include_bytes!("../fonts/DejaVuSansMono.ttf"),
+            advance,
+        );
+        add_mono_fixture_face(
+            db,
+            family,
+            include_bytes!("../fonts/DejaVuSansMono-Bold.ttf"),
+            advance,
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cosmic_from_db(db: fontdb::Database) -> CosmicText {
+        let mut db = db;
+        db.set_monospace_family(BUNDLED_MONO);
+        db.set_sans_serif_family(BUNDLED_SANS);
+        CosmicText::from_font_system(FontSystem::new_with_locale_and_db_and_fallback(
+            "en-US".to_string(),
+            db,
+            BundledFallback,
+        ))
+    }
+
     /// The pixels of `glyphs[0]`'s atlas rect.
     fn pixels(atlas: &GlyphAtlas, g: &PlacedGlyph) -> Vec<u8> {
         let (bytes, stride) = atlas.page_bytes(g.slot.page);
@@ -582,7 +911,7 @@ mod tests {
     #[test]
     fn mono_metrics_are_sane() {
         let mut t = CosmicText::new();
-        let m = t.metrics(&TextStyle::new(FontFamily::Mono, 20.0));
+        let m = t.metrics(&TextStyle::new(FontFamily::TerminalMono, 20.0));
         assert!(m.cell_advance > 8.0 && m.cell_advance < 16.0, "{m:?}");
         assert!(m.baseline > 0.0 && m.baseline < m.line_height, "{m:?}");
     }
@@ -591,7 +920,11 @@ mod tests {
     fn blank_text_has_no_glyphs() {
         let mut t = CosmicText::new();
         let mut atlas = GlyphAtlas::new(64);
-        let s = t.shape(" ", &TextStyle::new(FontFamily::Mono, 12.0), &mut atlas);
+        let s = t.shape(
+            " ",
+            &TextStyle::new(FontFamily::TerminalMono, 12.0),
+            &mut atlas,
+        );
         assert!(s.glyphs.is_empty());
         assert!(s.advance > 0.0);
     }
@@ -606,13 +939,13 @@ mod tests {
         while atlas.stats().refused == 0 {
             t.shape(
                 "abcdefgh",
-                &TextStyle::new(FontFamily::Mono, size),
+                &TextStyle::new(FontFamily::TerminalMono, size),
                 &mut atlas,
             );
             size += 1.0;
             assert!(size < 60.0, "the page never filled");
         }
-        let style = TextStyle::new(FontFamily::Mono, 12.0);
+        let style = TextStyle::new(FontFamily::TerminalMono, 12.0);
         let probe = "QWERTYZ";
         let during = t.shape(probe, &style, &mut atlas);
         assert!(
@@ -706,7 +1039,7 @@ mod tests {
     fn a_glyph_missing_from_the_mono_face_falls_back_to_another_bundled_face() {
         let mut t = CosmicText::new();
         let mut atlas = GlyphAtlas::new(256);
-        let style = TextStyle::new(FontFamily::Mono, 24.0);
+        let style = TextStyle::new(FontFamily::TerminalMono, 24.0);
         // U+10FFFD is in no font: the notdef box.
         let notdef = t.shape("\u{10FFFD}", &style, &mut atlas);
         let arabic = t.shape("\u{628}", &style, &mut atlas);
@@ -756,7 +1089,7 @@ mod tests {
     fn decoration_metrics_come_from_the_font_and_stay_near_the_baseline() {
         let mut t = CosmicText::new();
         for size in [12.0f32, 20.0, 37.0] {
-            let m = t.decoration_metrics(&TextStyle::new(FontFamily::Mono, size));
+            let m = t.decoration_metrics(&TextStyle::new(FontFamily::TerminalMono, size));
             assert!(m.thickness >= 0.4 && m.thickness < size * 0.2, "{m:?}");
             assert!(
                 m.underline_top > 0.0 && m.underline_top < size * 0.3,
@@ -785,6 +1118,273 @@ mod tests {
     }
 
     #[test]
+    fn monospace_picker_always_has_a_bundled_choice_and_invalidates_on_change() {
+        let mut t = CosmicText::new();
+        let families = t.monospace_families();
+        assert_eq!(families, vec![BUNDLED_MONO.to_string()]);
+        assert!(families.iter().any(|name| name == BUNDLED_MONO));
+        assert_eq!(t.monospace_family(), BUNDLED_MONO);
+        let alternative = families
+            .iter()
+            .find(|name| name.as_str() != BUNDLED_MONO)
+            .cloned();
+        if let Some(alternative) = alternative {
+            let generation = t.generation();
+            assert!(t.set_monospace_family(&alternative));
+            assert_eq!(t.monospace_family(), alternative);
+            assert_eq!(t.generation(), generation + 1);
+            let metrics = t.metrics(&TextStyle::new(FontFamily::TerminalMono, 15.0));
+            assert!(metrics.line_height > 0.0 && metrics.baseline > 0.0);
+            let mut atlas = GlyphAtlas::new(256);
+            assert!(
+                !t.shape(
+                    "terminal",
+                    &TextStyle::new(FontFamily::TerminalMono, 15.0),
+                    &mut atlas
+                )
+                .glyphs
+                .is_empty()
+            );
+        }
+        assert!(!t.set_monospace_family("missing font family"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bundled_default_and_chrome_ignore_an_installed_same_family_face() {
+        let (mut db, bundled_ids, bundled_families) = bundled_database();
+        add_mono_fixture(&mut db, BUNDLED_MONO, 1500);
+        add_mono_fixture(&mut db, BUNDLED_SANS, 1200);
+        // A system-only family is a plausible fallback when installed fonts
+        // are enabled. Its deliberately different metrics must not affect the
+        // bundled default terminal family.
+        add_mono_fixture(&mut db, "Unrelated Installed Fallback", 1800);
+        remove_installed_bundled_family_shadows(&mut db, &bundled_ids, &bundled_families);
+        let mut text = cosmic_from_db(db);
+        let families = text.monospace_families();
+        assert!(families.iter().any(|family| family == BUNDLED_MONO));
+        assert!(
+            families
+                .iter()
+                .any(|family| family == "Unrelated Installed Fallback")
+        );
+
+        let expected = {
+            let mut bundled = CosmicText::new();
+            bundled.metrics(&TextStyle::new(FontFamily::TerminalMono, 18.0))
+        };
+        let terminal = text.metrics(&TextStyle::new(FontFamily::TerminalMono, 18.0));
+        assert_eq!(terminal.cell_advance, expected.cell_advance);
+        text.layout("chrome", &TextStyle::new(FontFamily::Mono, 18.0));
+        let chrome = text.buffer.layout_runs().next().unwrap();
+        assert!(
+            chrome
+                .glyphs
+                .iter()
+                .all(|glyph| { bundled_ids.contains(&glyph.font_id) })
+        );
+        text.layout("chrome", &TextStyle::new(FontFamily::Sans, 18.0));
+        let sans_chrome = text.buffer.layout_runs().next().unwrap();
+        assert!(
+            sans_chrome
+                .glyphs
+                .iter()
+                .all(|glyph| bundled_ids.contains(&glyph.font_id))
+        );
+        text.layout("terminal", &TextStyle::new(FontFamily::TerminalMono, 18.0));
+        let terminal = text.buffer.layout_runs().next().unwrap();
+        assert!(
+            terminal
+                .glyphs
+                .iter()
+                .all(|glyph| bundled_ids.contains(&glyph.font_id))
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_catalog_falls_back_to_an_unrelated_installed_mono_face() {
+        let (mut db, bundled_ids, bundled_families) = bundled_database();
+        add_installed_mono_fixture(
+            &mut db,
+            "Unrelated Installed Mono",
+            include_bytes!("../fonts/TwemojiMozilla.ttf"),
+        );
+        remove_installed_bundled_family_shadows(&mut db, &bundled_ids, &bundled_families);
+        let mut text = cosmic_from_db(db);
+        let mut atlas = GlyphAtlas::new(256);
+        let style = TextStyle::new(FontFamily::TerminalMono, 24.0);
+
+        // U+1F9D1 (person) is absent from the bundled DejaVu faces and present
+        // in the unrelated native-catalog fixture.
+        text.layout("\u{1f9d1}", &style);
+        let run = text
+            .buffer
+            .layout_runs()
+            .next()
+            .expect("shaped fixture glyph");
+        assert_eq!(run.glyphs.len(), 1);
+        let face = text
+            .fonts
+            .db()
+            .face(run.glyphs[0].font_id)
+            .expect("fallback face");
+        assert!(
+            face.families
+                .iter()
+                .any(|(name, _)| name == "Unrelated Installed Mono")
+        );
+        assert!(!bundled_ids.contains(&run.glyphs[0].font_id));
+        assert_eq!(text.shape("\u{1f9d1}", &style, &mut atlas).glyphs.len(), 1);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn installed_style_fixtures_select_and_report_their_distinct_advances() {
+        let (mut db, _, _) = bundled_database();
+        add_mono_fixture(&mut db, "Fixture Mono Narrow", 650);
+        add_mono_fixture(&mut db, "Fixture Mono Wide", 1450);
+        let mut text = cosmic_from_db(db);
+        let families = text.monospace_families();
+        for family in ["Fixture Mono Narrow", "Fixture Mono Wide"] {
+            assert!(families.iter().any(|candidate| candidate == family));
+            assert!(text.set_monospace_family(family));
+        }
+
+        let mut advances = Vec::new();
+        for family in ["Fixture Mono Narrow", "Fixture Mono Wide"] {
+            assert!(text.set_monospace_family(family));
+            for bold in [false, true] {
+                let mut style = TextStyle::new(FontFamily::TerminalMono, 20.0);
+                style.bold = bold;
+                let metrics = text.metrics(&style);
+                text.layout("MMMM", &style);
+                let glyphs = text
+                    .buffer
+                    .layout_runs()
+                    .next()
+                    .expect("fixture line")
+                    .glyphs
+                    .clone();
+                assert_eq!(glyphs.len(), 4);
+                let face = text
+                    .fonts
+                    .db()
+                    .face(glyphs[0].font_id)
+                    .expect("fixture face");
+                assert_eq!(
+                    face.weight,
+                    if bold { Weight::BOLD } else { Weight::NORMAL }
+                );
+                assert!(face.families.iter().any(|(name, _)| name == family));
+                assert!(glyphs.iter().all(|glyph| {
+                    glyph.font_id == glyphs[0].font_id
+                        && (glyph.w - metrics.cell_advance).abs() < 0.01
+                }));
+
+                if !bold {
+                    // Exercise the renderer's own metrics path and cell
+                    // rounding used to place terminal columns.
+                    let grid =
+                        crate::grid::GridRenderer::new(&mut text, style.size_px, Rgba::TRANSPARENT);
+                    assert_eq!(grid.cell_size().0, metrics.cell_advance.round().max(1.0));
+                }
+                let mut atlas = GlyphAtlas::new(512);
+                let shaped = text.shape("MMMM", &style, &mut atlas);
+                assert!((shaped.advance - metrics.cell_advance * 4.0).abs() < 0.05);
+                advances.push(metrics.cell_advance);
+            }
+        }
+        assert!((advances[2] - advances[0]).abs() > 4.0);
+        assert!((advances[3] - advances[1]).abs() > 4.0);
+    }
+
+    #[test]
+    fn a_proportional_sibling_is_not_accepted_as_a_terminal_face() {
+        let mut text = CosmicText::new();
+        assert!(!text.usable_terminal_face(BUNDLED_SANS));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn terminal_catalog_resolves_regular_only_and_ignores_proportional_style_siblings() {
+        let (mut db, _, _) = bundled_database();
+        add_mono_fixture_face(
+            &mut db,
+            "Fixture Regular Only",
+            include_bytes!("../fonts/DejaVuSansMono.ttf"),
+            700,
+        );
+        add_mono_fixture_face(
+            &mut db,
+            "Fixture Mixed Styles",
+            include_bytes!("../fonts/DejaVuSansMono.ttf"),
+            700,
+        );
+        add_fixture_face(
+            &mut db,
+            "Fixture Mixed Styles",
+            include_bytes!("../fonts/DejaVuSans.ttf"),
+            700,
+            false,
+        );
+        let styled_ids = db
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name == "Fixture Mixed Styles")
+                    && !face.monospaced
+            })
+            .map(|face| face.id)
+            .collect::<Vec<_>>();
+        for id in styled_ids {
+            let mut info = db.face(id).expect("proportional sibling").clone();
+            db.remove_face(id);
+            info.weight = Weight::BOLD;
+            info.style = Style::Italic;
+            db.push_face_info(info);
+        }
+
+        let mut text = cosmic_from_db(db);
+        assert!(text.usable_terminal_face("Fixture Regular Only"));
+        assert!(text.usable_terminal_face("Fixture Mixed Styles"));
+        for (family, bold) in [
+            ("Fixture Regular Only", true),
+            ("Fixture Mixed Styles", true),
+        ] {
+            text.mono_family = family.to_string();
+            let (weight, style) = text
+                .terminal_face_style(family, bold, false)
+                .expect("same-family fixed-pitch regular fallback");
+            assert_eq!(weight, Weight::NORMAL);
+            assert_eq!(style, Style::Normal);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn terminal_catalog_validates_cells_independently_of_contextual_ligatures() {
+        let (mut db, _, _) = bundled_database();
+        add_mono_fixture_face(
+            &mut db,
+            "Fixture Contextual Ligature",
+            include_bytes!("../fonts/DejaVuSans.ttf"),
+            700,
+        );
+        let mut text = cosmic_from_db(db);
+        text.mono_family = "Fixture Contextual Ligature".to_string();
+
+        text.layout("fi", &TextStyle::new(FontFamily::TerminalMono, 14.0));
+        let ligature_glyph_count = text.buffer.layout_runs().next().unwrap().glyphs.len();
+        assert_eq!(
+            ligature_glyph_count, 1,
+            "fixture must exercise the fi ligature"
+        );
+        assert!(text.usable_terminal_face("Fixture Contextual Ligature"));
+    }
+
+    #[test]
     fn unpremultiply_restores_straight_alpha_and_leaves_opaque_and_clear_alone() {
         assert_eq!(unpremultiply(vec![50, 25, 0, 100]), vec![128, 64, 0, 100]);
         assert_eq!(
@@ -800,7 +1400,7 @@ mod tests {
     fn colour_emoji_rasterise_into_the_rgba_page() {
         let mut t = CosmicText::new();
         let mut atlas = GlyphAtlas::new(512);
-        let style = TextStyle::new(FontFamily::Mono, 24.0);
+        let style = TextStyle::new(FontFamily::TerminalMono, 24.0);
         let s = t.shape("\u{1F600}", &style, &mut atlas);
         assert_eq!(s.glyphs.len(), 1);
         let g = s.glyphs[0];

@@ -136,7 +136,9 @@ z=0 clip=0.0,776.0 1280.0x24.0 translate=0.0,0.0
 q 0.0,776.0 1280.0x24.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
 q 0.0,776.0 1280.0x1.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
 q 8.0,778.0 63.0x20.0 fill=#edf0f80f border=#00000000 bw=0.0 r=10.0 style=0
+q 79.0,778.0 56.0x20.0 fill=#7fb4ec29 border=#00000000 bw=0.0 r=10.0 style=0
 t "NO PANE" @16.0,778.0 #9da2b2ff
+t "NORMAL" @87.0,778.0 #91bfefff
 h Status 0.0,776.0 1280.0x24.0
 
 === handles

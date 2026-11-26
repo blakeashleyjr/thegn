@@ -136,7 +136,9 @@ z=0 clip=0.0,776.0 1280.0x24.0 translate=0.0,0.0
 q 0.0,776.0 1280.0x24.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
 q 0.0,776.0 1280.0x1.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
 q 8.0,778.0 63.0x20.0 fill=#edf0f80f border=#00000000 bw=0.0 r=10.0 style=0
+q 79.0,778.0 56.0x20.0 fill=#7fb4ec29 border=#00000000 bw=0.0 r=10.0 style=0
 t "NO PANE" @16.0,778.0 #9da2b2ff
+t "NORMAL" @87.0,778.0 #91bfefff
 h Status 0.0,776.0 1280.0x24.0
 
 === handles
@@ -165,21 +167,16 @@ t "Ctrl+Shift+O · Alt+-" @796.0,196.0 #9da2b2ff
 t "Split down" @344.0,196.0 fit=439.5 #c6ccdbff
 t "Ctrl+Shift+W · Alt+W" @796.0,228.0 #9da2b2ff
 t "Close pane (detach)" @344.0,228.0 fit=439.5 #c6ccdbff
-t "Ctrl+Shift+Space X" @810.0,260.0 #9da2b2ff
-t "Close tab (detach)" @344.0,260.0 fit=454.0 #c6ccdbff
-t "Ctrl+Shift+B · Alt+B" @796.0,292.0 #9da2b2ff
-t "Toggle sidebar" @344.0,292.0 fit=439.5 #c6ccdbff
-t "Ctrl+Shift+G · Alt+G" @796.0,324.0 #9da2b2ff
-t "Toggle right panel" @344.0,324.0 fit=439.5 #c6ccdbff
-t "Alt+." @904.0,356.0 #9da2b2ff
-t "Focus right panel" @344.0,356.0 fit=547.9 #c6ccdbff
-t "Ctrl+Alt+Y" @868.0,388.0 #9da2b2ff
-t "Toggle synchronized pane input" @344.0,388.0 fit=511.8 #c6ccdbff
-t "Toggle performance readout" @344.0,420.0 fit=596.0 #c6ccdbff
-t "Ctrl+Shift+F · Ctrl+Shift+Space F" @702.0,452.0 #9da2b2ff
-t "Focus sidebar" @344.0,452.0 fit=345.6 #c6ccdbff
-t "Ctrl+PageDown · Ctrl+Tab" @767.0,484.0 #9da2b2ff
-t "Next tab" @344.0,484.0 fit=410.6 #c6ccdbff
+t "Pin focused pane" @344.0,260.0 fit=596.0 #c6ccdbff
+t "Promote selected pin into active tab" @344.0,292.0 fit=596.0 #c6ccdbff
+t "Unpin selected pane" @344.0,324.0 fit=596.0 #c6ccdbff
+t "Show or hide pin strip" @344.0,356.0 fit=596.0 #c6ccdbff
+t "Grow pin strip" @344.0,388.0 fit=596.0 #c6ccdbff
+t "Shrink pin strip" @344.0,420.0 fit=596.0 #c6ccdbff
+t "Ctrl+Shift+Space X" @810.0,452.0 #9da2b2ff
+t "Close tab (detach)" @344.0,452.0 fit=454.0 #c6ccdbff
+t "Ctrl+Shift+B · Alt+B" @796.0,484.0 #9da2b2ff
+t "Toggle sidebar" @344.0,484.0 fit=439.5 #c6ccdbff
 h PaletteBox 320.0,80.0 640.0x444.0
 h PaletteItem(0) 328.0,132.0 624.0x32.0
 h PaletteItem(1) 328.0,164.0 624.0x32.0

@@ -64,7 +64,7 @@ pub use keymodes::KeyModeScan;
 pub use pending::{MAX_PENDING_INPUT, Pending, PendingQueue};
 pub use sidebar::{RenameTarget, SidebarCmd, SidebarOp};
 pub use view::{Meta, PaneView, merge_damage};
-pub use views::{PanelPart, PanelSection, Publisher, StatusSummary, Topic, ViewBody};
+pub use views::{ConfigData, PanelPart, PanelSection, Publisher, StatusSummary, Topic, ViewBody};
 
 /// One pane's terminal. The **parser side** (the driver, on the net thread)
 /// owns it: it feeds bytes, and after a batch calls [`Self::publish`], which
@@ -385,6 +385,9 @@ pub struct DaemonFeatures {
     pub review_v1: bool,
     /// The staged/unstaged diff controls (`git-index.v1`).
     pub git_index_v1: bool,
+    /// Reviewed discard revalidates the reviewed classification and preserves
+    /// staged content (`git-discard.v1`).
+    pub git_discard_v1: bool,
     /// Daemon notification view and mark-read routes (`notifications.v1`).
     pub notifications_v1: bool,
     /// Workspace search and guarded replacement (`search.v1`).
@@ -407,6 +410,7 @@ impl DaemonFeatures {
     pub const CI_CONTROL_V1: &'static str = "ci-control.v1";
     pub const REVIEW_V1: &'static str = "review.v1";
     pub const GIT_INDEX_V1: &'static str = "git-index.v1";
+    pub const GIT_DISCARD_V1: &'static str = "git-discard.v1";
     pub const NOTIFICATIONS_V1: &'static str = "notifications.v1";
     pub const SEARCH_V1: &'static str = "search.v1";
     pub const PIPELINE_V1: &'static str = "pipeline.v1";
@@ -423,6 +427,7 @@ impl DaemonFeatures {
             ci_control_v1: has(Self::CI_CONTROL_V1),
             review_v1: has(Self::REVIEW_V1),
             git_index_v1: has(Self::GIT_INDEX_V1),
+            git_discard_v1: has(Self::GIT_DISCARD_V1),
             notifications_v1: has(Self::NOTIFICATIONS_V1),
             search_v1: has(Self::SEARCH_V1),
             pipeline_v1: has(Self::PIPELINE_V1),
@@ -1599,6 +1604,7 @@ mod tests {
         );
         assert!(DaemonFeatures::from_hello(&["sidebar.v1".into()]).sidebar_v1);
         assert!(DaemonFeatures::from_hello(&["calendar.v1".into()]).calendar_v1);
+        assert!(DaemonFeatures::from_hello(&["git-discard.v1".into()]).git_discard_v1);
         assert!(!DaemonFeatures::from_hello(&["calendar.v10".into()]).calendar_v1);
         assert_eq!(
             DaemonFeatures::from_hello(&[]),

@@ -530,7 +530,7 @@ pub struct GridRenderer {
 impl GridRenderer {
     /// A renderer for `font_size_px` (physical pixels) mono text.
     pub fn new(text: &mut dyn TextSystem, font_size_px: f32, cursor_color: Rgba) -> Self {
-        let style = TextStyle::new(FontFamily::Mono, font_size_px);
+        let style = TextStyle::new(FontFamily::TerminalMono, font_size_px);
         Self {
             font_size_px,
             metrics: text.metrics(&style),
@@ -575,14 +575,21 @@ impl GridRenderer {
         }
     }
 
-    /// Change the font size (e.g. on a scale-factor change). The next
-    /// [`Self::update`] rebuilds every row; cached shapes for other sizes stay.
+    /// Change the font size or refresh after a font-family change. The next
+    /// [`Self::update`] rebuilds every row; cached shapes for other sizes stay
+    /// when only the size changed.
     pub fn set_font_size(&mut self, text: &mut dyn TextSystem, font_size_px: f32) {
-        if font_size_px != self.font_size_px {
+        let font_changed = text.generation() != self.seen_generation;
+        if font_size_px != self.font_size_px || font_changed {
             self.font_size_px = font_size_px;
-            let style = TextStyle::new(FontFamily::Mono, font_size_px);
+            let style = TextStyle::new(FontFamily::TerminalMono, font_size_px);
             self.metrics = text.metrics(&style);
             self.deco = text.decoration_metrics(&style);
+            if font_changed {
+                self.seen_generation = text.generation();
+                self.cache.clear();
+                self.proc_cache.clear();
+            }
             self.needs_full = true;
         }
     }
@@ -1352,7 +1359,7 @@ impl GridRenderer {
             let by_text = self.cache.entry((bits, size_bits)).or_default();
             if !by_text.contains_key(key) {
                 let style = TextStyle {
-                    family: FontFamily::Mono,
+                    family: FontFamily::TerminalMono,
                     size_px: self.font_size_px,
                     bold: cell.bold,
                     italic: cell.italic,

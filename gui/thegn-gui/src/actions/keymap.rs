@@ -93,6 +93,8 @@ impl Ctxs {
     pub const GLOBAL: Ctxs = Ctxs(1 | 2 | 4 | 32);
     /// Where no program is typing: sidebar, panel and observer panes.
     pub const UI: Ctxs = Ctxs(1 | 4 | 32);
+    /// The two pane contexts where editor modes own bare keyboard keys.
+    pub const PANES: Ctxs = Ctxs(2 | 4);
 
     /// Whether `c` is in the set.
     pub const fn has(self, c: Ctx) -> bool {
@@ -149,6 +151,8 @@ pub struct Binding {
     pub seq: Vec<Step>,
     /// Contexts it applies in.
     pub when: Ctxs,
+    /// Input mode this binding belongs to; `None` means every mode.
+    pub mode: Option<super::InputMode>,
     /// In an interactive pane, a terminal program that wants this chord keeps
     /// it (unless [`Keymap::app_first`]). Reserved bindings set this `false`.
     pub yields: bool,
@@ -321,6 +325,7 @@ pub fn defaults() -> Vec<Binding> {
         v.push(Binding {
             seq,
             when,
+            mode: None,
             yields,
             action,
             source: Source::Default,
@@ -332,6 +337,128 @@ pub fn defaults() -> Vec<Binding> {
         (Ctxs::GLOBAL, Mods::NONE, Mods::ALT, Mods::CTRL, Mods::SHIFT);
     let named = Chord::named;
     let ch = Chord::ch;
+
+    // Match the TUI's global mode selectors. Vim insert is normally reached
+    // with `i` in Vim normal mode; its action remains available by id too.
+    add(
+        one(ch(ctrl | alt, 'n')),
+        g,
+        false,
+        UiAction::SetInputMode(super::InputMode::Normal),
+    );
+    add(
+        one(ch(ctrl | alt, 'v')),
+        g,
+        false,
+        UiAction::SetInputMode(super::InputMode::VimNormal),
+    );
+    add(
+        one(ch(ctrl | alt, 'e')),
+        g,
+        false,
+        UiAction::SetInputMode(super::InputMode::Emacs),
+    );
+
+    // Mode-local defaults use the same resolver as configurable bindings.
+    let mut mode_bindings = Vec::new();
+    macro_rules! mode_add {
+        ($mode:expr, $seq:expr, $action:expr $(,)?) => {
+            mode_bindings.push(Binding {
+                seq: $seq,
+                when: Ctxs::PANES,
+                mode: Some($mode),
+                yields: false,
+                action: $action,
+                source: Source::Default,
+            })
+        };
+    }
+    let (vim, vim_insert, emacs) = (
+        super::InputMode::VimNormal,
+        super::InputMode::VimInsert,
+        super::InputMode::Emacs,
+    );
+    for (key, action) in [
+        ('h', UiAction::FocusPane(Move::Left)),
+        ('j', UiAction::FocusPane(Move::Down)),
+        ('k', UiAction::FocusPane(Move::Up)),
+        ('l', UiAction::FocusPane(Move::Right)),
+        ('H', UiAction::PrevTab),
+        ('L', UiAction::NextTab),
+        ('G', UiAction::ScrollDown),
+        ('i', UiAction::SetInputMode(super::InputMode::VimInsert)),
+    ] {
+        let mods = if key.is_ascii_uppercase() {
+            shift
+        } else {
+            none
+        };
+        mode_add!(vim, one(ch(mods, key.to_ascii_lowercase())), action);
+    }
+    mode_add!(vim, one(ch(ctrl, 'u')), UiAction::ScrollUp);
+    mode_add!(vim, one(ch(ctrl, 'd')), UiAction::ScrollDown);
+    mode_add!(
+        vim,
+        vec![Step::Chord(ch(none, 'g')), Step::Chord(ch(none, 'g'))],
+        UiAction::ScrollUp,
+    );
+    mode_add!(
+        vim,
+        one(named(none, Key::Escape)),
+        UiAction::SetInputMode(super::InputMode::Normal),
+    );
+    for (key, action) in [
+        ('p', UiAction::TogglePanel),
+        ('s', UiAction::ToggleSidebar),
+        ('f', UiAction::FocusSidebar),
+        ('w', UiAction::NewWorktree),
+        ('W', UiAction::NewProject),
+        ('T', UiAction::NewTerminal),
+        ('t', UiAction::NewTerminal),
+        ('x', UiAction::ClosePane),
+        ('X', UiAction::CloseWorktree),
+        ('q', UiAction::Quit),
+    ] {
+        let mods = if key.is_ascii_uppercase() {
+            shift
+        } else {
+            none
+        };
+        mode_add!(
+            vim,
+            vec![
+                Step::Chord(ch(none, ' ')),
+                Step::Chord(ch(mods, key.to_ascii_lowercase())),
+            ],
+            action,
+        );
+    }
+    mode_add!(
+        vim,
+        vec![Step::Chord(ch(none, ' ')), Step::Chord(ch(none, ' '))],
+        UiAction::OpenPalette,
+    );
+    mode_add!(
+        vim_insert,
+        one(named(none, Key::Escape)),
+        UiAction::SetInputMode(vim),
+    );
+    mode_add!(emacs, one(ch(alt, 'x')), UiAction::OpenPalette);
+    for (key, action) in [
+        ('c', UiAction::Quit),
+        ('k', UiAction::CloseWorktree),
+        ('b', UiAction::NextTab),
+        ('2', UiAction::SplitDown),
+        ('3', UiAction::SplitRight),
+        ('o', UiAction::FocusPane(Move::Right)),
+    ] {
+        let mods = if key == 'c' { ctrl } else { none };
+        mode_add!(
+            emacs,
+            vec![Step::Chord(ch(ctrl, 'x')), Step::Chord(ch(mods, key))],
+            action,
+        );
+    }
 
     // ---- reserved: terminals never send these ---------------------------
     for (key, action) in [
@@ -375,7 +502,13 @@ pub fn defaults() -> Vec<Binding> {
     // take the TUI's chord: Ctrl+/ stays the terminal's (readline undo).
     add(one(ch(ctrl | alt, 'f')), g, false, UiAction::SearchFiles);
     add(one(ch(ctrl | alt, 'l')), g, false, UiAction::LaunchMenu);
-    add(one(ch(ctrl | alt | shift, 't')), g, false, UiAction::ThemeBuilderOpen);
+    add(one(ch(ctrl | alt, 'r')), g, false, UiAction::ToggleRecorder);
+    add(
+        one(ch(ctrl | alt | shift, 't')),
+        g,
+        false,
+        UiAction::ThemeBuilderOpen,
+    );
     add(one(ch(Mods::SUPER, 'f')), g, false, UiAction::SearchPane);
     // Shift+Home/End are the program's (selection in readline and editors).
     add(one(named(cs(), Key::Home)), g, false, UiAction::ScrollTop);
@@ -536,7 +669,12 @@ pub fn defaults() -> Vec<Binding> {
     add(lead(ch(shift, 't')), g, false, UiAction::OpenMonitor);
     // The TUI's Alt+B is the GUI's sidebar toggle (a browser-safe alternate), so
     // the pipeline board takes Ctrl+Alt+B here.
-    add(one(ch(ctrl | alt, 'b')), g, false, UiAction::OpenPipelineBoard);
+    add(
+        one(ch(ctrl | alt, 'b')),
+        g,
+        false,
+        UiAction::OpenPipelineBoard,
+    );
 
     // ---- no program typing: observer pane --------------------------------
     add(
@@ -624,8 +762,18 @@ pub fn defaults() -> Vec<Binding> {
         UiAction::FocusPrevRegion,
     );
     // F6 moves between regions from anywhere a program is not typing.
-    add(one(named(none, Key::F(6))), g, true, UiAction::FocusNextRegion);
-    add(one(named(shift, Key::F(6))), g, true, UiAction::FocusPrevRegion);
+    add(
+        one(named(none, Key::F(6))),
+        g,
+        true,
+        UiAction::FocusNextRegion,
+    );
+    add(
+        one(named(shift, Key::F(6))),
+        g,
+        true,
+        UiAction::FocusPrevRegion,
+    );
 
     // ---- the pane search overlay (it owns the keyboard) --------------------
     let find = Ctxs::TEXT_INPUT;
@@ -693,6 +841,7 @@ pub fn defaults() -> Vec<Binding> {
     ] {
         add(one(c), pal, false, UiAction::PaletteNav(k));
     }
+    v.extend(mode_bindings);
     v.extend(super::sidebar_keys::defaults());
     v
 }
@@ -719,6 +868,23 @@ impl Keymap {
     /// Every binding, in table order.
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
+    }
+
+    /// Whether this chord currently resolves to `action` in the supplied
+    /// context. Mode handlers use this to honor rebinding and key lock.
+    pub fn has_binding(&self, action: &UiAction, key: Key, mods: Mods, q: Query) -> bool {
+        let press = Chord::press(key, mods);
+        [Some(press), press.super_as_ctrl()]
+            .into_iter()
+            .flatten()
+            .any(|chord| {
+                self.bindings.iter().any(|binding| {
+                    binding.is_single()
+                        && self.applies(binding, q, mods.contains(Mods::SUPER), false)
+                        && binding.action == *action
+                        && self.step_chord(binding.seq[0]) == chord
+                })
+            })
     }
 
     fn step_chord(&self, s: Step) -> Chord {
@@ -752,11 +918,12 @@ impl Keymap {
         q: Query,
         super_in_input: bool,
         continuing: bool,
+        mode: super::InputMode,
     ) -> Option<Found<'_>> {
         let live = || {
-            self.bindings
-                .iter()
-                .filter(|b| self.applies(b, q, super_in_input, continuing))
+            self.bindings.iter().filter(|b| {
+                self.applies(b, q, super_in_input, continuing) && b.mode.is_none_or(|m| m == mode)
+            })
         };
         let same = |b: &Binding| {
             b.seq.len() == prefix.len()
@@ -765,7 +932,15 @@ impl Keymap {
                     .zip(prefix)
                     .all(|(s, c)| self.step_chord(*s) == *c)
         };
-        if let Some(b) = live().find(|b| same(b)) {
+        if let Some(b) = live()
+            .filter(|b| same(b))
+            .max_by_key(|b| match (b.source, b.mode) {
+                (Source::User, Some(_)) => 4,
+                (Source::User, None) => 3,
+                (Source::Default, Some(_)) => 2,
+                (Source::Default, None) => 1,
+            })
+        {
             return Some(Found::Done(&b.action));
         }
         let longer = |b: &Binding| {
@@ -781,6 +956,19 @@ impl Keymap {
     /// Feed one key press. `st` tracks a sequence in progress; `now` stamps
     /// its timeout.
     pub fn feed(&self, st: &mut SeqState, key: Key, mods: Mods, q: Query, now: Instant) -> Feed {
+        self.feed_in_mode(st, key, mods, q, super::InputMode::Normal, now)
+    }
+
+    /// Feed one key using bindings active in `mode`.
+    pub fn feed_in_mode(
+        &self,
+        st: &mut SeqState,
+        key: Key,
+        mods: Mods,
+        q: Query,
+        mode: super::InputMode,
+        now: Instant,
+    ) -> Feed {
         let press = Chord::press(key, mods);
         let super_in = mods.contains(Mods::SUPER);
         let continuing = st.is_pending();
@@ -788,7 +976,7 @@ impl Keymap {
         for variant in [Some(press), press.super_as_ctrl()].into_iter().flatten() {
             let mut prefix = st.pending.clone();
             prefix.push(variant);
-            match self.lookup(&prefix, q, super_in, continuing) {
+            match self.lookup(&prefix, q, super_in, continuing, mode) {
                 Some(Found::Done(a)) => {
                     st.clear();
                     return Feed::Action(a.clone());
@@ -802,8 +990,35 @@ impl Keymap {
             }
         }
         if continuing {
+            // A pending continuation has first refusal. If it does not match,
+            // retry the key as a fresh binding so a mode selector can still
+            // switch modes while an unrelated prefix is pending.
+            let mut fresh = SeqState::default();
+            match self.feed_in_mode(&mut fresh, key, mods, q, mode, now) {
+                Feed::Action(action) => {
+                    st.clear();
+                    return Feed::Action(action);
+                }
+                Feed::Pending => {
+                    *st = fresh;
+                    return Feed::Pending;
+                }
+                Feed::Pass | Feed::Aborted => {}
+            }
+            let mode_prefix = self.bindings.iter().any(|b| {
+                b.mode == Some(mode)
+                    && b.seq.len() > st.pending.len()
+                    && b.seq
+                        .iter()
+                        .zip(&st.pending)
+                        .all(|(s, c)| self.step_chord(*s) == *c)
+            });
             st.clear();
-            Feed::Aborted
+            if mode_prefix && key != Key::Escape {
+                Feed::Pass
+            } else {
+                Feed::Aborted
+            }
         } else {
             Feed::Pass
         }
@@ -812,6 +1027,16 @@ impl Keymap {
     /// The keys that would continue the pending sequence, with the action
     /// each leads to (one entry per next key) — what a which-key popup shows.
     pub fn continuations(&self, st: &SeqState, q: Query) -> Vec<(String, UiAction)> {
+        self.continuations_in_mode(st, q, super::InputMode::Normal)
+    }
+
+    /// The continuations for a sequence in the selected input mode.
+    pub fn continuations_in_mode(
+        &self,
+        st: &SeqState,
+        q: Query,
+        mode: super::InputMode,
+    ) -> Vec<(String, UiAction)> {
         let mut out: Vec<(String, UiAction)> = Vec::new();
         if !st.is_pending() {
             return out;
@@ -819,7 +1044,7 @@ impl Keymap {
         for b in self
             .bindings
             .iter()
-            .filter(|b| self.applies(b, q, false, true))
+            .filter(|b| self.applies(b, q, false, true) && b.mode.is_none_or(|m| m == mode))
         {
             let n = st.pending.len();
             if b.seq.len() > n
@@ -828,20 +1053,29 @@ impl Keymap {
                     .zip(&st.pending)
                     .all(|(s, c)| self.step_chord(*s) == *c)
             {
-                let next = self.step_chord(b.seq[n]).label();
+                let chord = self.step_chord(b.seq[n]);
+                let next = chord.label();
                 if !out.iter().any(|(k, _)| *k == next) {
-                    out.push((next, b.action.clone()));
+                    let mut prefix = st.pending.clone();
+                    prefix.push(chord);
+                    let action = match self.lookup(&prefix, q, false, true, mode) {
+                        Some(Found::Done(action)) => action.clone(),
+                        _ => b.action.clone(),
+                    };
+                    out.push((next, action));
                 }
             }
         }
         out
     }
 
-    /// Triggers for `action`, labelled, in table order.
+    /// Triggers for `action`, labelled, in table order. Mode-scoped bindings
+    /// (Vim, Emacs) are not listed: a hint names a chord that works in the
+    /// ordinary keymap.
     pub fn labels_for(&self, action: &UiAction) -> Vec<String> {
         self.bindings
             .iter()
-            .filter(|b| &b.action == action)
+            .filter(|b| b.mode.is_none() && &b.action == action)
             .map(|b| b.label(&self.leader))
             .collect()
     }
@@ -884,9 +1118,11 @@ impl Keymap {
                     continue;
                 }
             };
-            self.bindings
-                .retain(|b| !(b.action == action && b.source == Source::Default));
-            let when = if starts_bare_printable(&seq) {
+            self.bindings.retain(|b| b.action != action);
+            let is_mode_selector = matches!(action, UiAction::SetInputMode(_));
+            let when = if is_mode_selector {
+                Ctxs::GLOBAL
+            } else if starts_bare_printable(&seq) {
                 Ctxs::UI
             } else {
                 Ctxs::GLOBAL
@@ -904,12 +1140,111 @@ impl Keymap {
             self.bindings.push(Binding {
                 seq,
                 when,
+                mode: None,
                 yields: false,
                 action,
                 source: Source::User,
             });
         }
         report
+    }
+
+    /// Apply overrides scoped to one input mode. Existing all-mode defaults
+    /// are retained in the other three modes, matching the shared TUI config.
+    pub fn apply_mode_overrides(
+        &mut self,
+        mode: super::InputMode,
+        pairs: &[(&str, &str)],
+    ) -> OverrideReport {
+        let mut report = OverrideReport::default();
+        for (id, spec) in pairs {
+            let Some(action) = UiAction::from_id(id) else {
+                report
+                    .errors
+                    .push(OverrideError::UnknownAction((*id).to_string()));
+                continue;
+            };
+            let spec = spec.trim();
+            let seq = if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                match parse(spec) {
+                    Ok(seq) => Some(seq),
+                    Err(reason) => {
+                        report.errors.push(OverrideError::BadChord {
+                            id: (*id).to_string(),
+                            reason,
+                        });
+                        continue;
+                    }
+                }
+            };
+            let modes = [
+                super::InputMode::Normal,
+                super::InputMode::VimNormal,
+                super::InputMode::VimInsert,
+                super::InputMode::Emacs,
+            ];
+            let mut kept = Vec::new();
+            for binding in std::mem::take(&mut self.bindings) {
+                if binding.action != action {
+                    kept.push(binding);
+                    continue;
+                }
+                match binding.mode {
+                    Some(m) if m != mode => kept.push(binding),
+                    Some(_) => {}
+                    None => {
+                        for m in modes.into_iter().filter(|m| *m != mode) {
+                            let mut copy = binding.clone();
+                            copy.mode = Some(m);
+                            kept.push(copy);
+                        }
+                    }
+                }
+            }
+            self.bindings = kept;
+            if let Some(seq) = seq {
+                let when = Ctxs::PANES;
+                self.bindings.push(Binding {
+                    seq,
+                    when,
+                    mode: Some(mode),
+                    yields: false,
+                    action,
+                    source: Source::User,
+                });
+            }
+        }
+        report
+    }
+
+    /// Apply a higher-precedence config layer over existing user overrides.
+    /// It replaces both an earlier binding for the same action and any user
+    /// binding that claims the incoming chord. Standalone `apply_overrides`
+    /// keeps its normal replacement behavior.
+    pub fn apply_preferred_overrides(&mut self, pairs: &[(&str, &str)]) -> OverrideReport {
+        for (id, spec) in pairs {
+            let Some(action) = UiAction::from_id(id) else {
+                continue;
+            };
+            let spec = spec.trim();
+            let Ok(seq) = parse(spec) else {
+                continue;
+            };
+            let when = if matches!(action, UiAction::SetInputMode(_)) || !starts_bare_printable(&seq)
+            {
+                Ctxs::GLOBAL
+            } else {
+                Ctxs::UI
+            };
+            self.bindings.retain(|binding| {
+                !(binding.source == Source::User
+                    && (binding.action == action
+                        || (binding.seq == seq && binding.when.overlaps(when))))
+            });
+        }
+        self.apply_overrides(pairs)
     }
 }
 
@@ -944,6 +1279,9 @@ pub fn conflicts(bindings: &[Binding], leader: &Chord) -> Vec<Conflict> {
         let ea = expand(a);
         for b in &bindings[i + 1..] {
             if !a.when.overlaps(b.when) {
+                continue;
+            }
+            if a.mode != b.mode && (a.mode.is_some() || b.mode.is_some()) {
                 continue;
             }
             let eb = expand(b);

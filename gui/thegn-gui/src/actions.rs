@@ -87,9 +87,27 @@ pub enum PaletteKey {
     Backspace,
 }
 
+/// Keyboard layer used by the native client. The names and transitions match
+/// the TUI's `mode-*` actions so the same keybind identifiers work in either
+/// frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InputMode {
+    /// Standard terminal-friendly bindings.
+    #[default]
+    Normal,
+    /// Vim navigation layer.
+    VimNormal,
+    /// Vim text-entry layer.
+    VimInsert,
+    /// Emacs command sequences alongside readline keys.
+    Emacs,
+}
+
 /// One user action.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
+    /// Change the keyboard layer.
+    SetInputMode(InputMode),
     /// Open the command palette.
     OpenPalette,
     /// Close it.
@@ -104,6 +122,18 @@ pub enum UiAction {
     SplitDown,
     /// Close the focused pane (detach, not kill).
     ClosePane,
+    /// Move the focused pane into this client's pin strip.
+    PinFocused,
+    /// Move the selected pin into the active tab and focus it.
+    PromotePin,
+    /// Remove the selected pane from the pin strip.
+    Unpin,
+    /// Show or hide this client's pin strip.
+    ToggleStrip,
+    /// Give the pin strip more height.
+    GrowStrip,
+    /// Give the center panes more height.
+    ShrinkStrip,
     /// Show/hide the sidebar.
     ToggleSidebar,
     /// Show/hide the right panel.
@@ -154,6 +184,12 @@ pub enum UiAction {
     Refresh,
     /// Force a full repaint of the current GUI window.
     Redraw,
+    /// Report that switching service profiles needs a separate native client.
+    SwitchProfile,
+    /// Open a separately initialized native client for this service profile.
+    SwitchProfileTo(String),
+    /// Report that the TUI's local corner-video surface has no GUI equivalent.
+    ToggleCorner,
     /// Switch theme preset.
     SetTheme(String),
     /// Quit.
@@ -173,6 +209,8 @@ pub enum UiAction {
     /// Show or hide the frame-time / upload / draw-call readout in the
     /// status bar.
     TogglePerfHud,
+    /// Record the composed native GUI view to an asciicast file.
+    ToggleRecorder,
     /// Toggle the key lock: every key but the lock chord goes to the focused
     /// interactive pane's program.
     ToggleKeyLock,
@@ -208,10 +246,14 @@ pub enum UiAction {
     SidebarWider,
     /// Next theme preset.
     CycleTheme,
-    /// Report whether another bundled monospace face is available.
+    /// Open the terminal monospace font picker.
     SwitchFont,
+    /// Use this monospaced font family.
+    SelectFont(String),
     /// Open the theme builder.
     ThemeBuilderOpen,
+    /// Open the guided setup wizard.
+    SetupWizard,
     /// Observer pane / empty center: move focus back to the sidebar.
     BackToSidebar,
     /// A sidebar navigation key.
@@ -346,14 +388,42 @@ pub enum UiAction {
     GitPull,
     /// Push the active worktree's current branch.
     GitPush,
+    /// Open a reviewed confirmation for the active worktree's changes.
+    Rollback,
     /// Take every staged change out of the index.
     GitUnstageAll,
+    /// Toggle play/pause on the seat-local media player.
+    MediaPlayPause,
+    /// Skip the seat-local media player to the next track.
+    MediaNext,
+    /// Return to the previous track on the seat-local media player.
+    MediaPrevious,
+    /// Toggle shuffle on the seat-local media player.
+    MediaShuffleToggle,
+    /// Cycle repeat mode on the seat-local media player.
+    MediaLoopCycle,
+    /// Increase seat-local media volume.
+    MediaVolumeUp,
+    /// Decrease seat-local media volume.
+    MediaVolumeDown,
+    /// Seek forward in the current seat-local track.
+    MediaSeekForward,
+    /// Seek backward in the current seat-local track.
+    MediaSeekBack,
+    /// Open the seat-local now-playing surface.
+    MediaOpenPanel,
 }
 
 impl UiAction {
     /// The palette label.
     pub fn label(&self) -> String {
         match self {
+            Self::SetInputMode(mode) => match mode {
+                InputMode::Normal => "Switch to Normal mode".into(),
+                InputMode::VimNormal => "Switch to Vim-normal mode".into(),
+                InputMode::VimInsert => "Switch to Vim-insert mode".into(),
+                InputMode::Emacs => "Switch to Emacs mode".into(),
+            },
             Self::OpenPalette => "Command palette".into(),
             Self::ClosePalette => "Close palette".into(),
             Self::NewSession => "New shell session".into(),
@@ -363,6 +433,12 @@ impl UiAction {
             Self::SplitRight => "Split right".into(),
             Self::SplitDown => "Split down".into(),
             Self::ClosePane => "Close pane (detach)".into(),
+            Self::PinFocused => "Pin focused pane".into(),
+            Self::PromotePin => "Promote selected pin into active tab".into(),
+            Self::Unpin => "Unpin selected pane".into(),
+            Self::ToggleStrip => "Show or hide pin strip".into(),
+            Self::GrowStrip => "Grow pin strip".into(),
+            Self::ShrinkStrip => "Shrink pin strip".into(),
             Self::ToggleSidebar => "Toggle sidebar".into(),
             Self::TogglePanel => "Toggle right panel".into(),
             Self::FocusPanel => "Focus right panel".into(),
@@ -390,6 +466,9 @@ impl UiAction {
                 .replace("focus pane", "Focus pane"),
             Self::Refresh => "Refresh sessions".into(),
             Self::Redraw => "Redraw screen".into(),
+            Self::SwitchProfile => "Switch profile".into(),
+            Self::SwitchProfileTo(name) => format!("Open profile: {name}"),
+            Self::ToggleCorner => "Toggle corner overlay (video)".into(),
             Self::SetTheme(t) => format!("Theme: {t}"),
             Self::Quit => "Quit".into(),
             Self::Detach => "Detach — quit, keep panes running".into(),
@@ -400,6 +479,7 @@ impl UiAction {
             Self::ToggleFit => "Fit observer grid to pane".into(),
             Self::ToggleKeyLock => "Toggle key lock (keys go to the program)".into(),
             Self::TogglePerfHud => "Toggle performance readout".into(),
+            Self::ToggleRecorder => "Toggle GUI recorder".into(),
             Self::ScrollUp => "Scroll back one page".into(),
             Self::ScrollDown => "Scroll forward one page".into(),
             Self::ScrollTop => "Scroll to the oldest line".into(),
@@ -417,7 +497,9 @@ impl UiAction {
             Self::SidebarWider => "Widen sidebar".into(),
             Self::CycleTheme => "Next theme".into(),
             Self::SwitchFont => "Switch font".into(),
+            Self::SelectFont(name) => format!("Use font: {name}"),
             Self::ThemeBuilderOpen => "Theme builder — make and save a theme".into(),
+            Self::SetupWizard => "Setup wizard".into(),
             Self::BackToSidebar => "Back to sidebar".into(),
             Self::Sidebar(k) => match k {
                 SidebarKey::Down => "Sidebar: next row",
@@ -498,6 +580,12 @@ impl UiAction {
             Self::MoveItemDown => "Move worktree down".into(),
             Self::RenameItem => "Rename worktree, folder or project…".into(),
             Self::TogglePin => "Pin or unpin worktree".into(),
+            Self::PinFocused => "Pin focused pane".into(),
+            Self::PromotePin => "Promote selected pin into active tab".into(),
+            Self::Unpin => "Unpin selected pane".into(),
+            Self::ToggleStrip => "Show or hide pin strip".into(),
+            Self::GrowStrip => "Grow pin strip".into(),
+            Self::ShrinkStrip => "Shrink pin strip".into(),
             Self::SidebarFilter => "Filter the sidebar".into(),
             Self::SidebarMenu => "Sidebar: row menu".into(),
             Self::CopyWorktreePath => "Copy worktree path".into(),
@@ -514,7 +602,18 @@ impl UiAction {
             Self::GitFetch => "Fetch git remotes".into(),
             Self::GitPull => "Pull current branch".into(),
             Self::GitPush => "Push current branch".into(),
+            Self::Rollback => "Rollback / discard changes…".into(),
             Self::GitUnstageAll => "Unstage all changes".into(),
+            Self::MediaPlayPause => "Media: Play/Pause".into(),
+            Self::MediaNext => "Media: Next track".into(),
+            Self::MediaPrevious => "Media: Previous track".into(),
+            Self::MediaShuffleToggle => "Media: Toggle shuffle".into(),
+            Self::MediaLoopCycle => "Media: Cycle repeat".into(),
+            Self::MediaVolumeUp => "Media: Volume up".into(),
+            Self::MediaVolumeDown => "Media: Volume down".into(),
+            Self::MediaSeekForward => "Media: Skip forward".into(),
+            Self::MediaSeekBack => "Media: Skip back".into(),
+            Self::MediaOpenPanel => "Media: Now Playing".into(),
             Self::PaletteNav(k) => match k {
                 PaletteKey::Run => "Palette: run entry",
                 PaletteKey::Up => "Palette: previous entry",
@@ -550,6 +649,11 @@ impl UiAction {
 
     /// The action for a stable id (TUI or GUI-only).
     pub fn from_id(id: &str) -> Option<Self> {
+        // `setup-wizard` is canonical. Keep the GUI id accepted for configs
+        // written by earlier versions.
+        if matches!(id, "setup-wizard" | "gui-setup-wizard") {
+            return Some(Self::SetupWizard);
+        }
         if let Some(n) = id
             .strip_prefix("gui-switch-tab-")
             .and_then(|n| n.parse::<usize>().ok())
@@ -577,12 +681,22 @@ fn dir_word(m: Move) -> &'static str {
 pub fn id_table() -> Vec<(&'static str, UiAction)> {
     use UiAction as A;
     vec![
+        ("mode-normal", A::SetInputMode(InputMode::Normal)),
+        ("mode-vim-normal", A::SetInputMode(InputMode::VimNormal)),
+        ("mode-vim-insert", A::SetInputMode(InputMode::VimInsert)),
+        ("mode-emacs", A::SetInputMode(InputMode::Emacs)),
         ("palette", A::OpenPalette),
         ("gui-palette-close", A::ClosePalette),
         ("new-tab", A::NewSession),
         ("split-right", A::SplitRight),
         ("split-down", A::SplitDown),
         ("close-pane", A::ClosePane),
+        ("promote-pin", A::PinFocused),
+        ("gui-promote-pin-to-center", A::PromotePin),
+        ("unpin", A::Unpin),
+        ("toggle-strip", A::ToggleStrip),
+        ("grow-strip", A::GrowStrip),
+        ("shrink-strip", A::ShrinkStrip),
         ("toggle-sidebar", A::ToggleSidebar),
         ("toggle-panel", A::TogglePanel),
         ("focus-panel", A::FocusPanel),
@@ -608,6 +722,8 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("focus-down", A::FocusPane(Move::Down)),
         ("gui-refresh", A::Refresh),
         ("redraw", A::Redraw),
+        ("switch-profile", A::SwitchProfile),
+        ("toggle-corner", A::ToggleCorner),
         ("quit", A::Quit),
         ("detach", A::Detach),
         ("gui-zoom-in", A::ZoomIn),
@@ -617,6 +733,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("gui-toggle-fit", A::ToggleFit),
         ("toggle-key-lock", A::ToggleKeyLock),
         ("gui-perf-hud", A::TogglePerfHud),
+        ("toggle-recorder", A::ToggleRecorder),
         ("scroll-up", A::ScrollUp),
         ("scroll-down", A::ScrollDown),
         ("gui-scroll-top", A::ScrollTop),
@@ -635,6 +752,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("cycle-theme", A::CycleTheme),
         ("switch-font", A::SwitchFont),
         ("theme-builder-open", A::ThemeBuilderOpen),
+        ("setup-wizard", A::SetupWizard),
         ("gui-back-to-sidebar", A::BackToSidebar),
         ("gui-sidebar-down", A::Sidebar(SidebarKey::Down)),
         ("gui-sidebar-up", A::Sidebar(SidebarKey::Up)),
@@ -733,6 +851,17 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("git-fetch", A::GitFetch),
         ("git-pull", A::GitPull),
         ("git-push", A::GitPush),
+        ("media-play-pause", A::MediaPlayPause),
+        ("media-next", A::MediaNext),
+        ("media-previous", A::MediaPrevious),
+        ("media-shuffle-toggle", A::MediaShuffleToggle),
+        ("media-loop-cycle", A::MediaLoopCycle),
+        ("media-volume-up", A::MediaVolumeUp),
+        ("media-volume-down", A::MediaVolumeDown),
+        ("media-seek-forward", A::MediaSeekForward),
+        ("media-seek-back", A::MediaSeekBack),
+        ("media-open-panel", A::MediaOpenPanel),
+        ("rollback", A::Rollback),
     ]
 }
 
@@ -757,7 +886,8 @@ fn hint_bindings<'a>(km: &'a Keymap, action: &UiAction, in_browser: bool) -> Vec
     let mut v: Vec<&Binding> = km
         .bindings()
         .iter()
-        .filter(|b| &b.action == action)
+        // A hint names a chord of the ordinary keymap, not a Vim or Emacs one.
+        .filter(|b| b.mode.is_none() && &b.action == action)
         .collect();
     if in_browser {
         v.sort_by_key(|b| !browser_safe(b));
@@ -867,6 +997,13 @@ mod tests {
         assert_eq!(UiAction::from_id("gui-switch-tab-10"), None);
         assert_eq!(UiAction::AttachSession("x".into()).id(), None);
         assert_eq!(UiAction::from_id("nope"), None);
+        assert_eq!(UiAction::from_id("promote-pin"), Some(UiAction::PinFocused));
+        assert_eq!(UiAction::PinFocused.tui_id(), Some("promote-pin"));
+        assert_eq!(
+            UiAction::from_id("gui-promote-pin-to-center"),
+            Some(UiAction::PromotePin)
+        );
+        assert_eq!(UiAction::PromotePin.tui_id(), None);
     }
 
     #[test]
@@ -874,13 +1011,26 @@ mod tests {
         assert_eq!(UiAction::OpenPalette.tui_id(), Some("palette"));
         assert_eq!(UiAction::ToggleKeyLock.tui_id(), Some("toggle-key-lock"));
         assert_eq!(UiAction::Refresh.tui_id(), None);
+        assert_eq!(
+            UiAction::from_id("setup-wizard"),
+            Some(UiAction::SetupWizard)
+        );
+        assert_eq!(UiAction::SetupWizard.id().as_deref(), Some("setup-wizard"));
+        assert_eq!(
+            UiAction::from_id("gui-setup-wizard"),
+            Some(UiAction::SetupWizard),
+            "the legacy GUI id remains a read alias"
+        );
     }
 
     /// The TUI's `search-global` is cross-pane SCROLLBACK search; the GUI's
     /// surface searches files, so it must not wear that id or label.
     #[test]
     fn file_search_is_a_gui_action_that_does_not_claim_the_tuis_search_global() {
-        assert_eq!(UiAction::SearchFiles.id().as_deref(), Some("gui-search-files"));
+        assert_eq!(
+            UiAction::SearchFiles.id().as_deref(),
+            Some("gui-search-files")
+        );
         assert_eq!(UiAction::SearchFiles.tui_id(), None);
         assert_eq!(UiAction::SearchFiles.label(), "Search files in worktree…");
         assert!(UiAction::from_id("search-global").is_none());

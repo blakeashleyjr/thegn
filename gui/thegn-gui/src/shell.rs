@@ -23,6 +23,8 @@ use thegn_ui_core::{PaneId, Waker};
 use winit::application::ApplicationHandler;
 use winit::event::{MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+#[cfg(target_arch = "wasm32")]
+use winit::platform::web::WindowExtWebSys;
 use winit::window::{Window, WindowId};
 
 use crate::app::input::ImeTarget;
@@ -41,7 +43,7 @@ mod outbound;
 mod window;
 
 use clipboard::{Begin, ClipboardGate};
-pub use config::ClientConfig;
+pub use config::{ClientConfig, ConfigSetting};
 #[cfg(not(target_arch = "wasm32"))]
 pub use window::WindowGeometryStore;
 pub use window::{APP_ID, WindowGeometry};
@@ -106,6 +108,16 @@ pub struct Options {
     pub allow_software: bool,
     /// This seat's settings (keyboard policy, keymap overrides, OSC 52).
     pub config: ClientConfig,
+    /// Settings supplied only for this launch. Unchanged values stay
+    /// transient when another preference is saved.
+    pub launch_overrides: ClientConfig,
+    /// Native profile picker model assembled before the app starts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub profile_picker: (String, Vec<crate::actions::UiAction>),
+    /// Environment captured before profile rerooting, used to launch another
+    /// profile from the same clean baseline regardless of the active profile.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub profile_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// The window geometry to restore (from wherever the client keeps its
     /// preferences); `None` opens at the default size.
     pub window: Option<WindowGeometry>,
@@ -127,6 +139,9 @@ pub struct Options {
     /// place; created if missing). `None`: settings are not saved.
     #[cfg(not(target_arch = "wasm32"))]
     pub config_file: Option<std::path::PathBuf>,
+    /// Native first-run profile detected by the launcher.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub setup_first_run: bool,
 }
 
 /// The loop's user events.
@@ -136,6 +151,13 @@ pub enum UserEvent {
     Wake,
     /// Browser: asynchronous GPU setup finished.
     GfxReady,
+    /// Browser DOM composition events from the hidden mobile/IME input.
+    #[cfg(target_arch = "wasm32")]
+    ImePreedit { session: u64, text: String },
+    #[cfg(target_arch = "wasm32")]
+    ImeCommit { session: u64, text: String },
+    #[cfg(target_arch = "wasm32")]
+    ImeCancel { session: u64 },
     /// A clipboard read finished (browser, or the `thegn-gui-clip` worker);
     /// `id` names the request, so a late answer to an abandoned one is dropped.
     Paste {
@@ -146,6 +168,11 @@ pub enum UserEvent {
     },
     /// A one-line message from a worker (a failed copy).
     Notice(String),
+    /// A profile child exited during early startup, reported to its launcher.
+    #[cfg(not(target_arch = "wasm32"))]
+    ProfileStartupFailed(String),
+    /// Desktop: current seat-local player snapshot, or its availability error.
+    MediaSnapshot(Result<Option<thegn_media::MediaSnapshot>, String>),
     /// The help pages the browser fetched, or why it could not.
     HelpPages(Result<Vec<String>, String>),
     /// Browser accessibility activation for a stable model node.
@@ -201,6 +228,10 @@ struct Gfx {
     scene: Scene,
     view: View,
     recorder: FrameRecorder,
+    #[cfg(not(target_arch = "wasm32"))]
+    cast_recorder: Option<crate::recorder::Recorder>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recording_notice: Option<String>,
     frame_start: Option<Instant>,
     /// The adapter's backend, for the status bar.
     backend: String,
@@ -244,11 +275,24 @@ fn finish_gfx_inner(
         gpu,
         surface,
         renderer,
-        text: CosmicText::new(),
+        text: {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                CosmicText::with_system_fonts()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                CosmicText::new()
+            }
+        },
         atlas,
         scene: Scene::new(),
         view: View::new(scale, theme),
         recorder: FrameRecorder::new(true),
+        #[cfg(not(target_arch = "wasm32"))]
+        cast_recorder: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        recording_notice: None,
         frame_start: None,
         backend: String::new(),
         cold_frames: 0,
@@ -348,6 +392,24 @@ impl Painter for FramePainter<'_> {
         g.gpu.queue.submit([enc.finish()]);
         g.window.pre_present_notify();
         g.gpu.queue.present(frame.texture);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cast_error = g
+                .cast_recorder
+                .as_mut()
+                .and_then(|cast| cast.write_frame(self.app, &g.view, &g.scene).err());
+            if let Some(error) = cast_error {
+                let failed = g.cast_recorder.take().expect("recording was active");
+                g.view.set_recording_capture(false);
+                let path = failed.path().display().to_string();
+                let cleanup = failed
+                    .abort()
+                    .err()
+                    .map(|(_, e)| format!("; partial cast remains at {path}: {e}"))
+                    .unwrap_or_else(|| "; partial cast removed".to_string());
+                g.recording_notice = Some(format!("GUI recording failed: {error}{cleanup}"));
+            }
+        }
         let work = FrameWork {
             cpu: start.elapsed(),
             upload_bytes: prep.total_bytes(),
@@ -387,6 +449,12 @@ pub struct Shell {
     inbox: Option<std::sync::mpsc::Receiver<NetEvent>>,
     #[cfg(not(target_arch = "wasm32"))]
     net_thread: Option<crate::net_native::NetThread>,
+    /// Persist the automatic first-run marker after its walkthrough frame is shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    setup_marker_pending: bool,
+    /// Seat-local media controls are serialized through one bounded worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    media_tx: std::sync::mpsc::SyncSender<(crate::app::MediaCommand, std::time::Instant)>,
     #[cfg(target_arch = "wasm32")]
     pending_gfx: std::rc::Rc<std::cell::RefCell<Option<Result<Gfx, String>>>>,
     /// Browser: where the pairing confirmation's answer goes (`web_live`
@@ -439,6 +507,9 @@ pub struct Shell {
     /// without recreating the network client.
     net_started: bool,
     was_suspended: bool,
+    /// Browser input for DOM IME events and mobile soft keyboards.
+    #[cfg(target_arch = "wasm32")]
+    web_ime: Option<crate::web_ime::HiddenInput>,
     #[cfg(target_arch = "wasm32")]
     a11y: Option<crate::a11y::web::WebA11y>,
     #[cfg(target_arch = "wasm32")]
@@ -469,6 +540,16 @@ struct ImeState {
 
 /// Facts refresh at most this often, and only on frames that happen anyway.
 const FACTS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// First-run eligibility is consumed only by a successfully presented frame.
+fn take_setup_marker_after_present(pending: &mut bool, before: u64, after: u64) -> bool {
+    if *pending && after > before {
+        *pending = false;
+        true
+    } else {
+        false
+    }
+}
 
 impl Shell {
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -517,9 +598,11 @@ impl Shell {
         event_loop: &ActiveEventLoop,
     ) {
         use crate::platform_touch::Gesture;
-        let (x, y, button) = match gesture {
-            Gesture::Tap { x, y } => (x, y, Some(crate::app::PointerButton::Left)),
-            Gesture::ContextMenu { x, y } => (x, y, Some(crate::app::PointerButton::Right)),
+        let (x, y, button, activate_ime) = match gesture {
+            Gesture::Tap { x, y } => (x, y, Some(crate::app::PointerButton::Left), true),
+            Gesture::ContextMenu { x, y } => {
+                (x, y, Some(crate::app::PointerButton::Right), false)
+            }
             Gesture::Scroll { dx, dy } => {
                 self.update(
                     UiEvent::Wheel {
@@ -558,6 +641,10 @@ impl Shell {
                 event_loop,
             );
         }
+        #[cfg(target_arch = "wasm32")]
+        if activate_ime && let Some(input) = &self.web_ime {
+            input.activate_after_touch_tap();
+        }
     }
 
     fn new(opts: Options, proxy: EventLoopProxy<UserEvent>) -> Self {
@@ -567,6 +654,8 @@ impl Shell {
             .and_then(|name| Theme::resolve(name, &opts.config.themes))
             .unwrap_or_default();
         let mut app = App::new(theme, opts.demo);
+        #[cfg(not(target_arch = "wasm32"))]
+        app.set_profile_actions(opts.profile_picker.0.clone(), opts.profile_picker.1.clone());
         #[cfg(target_arch = "wasm32")]
         let restore_doc = if opts.demo {
             None
@@ -602,6 +691,15 @@ impl Shell {
         app.perf_hud = opts.log_stats;
         let mut keys = keys::ChordGate::default();
         let problems = opts.config.apply(&mut app, &mut keys);
+        let first_run = {
+            #[cfg(not(target_arch = "wasm32"))]
+            { opts.setup_first_run }
+            #[cfg(target_arch = "wasm32")]
+            { false }
+        };
+        // Both clients restore the durable checkpoint before the first App
+        // event. Only the native launcher has automatic first-run opening.
+        app.start_setup(first_run);
         // The command line and the environment outrank the settings file.
         if let Some(t) = opts
             .theme
@@ -632,10 +730,14 @@ impl Shell {
         if opts.tui {
             app.request_tui_on_start();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let persist_first_setup = opts.setup_first_run && app.prefs().setup_started;
         let waker = Arc::new(ProxyWaker {
             proxy: proxy.clone(),
             pending: AtomicBool::new(false),
         });
+        #[cfg(target_arch = "wasm32")]
+        let web_ime = crate::web_ime::HiddenInput::new(proxy.clone()).ok();
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let clip_thread = match clipboard::ClipThread::spawn(proxy.clone()) {
             Ok(t) => Some(t),
@@ -644,7 +746,9 @@ impl Shell {
                 None
             }
         };
-        Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let media_tx = spawn_media_worker(proxy.clone());
+        let shell = Self {
             core: LoopCore::new(FramePacer::new(opts.latency)),
             opts,
             proxy,
@@ -655,6 +759,10 @@ impl Shell {
             inbox: None,
             #[cfg(not(target_arch = "wasm32"))]
             net_thread: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            setup_marker_pending: persist_first_setup,
+            #[cfg(not(target_arch = "wasm32"))]
+            media_tx,
             #[cfg(target_arch = "wasm32")]
             pending_gfx: Default::default(),
             #[cfg(target_arch = "wasm32")]
@@ -688,6 +796,8 @@ impl Shell {
             net_started: false,
             was_suspended: false,
             #[cfg(target_arch = "wasm32")]
+            web_ime,
+            #[cfg(target_arch = "wasm32")]
             a11y: web_sys::window()
                 .and_then(|window| window.document())
                 .and_then(|document| match crate::a11y::web::WebA11y::new(document) {
@@ -712,7 +822,8 @@ impl Shell {
                 )
             ))]
             a11y_dirty: true,
-        }
+        };
+        shell
     }
 
     fn window_attributes(&self, _event_loop: &ActiveEventLoop) -> winit::window::WindowAttributes {
@@ -845,6 +956,17 @@ impl Shell {
         // and input; winit 0.30 does not forward Android content-rect changes.
         #[cfg(not(target_arch = "wasm32"))]
         self.core.pacer.set_visibility(Visibility::Focused);
+        if let Some(family) = self.opts.config.font_family.as_deref() {
+            if !gfx.text.set_monospace_family(family) {
+                log::warn!("configured monospace font is unavailable: {family}");
+            }
+        }
+        let font_families = gfx.text.monospace_families();
+        let selected_font = gfx.text.monospace_family().to_string();
+        self.update_no_loop(UiEvent::FontFamilies {
+            families: font_families,
+            selected: selected_font,
+        });
         // A saved font size takes effect before the first cell is measured.
         gfx.view.set_font_px(&mut gfx.text, self.app.mono_px);
         let cell = gfx.view.cell_size(&mut gfx.text);
@@ -948,12 +1070,38 @@ impl Shell {
     /// place so its comments and `[keybinds]` survive. A failure is logged and
     /// shown, never fatal (the setting is in force for this run).
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_config(&mut self, cfg: &ClientConfig) {
+    fn save_config(&mut self, cfg: &ClientConfig, edited: Option<ConfigSetting>) {
         let Some(path) = self.opts.config_file.clone() else {
             return;
         };
-        let src = files::read_or_empty(&path);
-        let out = cfg.patch_toml(&src);
+        let src = match files::read_or_empty_if_missing(&path) {
+            Ok(src) => src,
+            Err(e) => {
+                log::warn!(
+                    "could not read settings at {} before saving: {e}",
+                    path.display()
+                );
+                self.app.notify(
+                    crate::surfaces::toast::Level::Warn,
+                    &format!("settings not saved: could not read {}: {e}", path.display()),
+                );
+                return;
+            }
+        };
+        let mut preserve = Vec::new();
+        if self.opts.launch_overrides.option_as_meta && edited != Some(ConfigSetting::OptionAsMeta) {
+            preserve.push("option_as_meta");
+        }
+        if self.opts.launch_overrides.app_first && edited != Some(ConfigSetting::AppFirst) {
+            preserve.push("app_first");
+        }
+        if self.opts.launch_overrides.osc52_write && edited != Some(ConfigSetting::Osc52Write) {
+            preserve.push("osc52_write");
+        }
+        if self.opts.launch_overrides.reduced_motion && edited != Some(ConfigSetting::ReducedMotion) {
+            preserve.push("reduced_motion");
+        }
+        let out = cfg.patch_toml_preserving(&src, &preserve);
         if let Err(e) = files::write_atomic(&path, &out) {
             log::warn!("could not save the settings to {}: {e}", path.display());
             self.app.notify(
@@ -963,11 +1111,50 @@ impl Shell {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_setup_progress(&mut self, cfg: &ClientConfig) {
+        let Some(path) = self.opts.config_file.clone() else {
+            return;
+        };
+        let src = match files::read_or_empty_if_missing(&path) {
+            Ok(src) => src,
+            Err(e) => {
+                log::warn!(
+                    "could not read settings at {} before saving setup progress: {e}",
+                    path.display()
+                );
+                self.app.notify(
+                    crate::surfaces::toast::Level::Warn,
+                    &format!(
+                        "setup progress not saved: could not read {}: {e}",
+                        path.display()
+                    ),
+                );
+                return;
+            }
+        };
+        let out = cfg.patch_setup_progress_toml(&src);
+        if let Err(e) = files::write_atomic(&path, &out) {
+            log::warn!("could not save setup progress to {}: {e}", path.display());
+            self.app.notify(
+                crate::surfaces::toast::Level::Warn,
+                &format!("setup progress not saved: {e}"),
+            );
+        }
+    }
+
     /// The browser keeps its settings in `localStorage`.
     #[cfg(target_arch = "wasm32")]
-    fn save_config(&mut self, cfg: &ClientConfig) {
+    fn save_config(&mut self, cfg: &ClientConfig, _edited: Option<ConfigSetting>) {
         if let Err(e) = crate::web::save_config(&cfg.to_json()) {
             log::warn!("could not save the settings: {e}");
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_setup_progress(&mut self, cfg: &ClientConfig) {
+        if let Err(e) = crate::web::save_setup_progress(cfg) {
+            log::warn!("could not save setup progress: {e}");
         }
     }
 
@@ -1059,6 +1246,24 @@ impl Shell {
         for e in fx {
             match e {
                 Effect::Net(cmd) => self.net.send(cmd),
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::OpenProfile(profile) => {
+                    let result = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+                        launch_profile_window(
+                            exe,
+                            profile.clone(),
+                            self.opts.profile_environment.clone(),
+                            self.proxy.clone(),
+                        )
+                    });
+                    if let Err(error) = result {
+                        let _ = self.app.update(UiEvent::Notice(format!("Could not open profile {profile}: {error}")));
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                Effect::OpenProfile(_) => {
+                    let _ = self.app.update(UiEvent::Notice("Profile switching requires a native desktop client.".into()));
+                }
                 // Desktop: exit. Browser: a tab does not close itself, so detach
                 // returns to the landing state (`detach`); either way the daemon
                 // is sent nothing and its sessions keep running.
@@ -1082,9 +1287,19 @@ impl Shell {
                     self.set_latency(next);
                     self.app.note_latency(next);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::ToggleRecorder => self.toggle_recorder(event_loop),
+                #[cfg(target_arch = "wasm32")]
+                Effect::ToggleRecorder => {
+                    let fx = self.app.update(UiEvent::Notice(
+                        "GUI recording is available in the desktop client".into(),
+                    ));
+                    self.apply(fx, event_loop);
+                }
                 Effect::SetLatency(mode) => self.set_latency(mode),
                 Effect::SetOptionAsMeta(on) => self.keys.set_option_as_meta(on),
-                Effect::PersistConfig(cfg) => self.save_config(&cfg),
+                Effect::PersistConfig { cfg, edited } => self.save_config(&cfg, edited),
+                Effect::PersistSetupProgress(cfg) => self.save_setup_progress(&cfg),
                 Effect::Cursor(c) => {
                     if let Some(g) = &self.gfx {
                         g.window.set_cursor(keys::cursor(c));
@@ -1100,12 +1315,49 @@ impl Shell {
                         self.apply(fx, event_loop);
                     }
                 }
+                Effect::SetFontFamily(family) => {
+                    let cell = self.gfx.as_mut().and_then(|g| {
+                        g.text.set_monospace_family(&family).then(|| {
+                            g.view.set_font_px(&mut g.text, self.app.mono_px);
+                            g.view.cell_size(&mut g.text)
+                        })
+                    });
+                    if let Some((w, h)) = cell {
+                        let fx = self.app.update(UiEvent::CellSize { w, h });
+                        self.apply(fx, event_loop);
+                    }
+                }
                 Effect::ReadClipboard => self.read_clipboard(event_loop),
                 Effect::WriteClipboard(text) => self.write_clipboard(text),
                 Effect::OpenUrl(url) => self.open_url(&url, event_loop),
                 Effect::LoadHelp => self.load_help(),
                 Effect::PairDecision(accept) => self.pair_decision(accept),
                 Effect::PersistSession(doc) => self.save_session(&doc),
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::Media(command) => {
+                    match self.media_tx.try_send((command, std::time::Instant::now())) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            let fx = self
+                                .app
+                                .update(UiEvent::MediaSnapshot(Err("media worker is busy".into())));
+                            self.apply(fx, event_loop);
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            let fx = self
+                                .app
+                                .update(UiEvent::MediaSnapshot(Err("media worker is unavailable".into())));
+                            self.apply(fx, event_loop);
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                Effect::Media(_) => {
+                    let fx = self.app.update(UiEvent::MediaSnapshot(Err(
+                        "native media controls are unavailable in the browser".into(),
+                    )));
+                    self.apply(fx, event_loop);
+                }
             }
         }
         let (d, urgent) = self.app.take_damage();
@@ -1129,6 +1381,63 @@ impl Shell {
         self.core.overlays = self.app.overlays();
         self.sync_ime();
         self.sync_window_title();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toggle_recorder(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let notice = if let Some(g) = self.gfx.as_mut() {
+            if let Some(recorder) = g.cast_recorder.take() {
+                g.view.set_recording_capture(false);
+                if !recorder.has_frames() {
+                    let path = recorder.path().display().to_string();
+                    match recorder.abort() {
+                        Ok(()) => {
+                            "GUI recording stopped before a frame was presented; empty cast removed"
+                                .to_string()
+                        }
+                        Err((_, error)) => format!(
+                            "GUI recording stopped before a frame was presented; could not remove {path}: {error}"
+                        ),
+                    }
+                } else {
+                    match recorder.finish() {
+                        Ok(path) => format!("GUI recording saved: {}", path.display()),
+                        Err((path, error)) => {
+                            let cleanup = std::fs::remove_file(&path)
+                                .err()
+                                .map(|e| {
+                                    format!("; partial cast remains at {}: {e}", path.display())
+                                })
+                                .unwrap_or_else(|| "; partial cast removed".to_string());
+                            format!("GUI recording finalization failed: {error}{cleanup}")
+                        }
+                    }
+                }
+            } else {
+                match crate::recorder::Recorder::start(&self.app) {
+                    Ok((recorder, _path)) => {
+                        g.view.set_recording_capture(true);
+                        // Trace the complete retained scene once so the first
+                        // cast frame includes the exact visible chrome and
+                        // any overlay already open.
+                        g.view.full(
+                            &self.app,
+                            &self.facts,
+                            &mut g.text,
+                            &mut g.atlas,
+                            &mut g.scene,
+                        );
+                        g.cast_recorder = Some(recorder);
+                        "GUI recording started".to_string()
+                    }
+                    Err(error) => error,
+                }
+            }
+        } else {
+            "GUI recording unavailable before the native window is ready".to_string()
+        };
+        let fx = self.app.update(UiEvent::RecorderNotice(notice));
+        self.apply(fx, event_loop);
     }
 
     fn sync_window_title(&self) {
@@ -1427,10 +1736,11 @@ impl Shell {
     /// the caret is so its candidate window opens there.
     fn sync_ime(&mut self) {
         let Some(g) = &self.gfx else { return };
+        let target = self.app.ime_target();
         let mobile_focused = !cfg!(any(target_os = "ios", target_os = "android"))
             || self.app.window_focused;
         let allowed = mobile_focused
-            && (self.app.ime_target() != ImeTarget::Nowhere
+            && (target != ImeTarget::Nowhere
             || (cfg!(any(target_os = "ios", target_os = "android"))
                 && self.app.touch_accessory_visible()));
         if allowed != self.ime.allowed {
@@ -1452,6 +1762,29 @@ impl Shell {
                 self.ime.area = area;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(input) = &self.web_ime {
+            if let Some(canvas) = g.window.canvas() {
+                input.attach_to_canvas(&canvas);
+                let was_focused = input.is_focused();
+                input.sync(
+                    target,
+                    self.app.ime_cursor_area(),
+                    g.window.scale_factor() as f32,
+                    self.app.ime_target_ready(),
+                );
+                if was_focused && !allowed {
+                    let _ = canvas.focus();
+                }
+            } else {
+                input.sync(
+                    target,
+                    self.app.ime_cursor_area(),
+                    g.window.scale_factor() as f32,
+                    self.app.ime_target_ready(),
+                );
+            }
+        }
     }
 
     fn shutdown(&mut self) {
@@ -1462,6 +1795,121 @@ impl Shell {
         #[cfg(target_arch = "wasm32")]
         self.net.send(crate::net::NetCmd::Shutdown);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn launch_profile_window(
+    exe: std::path::PathBuf,
+    profile: String,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let ready_file = std::env::temp_dir().join(format!(
+        "thegn-gui-profile-ready-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ready_file)
+        .map_err(|error| format!("could not prepare startup handshake: {error}"))?;
+
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--profile")
+        .arg(&profile)
+        .env_clear()
+        .env(crate::cli::PROFILE_READY_FILE_ENV, &ready_file);
+    for (key, value) in environment {
+        if key != "THEGN_PROFILE"
+            && key != "THEGN_CONTROL_SOCKET"
+            && key != crate::cli::PROFILE_READY_FILE_ENV
+        {
+            command.env(key, value);
+        }
+    }
+    command.stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&ready_file);
+            return Err(error.to_string());
+        }
+    };
+    let mut stderr = child.stderr.take().expect("piped child stderr");
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        const MAX_STARTUP_DIAGNOSTICS: usize = 16 * 1024;
+        let mut output = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let remaining = MAX_STARTUP_DIAGNOSTICS.saturating_sub(output.len());
+                    output.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+            }
+        }
+        let output = String::from_utf8_lossy(&output).into_owned();
+        let _ = stderr_tx.send(output);
+    });
+
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let startup_error = loop {
+            if std::fs::read(&ready_file).is_ok_and(|contents| contents == b"ready") {
+                let _ = std::fs::remove_file(&ready_file);
+                let _ = child.wait();
+                return;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break Some(format!(
+                        "Profile {profile} exited before its window was ready ({status})."
+                    ));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Some(format!(
+                        "Profile {profile} did not open a window within 30 seconds; startup was stopped."
+                    ));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Some(format!(
+                        "Could not check profile {profile} startup ({error}); startup was stopped."
+                    ));
+                }
+            }
+        };
+        let _ = std::fs::remove_file(ready_file);
+        if let Some(message) = startup_error {
+            let detail = stderr_rx
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default();
+            let detail = detail.trim();
+            let message = if detail.is_empty() {
+                message
+            } else {
+                format!("{message} {detail}")
+            };
+            let _ = proxy.send_event(UserEvent::ProfileStartupFailed(message));
+        }
+    });
+    Ok(())
 }
 
 impl ApplicationHandler<UserEvent> for Shell {
@@ -1480,6 +1928,12 @@ impl ApplicationHandler<UserEvent> for Shell {
                 #[cfg(target_arch = "wasm32")]
                 crate::web::fatal(&format!("GPU setup failed: {e}"));
                 event_loop.exit();
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Err(error) = crate::cli::signal_profile_ready() {
+                    log::error!("profile startup readiness signal failed: {error}");
+                    event_loop.exit();
+                }
             }
         }
     }
@@ -1516,7 +1970,50 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Notice(n) => self.update(UiEvent::Notice(n), event_loop),
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::ProfileStartupFailed(n) => self.update(UiEvent::Notice(n), event_loop),
+            UserEvent::MediaSnapshot(result) => self.update(UiEvent::MediaSnapshot(result), event_loop),
             UserEvent::HelpPages(result) => self.update(UiEvent::HelpPages(result), event_loop),
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::ImePreedit { session, text }
+                if self.web_ime.as_ref().is_some_and(|input| {
+                    crate::web_ime::accepts_session(input.session(), session)
+                }) =>
+            {
+                self.update(
+                    UiEvent::ImePreedit {
+                        cursor: Some((text.len(), text.len())),
+                        text,
+                    },
+                    event_loop,
+                )
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::ImeCommit { session, text }
+                if self.web_ime.as_ref().is_some_and(|input| {
+                    crate::web_ime::accepts_session(input.session(), session)
+                }) =>
+            {
+                self.update(UiEvent::Ime(text), event_loop)
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::ImeCancel { session }
+                if self.web_ime.as_ref().is_some_and(|input| {
+                    crate::web_ime::accepts_session(input.session(), session)
+                }) =>
+            {
+                self.update(
+                    UiEvent::ImePreedit {
+                        text: String::new(),
+                        cursor: None,
+                    },
+                    event_loop,
+                )
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::ImePreedit { .. }
+            | UserEvent::ImeCommit { .. }
+            | UserEvent::ImeCancel { .. } => {}
             #[cfg(target_arch = "wasm32")]
             UserEvent::A11yActivate(id) => {
                 let effects = self.a11y_tree.activate(id, &mut self.app);
@@ -1645,6 +2142,22 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             WindowEvent::Focused(focused) => {
+                #[cfg(target_arch = "wasm32")]
+                if !focused
+                    && self
+                        .web_ime
+                        .as_ref()
+                        .is_some_and(|input| input.is_focused())
+                    && web_sys::window()
+                        .and_then(|window| window.document())
+                        .is_some_and(|document| {
+                            document.visibility_state() == web_sys::VisibilityState::Visible
+                        })
+                {
+                    // Focusing the canvas child textarea blurs the canvas in
+                    // winit, but the browser window and app remain active.
+                    return;
+                }
                 if !focused {
                     self.keys.reset();
                     self.app.set_mods(self.keys.mods());
@@ -1752,6 +2265,15 @@ impl ApplicationHandler<UserEvent> for Shell {
                     event_loop.exit();
                     return;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if take_setup_marker_after_present(
+                    &mut self.setup_marker_pending,
+                    before,
+                    self.core.counters().presents,
+                ) {
+                    let prefs = self.app.prefs().clone();
+                    self.save_setup_progress(&prefs);
+                }
                 if self.core.counters().presents > before && self.app.animating() {
                     self.update(UiEvent::FramePresented, event_loop);
                 }
@@ -1772,6 +2294,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                             }
                         }
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(notice) = self.gfx.as_mut().and_then(|g| g.recording_notice.take()) {
+                    let fx = self.app.update(UiEvent::RecorderNotice(notice));
+                    self.apply(fx, Some(event_loop));
                 }
                 #[cfg(any(
                     target_arch = "wasm32",
@@ -1845,6 +2372,186 @@ impl ApplicationHandler<UserEvent> for Shell {
         self.shutdown();
         log::info!("loop counters {:?}", self.core.counters());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_media_worker(
+    proxy: EventLoopProxy<UserEvent>,
+) -> std::sync::mpsc::SyncSender<(crate::app::MediaCommand, std::time::Instant)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    if let Err(error) = std::thread::Builder::new()
+        .name("thegn-gui-media".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = proxy.send_event(UserEvent::MediaSnapshot(Err(format!(
+                        "media worker runtime unavailable: {error}"
+                    ))));
+                    return;
+                }
+            };
+            while let Ok((command, enqueued_at)) = rx.recv() {
+                let result = runtime.block_on(run_media_command(command, enqueued_at));
+                let _ = proxy.send_event(UserEvent::MediaSnapshot(result));
+            }
+        })
+    {
+        log::error!("could not start media worker: {error}");
+    }
+    tx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_media_command(
+    command: crate::app::MediaCommand,
+    enqueued_at: std::time::Instant,
+) -> Result<Option<thegn_media::MediaSnapshot>, String> {
+    use crate::app::MediaCommand as Command;
+    use std::time::Duration;
+    use thegn_media::{BackendKind, ResolveOpts};
+
+    let deadline = enqueued_at + thegn_media::MEDIA_OP_BUDGET;
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let expired_before = |stage: &str| format!("media command expired before {stage}");
+    // Tokio polls the inner future before checking a zero-duration timeout.
+    // Refuse to start each provider stage once the enqueue-time budget is gone.
+    if remaining().is_zero() {
+        return Err(expired_before("player discovery"));
+    }
+    let client = tokio::time::timeout(
+        remaining(),
+        thegn_media::client_for(ResolveOpts {
+            backend: BackendKind::Auto,
+            players_priority: Vec::new(),
+            mpv_socket: "/tmp/mpvsocket".into(),
+            mpd_socket: "127.0.0.1:6600".into(),
+            mpd_password: None,
+        }),
+    )
+    .await
+    .map_err(|_| expired_before("player discovery completed"))?
+    .map_err(|error| error.to_string())?;
+    if remaining().is_zero() {
+        return Err(expired_before("player state read"));
+    }
+    let snapshot = tokio::time::timeout(
+        remaining().min(thegn_media::MEDIA_READ_BUDGET),
+        client.snapshot_with_caps(),
+    )
+    .await
+    .map_err(|_| {
+        if std::time::Instant::now() >= deadline {
+            expired_before("player state read completed")
+        } else {
+            "player state read timed out".to_string()
+        }
+    })?
+    .map_err(|error| error.to_string())?;
+    if command == Command::Refresh {
+        return Ok(snapshot);
+    }
+    let state = snapshot.as_ref().map(|snapshot| &snapshot.state);
+    let caps = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.caps)
+        .unwrap_or_default();
+
+    // Do not let an expired queued command dispatch a write. Once a write is
+    // submitted, cancellation cannot establish whether the provider applied it.
+    if remaining().is_zero() {
+        return Err(expired_before("player control dispatch"));
+    }
+    tokio::time::timeout(remaining(), async {
+        if std::time::Instant::now() >= deadline {
+            return Err(thegn_media::MediaError::Unavailable(
+                "media command expired before player control dispatch".into(),
+            ));
+        }
+        match command {
+            Command::PlayPause => client.play_pause().await,
+            Command::Next => match state {
+                Some(state) if state.can_go_next => client.next().await,
+                Some(_) => Err(thegn_media::MediaError::Unsupported(
+                    "track navigation".into(),
+                )),
+                None => Err(thegn_media::MediaError::NoPlayer),
+            },
+            Command::Previous => match state {
+                Some(state) if state.can_go_previous => client.previous().await,
+                Some(_) => Err(thegn_media::MediaError::Unsupported(
+                    "track navigation".into(),
+                )),
+                None => Err(thegn_media::MediaError::NoPlayer),
+            },
+            Command::ShuffleToggle => {
+                if !caps.shuffle {
+                    return Err(thegn_media::MediaError::Unsupported("shuffle".into()));
+                }
+                let Some(current) = state.and_then(|state| state.shuffle) else {
+                    return Err(thegn_media::MediaError::Backend(
+                        "shuffle state is unavailable".into(),
+                    ));
+                };
+                client.set_shuffle(!current).await
+            }
+            Command::LoopCycle => {
+                if !caps.loop_mode {
+                    return Err(thegn_media::MediaError::Unsupported("repeat".into()));
+                }
+                let Some(current) = state.and_then(|state| state.loop_mode) else {
+                    return Err(thegn_media::MediaError::Backend(
+                        "repeat state is unavailable".into(),
+                    ));
+                };
+                client.set_loop(current.cycle()).await
+            }
+            Command::VolumeUp | Command::VolumeDown => {
+                if !caps.volume {
+                    return Err(thegn_media::MediaError::Unsupported("volume".into()));
+                }
+                let delta = if command == Command::VolumeUp {
+                    0.05
+                } else {
+                    -0.05
+                };
+                client.volume_step(delta).await
+            }
+            Command::SeekForward | Command::SeekBack => {
+                if !caps.seek || !state.is_some_and(|state| state.can_seek) {
+                    return Err(thegn_media::MediaError::Unsupported("seek".into()));
+                }
+                let seconds = if state.is_some_and(|state| state.kind.is_video()) {
+                    30
+                } else {
+                    10
+                };
+                client
+                    .seek(
+                        Duration::from_secs(seconds),
+                        command == Command::SeekForward,
+                    )
+                    .await
+            }
+            Command::Refresh => Ok(()),
+        }
+    })
+    .await
+    .map_err(|_| "player control timed out; command outcome is unknown".to_string())?
+    .map_err(|error| error.to_string())?;
+    if remaining().is_zero() {
+        return Err(expired_before("post-control player refresh"));
+    }
+    tokio::time::timeout(
+        remaining().min(thegn_media::MEDIA_READ_BUDGET),
+        client.snapshot_with_caps(),
+    )
+    .await
+    .map_err(|_| "player control succeeded, but refreshing the player timed out".to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Browser live mode: confirm (when the link names an unchosen origin),
@@ -2082,4 +2789,19 @@ pub fn run_android(
     let mut shell = Shell::new(opts, event_loop.create_proxy());
     event_loop.run_app(&mut shell)?;
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod setup_marker_tests {
+    use super::take_setup_marker_after_present;
+
+    #[test]
+    fn a_failed_first_presentation_keeps_first_run_eligible() {
+        let mut pending = true;
+        assert!(!take_setup_marker_after_present(&mut pending, 0, 0));
+        assert!(pending, "a failed frame cannot persist setup_started");
+        assert!(take_setup_marker_after_present(&mut pending, 0, 1));
+        assert!(!pending, "the first successful frame consumes the marker");
+        assert!(!take_setup_marker_after_present(&mut pending, 1, 1));
+    }
 }

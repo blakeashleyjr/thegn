@@ -166,6 +166,7 @@ struct Run {
 
 struct Elided {
     text: Box<str>,
+    display: Box<str>,
     style: StyleKey,
     max_bits: u32,
     shaped: ShapedText,
@@ -258,6 +259,11 @@ impl TextCache {
 
     /// Line metrics for `style`.
     pub fn metrics(&mut self, text: &mut dyn TextSystem, style: &TextStyle) -> LineMetrics {
+        if self.generation != text.generation() {
+            // `View::cell_size` can request metrics immediately after a font
+            // change, before the next paint calls `sync` with the atlas.
+            self.metrics.clear();
+        }
         *self
             .metrics
             .entry(StyleKey::from(style))
@@ -368,19 +374,63 @@ impl TextCache {
         if self.get(text, atlas, s, style).advance <= max_w {
             return self.get(text, atlas, s, style);
         }
-        let shaped = self.elide(text, atlas, s, style, max_w);
+        let (shaped, display) = self.elide(text, atlas, s, style, max_w);
         &self
             .elided
             .insert(
                 h,
                 Elided {
                     text: s.into(),
+                    display: display.into(),
                     style: key,
                     max_bits,
                     shaped,
                 },
             )
             .shaped
+    }
+
+    /// Like [`Self::fit`], also returning the exact string that was shaped.
+    /// Recording uses this so its text projection matches the visible elision.
+    pub fn fit_with_display<'a>(
+        &'a mut self,
+        text: &mut dyn TextSystem,
+        atlas: &mut GlyphAtlas,
+        s: &str,
+        style: &TextStyle,
+        max_w: f32,
+    ) -> (&'a ShapedText, String) {
+        if max_w <= 0.0 || s.is_empty() {
+            return (&EMPTY, String::new());
+        }
+        let key = StyleKey::from(style);
+        let max_bits = max_w.to_bits();
+        let h = hash_of(&(s, &key, max_bits));
+        let check = atlas.epoch() != self.epoch;
+        if let Some(slot) = self.elided.find(h, |e| {
+            e.style == key && e.max_bits == max_bits && &*e.text == s
+        }) {
+            if revive(&self.elided.at(slot).shaped, atlas, check) {
+                let entry = self.elided.at(slot);
+                return (&entry.shaped, entry.display.to_string());
+            }
+            self.elided.remove(slot);
+        }
+        if self.get(text, atlas, s, style).advance <= max_w {
+            return (self.get(text, atlas, s, style), s.to_string());
+        }
+        let (shaped, display) = self.elide(text, atlas, s, style, max_w);
+        let entry = self.elided.insert(
+            h,
+            Elided {
+                text: s.into(),
+                display: display.into(),
+                style: key,
+                max_bits,
+                shaped,
+            },
+        );
+        (&entry.shaped, entry.display.to_string())
     }
 
     /// Cut points (byte offset, summed advance before it), at every place a
@@ -410,10 +460,10 @@ impl TextCache {
         s: &str,
         style: &TextStyle,
         max_w: f32,
-    ) -> ShapedText {
+    ) -> (ShapedText, String) {
         let ell = self.glyph(text, atlas, ELLIPSIS, style).advance;
         if ell > max_w {
-            return ShapedText::default();
+            return (ShapedText::default(), String::new());
         }
         let cuts = self.cut_points(text, atlas, s, style);
         // Binary search the estimate: the last cut whose summed prefix plus
@@ -421,32 +471,32 @@ impl TextCache {
         let mut k = cuts
             .partition_point(|(_, w)| w + ell <= max_w)
             .saturating_sub(1);
-        let mut real = |me: &mut Self, k: usize| -> ShapedText {
+        let mut real = |me: &mut Self, k: usize| -> (ShapedText, String) {
             let mut cand = String::with_capacity(cuts[k].0 + ELLIPSIS.len_utf8());
             cand.push_str(&s[..cuts[k].0]);
             cand.push(ELLIPSIS);
             me.misses += 1;
-            text.shape(&cand, style, atlas)
+            (text.shape(&cand, style, atlas), cand)
         };
         // Kerning and ligatures make the sum approximate: settle it against
         // the real shaping, shrinking while it overflows, then growing while
         // the next cut still fits.
         let mut cur = real(self, k);
-        while cur.advance > max_w && k > 0 {
+        while cur.0.advance > max_w && k > 0 {
             k -= 1;
             cur = real(self, k);
         }
         while k + 1 < cuts.len() {
             let next = real(self, k + 1);
-            if next.advance <= max_w {
+            if next.0.advance <= max_w {
                 k += 1;
                 cur = next;
             } else {
                 break;
             }
         }
-        if cur.advance > max_w {
-            ShapedText::default()
+        if cur.0.advance > max_w {
+            (ShapedText::default(), String::new())
         } else {
             cur
         }
@@ -464,6 +514,22 @@ mod tests {
             GlyphAtlas::default(),
             TextCache::default(),
         )
+    }
+
+    #[test]
+    fn fitted_projection_text_is_the_elided_string_that_was_shaped() {
+        let (mut text, mut atlas, mut cache) = rig();
+        let style = TextStyle::new(FontFamily::Sans, 14.0);
+        let (_, fitted) = cache.fit_with_display(
+            &mut text,
+            &mut atlas,
+            "visible prefix hidden suffix",
+            &style,
+            60.0,
+        );
+        assert!(fitted.starts_with("visible"), "{fitted:?}");
+        assert!(fitted.ends_with(ELLIPSIS), "{fitted:?}");
+        assert!(!fitted.contains("hidden suffix"), "{fitted:?}");
     }
 
     #[test]
@@ -747,13 +813,23 @@ mod tests {
             fn shape(&mut self, t: &str, s: &TextStyle, a: &mut GlyphAtlas) -> ShapedText {
                 self.0.shape(t, s, a)
             }
-            fn metrics(&mut self, s: &TextStyle) -> LineMetrics {
-                self.0.metrics(s)
+            fn metrics(&mut self, _: &TextStyle) -> LineMetrics {
+                LineMetrics {
+                    line_height: 42.0,
+                    baseline: 31.0,
+                    cell_advance: 17.0,
+                }
             }
             fn generation(&self) -> u64 {
                 1
             }
         }
+        cache.metrics(&mut text, &st);
+        assert_eq!(
+            cache.metrics(&mut Bumped(&mut text), &st).line_height,
+            42.0,
+            "metrics refresh before the next paint sync"
+        );
         assert!(
             cache.sync(&Bumped(&mut text), &atlas),
             "a new font set drops every shaping"

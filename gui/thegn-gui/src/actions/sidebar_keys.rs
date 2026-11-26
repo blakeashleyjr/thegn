@@ -21,6 +21,7 @@ pub fn defaults() -> Vec<Binding> {
         v.push(Binding {
             seq: vec![Step::Chord(c)],
             when,
+            mode: None,
             yields,
             action,
             source: Source::Default,

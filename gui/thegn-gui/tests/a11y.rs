@@ -68,6 +68,22 @@ fn snapshot(name: &str, build: fn(&mut Rig)) -> String {
     tree_of(name, build).1.dump()
 }
 
+#[test]
+fn keyboard_mode_is_exposed_as_a_live_status() {
+    let mut rig = Rig::new(1280, 800, 1.0);
+    rig.view.set_a11y_names(true);
+    rig.app.update(UiEvent::Action(UiAction::from_id("mode-emacs").unwrap()));
+    let map = rig.view.hit_map().lock().clone();
+    let tree = Tree::from_app(&rig.app, &map);
+    let mode = tree
+        .nodes()
+        .find(|node| node.name == "Keyboard mode")
+        .expect("keyboard mode status");
+    assert_eq!(mode.value.as_deref(), Some("Emacs"));
+    assert_eq!(mode.role, thegn_gui::a11y::Role::Status);
+    assert!(mode.states.live);
+}
+
 fn record_or_compare(name: &str, actual: &str) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("tests/golden/a11y_scene/{name}.txt"));

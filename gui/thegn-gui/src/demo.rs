@@ -823,6 +823,7 @@ impl Demo {
             ], truncated: false }),
             Topic::Calendar { year, month } => ViewBody::Calendar(Box::new(demo_calendar(*year, *month))),
             Topic::Notifications => ViewBody::Notifications(self.notifications.borrow().clone()),
+            Topic::Config => ViewBody::Config(crate::net::ConfigData::default()),
             _ => return,
         };
         let ev = self.publisher.borrow_mut().publish(topic.clone(), body);
@@ -914,6 +915,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
         observer_readonly: true,
         sidebar_v1: true,
         git_index_v1: true,
+        git_discard_v1: true,
         ci_control_v1: true,
         review_v1: true,
         notifications_v1: true,
@@ -951,7 +953,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     Topic::Panel { worktree, .. } => demo.publish_panel(worktree),
                     Topic::Sessions | Topic::Status => demo.publish_roster(),
                     Topic::Worktrees | Topic::Sidebar => demo.publish_sidebar(),
-                    Topic::Weather | Topic::Metrics | Topic::Usage | Topic::Notifications | Topic::Calendar { .. } | Topic::Pipeline | Topic::Shares => demo.publish_widget(&topic),
+                    Topic::Weather | Topic::Metrics | Topic::Usage | Topic::Notifications | Topic::Config | Topic::Calendar { .. } | Topic::Pipeline | Topic::Shares => demo.publish_widget(&topic),
                     Topic::Other(_) => {}
                 }
             }

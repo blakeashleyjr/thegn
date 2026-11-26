@@ -294,6 +294,7 @@ async fn with_no_subscriber_nothing_runs_at_all() {
     );
     hub.poke(&TopicId::Sessions);
     hub.poke(&TopicId::Panel("/w".into()));
+    hub.poke(&TopicId::Config);
     note_output(Some("/w"), None);
     advance_by(Duration::from_secs(60)).await;
     assert_eq!(builder.builds(), 0);

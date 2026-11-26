@@ -1,4 +1,5 @@
 window "thegn"
+  status "Keyboard mode" [live] = "Normal"
   status "Stale panel" [live] = "Panel is stale, as of 0s ago. Commit, stage, pull and push are disabled: waiting for a live update"
   group "Masthead"
     button "Open command palette" (actionable)
@@ -72,7 +73,7 @@ window "thegn"
   group "Status bar"
     button "1 new" (actionable)
     text "build-7f3a  100×30"
-    text "OBSERVER"
+    text "OBSERVER NORMAL"
   group "Resize handles"
     splitter "Resize sidebar" (actionable)
     splitter "Resize details panel" (actionable)

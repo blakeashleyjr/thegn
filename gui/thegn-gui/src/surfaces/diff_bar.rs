@@ -60,12 +60,16 @@ pub mod code {
 
 /// The reason shown when the daemon lacks the index routes.
 pub const NEEDS_INDEX: &str = "this daemon has no git index controls (git-index.v1)";
+pub const NEEDS_REVIEWED_DISCARD: &str =
+    "this daemon does not support reviewed discard (git-discard.v1)";
 
 /// What the bar needs from outside the diff's own state.
 #[derive(Clone, Copy, Debug)]
 pub struct Env<'a> {
     /// The daemon advertised `git-index.v1`.
     pub index_v1: bool,
+    /// The daemon safely handles reviewed discards.
+    pub reviewed_discard: bool,
     /// The worktree's git data is stale.
     pub stale: bool,
     /// A git operation is running anywhere (the panel's too).
@@ -242,14 +246,25 @@ pub fn discard_plan(s: &DiffState, env: &Env<'_>) -> Result<Vec<Discard>, String
     if let Some(why) = blocked(s, env, true) {
         return Err(why);
     }
+    if !env.reviewed_discard {
+        return Err(NEEDS_REVIEWED_DISCARD.into());
+    }
     if s.against != GitDiffAgainst::Index {
         return Err("discard works on the Unstaged view: it drops worktree changes".into());
     }
     let Some(file) = s.selected_file() else {
         return Err("select a changed file first".into());
     };
+    // A file with no content id names that gap before anything else: nothing
+    // loaded can match an id the daemon never sent.
     if let Some(why) = discard_gap(&file.blob) {
         return Err(why);
+    }
+    let FileLoad::Ready(preview) = &s.file else {
+        return Err("load this file's Unstaged preview before discarding it".into());
+    };
+    if preview.path != file.path || preview.blob != file.blob {
+        return Err("the loaded preview no longer matches the selected file and content".into());
     }
     Ok(vec![Discard {
         path: file.path.clone(),
@@ -408,6 +423,7 @@ mod tests {
     fn env() -> Env<'static> {
         Env {
             index_v1: true,
+            reviewed_discard: true,
             stale: false,
             git_busy: None,
             staged: None,
@@ -581,6 +597,16 @@ mod tests {
         let mut stale = env();
         stale.stale = true;
         assert!(discard_plan(&s, &stale).is_err());
+    }
+
+    #[test]
+    fn discard_requires_the_reviewed_discard_capability() {
+        let mut e = env();
+        e.reviewed_discard = false;
+        assert_eq!(
+            discard_plan(&state(GitDiffAgainst::Index), &e).unwrap_err(),
+            NEEDS_REVIEWED_DISCARD
+        );
     }
 
     #[test]

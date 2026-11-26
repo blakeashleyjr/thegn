@@ -83,6 +83,11 @@ fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
 /// connection may hold several parameterized month keys.
 pub(crate) fn changed_topics(old: &Config, new: &Config) -> Vec<TopicId> {
     let mut changed = Vec::new();
+    if keybind_projection(old, &[]) != keybind_projection(new, &[])
+        || workspace_keybind_projection(old) != workspace_keybind_projection(new)
+    {
+        changed.push(TopicId::Config);
+    }
     if old.weather != new.weather {
         changed.push(TopicId::Weather);
     }
@@ -98,6 +103,74 @@ pub(crate) fn changed_topics(old: &Config, new: &Config) -> Vec<TopicId> {
         changed.push(TopicId::Usage);
     }
     changed
+}
+
+/// The full normal keybinding projection used by the read-only config topic.
+pub(crate) fn keybind_projection(
+    config: &Config,
+    worktrees: &[(String, std::path::PathBuf, String)],
+) -> thegn_proto::view::ConfigView {
+    let layers_for = |root: Option<&Path>, slug: Option<&str>| {
+        config
+            .effective_keybinds(root, slug)
+            .into_iter()
+            .map(|layer| layer.normal.into_iter().collect::<std::collections::BTreeMap<_, _>>())
+            .collect::<Vec<_>>()
+    };
+    let keybind_layers = layers_for(None, None);
+    let mut merged = std::collections::BTreeMap::new();
+    let mut owners = std::collections::BTreeMap::<String, String>::new();
+    for layer in &keybind_layers {
+        for (action, chord) in layer {
+            let action = action.clone();
+            if let Some(previous) = merged.get(&action)
+                && let Some(owner) = owners.get(previous)
+                && owner == &action
+            {
+                owners.remove(previous);
+            }
+            let chord = chord.trim().to_owned();
+            if chord.is_empty() || chord.eq_ignore_ascii_case("none") {
+                merged.insert(action, "none".into());
+                continue;
+            }
+            if let Some(displaced) = owners.insert(chord.clone(), action.clone())
+                && displaced != action
+            {
+                merged.insert(displaced, "none".into());
+            }
+            merged.insert(action, chord);
+        }
+    }
+    let worktree_keybind_layers = worktrees
+        .iter()
+        .map(|(id, root, slug)| (id.clone(), layers_for(Some(root), Some(slug))))
+        .collect();
+    thegn_proto::view::ConfigView {
+        keybinds: merged,
+        keybind_layers,
+        worktree_keybind_layers,
+    }
+}
+
+fn workspace_keybind_projection(
+    config: &Config,
+) -> std::collections::BTreeMap<
+    String,
+    Vec<std::collections::BTreeMap<String, String>>,
+> {
+    config
+        .workspace
+        .keys()
+        .map(|slug| {
+            let layers = config
+                .effective_keybinds(None, Some(slug))
+                .into_iter()
+                .map(|layer| layer.normal.into_iter().collect())
+                .collect();
+            (slug.clone(), layers)
+        })
+        .collect()
 }
 
 fn calendar_config_changed(old: &Config, new: &Config) -> bool {
@@ -120,6 +193,10 @@ pub(crate) fn apply(svc: &DaemonService, next: Arc<Config>) -> Vec<TopicId> {
     for topic in &changed {
         svc.views.poke(topic);
     }
+    // Repository overlays are files outside the daemon config. A daemon
+    // config reload is the synchronization point that re-reads them into the
+    // worktree projection, even when the daemon's own keybind fields match.
+    svc.views.poke(&TopicId::Config);
     if calendar_changed {
         svc.views.poke_calendar_months();
     }

@@ -514,16 +514,28 @@ impl<'a> Painter<'a> {
             return 0.0;
         }
         if self.culled(Rect::new(x, y, 1.0, h)) {
-            return self.cache.fit(self.text, self.atlas, s, style, max_w).advance;
+            return self
+                .cache
+                .fit(self.text, self.atlas, s, style, max_w)
+                .advance;
         }
         let (base, line) = self.baseline(style, y, h);
         let color_t = self.tint(color);
-        let shaped = self.cache.fit(self.text, self.atlas, s, style, max_w);
+        let wants_trace = self.trace.is_some() || self.transcript.is_some();
+        let (shaped, fitted) = if wants_trace {
+            self.cache
+                .fit_with_display(self.text, self.atlas, s, style, max_w)
+        } else {
+            (
+                self.cache.fit(self.text, self.atlas, s, style, max_w),
+                String::new(),
+            )
+        };
         for g in shaped.instances(x.round(), base, color_t) {
             self.list.push_glyph(g);
         }
         let adv = shaped.advance;
-        self.record(s, x, y, color, Some(max_w), [adv, h, line]);
+        self.record(&fitted, x, y, color, Some(max_w), [adv, h, line]);
         adv
     }
 

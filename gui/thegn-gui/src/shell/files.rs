@@ -65,9 +65,13 @@ pub(super) fn write_private_atomic(path: &Path, contents: &str) -> io::Result<()
     Ok(())
 }
 
-/// `path`'s text, or empty when it cannot be read (a first run).
-pub(super) fn read_or_empty(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+/// `path`'s text, or empty only when it has not been created yet.
+pub(super) fn read_or_empty_if_missing(path: &Path) -> io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(src) => Ok(src),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -80,9 +84,17 @@ mod tests {
         let path = dir.join("nested").join("doc.json");
         write_atomic(&path, "one").unwrap();
         write_atomic(&path, "two").unwrap();
-        assert_eq!(read_or_empty(&path), "two");
+        assert_eq!(read_or_empty_if_missing(&path).unwrap(), "two");
         assert!(!dir.join("nested").join("doc.json.tmp").exists());
-        assert_eq!(read_or_empty(&dir.join("absent")), "");
+        assert_eq!(read_or_empty_if_missing(&dir.join("absent")).unwrap(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_unreadable_path_is_not_treated_as_a_missing_file() {
+        let dir = std::env::temp_dir().join(format!("thegn-gui-files-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_or_empty_if_missing(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -100,7 +112,7 @@ mod tests {
         let path = dir.join("receipt.txt");
         write_private_atomic(&path, "one").unwrap();
         write_private_atomic(&path, "two").unwrap();
-        assert_eq!(read_or_empty(&path), "two");
+        assert_eq!(read_or_empty_if_missing(&path).unwrap(), "two");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "a receipt holds terminal text");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -122,15 +134,15 @@ mod tests {
         let path = dir.join("receipt.txt");
         std::os::unix::fs::symlink(&victim, &path).unwrap();
         write_private_atomic(&path, "secret").unwrap();
-        assert_eq!(read_or_empty(&victim), "keep");
-        assert_eq!(read_or_empty(&path), "secret");
+        assert_eq!(read_or_empty_if_missing(&victim).unwrap(), "keep");
+        assert_eq!(read_or_empty_if_missing(&path).unwrap(), "secret");
         assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
         // A symlink planted at the temp name is removed, not written through.
         let tmp = dir.join(format!(".receipt.txt.{}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&victim, &tmp).unwrap();
         write_private_atomic(&path, "again").unwrap();
-        assert_eq!(read_or_empty(&victim), "keep");
-        assert_eq!(read_or_empty(&path), "again");
+        assert_eq!(read_or_empty_if_missing(&victim).unwrap(), "keep");
+        assert_eq!(read_or_empty_if_missing(&path).unwrap(), "again");
         assert!(!tmp.exists() && std::fs::symlink_metadata(&tmp).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

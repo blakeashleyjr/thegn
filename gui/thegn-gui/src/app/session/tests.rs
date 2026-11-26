@@ -413,6 +413,9 @@ fn a_saved_session_resumes_with_its_view_and_a_bad_document_is_refused() {
     let (mut h, g, _, p) = host_with_group();
     let q = split(&mut h, p, Dir::Row);
     h.cycle_zoom();
+    h.submit(SessionOp::PromotePaneToPin { pane: q }).unwrap();
+    h.submit(SessionOp::TogglePinStrip).unwrap();
+    h.submit(SessionOp::GrowPinStrip).unwrap();
     let doc = h.persisted(vec![q]);
     let (back, interactive) = SessionHost::restore(&doc).expect("a saved session loads");
     assert_eq!(back.model(), h.replica.confirmed());
@@ -423,6 +426,14 @@ fn a_saved_session_resumes_with_its_view_and_a_bad_document_is_refused() {
         Grow::Maximized,
         "the view comes back as it was"
     );
+    assert_eq!(back.pin_strip().panes, [q]);
+    assert_eq!(back.pin_strip().selected, Some(q));
+    assert!(!back.pin_strip().visible);
+    // The shared model owns the ratio: a restored view reads it from there
+    // (the host's own local copy is only refreshed by the app after an
+    // accepted operation, which this test does not run).
+    assert_eq!(back.pin_strip().ratio, h.model().pin_strip_ratio);
+    assert!((back.pin_strip().ratio - 0.28).abs() < 1e-6);
     assert!(SessionHost::restore("not json").is_none());
     assert!(
         SessionHost::restore("{}").is_none(),
@@ -444,6 +455,18 @@ fn a_saved_session_resumes_with_its_view_and_a_bad_document_is_refused() {
         })
         .unwrap();
     assert!(out.real(new) > q);
+}
+
+#[test]
+fn pre_strip_session_documents_restore_with_an_empty_default_strip() {
+    let (h, _, _, _) = host_with_group();
+    let mut doc: serde_json::Value = serde_json::from_str(&h.persisted(Vec::new())).unwrap();
+    doc.as_object_mut().unwrap().remove("pin_strip");
+    let (restored, _) = SessionHost::restore(&doc.to_string()).unwrap();
+    assert_eq!(
+        restored.pin_strip(),
+        &super::super::pin_strip::PinStripState::default()
+    );
 }
 
 fn p_first(h: &SessionHost) -> PaneId {
@@ -530,7 +553,11 @@ fn resize_and_swap_are_ops_on_ids_the_client_resolved() {
 #[test]
 fn persisted_session_round_trips_with_a_version() {
     let (mut h, _, _, pane) = host_with_group();
-    h.author(SessionOp::SetPaneSession { pane, session: "sess-a".into() }).unwrap();
+    h.author(SessionOp::SetPaneSession {
+        pane,
+        session: "sess-a".into(),
+    })
+    .unwrap();
     let doc = h.persisted(vec![pane]);
     let (restored, interactive) = SessionHost::restore(&doc).unwrap();
     assert_eq!(interactive, vec![pane]);
@@ -542,8 +569,16 @@ fn persisted_session_round_trips_with_a_version() {
 fn restore_prunes_vanished_sessions_and_collapses_their_panes() {
     let (mut h, _, _, first) = host_with_group();
     let second = split(&mut h, first, Dir::Row);
-    h.author(SessionOp::SetPaneSession { pane: first, session: "still-here".into() }).unwrap();
-    h.author(SessionOp::SetPaneSession { pane: second, session: "gone".into() }).unwrap();
+    h.author(SessionOp::SetPaneSession {
+        pane: first,
+        session: "still-here".into(),
+    })
+    .unwrap();
+    h.author(SessionOp::SetPaneSession {
+        pane: second,
+        session: "gone".into(),
+    })
+    .unwrap();
     let doc = h.persisted(vec![first, second]);
     let existing = HashSet::from(["still-here".to_string()]);
     let (restored, interactive, dropped) = restore_persisted_session(&doc, &existing).unwrap();
@@ -567,7 +602,11 @@ fn corrupt_old_and_oversized_documents_are_ignored() {
 #[test]
 fn a_document_of_another_version_or_with_a_broken_model_is_ignored() {
     let (mut h, _, _, pane) = host_with_group();
-    h.author(SessionOp::SetPaneSession { pane, session: "s".into() }).unwrap();
+    h.author(SessionOp::SetPaneSession {
+        pane,
+        session: "s".into(),
+    })
+    .unwrap();
     let existing = HashSet::from(["s".to_string()]);
     let doc = h.persisted(vec![pane]);
     assert!(restore_persisted_session(&doc, &existing).is_some());
@@ -575,7 +614,10 @@ fn a_document_of_another_version_or_with_a_broken_model_is_ignored() {
     for version in [0, PERSISTED_SESSION_VERSION + 1] {
         p.version = version;
         let other = serde_json::to_string(&p).unwrap();
-        assert!(restore_persisted_session(&other, &existing).is_none(), "version {version}");
+        assert!(
+            restore_persisted_session(&other, &existing).is_none(),
+            "version {version}"
+        );
         assert!(SessionHost::restore(&other).is_none(), "version {version}");
     }
     p.version = PERSISTED_SESSION_VERSION;
@@ -583,7 +625,9 @@ fn a_document_of_another_version_or_with_a_broken_model_is_ignored() {
     assert!(restore_persisted_session(&serde_json::to_string(&p).unwrap(), &existing).is_none());
     assert!(restore_persisted_session("", &existing).is_none());
     assert!(restore_persisted_session("null", &existing).is_none());
-    assert!(restore_persisted_session(r#"{"version":1,"model":{"groups":"x"}}"#, &existing).is_none());
+    assert!(
+        restore_persisted_session(r#"{"version":1,"model":{"groups":"x"}}"#, &existing).is_none()
+    );
 }
 
 #[test]
@@ -594,8 +638,17 @@ fn the_storage_key_never_carries_a_token_and_differs_per_daemon_origin() {
     let hostile = layout_storage_key("https://daemon.example:444/?token=s3cret");
     assert!(!key.contains("s3cret") && !hostile.contains("s3cret"));
     assert_ne!(key, hostile);
-    assert_eq!(key.len(), "thegn.layout.v1:".len() + 16, "a fixed-width hash: {key}");
-    for origin in ["https://a.example", "https://a.example:8443", "http://a.example", "https://b.example"] {
+    assert_eq!(
+        key.len(),
+        "thegn.layout.v1:".len() + 16,
+        "a fixed-width hash: {key}"
+    );
+    for origin in [
+        "https://a.example",
+        "https://a.example:8443",
+        "http://a.example",
+        "https://b.example",
+    ] {
         assert_ne!(layout_storage_key(origin), key, "{origin}");
     }
 }

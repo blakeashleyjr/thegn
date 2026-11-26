@@ -222,6 +222,7 @@ mod tests {
     use crate::demo;
     use crate::net::{NetEvent, PaneStatus};
     use crate::theme::Theme;
+    use winit::event::Ime;
 
     fn app_with_shell() -> (App, PaneId) {
         let mut a = App::new(Theme::default(), true);
@@ -430,6 +431,137 @@ mod tests {
         // Focus in the sidebar: no text target, no IME.
         a.update(UiEvent::Action(UiAction::FocusSidebar));
         assert_eq!(a.ime_cursor_area(), None);
+    }
+
+    #[test]
+    fn ime_events_keep_the_real_pane_caret_geometry_through_commit_and_resume() {
+        let (mut a, id) = app_with_shell();
+        a.update(UiEvent::Net(NetEvent::PaneStatus {
+            pane: id,
+            status: PaneStatus::Attached {
+                cols: 120,
+                rows: 40,
+            },
+        }));
+        a.panes[&id].term.feed(b"hello\r\nab");
+        let pane_rect = a.content_of(id).expect("focused pane has geometry");
+        let cell = a.cell;
+        let caret_area = (
+            pane_rect.x + 2.0 * cell.0,
+            pane_rect.y + cell.1,
+            cell.0,
+            cell.1,
+        );
+        assert_eq!(a.ime_cursor_area(), Some(caret_area));
+        assert!(a.ime_target_ready(), "the attached pane can accept IME input");
+
+        let preedit = crate::keys::ime(&Ime::Preedit("にほ".into(), Some((0, 3))))
+            .expect("preedit is an app event");
+        let fx = a.update(preedit);
+        assert_eq!(a.preedit().map(|p| p.text.as_str()), Some("にほ"));
+        assert_eq!(a.ime_cursor_area(), Some(caret_area));
+        assert!(
+            pane_inputs(&fx).is_empty(),
+            "preedit remains visual and sends no pane input"
+        );
+
+        let commit = crate::keys::ime(&Ime::Commit("日本".into())).expect("commit is an app event");
+        let fx = a.update(commit);
+        assert_eq!(a.preedit(), None);
+        assert_eq!(
+            pane_inputs(&fx),
+            vec![(id, "日本".as_bytes().to_vec())],
+            "the first composition commits exactly once to the focused pane"
+        );
+        assert_eq!(a.ime_cursor_area(), Some(caret_area));
+
+        // Leave a browser composition active when the page backgrounds. The
+        // hidden input invalidates its session and sends this clear before a
+        // reconnect can move the live pane caret.
+        let interrupted = a.update(UiEvent::ImePreedit {
+            text: "中".into(),
+            cursor: Some((3, 3)),
+        });
+        assert_eq!(a.preedit().map(|p| p.text.as_str()), Some("中"));
+        assert!(pane_inputs(&interrupted).is_empty());
+        let cancelled = a.update(UiEvent::ImePreedit {
+            text: String::new(),
+            cursor: None,
+        });
+        assert_eq!(a.preedit(), None, "background cancels preedit");
+        assert!(pane_inputs(&cancelled).is_empty(), "cancel is never committed");
+
+        // Browser resume reconnects the pane and replaces its view with a
+        // real terminal snapshot whose cursor moved to a new cell.
+        a.update(UiEvent::Net(NetEvent::PaneStatus {
+            pane: id,
+            status: PaneStatus::Reconnecting("backgrounded".into()),
+        }));
+        assert!(
+            !a.ime_target_ready(),
+            "a reconnect suspends IME input while preserving its pane target"
+        );
+        a.panes[&id].term.resync(40, 120, b"\x1b[8;11H");
+        a.update(UiEvent::Net(NetEvent::PaneStatus {
+            pane: id,
+            status: PaneStatus::Attached {
+                cols: 120,
+                rows: 40,
+            },
+        }));
+        assert!(a.ime_target_ready(), "the resumed snapshot restores IME input");
+        let resumed_rect = a.content_of(id).expect("resumed pane remains laid out");
+        let resumed_area = (
+            resumed_rect.x + 10.0 * cell.0,
+            resumed_rect.y + 7.0 * cell.1,
+            cell.0,
+            cell.1,
+        );
+        assert_eq!(a.ime_cursor_area(), Some(resumed_area));
+
+        let resumed_preedit = crate::keys::ime(&Ime::Preedit("かな".into(), Some((0, 6))))
+            .expect("resumed preedit is an app event");
+        let fx = a.update(resumed_preedit);
+        assert_eq!(a.ime_cursor_area(), Some(resumed_area));
+        assert!(
+            pane_inputs(&fx).is_empty(),
+            "resumed preedit sends no pane input"
+        );
+        let resumed_commit =
+            crate::keys::ime(&Ime::Commit("仮名".into())).expect("resumed commit is an app event");
+        let fx = a.update(resumed_commit);
+        assert_eq!(
+            pane_inputs(&fx),
+            vec![(id, "仮名".as_bytes().to_vec())],
+            "a post-resume composition commits exactly once to the resumed pane"
+        );
+        assert_eq!(a.ime_cursor_area(), Some(resumed_area));
+
+        a.update(UiEvent::Resized {
+            width: 1200,
+            height: 800,
+        });
+        let resized_rect = a.content_of(id).expect("focused pane remains laid out");
+        assert_eq!(
+            a.ime_cursor_area(),
+            Some((
+                resized_rect.x + 10.0 * cell.0,
+                resized_rect.y + 7.0 * cell.1,
+                cell.0,
+                cell.1,
+            )),
+            "the anchor follows the pane when the viewport changes"
+        );
+    }
+
+    fn pane_inputs(effects: &[Effect]) -> Vec<(PaneId, Vec<u8>)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Net(NetCmd::Input { pane, bytes }) => Some((*pane, bytes.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     fn attached(a: &mut App, id: PaneId, rows: u16, cols: u16) -> Vec<Effect> {

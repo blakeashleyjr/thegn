@@ -83,6 +83,8 @@ pub struct Values {
     pub theme: String,
     /// Terminal font size, logical px.
     pub font_px: f32,
+    /// The selected terminal monospaced family.
+    pub font_family: String,
     /// Frame latency mode.
     pub latency: LatencyMode,
     /// Reduced motion.
@@ -106,6 +108,7 @@ impl Default for Values {
         Self {
             theme: "prism".into(),
             font_px: 14.0,
+            font_family: "DejaVu Sans Mono".into(),
             latency: LatencyMode::Balanced,
             reduced_motion: false,
             high_contrast: false,
@@ -192,9 +195,9 @@ pub fn rows(tab: Tab, v: &Values) -> Vec<Row> {
             row(
                 SettingId::FontFace,
                 "Terminal font face",
-                "Only one bundled monospace face is available.",
+                "Use Switch font in the command palette to choose a monospaced face.",
                 Control::Choice {
-                    value: "DejaVu Sans Mono".into(),
+                    value: v.font_family.clone(),
                     can_dec: false,
                     can_inc: false,
                 },
@@ -745,14 +748,18 @@ mod tests {
     }
 
     #[test]
-    fn the_only_bundled_monospace_face_is_reported_without_a_picker_control() {
-        let rows = rows(Tab::Display, &v());
+    fn selected_monospace_face_is_reported_without_a_step_control() {
+        let values = Values {
+            font_family: "Example Mono".into(),
+            ..v()
+        };
+        let rows = rows(Tab::Display, &values);
         let row = rows.iter().find(|r| r.id == SettingId::FontFace).unwrap();
         assert_eq!(row.label, "Terminal font face");
         assert_eq!(
             row.control,
             Control::Choice {
-                value: "DejaVu Sans Mono".into(),
+                value: "Example Mono".into(),
                 can_dec: false,
                 can_inc: false,
             }

@@ -65,6 +65,7 @@ pub(super) fn topic_from_wire(t: &TopicId) -> Topic {
         TopicId::Pipeline => Topic::Pipeline,
         TopicId::Shares => Topic::Shares,
         TopicId::Notifications => Topic::Notifications,
+        TopicId::Config => Topic::Config,
         TopicId::Panel(worktree) => Topic::panel(worktree.clone()),
         TopicId::PanelSection { worktree, section } => Topic::Panel {
             worktree: worktree.clone(),
@@ -94,6 +95,7 @@ pub(super) fn topic_to_wire(t: &Topic) -> Option<TopicId> {
         Topic::Pipeline => Some(TopicId::Pipeline),
         Topic::Shares => Some(TopicId::Shares),
         Topic::Notifications => Some(TopicId::Notifications),
+        Topic::Config => Some(TopicId::Config),
         Topic::Sidebar => Some(TopicId::Sidebar),
         Topic::Panel { .. } | Topic::Other(_) => None,
     }
@@ -319,6 +321,11 @@ pub(super) fn body_from_wire(d: &ViewData) -> ViewBody {
                 truncated: v.truncated,
             })
         }
+        ViewData::Config(v) => ViewBody::Config(crate::net::ConfigData {
+            keybinds: v.keybinds.clone(),
+            keybind_layers: v.keybind_layers.clone(),
+            worktree_keybind_layers: v.worktree_keybind_layers.clone(),
+        }),
         // A body of a topic this build knows that it could not decode.
         ViewData::Malformed => ViewBody::Malformed,
         // Any topic a newer daemon adds: nothing the GUI draws yet.
@@ -940,6 +947,7 @@ mod tests {
             Topic::Status,
             Topic::Sidebar,
             Topic::Notifications,
+            Topic::Config,
             Topic::Calendar { year: 2026, month: 3 },
         ] {
             assert_eq!(topic_from_wire(&topic_to_wire(&t).unwrap()), t);
@@ -950,6 +958,7 @@ mod tests {
         );
         assert_eq!(topic_from_wire(&TopicId::Weather), Topic::Weather);
         assert_eq!(topic_to_wire(&Topic::Usage), Some(TopicId::Usage));
+        assert_eq!(topic_to_wire(&Topic::Config), Some(TopicId::Config));
         assert_eq!(
             topic_to_wire(&Topic::Notifications),
             Some(TopicId::Notifications)

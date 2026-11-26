@@ -756,6 +756,10 @@ impl App {
 
     /// Open the filter line and give it the keyboard.
     pub(super) fn start_filter(&mut self) {
+        if self.session.zoom() == thegn_ui_core::center::Grow::Fullscreen {
+            // A fullscreen pane takes the window: no sidebar to filter.
+            return;
+        }
         if !self.sidebar_visible {
             self.sidebar_visible = true;
             self.geometry();

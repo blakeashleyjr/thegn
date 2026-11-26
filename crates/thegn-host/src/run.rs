@@ -562,6 +562,30 @@ fn toggle_recorder(
     }
 }
 
+/// Record a composed frame from either terminal renderer. A writer that fell
+/// behind ends the recording with a warning; dropping the recorder lets the
+/// writer finalize and report. Returns whether the warning toast needs a redraw.
+fn record_composed_frame(
+    recorder: &mut Option<Recorder>,
+    bytes: &[u8],
+    toasts: &mut crate::toast::Toasts,
+) -> bool {
+    let Some(active) = recorder.as_mut() else {
+        return false;
+    };
+    let Ok(frame) = std::str::from_utf8(bytes) else {
+        // A non-UTF-8 frame cannot be stored as asciicast text; stop recording.
+        recorder.take();
+        return false;
+    };
+    let Err(error) = active.write_frame(frame) else {
+        return false;
+    };
+    recorder.take();
+    error == crate::recorder::FrameError::FellBehind
+        && push_recorder_overflow_warning(toasts, std::time::Instant::now())
+}
+
 pub(crate) fn push_recorder_overflow_warning(
     toasts: &mut crate::toast::Toasts,
     now: std::time::Instant,
@@ -20121,6 +20145,7 @@ async fn event_loop<T: Terminal>(
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -20136,18 +20161,7 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
-                if let Some(error) = recorder
-                    .as_mut()
-                    .and_then(|rec| rec.write_frame(recorded).err())
-                {
-                    // Dropping the recorder lets the writer finalize and report.
-                    recorder.take();
-                    if error == crate::recorder::FrameError::FellBehind {
-                        recorder_warning_damage =
-                            push_recorder_overflow_warning(&mut toasts, std::time::Instant::now());
-                    }
-                }
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),

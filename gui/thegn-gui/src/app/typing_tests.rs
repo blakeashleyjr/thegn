@@ -11,12 +11,14 @@
 
 use thegn_proto::control_dto::{GitDiffFile, GitDiffReply, GitSyncOp, SearchQueryReply, SearchReplaceReply, SearchResultRow};
 use thegn_term::input::{Key, Mods};
+use thegn_ui_core::center::Grow;
 use winit::keyboard::{Key as WKey, KeyLocation, NamedKey};
 
 use super::dialog::Purpose;
 use super::*;
 use crate::demo;
 use crate::keys::{self, Host, KeyFact, KeyPolicy, ModState};
+use crate::app::input::ImeTarget;
 use crate::net::{DaemonFeatures, MutationError};
 use crate::surfaces::Overlay;
 use crate::surfaces::diff::DiffFocus;
@@ -33,6 +35,7 @@ fn app() -> App {
         observer_readonly: true,
         sidebar_v1: true,
         git_index_v1: true,
+        git_discard_v1: true,
         search_v1: true,
         ..Default::default()
     })));
@@ -129,20 +132,111 @@ fn a_click_on_a_picker_row_only_selects_and_enter_applies() {
 }
 
 #[test]
-fn focus_panel_in_a_window_too_narrow_for_it_says_so_and_keeps_the_keyboard() {
+fn focus_panel_uses_the_full_width_details_zone_at_phone_width() {
     let mut a = panel_app();
     a.update(UiEvent::Resized {
         width: 400,
         height: 600,
     });
-    assert!(a.layout().panel.is_none(), "the panel has no room at 400px");
     act(&mut a, UiAction::FocusPanel);
-    assert_ne!(a.focus, Focus::Panel);
+    assert_eq!(a.focus, Focus::Panel);
+    assert!(a.layout().sidebar.is_none());
+    assert!(a.layout().panel.is_some());
+    assert_eq!(a.ime_target(), ImeTarget::Nowhere);
+}
+
+#[test]
+fn fullscreen_keeps_details_unavailable_even_at_phone_width() {
+    let mut a = app();
+    open_shell(&mut a, "shell-0009");
+    a.update(UiEvent::Resized {
+        width: 400,
+        height: 600,
+    });
+    act(&mut a, UiAction::FocusSidebar);
+    for _ in 0..2 {
+        act(&mut a, UiAction::Zoom);
+    }
+    assert_eq!(a.session.zoom(), Grow::Fullscreen);
+    assert_eq!(a.focus, Focus::Center);
+    assert!(a.layout().sidebar.is_none() && a.layout().panel.is_none());
+    act(&mut a, UiAction::FocusPanel);
+    assert_eq!(a.focus, Focus::Center);
+    assert!(a.layout().panel.is_none());
     assert!(
         a.notice.as_deref().is_some_and(|n| n.contains("no room")),
         "{:?}",
         a.notice
     );
+}
+
+#[test]
+fn focus_panel_does_not_unhide_details_when_fullscreen_hides_it() {
+    let mut a = panel_app();
+    open_shell(&mut a, "shell-details-fullscreen");
+    a.panel_visible = false;
+    for _ in 0..2 {
+        act(&mut a, UiAction::Zoom);
+    }
+    assert_eq!(a.session.zoom(), Grow::Fullscreen);
+
+    act(&mut a, UiAction::FocusPanel);
+
+    assert!(!a.panel_visible, "fullscreen focus preserves the saved preference");
+    assert!(a.layout().panel.is_none());
+    assert_ne!(a.focus, Focus::Panel);
+
+    act(&mut a, UiAction::Zoom);
+    assert_ne!(a.session.zoom(), Grow::Fullscreen);
+    assert!(!a.panel_visible, "leaving fullscreen keeps Details hidden");
+    assert!(a.layout().panel.is_none());
+}
+
+#[test]
+fn sidebar_filter_action_switches_the_narrow_view_before_taking_input() {
+    let mut a = app();
+    let pane = open_shell(&mut a, "shell-0011");
+    a.sidebar_visible = false;
+    a.update(UiEvent::Resized {
+        width: 400,
+        height: 600,
+    });
+    act(&mut a, UiAction::SidebarFilter);
+    assert_eq!(a.focus, Focus::Sidebar);
+    assert!(a.layout().sidebar.is_some());
+    assert!(a.layout().panes.is_empty());
+    let fx = feed(&mut a, &letter('x'));
+    assert!(nets(&fx).iter().all(|cmd| !matches!(cmd, NetCmd::Input { pane: id, .. } if *id == pane)));
+    assert_eq!(a.sb.filter.text(), "x");
+}
+
+#[test]
+fn narrow_toggle_actions_show_the_zone_their_controls_name() {
+    // Both zones hidden: the window is not "narrow" until a zone is asked for,
+    // yet the first press must put that zone on screen, not flip a flag whose
+    // effect nobody can see.
+    let mut a = app();
+    open_shell(&mut a, "shell-0013");
+    a.sidebar_visible = false;
+    a.panel_visible = false;
+    a.update(UiEvent::Resized {
+        width: 400,
+        height: 600,
+    });
+
+    act(&mut a, UiAction::TogglePanel);
+    assert_eq!(a.focus, Focus::Panel);
+    assert!(a.layout().panel.is_some());
+    act(&mut a, UiAction::TogglePanel);
+    assert_eq!(a.focus, Focus::Center);
+    assert!(a.layout().panes.iter().any(|p| p.id == a.tabs[0].focus));
+
+    act(&mut a, UiAction::ToggleSidebar);
+    assert_eq!(a.focus, Focus::Sidebar);
+    assert!(a.layout().sidebar.is_some());
+    act(&mut a, UiAction::ToggleSidebar);
+    assert_eq!(a.focus, Focus::Center);
+    assert!(a.layout().panes.iter().any(|p| p.id == a.tabs[0].focus));
 }
 
 #[test]
@@ -708,6 +802,53 @@ fn paste_register_needs_an_interactive_pane() {
 }
 
 #[test]
+fn paste_register_requires_the_terminal_zone_at_open_and_delivery() {
+    for (zone, action) in [
+        ("Sidebar", UiAction::FocusSidebar),
+        ("Details", UiAction::FocusPanel),
+    ] {
+        let (mut a, pane) = register_app();
+        a.update(UiEvent::Resized {
+            width: 400,
+            height: 600,
+        });
+        act(&mut a, action);
+        assert!(a.layout().panes.is_empty(), "{zone} hides the terminal");
+
+        let fx = act(&mut a, UiAction::PasteRegister);
+        assert!(a.dialog.is_none(), "the picker stays closed in {zone}");
+        assert!(inputs(&fx).is_empty());
+
+        let fx = act(&mut a, UiAction::Paste);
+        assert!(
+            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            "ordinary paste does not start a clipboard read from {zone}"
+        );
+
+        let mut fx = Vec::new();
+        a.paste_register('a', &mut fx);
+        assert!(inputs(&fx).is_empty(), "register bytes stay out of {pane:?}");
+        assert!(
+            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            "clipboard reads are not started from {zone}"
+        );
+
+        let mut fx = Vec::new();
+        a.paste_register(crate::registers::CLIPBOARD, &mut fx);
+        assert!(
+            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            "the register picker's clipboard choice is ignored from {zone}"
+        );
+
+        let fx = a.update(UiEvent::Paste("late clipboard result".into()));
+        assert!(
+            inputs(&fx).is_empty(),
+            "late clipboard bytes stay out of {pane:?}"
+        );
+    }
+}
+
+#[test]
 fn copying_to_a_register_keeps_it_persists_the_config_and_fills_the_default() {
     let (mut a, _) = register_app();
     let mut fx = Vec::new();
@@ -715,7 +856,7 @@ fn copying_to_a_register_keeps_it_persists_the_config_and_fills_the_default() {
     let saved = fx
         .iter()
         .find_map(|e| match e {
-            Effect::PersistConfig(c) => Some(c.clone()),
+            Effect::PersistConfig { cfg: c, .. } => Some(c.clone()),
             _ => None,
         })
         .expect("the config is saved");

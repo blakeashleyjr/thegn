@@ -7549,6 +7549,7 @@ impl ControlApi for DaemonService {
         features.push("session-program-tui".to_owned());
         features.push("session-parent".to_owned());
         features.push("git-index.v1".to_owned());
+        features.push("git-discard.v1".to_owned());
         features.push("ci-control.v1".to_owned());
         features.push("search.v1".to_owned());
         features.push("launch.v1".to_owned());

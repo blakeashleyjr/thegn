@@ -47,6 +47,10 @@ pub enum Kind {
     Launch,
     /// The theme builder.
     ThemeBuilder,
+    /// Guided setup walkthrough.
+    SetupWizard,
+    /// The seat-local now-playing panel.
+    Media,
 }
 
 impl Kind {
@@ -81,6 +85,8 @@ impl Kind {
             ),
             Self::Launch => (760.0, 620.0),
             Self::ThemeBuilder => (760.0, 640.0),
+            Self::SetupWizard => (720.0, 540.0),
+            Self::Media => (680.0, 520.0),
         }
     }
 }
@@ -237,7 +243,7 @@ pub fn geom_fit(kind: Kind, window: Rect, scale: f32, tabs: usize, fit_h: Option
             }
         }
         Kind::Diff | Kind::PullRequest | Kind::Queues | Kind::Usage | Kind::Monitor | Kind::Calendar
-        | Kind::Pipeline | Kind::Shares | Kind::ThemeBuilder => {}
+        | Kind::Pipeline | Kind::Shares | Kind::ThemeBuilder | Kind::SetupWizard | Kind::Media => {}
     }
 
     let body_h = (footer.y - top).max(0.0);
@@ -569,6 +575,8 @@ mod tests {
             Kind::Pipeline,
             Kind::Shares,
             Kind::ThemeBuilder,
+            Kind::SetupWizard,
+            Kind::Media,
         ] {
             for w in [0.0, 1.0, 40.0, 200.0, 360.0, 640.0, 955.0, 1280.0, 3000.0] {
                 for h in [0.0, 10.0, 120.0, 250.0, 654.0, 800.0, 2000.0] {

@@ -8,6 +8,7 @@ panel:review
 panel:ci
 sidebar
 status
+config
 metrics
 weather
 usage

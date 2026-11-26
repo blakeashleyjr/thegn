@@ -1,5 +1,11 @@
 use super::*;
-use crate::actions::{Ctx, Feed, Keymap, Query, SeqState, UiAction};
+use crate::actions::{Ctx, Feed, InputMode, Keymap, Query, SeqState, UiAction};
+use crate::app::{App, Effect, UiEvent};
+use crate::{
+    demo,
+    net::{NetCmd, NetEvent},
+    theme::Theme,
+};
 use thegn_gfx::pacing::Instant;
 
 fn ch(s: &str) -> Key {
@@ -80,11 +86,7 @@ impl Ev {
         if self.reported != Mods::NONE {
             assert!(g.on_modifiers(self.reported).is_none());
         }
-        let fact = KeyFact {
-            key: translate(&self.logical, self.location),
-            text: self.text.map(str::to_string),
-            physical: self.physical.and_then(physical_char),
-        };
+        let fact = key_fact(&self.logical, self.location, self.text, self.physical);
         assert!(
             g.on_key(fact, modifier_key(&self.logical, self.location), true)
                 .is_none()
@@ -265,6 +267,19 @@ fn real_alt_and_ctrl_alt_chords_stay_chords() {
 }
 
 #[test]
+#[cfg(target_arch = "wasm32")]
+fn browser_ctrl_alt_rebinds_remain_chords_when_platform_supplies_text() {
+    let input = Ev::new(linux(), ch("j"))
+        .reported(Mods::CTRL | Mods::ALT)
+        .text("∆")
+        .phys(KeyCode::KeyJ)
+        .run();
+    assert_eq!(input.key, Some(TKey::Char('j')));
+    assert_eq!(input.mods, Mods::CTRL | Mods::ALT);
+    assert_eq!(input.text, None);
+}
+
+#[test]
 fn a_released_altgr_stops_counting() {
     let mut g = ChordGate::with_policy(linux());
     let none = KeyFact {
@@ -291,12 +306,12 @@ fn a_released_altgr_stops_counting() {
 // ---- macOS Option ------------------------------------------------------------
 
 #[test]
-fn mac_option_types_characters_by_default() {
-    for (t, phys) in [
-        ("¬", KeyCode::KeyL),
-        ("™", KeyCode::Digit2),
-        ("å", KeyCode::KeyA),
-        ("∫", KeyCode::KeyB),
+fn mac_option_preserves_layout_text_while_exposing_the_meta_chord() {
+    for (t, phys, base) in [
+        ("¬", KeyCode::KeyL, 'l'),
+        ("™", KeyCode::Digit2, '2'),
+        ("å", KeyCode::KeyA, 'a'),
+        ("∫", KeyCode::KeyB, 'b'),
     ] {
         let k = Ev::new(mac(false), ch(t))
             .held(&[LeftAlt])
@@ -304,8 +319,48 @@ fn mac_option_types_characters_by_default() {
             .text(t)
             .phys(phys)
             .run();
-        assert_eq!(k, text(t.chars().next().unwrap()), "{t}");
+        assert_eq!(k.key, Some(TKey::Char(base)));
+        assert_eq!(k.mods, Mods::ALT);
+        assert_eq!(k.text.as_deref(), Some(t));
     }
+}
+
+#[test]
+fn mac_option_dead_key_press_is_silent_until_composition_commits() {
+    let dead = resolve(
+        &KeyFact {
+            key: None,
+            text: None,
+            physical: Some('e'),
+        },
+        ModState {
+            alt: true,
+            ..ModState::default()
+        },
+        mac(false),
+    );
+    assert_eq!(dead.key, None);
+    assert_eq!(dead.text, None);
+    assert_eq!(dead.mods, Mods::NONE);
+}
+
+#[test]
+fn mac_option_navigation_keeps_its_named_alt_chord() {
+    let navigation = resolve(
+        &KeyFact {
+            key: Some(TKey::Left),
+            text: None,
+            physical: None,
+        },
+        ModState {
+            alt: true,
+            ..ModState::default()
+        },
+        mac(false),
+    );
+    assert_eq!(navigation.key, Some(TKey::Left));
+    assert_eq!(navigation.text, None);
+    assert_eq!(navigation.mods, Mods::ALT);
 }
 
 #[test]
@@ -330,6 +385,108 @@ fn mac_option_as_meta_sends_the_base_letter_with_alt() {
         .phys(KeyCode::KeyB)
         .run();
     assert_eq!(k.mods, Mods::ALT);
+}
+
+#[test]
+fn mac_ctrl_option_selectors_are_chords_and_never_type_to_the_pty() {
+    for option_as_meta in [false, true] {
+        for (selector, physical, mode) in [
+            ('n', KeyCode::KeyN, InputMode::Normal),
+            ('v', KeyCode::KeyV, InputMode::VimNormal),
+            ('e', KeyCode::KeyE, InputMode::Emacs),
+        ] {
+            for dead_key_report in [false, true] {
+                // macOS winit may synthesize printable text for the chord or
+                // report a dead logical key with no text. The physical key
+                // identifies the selector in both cases.
+                let logical = if dead_key_report {
+                    Key::Dead(Some('´'))
+                } else {
+                    ch(&selector.to_string())
+                };
+                let mut event = Ev::new(mac(option_as_meta), logical)
+                    .held(&[CtrlKey, LeftAlt])
+                    .reported(Mods::CTRL | Mods::ALT)
+                    .phys(physical);
+                if !dead_key_report {
+                    event = event.text(match selector {
+                        'n' => "n",
+                        'v' => "v",
+                        'e' => "e",
+                        _ => unreachable!(),
+                    });
+                }
+                let input = event.run();
+                assert_eq!(input.key, Some(TKey::Char(selector)));
+                assert_eq!(input.mods, Mods::CTRL | Mods::ALT);
+                assert_eq!(
+                    input.text, None,
+                    "selector {selector}, option_as_meta={option_as_meta}, dead_key_report={dead_key_report}"
+                );
+
+                let mut app = App::new(Theme::default(), true);
+                app.update(UiEvent::Resized {
+                    width: 1280,
+                    height: 800,
+                });
+                app.update(UiEvent::CellSize { w: 8.0, h: 17.0 });
+                app.update(UiEvent::Net(NetEvent::worktrees(demo::worktrees())));
+                app.update(UiEvent::Net(NetEvent::sessions(demo::sessions())));
+                app.update(UiEvent::Action(UiAction::NewSession));
+                assert!(app.focused().is_some_and(|pane| pane.interactive));
+                if selector == 'n' {
+                    app.update(UiEvent::Action(UiAction::SetInputMode(
+                        InputMode::VimNormal,
+                    )));
+                }
+
+                let effects = app.update(UiEvent::Key(input));
+                assert_eq!(
+                    app.input_mode(),
+                    mode,
+                    "selector {selector}, option_as_meta={option_as_meta}, dead_key_report={dead_key_report}"
+                );
+                assert!(
+                    effects
+                        .iter()
+                        .all(|effect| !matches!(effect, Effect::Net(NetCmd::Input { .. }))),
+                    "selector {selector}, dead_key_report={dead_key_report} sent bytes to the PTY: {effects:?}"
+                );
+            }
+        }
+
+        // Without Control, Option keeps the layout text even when the physical
+        // key is one of the selector letters, and (as for every other Option
+        // press, see `mac_option_preserves_layout_text_while_exposing_the_meta_chord`)
+        // exposes the base key with Alt: it is never the Ctrl+Option selector.
+        if !option_as_meta {
+            for (glyph, physical, base) in [
+                ("ø", KeyCode::KeyN, 'n'),
+                ("√", KeyCode::KeyV, 'v'),
+                ("´", KeyCode::KeyE, 'e'),
+            ] {
+                let input = Ev::new(mac(false), ch(glyph))
+                    .held(&[LeftAlt])
+                    .reported(Mods::ALT)
+                    .text(glyph)
+                    .phys(physical)
+                    .run();
+                assert_eq!(input.key, Some(TKey::Char(base)), "{glyph}");
+                assert_eq!(input.mods, Mods::ALT, "{glyph}");
+                assert_eq!(input.text.as_deref(), Some(glyph), "{glyph}");
+            }
+        }
+
+        // Right Option used as a real AltGr layer remains text, even for a
+        // physical selector key and even when Ctrl+Alt flags are present.
+        let altgr = Ev::new(mac(option_as_meta), ch("√"))
+            .held(&[CtrlKey, AltGr])
+            .reported(Mods::CTRL | Mods::ALT)
+            .text("√")
+            .phys(KeyCode::KeyV)
+            .run();
+        assert_eq!(altgr, text('√'));
+    }
 }
 
 #[test]

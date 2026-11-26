@@ -70,7 +70,13 @@ fn key_of(km: &Keymap, b: &Binding) -> HelpKey {
 /// context-specific bindings. Empty groups are omitted.
 pub fn help(km: &Keymap) -> Vec<HelpGroup> {
     let mut global = Vec::new();
-    for b in km.bindings().iter().filter(|b| b.when == Ctxs::GLOBAL) {
+    // Mode-scoped bindings (Vim, Emacs) are not listed: this is the help for
+    // the ordinary keymap, and they only resolve inside their own mode.
+    for b in km
+        .bindings()
+        .iter()
+        .filter(|b| b.mode.is_none() && b.when == Ctxs::GLOBAL)
+    {
         entry_for(&mut global, &b.action).keys.push(key_of(km, b));
     }
     let mut groups = vec![HelpGroup {
@@ -90,7 +96,7 @@ pub fn help(km: &Keymap) -> Vec<HelpGroup> {
         for b in km
             .bindings()
             .iter()
-            .filter(|b| b.when != Ctxs::GLOBAL && b.when.has(ctx))
+            .filter(|b| b.mode.is_none() && b.when != Ctxs::GLOBAL && b.when.has(ctx))
         {
             entry_for(&mut entries, &b.action).keys.push(key_of(km, b));
         }

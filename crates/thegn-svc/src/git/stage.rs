@@ -150,6 +150,17 @@ pub trait StageOps: GitBackend {
         }
     }
 
+    /// Discard reviewed unstaged tracked content while preserving the index.
+    /// The daemon checks that the index still matches HEAD before calling this.
+    fn discard_worktree_file(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["restore", "--source=HEAD", "--worktree", "--", path],
+        )
+        .map(|_| ())
+    }
+
     /// Stage everything (`git add -A`).
     fn stage_all(&self, loc: &GitLoc) -> Result<()> {
         run_w(loc, &[], &["add", "-A"]).map(|_| ())

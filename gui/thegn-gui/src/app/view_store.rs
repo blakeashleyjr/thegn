@@ -252,6 +252,14 @@ impl ViewStore {
         }
     }
 
+    /// The daemon's full normal keybinding projection, once received.
+    pub fn config_keybinds(&self) -> Option<&crate::net::ConfigData> {
+        match &self.entries.get(&Topic::Config)?.body {
+            ViewBody::Config(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// The weather reading, once the daemon has one (`None` also while weather
     /// is off: the topic's body then carries no reading).
     pub fn weather(&self) -> Option<&crate::net::facts::WeatherFacts> {

@@ -37,6 +37,8 @@ pub mod model;
 pub mod net;
 pub mod platform;
 pub mod platform_touch;
+#[cfg(not(target_arch = "wasm32"))]
+mod recorder;
 pub mod registers;
 pub mod shell;
 pub mod sidebar_state;
@@ -53,3 +55,5 @@ pub mod net_native;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod web_ime;
