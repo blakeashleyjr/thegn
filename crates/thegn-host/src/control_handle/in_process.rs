@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use thegn_core::control::{Scope, Verb, required_scope};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
-use thegn_core::control_wire::{EventFrame, Hello, PROTO_VERSION};
+use thegn_core::control_wire::{EventFrame, FEATURE_INPUT_ACK_V1, Hello, PROTO_VERSION};
 use thegn_svc::control::ControlApi;
 use thegn_svc::control::auth::AuthCtx;
 
@@ -145,8 +145,14 @@ impl InProcessHost {
     }
 
     /// The `Hello.features` this service offers, as a client would read them.
+    ///
+    /// A listener's greeting leaves out `input-ack.v1`: it is an attach-only
+    /// feature a client negotiates through `caps`, and an in-process caller
+    /// never attaches over the wire, so both transports greet identically.
     pub(super) fn features(&self) -> Vec<String> {
-        self.svc.features()
+        let mut features = self.svc.features();
+        features.retain(|feature| feature != FEATURE_INPUT_ACK_V1);
+        features
     }
 
     /// Start the daemon's background producers named in `which` on this
@@ -273,7 +279,7 @@ impl InProcessHost {
             proto_min: PROTO_VERSION,
             proto_max: PROTO_VERSION,
             server: server_label(),
-            features: self.svc.features(),
+            features: self.features(),
             scopes,
         })
     }

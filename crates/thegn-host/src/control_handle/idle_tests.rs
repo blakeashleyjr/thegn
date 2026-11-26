@@ -142,6 +142,15 @@ fn reading_leaves_no_task_behind_and_work_exists_only_while_something_is_subscri
             metrics.num_alive_tasks() > 0,
             "a held topic runs a task, and so does the stream's pump"
         );
+        // The pump queues the frame under the gate and pulses the waker just
+        // after releasing it (never across the waker call), so a consumer that
+        // is already awake can read the frame a moment before the pulse lands.
+        for _ in 0..500 {
+            if wakes.count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(wakes.count() > 0, "the snapshot woke the frontend");
 
         // …and dropping it takes them away again.

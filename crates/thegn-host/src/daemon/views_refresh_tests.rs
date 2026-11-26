@@ -464,7 +464,11 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     recv_frames(&mut sub, 1).await;
     // Let the git panel's first build (which clears its worktree's facts and
     // pokes the sidebar, by design) and the sidebar rebuild it asks for finish.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The sidebar's pacing floor between two builds is 2s, and that rebuild
+    // waits it out on the real clock, so settle for longer than the floor: a
+    // rebuild still pending when the clock is paused would fire on the first
+    // advance and count as an idle git call.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
     let baseline: Vec<usize> = paths.iter().map(|p| recording.glyph_reads_of(p)).collect();
     assert!(
         baseline.iter().all(|reads| *reads >= 1),
@@ -483,7 +487,12 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
             tokio::task::yield_now().await;
         }
     }
-    assert_eq!(recording.total(), before, "an idle daemon made git calls");
+    assert_eq!(
+        recording.total(),
+        before,
+        "an idle daemon made git calls: {:?}",
+        recording.calls.lock().unwrap()
+    );
 
     // Correctness: a mutating verb pokes the worktree's panel. That drops wt1's
     // glyph facts and the sidebar rebuild re-reads wt1 only.
