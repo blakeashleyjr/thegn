@@ -39,7 +39,7 @@ concatenated.
 | 6   | `sessions` | empty                                                                |
 | 7   | `exit`     | JSON `{"session"[,"code"]}`                                          |
 | 8   | `lagged`   | JSON `{"missed"}`                                                    |
-| 9   | `notice`   | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind (no golden fixture yet) |
+| 9   | `notice`   | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind |
 | 10  | `view_snapshot` | view payload; header `{"topic","epoch","incarnation","rev","schema"[,"stale"[,"stale_since_ms"]]}` |
 | 11  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}` |
 | 12  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                          |
@@ -92,6 +92,7 @@ Valid frames, one per file (`*.bin` is exactly one frame):
 | `view-delta.bin`     | `ViewDelta` of `status`, rev 7 to 8                       |
 | `view-gone.bin`      | `ViewGone` for a `panel:` topic                           |
 | `input-ack.bin`      | `InputAck` for input sequence 42                          |
+| `notice.bin`         | `Notice` of kind `dispatch` with a small JSON object      |
 
 Skew cases (`*.stream` is several concatenated frames):
 

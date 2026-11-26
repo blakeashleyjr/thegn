@@ -284,8 +284,10 @@ impl ControlApi for FakeApi {
         let result = if req.branch.as_deref() == Some("missing") {
             Err(super::ControlError::NotFound("branch".into()))
         } else if req.branch.as_deref() == Some("busy") {
-            // A 429 `rate_limited`: refused before doing anything.
-            Err(super::ControlError::ResourceExhausted(
+            // A 429 `rate_limited` (the busy message on `Unavailable` is what
+            // `IntoResponse` maps to 429; `ResourceExhausted` is a 413): refused
+            // before doing anything.
+            Err(super::ControlError::Unavailable(
                 super::SEARCH_BUSY_MESSAGE.into(),
             ))
         } else if req.branch.as_deref() == Some("flaky") {
@@ -3280,7 +3282,9 @@ async fn the_fingerprint_covers_the_body_the_query_and_the_path() {
             Some(&bearer),
             key,
             serde_json::json!({"repo": "/r"}),
-            "/v1/workspaces",
+            // Another BY-KEY capability: a route that is not replayed by key
+            // (workspaces.add) never reaches the claim and answers for itself.
+            "/v1/git/sync",
         ))
         .await
         .unwrap();
@@ -3685,6 +3689,20 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
         }
         .label(),
     );
+    let inbox_read = {
+        let mut minted = auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "inbox-phone",
+            None,
+            None,
+            1_000,
+        );
+        minted.row.allow_topics = vec!["notifications".into()];
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+        minted.token
+    };
     let post = |path: &'static str, bearer: String, body: &'static str| {
         let state = r.state.clone();
         async move {
@@ -3701,7 +3719,21 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
     // The fake leaves every Lead method at its `Unimplemented` default, so an
     // authorized call answers 501 and a refused one 403.
     let authorized = StatusCode::NOT_IMPLEMENTED;
-    assert_eq!(post("/v1/overview", read.clone(), "{}").await, authorized);
+    // R9-M1: a read pairing with no `--allow-topic notifications` grant is
+    // refused the inbox-backed verbs (default-deny, as `views.get` does); the
+    // grant opens them. Verbs that do not read the inbox are not topic-gated.
+    for path in ["/v1/overview", "/v1/notifications/list"] {
+        assert_eq!(
+            post(path, read.clone(), "{}").await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(post(path, inbox_read.clone(), "{}").await, authorized, "{path}");
+    }
+    assert_eq!(
+        post("/v1/producers/status", read.clone(), "{}").await,
+        authorized
+    );
     assert_eq!(
         post("/v1/notifications/ack", read.clone(), r#"{"all":true}"#).await,
         StatusCode::FORBIDDEN

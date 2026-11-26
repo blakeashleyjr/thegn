@@ -24,3 +24,10 @@ alacritty_terminal = { version = "0.26", default-features = false }
 # The synchronized-update deadline clock (`emulator::SyncTimeout`): std's
 # `Instant` on native, `performance.now()` on wasm32-unknown-unknown.
 web-time = "1.1"
+
+[dev-dependencies]
+# Main's `locate_line_*` tests pin the emulator's tail distance against
+# `thegn_core::history`'s ring (the cross-structure contract). Test-only, and
+# `crate_boundaries.rs` exempts dev-dependencies; thegn-core does not depend on
+# this crate, so there is no cycle.
+thegn-core.workspace = true
