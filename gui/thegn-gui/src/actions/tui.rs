@@ -3,22 +3,20 @@
 //! The GUI reuses the TUI's `ACTION_SPECS` ids wherever the action is the same
 //! (see `UiAction::id`), so a `[keybinds]` line means one thing in both
 //! frontends. [`implemented`] lists the ones the GUI runs today; the test
-//! below prints, from `test/action-routes.tsv` (the audit of all 150 ids), the
+//! below prints, from `test/action-routes.tsv` (the audit of all 158 ids), the
 //! ones it does not, grouped by route.
 
 use super::id_table;
 
 /// TUI actions whose daemon verb is not in the catalog yet: the GUI implements
-/// them against the **proposed** verb (advertised as `sidebar.v1`) and refuses
-/// them, naming it, on a daemon that does not list it. `(action id, verb)`.
-/// Shrink-only in spirit: a verb that lands is no longer proposed.
-pub const PROPOSED: &[(&str, &str)] = &[
-    ("new-project", "workspaces.add"),
-    ("delete-project", "workspaces.remove"),
-    ("close-worktree", "worktrees.remove"),
-    ("move-item-up", "sidebar.reorder"),
-    ("move-item-down", "sidebar.reorder"),
-];
+/// them against the **proposed** verb and refuses them, naming it, on a daemon
+/// that does not list it. `(action id, verb)`. Shrink-only: a verb that lands
+/// is no longer proposed. Empty since `workspaces.add`, `workspaces.remove`,
+/// `worktrees.remove` and `sidebar.reorder` landed (the audit now files
+/// `new-project`, `delete-project`, `close-worktree`, `move-item-up` and
+/// `move-item-down` as `Catalog`); a `CatalogMissing` action is listed here
+/// only if the GUI is built ahead of its verb.
+pub const PROPOSED: &[(&str, &str)] = &[];
 
 /// TUI actions whose audited route is host-only or catalog-missing but that
 /// have a distinct native desktop equivalent: the recorder records the GUI's
@@ -69,7 +67,7 @@ mod tests {
             "the GUI has a native monospace font picker"
         );
         let rows = rows();
-        assert_eq!(rows.len(), 150, "the audit lists every ACTION_SPECS id");
+        assert_eq!(rows.len(), 158, "the audit lists every ACTION_SPECS id");
         for id in implemented() {
             let route = rows
                 .iter()
@@ -98,8 +96,13 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: the 69-action baseline plus the following 21 actions
-    /// now verified end to end (see `tests/` and the gate notes): `switch-account`,
+    /// The audited count: 120 of the 158 ids, i.e. the 69-action baseline plus
+    /// the following 21 actions verified end to end, the nine seat-local media
+    /// transport rows, `switch-font`, `toggle-recorder`, `setup-wizard`, the
+    /// panel, sidebar and surface actions of later rounds, and the five tab and
+    /// pane rearranging actions (`move-tab-left`, `move-tab-right`,
+    /// `move-pane-to-prev-tab`, `move-pane-to-next-tab`, `break-pane-to-tab`);
+    /// the 21 were (see `tests/` and the gate notes): `switch-account`,
     /// `switch-bundle`, `switch-identity`, `quit-kill`, `fork-session`,
     /// `mark-all-read`, `open-in-ide`, `paste-register`, `warm-pool-increment`,
     /// `warm-pool-decrement`, `open-usage`, `open-monitor`, `open-calendar`,
@@ -111,7 +114,7 @@ mod tests {
     #[test]
     fn the_implemented_count_never_shrinks() {
         assert!(
-            implemented().len() >= 90,
+            implemented().len() >= 120,
             "{} implemented",
             implemented().len()
         );
@@ -157,14 +160,15 @@ mod tests {
         // Local and Session actions are what the GUI can do client-side; the
         // rest are waiting on daemon verbs or are host-only. A ratchet: the
         // number only goes down as local/session actions land. The audited
-        // route table has at most 20 outstanding Local/Session ids; the
-        // `switch-font` action is implemented by the GUI's font picker.
+        // route table has 7 outstanding Local/Session ids: `enter-replay`,
+        // `export-cast`, `search-global` and the four drawer actions
+        // (`drawer-cycle`, `drawer-pick`, `files-drawer`, `yazi`).
         let local_session_left: usize = ["Local", "Session"]
             .iter()
             .map(|r| by_route.get(r).map_or(0, |e| e.1.len()))
             .sum();
         assert!(
-            local_session_left <= 20,
+            local_session_left <= 7,
             "implementing an action must shrink the gap, never grow it"
         );
     }

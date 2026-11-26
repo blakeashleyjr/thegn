@@ -9,6 +9,7 @@
 # shrink-only ratchet; until then, edit it with the spec table.
 apply-layout	Session	ApplyLayout
 attention-next	Session	ActivateGroup
+break-pane-to-tab	Session	BreakPaneToTab
 clone-open	CatalogMissing	workspaces.clone
 close	Session	ClosePane|CloseTab
 close-pane	Session	ClosePane
@@ -40,6 +41,7 @@ grow-strip	Local	-
 help	Local	-
 import-layout	Session	ApplyLayout
 integrate	CatalogMissing	merge.integrate
+jump-lead	CatalogMissing	lead.open
 launch-menu	Local	-
 lazygit	Session	OpenToolTab
 mark-all-read	Catalog	notify.mark_all_read
@@ -65,6 +67,10 @@ mode-vim-insert	Local	-
 mode-vim-normal	Local	-
 move-item-down	Catalog	sidebar.reorder
 move-item-up	Catalog	sidebar.reorder
+move-pane-to-next-tab	Session	MovePaneToTab
+move-pane-to-prev-tab	Session	MovePaneToTab
+move-tab-left	Session	MoveTab
+move-tab-right	Session	MoveTab
 move-worktree-to-folder	Catalog	folders.assign
 nav-down	Session	ActivateStackMember
 nav-left	Session	ActivateStackMember
@@ -85,6 +91,7 @@ notify-mode-cycle	CatalogMissing	notify.route_set
 open-calendar	Local	-
 open-ci	Local	-
 open-in-ide	Catalog	editor.open
+open-info	CatalogMissing	info.get
 open-merge-queue	Local	-
 open-monitor	Local	-
 open-pipeline-board	Local	-
@@ -110,6 +117,7 @@ resize-down	Session	ResizePane
 resize-left	Session	ResizePane
 resize-right	Session	ResizePane
 resize-up	Session	ResizePane
+retry-pullbacks	CatalogMissing	env.sync_retry
 rollback	Catalog	git.discard
 sandbox-profile	Catalog	worktrees.sandbox_profile_set
 save-layout	CatalogMissing	layouts.save

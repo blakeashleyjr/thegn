@@ -623,6 +623,64 @@ pub fn defaults() -> Vec<Binding> {
         add(lead(named(shift, key)), g, false, UiAction::ResizePane(m));
         add(lead(named(ctrl, key)), g, false, UiAction::SwapPane(m));
     }
+    // Tab and pane rearranging, on the TUI's own chords: Shift+Alt+←/→ moves
+    // the tab (a program may want these, so they yield in an interactive pane),
+    // Ctrl+Alt+Shift+←/→ moves the pane to the neighbouring tab and
+    // Ctrl+Alt+Shift+B breaks it out into a tab of its own. Not every desktop
+    // lets them through: GNOME (Mutter) takes Ctrl+Alt+Shift+←/→ to move the
+    // window to another workspace, so the leader forms below (`!`, Alt+←/→,
+    // Ctrl+Alt+←/→) are the way in from an interactive pane, as for every
+    // other action.
+    add(
+        one(named(alt | shift, Key::Left)),
+        g,
+        true,
+        UiAction::MoveTabLeft,
+    );
+    add(
+        one(named(alt | shift, Key::Right)),
+        g,
+        true,
+        UiAction::MoveTabRight,
+    );
+    add(
+        one(named(ctrl | alt | shift, Key::Left)),
+        g,
+        false,
+        UiAction::MovePaneToPrevTab,
+    );
+    add(
+        one(named(ctrl | alt | shift, Key::Right)),
+        g,
+        false,
+        UiAction::MovePaneToNextTab,
+    );
+    add(
+        one(ch(ctrl | alt | shift, 'b')),
+        g,
+        false,
+        UiAction::BreakPaneToTab,
+    );
+    add(lead(named(alt, Key::Left)), g, false, UiAction::MoveTabLeft);
+    add(
+        lead(named(alt, Key::Right)),
+        g,
+        false,
+        UiAction::MoveTabRight,
+    );
+    add(
+        lead(named(ctrl | alt, Key::Left)),
+        g,
+        false,
+        UiAction::MovePaneToPrevTab,
+    );
+    add(
+        lead(named(ctrl | alt, Key::Right)),
+        g,
+        false,
+        UiAction::MovePaneToNextTab,
+    );
+    add(lead(ch(shift, '!')), g, false, UiAction::BreakPaneToTab);
     add(lead(ch(shift, '+')), g, false, UiAction::ZoomIn);
     add(lead(ch(shift, '_')), g, false, UiAction::ZoomOut);
     add(lead(ch(shift, '<')), g, false, UiAction::SidebarNarrower);

@@ -284,6 +284,17 @@ pub enum UiAction {
     ResizePane(Move),
     /// Swap the focused pane with its neighbour in a direction.
     SwapPane(Move),
+    /// Move the shown tab one place left in its group (no wrap).
+    MoveTabLeft,
+    /// Move the shown tab one place right in its group (no wrap).
+    MoveTabRight,
+    /// Move the focused pane into the tab before this one, beside that tab's
+    /// focused pane (no wrap).
+    MovePaneToPrevTab,
+    /// Move the focused pane into the tab after this one (no wrap).
+    MovePaneToNextTab,
+    /// Move the focused pane into a new tab of its own, right after this one.
+    BreakPaneToTab,
     /// Directional navigation (the TUI's `nav-*`: the same move as focus).
     NavPane(Move),
     /// The next worktree in the sidebar's order.
@@ -536,6 +547,11 @@ impl UiAction {
             Self::Zoom => "Zoom pane (cycle)".into(),
             Self::ResizePane(m) => format!("Resize pane {}", dir_word(*m)),
             Self::SwapPane(m) => format!("Swap pane {}", dir_word(*m)),
+            Self::MoveTabLeft => "Move tab left".into(),
+            Self::MoveTabRight => "Move tab right".into(),
+            Self::MovePaneToPrevTab => "Move pane to previous tab".into(),
+            Self::MovePaneToNextTab => "Move pane to next tab".into(),
+            Self::BreakPaneToTab => "Break pane to its own tab".into(),
             Self::NavPane(m) => format!("Navigate {}", dir_word(*m)),
             Self::NextWorktree => "Next worktree".into(),
             Self::PrevWorktree => "Previous worktree".into(),
@@ -798,6 +814,11 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("swap-pane-right", A::SwapPane(Move::Right)),
         ("swap-pane-up", A::SwapPane(Move::Up)),
         ("swap-pane-down", A::SwapPane(Move::Down)),
+        ("move-tab-left", A::MoveTabLeft),
+        ("move-tab-right", A::MoveTabRight),
+        ("move-pane-to-prev-tab", A::MovePaneToPrevTab),
+        ("move-pane-to-next-tab", A::MovePaneToNextTab),
+        ("break-pane-to-tab", A::BreakPaneToTab),
         ("nav-left", A::NavPane(Move::Left)),
         ("nav-right", A::NavPane(Move::Right)),
         ("nav-up", A::NavPane(Move::Up)),

@@ -26,6 +26,9 @@
 //! | background worktree creation `creating.rs:81-86` | [`AddGroup`](super::SessionOp::AddGroup) `activate: false`, `creating: true` | then [`SetGroupCreating`](super::SessionOp::SetGroupCreating) |
 //! | warm adoption `session.rs:965-979` | [`SessionModel::adopt_group_op`](super::SessionModel::adopt_group_op) with `activate: false` | |
 //! | apply/import layout `run.rs:6389-6420` | [`ApplyLayout`](super::SessionOp::ApplyLayout) with all-new ids and `startup_input` | old panes released (killed) |
+//! | move-tab-left / -right `run.rs:28396-28402`, `Session::move_active_tab` `session.rs:1275`; tab-strip drag `Session::move_tab_to` | [`MoveTab`](super::SessionOp::MoveTab) | client resolves "before which tab" by id (no wrap; `None` = last), so a stale op still means the same thing; the active tab keeps its identity wherever it lands |
+//! | break-pane-to-tab `run.rs:28403-28414`, `Session::break_pane_to_tab` `session.rs:1337` | [`BreakPaneToTab`](super::SessionOp::BreakPaneToTab) | new tab placeholder; sole pane refused (`LastPane`); at `MAX_TABS_PER_GROUP` refused (`TabLimit`; the host has no tab cap); host's `grow = Tiled` resets are the client's own zoom |
+//! | move-pane-to-prev/next-tab `run.rs:28415-28426`, `Session::move_pane_to_adjacent_tab` `session.rs:1365` | [`MovePaneToTab`](super::SessionOp::MovePaneToTab) | client resolves the adjacent tab id (no wrap); beside the target's focused pane; the model also enforces `MAX_PANES_PER_TAB`, which the host does not on this path (a target tab at 16 panes is `PaneLimit`) |
 //! | promote to pin `run.rs:28439-28470` | [`PromotePaneToPin`](super::SessionOp::PromotePaneToPin) | moves pane identity and slot into shared pin membership |
 //! | unpin | [`UnpinPane`](super::SessionOp::UnpinPane) | one process release |
 //! | pin strip visibility / sizing | `TogglePinStrip`, `GrowPinStrip`, `ShrinkPinStrip` | shared snapshot and delta state |
@@ -45,8 +48,33 @@
 //! * Closing a tab *before* the active one by id, interactively, keeps the same
 //!   tab active; no host path does this.
 //! * A restored tree is repaired rather than discarded or kept broken.
+//! * `MoveTab` never changes *which tab is active* (the host's drag
+//!   `move_tab_to` also activates the dropped tab; a keyboard move moves the
+//!   active tab, so it stays active). `BreakPaneToTab` and `MovePaneToTab` do
+//!   change the group's shared active tab, as `AddTab` and the host do, which
+//!   moves the shared focus of any *following* client; there is no general
+//!   "cannot yank another client" property.
+//! * The model enforces limits the host does not on these paths:
+//!   `MAX_TABS_PER_GROUP` on `BreakPaneToTab` (`TabLimit`) and
+//!   `MAX_PANES_PER_TAB` on `MovePaneToTab` (`PaneLimit`; the host can exceed
+//!   16 panes through `move_pane_to_adjacent_tab`).
+//! * A pane that moves between tabs is not spawned again if it was already
+//!   eligible (the plan is diffed by pane id); the authority must in any case
+//!   never respawn a pane it already holds a runtime for.
+//! * After `BreakPaneToTab` / `MovePaneToTab` the source tab's focus, when the
+//!   moved pane held it, goes to the first pane in tree order (as for
+//!   `ClosePane`); the host picks the most recently focused survivor from its
+//!   focus history, which the model does not keep.
 //! * Two members of one stack can be swapped (they trade places); the tree used
 //!   to panic.
+//!
+//! **TODO (slice 16, F4 of review R12): op vocabulary versioning.** The three
+//! rearranging ops are variants an older peer cannot decode. Before
+//! `session.apply` carries them: (a) advertise a `Hello.features` string (for
+//! example `session.ops.rearrange.v1`) that a client checks before sending
+//! them, and (b) make a follower that cannot decode a delta request a snapshot
+//! (`Replica::resync`) instead of dropping the stream. Tracked in
+//! `openspec/changes/add-native-client/tasks.md` (4.3).
 //!
 //! # 2. Persist cadence
 //!
@@ -59,6 +87,7 @@
 //! | --- | --- | --- |
 //! | `FocusPane`, `ActivateStackMember` | none | `run.rs:27525-27597`, `pane_zoom.rs:281-291` persist nothing |
 //! | `SelectTab`, `ActivateGroup` | `PersistActive` | `persist_active_focus`, `run.rs:6791` |
+//! | `MoveTab`, `BreakPaneToTab`, `MovePaneToTab` | `Now` | `persist_session_layout` after each, `run.rs:28396-28426` |
 //! | `SplitPane`, `AddTab`, `AddGroup`, `RenamePane`, `SetGroupCreating`, `SetPaneSession`, `RespawnPane` | `Debounced` | no synchronous persist |
 //! | `ResizePane { drag: true }` | `Debounced` | one persist on release, `run.rs:17513` |
 //! | `ResizePane`, `SwapPanes`, `AnchorPane` | `Now` | `pane_geometry.rs:28,66`, `run.rs:17555` |

@@ -614,6 +614,13 @@ impl SessionHost {
         Some(self.view.grow_of(tab))
     }
 
+    /// Put `tab` back to tiled in this view: a pane that moved between tabs
+    /// leaves both of them showing their real layout (the TUI does the same).
+    /// Local, like every zoom change: the model never hears of it.
+    pub fn reset_zoom(&mut self, tab: TabId) {
+        self.view.set_grow(tab, Grow::Tiled);
+    }
+
     /// This view's zoom of the tab it shows.
     pub fn zoom(&self) -> Grow {
         self.view.tab.map_or(Grow::Tiled, |t| self.view.grow_of(t))
