@@ -568,8 +568,8 @@ impl Tree {
                 if state.loading { lines.push("Checking the local media adapter".into()); }
                 if let Some(error) = &state.error { lines.push(format!("Media adapter: {error}")); }
                 if let Some(snapshot) = &state.snapshot {
-                    lines.push(format!("Player: {}", snapshot.state.player));
-                    lines.push(format!("Now playing: {}", snapshot.state.now_playing()));
+                    lines.push(format!("Player: {}", snapshot.player));
+                    lines.push(format!("Now playing: {}", snapshot.now_playing));
                 }
             }
             _ => {}
@@ -796,7 +796,7 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
 }
 
 fn focused_pane(app: &App) -> Option<PaneId> {
-    app.tab().map(|tab| tab.focus)
+    app.input_target_id()
 }
 
 fn pane_title(app: &App, id: PaneId) -> String {

@@ -447,7 +447,20 @@ impl<'a> Painter<'a> {
 
     /// Keep a drawn run when a trace or transcript is listening. `geom` is
     /// `(advance, band height, line height)`.
-    fn record(&mut self, s: &str, x: f32, y: f32, color: Rgba, fit: Option<f32>, geom: [f32; 3]) {
+    ///
+    /// `s` is the full text; `drawn` is what the pixels show after eliding.
+    /// The trace (goldens, the recording projection) keeps `drawn`; the
+    /// transcript (accessible names) keeps `s`, so a screen reader never gets
+    /// "new …" for a long title.
+    fn record(
+        &mut self,
+        (s, drawn): (&str, &str),
+        x: f32,
+        y: f32,
+        color: Rgba,
+        fit: Option<f32>,
+        geom: [f32; 3],
+    ) {
         if self.trace.is_none() && self.transcript.is_none() {
             return;
         }
@@ -462,7 +475,7 @@ impl<'a> Painter<'a> {
             line_h: geom[2],
         };
         if let Some(t) = self.trace.as_deref_mut() {
-            t.push(run(s));
+            t.push(run(drawn));
         }
         if let Some(t) = self.transcript.as_deref_mut() {
             t.push(run(s));
@@ -493,7 +506,7 @@ impl<'a> Painter<'a> {
             self.list.push_glyph(g);
         }
         let adv = shaped.advance;
-        self.record(s, x, y, color, None, [adv, h, line]);
+        self.record((s, s), x, y, color, None, [adv, h, line]);
         adv
     }
 
@@ -535,7 +548,7 @@ impl<'a> Painter<'a> {
             self.list.push_glyph(g);
         }
         let adv = shaped.advance;
-        self.record(&fitted, x, y, color, Some(max_w), [adv, h, line]);
+        self.record((s, &fitted), x, y, color, Some(max_w), [adv, h, line]);
         adv
     }
 
@@ -599,7 +612,7 @@ impl<'a> Painter<'a> {
             pen += g.advance;
         }
         let adv = pen - x.round();
-        self.record(s, x, y, color, None, [adv, h, line]);
+        self.record((s, s), x, y, color, None, [adv, h, line]);
         adv
     }
 

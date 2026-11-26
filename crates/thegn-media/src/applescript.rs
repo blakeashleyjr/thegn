@@ -23,13 +23,25 @@ pub struct AppleScript {
     /// Target selected by the most recent snapshot. Control commands in the
     /// GUI are state-derived, so they must not re-resolve to another app.
     snapshot_app: std::sync::Mutex<Option<&'static str>>,
+    /// Whether controls use `snapshot_app` (off by default: the TUI's controls
+    /// act on whichever app is active now).
+    pin_controls: bool,
 }
 
 impl AppleScript {
     pub fn new() -> Self {
         AppleScript {
             snapshot_app: std::sync::Mutex::new(None),
+            pin_controls: false,
         }
+    }
+
+    /// Send controls to the app the last snapshot read (the GUI's
+    /// read-then-write flow).
+    #[must_use]
+    pub fn with_pinned_controls(mut self, pin: bool) -> Self {
+        self.pin_controls = pin;
+        self
     }
 
     /// Read one app; `Ok(None)` when it isn't running or is stopped.
@@ -68,7 +80,9 @@ impl AppleScript {
     }
 
     async fn selected_app(&self) -> Result<&'static str, MediaError> {
-        if let Some(app) = self.snapshot_app.lock().ok().and_then(|app| *app) {
+        if self.pin_controls
+            && let Some(app) = self.snapshot_app.lock().ok().and_then(|app| *app)
+        {
             return Ok(app);
         }
         let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;

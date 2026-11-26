@@ -1598,6 +1598,36 @@ fn singleton_font_picker_can_replace_an_unavailable_saved_family() {
     )));
 }
 
+#[test]
+fn font_picker_opens_on_the_bundled_list_and_refreshes_when_installed_fonts_arrive() {
+    let mut a = app();
+    a.update(UiEvent::FontFamilies {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    let loads = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::LoadSystemFonts)).count();
+    let fx = a.update(UiEvent::Action(UiAction::SwitchFont));
+    assert_eq!(loads(&fx), 1, "the first use asks for the installed fonts");
+    assert!(
+        a.palette.is_some(),
+        "the picker opens at once on the bundled list"
+    );
+    let fx = a.update(UiEvent::Action(UiAction::SwitchFont));
+    assert_eq!(loads(&fx), 0, "the scan is asked for once");
+    a.update(UiEvent::SystemFontsReady {
+        families: vec!["DejaVu Sans Mono".into(), "Installed Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(a.palette.as_ref().is_some_and(|palette| {
+        palette
+            .items
+            .iter()
+            .any(|item| item.action == UiAction::SelectFont("Installed Mono".into()))
+    }));
+    let fx = a.update(UiEvent::Action(UiAction::SwitchFont));
+    assert_eq!(loads(&fx), 0, "a finished scan is never repeated");
+}
+
 // ---- browser round: input-path regressions ------------------------------------
 
 fn ctrl(c: char) -> UiEvent {

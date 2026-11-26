@@ -62,7 +62,7 @@ impl Zone for Center {
     fn inputs(&mut self, cx: &BuildCx<'_>, h: &mut InputHasher) {
         let (l, a) = (cx.layout, cx.app);
         h.rect(l.center).put(&l.panes.len()).f32(cx.base_px);
-        h.put(&a.tab().map(|t| t.focus))
+        h.put(&a.input_target_id())
             .put(&(a.focus == Focus::Center))
             .put(&a.palette.is_some())
             .put(&a.sync_panes);
@@ -116,7 +116,7 @@ impl Zone for Center {
             let Some(pane) = app.panes.get(&g.id) else {
                 continue;
             };
-            let focused = app.tab().is_some_and(|tab| tab.focus == g.id);
+            let focused = app.input_target_id() == Some(g.id);
             let oid = p.id(&("pane", g.id));
             p.area(oid, g.outer, Hit::Pane(g.id));
             let hdr = g.header;
@@ -312,8 +312,8 @@ impl Zone for CenterTop {
             .put(&(a.focus == Focus::Center))
             .put(&a.palette.is_some())
             .put(&a.window_focused);
-        if let Some(tab) = a.tab()
-            && let Some(g) = l.panes.iter().find(|g| g.id == tab.focus)
+        if let Some(id) = a.input_target_id()
+            && let Some(g) = l.panes.iter().find(|g| g.id == id)
         {
             h.put(&g.id).rect(g.outer);
         }
@@ -322,8 +322,8 @@ impl Zone for CenterTop {
     fn build(&mut self, p: &mut Painter<'_>, cx: &BuildCx<'_>) {
         let (l, app) = (cx.layout, cx.app);
         let roles = p.roles();
-        if let Some(tab) = app.tab()
-            && let Some(g) = l.panes.iter().find(|g| g.id == tab.focus)
+        if let Some(id) = app.input_target_id()
+            && let Some(g) = l.panes.iter().find(|g| g.id == id)
             && (l.panes.len() > 1 || app.focus == Focus::Center)
         {
             let live = app.focus == Focus::Center && app.palette.is_none();

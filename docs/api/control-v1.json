@@ -360,6 +360,14 @@
     },
     "AttachQuery": {
       "properties": {
+        "caps": {
+          "default": null,
+          "description": "Optional wire capabilities understood by this client.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "client_id": {
           "type": "string"
         },
@@ -1493,6 +1501,13 @@
           "description": "The resource existed and was removed: stop asking (`410`).",
           "enum": [
             "gone"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The operation behind this idempotency key already ran, but its reply carried a secret and was never stored, so it cannot be replayed (`409`, never retryable: do not run it again, read the resulting state, or mint a new key if a fresh one is wanted).",
+          "enum": [
+            "already_applied"
           ],
           "type": "string"
         }
@@ -4960,7 +4975,7 @@
       "type": "object"
     },
     "TopicId": {
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic.",
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic.",
       "type": "string"
     },
     "ViewCommand": {
@@ -5479,6 +5494,16 @@
       "path": "/v1/me"
     },
     {
+      "cap": "fleet.list",
+      "method": "GET",
+      "path": "/v1/fleet"
+    },
+    {
+      "cap": "env.status",
+      "method": "GET",
+      "path": "/v1/env/status"
+    },
+    {
       "cap": "hello",
       "method": "GET",
       "path": "/v1/hello"
@@ -5497,16 +5522,6 @@
       "cap": "auth.ws_ticket",
       "method": "POST",
       "path": "/v1/auth/ws-ticket"
-    },
-    {
-      "cap": "fleet.list",
-      "method": "GET",
-      "path": "/v1/fleet"
-    },
-    {
-      "cap": "env.status",
-      "method": "GET",
-      "path": "/v1/env/status"
     },
     {
       "cap": "sessions.list",

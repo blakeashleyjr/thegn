@@ -54,6 +54,10 @@ pub struct MprisZbus {
     /// following that read stay on this process and fail stale if the well-
     /// known name is transferred in the meantime.
     snapshot_owner: std::sync::Mutex<Option<(String, String)>>,
+    /// Whether controls follow `snapshot_owner` (a read-then-write client,
+    /// the GUI) rather than re-selecting the active player each time (the
+    /// TUI, whose controls act on whatever is playing now). Off by default.
+    pin_controls: bool,
     playlist_warned: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -69,8 +73,17 @@ impl MprisZbus {
             priority,
             last: std::sync::Mutex::new(None),
             snapshot_owner: std::sync::Mutex::new(None),
+            pin_controls: false,
             playlist_warned: std::sync::Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Send controls to the player the preceding snapshot read (and fail
+    /// stale if its owner moved) instead of re-selecting the active one.
+    #[must_use]
+    pub fn with_pinned_controls(mut self, pin: bool) -> Self {
+        self.pin_controls = pin;
+        self
     }
 
     /// All `org.mpris.MediaPlayer2.*` bus names currently on the bus.
@@ -237,6 +250,9 @@ impl MprisZbus {
     /// fresh selection preserves the backend's standalone control API, while
     /// GUI read-then-write flows are pinned to the exact D-Bus process read.
     async fn control_owner(&self) -> Result<(String, String), MediaError> {
+        if !self.pin_controls {
+            return self.selected_owner().await;
+        }
         let target = self.snapshot_owner.lock().ok().and_then(|g| g.clone());
         let Some((bus, owner)) = target else {
             return self.selected_owner().await;

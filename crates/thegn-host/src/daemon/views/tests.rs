@@ -1685,6 +1685,11 @@ fn the_registry_serves_every_known_topic_kind_once() {
     ] {
         assert!(spec_for(&topic).is_some(), "{topic}");
     }
+    let config = spec_for(&TopicId::Config).unwrap();
+    assert!(
+        config.user_level && !config.time_driven,
+        "the keybind layers are personal: a read-scoped pairing needs the grant"
+    );
     let notifications = spec_for(&TopicId::Notifications).unwrap();
     assert!(notifications.user_level);
     assert!(!notifications.time_driven);

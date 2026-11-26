@@ -29,6 +29,9 @@ pub struct MprisCli {
     /// Without this, playerctl reapplies its priority filter on every command
     /// and can send state-derived writes to a newly active player.
     snapshot_player: std::sync::Mutex<Option<String>>,
+    /// Whether controls use `snapshot_player` (off by default: the TUI's
+    /// controls act on whatever the priority list selects now).
+    pin_controls: bool,
 }
 
 impl MprisCli {
@@ -36,7 +39,16 @@ impl MprisCli {
         Self {
             priority,
             snapshot_player: std::sync::Mutex::new(None),
+            pin_controls: false,
         }
+    }
+
+    /// Send controls to the player the last snapshot read (the GUI's
+    /// read-then-write flow). Reads always use the priority list.
+    #[must_use]
+    pub fn with_pinned_controls(mut self, pin: bool) -> Self {
+        self.pin_controls = pin;
+        self
     }
 
     /// Is the `playerctl` binary on `PATH`? One-shot probe, async and bounded so
@@ -47,13 +59,16 @@ impl MprisCli {
         matches!(helper::output(cmd, Limits::PROBE).await, Ok(o) if o.status.success())
     }
 
-    /// `--player=a,b,c` priority list, when configured.
-    fn player_arg(&self) -> Option<String> {
-        if let Some(player) = self
-            .snapshot_player
-            .lock()
-            .ok()
-            .and_then(|player| player.clone())
+    /// `--player=a,b,c` priority list, when configured; a control from a
+    /// pinned client uses the player the last snapshot read instead.
+    fn player_arg(&self, control: bool) -> Option<String> {
+        if control
+            && self.pin_controls
+            && let Some(player) = self
+                .snapshot_player
+                .lock()
+                .ok()
+                .and_then(|player| player.clone())
         {
             return Some(format!("--player={player}"));
         }
@@ -66,8 +81,13 @@ impl MprisCli {
 
     /// Run `playerctl <args>`, returning trimmed stdout.
     async fn run(&self, args: &[&str]) -> Result<String, MediaError> {
+        self.run_as(args, true).await
+    }
+
+    /// `run`, for a read (`control == false`) or a control.
+    async fn run_as(&self, args: &[&str], control: bool) -> Result<String, MediaError> {
         let mut cmd = Command::new("playerctl");
-        if let Some(p) = self.player_arg() {
+        if let Some(p) = self.player_arg(control) {
             cmd.arg(p);
         }
         cmd.args(args);
@@ -106,7 +126,7 @@ impl MprisCli {
 impl MediaBackend for MprisCli {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
-            let line = match self.run(&["metadata", "--format", FORMAT]).await {
+            let line = match self.run_as(&["metadata", "--format", FORMAT], false).await {
                 Ok(l) => l,
                 Err(MediaError::NoPlayer) => return Ok(None),
                 Err(e) => return Err(e),

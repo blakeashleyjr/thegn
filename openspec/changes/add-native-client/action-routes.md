@@ -85,9 +85,10 @@ The reasons:
   PTY but its runtime (`drawer_runtime`) lives in the loop, not in `Session`.
   `SetDrawer` assumes R1 moves the drawer into the session model; if it does
   not, these become `sessions.open` plus local placement.
-- Remaining media controls (6) and `voice-*` (2): chapter/fullscreen/panel and
+- Remaining media controls (5) and `voice-*` (2): chapter/fullscreen and
   chooser actions still need their GUI follow-up; voice drives microphone
-  capture. The first nine playback actions are seat-local in the native GUI.
+  capture. The first nine playback actions and the Now Playing panel
+  (`media-open-panel`) are seat-local in the native GUI.
 - `plugin-app-drafts`, `plugin-app-requests`: plugin app tabs are hosted by
   the UI process today. They stay `HostOnly` until plugin hosting has a
   client story.

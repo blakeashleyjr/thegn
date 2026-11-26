@@ -86,6 +86,12 @@ impl App {
         self.session
             .pin_strip_mut()
             .sync_model(model_pins, strip_visible, strip_ratio);
+        if self
+            .focused_pin
+            .is_some_and(|fp| !self.session.pin_strip().panes.contains(&fp.pane))
+        {
+            self.focused_pin = None;
+        }
 
         self.sync_runtimes(fx);
         self.project();
@@ -563,6 +569,7 @@ impl App {
             return;
         };
         if i != self.active {
+            self.clear_focused_pin();
             self.session.navigate(Navigate::Tab { group, tab: id });
             self.project();
             self.damage.switch = true;
@@ -581,10 +588,22 @@ impl App {
         if !visible {
             return;
         }
-        if self.session.pin_strip().panes.contains(&id) {
+        if layout.pin_panes.iter().any(|pane| pane.id == id) {
+            // A pin is not a leaf of any tab, so the model cannot focus it:
+            // this client's keyboard goes to it through `input_target_id`.
             self.session.pin_strip_mut().select(id);
+            if self.input_target_id() != Some(id) || self.focus != Focus::Center {
+                self.set_focused_pin(id);
+                self.focus = Focus::Center;
+                self.input_chrome();
+            }
+            return;
         }
-        if self.tab().is_some_and(|t| t.focus != id) || self.focus != Focus::Center {
+        if self.tab().is_some_and(|t| t.focus != id)
+            || self.focus != Focus::Center
+            || self.input_target_id() != Some(id)
+        {
+            self.clear_focused_pin();
             self.session.navigate(Navigate::ClickPane(id));
             self.project();
             self.focus = Focus::Center;
@@ -606,8 +625,7 @@ impl App {
             .map(|pane| pane.id)
             .collect();
         let Some(id) = self
-            .tab()
-            .map(|tab| tab.focus)
+            .input_target_id()
             .filter(|id| visible.contains(id))
             .or_else(|| visible.first().copied())
         else {
@@ -615,9 +633,6 @@ impl App {
             self.input_chrome();
             return;
         };
-        if self.session.pin_strip().panes.contains(&id) {
-            self.session.pin_strip_mut().select(id);
-        }
         self.focus_pane(id);
         let wanted = self.session.shown_panes();
         self.materialize(&wanted, fx);
@@ -655,14 +670,33 @@ impl App {
 
     /// Focus the pane in direction `m`.
     pub(super) fn move_focus(&mut self, m: Move) {
-        let Some(from) = self.tab().map(|t| t.focus) else {
+        let Some(from) = self.input_target_id() else {
             return;
         };
-        if let Some(n) = neighbor(&self.pane_cells(), from, m) {
-            self.session.navigate(Navigate::KeyboardPane(n));
-            self.project();
+        let cells = self.pane_cells();
+        let pins = &self.session.pin_strip().panes;
+        // From a pin, a direction key walks the strip first: the centre panes
+        // sit under the whole strip, so by distance alone they would always
+        // be nearer than the pin beside this one.
+        let target = if pins.contains(&from) {
+            let strip: Vec<_> = cells
+                .iter()
+                .copied()
+                .filter(|(id, _)| pins.contains(id))
+                .collect();
+            neighbor(&strip, from, m).or_else(|| neighbor(&cells, from, m))
+        } else {
+            neighbor(&cells, from, m)
+        };
+        if let Some(n) = target {
             if self.session.pin_strip().panes.contains(&n) {
+                // A pin is not a tab leaf (see `focus_pane`).
                 self.session.pin_strip_mut().select(n);
+                self.set_focused_pin(n);
+            } else {
+                self.clear_focused_pin();
+                self.session.navigate(Navigate::KeyboardPane(n));
+                self.project();
             }
             self.focus = Focus::Center;
             self.input_chrome();

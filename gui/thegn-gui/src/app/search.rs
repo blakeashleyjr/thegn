@@ -179,7 +179,7 @@ impl App {
         if self.focus != super::Focus::Center {
             return;
         }
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return;
         };
         if !self.layout().panes.iter().any(|pane| pane.id == id) {

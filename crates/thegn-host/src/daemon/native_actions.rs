@@ -593,7 +593,7 @@ mod tests {
                 thegn_svc::control::ControlErrorCode::ActionLocal,
             ),
             (
-                "media-open-panel",
+                "media-chapter-next",
                 thegn_svc::control::ControlErrorCode::ActionHostOnly,
             ),
             (
@@ -901,7 +901,7 @@ mod tests {
                 thegn_svc::control::ControlErrorCode::ActionLocal,
             ),
             (
-                "media-open-panel",
+                "media-chapter-next",
                 thegn_svc::control::ControlErrorCode::ActionHostOnly,
             ),
             (

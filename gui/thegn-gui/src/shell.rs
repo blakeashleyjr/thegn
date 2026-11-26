@@ -40,6 +40,9 @@ mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod outbound;
+// Streams the desktop asciicast to disk: file I/O belongs to the shell.
+#[cfg(not(target_arch = "wasm32"))]
+mod recorder;
 mod window;
 
 use clipboard::{Begin, ClipboardGate};
@@ -168,11 +171,15 @@ pub enum UserEvent {
     },
     /// A one-line message from a worker (a failed copy).
     Notice(String),
+    /// Desktop: the installed-font scan finished (`None` when the worker
+    /// failed), answering [`Effect::LoadSystemFonts`].
+    #[cfg(not(target_arch = "wasm32"))]
+    SystemFonts(Option<Box<thegn_gfx::SystemFonts>>),
     /// A profile child exited during early startup, reported to its launcher.
     #[cfg(not(target_arch = "wasm32"))]
     ProfileStartupFailed(String),
     /// Desktop: current seat-local player snapshot, or its availability error.
-    MediaSnapshot(Result<Option<thegn_media::MediaSnapshot>, String>),
+    MediaSnapshot(Result<Option<crate::surfaces::media::MediaSnapshot>, String>),
     /// The help pages the browser fetched, or why it could not.
     HelpPages(Result<Vec<String>, String>),
     /// Browser accessibility activation for a stable model node.
@@ -229,7 +236,7 @@ struct Gfx {
     view: View,
     recorder: FrameRecorder,
     #[cfg(not(target_arch = "wasm32"))]
-    cast_recorder: Option<crate::recorder::Recorder>,
+    cast_recorder: Option<recorder::Recorder>,
     #[cfg(not(target_arch = "wasm32"))]
     recording_notice: Option<String>,
     frame_start: Option<Instant>,
@@ -275,16 +282,10 @@ fn finish_gfx_inner(
         gpu,
         surface,
         renderer,
-        text: {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                CosmicText::with_system_fonts()
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                CosmicText::new()
-            }
-        },
+        // The bundled fonts only: scanning the installed ones reads every font
+        // directory and face header, which must not sit before the first
+        // frame. They arrive later (`Effect::LoadSystemFonts`).
+        text: CosmicText::new(),
         atlas,
         scene: Scene::new(),
         view: View::new(scale, theme),
@@ -455,6 +456,9 @@ pub struct Shell {
     /// Seat-local media controls are serialized through one bounded worker.
     #[cfg(not(target_arch = "wasm32"))]
     media_tx: std::sync::mpsc::SyncSender<(crate::app::MediaCommand, std::time::Instant)>,
+    /// The installed-font scan has been started (it runs at most once).
+    #[cfg(not(target_arch = "wasm32"))]
+    font_scan_started: bool,
     #[cfg(target_arch = "wasm32")]
     pending_gfx: std::rc::Rc<std::cell::RefCell<Option<Result<Gfx, String>>>>,
     /// Browser: where the pairing confirmation's answer goes (`web_live`
@@ -763,6 +767,8 @@ impl Shell {
             setup_marker_pending: persist_first_setup,
             #[cfg(not(target_arch = "wasm32"))]
             media_tx,
+            #[cfg(not(target_arch = "wasm32"))]
+            font_scan_started: false,
             #[cfg(target_arch = "wasm32")]
             pending_gfx: Default::default(),
             #[cfg(target_arch = "wasm32")]
@@ -956,17 +962,29 @@ impl Shell {
         // and input; winit 0.30 does not forward Android content-rect changes.
         #[cfg(not(target_arch = "wasm32"))]
         self.core.pacer.set_visibility(Visibility::Focused);
+        // A saved family the bundled fonts do not have can only be an
+        // installed one: the scan starts now (after the window exists) and
+        // the picker list is reported when it answers.
+        let mut awaiting_fonts = false;
         if let Some(family) = self.opts.config.font_family.as_deref() {
             if !gfx.text.set_monospace_family(family) {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    awaiting_fonts = true;
+                    self.start_font_scan();
+                }
+                #[cfg(target_arch = "wasm32")]
                 log::warn!("configured monospace font is unavailable: {family}");
             }
         }
-        let font_families = gfx.text.monospace_families();
-        let selected_font = gfx.text.monospace_family().to_string();
-        self.update_no_loop(UiEvent::FontFamilies {
-            families: font_families,
-            selected: selected_font,
-        });
+        if !awaiting_fonts {
+            let font_families = gfx.text.monospace_families();
+            let selected_font = gfx.text.monospace_family().to_string();
+            self.update_no_loop(UiEvent::FontFamilies {
+                families: font_families,
+                selected: selected_font,
+            });
+        }
         // A saved font size takes effect before the first cell is measured.
         gfx.view.set_font_px(&mut gfx.text, self.app.mono_px);
         let cell = gfx.view.cell_size(&mut gfx.text);
@@ -1327,6 +1345,7 @@ impl Shell {
                         self.apply(fx, event_loop);
                     }
                 }
+                Effect::LoadSystemFonts => self.load_system_fonts(event_loop),
                 Effect::ReadClipboard => self.read_clipboard(event_loop),
                 Effect::WriteClipboard(text) => self.write_clipboard(text),
                 Effect::OpenUrl(url) => self.open_url(&url, event_loop),
@@ -1414,7 +1433,7 @@ impl Shell {
                     }
                 }
             } else {
-                match crate::recorder::Recorder::start(&self.app) {
+                match recorder::Recorder::start(&self.app) {
                     Ok((recorder, _path)) => {
                         g.view.set_recording_capture(true);
                         // Trace the complete retained scene once so the first
@@ -1608,6 +1627,97 @@ impl Shell {
                 .app
                 .update(UiEvent::Notice("paste: clipboard unavailable".into()));
             self.apply(fx, event_loop);
+        }
+    }
+
+    /// Start the installed-font scan once, on a worker. The loop never waits
+    /// for it: the worker answers through the event-loop proxy, which wakes
+    /// the loop, so there is no timer and no polling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_font_scan(&mut self) {
+        if std::mem::replace(&mut self.font_scan_started, true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        // TODO(qos): declare a Utility thread class once `platform::qos` moves
+        // to a leaf crate the GUI can link (as `net_native.rs`).
+        let spawned = std::thread::Builder::new()
+            .name("thegn-gui-fonts".into())
+            .spawn(move || {
+                let scanned = std::panic::catch_unwind(thegn_gfx::SystemFonts::scan)
+                    .ok()
+                    .map(Box::new);
+                // best-effort: the loop is gone only while the app exits.
+                let _ = proxy.send_event(UserEvent::SystemFonts(scanned));
+            });
+        if let Err(error) = spawned {
+            log::error!("could not start the font scan: {error}");
+            self.font_scan_started = false;
+            let _ = self
+                .proxy
+                .send_event(UserEvent::SystemFonts(None));
+        }
+    }
+
+    /// The font picker (or a saved family) needs the installed fonts. The
+    /// browser has none to scan: its catalog is already complete.
+    fn load_system_fonts(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = event_loop;
+            self.start_font_scan();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(g) = self.gfx.as_mut() {
+            let families = g.text.monospace_families();
+            let selected = g.text.monospace_family().to_string();
+            let fx = self
+                .app
+                .update(UiEvent::SystemFontsReady { families, selected });
+            self.apply(fx, event_loop);
+        }
+    }
+
+    /// The scan answered: merge the installed fonts, re-apply the saved
+    /// family now that it can resolve, and tell the app.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_fonts_ready(
+        &mut self,
+        scanned: Option<Box<thegn_gfx::SystemFonts>>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let Some(g) = self.gfx.as_mut() else {
+            // No window to draw with (a suspended mobile surface): allow a
+            // later request to scan again.
+            self.font_scan_started = false;
+            return;
+        };
+        match scanned {
+            Some(fonts) => g.text.install_system_fonts(*fonts),
+            None => {
+                self.app.notice = Some("installed fonts are unavailable".into());
+            }
+        }
+        let saved = self
+            .app
+            .surfaces
+            .prefs
+            .font_family
+            .clone()
+            .or_else(|| self.opts.config.font_family.clone());
+        let mut cell = None;
+        if let Some(family) = saved.as_deref()
+            && g.text.monospace_family() != family
+            && g.text.set_monospace_family(family)
+        {
+            g.view.set_font_px(&mut g.text, self.app.mono_px);
+            cell = Some(g.view.cell_size(&mut g.text));
+        }
+        let families = g.text.monospace_families();
+        let selected = g.text.monospace_family().to_string();
+        self.update(UiEvent::SystemFontsReady { families, selected }, event_loop);
+        if let Some((w, h)) = cell {
+            self.update(UiEvent::CellSize { w, h }, event_loop);
         }
     }
 
@@ -1970,6 +2080,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Notice(n) => self.update(UiEvent::Notice(n), event_loop),
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::SystemFonts(scanned) => self.system_fonts_ready(scanned, event_loop),
             #[cfg(not(target_arch = "wasm32"))]
             UserEvent::ProfileStartupFailed(n) => self.update(UiEvent::Notice(n), event_loop),
             UserEvent::MediaSnapshot(result) => self.update(UiEvent::MediaSnapshot(result), event_loop),
@@ -2395,7 +2507,10 @@ fn spawn_media_worker(
                 }
             };
             while let Ok((command, enqueued_at)) = rx.recv() {
-                let result = runtime.block_on(run_media_command(command, enqueued_at));
+                // `thegn_media`'s types stop here: the app sees the GUI's own.
+                let result = runtime
+                    .block_on(run_media_command(command, enqueued_at))
+                    .map(|snapshot| snapshot.as_ref().map(crate::surfaces::media::MediaSnapshot::from));
                 let _ = proxy.send_event(UserEvent::MediaSnapshot(result));
             }
         })
@@ -2430,6 +2545,9 @@ async fn run_media_command(
             mpv_socket: "/tmp/mpvsocket".into(),
             mpd_socket: "127.0.0.1:6600".into(),
             mpd_password: None,
+            // The panel reads, then writes: a control acts on the player the
+            // snapshot it shows came from.
+            pin_controls: true,
         }),
     )
     .await

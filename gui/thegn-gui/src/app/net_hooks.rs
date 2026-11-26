@@ -38,7 +38,7 @@ pub fn sanitize(s: &str, max: usize) -> String {
 impl App {
     /// A pane's program emitted a terminal event.
     pub(super) fn on_term_event(&mut self, pane: PaneId, event: TermEvent, fx: &mut Vec<Effect>) {
-        let in_front = self.window_focused && self.tab().is_some_and(|t| t.focus == pane);
+        let in_front = self.window_focused && self.input_target_id() == Some(pane);
         match event {
             TermEvent::Title(t) => {
                 if let Some(p) = self.panes.get_mut(&pane) {
@@ -125,7 +125,7 @@ impl App {
     /// focus) is covered by this one check.
     pub(super) fn report_focus(&mut self, fx: &mut Vec<Effect>) {
         let now = (self.window_focused && self.focus == Focus::Center)
-            .then(|| self.tab().map(|t| t.focus))
+            .then(|| self.input_target_id())
             .flatten();
         if let Some(id) = now
             && let Some(p) = self.panes.get_mut(&id)

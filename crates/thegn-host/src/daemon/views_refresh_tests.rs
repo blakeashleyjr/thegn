@@ -234,7 +234,7 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
     );
     assert_eq!(
         marked(|spec| spec.user_level),
-        ["weather", "usage", "notifications", "calendar", "shares"]
+        ["config", "weather", "usage", "notifications", "calendar", "shares"]
     );
 }
 

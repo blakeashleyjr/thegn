@@ -54,7 +54,7 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
                 g,
                 pad,
                 &mut y,
-                &snapshot.state.player,
+                &snapshot.player,
                 &body,
                 roles.text,
                 line_h,
@@ -64,18 +64,18 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
                 g,
                 pad,
                 &mut y,
-                &snapshot.state.now_playing(),
+                &snapshot.now_playing,
                 &body,
                 roles.text,
                 line_h,
             );
-            if !snapshot.state.album.is_empty() {
+            if !snapshot.album.is_empty() {
                 line(
                     p,
                     g,
                     pad,
                     &mut y,
-                    &snapshot.state.album,
+                    &snapshot.album,
                     &caption,
                     roles.text_2,
                     caption_h,
@@ -86,16 +86,12 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
                 g,
                 pad,
                 &mut y,
-                &format!(
-                    "Adapter: auto · available · state: {:?}",
-                    snapshot.state.state
-                ),
+                &format!("Adapter: auto · available · state: {}", snapshot.state),
                 &caption,
                 roles.text_2,
                 caption_h,
             );
-            if let (Some(position), Some(length)) = (snapshot.state.position, snapshot.state.length)
-            {
+            if let (Some(position), Some(length)) = (snapshot.position, snapshot.length) {
                 line(
                     p,
                     g,
@@ -107,18 +103,7 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
                     caption_h,
                 );
             }
-            let caps = snapshot.caps;
-            let controls = [
-                ("shuffle", caps.shuffle),
-                ("repeat", caps.loop_mode),
-                ("volume", caps.volume),
-                ("seek", caps.seek),
-                ("chapters", caps.chapters),
-                ("fullscreen", caps.fullscreen),
-            ]
-            .into_iter()
-            .filter_map(|(name, enabled)| enabled.then_some(name))
-            .collect::<Vec<_>>();
+            let controls = snapshot.caps.labels();
             let label = if controls.is_empty() {
                 "Available controls: playback only".to_string()
             } else {

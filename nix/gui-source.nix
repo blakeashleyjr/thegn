@@ -12,7 +12,7 @@
 #                                    path-depended crates write `version.workspace
 #                                    = true` / `dep.workspace = true`, which cargo
 #                                    resolves by walking up to this file.
-#   - `crates/thegn-{proto,ui-core,term,client}`
+#   - `crates/thegn-{proto,ui-core,term,client,media}`
 #   - `vendor/alacritty_terminal`    `[patch.crates-io]` in gui/Cargo.toml
 #   - `docs/help`                    the TUI's help pages, embedded by
 #                                    `surfaces/help_pages.rs` (`include_str!`)
@@ -35,6 +35,7 @@
     "crates/thegn-ui-core"
     "crates/thegn-term"
     "crates/thegn-client"
+    "crates/thegn-media"
     "vendor/alacritty_terminal"
     "test/action-routes.tsv"
     "docs/help"

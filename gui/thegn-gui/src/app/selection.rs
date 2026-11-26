@@ -372,7 +372,7 @@ impl App {
 
     /// The selection's text, when there is one.
     pub fn selected_text(&self) -> Option<String> {
-        let id = self.tab()?.focus;
+        let id = self.input_target_id()?;
         let p = self.panes.get(&id)?;
         p.term.lock().selection_text().filter(|t| !t.is_empty())
     }
@@ -391,7 +391,7 @@ impl App {
 
     /// Copy the focused pane's visible screen (the TUI's `copy-pane`).
     pub(super) fn copy_pane(&mut self, fx: &mut Vec<Effect>) {
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return;
         };
         let Some(p) = self.panes.get(&id) else { return };

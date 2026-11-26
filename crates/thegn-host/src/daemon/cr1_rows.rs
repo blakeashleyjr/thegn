@@ -82,12 +82,14 @@ fn reviewed_discard_classification_matches(
     path: &str,
     untracked: bool,
 ) -> Result<bool, String> {
-    let literal = format!(":(literal){path}");
+    // `--literal-pathspecs` (not `:(literal)` magic): the magic is itself
+    // disabled by an exported `GIT_LITERAL_PATHSPECS=1`, which would make
+    // these queries match nothing and let a staged path pass as untracked.
     let indexed = git
-        .git_text(&["ls-files", "--stage", "-z", "--", &literal])
+        .git_text(&["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path])
         .map_err(|error| format!("could not read index: {error}"))?;
     let in_head = git
-        .git_text(&["ls-tree", "-z", "HEAD", "--", &literal])
+        .git_text(&["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", path])
         .map_err(|error| format!("could not read HEAD tree: {error}"))?;
     if untracked {
         Ok(indexed.is_empty() && in_head.is_empty())
@@ -96,13 +98,14 @@ fn reviewed_discard_classification_matches(
     } else {
         let staged = git
             .git_text(&[
+                "--literal-pathspecs",
                 "diff",
                 "--cached",
                 "--name-only",
                 "-z",
                 "HEAD",
                 "--",
-                &literal,
+                path,
             ])
             .map_err(|error| format!("could not compare index with HEAD: {error}"))?;
         Ok(staged.is_empty())
