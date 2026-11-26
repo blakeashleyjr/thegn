@@ -63,11 +63,13 @@ impl CellFlags {
     }
 
     /// This set with `other` added.
+    #[must_use]
     pub const fn with(self, other: CellFlags) -> CellFlags {
         CellFlags(self.0 | other.0)
     }
 
     /// This set with its underline kind replaced.
+    #[must_use]
     pub const fn with_underline(self, kind: UnderlineKind) -> CellFlags {
         CellFlags((self.0 & !Self::UNDERLINE_MASK) | ((kind as u16) << Self::UNDERLINE_SHIFT))
     }

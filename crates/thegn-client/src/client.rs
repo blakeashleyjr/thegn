@@ -200,6 +200,7 @@ impl Client {
     }
 
     /// Replace the reconnect policy for streams opened from now on.
+    #[must_use]
     pub fn with_reconnect(mut self, policy: ReconnectPolicy) -> Self {
         self.policy = policy;
         self

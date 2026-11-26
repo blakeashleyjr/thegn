@@ -44,6 +44,7 @@ impl Mods {
     }
 
     /// These modifiers minus `other`.
+    #[must_use]
     pub const fn without(self, other: Mods) -> Mods {
         Mods(self.0 & !other.0)
     }

@@ -209,10 +209,7 @@ impl Zone for SurfaceBox {
             Overlay::Help(_)
             | Overlay::Keymap(_)
             | Overlay::ThemeBuilder(_)
-            | Overlay::SetupWizard(_) => {}
-            Overlay::Help(_)
-            | Overlay::Keymap(_)
-            | Overlay::ThemeBuilder(_)
+            | Overlay::SetupWizard(_)
             | Overlay::Media(_)
             | Overlay::Replay(_) => {}
         }

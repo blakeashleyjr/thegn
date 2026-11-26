@@ -1,6 +1,8 @@
 //! Compare the renderer's own showcase scenes on the CPU and a real GPU.
 
 #![cfg(feature = "cpu")]
+// The skip note and per-scene deltas go to stderr for the developer reading the run.
+#![allow(clippy::disallowed_macros)]
 
 use std::path::PathBuf;
 

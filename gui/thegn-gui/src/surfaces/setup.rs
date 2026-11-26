@@ -134,7 +134,8 @@ impl SetupState {
         }
     }
 
-    pub fn next(&mut self) -> bool {
+    /// Move to the next step; `false` when already on the last one.
+    pub fn advance(&mut self) -> bool {
         self.visited |= 1 << self.current.min(7);
         if self.current + 1 < Step::ALL.len() {
             self.current += 1;

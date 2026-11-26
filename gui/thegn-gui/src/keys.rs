@@ -271,7 +271,7 @@ pub fn resolve(f: &KeyFact, ms: ModState, p: KeyPolicy) -> KeyInput {
     // letters carry text even though the user pressed a shortcut. Recognize
     // selectors from the physical key when possible and discard that
     // synthesized text. A real AltGr key still owns its layout layer.
-    let selector_key = f.physical.or_else(|| match f.key {
+    let selector_key = f.physical.or(match f.key {
         Some(TKey::Char(c)) => Some(c),
         _ => None,
     });

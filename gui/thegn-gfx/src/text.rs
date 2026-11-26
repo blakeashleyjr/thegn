@@ -1378,8 +1378,7 @@ mod tests {
                     .layout_runs()
                     .next()
                     .expect("fixture line")
-                    .glyphs
-                    .clone();
+                    .glyphs;
                 assert_eq!(glyphs.len(), 4);
                 let face = text
                     .fonts

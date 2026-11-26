@@ -2478,8 +2478,11 @@ mod tests {
         );
 
         let linked_script_path = linked.to_string_lossy().replace('\'', "'\\''");
+        // The pane stays live (`exec cat`, like every other actor test) until the
+        // explicit Kill below: a pane that ends on its own after a fixed sleep
+        // closes the mailbox, and the teardown `send` raced that exit.
         let script = format!(
-            "printf 'pane-checkout-started\\n'; git -C '{linked_script_path}' checkout -q -b pane-checkout; sleep 0.3"
+            "printf 'pane-checkout-started\\n'; git -C '{linked_script_path}' checkout -q -b pane-checkout; exec cat"
         );
         let BuiltActor {
             mut actor,

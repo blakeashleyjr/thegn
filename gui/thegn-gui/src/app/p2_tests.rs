@@ -87,15 +87,16 @@ fn shown() -> (App, String) {
     (a, path)
 }
 
-fn session_action(
-    fx: &[Effect],
-) -> Option<(
+/// A `session.action` call: (action id, session, worktree, args, request key).
+type SessionActionCall = (
     String,
     Option<String>,
     Option<String>,
     serde_json::Value,
     u64,
-)> {
+);
+
+fn session_action(fx: &[Effect]) -> Option<SessionActionCall> {
     nets(fx).into_iter().find_map(|cmd| match cmd {
         NetCmd::SessionAction(i) => Some((
             i.id.clone(),

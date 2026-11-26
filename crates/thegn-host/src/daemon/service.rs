@@ -7167,9 +7167,9 @@ impl ControlApi for DaemonService {
             self.with_db(move |db| {
                 use thegn_core::store::WorkspaceStore;
                 // Fail closed: an unregistered path must not read as "inherits".
-                if !db
+                if db
                     .repo_root_for(&query.worktree)?
-                    .is_some_and(|root| !root.is_empty())
+                    .is_none_or(|root| root.is_empty())
                 {
                     return Ok(Err(ControlError::NotFound(format!(
                         "{} is not a registered worktree",
@@ -7209,9 +7209,9 @@ impl ControlApi for DaemonService {
                 // The store setter upserts, so an unregistered path would
                 // gain a stray worktree row: require registration first,
                 // exactly like `thegn sandbox profile set`.
-                if !db
+                if db
                     .repo_root_for(&req.worktree)?
-                    .is_some_and(|root| !root.is_empty())
+                    .is_none_or(|root| root.is_empty())
                 {
                     return Ok(Err(ControlError::NotFound(format!(
                         "{} is not a registered worktree",

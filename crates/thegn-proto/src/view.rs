@@ -241,6 +241,7 @@ impl TopicId {
     /// This topic in its one canonical spelling (a `panel:` path normalised as
     /// [`TopicId::parse`] does; every other topic is already canonical). Apply
     /// it to any topic built by hand before using it as a key.
+    #[must_use]
     pub fn canonical(&self) -> TopicId {
         match self {
             TopicId::Panel(path) => {

@@ -977,7 +977,7 @@ impl App {
             let typed = k.text.as_deref().unwrap_or("");
             if typed.eq_ignore_ascii_case("s") {
                 if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
-                    state.next();
+                    state.advance();
                 }
                 self.input_chrome();
                 return;
@@ -1001,7 +1001,7 @@ impl App {
                 }
                 Some(keys::OKey::Right | keys::OKey::Down) => {
                     if let Some(Overlay::SetupWizard(state)) = &mut self.surfaces.overlay {
-                        state.next();
+                        state.advance();
                     }
                 }
                 Some(keys::OKey::Enter | keys::OKey::Space) => {
@@ -2000,7 +2000,7 @@ impl App {
                 let (step, finished) = match &mut self.surfaces.overlay {
                     Some(Overlay::SetupWizard(state)) => {
                         let step = state.step();
-                        (step, !state.next())
+                        (step, !state.advance())
                     }
                     _ => return,
                 };

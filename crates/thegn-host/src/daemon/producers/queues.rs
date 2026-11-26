@@ -393,7 +393,7 @@ mod tests {
         });
         // Another test's pass may be running too, so the answer is not asserted;
         // the wait must return (woken or timed out), and ours must be over.
-        let _ = wait_for_passes_idle(Duration::from_secs(10));
+        wait_for_passes_idle(Duration::from_secs(10));
         ender.join().unwrap();
         let slots = PASSES.slots.lock().unwrap();
         assert!(matches!(

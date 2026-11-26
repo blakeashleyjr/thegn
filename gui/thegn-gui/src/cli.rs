@@ -529,9 +529,6 @@ pub fn resolve_profile(cli_profile: Option<&str>) -> Result<ResolvedProfile, Str
             }
         }
     } else {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
         let inherited_state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
         let inherited_root = std::env::var_os("THEGN_DIR").map(PathBuf::from);
         let was_profiled_state = inherited_root
@@ -691,7 +688,7 @@ fn configured_socket(roots: &ProfileRoots) -> Option<PathBuf> {
                 .and_then(toml::Value::as_str)
                 .map(PathBuf::from)
         })
-        .last()
+        .next_back()
 }
 
 fn discover_profile_socket(state_dir: &Path) -> Option<PathBuf> {

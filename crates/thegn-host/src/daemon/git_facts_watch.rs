@@ -40,6 +40,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,7 @@ impl Entry {
 }
 
 impl Pending {
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -243,7 +245,6 @@ enum Msg {
 struct Running {
     tx: Sender<Msg>,
     watched: HashSet<String>,
-    alive: Arc<AtomicBool>,
 }
 
 /// The watcher handle a hub owns. Cheap while idle: one `Mutex<Option<..>>`.
@@ -266,6 +267,7 @@ impl GitFactsWatch {
 
     /// Whether the watcher thread exists (it exists exactly while some
     /// worktree is wanted).
+    #[cfg(test)]
     pub(super) fn is_running(&self) -> bool {
         self.running
             .lock()
@@ -316,14 +318,17 @@ impl GitFactsWatch {
         }
         if running.is_none() {
             let (tx, rx) = mpsc::channel::<Msg>();
+            #[cfg(test)]
             let alive = Arc::new(AtomicBool::new(true));
             let spawned = {
                 let tx = tx.clone();
+                #[cfg(test)]
                 let alive = alive.clone();
                 let on_change = on_change();
                 thegn_core::thread_name::try_spawn_named("thegn-gitwatch", move || {
                     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
                     run(rx, tx, on_change);
+                    #[cfg(test)]
                     alive.store(false, Ordering::Release);
                 })
             };
@@ -334,13 +339,11 @@ impl GitFactsWatch {
                         *self
                             .last_alive
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(alive.clone());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(alive);
                     }
                     *running = Some(Running {
                         tx,
                         watched: HashSet::new(),
-                        alive,
                     });
                 }
                 Err(error) => {
