@@ -144,14 +144,14 @@ impl App {
 
     /// Jump to the oldest line of the focused pane.
     pub(super) fn scroll_to_top(&mut self) {
-        if let Some(id) = self.tab().map(|t| t.focus) {
+        if let Some(id) = self.input_target_id() {
             self.scroll_pane(id, i32::MAX);
         }
     }
 
     /// Jump to the live tail of the focused pane.
     pub(super) fn scroll_to_bottom(&mut self) {
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return;
         };
         let Some(p) = self.panes.get_mut(&id) else {

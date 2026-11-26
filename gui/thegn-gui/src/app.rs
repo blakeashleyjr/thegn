@@ -82,6 +82,15 @@ pub enum UiEvent {
         /// Height.
         h: f32,
     },
+    /// The installed fonts finished loading (or failed to): the families of
+    /// the full catalog and the terminal family now in use. Answers
+    /// [`Effect::LoadSystemFonts`].
+    SystemFontsReady {
+        /// Picker entries.
+        families: Vec<String>,
+        /// Current terminal family.
+        selected: String,
+    },
     /// Monospaced families exposed by the renderer and its active family.
     FontFamilies {
         /// Picker entries.
@@ -135,7 +144,7 @@ pub enum UiEvent {
     Net(NetEvent),
     /// Seat-local media snapshot returned by the native media worker (the
     /// browser build answers a media command with an error through it).
-    MediaSnapshot(Result<Option<thegn_media::MediaSnapshot>, String>),
+    MediaSnapshot(Result<Option<crate::surfaces::media::MediaSnapshot>, String>),
     /// The loop woke: collect pane output (dirty flags).
     PaneOutput {
         /// The loop's clock.
@@ -212,6 +221,9 @@ pub enum Effect {
     /// The terminal monospace family changed: the shell refreshes metrics and
     /// reports the resulting cell size without replacing terminal contents.
     SetFontFamily(String),
+    /// Load the installed fonts off the loop (the first frame uses the bundled
+    /// ones) and answer with [`UiEvent::SystemFontsReady`].
+    LoadSystemFonts,
     /// The user answered the pairing confirmation: `true` pairs with the
     /// origin it showed, `false` cancels. Sent exactly once per prompt.
     PairDecision(bool),
@@ -330,6 +342,29 @@ pub struct Tab {
     pub tree: CenterTree,
     /// This client's focused pane.
     pub focus: PaneId,
+}
+
+/// Where the installed-font catalog stands. The first frame uses the bundled
+/// fonts; the scan starts when something needs the installed ones (the font
+/// picker, or a saved family the bundled set does not have).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontScan {
+    /// Nothing asked for the installed fonts yet.
+    Idle,
+    /// The shell is scanning them.
+    Requested,
+    /// The catalog is complete.
+    Done,
+}
+
+/// A pin holding this client's keyboard (see [`App::input_target_id`]). The
+/// anchor is the tab and tab-leaf focus it was taken from: while either has
+/// moved, the pin no longer has the keyboard.
+#[derive(Clone, Copy, Debug)]
+struct FocusedPin {
+    pane: PaneId,
+    tab: Option<TabId>,
+    anchor: PaneId,
 }
 
 /// Where keys go.
@@ -572,6 +607,8 @@ pub struct App {
     overlay_unsubscribe: Option<Topic>,
     /// The focused pane while keys go to the center (focus-move detection).
     last_center_focus: Option<PaneId>,
+    /// The pin holding this client's keyboard, if any (see [`App::input_target_id`]).
+    focused_pin: Option<FocusedPin>,
     /// The worktree the panel last asked about.
     panel_shown: Option<String>,
     /// Git refresh deadlines per worktree (debounced after output).
@@ -583,6 +620,10 @@ pub struct App {
     pub font_families: Vec<String>,
     /// Active terminal family.
     pub mono_family: String,
+    /// Where the installed-font catalog stands (see [`FontScan`]).
+    font_scan: FontScan,
+    /// The font picker is open on the bundled list while the scan runs.
+    font_picker_waiting: bool,
     /// Let a program set the system clipboard (OSC 52). Off by default:
     /// terminal output is attacker-influenced.
     pub osc52_write: bool,
@@ -744,11 +785,14 @@ impl App {
             calendar_zone: None,
             overlay_unsubscribe: None,
             last_center_focus: None,
+            focused_pin: None,
             panel_shown: None,
             git_due: HashMap::new(),
             git_last: HashMap::new(),
             mono_px: MONO_PX_DEFAULT,
             font_families: Vec::new(),
+            font_scan: FontScan::Idle,
+            font_picker_waiting: false,
             mono_family: "DejaVu Sans Mono".into(),
             osc52_write: false,
             focus_reported: None,
@@ -808,7 +852,44 @@ impl App {
 
     /// The focused pane of the active tab.
     pub fn focused(&self) -> Option<&Pane> {
-        self.tab().and_then(|t| self.panes.get(&t.focus))
+        self.input_target_id().and_then(|id| self.panes.get(&id))
+    }
+
+    /// The pane that receives typing, paste, search, scroll and selection: a
+    /// focused pin while the strip shows it, else the active tab's focused
+    /// pane. The shared model's `focused` stays a tab leaf (a pin leaves its
+    /// tab's tree), so which pin has *this client's* keyboard lives here.
+    /// Every input path asks this one accessor.
+    pub fn input_target_id(&self) -> Option<PaneId> {
+        self.focused_pin_id()
+            .or_else(|| self.tab().map(|t| t.focus))
+    }
+
+    /// The focused pin, while it is a pin, the strip shows it, and neither
+    /// the tab nor the pane the keyboard was last on has moved since.
+    fn focused_pin_id(&self) -> Option<PaneId> {
+        let fp = self.focused_pin.as_ref()?;
+        let tab = self.tab()?;
+        (tab.id == fp.tab
+            && tab.focus == fp.anchor
+            && self.session.model().pin_strip_visible
+            && self.session.pin_strip().panes.contains(&fp.pane))
+        .then_some(fp.pane)
+    }
+
+    /// Give the keyboard to pin `pane`, remembering the tab leaf focus it
+    /// was taken from so any later move of the tab's own focus ends it.
+    pub(super) fn set_focused_pin(&mut self, pane: PaneId) {
+        self.focused_pin = self.tab().map(|t| FocusedPin {
+            pane,
+            tab: t.id,
+            anchor: t.focus,
+        });
+    }
+
+    /// The keyboard is on a tab pane (or nowhere): no pin has it.
+    pub(super) fn clear_focused_pin(&mut self) {
+        self.focused_pin = None;
     }
 
     /// Whether to show the web touch keyboard accessory row.
@@ -1227,6 +1308,57 @@ impl App {
         }
     }
 
+    /// Take the renderer's picker list and the family it is using.
+    fn apply_font_families(&mut self, families: Vec<String>, selected: String) {
+        self.font_families = families;
+        let unavailable = self
+            .surfaces
+            .prefs
+            .font_family
+            .as_deref()
+            .filter(|saved| *saved != selected.as_str())
+            .map(str::to_owned);
+        self.mono_family = selected;
+        if let Some(saved) = unavailable {
+            self.notice = Some(format!(
+                "saved monospace font is unavailable: {saved}; using {}",
+                self.mono_family
+            ));
+            self.damage.statusbar = true;
+        }
+    }
+
+    /// The font palette entries: the active family first, then the rest.
+    fn font_picker_actions(&self) -> Vec<UiAction> {
+        let mut fonts = self.font_families.clone();
+        fonts.sort_by_key(|name| name.to_lowercase());
+        let mut actions = vec![UiAction::SelectFont(self.mono_family.clone())];
+        actions.extend(
+            fonts
+                .into_iter()
+                .filter(|name| name != &self.mono_family)
+                .map(UiAction::SelectFont),
+        );
+        actions
+    }
+
+    /// The installed fonts arrived while the picker was open on the bundled
+    /// list: show the full one (a half-typed filter is not carried over).
+    fn refresh_font_picker(&mut self) {
+        let showing_fonts = self.palette.as_ref().is_some_and(|palette| {
+            !palette.all.is_empty()
+                && palette
+                    .all
+                    .iter()
+                    .all(|item| matches!(item.action, UiAction::SelectFont(_)))
+        });
+        if showing_fonts {
+            self.open_palette_with(self.font_picker_actions());
+        }
+        self.notice = Some(format!("{} fonts available", self.font_families.len()));
+        self.damage.statusbar = true;
+    }
+
     fn select_font(&mut self, name: String, fx: &mut Vec<Effect>) {
         if !self.font_families.iter().any(|family| family == &name) {
             self.notice = Some(format!("monospaced font is no longer available: {name}"));
@@ -1291,7 +1423,7 @@ impl App {
         if self.focus != Focus::Center {
             return false;
         }
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return false;
         };
         let layout = self.layout();
@@ -1366,21 +1498,13 @@ impl App {
                 }
             }
             UiEvent::FontFamilies { families, selected } => {
-                self.font_families = families;
-                let unavailable = self
-                    .surfaces
-                    .prefs
-                    .font_family
-                    .as_deref()
-                    .filter(|saved| *saved != selected.as_str())
-                    .map(str::to_owned);
-                self.mono_family = selected;
-                if let Some(saved) = unavailable {
-                    self.notice = Some(format!(
-                        "saved monospace font is unavailable: {saved}; using {}",
-                        self.mono_family
-                    ));
-                    self.damage.statusbar = true;
+                self.apply_font_families(families, selected);
+            }
+            UiEvent::SystemFontsReady { families, selected } => {
+                self.font_scan = FontScan::Done;
+                self.apply_font_families(families, selected);
+                if std::mem::take(&mut self.font_picker_waiting) {
+                    self.refresh_font_picker();
                 }
             }
             UiEvent::Focused(f) => {
@@ -1455,7 +1579,7 @@ impl App {
         }
         self.settle_focus();
         let center = (self.focus == Focus::Center)
-            .then(|| self.tab().map(|t| t.focus))
+            .then(|| self.input_target_id())
             .flatten();
         if center != self.last_center_focus {
             self.last_center_focus = center;
@@ -2523,12 +2647,12 @@ impl App {
                 self.open_shell(wt, Some(dir), fx);
             }
             UiAction::ClosePane => {
-                if let Some(id) = self.tab().map(|t| t.focus) {
+                if let Some(id) = self.input_target_id() {
                     self.close_pane(id, fx);
                 }
             }
             UiAction::PinFocused => {
-                if let Some(id) = self.tab().map(|tab| tab.focus)
+                if let Some(id) = self.input_target_id()
                     && self.panes.contains_key(&id)
                     && !self.session.model().pins.iter().any(|pin| pin.pane == id)
                 {
@@ -2569,12 +2693,18 @@ impl App {
             UiAction::ToggleStrip => {
                 if let Some(out) = self.run_op(thegn_ui_core::session::SessionOp::TogglePinStrip) {
                     self.finish(out, fx);
-                    if !self.session.model().pin_strip_visible
-                        && self
-                            .tab()
-                            .is_some_and(|tab| self.session.pin_strip().panes.contains(&tab.focus))
+                    // A hidden strip's pin no longer has the keyboard.
+                    if !self.session.model().pin_strip_visible && self.focused_pin.take().is_some()
                     {
-                        if let Some(visible) = self.layout().panes.first().map(|pane| pane.id) {
+                        let layout = self.layout();
+                        let kept = self
+                            .tab()
+                            .map(|tab| tab.focus)
+                            .filter(|id| layout.panes.iter().any(|pane| pane.id == *id));
+                        if kept.is_some() {
+                            // The tab's own focus is on screen: the keyboard returns to it.
+                            self.input_chrome();
+                        } else if let Some(visible) = layout.panes.first().map(|pane| pane.id) {
                             self.focus_pane(visible);
                         } else {
                             // No terminal is visible to receive input while the
@@ -2674,16 +2804,19 @@ impl App {
             }
             UiAction::ToggleRecorder => fx.push(Effect::ToggleRecorder),
             UiAction::SwitchFont => {
-                let mut fonts = self.font_families.clone();
-                fonts.sort_by_key(|name| name.to_lowercase());
-                let mut actions = vec![UiAction::SelectFont(self.mono_family.clone())];
-                actions.extend(
-                    fonts
-                        .into_iter()
-                        .filter(|name| name != &self.mono_family)
-                        .map(UiAction::SelectFont),
-                );
-                self.open_palette_with(actions);
+                // The installed fonts are scanned on first use, off the loop:
+                // the picker opens on the bundled list at once and is
+                // refreshed when the scan answers.
+                if self.font_scan != FontScan::Done {
+                    if self.font_scan == FontScan::Idle {
+                        self.font_scan = FontScan::Requested;
+                        fx.push(Effect::LoadSystemFonts);
+                    }
+                    self.font_picker_waiting = true;
+                    self.notice = Some("loading installed fonts…".into());
+                    self.damage.statusbar = true;
+                }
+                self.open_palette_with(self.font_picker_actions());
             }
             UiAction::SelectFont(name) => self.select_font(name, fx),
             UiAction::ToggleInteractive => self.toggle_interactive(fx),
@@ -2815,7 +2948,7 @@ impl App {
             // Handled by `tui_dispatch` before this match.
             UiAction::EnterTuiMode | UiAction::EnterTuiModeSession(_) | UiAction::LeaveTuiMode => {}
             UiAction::ToggleFit => {
-                if let Some(id) = self.tab().map(|t| t.focus)
+                if let Some(id) = self.input_target_id()
                     && let Some(p) = self.panes.get_mut(&id)
                 {
                     p.fit_grid = !p.fit_grid;
@@ -2842,7 +2975,7 @@ impl App {
     }
 
     fn toggle_interactive(&mut self, fx: &mut Vec<Effect>) {
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return;
         };
         let fit = self.content_of(id).map(|c| self.fit(c));
@@ -3173,7 +3306,7 @@ impl App {
     }
 
     fn focused_content_rows(&self) -> u16 {
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return 10;
         };
         self.content_of(id).map_or(10, |c| self.fit(c).0).max(1)
@@ -3181,7 +3314,7 @@ impl App {
 
     /// Scroll the focused pane's local view by `lines` (positive = back).
     fn scroll_focused(&mut self, lines: i32) {
-        let Some(id) = self.tab().map(|t| t.focus) else {
+        let Some(id) = self.input_target_id() else {
             return;
         };
         self.scroll_pane(id, lines);
@@ -3236,10 +3369,10 @@ impl App {
             .chain(&layout.pin_panes)
             .map(|pane| pane.id)
             .collect();
-        let Some((focused, tab_panes)) = self.tab().map(|tab| (tab.focus, tab.tree.pane_ids()))
-        else {
+        let Some(focused) = self.input_target_id() else {
             return;
         };
+        let tab_panes = self.tab().map_or_else(Vec::new, |tab| tab.tree.pane_ids());
         if !visible.contains(&focused) {
             return;
         }
@@ -3684,7 +3817,7 @@ impl App {
             }
             (Hit::Pane(id) | Hit::PaneHeader(id), _) => {
                 let focus_click =
-                    self.tab().is_some_and(|t| t.focus != id) || self.focus != Focus::Center;
+                    self.input_target_id() != Some(id) || self.focus != Focus::Center;
                 if self.session.pin_strip().panes.contains(&id) {
                     self.session.pin_strip_mut().select(id);
                     self.focus_pin(id, fx);

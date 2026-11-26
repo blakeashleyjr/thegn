@@ -862,7 +862,7 @@ Topics are rebuilt because something poked them, never on a clock:
   spells the worktree path. The legacy path spelling is lexically normalized
   and resolved against the registered roster; a path containing `..` is no
   topic.
-- **User-level topics** (`weather`, `usage`, `notifications`, `shares`, `calendar:<yyyy-mm>`: the registry's `user_level` flag)
+- **User-level topics** (`config`, `weather`, `usage`, `notifications`, `shares`, `calendar:<yyyy-mm>`: the registry's `user_level` flag)
   carry the token's *user's* personal data (a configured location; account
   emails, organizations, credential homes and calendar events) rather than workspace state.
   Remote tokens are denied by default; `thegn pair new --allow-topic weather`

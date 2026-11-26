@@ -1,4 +1,4 @@
-# GUI core outside shell/, web.rs and live/ must not perform filesystem,
+# GUI core outside shell/ (and its root, shell.rs), web.rs and live/ must not perform filesystem,
 # process, socket, HTTP-client or browser fetch/WebSocket I/O. Requests go via
 # thegn-client; config/register/session storage stays in the shell store.
 # Move each hit to that boundary and delete its path; the coordinator seeds

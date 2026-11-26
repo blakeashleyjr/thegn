@@ -33,7 +33,7 @@ impl App {
     }
 
     fn damage_focused_pane(&mut self) {
-        if let Some(id) = self.tab().map(|t| t.focus) {
+        if let Some(id) = self.input_target_id() {
             self.damage.panes.insert(id);
         }
     }

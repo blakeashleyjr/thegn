@@ -418,18 +418,47 @@ impl View {
             let (cell_w, cell_h) = (cell_w.max(1.0), cell_h.max(1.0));
             let glide = (pane.scroll_frac * cell_h).round();
             if let Some(view) = self.panes.get(&geom.id) {
-                let pane_list = scene.list(pane_list(geom.id));
-                let clip = pane_list.and_then(|list| list.clip).unwrap_or(geom.content);
-                let translate = pane_list.map_or([0.0, 0.0], |list| list.translate);
+                let clip = scene
+                    .list(pane_list(geom.id))
+                    .and_then(|list| list.clip)
+                    .unwrap_or(geom.content);
+                // The pane's origin is where the grid renderer was told to draw
+                // it (`update_pane`): the content origin plus the scroll glide.
+                // The list's `translate` carries that origin too, so adding it
+                // on top of the content origin (as this once did) counted the
+                // pane's offset twice: a pane further right than it is wide
+                // lost every glyph to its own clip.
+                let (origin_x, origin_y) = (geom.content.x, geom.content.y + glide);
+                // Project in output-cell space: the pane's origin cell, then
+                // each glyph at its grid index from it. A fitted pane draws
+                // smaller cells than the cast's, so mapping each glyph's
+                // drawn position onto output cells would make neighbours
+                // collide; this keeps the leading text contiguous and clips
+                // the rest to the pane. An unfitted pane (drawn cell ==
+                // output cell) lands on the cells it covers on screen.
+                let (out_w, out_h) = (app.cell.0.max(1.0), app.cell.1.max(1.0));
+                let Some((col0, _)) = recording_glyph_span(origin_x, out_w, 1, width) else {
+                    continue;
+                };
+                // The first output row wholly below the pane's origin: a pane
+                // header's band is shorter than an output row, so flooring put
+                // the pane's first row in the header's row, and the chrome
+                // painted after it overwrote that text.
+                let row0 = (origin_y / out_h).ceil().max(0.0) as usize;
+                let clip_cols = ((clip.x + clip.w) / out_w).floor().max(0.0) as usize;
+                let clip_rows = ((clip.y + clip.h) / out_h).floor().max(0.0) as usize;
                 for (dy, cells) in view.grid.recording_rows().into_iter().enumerate() {
-                    let y_px = geom.content.y + glide + dy as f32 * cell_h + translate[1];
+                    let y_px = origin_y + dy as f32 * cell_h;
                     if y_px >= clip.y + clip.h {
                         break;
                     }
                     if y_px < clip.y || y_px + cell_h > clip.y + clip.h {
                         continue;
                     }
-                    let row_index = (y_px / app.cell.1.max(1.0)).floor().max(0.0) as usize;
+                    let row_index = row0 + dy;
+                    if row_index >= clip_rows {
+                        break;
+                    }
                     let Some(row) = canvas.get_mut(row_index) else {
                         continue;
                     };
@@ -442,8 +471,9 @@ impl View {
                         }
                         let glyph_width =
                             unicode_width::UnicodeWidthStr::width(glyph.as_str()).max(1);
-                        let x_px = geom.content.x + source_x as f32 * cell_w + translate[0];
+                        let x_px = origin_x + source_x as f32 * cell_w;
                         let right_px = x_px + glyph_width as f32 * cell_w;
+                        let col = col0 + source_x;
                         source_x += glyph_width;
                         if x_px >= clip.x + clip.w {
                             break;
@@ -451,11 +481,11 @@ impl View {
                         if x_px < clip.x || right_px > clip.x + clip.w {
                             continue;
                         }
-                        let Some((col, end_col)) =
-                            recording_glyph_span(x_px, app.cell.0.max(1.0), glyph_width, row.len())
-                        else {
-                            continue;
-                        };
+                        let end_col = col + glyph_width;
+                        if end_col > clip_cols {
+                            // Past the pane's right edge in output cells.
+                            break;
+                        }
                         if end_col > row.len() || end_col <= col {
                             continue;
                         }
@@ -662,7 +692,7 @@ impl View {
                     .as_ref()
                     .and_then(|k| app.rows.iter().position(|r| &r.key == k))
                     .map_or(Hit::None, Hit::SidebarRow),
-                Focus::Center => app.tab().map_or(Hit::None, |t| Hit::Pane(t.focus)),
+                Focus::Center => app.input_target_id().map_or(Hit::None, Hit::Pane),
                 Focus::Panel => app.panel_focus_hit().map_or(Hit::Panel, Hit::Surface),
             }
         };
@@ -920,7 +950,7 @@ impl View {
         // the blink phase says otherwise.
         let focused = app.window_focused
             && app.focus == Focus::Center
-            && app.tab().is_some_and(|t| t.focus == g.id);
+            && app.input_target_id() == Some(g.id);
         pv.renderer.set_focused(focused);
         pv.grid.set_blink_on(app.blink_on || !focused);
         let hovered: &[thegn_gfx::CellRange] = match &pane.hover_link {

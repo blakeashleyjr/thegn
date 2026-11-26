@@ -340,7 +340,7 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
     );
     assert_eq!(r.app.layout().pin_panes.len(), 2);
     assert_eq!(r.app.layout().panes.len(), 1, "the last pane stays in the center");
-    let action_target = r.app.tab().unwrap().focus;
+    let action_target = r.app.input_target_id().unwrap();
     assert_eq!(r.app.session_pin_strip().selected, Some(action_target));
     let other = r
         .app
@@ -374,7 +374,7 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
         thegn_ui_core::center::Move::Right
     };
     r.act(UiAction::FocusPane(toward_other));
-    assert_eq!(r.app.tab().unwrap().focus, other);
+    assert_eq!(r.app.input_target_id(), Some(other));
     assert_eq!(
         r.app.session_pin_strip().selected,
         Some(other),
@@ -427,7 +427,7 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
         pressed: true,
     });
     assert_eq!(r.app.session_pin_strip().selected, Some(action_target));
-    assert_eq!(r.app.tab().unwrap().focus, action_target);
+    assert_eq!(r.app.input_target_id(), Some(action_target));
 
     r.act(UiAction::from_id("gui-promote-pin-to-center").expect("GUI return action"));
     assert!(r.app.session_pin_strip().panes.is_empty());

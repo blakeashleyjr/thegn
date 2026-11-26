@@ -64,10 +64,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    // A shell inside a thegn pane inherits its daemon's socket. An explicit
+    // `--profile` or `--socket` outranks that: connecting to the pane's
+    // daemon while saving this profile's files would push one profile's
+    // session state into another's daemon.
+    let explicit_target = args.profile.is_some() || args.socket.is_some();
+    let inherited_socket = cli::hosted_forwarded_socket();
+    if explicit_target && args.forwarded_socket.is_none() && inherited_socket.is_some() {
+        eprintln!(
+            "thegn-gui: {} given inside a thegn pane: using {}, not this pane's daemon",
+            if args.profile.is_some() { "--profile" } else { "--socket" },
+            if args.profile.is_some() {
+                "that profile's own daemon"
+            } else {
+                "that socket"
+            },
+        );
+    }
     let forwarded_socket = args
         .forwarded_socket
         .clone()
-        .or_else(cli::hosted_forwarded_socket);
+        .or_else(|| inherited_socket.filter(|_| !explicit_target));
     let socket = if args.demo || remote.is_some() {
         None
     } else if let Some(path) = forwarded_socket.as_deref() {
@@ -79,7 +96,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else {
-        match cli::resolve_profile_socket(&profile, args.socket.as_deref()) {
+        // An explicit `--profile` ignores the inherited `THEGN_CONTROL_SOCKET`.
+        let inherited = if args.profile.is_some() {
+            None
+        } else {
+            std::env::var_os("THEGN_CONTROL_SOCKET")
+        };
+        match cli::resolve_profile_socket_with(&profile, args.socket.as_deref(), inherited) {
             Ok(s) => Some(s),
             Err(msg) => {
                 eprintln!("thegn-gui: {msg}");
@@ -98,13 +121,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_file.as_ref().is_some_and(|p| p.exists()),
     );
     let profile_picker = cli::profile_picker_model(&profile);
-    let mut profile_environment = profile.child_environment().to_vec();
-    if let Some(path) = forwarded_socket {
-        profile_environment.push((
-            "THEGN_GUI_FORWARDED_SOCKET".into(),
-            path.as_os_str().to_owned(),
-        ));
-    }
+    // A sibling window for another profile must not inherit this window's
+    // forwarded transport: it resolves its own profile's daemon.
+    let profile_environment = profile.child_environment().to_vec();
     let opts = shell::Options {
         demo: args.demo,
         banner: args

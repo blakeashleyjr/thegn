@@ -431,7 +431,7 @@ impl Dialog {
                 format!("{} (untracked: it will be deleted)", f.path)
             } else {
                 format!(
-                    "{} (tracked: restored from HEAD; staged content is also reset)",
+                    "{} (tracked: restored from HEAD; refused if it has staged changes)",
                     f.path
                 )
             });

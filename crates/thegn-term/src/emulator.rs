@@ -681,9 +681,16 @@ impl EventListener for EventProxy {
     }
 }
 
+/// How far above the configured scrollback a narrowed pane's history may grow
+/// to hold a reflow (see [`AlacrittyEmulator`]'s `resize`).
+const HISTORY_REFLOW_FACTOR: usize = 4;
+
 pub struct AlacrittyEmulator {
     term: Arc<FairMutex<Term<EventProxy>>>,
     config: Config,
+    /// The scrollback the pane was created with (`config` may hold a
+    /// temporarily raised value while narrowed, see [`PaneEmulator::resize`]).
+    configured_history: usize,
     /// The loop-side parser (see [`AlacrittyFeeder`], which it shares a type
     /// with: one drives a given stream, never both).
     feed: AlacrittyFeeder,
@@ -787,6 +794,7 @@ impl AlacrittyEmulator {
             feed: AlacrittyFeeder::new(Arc::clone(&term), Arc::clone(&shared)),
             term,
             config,
+            configured_history: scrollback,
             title,
             shared,
             snap_cursor: AtomicU32::new(NO_SNAP_CURSOR),
@@ -999,9 +1007,14 @@ impl PaneEmulator for AlacrittyEmulator {
         let new_rows = rows as usize;
 
         // Reflowing a full history to fewer columns can turn each retained row
-        // into several rows. Give the reflow enough history capacity to keep
-        // all the content that was present before the resize; otherwise the
-        // grid's normal scrollback limit silently discards its oldest rows.
+        // into several rows, and the grid's scrollback limit would silently
+        // discard the oldest. While narrowed, allow what the reflow needs, but
+        // never beyond a fixed multiple of the configured limit: a pane
+        // squeezed to a few columns must not turn the user's `scrollback`
+        // setting into an unbounded allowance (the daemon holds every pane's
+        // grid). Widening returns to the configured limit.
+        let ceiling = self.configured_history.saturating_mul(HISTORY_REFLOW_FACTOR);
+        let mut wanted = self.config.scrolling_history;
         if new_cols > 0 && new_cols < old_cols {
             let old_buffer_rows = old_history.saturating_add(old_rows);
             let reflowed_rows = old_buffer_rows
@@ -1009,16 +1022,22 @@ impl PaneEmulator for AlacrittyEmulator {
                 .saturating_add(new_cols - 1)
                 / new_cols;
             let required_history = reflowed_rows.saturating_sub(new_rows);
-            if required_history > self.config.scrolling_history {
-                self.config.scrolling_history = required_history;
-                term.set_options(self.config.clone());
-            }
+            wanted = wanted.max(required_history.min(ceiling));
+        }
+        let restore = new_cols > old_cols;
+        if wanted != self.config.scrolling_history {
+            self.config.scrolling_history = wanted;
+            term.set_options(self.config.clone());
         }
         let size = PaneSize {
             cols: new_cols,
             rows: new_rows,
         };
         term.resize(size);
+        if restore && self.config.scrolling_history != self.configured_history {
+            self.config.scrolling_history = self.configured_history;
+            term.set_options(self.config.clone());
+        }
     }
 
     fn size(&self) -> (u16, u16) {
@@ -2368,5 +2387,37 @@ mod tests {
         assert!(row.contains("safe"));
         assert!(!row.contains("javascript:"));
         assert!(!row.contains("file:///"));
+    }
+
+    #[test]
+    fn narrowing_never_permanently_raises_the_history_cap() {
+        let configured = 50;
+        let ceiling = configured * HISTORY_REFLOW_FACTOR;
+        let mut e = AlacrittyEmulator::new(10, 80, configured);
+        let fill = |e: &mut AlacrittyEmulator, n: usize| {
+            for i in 0..n {
+                e.advance(format!("line {i} {}\r\n", "x".repeat(70)).as_bytes());
+            }
+        };
+        fill(&mut e, 200);
+        assert_eq!(e.history_len(), configured);
+        // Squeezed to a few columns the reflow needs far more rows than the
+        // cap, but the allowance is bounded by the fixed ceiling.
+        e.resize(10, 3);
+        assert!(e.config.scrolling_history <= ceiling);
+        assert!(e.history_len() <= ceiling, "got {}", e.history_len());
+        // Repeated squeeze/widen cycles never ratchet the limit upward.
+        for _ in 0..3 {
+            e.resize(10, 80);
+            assert_eq!(e.config.scrolling_history, configured);
+            assert!(e.history_len() <= configured);
+            e.resize(10, 3);
+            assert!(e.config.scrolling_history <= ceiling);
+        }
+        e.resize(10, 80);
+        assert_eq!(e.config.scrolling_history, configured);
+        // Output after widening is bounded by the configured limit again.
+        fill(&mut e, 500);
+        assert_eq!(e.history_len(), configured);
     }
 }

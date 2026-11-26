@@ -240,7 +240,12 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         },
         feed: None,
         time_driven: false,
-        user_level: false,
+        // The owner's key configuration and every registered worktree's
+        // keybind overlay (so the worktree count and which have repo
+        // overlays): personal data, so a read-scoped remote pairing needs the
+        // topic grant like `notifications` or `usage`. Local and in-process
+        // callers are unrestricted.
+        user_level: true,
     },
     // A scrape pass per build, on the configured interval while subscribed
     // (`TopicBuilder::next_refresh`). Targets are workspace services, so the

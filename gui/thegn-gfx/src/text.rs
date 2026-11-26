@@ -324,6 +324,52 @@ pub struct CosmicText {
     seen_epoch: u64,
     generation: u64,
     mono_family: String,
+    /// Bumped whenever the set of faces changes; keys `families_cache`.
+    catalog_epoch: u64,
+    /// The terminal picker's families for `catalog_epoch`: building them
+    /// shapes a probe string per face, which is not free.
+    families_cache: Option<(u64, Vec<String>)>,
+    /// The bundled faces (an installed face never shadows these).
+    #[cfg(not(target_arch = "wasm32"))]
+    bundled_face_ids: HashSet<fontdb::ID>,
+    /// Whether [`Self::install_system_fonts`] has run.
+    #[cfg(not(target_arch = "wasm32"))]
+    system_installed: bool,
+}
+
+/// The installed fonts, scanned off the UI thread by [`SystemFonts::scan`]
+/// and handed to [`CosmicText::install_system_fonts`]: scanning walks every
+/// font directory and reads each face's header, which must never sit on the
+/// path to the first frame. Plain data, so it can cross a channel.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct SystemFonts {
+    faces: Vec<fontdb::FaceInfo>,
+    families: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SystemFonts {
+    /// Scan the installed fonts and work out which monospaced families are
+    /// usable for the terminal. Blocking and slow: call it on a worker.
+    pub fn scan() -> Self {
+        let mut probe = CosmicText::with_font_catalog(true);
+        let families = probe.monospace_families();
+        let faces = probe
+            .fonts
+            .db()
+            .faces()
+            .filter(|face| !probe.bundled_face_ids.contains(&face.id))
+            .cloned()
+            .collect();
+        Self { faces, families }
+    }
+
+    /// The terminal picker's families once these fonts are installed
+    /// (the bundled family is always among them).
+    pub fn monospace_families(&self) -> &[String] {
+        &self.families
+    }
 }
 
 impl std::fmt::Debug for CosmicText {
@@ -358,7 +404,7 @@ impl CosmicText {
         let _ = load_system_fonts;
         let mut db = fontdb::Database::new();
         #[cfg(not(target_arch = "wasm32"))]
-        let mut bundled_face_ids = HashSet::new();
+        let mut bundled_face_ids: HashSet<fontdb::ID> = HashSet::new();
         for f in FONTS {
             let loaded =
                 db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(f.to_vec())));
@@ -393,7 +439,38 @@ impl CosmicText {
             db,
             BundledFallback,
         );
-        Self::from_font_system(fonts)
+        #[allow(unused_mut)]
+        let mut text = Self::from_font_system(fonts);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            text.bundled_face_ids = bundled_face_ids;
+        }
+        text
+    }
+
+    /// Add the installed fonts scanned by [`SystemFonts::scan`] to this text
+    /// system (a no-op after the first call). Shaped-text caches see a new
+    /// generation; the picker's families come from the scan, already probed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_system_fonts(&mut self, scanned: SystemFonts) {
+        if self.system_installed {
+            return;
+        }
+        self.system_installed = true;
+        let SystemFonts { faces, families } = scanned;
+        let db = self.fonts.db_mut();
+        for face in faces {
+            db.push_face_info(face);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.catalog_epoch += 1;
+        self.families_cache = Some((self.catalog_epoch, families));
+    }
+
+    /// Whether the installed fonts are part of this text system.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_system_fonts(&self) -> bool {
+        self.system_installed
     }
 
     fn from_font_system(mut fonts: FontSystem) -> Self {
@@ -406,12 +483,23 @@ impl CosmicText {
             seen_epoch: 0,
             generation: 0,
             mono_family: BUNDLED_MONO.to_string(),
+            catalog_epoch: 0,
+            families_cache: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bundled_face_ids: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            system_installed: false,
         }
     }
 
     /// Installed and bundled families whose resolved terminal faces stay
     /// fixed pitch for the printable ASCII characters and styles we render.
     pub fn monospace_families(&mut self) -> Vec<String> {
+        if let Some((epoch, names)) = &self.families_cache
+            && *epoch == self.catalog_epoch
+        {
+            return names.clone();
+        }
         let active = self.mono_family.clone();
         let mut names = self
             .fonts
@@ -425,6 +513,7 @@ impl CosmicText {
         names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         names.retain(|name| self.usable_terminal_face(name));
         self.mono_family = active;
+        self.families_cache = Some((self.catalog_epoch, names.clone()));
         names
     }
 
@@ -734,6 +823,7 @@ impl TextSystem for CosmicText {
         let added = db.len() - before;
         if added > 0 {
             self.generation += 1;
+            self.catalog_epoch += 1;
         }
         added
     }
@@ -1115,6 +1205,30 @@ mod tests {
         let added = t.register_font(include_bytes!("../fonts/DejaVuSans.ttf").to_vec());
         assert!(added >= 1);
         assert_eq!(t.generation(), g0 + 1);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scanned_system_fonts_install_once_and_serve_the_probed_picker() {
+        let mut t = CosmicText::new();
+        assert!(!t.has_system_fonts());
+        let g0 = t.generation();
+        t.install_system_fonts(SystemFonts {
+            faces: Vec::new(),
+            families: vec![BUNDLED_MONO.to_string(), "Scanned Mono".to_string()],
+        });
+        assert!(t.has_system_fonts());
+        assert_eq!(t.generation(), g0 + 1, "shaped-text caches are invalidated");
+        assert_eq!(
+            t.monospace_families(),
+            vec![BUNDLED_MONO.to_string(), "Scanned Mono".to_string()],
+            "the picker uses the families the worker already probed"
+        );
+        t.install_system_fonts(SystemFonts {
+            faces: Vec::new(),
+            families: Vec::new(),
+        });
+        assert_eq!(t.generation(), g0 + 1, "a second install is a no-op");
     }
 
     #[test]

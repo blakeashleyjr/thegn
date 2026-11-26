@@ -181,6 +181,12 @@ pub fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
+/// Whether `path` is a Windows named-pipe name (`\\.\pipe\thegn-…`).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_pipe_name(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| s.starts_with(r"\\"))
+}
+
 /// Build the local endpoint from an explicit socket setting. Windows daemon
 /// endpoints are passed as their stable `\\.\pipe\thegn-...` name.
 ///
@@ -205,11 +211,27 @@ pub fn resolve_profile_socket(
     profile: &ResolvedProfile,
     explicit: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    resolve_profile_socket_with(
+        profile,
+        explicit,
+        std::env::var_os("THEGN_CONTROL_SOCKET"),
+    )
+}
+
+/// [`resolve_profile_socket`] with the inherited `THEGN_CONTROL_SOCKET` passed
+/// in. A window opened for an explicit `--profile` passes `None`: that choice
+/// outranks whatever daemon the launching shell happens to belong to.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_profile_socket_with(
+    profile: &ResolvedProfile,
+    explicit: Option<&Path>,
+    inherited: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
     let state_dir = &profile.roots.state_dir;
     let configured = configured_socket(&profile.roots);
     let socket = if let Some(path) = explicit {
         path.to_path_buf()
-    } else if let Some(path) = std::env::var_os("THEGN_CONTROL_SOCKET").filter(|v| !v.is_empty()) {
+    } else if let Some(path) = inherited.filter(|v| !v.is_empty()) {
         PathBuf::from(path)
     } else if let Some(path) = configured.filter(|path| !path.as_os_str().is_empty()) {
         path
@@ -217,7 +239,9 @@ pub fn resolve_profile_socket(
         discover_profile_socket(state_dir)
             .ok_or_else(|| format!("no daemon socket found for profile {}: start that profile's daemon or configure [daemon].socket", profile.name))?
     };
-    if !socket.exists() {
+    // A Windows pipe name is not a filesystem path to stat; the connection in
+    // `verify_profile_socket` is its existence check.
+    if !is_pipe_name(&socket) && !socket.exists() {
         return Err(format!(
             "no daemon socket found for profile {} at {}: start that profile's daemon or configure [daemon].socket",
             profile.name,
@@ -256,10 +280,12 @@ pub fn hosted_forwarded_socket() -> Option<PathBuf> {
 /// before accepting a discovered local daemon.
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_profile_socket(socket: &Path, state_dir: &Path, profile: &str) -> Result<(), String> {
-    let client = thegn_client::Client::connect(thegn_client::Endpoint::Unix(socket.to_path_buf()))
-        .map_err(|error| {
-            format!("profile {profile}: could not connect to daemon endpoint: {error}")
-        })?;
+    // The same endpoint the client will dial: a pipe name is a pipe, not a
+    // Unix socket path.
+    let endpoint = local_endpoint(socket).map_err(|error| format!("profile {profile}: {error}"))?;
+    let client = thegn_client::Client::connect(endpoint).map_err(|error| {
+        format!("profile {profile}: could not connect to daemon endpoint: {error}")
+    })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -726,9 +752,12 @@ fn discover_profile_socket(state_dir: &Path) -> Option<PathBuf> {
     if let Some(tempdir) = &tempdir {
         candidates.push(tempdir.join(format!("thegn-{endpoint}.sock")));
     }
+    // Pick by existence only. The caller authenticates the one it chose with
+    // `/daemon/scope`; dialling every candidate here (up to five, each with a
+    // timeout) put seconds of blocking I/O ahead of the first frame.
     candidates
         .into_iter()
-        .find(|p| verify_profile_socket(p, state_dir, "selected").is_ok())
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
 }
 
 fn state_scope_identity(state_dir: &Path) -> String {

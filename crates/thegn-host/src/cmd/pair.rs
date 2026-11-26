@@ -186,7 +186,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             for topic in &allow_topics {
                 if !is_user_view_topic_allowed(topic) {
                     anyhow::bail!(
-                        "unknown user-level view topic {topic:?} (allowed: weather, usage, notifications, shares, calendar:<yyyy-mm>)"
+                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, calendar:<yyyy-mm>)"
                     );
                 }
             }
@@ -672,7 +672,7 @@ mod tests {
 /// The user-level topics a pairing can be granted: the fixed ones, and one
 /// canonical `calendar:<yyyy-mm>` per month (a month is a separate grant).
 fn is_user_view_topic_allowed(topic: &str) -> bool {
-    matches!(topic, "weather" | "usage" | "notifications" | "shares")
+    matches!(topic, "config" | "weather" | "usage" | "notifications" | "shares")
         || matches!(
             thegn_core::view::TopicId::parse(topic),
             thegn_core::view::TopicId::Calendar { .. }
@@ -685,6 +685,7 @@ mod view_topic_tests {
 
     #[test]
     fn pair_allowlist_accepts_the_user_level_topics() {
+        assert!(is_user_view_topic_allowed("config"));
         assert!(is_user_view_topic_allowed("weather"));
         assert!(is_user_view_topic_allowed("usage"));
         assert!(is_user_view_topic_allowed("notifications"));
