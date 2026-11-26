@@ -147,6 +147,33 @@ pub struct Options {
     pub setup_first_run: bool,
 }
 
+/// Export one cast: the replay's own recording, else the newest on disk,
+/// written beside the recordings. The message the user reads.
+#[cfg(not(target_arch = "wasm32"))]
+fn export_message(
+    cast: Option<std::sync::Arc<crate::surfaces::replay::Cast>>,
+) -> Result<String, String> {
+    use crate::surfaces::replay::{Cast, stamp};
+    let cast = match cast {
+        Some(cast) => cast,
+        None => {
+            let (name, text) = recorder::read_latest()?;
+            std::sync::Arc::new(
+                Cast::parse(&name, &text).map_err(|e| format!("Export failed: {name}: {e}"))?,
+            )
+        }
+    };
+    if cast.events.is_empty() {
+        return Err(crate::surfaces::replay::NOTHING_RECORDED.to_string());
+    }
+    let path = recorder::write_export(&cast.to_cast_text())?;
+    Ok(format!(
+        "Exported {} of recording \u{2192} {}",
+        stamp(cast.duration_ms()),
+        path.display()
+    ))
+}
+
 /// The loop's user events.
 #[derive(Debug)]
 pub enum UserEvent {
@@ -175,6 +202,17 @@ pub enum UserEvent {
     /// failed), answering [`Effect::LoadSystemFonts`].
     #[cfg(not(target_arch = "wasm32"))]
     SystemFonts(Option<Box<thegn_gfx::SystemFonts>>),
+    /// Desktop: the newest recording was read and parsed (or why not),
+    /// answering [`Effect::LoadReplay`].
+    #[cfg(not(target_arch = "wasm32"))]
+    ReplayLoaded {
+        token: u64,
+        result: Result<Box<crate::surfaces::replay::Cast>, String>,
+    },
+    /// Desktop: an exported cast was written (its path) or refused,
+    /// answering [`Effect::ExportCast`].
+    #[cfg(not(target_arch = "wasm32"))]
+    CastExported(Result<String, String>),
     /// A profile child exited during early startup, reported to its launcher.
     #[cfg(not(target_arch = "wasm32"))]
     ProfileStartupFailed(String),
@@ -1388,6 +1426,19 @@ impl Shell {
                     )));
                     self.apply(fx, event_loop);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::LoadReplay { token } => self.load_replay(token, event_loop),
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::ExportCast(cast) => self.export_cast(cast, event_loop),
+                // The app refuses both before it asks (recordings are files on
+                // the desktop); this keeps the match total on the browser.
+                #[cfg(target_arch = "wasm32")]
+                Effect::LoadReplay { .. } | Effect::ExportCast(_) => {
+                    let fx = self.app.update(UiEvent::Notice(
+                        "Replay and cast export need the native desktop client.".into(),
+                    ));
+                    self.apply(fx, event_loop);
+                }
             }
         }
         let (d, urgent) = self.app.take_damage();
@@ -1411,6 +1462,74 @@ impl Shell {
         self.core.overlays = self.app.overlays();
         self.sync_ime();
         self.sync_window_title();
+    }
+
+    /// Read and parse the newest GUI recording on a worker; the answer comes
+    /// back as [`UserEvent::ReplayLoaded`] through the event-loop proxy (the
+    /// loop never waits on the file, and nothing polls for it). While the
+    /// recorder is still writing, its file is not a finished recording.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_replay(&mut self, token: u64, event_loop: Option<&ActiveEventLoop>) {
+        if self.gfx.as_ref().is_some_and(|g| g.cast_recorder.is_some()) {
+            let fx = self.app.update(UiEvent::ReplayLoaded {
+                token,
+                result: Err("Replay: stop the recorder first (it is still writing)".into()),
+            });
+            self.apply(fx, event_loop);
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("thegn-replay".into())
+            .spawn(move || {
+                let result = recorder::read_latest().and_then(|(name, text)| {
+                    crate::surfaces::replay::Cast::parse(&name, &text)
+                        .map(Box::new)
+                        .map_err(|e| format!("Replay: {name}: {e}"))
+                });
+                // best-effort: the loop is gone only while the app exits.
+                let _ = proxy.send_event(UserEvent::ReplayLoaded { token, result });
+            });
+        if let Err(error) = spawned {
+            let fx = self.app.update(UiEvent::ReplayLoaded {
+                token,
+                result: Err(format!("Replay: could not start the reader: {error}")),
+            });
+            self.apply(fx, event_loop);
+        }
+    }
+
+    /// Write an exported cast on a worker (owner-only, atomic, in the
+    /// recordings directory); the outcome returns as [`UserEvent::CastExported`].
+    /// `cast` is the recording the open replay holds; with none, the newest
+    /// recording on disk (which is not finished while the recorder writes it).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_cast(
+        &mut self,
+        cast: Option<std::sync::Arc<crate::surfaces::replay::Cast>>,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
+        if cast.is_none() && self.gfx.as_ref().is_some_and(|g| g.cast_recorder.is_some()) {
+            let fx = self.app.update(UiEvent::CastExported(Err(
+                "Export failed: stop the recorder first (it is still writing)".into(),
+            )));
+            self.apply(fx, event_loop);
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("thegn-gui-cast".into())
+            .spawn(move || {
+                let result = export_message(cast);
+                // best-effort: the loop is gone only while the app exits.
+                let _ = proxy.send_event(UserEvent::CastExported(result));
+            });
+        if let Err(error) = spawned {
+            let fx = self.app.update(UiEvent::CastExported(Err(format!(
+                "Export failed: could not start the writer: {error}"
+            ))));
+            self.apply(fx, event_loop);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2093,6 +2212,14 @@ impl ApplicationHandler<UserEvent> for Shell {
             #[cfg(not(target_arch = "wasm32"))]
             UserEvent::SystemFonts(scanned) => self.system_fonts_ready(scanned, event_loop),
             #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::ReplayLoaded { token, result } => {
+                self.update(UiEvent::ReplayLoaded { token, result }, event_loop)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::CastExported(result) => {
+                self.update(UiEvent::CastExported(result), event_loop)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             UserEvent::ProfileStartupFailed(n) => self.update(UiEvent::Notice(n), event_loop),
             UserEvent::MediaSnapshot(result) => {
                 self.update(UiEvent::MediaSnapshot(result), event_loop)
@@ -2256,6 +2383,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::Moved(_) => self.refresh_rate(),
             WindowEvent::Occluded(hidden) => {
+                self.update(UiEvent::Visible(!hidden), event_loop);
                 self.core.pacer.set_visibility(if hidden {
                     Visibility::Hidden
                 } else {

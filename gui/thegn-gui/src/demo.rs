@@ -1246,6 +1246,31 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                 demo.publish_roster();
                 sink.send(NetEvent::LaunchOpenResult { generation, result: Ok(reply) });
             }
+            NetCmd::OpenDrawer { token, worktree, rows, cols, tool } => {
+                // A fresh demo session, which the app then attaches.
+                let n = demo.next_session.get();
+                demo.next_session.set(n + 1);
+                let id = format!("shell-{n:04}");
+                demo.sessions.borrow_mut().push(SessionInfo {
+                    id: id.clone(),
+                    worktree: Some(worktree.clone()),
+                    program: tool.name().into(),
+                    cwd: Some(worktree),
+                    rows,
+                    cols,
+                    attached_clients: 0,
+                    ..Default::default()
+                });
+                demo.publish_roster();
+                sink.send(NetEvent::DrawerOpened { token, result: Ok(id) });
+            }
+            NetCmd::ReadSandboxProfile { req, worktree } => {
+                sink.send(NetEvent::SandboxProfileRead {
+                    req,
+                    worktree,
+                    result: Ok(None),
+                });
+            }
             NetCmd::Shutdown => break,
         }
     }

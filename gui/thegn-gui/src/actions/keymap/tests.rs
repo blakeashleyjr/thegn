@@ -685,3 +685,70 @@ fn a_mode_override_applied_after_a_daemon_layer_survives_it() {
         "the daemon layer still dispatches in the mode"
     );
 }
+
+#[test]
+fn the_second_lane_actions_use_the_tuis_chords_and_yield_to_programs() {
+    // Ctrl+/, Alt+R and Alt+Y are the TUI's own; a program may want each, so
+    // they pass to it from an interactive pane and act everywhere else.
+    for (key, mods, want) in [
+        (Key::Char('/'), Mods::CTRL, UiAction::SearchGlobal),
+        (Key::Char('r'), Mods::ALT, UiAction::EnterReplay),
+        (Key::Char('y'), Mods::ALT, UiAction::OpenYazi),
+    ] {
+        assert_eq!(
+            once(Ctx::PaneInteractive, key, mods),
+            Feed::Pass,
+            "{want:?} yields to the program"
+        );
+        for ctx in [Ctx::Chrome, Ctx::PaneObserver, Ctx::Panel] {
+            assert_eq!(
+                once(ctx, key, mods),
+                act(want.clone()),
+                "{ctx:?} {key:?} -> {want:?}"
+            );
+        }
+    }
+    // The chords the TUI has no binding for stay unbound (palette only).
+    for want in [
+        UiAction::ExportCast,
+        UiAction::CycleDrawer,
+        UiAction::PickDrawer,
+        UiAction::SandboxProfile,
+    ] {
+        assert!(
+            Keymap::new().bindings().iter().all(|b| b.action != want),
+            "{want:?} has no default chord, as in the TUI"
+        );
+    }
+}
+
+#[test]
+fn the_second_lane_actions_are_reachable_from_the_leader_in_every_context() {
+    let km = Keymap::new();
+    for ctx in [Ctx::PaneInteractive, Ctx::PaneObserver, Ctx::Chrome] {
+        for (key, mods, want) in [
+            (Key::Char('G'), Mods::SHIFT, UiAction::SearchGlobal),
+            (Key::Char('E'), Mods::SHIFT, UiAction::EnterReplay),
+            (Key::Char('O'), Mods::SHIFT, UiAction::ToggleFilesDrawer),
+            (Key::Char('Y'), Mods::SHIFT, UiAction::OpenYazi),
+        ] {
+            let mut st = SeqState::default();
+            assert_eq!(leader(&km, &mut st, ctx), Feed::Pending, "{ctx:?}");
+            assert_eq!(
+                press(&km, &mut st, ctx, key, mods),
+                act(want.clone()),
+                "{ctx:?} leader {key:?} {mods:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_tuis_files_drawer_chord_stays_the_guis_file_search() {
+    // Ctrl+Alt+F is `gui-search-files` here, so `files-drawer` has the leader
+    // form only; the default table must not bind it twice.
+    assert_eq!(
+        once(Ctx::PaneObserver, Key::Char('f'), Mods::CTRL | Mods::ALT),
+        act(UiAction::SearchFiles)
+    );
+}

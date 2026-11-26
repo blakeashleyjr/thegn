@@ -51,6 +51,91 @@ isolation and runtime evidence remain coordinator acceptance work.
 behavioral coverage until a native equivalent exists; `toggle-recorder` records
 the composed GUI view natively (its audited route stays `HostOnly`).
 
+### Native equivalents and partial implementations of the last Local, Session and Catalog rows
+
+The GUI implements 128 of the 158 ids. The eight that closed the Local, Session
+and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
+route stands as audited. The count is stated in three parts, because "implemented"
+covers three different things:
+
+| Route            | Implemented | Total   |
+| ---------------- | ----------- | ------- |
+| `Local`          | 51          | 51      |
+| `Session`        | 49          | 49      |
+| `Catalog`        | 24          | 24      |
+| `CatalogMissing` | 1           | 21      |
+| `HostOnly`       | 3           | 13      |
+| **Total**        | **128**     | **158** |
+
+| Kind                       | Count | Ids                                                                    |
+| -------------------------- | ----- | ---------------------------------------------------------------------- |
+| Implemented                | 128   | every id in the table above                                            |
+| of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`       |
+| of which partial           | 5     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` |
+| The TUI's own, in full     | 119   | the rest                                                               |
+
+- `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
+  the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
+  opens on the current value, offering "clear override" only when a pin exists, as
+  the TUI does. A read that fails opens it on "no change" with the current value
+  said to be unknown. A change that lowers isolation (sealed to standard, clearing
+  a sealed pin, or either when the pin is unknown) needs a second, explicit
+  confirmation, which the TUI does not ask for.
+- `search-global` (`Local`; **partial**): the palette in a search mode over the
+  retained text (scrollback and screen, or just the screen when there is no history
+  yet or a full-screen program runs) of the panes this window has shown. The text is
+  read once when the search opens (and when the scope changes, and at most every
+  500 ms after output); typing arms one 60 ms debounce deadline, and only the best
+  200 hits are kept. Limits: the daemon has no scrollback search verb
+  (`sessions.snapshot` is the current screen only), so a pane this window never
+  showed contributes nothing (the caption says "N of M panes searched"); the TUI's
+  workspace and profile scopes do not exist; only the smart-case literal match,
+  not fuzzy, regex, whole-word or exact-case.
+- `enter-replay` and `export-cast` (`Local`; **native equivalent**): not the TUI's
+  feature. The TUI replays a pane's retained PTY output; this client has no such
+  ring, so both work on the GUI's own recordings (the asciicast files
+  `toggle-recorder` writes, so they exist only if the user recorded first). Replay
+  is a modal, read-only view of the newest recording; a playing replay owns one
+  deadline, the next event's, and none while the window is hidden. Export writes a
+  clean owner-only copy of the open (or newest) recording beside the recordings,
+  through the sanctioned writer. Both are desktop-only: the browser build has no
+  recorder and no download path.
+- `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` (`Session`, `SetDrawer`;
+  **partial**): a pane docked across the bottom band, its selection in this
+  window's own session model (`SetDrawer`, `SetDrawerSession`), not yet shared with
+  other clients. The program runs in a daemon PTY (`NetCmd::OpenDrawer`, never
+  abandoned by the driver). Every launch carries its own token, and a session is
+  recorded only for the current launch; a session the daemon reports for any other
+  launch (hidden, cycled or left behind meanwhile) is killed, and every release the
+  reducer asks for kills its session, including closing the worktree's last tab.
+  The one case that can still leave a session running is a lost reply (the daemon
+  started it but the answer never came, which the driver announces) and quitting
+  the window while a launch is in flight. Hiding detaches this client and leaves
+  the program running, so each worktree keeps its manager until it is cycled,
+  closed or ends (owner decision below). Limits: a fixed pair of occupants (the
+  file manager, running `yazi`, and lazygit) with no `[drawer]` or `[[tools]]`
+  config; no private file-manager config and no systemd memory containment, which
+  the TUI has for the manager's multi-gigabyte image-preview leaks; a missing
+  program shows an error in the pane, not the TUI's shell fallback; the TUI's
+  `Ctrl+Alt+F` is the GUI's own file search, so `files-drawer` has the leader form
+  only.
+
+#### Owner decisions on the drawer (not code)
+
+- **Sealed worktrees (D4).** The daemon runs a raw-argv session on the host,
+  outside the worktree's sandbox. Conservative default until decided: the GUI reads
+  the isolation profile before a launch and refuses the drawer when the worktree is
+  sealed or the read fails ("Drawers run on the host; not available in a sealed
+  worktree"). **The TUI has the same gap**: its drawer spawns the manager locally,
+  unsandboxed, in a sealed worktree. The proper fix is daemon-side (refuse raw
+  opens of a sealed worktree, or a daemon-resolved drawer program kind that applies
+  the profile).
+- **Containment and the file-manager seam (D5).** A daemon drawer program kind that
+  runs the TUI's `resolve_launch` and `contain_drawer_argv`.
+- **Warm or killed on hide (D8).** Kill on hide is closest to the TUI (its pool
+  dies with the UI); keep-warm needs a reaper. Today a hidden drawer's program keeps
+  running.
+
 Catalog coverage is what bounds GUI parity: 21 actions
 need a catalog row that does not exist yet, against
 24 that map onto an existing row (15 moved over when lane K added the
@@ -112,7 +197,8 @@ The reasons:
   attached stream, as the TUI does. If not, they need `layouts.export` and
   `sessions.record`.
 - `search-global`: needs scrollback of every pane in the worktree, including
-  panes the client has not attached.
+  panes the client has not attached. The native client searches what it holds
+  (see the native equivalents section); the daemon has no verb for the rest.
 - `grow-strip`, `shrink-strip`: the strip ratio is not persisted by the arm,
   but `PinSupervisor::to_json` may carry it into the next pin-state persist.
 

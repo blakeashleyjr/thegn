@@ -532,6 +532,29 @@ impl App {
             }
             return;
         }
+        if let Purpose::SandboxProfile {
+            worktree,
+            branch,
+            current,
+        } = &d.purpose
+        {
+            if i == 1 {
+                let (worktree, branch, current) =
+                    (worktree.clone(), branch.clone(), current.clone());
+                let label = d.choice_text("Profile").unwrap_or_default().to_string();
+                self.close_dialog();
+                self.sandbox_chosen(worktree, branch, current, &label, fx);
+            }
+            return;
+        }
+        if let Purpose::SandboxConfirm { worktree, args } = &d.purpose {
+            if i == 1 {
+                let (worktree, args) = (worktree.clone(), args.clone());
+                self.close_dialog();
+                self.send_sandbox_profile(worktree, args, fx);
+            }
+            return;
+        }
         if let Purpose::KillSession { session } = &d.purpose {
             if i == 1 {
                 let session = session.clone();
@@ -644,6 +667,8 @@ impl App {
             }
             // Handled above: a register picker never builds a sidebar command.
             Purpose::PasteRegister | Purpose::YankRegister { .. } => return,
+            // Handled above: the profile pick is a catalog action, not a sidebar one.
+            Purpose::SandboxProfile { .. } | Purpose::SandboxConfirm { .. } => return,
         };
         self.send_op(cmd, true, fx);
     }

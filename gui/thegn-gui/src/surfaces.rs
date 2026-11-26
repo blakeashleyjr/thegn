@@ -41,10 +41,12 @@ pub mod launch;
 pub mod markdown;
 pub mod media;
 pub mod monitor;
+pub mod pane_search;
 pub mod pipeline;
 pub mod pr;
 pub mod queues;
 pub mod readout;
+pub mod replay;
 pub mod search;
 pub mod search_rules;
 pub mod settings;
@@ -171,6 +173,8 @@ pub enum Overlay {
     SetupWizard(setup::SetupState),
     /// The seat-local native now-playing panel.
     Media(media::MediaPanelState),
+    /// A recorded GUI session, replayed read-only.
+    Replay(Box<replay::ReplayState>),
 }
 
 impl Overlay {
@@ -196,6 +200,7 @@ impl Overlay {
             Self::ThemeBuilder(_) => geom::Kind::ThemeBuilder,
             Self::SetupWizard(_) => geom::Kind::SetupWizard,
             Self::Media(_) => geom::Kind::Media,
+            Self::Replay(_) => geom::Kind::Replay,
         }
     }
 
@@ -240,6 +245,9 @@ impl Overlay {
                 h.put(&s.loading)
                     .put(&s.error)
                     .put(&format!("{:?}", s.snapshot));
+            }
+            Self::Replay(s) => {
+                h.put(&s.stamp());
             }
         }
     }

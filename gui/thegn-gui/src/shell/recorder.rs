@@ -1,7 +1,7 @@
 //! Desktop-local asciicast recording for the composed GUI state.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -131,6 +131,88 @@ impl Recorder {
     pub(crate) fn has_frames(&self) -> bool {
         self.frames > 0
     }
+}
+
+/// The newest GUI recording on disk: its file name and its text. The recorder
+/// names files `gui_<nanoseconds>_<n>.cast`, so the greatest name is the
+/// newest. Nothing here follows a symlink or reads more than
+/// [`MAX_CAST_BYTES`](crate::surfaces::replay::MAX_CAST_BYTES).
+pub(crate) fn read_latest() -> Result<(String, String), String> {
+    read_latest_in(&recording_dir()?)
+}
+
+fn read_latest_in(dir: &Path) -> Result<(String, String), String> {
+    let nothing = || crate::surfaces::replay::NOTHING_RECORDED.to_string();
+    let entries = fs::read_dir(dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => nothing(),
+        _ => format!(
+            "Replay: could not read the recordings directory {}: {e}",
+            dir.display()
+        ),
+    })?;
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("gui_") && name.ends_with(".cast"))
+        .collect();
+    names.sort();
+    let name = names.pop().ok_or_else(nothing)?;
+    let path = dir.join(&name);
+    // Open once and judge and read that handle, so nothing can be swapped in
+    // between the check and the read: the path must name the very file that
+    // was opened (a symlink at the path does not), it must be a regular file,
+    // and no more than the cap is read from it.
+    let mut file = File::open(&path).map_err(|e| format!("Replay: could not read {name}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Replay: could not read {name}: {e}"))?;
+    let at_path =
+        fs::symlink_metadata(&path).map_err(|e| format!("Replay: could not read {name}: {e}"))?;
+    if !meta.is_file() || !at_path.is_file() || !same_file(&meta, &at_path) {
+        return Err(format!("Replay: {name} is not a regular file"));
+    }
+    if meta.len() > crate::surfaces::replay::MAX_CAST_BYTES as u64 {
+        return Err(format!("Replay: {name} is too large to replay"));
+    }
+    let mut text = String::new();
+    (&mut file)
+        .take(crate::surfaces::replay::MAX_CAST_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Replay: could not read {name}: {e}"))?;
+    if text.len() > crate::surfaces::replay::MAX_CAST_BYTES {
+        return Err(format!("Replay: {name} is too large to replay"));
+    }
+    Ok((name, text))
+}
+
+/// Whether two metadata describe the same file (device and inode on unix).
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// Write an exported cast beside the recordings, owner-only and atomically
+/// (the sanctioned writer in `shell::files`), under a name that cannot clash
+/// with a recording (`export_<nanoseconds>.cast`). The path written.
+pub(crate) fn write_export(text: &str) -> Result<PathBuf, String> {
+    let dir = recording_dir()?;
+    create_private_dir_all(&dir)
+        .map_err(|e| format!("Export failed: could not create {}: {e}", dir.display()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("export_{nanos}.cast"));
+    super::files::write_private_atomic(&path, text).map_err(|e| format!("Export failed: {e}"))?;
+    Ok(path)
 }
 
 fn recording_dir() -> Result<PathBuf, String> {
@@ -299,5 +381,40 @@ mod tests {
         assert!(output[2].as_str().unwrap().contains("resized frame"));
         std::fs::remove_file(path).expect("remove cast");
         std::fs::remove_dir(dir).expect("remove fixture");
+    }
+
+    #[test]
+    fn replay_reads_the_newest_recording_and_says_when_there_is_none() {
+        let dir = temp_dir();
+        assert_eq!(
+            super::read_latest_in(&dir).unwrap_err(),
+            crate::surfaces::replay::NOTHING_RECORDED,
+            "a directory that does not exist yet is just no recording"
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            super::read_latest_in(&dir).unwrap_err(),
+            crate::surfaces::replay::NOTHING_RECORDED
+        );
+        std::fs::write(dir.join("gui_100_0.cast"), "older").unwrap();
+        std::fs::write(dir.join("gui_200_0.cast"), "newer").unwrap();
+        std::fs::write(dir.join("export_300.cast"), "an export is not a recording").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a cast").unwrap();
+        let (name, text) = super::read_latest_in(&dir).unwrap();
+        assert_eq!((name.as_str(), text.as_str()), ("gui_200_0.cast", "newer"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_never_follows_a_symlink_named_like_a_recording() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("secret.txt");
+        std::fs::write(&victim, "private").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("gui_900_0.cast")).unwrap();
+        let error = super::read_latest_in(&dir).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

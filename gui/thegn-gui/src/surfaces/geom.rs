@@ -51,6 +51,8 @@ pub enum Kind {
     SetupWizard,
     /// The seat-local now-playing panel.
     Media,
+    /// A recorded GUI session, replayed.
+    Replay,
 }
 
 impl Kind {
@@ -87,6 +89,7 @@ impl Kind {
             Self::ThemeBuilder => (760.0, 640.0),
             Self::SetupWizard => (720.0, 540.0),
             Self::Media => (680.0, 520.0),
+            Self::Replay => (900.0, 640.0),
         }
     }
 }
@@ -252,7 +255,8 @@ pub fn geom_fit(kind: Kind, window: Rect, scale: f32, tabs: usize, fit_h: Option
         | Kind::Shares
         | Kind::ThemeBuilder
         | Kind::SetupWizard
-        | Kind::Media => {}
+        | Kind::Media
+        | Kind::Replay => {}
     }
 
     let body_h = (footer.y - top).max(0.0);
@@ -586,6 +590,7 @@ mod tests {
             Kind::ThemeBuilder,
             Kind::SetupWizard,
             Kind::Media,
+            Kind::Replay,
         ] {
             for w in [0.0, 1.0, 40.0, 200.0, 360.0, 640.0, 955.0, 1280.0, 3000.0] {
                 for h in [0.0, 10.0, 120.0, 250.0, 654.0, 800.0, 2000.0] {

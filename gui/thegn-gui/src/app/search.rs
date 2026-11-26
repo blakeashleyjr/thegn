@@ -225,7 +225,7 @@ impl App {
     }
 
     /// Scroll pane `id` to absolute `offset` lines back.
-    fn scroll_to_offset(&mut self, id: PaneId, offset: usize) {
+    pub(super) fn scroll_to_offset(&mut self, id: PaneId, offset: usize) {
         let Some(p) = self.panes.get(&id) else { return };
         let have = p.term.display_offset();
         self.scroll_pane(id, offset as i32 - have as i32);

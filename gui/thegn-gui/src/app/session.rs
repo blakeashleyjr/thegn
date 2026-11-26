@@ -39,9 +39,10 @@ use std::collections::HashSet;
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{Branch, CenterTree, Dir, Grow};
 use thegn_ui_core::session::{
-    Ack, AuthorityEffect, ClientId, ClientIds, ClientView, DeltaError, Group, GroupId, GroupKind,
-    IdBinding, Navigate, OpError, OpRequest, PaneSlot, Rejected, Replica, ReplicaUpdate, Reply,
-    Resync, SessionDelta, SessionModel, SessionOp, Tab, TabId, ViewEffect, reconcile,
+    Ack, AuthorityEffect, ClientId, ClientIds, ClientView, DeltaError, DrawerAttachment,
+    DrawerClientAttachments, DrawerLaunch, DrawerPlan, Group, GroupId, GroupKind, IdBinding,
+    Navigate, OpError, OpRequest, PaneSlot, Rejected, Replica, ReplicaUpdate, Reply, Resync,
+    SessionDelta, SessionModel, SessionOp, Tab, TabId, ViewEffect, drawer_plan, reconcile,
 };
 
 /// The ids the authority will mint next, for ops only it may build.
@@ -404,6 +405,13 @@ pub struct SessionHost {
     /// A splitter drag in progress: the tab and the tree being reshaped. The
     /// model sees one `ApplyLayout` when the drag ends.
     drag: Option<(TabId, CenterTree)>,
+    /// Launches already requested for a worktree and occupant. A second local
+    /// entry point cannot start a duplicate daemon PTY while the first reply is
+    /// in flight.
+    pending_drawers: HashSet<(String, String)>,
+    /// Pane attachments belong to this frontend client; the shared session in
+    /// the model is never released merely because one client detaches.
+    drawer_attachments: DrawerClientAttachments,
 }
 
 impl SessionHost {
@@ -421,6 +429,8 @@ impl SessionHost {
             view: ClientView::default(),
             pin_strip: super::pin_strip::PinStripState::default(),
             drag: None,
+            pending_drawers: HashSet::new(),
+            drawer_attachments: DrawerClientAttachments::default(),
         };
         reconcile(host.replica.model(), &mut host.view);
         host
@@ -469,6 +479,99 @@ impl SessionHost {
     /// What to draw: the prediction.
     pub fn model(&self) -> &SessionModel {
         self.replica.model()
+    }
+
+    /// This client's id at the authority (the key of its drawer attachments).
+    pub fn client_id(&self) -> ClientId {
+        self.authority.client()
+    }
+
+    /// Resolve the selected worktree drawer through the caller's configured
+    /// catalog. Concurrent requests in this frontend share one pending launch
+    /// per worktree and occupant; an already-recorded PTY remains attachable.
+    pub fn drawer_plan(
+        &mut self,
+        group: GroupId,
+        occupant_exists: impl FnOnce(&str) -> bool,
+    ) -> Option<DrawerPlan> {
+        match drawer_plan(self.model(), group, occupant_exists)? {
+            DrawerPlan::Attach(attachment) => Some(DrawerPlan::Attach(attachment)),
+            DrawerPlan::Launch(ticket) => {
+                let key = (ticket.worktree.clone(), ticket.occupant.clone());
+                self.pending_drawers
+                    .insert(key)
+                    .then_some(DrawerPlan::Launch(ticket))
+            }
+        }
+    }
+
+    /// Claim the shared slot with a launched daemon PTY. On a stale result the
+    /// returned release effect kills only the losing launch so its caller can
+    /// execute cleanup without disturbing the winning session.
+    pub fn finish_drawer_launch(
+        &mut self,
+        ticket: &DrawerLaunch,
+        session: String,
+    ) -> Result<Outcome, (OpError, AuthorityEffect)> {
+        self.pending_drawers
+            .remove(&(ticket.worktree.clone(), ticket.occupant.clone()));
+        match self.author(ticket.attach_op(session.clone())) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err((error, ticket.rejected_launch_cleanup(session))),
+        }
+    }
+
+    /// Forget a failed or abandoned launch so a later open can retry.
+    pub fn abandon_drawer_launch(&mut self, ticket: &DrawerLaunch) {
+        self.pending_drawers
+            .remove(&(ticket.worktree.clone(), ticket.occupant.clone()));
+    }
+
+    /// Record a pane attachment for this client, returning its prior local
+    /// attachment (if any) for detach. This does not change the shared slot.
+    pub fn attach_drawer_client(
+        &mut self,
+        client: ClientId,
+        attachment: DrawerAttachment,
+    ) -> Option<DrawerAttachment> {
+        self.drawer_attachments.attach(client, attachment)
+    }
+
+    /// Detach just this client's pane from a drawer. The session remains in
+    /// the shared slot for other clients and future opens.
+    pub fn detach_drawer_client(
+        &mut self,
+        client: ClientId,
+        group: GroupId,
+    ) -> Option<DrawerAttachment> {
+        self.drawer_attachments.detach(client, group)
+    }
+
+    /// Clear the shared drawer slot only when the exiting process is still the
+    /// session recorded for this group. A late exit from a replaced process is
+    /// harmless and cannot erase its replacement.
+    pub fn drawer_session_exited(
+        &mut self,
+        group: GroupId,
+        session: &str,
+    ) -> Result<Option<Outcome>, OpError> {
+        let Some(group_state) = self.model().group(group) else {
+            return Ok(None);
+        };
+        let slot = &group_state.drawer;
+        if slot.session.as_deref() != Some(session) {
+            return Ok(None);
+        }
+        let op = SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: Some(group_state.path.clone()),
+            occupant: slot.occupant.clone(),
+            selection_generation: slot.selection_generation,
+            session_generation: slot.session_generation,
+            expected_session: Some(session.to_owned()),
+            session: None,
+        };
+        self.author(op).map(Some)
     }
 
     /// This client's view.

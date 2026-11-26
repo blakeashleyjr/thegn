@@ -2,10 +2,13 @@
 
 use super::reqs::ReqKind;
 use super::{App, Effect, NetCmd, UiAction};
-use crate::app::dialog::Dialog;
+use crate::app::dialog::{Dialog, SANDBOX_KEEP, SandboxCurrent};
 use crate::net::Affects;
 use crate::net::session_actions::Invoke;
 use crate::surfaces::toast::Level;
+
+/// What the TUI says when the shown worktree is not one the daemon registered.
+pub const SANDBOX_NOT_REGISTERED: &str = "Isolation profiles apply to registered worktrees.";
 
 impl App {
     pub(super) fn dispatch_session_action(
@@ -27,6 +30,10 @@ impl App {
                 ),
                 None => self.notify(Level::Warn, "kill unavailable: focus a live session first"),
             }
+            return true;
+        }
+        if matches!(action, UiAction::SandboxProfile) {
+            self.open_sandbox_profile(fx);
             return true;
         }
         let Some(id) = action.tui_id() else {
@@ -84,6 +91,105 @@ impl App {
         true
     }
 
+    /// `sandbox-profile`: read the shown worktree's pin, then open the picker
+    /// on it. Only a worktree the daemon has registered can hold a pin, as in
+    /// the TUI.
+    fn open_sandbox_profile(&mut self, fx: &mut Vec<Effect>) {
+        let registered = self.panel_worktree().and_then(|path| {
+            self.worktrees
+                .iter()
+                .find(|w| w.path == path)
+                .map(|w| (w.path.clone(), w.branch.clone()))
+        });
+        let Some((path, branch)) = registered else {
+            self.notify(Level::Warn, SANDBOX_NOT_REGISTERED);
+            return;
+        };
+        let req = self.surfaces.reqs.issue(ReqKind::SandboxPick);
+        self.sandbox_pick = Some((req, path.clone(), branch));
+        fx.push(Effect::Net(NetCmd::ReadSandboxProfile {
+            req,
+            worktree: path,
+        }));
+    }
+
+    /// The answer to a profile read: it opens the picker it was asked for, or
+    /// is a drawer's gate (see `drawer_ops`), or is stale and dropped.
+    pub(super) fn on_sandbox_profile_read(
+        &mut self,
+        req: u64,
+        worktree: String,
+        result: Result<Option<String>, String>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let wanted = self.sandbox_pick.clone().filter(|(r, path, _)| {
+            *r == req && *path == worktree && self.surfaces.reqs.accepts(ReqKind::SandboxPick, req)
+        });
+        if let Some((_, path, branch)) = wanted {
+            self.sandbox_pick = None;
+            // Whatever the user opened while the read was out stays.
+            if self.dialog.is_some() || self.palette.is_some() || self.surfaces.overlay.is_some() {
+                return;
+            }
+            let current = match result {
+                Ok(Some(profile)) => SandboxCurrent::Pinned(profile),
+                Ok(None) => SandboxCurrent::Unpinned,
+                Err(_) => SandboxCurrent::Unknown,
+            };
+            self.open_dialog(Dialog::sandbox_profile(&path, &branch, current));
+            return;
+        }
+        self.on_drawer_gate(req, &worktree, &result, fx);
+    }
+
+    /// The picker's Apply: nothing for "no change"; a change that lowers
+    /// isolation asks first; any other is sent.
+    pub(super) fn sandbox_chosen(
+        &mut self,
+        worktree: String,
+        branch: String,
+        current: SandboxCurrent,
+        label: &str,
+        fx: &mut Vec<Effect>,
+    ) {
+        let args = if label.starts_with(SANDBOX_KEEP) {
+            return;
+        } else if label == "standard" {
+            serde_json::json!({"profile": "standard"})
+        } else if label == "sealed" {
+            serde_json::json!({"profile": "sealed"})
+        } else {
+            serde_json::json!({"clear": true})
+        };
+        if current.weakened_by(label) {
+            self.open_dialog(Dialog::sandbox_confirm(
+                &worktree, &branch, args, &current, label,
+            ));
+        } else {
+            self.send_sandbox_profile(worktree, args, fx);
+        }
+    }
+
+    /// Send the catalog action that pins (or clears) a worktree's profile.
+    pub(super) fn send_sandbox_profile(
+        &mut self,
+        worktree: String,
+        args: serde_json::Value,
+        fx: &mut Vec<Effect>,
+    ) {
+        if self.outcome_blocks(Affects::Sessions) {
+            return;
+        }
+        let req = self.surfaces.reqs.issue(ReqKind::SessionAction);
+        fx.push(Effect::Net(NetCmd::SessionAction(Invoke {
+            id: "sandbox-profile".to_string(),
+            session: None,
+            worktree: Some(worktree),
+            args,
+            req,
+        })));
+    }
+
     pub(super) fn on_session_action_result(
         &mut self,
         req: u64,
@@ -99,7 +205,11 @@ impl App {
                 if id == "mark-all-read" {
                     self.surfaces.inbox.mark_all_read();
                 }
-                let text = success_text(&id, &reply);
+                let text = if id == "sandbox-profile" {
+                    self.sandbox_saved_text(&reply)
+                } else {
+                    success_text(&id, &reply)
+                };
                 if id == "mark-all-read" {
                     // A toast only: an inbox entry would be the one unread row
                     // the clear just promised there is not.
@@ -112,6 +222,27 @@ impl App {
             Err(error) => self.notify(Level::Warn, &format!("{id}: {error}")),
         }
         self.input_chrome();
+    }
+}
+
+impl App {
+    /// The TUI's words for a saved profile, over the daemon's reply (the
+    /// worktree and the pin now in force, null once cleared).
+    fn sandbox_saved_text(&self, reply: &serde_json::Value) -> String {
+        let path = reply.get("worktree").and_then(serde_json::Value::as_str);
+        let branch = path
+            .and_then(|p| self.worktrees.iter().find(|w| w.path == p))
+            .map_or_else(
+                || path.unwrap_or("this worktree").to_string(),
+                |w| w.branch.clone(),
+            );
+        let value = reply
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("inherit");
+        format!(
+            "Saved isolation profile for {branch}: {value}. Applies to new panes; restart open panes."
+        )
     }
 }
 
