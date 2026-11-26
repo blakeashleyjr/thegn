@@ -1231,3 +1231,252 @@ fn tui_mode_leaves_the_session_exactly_as_it_was() {
     assert_eq!((a.tabs.len(), a.tabs[0].focus), (tabs, focus));
     assert_eq!(a.session_model(), &model);
 }
+
+// ---- tab and pane rearranging (move-tab-*, move-pane-to-*-tab, break-pane-to-tab)
+
+/// A shell in each of `n` tabs of one group, the last shown.
+fn tabbed(n: usize) -> App {
+    let mut a = app();
+    for _ in 0..n {
+        act(&mut a, UiAction::NewSession);
+    }
+    a
+}
+
+fn tab_ids(a: &App) -> Vec<TabId> {
+    a.tabs.iter().filter_map(|t| t.id).collect()
+}
+
+fn shown_tab(a: &App) -> Option<TabId> {
+    a.tabs.get(a.active).and_then(|t| t.id)
+}
+
+fn tab_titles(a: &App) -> Vec<String> {
+    a.session
+        .group()
+        .map(|g| g.tabs.iter().map(|t| t.title.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn move_tab_reorders_the_shown_tab_and_stops_at_the_ends() {
+    let mut a = tabbed(3);
+    let ids = tab_ids(&a);
+    assert_eq!(ids.len(), 3);
+    let (t1, t2, t3) = (ids[0], ids[1], ids[2]);
+    assert_eq!(shown_tab(&a), Some(t3), "the newest tab is shown");
+    let rev = a.session_model().rev;
+
+    // The right edge: no wrap, no op, no complaint.
+    act(&mut a, UiAction::MoveTabRight);
+    assert_eq!(tab_ids(&a), [t1, t2, t3]);
+    assert_eq!(a.session_model().rev, rev);
+
+    act(&mut a, UiAction::MoveTabLeft);
+    assert_eq!(tab_ids(&a), [t1, t3, t2]);
+    assert_eq!(shown_tab(&a), Some(t3), "the moved tab stays the shown one");
+    assert_eq!(a.active, 1);
+    act(&mut a, UiAction::MoveTabLeft);
+    assert_eq!(tab_ids(&a), [t3, t1, t2]);
+    assert_eq!(a.active, 0);
+    assert_eq!(a.session_model().rev, rev + 2, "one op per move");
+
+    // The left edge.
+    act(&mut a, UiAction::MoveTabLeft);
+    assert_eq!(tab_ids(&a), [t3, t1, t2]);
+    assert_eq!(a.session_model().rev, rev + 2);
+
+    act(&mut a, UiAction::MoveTabRight);
+    assert_eq!(tab_ids(&a), [t1, t3, t2]);
+    assert_eq!(
+        tab_titles(&a),
+        ["1", "2", "3"],
+        "chips keep reading by position"
+    );
+    assert!(a.session_model().validate().is_ok());
+}
+
+#[test]
+fn move_tab_with_a_single_tab_does_nothing() {
+    let mut a = tabbed(1);
+    let rev = a.session_model().rev;
+    act(&mut a, UiAction::MoveTabLeft);
+    act(&mut a, UiAction::MoveTabRight);
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.session_model().rev, rev);
+}
+
+#[test]
+fn break_pane_to_tab_gives_the_pane_a_tab_of_its_own_and_touches_no_process() {
+    let mut a = panes(2);
+    for id in a.tabs[0].tree.pane_ids() {
+        a.update(UiEvent::Net(NetEvent::PaneSession {
+            pane: id,
+            session: format!("s{id}"),
+        }));
+    }
+    let ids = a.tabs[0].tree.pane_ids();
+    let focus = a.tabs[0].focus;
+    let other = ids.iter().copied().find(|p| *p != focus).unwrap();
+
+    let fx = act(&mut a, UiAction::BreakPaneToTab);
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.active, 1, "the new tab follows its tab's source");
+    assert_eq!(a.tabs[1].tree.pane_ids(), [focus]);
+    assert_eq!(a.tabs[1].focus, focus);
+    assert_eq!(a.tabs[0].tree.pane_ids(), [other]);
+    assert_eq!(a.focus, Focus::Center);
+    assert_eq!(
+        a.session_model()
+            .pane(focus)
+            .and_then(|(_, t)| t.panes.get(&focus))
+            .and_then(|s| s.session.as_deref()),
+        Some(format!("s{focus}").as_str()),
+        "the pane keeps its session"
+    );
+    assert!(
+        nets(&fx).iter().all(|c| !matches!(
+            c,
+            NetCmd::Kill { .. }
+                | NetCmd::Detach { .. }
+                | NetCmd::Open { .. }
+                | NetCmd::Attach { .. }
+        )),
+        "a layout move is not a process event"
+    );
+    assert_eq!(tab_titles(&a), ["1", "2"]);
+
+    // The pane is now a tab's only pane: it cannot be broken out again.
+    let rev = a.session_model().rev;
+    a.notice = None;
+    act(&mut a, UiAction::BreakPaneToTab);
+    assert_eq!(a.session_model().rev, rev);
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(
+        a.notice.as_deref(),
+        Some("Pane is the tab's only pane — nothing to break out"),
+        "the TUI's own words, with no internal id"
+    );
+}
+
+#[test]
+fn move_pane_to_the_next_and_previous_tab_stops_at_the_ends() {
+    let mut a = panes(2);
+    act(&mut a, UiAction::NewSession);
+    act(&mut a, UiAction::SwitchTab(0));
+    let ids = a.tabs[0].tree.pane_ids();
+    let moving = a.tabs[0].focus;
+    let stays = ids.iter().copied().find(|p| *p != moving).unwrap();
+    let alone = a.tabs[1].tree.pane_ids()[0];
+
+    // Previous tab of the first: nothing there.
+    let rev = a.session_model().rev;
+    act(&mut a, UiAction::MovePaneToPrevTab);
+    assert_eq!(a.session_model().rev, rev);
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("No tab there")),
+        "{:?}",
+        a.notice
+    );
+
+    act(&mut a, UiAction::MovePaneToNextTab);
+    assert_eq!(a.active, 1, "the pane's new tab is shown");
+    assert_eq!(a.tabs[0].tree.pane_ids(), [stays]);
+    let mut there = a.tabs[1].tree.pane_ids();
+    there.sort_unstable();
+    let mut want = vec![alone, moving];
+    want.sort_unstable();
+    assert_eq!(there, want);
+    assert_eq!(a.tabs[1].focus, moving, "the moved pane has the keyboard");
+
+    // The last tab has no next one.
+    let rev = a.session_model().rev;
+    act(&mut a, UiAction::MovePaneToNextTab);
+    assert_eq!(a.session_model().rev, rev);
+
+    act(&mut a, UiAction::MovePaneToPrevTab);
+    assert_eq!(a.active, 0);
+    assert_eq!(a.tabs[0].tree.pane_ids().len(), 2);
+    assert_eq!(a.tabs[0].focus, moving);
+    assert_eq!(a.tabs[1].tree.pane_ids(), [alone]);
+
+    // A tab's only pane stays put.
+    act(&mut a, UiAction::SwitchTab(1));
+    let rev = a.session_model().rev;
+    a.notice = None;
+    act(&mut a, UiAction::MovePaneToPrevTab);
+    assert_eq!(a.session_model().rev, rev);
+    assert_eq!(
+        a.notice.as_deref(),
+        Some("No tab there to move the pane to"),
+        "the TUI's own words, with no internal id"
+    );
+    assert_eq!(a.tabs[1].tree.pane_ids(), [alone]);
+    assert!(a.session_model().validate().is_ok());
+}
+
+#[test]
+fn moving_a_pane_to_another_tab_puts_both_tabs_back_to_tiled() {
+    use thegn_ui_core::center::Grow;
+    let mut a = panes(2);
+    act(&mut a, UiAction::NewSession);
+    // Zoom the destination (the tab just made, shown), then the source.
+    act(&mut a, UiAction::Zoom);
+    assert_ne!(a.session.zoom(), Grow::Tiled);
+    act(&mut a, UiAction::SwitchTab(0));
+    act(&mut a, UiAction::Zoom);
+    assert_ne!(a.session.zoom(), Grow::Tiled);
+    assert!(
+        a.session.project().0.iter().all(|t| t.grow != Grow::Tiled),
+        "both tabs are zoomed before the move"
+    );
+    let rev = a.session_model().rev;
+    act(&mut a, UiAction::MovePaneToNextTab);
+    assert!(a.session_model().rev > rev);
+    assert_eq!(a.session.zoom(), Grow::Tiled, "the TUI resets zoom too");
+    assert!(
+        a.session.project().0.iter().all(|t| t.grow == Grow::Tiled),
+        "the source tab as well as the destination"
+    );
+    assert_eq!(a.layout().panes.len(), 2, "both panes of the tab are shown");
+    // A single-client zoom never reached the model.
+    assert!(a.session_model().validate().is_ok());
+}
+
+#[test]
+fn a_pinned_pane_is_not_in_a_tab_so_it_cannot_be_moved() {
+    let mut a = panes(2);
+    act(&mut a, UiAction::PinFocused);
+    let rev = a.session_model().rev;
+    for action in [
+        UiAction::BreakPaneToTab,
+        UiAction::MovePaneToNextTab,
+        UiAction::MovePaneToPrevTab,
+    ] {
+        act(&mut a, action);
+        assert_eq!(a.session_model().rev, rev);
+        assert!(
+            a.notice.as_deref().is_some_and(|n| n.contains("pinned")),
+            "{:?}",
+            a.notice
+        );
+        a.notice = None;
+    }
+}
+
+#[test]
+fn the_rearranging_actions_have_the_tuis_ids_and_labels() {
+    for (id, action) in [
+        ("move-tab-left", UiAction::MoveTabLeft),
+        ("move-tab-right", UiAction::MoveTabRight),
+        ("move-pane-to-prev-tab", UiAction::MovePaneToPrevTab),
+        ("move-pane-to-next-tab", UiAction::MovePaneToNextTab),
+        ("break-pane-to-tab", UiAction::BreakPaneToTab),
+    ] {
+        assert_eq!(UiAction::from_id(id), Some(action.clone()), "{id}");
+        assert_eq!(action.tui_id(), Some(id));
+        assert!(!action.label().is_empty());
+    }
+}

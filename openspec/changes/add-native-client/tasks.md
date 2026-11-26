@@ -136,6 +136,14 @@ workspace = true` is already enforced for every member.
       through the handle).
 - [ ] 4.3 `add-runtime-session-split` phase 2 with typed bodies: the `session`
       topic, `session.model` and `session.apply` catalog rows.
+      **TODO (op vocabulary, review R12 F4):** `session.apply` must not carry
+      `move_tab`, `break_pane_to_tab` or `move_pane_to_tab` (nor any later new
+      op variant) until (a) `Hello.features` advertises an op-vocabulary string
+      (for example `session.ops.rearrange.v1`) that a client checks before
+      sending them, and (b) a follower that cannot decode a `SessionDelta`
+      requests a snapshot (`Replica::resync`) rather than dropping the stream.
+      Also decide a late-refusal story for the GUI's local effects (zoom
+      reset, navigation) when the authority is remote.
 - [ ] 4.4 Interim publisher: a daemon-enabled TUI publishes its session model.
 - [ ] 4.5 GUI: the dock, the `CenterTree` solver generic over its unit, tabs,
       split borders, per-pane attach and focus.

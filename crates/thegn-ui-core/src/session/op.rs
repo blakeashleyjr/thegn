@@ -58,6 +58,15 @@ pub enum ClosePolicy {
 /// `ApplyLayout`; the authority rewrites them. An op reaching
 /// [`SessionModel::apply`] must carry the real, consecutive ids.
 ///
+/// **TODO (slice 16, before `session.apply` ships): op vocabulary
+/// versioning.** `MoveTab`, `BreakPaneToTab` and `MovePaneToTab` are variants an
+/// older peer cannot decode. Before they travel: advertise a feature string in
+/// `Hello.features` (for example `session.ops.rearrange.v1`) that a client
+/// checks before sending them, and make a follower that cannot decode a
+/// [`SessionDelta`] request a snapshot ([`Replica::resync`](super::Replica::resync))
+/// instead of dropping the stream. Tracked in
+/// `openspec/changes/add-native-client/tasks.md`.
+///
 /// Not modelled here, deliberately — see [`migration`](super::migration): the
 /// files drawer and the pin strip runtimes, plugin app tabs, per-leaf spawn
 /// intent beyond [`PaneSlot::startup_input`].
@@ -158,6 +167,48 @@ pub enum SessionOp {
         dragged: PaneId,
         target: PaneId,
         side: Side,
+    },
+    /// Reorder `tab` within its group so it sits immediately before tab
+    /// `before`, or last when `before` is `None` (the host's `move_active_tab` /
+    /// `move_tab_to`; move-tab-left, move-tab-right, drag-to-reorder on the
+    /// tab strip). Addressing is **relative, by id**, so an op that raced with
+    /// another client's reorder still means "put it before *that* tab" and a
+    /// retry cannot undo a later reorder by someone else. A `before` that is
+    /// unknown, is `tab` itself, or is in another group is refused (an unknown
+    /// one with `UnknownTab`, the others with `NoEffect::NotRearrangeable`),
+    /// as [`SessionOp::ReorderGroups`] refuses a stale order. A move that
+    /// leaves the order as it is changes nothing. Which tab is *active* does
+    /// not change (the active tab keeps its identity wherever it lands), so a
+    /// keyboard move, which always moves the active tab, keeps it active.
+    /// Digit-only titles are renumbered to their position. The client resolves
+    /// "left/right of the active tab" to `before`, so the wire never carries
+    /// "the active tab".
+    MoveTab {
+        tab: TabId,
+        #[serde(default)]
+        before: Option<TabId>,
+    },
+    /// Move `pane` out of its tab into a **new** tab `tab` placed right after
+    /// it, holding only that pane, and make the new tab the group's active tab
+    /// (the host's `break_pane_to_tab`; break-pane-to-tab). The pane keeps its
+    /// id and its session, so its process is untouched. A tab's only pane is
+    /// refused (`OpError::LastPane`). `tab` is a new id (a placeholder from a
+    /// client).
+    BreakPaneToTab {
+        pane: PaneId,
+        tab: TabId,
+    },
+    /// Move `pane` into the existing tab `tab` of the same group, beside that
+    /// tab's focused pane, focus it there and make `tab` the group's active
+    /// tab (the host's `move_pane_to_adjacent_tab`; move-pane-to-prev-tab,
+    /// move-pane-to-next-tab). The client resolves "adjacent, no wrap" to the
+    /// target tab id. The pane keeps its id and its session. Refused: a tab's
+    /// only pane (`LastPane`), a target tab already at `MAX_PANES_PER_TAB`
+    /// (`PaneLimit`), the pane's own tab or a tab of another group
+    /// (`NoEffect::NotRearrangeable`).
+    MovePaneToTab {
+        pane: PaneId,
+        tab: TabId,
     },
     /// Make `tab` of `group` the active tab of the active group... and the
     /// active group. Only a *following* client sends this; see
@@ -322,6 +373,9 @@ impl SessionOp {
             SessionOp::ResizePane { .. } => "resize_pane",
             SessionOp::SwapPanes { .. } => "swap_panes",
             SessionOp::AnchorPane { .. } => "anchor_pane",
+            SessionOp::MoveTab { .. } => "move_tab",
+            SessionOp::BreakPaneToTab { .. } => "break_pane_to_tab",
+            SessionOp::MovePaneToTab { .. } => "move_pane_to_tab",
             SessionOp::SelectTab { .. } => "select_tab",
             SessionOp::ActivateGroup { .. } => "activate_group",
             SessionOp::AddGroup { .. } => "add_group",
@@ -354,6 +408,20 @@ impl SessionOp {
                 *pane = f(P, N, *pane);
             }
             SessionOp::CloseTab { tab, .. } | SessionOp::RenameTab { tab, .. } => {
+                *tab = f(T, E, *tab);
+            }
+            SessionOp::MoveTab { tab, before } => {
+                *tab = f(T, E, *tab);
+                if let Some(b) = before {
+                    *b = f(T, E, *b);
+                }
+            }
+            SessionOp::BreakPaneToTab { pane, tab } => {
+                *pane = f(P, E, *pane);
+                *tab = f(T, N, *tab);
+            }
+            SessionOp::MovePaneToTab { pane, tab } => {
+                *pane = f(P, E, *pane);
                 *tab = f(T, E, *tab);
             }
             SessionOp::ClosePane { pane }

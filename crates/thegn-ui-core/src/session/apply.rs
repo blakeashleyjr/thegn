@@ -87,8 +87,12 @@ impl SessionModel {
         }
         if let Some(before) = before_plan {
             let already = fx.spawned();
+            // Compared by pane id, not by `(group, tab, pane)`: a pane that
+            // moved between tabs (`BreakPaneToTab`, `MovePaneToTab`) and was
+            // eligible before is already live, so it is not spawned again.
+            let was_eligible: BTreeSet<PaneId> = before.iter().map(|t| t.pane).collect();
             for t in self.materialize_set().difference(&before) {
-                if !already.contains(&t.pane) {
+                if !already.contains(&t.pane) && !was_eligible.contains(&t.pane) {
                     fx.authority.push(AuthorityEffect::Spawn {
                         group: t.group,
                         tab: t.tab,
@@ -137,6 +141,9 @@ impl SessionModel {
                 target,
                 side,
             } => self.anchor_pane(*dragged, *target, *side),
+            SessionOp::MoveTab { tab, before } => self.move_tab(*tab, *before),
+            SessionOp::BreakPaneToTab { pane, tab } => self.break_pane_to_tab(mode, *pane, *tab),
+            SessionOp::MovePaneToTab { pane, tab } => self.move_pane_to_tab(*pane, *tab),
             SessionOp::SelectTab { group, tab } => self.select_tab(*group, *tab),
             SessionOp::ActivateGroup { group } => self.activate_group(*group),
             SessionOp::AddGroup { group, activate } => self.add_group(mode, group, *activate),
@@ -317,12 +324,7 @@ impl SessionModel {
         }
         g.active_tab = g.active_tab.min(g.tabs.len() - 1);
         if policy == ClosePolicy::Interactive {
-            // Re-title ordinal-style tabs so chips read "1 2 3" (the host's `renumber`).
-            for (i, t) in g.tabs.iter_mut().enumerate() {
-                if t.title.chars().all(|c| c.is_ascii_digit()) {
-                    t.title = (i + 1).to_string();
-                }
-            }
+            renumber_titles(g);
         }
         let mut fx = view(ViewEffect::TabsChanged { group });
         release_all(&mut fx, &removed, ReleaseMode::Kill);
@@ -611,6 +613,162 @@ impl SessionModel {
                 .push(ViewEffect::TabFocusChanged { tab: tab.id, pane });
         }
         Ok(fx)
+    }
+
+    /// Reorder `tab` within its group so it sits before `before` (last when
+    /// `None`): the host's `move_active_tab` and `move_tab_to`, addressed by
+    /// tab id so a stale op cannot move a tab somewhere it was not meant to
+    /// go. The active tab stays the same *tab*, wherever it lands.
+    fn move_tab(&mut self, tab: TabId, before: Option<TabId>) -> Done {
+        let (gi, from) = self.find_tab(tab).ok_or(OpError::UnknownTab(tab))?;
+        // The index `tab` ends up at in the list once it has been taken out.
+        let g_len = self.groups.get(gi).map_or(0, |g| g.tabs.len());
+        let to = match before {
+            None => g_len.saturating_sub(1),
+            Some(b) if b == tab => return Err(OpError::NoEffect(NoEffect::NotRearrangeable)),
+            Some(b) => {
+                let (bgi, bi) = self.find_tab(b).ok_or(OpError::UnknownTab(b))?;
+                if bgi != gi {
+                    return Err(OpError::NoEffect(NoEffect::NotRearrangeable));
+                }
+                if bi > from { bi - 1 } else { bi }
+            }
+        };
+        if to == from {
+            return Ok(Effects::default());
+        }
+        let g = self.groups.get_mut(gi).ok_or(OpError::UnknownTab(tab))?;
+        let group = g.id;
+        let active = g.tabs.get(g.active_tab).map(|t| t.id);
+        let moved = g.tabs.remove(from);
+        g.tabs.insert(to, moved);
+        if let Some(i) = active.and_then(|id| g.tabs.iter().position(|t| t.id == id)) {
+            g.active_tab = i;
+        }
+        renumber_titles(g);
+        Ok(view(ViewEffect::TabsChanged { group }).persist_layout(PersistWhen::Now))
+    }
+
+    /// Move `pane` into a new tab `new_tab` right after its own (the host's
+    /// `break_pane_to_tab`). The pane keeps its id and slot, so its process is
+    /// untouched; the new tab becomes the group's active tab. Where the source
+    /// tab's focus goes when `pane` held it follows `remove_pane` (first pane
+    /// in tree order), not the host's focus history, which the model does not
+    /// hold.
+    fn break_pane_to_tab(&mut self, mode: IdMode, pane: PaneId, new_tab: TabId) -> Done {
+        let (gi, ti) = self.find_pane(pane).ok_or(OpError::UnknownPane(pane))?;
+        self.introduce(mode, IdKind::Tab, &[new_tab])?;
+        let g = self.groups.get_mut(gi).ok_or(OpError::UnknownPane(pane))?;
+        if g.tabs.len() >= MAX_TABS_PER_GROUP {
+            return Err(OpError::TabLimit { group: g.id });
+        }
+        let group = g.id;
+        let (src_id, mut tree, expected, slot) = {
+            let src = g.tabs.get(ti).ok_or(OpError::UnknownPane(pane))?;
+            if src.panes.len() <= 1 {
+                return Err(OpError::LastPane { tab: src.id });
+            }
+            let mut expected = keys(src);
+            expected.remove(&pane);
+            let slot = src
+                .panes
+                .get(&pane)
+                .cloned()
+                .ok_or(OpError::UnknownPane(pane))?;
+            (src.id, src.tree.clone(), expected, slot)
+        };
+        if !tree.remove(pane) || !tree_ok(&tree, &expected) {
+            return Err(OpError::NotRemovable(pane));
+        }
+        let mut fx = view(ViewEffect::TabsChanged { group })
+            .with_view(ViewEffect::LayoutChanged { tab: src_id })
+            .with_view(ViewEffect::LayoutChanged { tab: new_tab });
+        if let Some(src) = g.tabs.get_mut(ti) {
+            src.panes.remove(&pane);
+            src.tree = tree;
+            if src.focused == pane {
+                src.focused = src.first_pane().unwrap_or(src.focused);
+                fx.view.push(ViewEffect::TabFocusChanged {
+                    tab: src_id,
+                    pane: src.focused,
+                });
+            }
+        }
+        g.tabs.insert(
+            ti + 1,
+            Tab::single(new_tab, (ti + 2).to_string(), pane, slot),
+        );
+        g.active_tab = ti + 1;
+        renumber_titles(g);
+        Ok(fx.persist_layout(PersistWhen::Now))
+    }
+
+    /// Move `pane` into the existing tab `dest` of its own group, beside that
+    /// tab's focused pane (the host's `move_pane_to_adjacent_tab`, with the
+    /// adjacency already resolved to a tab id by the client). `dest` becomes
+    /// the group's active tab and `pane` its focus.
+    fn move_pane_to_tab(&mut self, pane: PaneId, dest: TabId) -> Done {
+        let (gi, si) = self.find_pane(pane).ok_or(OpError::UnknownPane(pane))?;
+        let (dgi, di) = self.find_tab(dest).ok_or(OpError::UnknownTab(dest))?;
+        if dgi != gi || di == si {
+            return Err(OpError::NoEffect(NoEffect::NotRearrangeable));
+        }
+        let g = self.groups.get_mut(gi).ok_or(OpError::UnknownPane(pane))?;
+        let (src_id, mut src_tree, src_expected, slot) = {
+            let src = g.tabs.get(si).ok_or(OpError::UnknownPane(pane))?;
+            if src.panes.len() <= 1 {
+                return Err(OpError::LastPane { tab: src.id });
+            }
+            let mut expected = keys(src);
+            expected.remove(&pane);
+            let slot = src
+                .panes
+                .get(&pane)
+                .cloned()
+                .ok_or(OpError::UnknownPane(pane))?;
+            (src.id, src.tree.clone(), expected, slot)
+        };
+        let (mut dst_tree, dst_expected, anchor) = {
+            let dst = g.tabs.get(di).ok_or(OpError::UnknownTab(dest))?;
+            if dst.panes.len() >= MAX_PANES_PER_TAB {
+                return Err(OpError::PaneLimit { tab: dest });
+            }
+            let anchor = if dst.has_pane(dst.focused) {
+                dst.focused
+            } else {
+                dst.first_pane().ok_or(OpError::NoActiveTab)?
+            };
+            let mut expected = keys(dst);
+            expected.insert(pane);
+            (dst.tree.clone(), expected, anchor)
+        };
+        if !src_tree.remove(pane) || !tree_ok(&src_tree, &src_expected) {
+            return Err(OpError::NotRemovable(pane));
+        }
+        if !dst_tree.adopt_beside(anchor, pane) || !tree_ok(&dst_tree, &dst_expected) {
+            return Err(OpError::NotSplittable(anchor));
+        }
+        let mut fx = view(ViewEffect::LayoutChanged { tab: src_id })
+            .with_view(ViewEffect::LayoutChanged { tab: dest })
+            .with_view(ViewEffect::TabFocusChanged { tab: dest, pane });
+        if let Some(src) = g.tabs.get_mut(si) {
+            src.panes.remove(&pane);
+            src.tree = src_tree;
+            if src.focused == pane {
+                src.focused = src.first_pane().unwrap_or(src.focused);
+                fx.view.push(ViewEffect::TabFocusChanged {
+                    tab: src_id,
+                    pane: src.focused,
+                });
+            }
+        }
+        if let Some(dst) = g.tabs.get_mut(di) {
+            dst.panes.insert(pane, slot);
+            dst.tree = dst_tree;
+            dst.focused = pane;
+        }
+        g.active_tab = di;
+        Ok(fx.persist_layout(PersistWhen::Now))
     }
 
     fn select_tab(&mut self, group: GroupId, tab: TabId) -> Done {
@@ -1113,6 +1271,16 @@ fn keys(tab: &Tab) -> BTreeSet<PaneId> {
 fn tree_ok(tree: &CenterTree, expected: &BTreeSet<PaneId>) -> bool {
     TreeFault::of(tree).is_none()
         && tree.pane_ids().into_iter().collect::<BTreeSet<_>>() == *expected
+}
+
+/// Re-title ordinal-style (digit-only) tabs to their position, so chips read
+/// "1 2 3" whatever the order (the host's `WorktreeGroup::renumber`).
+fn renumber_titles(g: &mut Group) {
+    for (i, t) in g.tabs.iter_mut().enumerate() {
+        if t.title.chars().all(|c| c.is_ascii_digit()) {
+            t.title = (i + 1).to_string();
+        }
+    }
 }
 
 fn release_all(fx: &mut Effects, tab: &Tab, mode: ReleaseMode) {

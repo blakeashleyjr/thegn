@@ -30,7 +30,8 @@ use thegn_gfx::pacing::Instant;
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{CenterTree, Dir, Grow, Move, neighbor};
 use thegn_ui_core::session::{
-    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, SessionOp, smart_split_dir,
+    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, SessionOp, TabId,
+    smart_split_dir,
 };
 use thegn_ui_core::{Rect as CellRect, session};
 
@@ -730,6 +731,145 @@ impl App {
             self.finish(out, fx);
             self.geometry();
         }
+    }
+
+    /// Say why a rearrangement did nothing (the TUI's statusbar hint).
+    fn rearrange_notice(&mut self, text: &str) {
+        self.notice = Some(text.into());
+        self.damage.statusbar = true;
+        self.urgent = true;
+    }
+
+    /// Say why a rearrangement was refused, in the TUI's words and never with
+    /// an internal id. `none` is what the TUI says when there is nowhere for
+    /// the pane to go (a tab's only pane, an edge of the tab strip).
+    fn rearrange_refused(&mut self, e: OpError, none: &str) {
+        let text = match e {
+            OpError::LastPane { .. } | OpError::NoEffect(_) => none.to_string(),
+            OpError::TabLimit { .. } => {
+                format!(
+                    "a worktree holds at most {} tabs",
+                    session::MAX_TABS_PER_GROUP
+                )
+            }
+            OpError::PaneLimit { .. } => {
+                format!("a tab holds at most {} panes", session::MAX_PANES_PER_TAB)
+            }
+            other => return self.session_error(other),
+        };
+        self.rearrange_notice(&text);
+    }
+
+    /// Send a rearranging `op`; on refusal say why (see `rearrange_refused`).
+    fn run_rearrange(&mut self, op: SessionOp, none: &str) -> Option<Outcome> {
+        match self.session.submit(op) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                self.rearrange_refused(e, none);
+                None
+            }
+        }
+    }
+
+    /// The shown tab and its focused pane, when the pane can be rearranged:
+    /// not the TUI-mode window (outside the model) and not a pin (a pin is
+    /// not a leaf of any tab).
+    fn rearrangeable_pane(&mut self) -> Option<(TabId, PaneId)> {
+        let found = self.tab().and_then(|t| t.id.map(|id| (id, t.focus)));
+        if found.is_some() && self.focused_pin_id().is_some() {
+            self.rearrange_notice("A pinned pane is not in a tab: unpin it first");
+            return None;
+        }
+        found
+    }
+
+    /// Move the shown tab one place left or right in its group, without
+    /// wrapping (the TUI's move-tab-left / move-tab-right). Which tab is
+    /// shown does not change.
+    pub(super) fn move_tab(&mut self, right: bool, fx: &mut Vec<Effect>) {
+        let Some(tab) = self.tabs.get(self.active).and_then(|t| t.id) else {
+            return;
+        };
+        let Some(group) = self.session.group() else {
+            return;
+        };
+        let Some(from) = group.tabs.iter().position(|t| t.id == tab) else {
+            return;
+        };
+        // The tab goes in front of the tab two places on (right) or in front
+        // of its left neighbour (left), by id, so a reorder by another client
+        // in the meantime cannot make it jump somewhere else. At an edge of
+        // the strip there is nothing to do and nothing is sent.
+        let before = if right {
+            if from + 1 >= group.tabs.len() {
+                return;
+            }
+            group.tabs.get(from + 2).map(|t| t.id)
+        } else {
+            match from.checked_sub(1).and_then(|i| group.tabs.get(i)) {
+                Some(left) => Some(left.id),
+                None => return,
+            }
+        };
+        if let Some(out) = self.run_op(SessionOp::MoveTab { tab, before }) {
+            self.finish(out, fx);
+        }
+    }
+
+    /// Move the focused pane into a new tab right after its own, and show it
+    /// (the TUI's break-pane-to-tab). A tab's only pane stays where it is.
+    pub(super) fn break_pane_to_tab(&mut self, fx: &mut Vec<Effect>) {
+        let Some((source, pane)) = self.rearrangeable_pane() else {
+            return;
+        };
+        let new = match self.session.mint_tab() {
+            Ok(tab) => tab,
+            Err(e) => return self.session_error(e),
+        };
+        let Some(out) = self.run_rearrange(
+            SessionOp::BreakPaneToTab { pane, tab: new },
+            "Pane is the tab's only pane — nothing to break out",
+        ) else {
+            return;
+        };
+        // The new tab has no zoom of its own to reset; the source goes back to
+        // tiled, as the TUI does.
+        self.session.reset_zoom(source);
+        self.session.navigate(Navigate::ClickPane(pane));
+        self.focus = Focus::Center;
+        self.finish(out, fx);
+    }
+
+    /// Move the focused pane into the tab before or after its own, beside
+    /// that tab's focused pane, and show it there (the TUI's
+    /// move-pane-to-prev-tab / move-pane-to-next-tab). No wrap.
+    pub(super) fn move_pane_to_adjacent_tab(&mut self, next: bool, fx: &mut Vec<Effect>) {
+        let Some((source, pane)) = self.rearrangeable_pane() else {
+            return;
+        };
+        let dest = self.session.group().and_then(|g| {
+            let at = g.tabs.iter().position(|t| t.id == source)?;
+            let to = match next {
+                true => at.checked_add(1),
+                false => at.checked_sub(1),
+            }?;
+            g.tabs.get(to).map(|t| t.id)
+        });
+        let Some(dest) = dest else {
+            self.rearrange_notice("No tab there to move the pane to");
+            return;
+        };
+        let Some(out) = self.run_rearrange(
+            SessionOp::MovePaneToTab { pane, tab: dest },
+            "No tab there to move the pane to",
+        ) else {
+            return;
+        };
+        self.session.reset_zoom(source);
+        self.session.reset_zoom(dest);
+        self.session.navigate(Navigate::ClickPane(pane));
+        self.focus = Focus::Center;
+        self.finish(out, fx);
     }
 
     /// Step the focused tab's zoom: tiled, the focused pane alone, the pane

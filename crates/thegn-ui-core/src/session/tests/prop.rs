@@ -392,7 +392,7 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
         };
     }
     let dirs = [Move::Left, Move::Right, Move::Up, Move::Down];
-    let weights: [(u64, u8); 24] = [
+    let weights: [(u64, u8); 27] = [
         (3, 0),
         (5, 1),
         (16, 2),
@@ -417,6 +417,9 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
         (3, 21),
         (2, 22),
         (9, 23),
+        (4, 24),
+        (3, 25),
+        (4, 26),
     ];
     let total: u64 = weights.iter().map(|w| w.0).sum();
     let mut roll = rng.below(total);
@@ -617,6 +620,40 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
                     session,
                 },
             }
+        }
+        24 => {
+            // Mostly a neighbour of the same group (a real reorder), now and
+            // then the end, another group's tab, a closed or bogus one.
+            let t = tab(rng);
+            let mates: Vec<TabId> = m
+                .tab(t)
+                .map(|(g, _)| g.tabs.iter().map(|x| x.id).collect())
+                .unwrap_or_default();
+            let before = match rng.below(10) {
+                0..=1 => None,
+                2 => Some(tab(rng)),
+                3 => Some(t),
+                _ => rng.pick(&mates).or_else(|| Some(bogus(rng))),
+            };
+            SessionOp::MoveTab { tab: t, before }
+        }
+        25 => SessionOp::BreakPaneToTab {
+            pane: pane(rng),
+            tab: new_id(rng, m.next_tab),
+        },
+        26 => {
+            // Usually a tab of the pane's own group, so it is applied often.
+            let p = pane(rng);
+            let mates: Vec<TabId> = m
+                .pane(p)
+                .map(|(g, _)| g.tabs.iter().map(|x| x.id).collect())
+                .unwrap_or_default();
+            let t = if rng.below(10) < 8 {
+                rng.pick(&mates).unwrap_or_else(|| tab(rng))
+            } else {
+                tab(rng)
+            };
+            SessionOp::MovePaneToTab { pane: p, tab: t }
         }
         _ => {
             // A new layout over some of the tab's panes plus new ones; now and
@@ -926,6 +963,9 @@ fn random_op_sequences_keep_the_model_valid_and_cover_everything() {
         "set_pane_session",
         "respawn_pane",
         "apply_layout",
+        "move_tab",
+        "break_pane_to_tab",
+        "move_pane_to_tab",
     ] {
         let n = total.applied.get(op).copied().unwrap_or(0);
         assert!(n >= 25, "{op} applied only {n} times: {:?}", total.applied);
@@ -1020,7 +1060,7 @@ fn gen_client_op(rng: &mut Rng, r: &mut Replica) -> SessionOp {
             activate: rng.chance(2),
         };
     }
-    match rng.below(20) {
+    match rng.below(23) {
         0 => SessionOp::AddTab {
             group,
             tab: r.mint_tab().unwrap_or(0),
@@ -1071,6 +1111,34 @@ fn gen_client_op(rng: &mut Rng, r: &mut Replica) -> SessionOp {
             path: None,
         },
         18 => SessionOp::DetachPane { pane },
+        20 => {
+            let mates: Vec<TabId> = r
+                .model()
+                .tab(tab)
+                .map(|(g, _)| g.tabs.iter().map(|x| x.id).collect())
+                .unwrap_or_default();
+            let before = if rng.chance(4) {
+                None
+            } else {
+                rng.pick(&mates)
+            };
+            SessionOp::MoveTab { tab, before }
+        }
+        21 => SessionOp::BreakPaneToTab {
+            pane,
+            tab: r.mint_tab().unwrap_or(0),
+        },
+        22 => {
+            let mates: Vec<TabId> = r
+                .model()
+                .pane(pane)
+                .map(|(g, _)| g.tabs.iter().map(|x| x.id).collect())
+                .unwrap_or_default();
+            SessionOp::MovePaneToTab {
+                pane,
+                tab: rng.pick(&mates).unwrap_or(tab),
+            }
+        }
         _ => {
             let mut leaves: Vec<PaneId> = r
                 .model()

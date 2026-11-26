@@ -57,6 +57,64 @@ fn reserved_chords_reach_the_app_from_an_interactive_pane() {
 }
 
 #[test]
+fn tab_and_pane_rearranging_use_the_tuis_chords() {
+    let tab = Mods::ALT | Mods::SHIFT;
+    let pane = Mods::CTRL | Mods::ALT | Mods::SHIFT;
+    // Shift+Alt+←/→ move the tab; a program that wants them keeps them.
+    assert_eq!(once(Ctx::PaneInteractive, Key::Left, tab), Feed::Pass);
+    assert_eq!(once(Ctx::PaneInteractive, Key::Right, tab), Feed::Pass);
+    for ctx in [Ctx::Chrome, Ctx::PaneObserver] {
+        assert_eq!(once(ctx, Key::Left, tab), act(UiAction::MoveTabLeft));
+        assert_eq!(once(ctx, Key::Right, tab), act(UiAction::MoveTabRight));
+    }
+    // Ctrl+Alt+Shift+←/→/B are reserved: they reach the app from a typing pane.
+    for ctx in [Ctx::PaneInteractive, Ctx::PaneObserver, Ctx::Chrome] {
+        for (key, want) in [
+            (Key::Left, UiAction::MovePaneToPrevTab),
+            (Key::Right, UiAction::MovePaneToNextTab),
+            (Key::Char('b'), UiAction::BreakPaneToTab),
+            (Key::Char('B'), UiAction::BreakPaneToTab),
+        ] {
+            assert_eq!(
+                once(ctx, key, pane),
+                act(want.clone()),
+                "{ctx:?} {key:?} -> {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tab_and_pane_rearranging_are_reachable_from_the_leader_in_every_context() {
+    let km = Keymap::new();
+    for ctx in [Ctx::PaneInteractive, Ctx::PaneObserver, Ctx::Chrome] {
+        for (key, mods, want) in [
+            (Key::Left, Mods::ALT, UiAction::MoveTabLeft),
+            (Key::Right, Mods::ALT, UiAction::MoveTabRight),
+            (
+                Key::Left,
+                Mods::CTRL | Mods::ALT,
+                UiAction::MovePaneToPrevTab,
+            ),
+            (
+                Key::Right,
+                Mods::CTRL | Mods::ALT,
+                UiAction::MovePaneToNextTab,
+            ),
+            (Key::Char('!'), Mods::SHIFT, UiAction::BreakPaneToTab),
+        ] {
+            let mut st = SeqState::default();
+            assert_eq!(leader(&km, &mut st, ctx), Feed::Pending, "{ctx:?}");
+            assert_eq!(
+                press(&km, &mut st, ctx, key, mods),
+                act(want.clone()),
+                "{ctx:?} leader {key:?} {mods:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn what_a_terminal_program_uses_goes_to_the_program() {
     use Ctx::PaneInteractive as I;
     for (key, mods) in [

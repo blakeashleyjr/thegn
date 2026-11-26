@@ -20,13 +20,17 @@ with the helper or picker commit it calls. The machine-readable twin is
 | Route            | Actions |
 | ---------------- | ------- |
 | `Local`          | 51      |
-| `Session`        | 44      |
+| `Session`        | 49      |
 | `Catalog`        | 24      |
-| `CatalogMissing` | 18      |
+| `CatalogMissing` | 21      |
 | `HostOnly`       | 13      |
-| **Total**        | **150** |
+| **Total**        | **158** |
 
-`ACTION_SPECS` has 150 ids, not ~300: the summon families
+`ACTION_SPECS` has 158 ids, not ~300 (150 at the audit base; main added
+`move-tab-left`, `move-tab-right`, `move-pane-to-prev-tab`,
+`move-pane-to-next-tab`, `break-pane-to-tab`, `jump-lead`, `open-info` and
+`retry-pullbacks` after the native branch point, and the audit now lists them):
+the summon families
 (`summon-worktree-N`, `summon-project-N`, `summon-pin-N`) and `[[actions]]`
 composites are dispatched without a spec (section d). `switch-font` gained a
 spec after the first audit pass and is `Local`: it opens a client-side font
@@ -47,7 +51,7 @@ isolation and runtime evidence remain coordinator acceptance work.
 behavioral coverage until a native equivalent exists; `toggle-recorder` records
 the composed GUI view natively (its audited route stays `HostOnly`).
 
-Catalog coverage is what bounds GUI parity: 18 actions
+Catalog coverage is what bounds GUI parity: 21 actions
 need a catalog row that does not exist yet, against
 24 that map onto an existing row (15 moved over when lane K added the
 rows listed as landed in section b, and rollback moved when `git.discard`
@@ -118,7 +122,6 @@ The reasons:
 | ---------------------- | -------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `enter-replay`         | Replay pane history                                | -      | 28500: `ReplayOverlay` over the pane's in-process `recording()` _(low)_                                                               |
 | `export-cast`          | Export pane replay as cast                         | -      | 28524 → `cast_export::export_pane_cast`: writes the in-process recording to `[recording] dir` _(low)_                                 |
-| `toggle-recorder`      | Toggle GUI composed-view recorder                  | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast          |
 | `sync-panes`           | Toggle sync-panes (broadcast input)                | -      | 27262: toggles loop `sync_panes`, which fans typed input to every pane of the tab                                                     |
 | `export-layout`        | Export layout to file…                             | -      | 27319 → commit 20221: serialises `active_tab_layout_spec(&session,&panes)` and `fs::write`s a typed path _(low)_                      |
 | `cycle-theme`          | Cycle theme                                        | -      | 27210: `chrome::set_palette` on the next catalog theme                                                                                |
@@ -158,55 +161,70 @@ The reasons:
 | `shrink-strip`         | Shrink pin strip                                   | -      | 28429: `supervisor.adjust_ratio(±0.05)`; no persist call _(low)_                                                                      |
 | `quit`                 | Quit thegn                                         | -      | 25770: shuts shares, persists layout, marks daemon panes detached, returns from the loop                                              |
 | `detach`               | Detach — quit, keep panes running                  | -      | 25770: shuts shares, persists layout, marks daemon panes detached, returns from the loop                                              |
+| `media-play-pause`     | Media: Play/Pause                                  | -      | Native GUI calls the seat-local `thegn-media` backend; no daemon route                                                                |
+| `media-next`           | Media: Next track                                  | -      | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_next`                                                         |
+| `media-previous`       | Media: Previous track                              | -      | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_previous`                                                     |
+| `media-shuffle-toggle` | Media: Toggle shuffle                              | -      | Native GUI uses backend shuffle capability and known current state                                                                    |
+| `media-loop-cycle`     | Media: Cycle repeat                                | -      | Native GUI uses backend repeat capability and known current state                                                                     |
+| `media-volume-up`      | Media: Volume up                                   | -      | Native GUI uses backend volume capability                                                                                             |
+| `media-volume-down`    | Media: Volume down                                 | -      | Native GUI uses backend volume capability                                                                                             |
+| `media-seek-forward`   | Media: Skip forward                                | -      | Native GUI uses backend seek capability and current track state                                                                       |
+| `media-seek-back`      | Media: Skip back                                   | -      | Native GUI uses backend seek capability and current track state                                                                       |
+| `media-open-panel`     | Media: Now-Playing panel…                          | -      | Native GUI opens a seat-local now-playing surface; snapshot reads use the local `thegn-media` backend                                 |
 
 ## Session
 
-| Action id         | Label                         | Target             | Evidence                                                                                                                                        |
-| ----------------- | ----------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `new-tab`         | New tab — same worktree       | `AddTab`           | 28052: `group.add_tab()`, reserves a leaf, `tab.center = Leaf(new)`                                                                             |
-| `new-terminal`    | New terminal                  | `AddTerminalGroup` | 27701 → submit 19811: `terminal::persist` (DB registry) + `terminal::push_terminal_group(&mut session, …)`                                      |
-| `new-pane`        | New pane — smart split        | `SplitPane`        | 27161: smart dir from the focused rect, `tab.center.split(focused, dir, new)`                                                                   |
-| `split-down`      | Split pane down               | `SplitPane`        | 27439: `tab.center.split(focused, Col\|Row, new)`, placeholder leaf materialised off-loop                                                       |
-| `split-right`     | Split pane right              | `SplitPane`        | 27439: `tab.center.split(focused, Col\|Row, new)`, placeholder leaf materialised off-loop                                                       |
-| `close-pane`      | Close pane                    | `ClosePane`        | 28076: `handlers::close::close_pane(CloseCtx)`                                                                                                  |
-| `zoom`            | Toggle zoom                   | `SetGrow`          | 27231: cycles `tab.grow` on the active `Session` tab (Tiled → maximise → fullscreen); sidebar/panel zone zoom is local                          |
-| `apply-layout`    | Apply saved layout…           | `ApplyLayout`      | 27279 → commit 20205: `queue_apply_layout` loads the named spec from the DB and applies it to the active tab                                    |
-| `import-layout`   | Import layout from file…      | `ApplyLayout`      | 27327 → commit 20242: `fs::read_to_string(path)` → `apply_layout_to_active_tab(&spec, &mut session, …)`                                         |
-| `close`           | Close (pane or tab)           | `CloseFocused`     | 28121: `handlers::close::close_smart` — pane if the tab is split, else the tab                                                                  |
-| `close-tab`       | Close tab                     | `CloseTab`         | 28090: `handlers::close::close_tab(CloseCtx, TabScopedState)`                                                                                   |
-| `switch-project`  | Switch project                | `SwitchWorkspace`  | 27914: palette of workspaces from `build_workspace_switch_palette(db)`; selection switches the session                                          |
-| `prev-tab`        | Previous tab                  | `CycleTab`         | 26677: `handlers::switch::cycle_tab(&mut session, …)`                                                                                           |
-| `next-tab`        | Next tab                      | `CycleTab`         | 26677: `handlers::switch::cycle_tab(&mut session, …)`                                                                                           |
-| `prev-worktree`   | Previous worktree             | `ActivateGroup`    | 26697 (terminal region: next terminal by name via `activate_row!`) and 26746: `switch::cycle_worktree(&mut session, …)`                         |
-| `next-worktree`   | Next worktree                 | `ActivateGroup`    | 26697 (terminal region: next terminal by name via `activate_row!`) and 26746: `switch::cycle_worktree(&mut session, …)`                         |
-| `prev-project`    | Previous project              | `SwitchWorkspace`  | 26785: ring over sidebar rows + terminal hosts; `switch_workspace_from_region!` or `session.switch_to`                                          |
-| `next-project`    | Next project                  | `SwitchWorkspace`  | 26785: ring over sidebar rows + terminal hosts; `switch_workspace_from_region!` or `session.switch_to`                                          |
-| `toggle-region`   | Toggle workspaces / terminals | `ActivateGroup`    | 26972: `leave_terminal_region!` or `activate_row!(terminal_target(name))`                                                                       |
-| `focus-left`      | Focus left                    | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                         |
-| `focus-right`     | Focus right                   | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                         |
-| `focus-up`        | Focus up                      | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                         |
-| `focus-down`      | Focus down                    | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                         |
-| `resize-left`     | Resize pane left              | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                     |
-| `resize-right`    | Resize pane right             | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                     |
-| `resize-up`       | Resize pane up                | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                     |
-| `resize-down`     | Resize pane down              | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                     |
-| `swap-pane-left`  | Swap pane left                | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                   |
-| `swap-pane-right` | Swap pane right               | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                   |
-| `swap-pane-up`    | Swap pane up                  | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                   |
-| `swap-pane-down`  | Swap pane down                | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                   |
-| `nav-left`        | Navigate left                 | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                   |
-| `nav-right`       | Navigate right                | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                   |
-| `nav-up`          | Previous worktree             | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                   |
-| `nav-down`        | Next worktree                 | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                   |
-| `files-drawer`    | Toggle files drawer           | `SetDrawer`        | 26016 → `toggle_files_drawer!` (run.rs:9368): `drawer::toggle_files` spawns/kills the drawer pane; occupant persisted by `drawer_state` _(low)_ |
-| `drawer-cycle`    | Cycle drawer occupant         | `SetDrawer`        | 26019: `drawer::cycle(&mut drawer_runtime, …, &mut panes)` _(low)_                                                                              |
-| `drawer-pick`     | Pick drawer occupant          | `SetDrawer`        | 26048: opens the drawer picker; the pick sets the occupant _(low)_                                                                              |
-| `lazygit`         | Open lazygit                  | `OpenToolTab`      | 28276: `open_command_tab(&mut session, &mut panes, tool_command(name), …)`                                                                      |
-| `yazi`            | Open yazi drawer              | `SetDrawer`        | 26016 → `toggle_files_drawer!` (run.rs:9368): `drawer::toggle_files` spawns/kills the drawer pane; occupant persisted by `drawer_state` _(low)_ |
-| `editor`          | Open editor                   | `OpenToolTab`      | 28276: `open_command_tab(&mut session, &mut panes, tool_command(name), …)`                                                                      |
-| `promote-pin`     | Promote pane to pin strip     | `PromotePin`       | 28439: `tab.center.remove(focused)` + `supervisor.promote`; `persist_pin_state`                                                                 |
-| `unpin`           | Unpin focused/first pin       | `Unpin`            | 28472: `supervisor.unpin(name)`, drops the pane; `persist_pin_state`                                                                            |
-| `attention-next`  | Jump to next attention        | `ActivateGroup`    | 28637: `attention::next_target(&model,&session)` → `activate_row!`                                                                              |
+| Action id               | Label                         | Target             | Evidence                                                                                                                                                                                 |
+| ----------------------- | ----------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new-tab`               | New tab — same worktree       | `AddTab`           | 28052: `group.add_tab()`, reserves a leaf, `tab.center = Leaf(new)`                                                                                                                      |
+| `new-terminal`          | New terminal                  | `AddTerminalGroup` | 27701 → submit 19811: `terminal::persist` (DB registry) + `terminal::push_terminal_group(&mut session, …)`                                                                               |
+| `new-pane`              | New pane — smart split        | `SplitPane`        | 27161: smart dir from the focused rect, `tab.center.split(focused, dir, new)`                                                                                                            |
+| `split-down`            | Split pane down               | `SplitPane`        | 27439: `tab.center.split(focused, Col\|Row, new)`, placeholder leaf materialised off-loop                                                                                                |
+| `split-right`           | Split pane right              | `SplitPane`        | 27439: `tab.center.split(focused, Col\|Row, new)`, placeholder leaf materialised off-loop                                                                                                |
+| `close-pane`            | Close pane                    | `ClosePane`        | 28076: `handlers::close::close_pane(CloseCtx)`                                                                                                                                           |
+| `zoom`                  | Toggle zoom                   | `SetGrow`          | 27231: cycles `tab.grow` on the active `Session` tab (Tiled → maximise → fullscreen); sidebar/panel zone zoom is local                                                                   |
+| `apply-layout`          | Apply saved layout…           | `ApplyLayout`      | 27279 → commit 20205: `queue_apply_layout` loads the named spec from the DB and applies it to the active tab                                                                             |
+| `import-layout`         | Import layout from file…      | `ApplyLayout`      | 27327 → commit 20242: `fs::read_to_string(path)` → `apply_layout_to_active_tab(&spec, &mut session, …)`                                                                                  |
+| `close`                 | Close (pane or tab)           | `CloseFocused`     | 28121: `handlers::close::close_smart` — pane if the tab is split, else the tab                                                                                                           |
+| `close-tab`             | Close tab                     | `CloseTab`         | 28090: `handlers::close::close_tab(CloseCtx, TabScopedState)`                                                                                                                            |
+| `switch-project`        | Switch project                | `SwitchWorkspace`  | 27914: palette of workspaces from `build_workspace_switch_palette(db)`; selection switches the session                                                                                   |
+| `prev-tab`              | Previous tab                  | `CycleTab`         | 26677: `handlers::switch::cycle_tab(&mut session, …)`                                                                                                                                    |
+| `next-tab`              | Next tab                      | `CycleTab`         | 26677: `handlers::switch::cycle_tab(&mut session, …)`                                                                                                                                    |
+| `prev-worktree`         | Previous worktree             | `ActivateGroup`    | 26697 (terminal region: next terminal by name via `activate_row!`) and 26746: `switch::cycle_worktree(&mut session, …)`                                                                  |
+| `next-worktree`         | Next worktree                 | `ActivateGroup`    | 26697 (terminal region: next terminal by name via `activate_row!`) and 26746: `switch::cycle_worktree(&mut session, …)`                                                                  |
+| `prev-project`          | Previous project              | `SwitchWorkspace`  | 26785: ring over sidebar rows + terminal hosts; `switch_workspace_from_region!` or `session.switch_to`                                                                                   |
+| `next-project`          | Next project                  | `SwitchWorkspace`  | 26785: ring over sidebar rows + terminal hosts; `switch_workspace_from_region!` or `session.switch_to`                                                                                   |
+| `toggle-region`         | Toggle workspaces / terminals | `ActivateGroup`    | 26972: `leave_terminal_region!` or `activate_row!(terminal_target(name))`                                                                                                                |
+| `focus-left`            | Focus left                    | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                                                                  |
+| `focus-right`           | Focus right                   | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                                                                  |
+| `focus-up`              | Focus up                      | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                                                                  |
+| `focus-down`            | Focus down                    | `FocusPane`        | 27525: `focus::route` — `CenterPane(n)` sets `tab.focused_pane`; `Enter`/`WithinZone` move chrome focus                                                                                  |
+| `resize-left`           | Resize pane left              | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                                                              |
+| `resize-right`          | Resize pane right             | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                                                              |
+| `resize-up`             | Resize pane up                | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                                                              |
+| `resize-down`           | Resize pane down              | `ResizePane`       | 27478: `pane_geometry::resize(&mut session, …)` — `CenterTree` weight shift                                                                                                              |
+| `swap-pane-left`        | Swap pane left                | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                                                            |
+| `swap-pane-right`       | Swap pane right               | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                                                            |
+| `swap-pane-up`          | Swap pane up                  | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                                                            |
+| `swap-pane-down`        | Swap pane down                | `SwapPanes`        | 27499: `pane_geometry::swap(&mut session, …)`                                                                                                                                            |
+| `nav-left`              | Navigate left                 | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                                                            |
+| `nav-right`             | Navigate right                | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                                                            |
+| `nav-up`                | Previous worktree             | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                                                            |
+| `nav-down`              | Next worktree                 | `FocusPane`        | 25407 rewrites to `Focus*`/`Prev\|NextTab`/`Prev\|NextWorktree` via `focus::resolve_nav`; arm 27519 is `debug_assert!(false)`                                                            |
+| `files-drawer`          | Toggle files drawer           | `SetDrawer`        | 26016 → `toggle_files_drawer!` (run.rs:9368): `drawer::toggle_files` spawns/kills the drawer pane; occupant persisted by `drawer_state` _(low)_                                          |
+| `drawer-cycle`          | Cycle drawer occupant         | `SetDrawer`        | 26019: `drawer::cycle(&mut drawer_runtime, …, &mut panes)` _(low)_                                                                                                                       |
+| `drawer-pick`           | Pick drawer occupant          | `SetDrawer`        | 26048: opens the drawer picker; the pick sets the occupant _(low)_                                                                                                                       |
+| `lazygit`               | Open lazygit                  | `OpenToolTab`      | 28276: `open_command_tab(&mut session, &mut panes, tool_command(name), …)`                                                                                                               |
+| `yazi`                  | Open yazi drawer              | `SetDrawer`        | 26016 → `toggle_files_drawer!` (run.rs:9368): `drawer::toggle_files` spawns/kills the drawer pane; occupant persisted by `drawer_state` _(low)_                                          |
+| `editor`                | Open editor                   | `OpenToolTab`      | 28276: `open_command_tab(&mut session, &mut panes, tool_command(name), …)`                                                                                                               |
+| `promote-pin`           | Promote pane to pin strip     | `PromotePin`       | 28439: `tab.center.remove(focused)` + `supervisor.promote`; `persist_pin_state`                                                                                                          |
+| `unpin`                 | Unpin focused/first pin       | `Unpin`            | 28472: `supervisor.unpin(name)`, drops the pane; `persist_pin_state`                                                                                                                     |
+| `attention-next`        | Jump to next attention        | `ActivateGroup`    | 28637: `attention::next_target(&model,&session)` → `activate_row!`                                                                                                                       |
+| `move-tab-left`         | Move tab left                 | `MoveTab`          | 28396: `session.move_active_tab(false)` swaps the active tab with its left neighbour (no wrap), renumbers ordinal titles; `persist_session_layout`                                       |
+| `move-tab-right`        | Move tab right                | `MoveTab`          | 28396: `session.move_active_tab(true)`, as `move-tab-left` toward the right                                                                                                              |
+| `break-pane-to-tab`     | Break pane to its own tab     | `BreakPaneToTab`   | 28403: `session.break_pane_to_tab(focused)` moves the leaf into a new tab after the active one and focuses it; the pane keeps its id, so no PTY is touched; a tab's only pane is refused |
+| `move-pane-to-prev-tab` | Move pane to previous tab     | `MovePaneToTab`    | 28415: `session.move_pane_to_adjacent_tab(focused, false)` adopts the leaf beside the neighbour tab's focused pane (no wrap); the pane keeps its id; a tab's only pane is refused        |
+| `move-pane-to-next-tab` | Move pane to next tab         | `MovePaneToTab`    | 28415: `session.move_pane_to_adjacent_tab(focused, true)`, as `move-pane-to-prev-tab` toward the right                                                                                   |
 
 ## Catalog
 
@@ -236,56 +254,50 @@ The reasons:
 | `git-fetch`                  | Git fetch (all remotes, prune)       | `git.sync`                      | 28360: `enqueue_git_op(GitOp::Push\|Pull\|Fetch)` → `gitmut::execute_for_worktree` off-loop                                         |
 | `mark-all-read`              | Notifications: Mark all as read      | `notify.mark_all_read`          | 28666: `attention::mark_all_read` — DB marks read + attention acks off-loop                                                         |
 | `rollback`                   | Rollback / discard changes…          | `git.discard`                   | `RollbackModal` selection routed through `git.discard`; daemon re-hashes every reviewed file before mutation                        |
-| `media-play-pause`           | Media: Play/Pause                    | -                               | Native GUI calls the seat-local `thegn-media` backend; no daemon route                                                              |
-| `media-next`                 | Media: Next track                    | -                               | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_next`                                                       |
-| `media-previous`             | Media: Previous track                | -                               | Native GUI calls the seat-local `thegn-media` backend; gated by `can_go_previous`                                                   |
-| `media-shuffle-toggle`       | Media: Toggle shuffle                | -                               | Native GUI uses backend shuffle capability and known current state                                                                  |
-| `media-loop-cycle`           | Media: Cycle repeat                  | -                               | Native GUI uses backend repeat capability and known current state                                                                   |
-| `media-volume-up`            | Media: Volume up                     | -                               | Native GUI uses backend volume capability                                                                                           |
-| `media-volume-down`          | Media: Volume down                   | -                               | Native GUI uses backend volume capability                                                                                           |
-| `media-seek-forward`         | Media: Skip forward                  | -                               | Native GUI uses backend seek capability and current track state                                                                     |
-| `media-seek-back`            | Media: Skip back                     | -                               | Native GUI uses backend seek capability and current track state                                                                     |
 
 ## CatalogMissing
 
-| Action id               | Label                                                | Target                    | Evidence                                                                                                                      |
-| ----------------------- | ---------------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `connect-root`          | Connect to root — jump to this pane's worktree       | `workspaces.resolve_root` | 27708: `request_connect_root(pane cwd)` → `resolve_connect_root` + `read_connect_registry` off-loop, then switch or offer add |
-| `clone-open`            | Clone and open — paste a git URL                     | `workspaces.clone`        | 27728: picker in manual mode; a URL → `workspace_create::spawn_workspace_clone`                                               |
-| `new-environment`       | New environment… (cloud / ssh / local)               | `environments.create`     | 27763: `EnvWizard`; submit → `create_env` (config_write + secret backend)                                                     |
-| `zone-assign`           | Assign workspace to zone…                            | `zones.assign`            | 25998: `zone_ui::open_picker`; pick 20510 → `zone_ui::apply` (CLI parity `thegn zone assign`)                                 |
-| `toolchain-install`     | Install worktree toolchain                           | `toolchain.install`       | 27769: `spawn_blocking(mise_provider::install(cfg, worktree, repo_root))`                                                     |
-| `setup-wizard`          | Setup wizard… (forge / hosts / sandbox / appearance) | `config.set`              | 27809: `OnboardingWizard`; writes through `handlers::onboarding` (`config_write::set_key/upsert_*`)                           |
-| `paste-image`           | Paste image                                          | `files.paste_image`       | 28544: `spawn_paste_image` reads the clipboard image, drops a PNG (local or over ssh), pastes the path                        |
-| `integrate`             | Integrate (fold-actor)                               | `merge.integrate`         | 26639: `merge_queue::dispatch_integrate` → fold-actor off-loop                                                                |
-| `sweep-merged`          | Merge queue: sweep merged worktrees                  | `merge.sweep`             | 26650: `merge_queue::dispatch_sweep_merged` → `merge_sweep::spawn`                                                            |
-| `merge-drain`           | Merge queue: drain (agent autopilot)                 | `merge.drain`             | 26663: `merge_queue::dispatch_drain` → agent-autopilot drain off-loop                                                         |
-| `save-layout`           | Save layout as…                                      | `layouts.save`            | 27272 → commit 20160: `db.put_layout(name, spec_json)`                                                                        |
-| `pr-queue-add`          | PR queue: watch this PR                              | `pr_queue.add`            | 26413: `pr_queue::spawn_add(active worktree)`                                                                                 |
-| `pr-queue-refresh`      | PR queue: refresh now                                | `pr_queue.refresh`        | 26426: `pr_queue::spawn_drive` (forge + DB pass)                                                                              |
-| `pr-review-task-handle` | PR review task: handle queued                        | `pr_queue.handle_review`  | 26451: picks a queued review task; `pr_queue::spawn_handle` → `review_task_handoff::handle`                                   |
-| `share-worktree-port`   | Share worktree port                                  | `shares.start`            | 26491: `share_panel::begin_share_port` prompt; commit starts a tunnel on the UI-owned `ShareSupervisor`                       |
-| `stop-worktree-share`   | Stop worktree shares                                 | `shares.stop`             | 26498: `host::stop_worktree_share` → `share_supervisor.stop` + DB row deletes                                                 |
-| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb                 | `notify.route_set`        | 28621: `notify_state.toggle_dnd()` — in-process routing override _(low)_                                                      |
-| `notify-mode-cycle`     | Notifications: Cycle routing mode                    | `notify.route_set`        | 28629: `notify_state.cycle_mode()` — in-process routing mode _(low)_                                                          |
+| Action id               | Label                                                | Target                    | Evidence                                                                                                                                                                                                                                                                    |
+| ----------------------- | ---------------------------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect-root`          | Connect to root — jump to this pane's worktree       | `workspaces.resolve_root` | 27708: `request_connect_root(pane cwd)` → `resolve_connect_root` + `read_connect_registry` off-loop, then switch or offer add                                                                                                                                               |
+| `clone-open`            | Clone and open — paste a git URL                     | `workspaces.clone`        | 27728: picker in manual mode; a URL → `workspace_create::spawn_workspace_clone`                                                                                                                                                                                             |
+| `new-environment`       | New environment… (cloud / ssh / local)               | `environments.create`     | 27763: `EnvWizard`; submit → `create_env` (config_write + secret backend)                                                                                                                                                                                                   |
+| `zone-assign`           | Assign workspace to zone…                            | `zones.assign`            | 25998: `zone_ui::open_picker`; pick 20510 → `zone_ui::apply` (CLI parity `thegn zone assign`)                                                                                                                                                                               |
+| `toolchain-install`     | Install worktree toolchain                           | `toolchain.install`       | 27769: `spawn_blocking(mise_provider::install(cfg, worktree, repo_root))`                                                                                                                                                                                                   |
+| `setup-wizard`          | Setup wizard… (forge / hosts / sandbox / appearance) | `config.set`              | 27809: `OnboardingWizard`; writes through `handlers::onboarding` (`config_write::set_key/upsert_*`)                                                                                                                                                                         |
+| `paste-image`           | Paste image                                          | `files.paste_image`       | 28544: `spawn_paste_image` reads the clipboard image, drops a PNG (local or over ssh), pastes the path                                                                                                                                                                      |
+| `integrate`             | Integrate (fold-actor)                               | `merge.integrate`         | 26639: `merge_queue::dispatch_integrate` → fold-actor off-loop                                                                                                                                                                                                              |
+| `sweep-merged`          | Merge queue: sweep merged worktrees                  | `merge.sweep`             | 26650: `merge_queue::dispatch_sweep_merged` → `merge_sweep::spawn`                                                                                                                                                                                                          |
+| `merge-drain`           | Merge queue: drain (agent autopilot)                 | `merge.drain`             | 26663: `merge_queue::dispatch_drain` → agent-autopilot drain off-loop                                                                                                                                                                                                       |
+| `save-layout`           | Save layout as…                                      | `layouts.save`            | 27272 → commit 20160: `db.put_layout(name, spec_json)`                                                                                                                                                                                                                      |
+| `pr-queue-add`          | PR queue: watch this PR                              | `pr_queue.add`            | 26413: `pr_queue::spawn_add(active worktree)`                                                                                                                                                                                                                               |
+| `pr-queue-refresh`      | PR queue: refresh now                                | `pr_queue.refresh`        | 26426: `pr_queue::spawn_drive` (forge + DB pass)                                                                                                                                                                                                                            |
+| `pr-review-task-handle` | PR review task: handle queued                        | `pr_queue.handle_review`  | 26451: picks a queued review task; `pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                                                                                                                                 |
+| `share-worktree-port`   | Share worktree port                                  | `shares.start`            | 26491: `share_panel::begin_share_port` prompt; commit starts a tunnel on the UI-owned `ShareSupervisor`                                                                                                                                                                     |
+| `stop-worktree-share`   | Stop worktree shares                                 | `shares.stop`             | 26498: `host::stop_worktree_share` → `share_supervisor.stop` + DB row deletes                                                                                                                                                                                               |
+| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb                 | `notify.route_set`        | 28621: `notify_state.toggle_dnd()` — in-process routing override _(low)_                                                                                                                                                                                                    |
+| `notify-mode-cycle`     | Notifications: Cycle routing mode                    | `notify.route_set`        | 28629: `notify_state.cycle_mode()` — in-process routing mode _(low)_                                                                                                                                                                                                        |
+| `jump-lead`             | Jump to the Lead                                     | `lead.open`               | 29622 → `jump_lead!` (8902): `lead::group::jump` reads `[lead]` and the setup facts (bubblewrap, daemon Lead listener, login), then opens the guided setup menu, activates the Lead terminal group, or writes the `lead` terminal registry row and pushes the group _(low)_ |
+| `open-info`             | Info screen                                          | `info.get`                | 27460: `detail::info::target_for` + `detail::info::spawn` gather an `InfoReport` (identity, git, live sessions, effective sandbox, backend, overrides) from the DB and config off-loop; no view topic carries it                                                            |
+| `retry-pullbacks`       | Retry failed pull-backs                              | `env.sync_retry`          | 27045: `cmd::env_sync_retry::spawn_retry` reads the provider sync journal and pulls retained sandbox data back into worktrees off-loop; never tears a sandbox down                                                                                                          |
 
 ## HostOnly
 
-| Action id               | Label                                 | Target | Evidence                                                                                               |
-| ----------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------ |
-| `redraw`                | Redraw screen                         | -      | 27252: `full_repaint = true` — heals the outer terminal's diff baseline                                |
-| `switch-profile`        | Switch profile                        | -      | 25980: profile palette; pick 21810 spawns a new terminal window running `thegn` on that profile        |
-| `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`) |
-| `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_ |
-| `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_ |
-| `media-open-panel`      | Media: Now-Playing panel…             | -      | Native GUI opens a seat-local now-playing surface; snapshot reads use the local `thegn-media` backend  |
-| `media-chapter-next`    | Media: Next chapter (video)           | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                               |
-| `media-select-playlist` | Media: Select playlist…               | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                       |
-| `media-select-player`   | Media: Select player…                 | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                       |
-| `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_              |
-| `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                         |
+| Action id               | Label                                 | Target | Evidence                                                                                                                     |
+| ----------------------- | ------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `redraw`                | Redraw screen                         | -      | 27252: `full_repaint = true` — heals the outer terminal's diff baseline                                                      |
+| `switch-profile`        | Switch profile                        | -      | 25980: profile palette; pick 21810 spawns a new terminal window running `thegn` on that profile                              |
+| `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`)                       |
+| `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
+| `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
+| `media-chapter-next`    | Media: Next chapter (video)           | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
+| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
+| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
+| `media-select-playlist` | Media: Select playlist…               | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
+| `media-select-player`   | Media: Select player…                 | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
+| `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
+| `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
+| `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
 
 ## (a) Proposed `SessionOp`
 
@@ -355,6 +367,18 @@ pane-creating op (`AddTab`, `SplitPane`, `AddTerminalGroup`, `OpenToolTab`,
 `SetDrawer`, `SummonPin`, `ApplyLayout`) needs the daemon to spawn the PTY, so
 `apply` on the daemon side owns the spawn. The client may only reserve ids.
 
+**Landed in `thegn-ui-core` (tab and pane rearranging).** `move-tab-left` and
+`move-tab-right` are `MoveTab { tab, before }` (`before` is the id of the tab
+it must end up in front of, `None` for last, so a stale op still means the same
+thing; the client resolves the neighbour; no wrap), `break-pane-to-tab` is `BreakPaneToTab { pane, tab }` (`tab` a
+new id, a placeholder from a client), and `move-pane-to-prev-tab` and
+`move-pane-to-next-tab` are `MovePaneToTab { pane, tab }` (the client resolves
+the adjacent tab id). None of them touches a process: the pane keeps its id and
+its slot. The reducer, not the `Session` methods in `thegn-host/src/session.rs`,
+is what the GUI runs; the TUI still calls its own `Session` methods until the
+host adopts the reducer (`session/migration.rs`, section 5), and
+`session/tests/rearrange.rs` ports the host's tests for all three.
+
 ## (b) Missing catalog rows
 
 Ordered by how many actions each unblocks. "Backing" is the existing function
@@ -362,38 +386,41 @@ that does the work today. Almost all of it lives in `thegn-host`, which is
 also the `thegn daemon` binary, so `daemon/service.rs` can implement each row
 by calling it. Scope uses the existing `control::Scope` levels.
 
-| Proposed id                                          | Scope | Backing today                                                                                                                       | Unblocks                                                |
-| ---------------------------------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `git.sync` (`op`: push, pull or fetch)               | git   | `run.rs:3158 enqueue_git_op` → `gitmut::execute_for_worktree(GitOp::Push \| Pull \| Fetch)`                                         | 3: `git-push`, `git-pull`, `git-fetch`                  |
-| `bindings.set` (`kind`: account, bundle or identity) | write | `run/run_pending_db.rs` `persist_account_binding` (619), `persist_bundle_binding` (658), `persist_identity_binding` (678)           | 3: `switch-account`, `switch-bundle`, `switch-identity` |
-| `bindings.list`                                      | read  | `palette::build_account_palette`, `build_bundle_palette`, `build_identity_palette` (the picker rows)                                | 3 (the same pickers)                                    |
-| `git.diff`                                           | read  | `actions::open_diff_view`, `run.rs spawn_hunk_fetch`                                                                                | 2: `show-diff`, `rollback` (preview)                    |
-| `workspaces.list`                                    | read  | `palette::build_workspace_switch_palette`, `workspace_picker::picker_seed`                                                          | 2: `switch-project`, `new-project` (pickers)            |
-| `pool.target_adjust`                                 | write | `handlers/provision.rs` `adjust_pool_target` (via `queue_pool_target_adjust`)                                                       | 2: `warm-pool-increment`, `warm-pool-decrement`         |
-| `sidebar.reorder`                                    | write | `handlers/sidebar_reorder.rs` `move_cursor_worktree`, `move_selected_workspace`, `move_folder_id`, `move_cursor_terminal`           | 2: `move-item-up`, `move-item-down`                     |
-| `notify.route_set` (`dnd`, `mode`)                   | write | `notify.rs` `NotifyState::toggle_dnd` (361), `cycle_mode` (382)                                                                     | 2: `notify-dnd-toggle`, `notify-mode-cycle`             |
-| `git.discard`                                        | git   | `gitmut::execute_for_worktree(GitOp::DiscardFiles)` (run.rs:20418)                                                                  | 1: `rollback`                                           |
-| `layouts.save`                                       | write | `db.put_layout` (run.rs:20160)                                                                                                      | 1: `save-layout`                                        |
-| `layouts.get` (and a list form)                      | read  | `db.list_layouts`, the loader in `run_pending_db::queue_apply_layout` (438)                                                         | 1: `apply-layout`                                       |
-| `workspaces.add`                                     | write | `workspace_switch_prep::request_workspace_create` (150)                                                                             | 1: `new-project`                                        |
-| `workspaces.clone`                                   | write | `workspace_create::spawn_workspace_clone` (1413)                                                                                    | 1: `clone-open`                                         |
-| `workspaces.remove`                                  | git   | `handlers/workspace_remove.rs` `remove_workspace` (105) plus `daemon_lifecycle::kill_orphaned_daemon_sessions`                      | 1: `delete-project`                                     |
-| `workspaces.resolve_root`                            | read  | `workspace_switch_prep::resolve_connect_root` (434), `read_connect_registry` (439)                                                  | 1: `connect-root`                                       |
-| `worktrees.remove`                                   | git   | `handlers/worktree_delete.rs` `request_group_delete` (323) → `confirm_delete_worktrees` (385)                                       | 1: `close-worktree`                                     |
-| `merge.integrate`                                    | git   | `handlers::merge_queue::dispatch_integrate` (fold-actor)                                                                            | 1: `integrate`                                          |
-| `merge.sweep`                                        | git   | `merge_sweep::spawn` (via `dispatch_sweep_merged`)                                                                                  | 1: `sweep-merged`                                       |
-| `merge.drain`                                        | exec  | `handlers::merge_queue::dispatch_drain` (runs the agent handoff)                                                                    | 1: `merge-drain`                                        |
-| `pr_queue.add`                                       | write | `handlers::pr_queue::spawn_add`                                                                                                     | 1: `pr-queue-add`                                       |
-| `pr_queue.refresh`                                   | write | `handlers::pr_queue::spawn_drive`                                                                                                   | 1: `pr-queue-refresh`                                   |
-| `pr_queue.handle_review`                             | exec  | `handlers::pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                  | 1: `pr-review-task-handle`                              |
-| `shares.start`                                       | admin | `share::ShareSupervisor` (UI-process owned today; exposes a port publicly)                                                          | 1: `share-worktree-port`                                |
-| `shares.stop`                                        | write | `handlers::host::stop_worktree_share` (444)                                                                                         | 1: `stop-worktree-share`                                |
-| `environments.create`                                | admin | `cmd/env.rs` `create_env` (280): config write + secret backend                                                                      | 1: `new-environment`                                    |
-| `config.set`                                         | admin | `thegn_core::config_write::{set_key, set_string_array, upsert_host, upsert_forge, upsert_issue_account}` via `handlers::onboarding` | 1: `setup-wizard`                                       |
-| `toolchain.install`                                  | exec  | `mise_provider::install`                                                                                                            | 1: `toolchain-install`                                  |
-| `zones.assign`                                       | write | `zone_ui::apply` (233), CLI `thegn zone assign` (`cmd/zone.rs`)                                                                     | 1: `zone-assign`                                        |
-| `notify.mark_all_read`                               | write | `handlers::attention::mark_all_read` (255), the DB half                                                                             | 1: `mark-all-read`                                      |
-| `files.paste_image`                                  | write | `handlers::paste_image` (local drop dir or the worktree's ssh channel)                                                              | 1: `paste-image`                                        |
+| Proposed id                                          | Scope | Backing today                                                                                                                                                               | Unblocks                                                |
+| ---------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `git.sync` (`op`: push, pull or fetch)               | git   | `run.rs:3158 enqueue_git_op` → `gitmut::execute_for_worktree(GitOp::Push \| Pull \| Fetch)`                                                                                 | 3: `git-push`, `git-pull`, `git-fetch`                  |
+| `bindings.set` (`kind`: account, bundle or identity) | write | `run/run_pending_db.rs` `persist_account_binding` (619), `persist_bundle_binding` (658), `persist_identity_binding` (678)                                                   | 3: `switch-account`, `switch-bundle`, `switch-identity` |
+| `bindings.list`                                      | read  | `palette::build_account_palette`, `build_bundle_palette`, `build_identity_palette` (the picker rows)                                                                        | 3 (the same pickers)                                    |
+| `git.diff`                                           | read  | `actions::open_diff_view`, `run.rs spawn_hunk_fetch`                                                                                                                        | 2: `show-diff`, `rollback` (preview)                    |
+| `workspaces.list`                                    | read  | `palette::build_workspace_switch_palette`, `workspace_picker::picker_seed`                                                                                                  | 2: `switch-project`, `new-project` (pickers)            |
+| `pool.target_adjust`                                 | write | `handlers/provision.rs` `adjust_pool_target` (via `queue_pool_target_adjust`)                                                                                               | 2: `warm-pool-increment`, `warm-pool-decrement`         |
+| `sidebar.reorder`                                    | write | `handlers/sidebar_reorder.rs` `move_cursor_worktree`, `move_selected_workspace`, `move_folder_id`, `move_cursor_terminal`                                                   | 2: `move-item-up`, `move-item-down`                     |
+| `notify.route_set` (`dnd`, `mode`)                   | write | `notify.rs` `NotifyState::toggle_dnd` (361), `cycle_mode` (382)                                                                                                             | 2: `notify-dnd-toggle`, `notify-mode-cycle`             |
+| `git.discard`                                        | git   | `gitmut::execute_for_worktree(GitOp::DiscardFiles)` (run.rs:20418)                                                                                                          | 1: `rollback`                                           |
+| `layouts.save`                                       | write | `db.put_layout` (run.rs:20160)                                                                                                                                              | 1: `save-layout`                                        |
+| `layouts.get` (and a list form)                      | read  | `db.list_layouts`, the loader in `run_pending_db::queue_apply_layout` (438)                                                                                                 | 1: `apply-layout`                                       |
+| `workspaces.add`                                     | write | `workspace_switch_prep::request_workspace_create` (150)                                                                                                                     | 1: `new-project`                                        |
+| `workspaces.clone`                                   | write | `workspace_create::spawn_workspace_clone` (1413)                                                                                                                            | 1: `clone-open`                                         |
+| `workspaces.remove`                                  | git   | `handlers/workspace_remove.rs` `remove_workspace` (105) plus `daemon_lifecycle::kill_orphaned_daemon_sessions`                                                              | 1: `delete-project`                                     |
+| `workspaces.resolve_root`                            | read  | `workspace_switch_prep::resolve_connect_root` (434), `read_connect_registry` (439)                                                                                          | 1: `connect-root`                                       |
+| `worktrees.remove`                                   | git   | `handlers/worktree_delete.rs` `request_group_delete` (323) → `confirm_delete_worktrees` (385)                                                                               | 1: `close-worktree`                                     |
+| `merge.integrate`                                    | git   | `handlers::merge_queue::dispatch_integrate` (fold-actor)                                                                                                                    | 1: `integrate`                                          |
+| `merge.sweep`                                        | git   | `merge_sweep::spawn` (via `dispatch_sweep_merged`)                                                                                                                          | 1: `sweep-merged`                                       |
+| `merge.drain`                                        | exec  | `handlers::merge_queue::dispatch_drain` (runs the agent handoff)                                                                                                            | 1: `merge-drain`                                        |
+| `pr_queue.add`                                       | write | `handlers::pr_queue::spawn_add`                                                                                                                                             | 1: `pr-queue-add`                                       |
+| `pr_queue.refresh`                                   | write | `handlers::pr_queue::spawn_drive`                                                                                                                                           | 1: `pr-queue-refresh`                                   |
+| `pr_queue.handle_review`                             | exec  | `handlers::pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                                                          | 1: `pr-review-task-handle`                              |
+| `shares.start`                                       | admin | `share::ShareSupervisor` (UI-process owned today; exposes a port publicly)                                                                                                  | 1: `share-worktree-port`                                |
+| `shares.stop`                                        | write | `handlers::host::stop_worktree_share` (444)                                                                                                                                 | 1: `stop-worktree-share`                                |
+| `environments.create`                                | admin | `cmd/env.rs` `create_env` (280): config write + secret backend                                                                                                              | 1: `new-environment`                                    |
+| `config.set`                                         | admin | `thegn_core::config_write::{set_key, set_string_array, upsert_host, upsert_forge, upsert_issue_account}` via `handlers::onboarding`                                         | 1: `setup-wizard`                                       |
+| `toolchain.install`                                  | exec  | `mise_provider::install`                                                                                                                                                    | 1: `toolchain-install`                                  |
+| `zones.assign`                                       | write | `zone_ui::apply` (233), CLI `thegn zone assign` (`cmd/zone.rs`)                                                                                                             | 1: `zone-assign`                                        |
+| `notify.mark_all_read`                               | write | `handlers::attention::mark_all_read` (255), the DB half                                                                                                                     | 1: `mark-all-read`                                      |
+| `files.paste_image`                                  | write | `handlers::paste_image` (local drop dir or the worktree's ssh channel)                                                                                                      | 1: `paste-image`                                        |
+| `lead.open`                                          | exec  | `lead::group::jump` and `lead::setup` (the setup probe, the `lead` terminal registry row, the group push); refused to a Lead-confined caller, as every Lead-opening verb is | 1: `jump-lead`                                          |
+| `info.get`                                           | read  | `detail::info::target_for` and `cmd::info` (`thegn_core::info_model::InfoReport`, schema 1, the same report `thegn info --json` prints)                                     | 1: `open-info`                                          |
+| `env.sync_retry`                                     | exec  | `cmd::env_sync_retry::retry_failed` (reads `thegn_svc::sync_journal`, pulls back, never destroys a sandbox)                                                                 | 1: `retry-pullbacks`                                    |
 
 **Landed (lane K, batch 1).** `git.sync`, `git.diff`, `bindings.list`,
 `bindings.set`, `workspaces.list`, `workspaces.add`, `workspaces.remove`,
@@ -414,6 +441,21 @@ Two rows proposed elsewhere were deliberately **not** added:
   daemon state nothing reads would be inert; it needs the routing decision to
   move into the service first (`notify-dnd-toggle`, `notify-mode-cycle` stay
   `CatalogMissing`).
+
+Scope cautions for the three rows proposed with the eight actions added after
+the branch point (review R12, F8 and F9):
+
+- `info.get` is proposed as `read`, which is the broadest grant (paired thin
+  clients, MCP read). `InfoReport` carries identity, per-worktree overrides,
+  the effective sandbox settings and the backend that would launch. Either
+  commit to a redacted report shape for `read`, or require `write`. Decide when
+  the verb is implemented.
+- `env.sync_retry` is at least `exec`, never plain `write`: it pulls files
+  produced inside an untrusted sandbox into host worktrees, which is
+  code-execution-adjacent (`.envrc`, hooks, build scripts). Path confinement
+  is part of the verb's contract: it never writes under `.git/`.
+- `lead.open` is `exec` and must be in the Lead-confinement deny list: a
+  Lead-confined caller is refused.
 
 Changes to existing rows, also needed before M4:
 
@@ -468,6 +510,7 @@ Each row names the split a later reducer change should make.
 | `toggle-corner`                                               | Pin PTY spawn plus kitty graphics relayed to the outer terminal                                                                                                                | Stays `HostOnly`; a GUI corner pin is `SummonPin` plus native video                              |
 | `theme-builder-open`                                          | Local overlay plus a `theme_store` write on save                                                                                                                               | `Local`; add `themes.save` only if themes become shared                                          |
 | `attention-next`                                              | Target from attention tiers plus `kick_model_hydration!`                                                                                                                       | Client picks the target → `ActivateGroup`                                                        |
+| `jump-lead`                                                   | Config-driven plan, the guided setup menu, a DB terminal registry write and a `Session` group push                                                                             | The plan and the creation become `lead.open`; the setup menu stays a client surface              |
 
 ## (d) Spec and arm mismatches
 
@@ -497,5 +540,5 @@ arm and no spec, so it is missing from the palette and the help ratchet.
 `files-drawer` arm (run.rs:26016), which toggles the drawer with its last
 occupant, which may be a configured tool rather than yazi.
 
-Every other one of the 150 ids has exactly one live arm, and every id parses
+Every other one of the 158 ids has exactly one live arm, and every id parses
 through `Action::from_key`.

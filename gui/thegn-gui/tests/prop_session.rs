@@ -24,6 +24,9 @@ enum Step {
     GoTab(u8),
     GoPane(u8),
     Drag(u8),
+    MoveTab(u8, u8),
+    Break(u8),
+    MovePane(u8, u8),
     Ghost,
 }
 
@@ -42,6 +45,9 @@ fn step() -> impl Strategy<Value = Step> {
         3 => any::<u8>().prop_map(Step::GoTab),
         3 => any::<u8>().prop_map(Step::GoPane),
         2 => any::<u8>().prop_map(Step::Drag),
+        3 => (any::<u8>(), any::<u8>()).prop_map(|(t, b)| Step::MoveTab(t, b)),
+        3 => any::<u8>().prop_map(Step::Break),
+        3 => (any::<u8>(), any::<u8>()).prop_map(|(p, t)| Step::MovePane(p, t)),
         1 => Just(Step::Ghost),
     ]
 }
@@ -198,6 +204,45 @@ fn run(h: &mut SessionHost, s: &Step) {
                     children[0].weight += 0.5;
                 }
                 let _ = h.end_drag();
+            }
+        }
+        Step::MoveTab(i, j) => {
+            let Some((group, tab)) = pick(&all_tabs(h), *i) else {
+                return;
+            };
+            // Before one of the group's tabs (itself and neighbours included),
+            // or last when the pick falls off the end.
+            let mates: Vec<u32> = all_tabs(h)
+                .into_iter()
+                .filter(|(g, _)| *g == group)
+                .map(|(_, t)| t)
+                .collect();
+            let before = if usize::from(*j) % (mates.len() + 1) == mates.len() {
+                None
+            } else {
+                pick(&mates, *j)
+            };
+            let _ = h.submit(SessionOp::MoveTab { tab, before });
+        }
+        Step::Break(i) => {
+            let Some(pane) = pick(&all_panes(h), *i) else {
+                return;
+            };
+            let tab = h.mint_tab().unwrap();
+            if let Ok(out) = h.submit(SessionOp::BreakPaneToTab { pane, tab }) {
+                h.reset_zoom(out.real(tab));
+                h.navigate(Navigate::ClickPane(pane));
+            }
+        }
+        Step::MovePane(i, j) => {
+            let Some(pane) = pick(&all_panes(h), *i) else {
+                return;
+            };
+            let Some(tab) = pick(&all_tabs(h), *j).map(|(_, t)| t) else {
+                return;
+            };
+            if h.submit(SessionOp::MovePaneToTab { pane, tab }).is_ok() {
+                h.navigate(Navigate::ClickPane(pane));
             }
         }
         Step::Ghost => {

@@ -20,6 +20,7 @@ mod ops;
 mod persist_tests;
 mod prop;
 mod protocol;
+mod rearrange;
 mod view_tests;
 
 pub(crate) fn slot() -> PaneSlot {

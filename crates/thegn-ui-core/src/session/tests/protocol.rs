@@ -364,6 +364,12 @@ fn every_op() -> Vec<SessionOp> {
             target: 2,
             side: Side::Top,
         },
+        SessionOp::MoveTab {
+            tab: 2,
+            before: Some(1),
+        },
+        SessionOp::BreakPaneToTab { pane: 1, tab: 4 },
+        SessionOp::MovePaneToTab { pane: 1, tab: 2 },
         SessionOp::SelectTab { group: 1, tab: 2 },
         SessionOp::ActivateGroup { group: 1 },
         SessionOp::AddGroup {
