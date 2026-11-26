@@ -546,7 +546,7 @@ impl App {
 
     // ---- opening and closing ------------------------------------------------
 
-    fn open_overlay(&mut self, o: Overlay) {
+    pub(super) fn open_overlay(&mut self, o: Overlay) {
         // A pending pairing question stays on top of everything.
         if self.pair.is_some() {
             return;
@@ -674,6 +674,9 @@ impl App {
                 loading: true,
                 ..Default::default()
             }),
+            // A replay opens from a loaded recording (`enter_replay`), never
+            // from a bare toggle.
+            Kind::Replay => return,
         };
         self.open_overlay(o);
         self.pipeline_arm();
@@ -1179,6 +1182,10 @@ impl App {
         if self.calendar_key(k, fx) {
             return;
         }
+        if matches!(self.surfaces.overlay, Some(Overlay::Replay(_))) {
+            self.replay_key(k, maybe_ok, fx);
+            return;
+        }
         if matches!(self.surfaces.overlay, Some(Overlay::Media(_))) {
             if matches!(maybe_ok, Some(keys::OKey::Close)) {
                 self.close_overlay();
@@ -1378,6 +1385,7 @@ impl App {
             | Some(Overlay::Bindings(_))
             | Some(Overlay::ThemeBuilder(_))
             | Some(Overlay::Media(_))
+            | Some(Overlay::Replay(_))
             | Some(Overlay::Pipeline(_))
             | Some(Overlay::Shares(_))
             | Some(Overlay::SetupWizard(_))
@@ -2053,6 +2061,7 @@ impl App {
             Some(Kind::ThemeBuilder) => geom::BUILDER_ROW_H,
             Some(Kind::SetupWizard) => geom::LIST_ROW_H,
             Some(Kind::Media) => geom::LIST_ROW_H,
+            Some(Kind::Replay) => geom::LIST_ROW_H,
             None => return false,
         };
         // Rows to move: a notch is three rows, a touchpad's pixels are exact;
@@ -2187,7 +2196,7 @@ impl App {
                     search_page = Some(state.results.len());
                 }
             }
-            Some(Overlay::SetupWizard(_) | Overlay::Media(_)) => {}
+            Some(Overlay::SetupWizard(_) | Overlay::Media(_) | Overlay::Replay(_)) => {}
             Some(Overlay::Launch(state)) => {
                 let count = state.filtered().len();
                 state.selected = (state.selected as isize + delta)

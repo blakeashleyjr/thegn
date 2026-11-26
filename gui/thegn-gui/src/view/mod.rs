@@ -42,6 +42,7 @@ mod center;
 mod checks;
 mod dialog;
 mod diff;
+mod drawer;
 mod empty;
 mod handles;
 pub(crate) mod masthead;
@@ -54,6 +55,7 @@ mod pipeline;
 mod pr;
 mod queues;
 mod readout;
+mod replay;
 mod search;
 mod search_global;
 mod shares;
@@ -289,6 +291,7 @@ struct Zones {
     center: center::Center,
     center_top: center::CenterTop,
     pin_strip: pins::PinStrip,
+    drawer: drawer::Drawer,
     pane_overlay: search::PaneOverlay,
     panel: panel::Panel,
     status: statusbar::StatusBar,
@@ -410,7 +413,7 @@ impl View {
     ) -> String {
         let mut canvas = vec![vec![" ".to_string(); width]; height];
         let layout = app.layout();
-        for geom in layout.panes.iter().chain(&layout.pin_panes) {
+        for geom in layout.all_panes() {
             let Some(pane) = app.panes.get(&geom.id) else {
                 continue;
             };
@@ -758,6 +761,7 @@ impl View {
             e.run(&mut z.center, &cx, text, atlas, scene);
             e.run(&mut z.center_top, &cx, text, atlas, scene);
             e.run(&mut z.pin_strip, &cx, text, atlas, scene);
+            e.run(&mut z.drawer, &cx, text, atlas, scene);
             e.run(&mut z.pane_overlay, &cx, text, atlas, scene);
             e.run(&mut z.panel, &cx, text, atlas, scene);
         }
@@ -857,7 +861,7 @@ impl View {
         // Panes first (their fitted font sizes feed the chrome): drop lists
         // for panes no longer shown (they rebuild whole when shown again), and
         // views for panes that are gone.
-        let now: Vec<PaneId> = l.panes.iter().chain(&l.pin_panes).map(|p| p.id).collect();
+        let now: Vec<PaneId> = l.all_panes().map(|p| p.id).collect();
         for id in std::mem::take(&mut self.visible) {
             if !now.contains(&id) {
                 scene.remove(pane_list(id));
@@ -869,7 +873,7 @@ impl View {
             }
         }
         self.panes.retain(|id, _| app.panes.contains_key(id));
-        for g in l.panes.iter().chain(&l.pin_panes) {
+        for g in l.all_panes() {
             self.update_pane(app, g, text, atlas, scene);
         }
         self.visible = now;
@@ -894,7 +898,7 @@ impl View {
         self.link(app);
         let l = app.layout();
         for id in panes {
-            if let Some(g) = l.panes.iter().chain(&l.pin_panes).find(|p| p.id == *id) {
+            if let Some(g) = l.all_panes().find(|p| p.id == *id) {
                 self.update_pane(app, g, text, atlas, scene);
             }
         }

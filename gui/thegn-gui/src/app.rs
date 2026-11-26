@@ -164,6 +164,19 @@ pub enum UiEvent {
     /// The help pages the shell fetched (`Effect::LoadHelp`), or why it could
     /// not.
     HelpPages(Result<Vec<String>, String>),
+    /// The newest recording the shell read and parsed for the replay
+    /// ([`Effect::LoadReplay`]), or why it could not.
+    ReplayLoaded {
+        /// The request it answers ([`Effect::LoadReplay`]).
+        token: u64,
+        /// The recording, or why not.
+        result: Result<Box<crate::surfaces::replay::Cast>, String>,
+    },
+    /// The window was hidden (occluded, minimised) or shown again.
+    Visible(bool),
+    /// A cast export's outcome ([`Effect::ExportCast`]): the message to show,
+    /// or why it failed.
+    CastExported(Result<String, String>),
     /// A frame was presented: advance animations.
     FramePresented,
     /// Run an action (palette, menus, tests).
@@ -243,6 +256,17 @@ pub enum Effect {
     PersistSession(String),
     /// Run a seat-local media transport command (desktop builds only).
     Media(MediaCommand),
+    /// Read and parse the newest GUI recording and answer with
+    /// [`UiEvent::ReplayLoaded`] (desktop builds only; the app never asks
+    /// where there is no recorder).
+    LoadReplay {
+        /// Echoed in the answer; only the latest request's is applied.
+        token: u64,
+    },
+    /// Write a cast file beside the recordings and answer with
+    /// [`UiEvent::CastExported`]: the recording the open replay holds, or with
+    /// none the newest one on disk (desktop builds only).
+    ExportCast(Option<std::sync::Arc<crate::surfaces::replay::Cast>>),
 }
 
 /// The first native media-control slice. Commands target this GUI seat, never
@@ -404,6 +428,11 @@ pub struct PaletteState {
     pub top: usize,
     /// The query line's editor (caret, selection); `query` mirrors its text.
     pub input: crate::ui::text_input::TextInput,
+    /// Set while the palette is the pane search (`search-global`): its scope.
+    /// Typing then searches the panes' history instead of filtering commands.
+    pub pane_search: Option<crate::surfaces::pane_search::Scope>,
+    /// A line drawn beside the query (the pane search's scope and count).
+    pub caption: Option<String>,
 }
 
 /// The right panel for one worktree.
@@ -639,6 +668,19 @@ pub struct App {
     tui: tui_mode::TuiMode,
     /// The pane search overlay.
     search: Option<search::SearchState>,
+    /// This client's view of the worktree drawer (see [`drawer_ops`]).
+    pub drawer: drawer_ops::DrawerRt,
+    /// The pane search's cached text and its one debounce deadline.
+    psearch: pane_search_ops::PaneSearchRt,
+    /// The isolation-profile read the open picker waits for: request, worktree
+    /// path, branch.
+    sandbox_pick: Option<(u64, String, String)>,
+    /// The replay load now wanted (see [`replay_ops`]); an answer for any
+    /// other is dropped.
+    replay_token: u64,
+    /// The window is on screen (not occluded or minimised). A playing replay
+    /// arms no deadline while it is not.
+    window_visible: bool,
     /// Scratch grid copy for link detection.
     link_scratch: thegn_term::rich::RichSnapshot,
     /// Which pane and publication `link_scratch` is a copy of.
@@ -801,6 +843,11 @@ impl App {
             launch_generation: 0,
             tui: tui_mode::TuiMode::default(),
             search: None,
+            drawer: drawer_ops::DrawerRt::default(),
+            psearch: pane_search_ops::PaneSearchRt::default(),
+            sandbox_pick: None,
+            replay_token: 0,
+            window_visible: true,
             link_scratch: thegn_term::rich::RichSnapshot::default(),
             link_seen: None,
             link_pending: None,
@@ -861,6 +908,9 @@ impl App {
     /// tab's tree), so which pin has *this client's* keyboard lives here.
     /// Every input path asks this one accessor.
     pub fn input_target_id(&self) -> Option<PaneId> {
+        if self.drawer.focused && self.drawer_docked() {
+            return self.drawer.pane;
+        }
         self.focused_pin_id()
             .or_else(|| self.tab().map(|t| t.focus))
     }
@@ -948,14 +998,28 @@ impl App {
                 tree.remove(*pane);
             }
         }
-        let l = layout::compute_adaptive_with_pins(
-            &self.layout_input(),
+        // The drawer docks in the band above the status bar: reserved in the
+        // input (so the columns end above it), then carved out of the band.
+        // A one-zone narrow window shows it with the panes only.
+        let mut input = self.layout_input();
+        let drawer_h = layout::drawer_logical_h(self.size.1 / self.scale.max(0.25));
+        let drawer = self.drawer_shown()
+            && layout::drawer_fits(self.size.1 / self.scale.max(0.25))
+            && (!layout::is_narrow(&input) || selected == layout::NarrowZone::Center);
+        if drawer {
+            input.bottom_band += drawer_h;
+        }
+        let mut l = layout::compute_adaptive_with_pins(
+            &input,
             center_tree.as_ref(),
             selected,
             &pins.panes,
             self.session.model().pin_strip_visible,
             self.session.model().pin_strip_ratio,
         );
+        if drawer && let Some(id) = self.drawer.pane {
+            l.dock_drawer(id, drawer_h);
+        }
         self.tui_layout(l)
     }
 
@@ -1131,6 +1195,8 @@ impl App {
             .chain(self.tui_deadline())
             .chain(self.persist_deadline())
             .chain(self.surfaces_deadline())
+            .chain(self.replay_deadline())
+            .chain(self.pane_search_deadline())
             .chain(self.calendar_due)
             .chain(self.outcome_deadline())
             .chain(match &self.surfaces.overlay {
@@ -1151,6 +1217,8 @@ impl App {
         self.tui_fire(now, fx);
         self.flush_persist(now, fx);
         self.fire_surfaces(now);
+        self.fire_replay(now);
+        self.fire_pane_search(now);
         self.fire_outcomes(now, fx);
         if matches!(&self.surfaces.overlay, Some(crate::surfaces::Overlay::Pipeline(state))
             if state.next_tick.is_some_and(|due| due <= now))
@@ -1427,11 +1495,7 @@ impl App {
             return false;
         };
         let layout = self.layout();
-        layout
-            .panes
-            .iter()
-            .chain(&layout.pin_panes)
-            .any(|pane| pane.id == id)
+        layout.all_panes().any(|pane| pane.id == id)
     }
 
     /// Whether the focused interactive pane is on screen with the keyboard
@@ -1578,8 +1642,23 @@ impl App {
                 self.urgent = true;
             }
             UiEvent::HelpPages(result) => self.on_help_pages(result),
+            UiEvent::ReplayLoaded { token, result } => self.on_replay_loaded(token, result),
+            UiEvent::Visible(visible) => self.on_window_visible(visible),
+            UiEvent::CastExported(result) => self.on_cast_exported(result),
             UiEvent::FramePresented => self.step_animation(),
             UiEvent::Action(a) => self.dispatch(a, &mut fx),
+        }
+        // The shown worktree (or its drawer slot) may have changed under any
+        // event: the drawer's runtime follows it.
+        if self.drawer_out_of_sync() {
+            self.sync_drawer(&mut fx);
+        }
+        // The keyboard never rests on a drawer that is not on screen
+        // (fullscreen zoom, TUI mode, a narrow window's other zones, a window
+        // too short to dock it).
+        if self.drawer.focused && self.drawer.pane.is_some() && !self.drawer_docked() {
+            self.drawer.focused = false;
+            self.input_chrome();
         }
         self.settle_focus();
         let center = (self.focus == Focus::Center)
@@ -1654,12 +1733,7 @@ impl App {
         // panes behind the sidebar or the details, and their output must not
         // wake a repaint of a zone that is not drawn.
         let layout = self.layout();
-        let visible: Vec<PaneId> = layout
-            .panes
-            .iter()
-            .chain(&layout.pin_panes)
-            .map(|pane| pane.id)
-            .collect();
+        let visible: Vec<PaneId> = layout.all_panes().map(|pane| pane.id).collect();
         let watched = self
             .panel_visible
             .then(|| self.panel_shown.clone())
@@ -1704,6 +1778,7 @@ impl App {
         }
         if output_seen {
             self.blink_restart();
+            self.pane_search_output();
         }
         let hovering: Vec<PaneId> = self
             .panes
@@ -2015,6 +2090,12 @@ impl App {
                     self.rebuild_rows();
                 }
             }
+            NetEvent::DrawerOpened { token, result } => self.on_drawer_opened(token, result, fx),
+            NetEvent::SandboxProfileRead {
+                req,
+                worktree,
+                result,
+            } => self.on_sandbox_profile_read(req, worktree, result, fx),
             NetEvent::PaneSession { pane, session } => {
                 if self.pending_pin_kills.remove(&pane) {
                     fx.push(Effect::Net(NetCmd::Kill { session }));
@@ -2057,6 +2138,9 @@ impl App {
                 // connection dropped, and fight that client.
                 if first_attach && let PaneStatus::Attached { cols, rows } = status {
                     self.reconcile_attached_size(pane, (rows, cols), fx);
+                }
+                if self.drawer.pane == Some(pane) {
+                    self.on_drawer_status(&status, fx);
                 }
             }
             NetEvent::Term { pane, event } => self.on_term_event(pane, event, fx),
@@ -2483,19 +2567,14 @@ impl App {
 
     fn content_of(&self, pane: PaneId) -> Option<Rect> {
         let layout = self.layout();
-        layout
-            .panes
-            .iter()
-            .chain(&layout.pin_panes)
-            .find(|p| p.id == pane)
-            .map(|p| p.content)
+        layout.all_panes().find(|p| p.id == pane).map(|p| p.content)
     }
 
     /// Resize interactive panes whose fit changed (after any geometry or
     /// layout change). Observers are never resized.
     fn sync_sizes(&mut self, fx: &mut Vec<Effect>) {
         let l = self.layout();
-        for g in l.panes.iter().chain(&l.pin_panes) {
+        for g in l.all_panes() {
             let fit = self.fit(g.content);
             if self.tui_pane() == Some(g.id) {
                 // The TUI's PTY follows the window after a debounce.
@@ -2582,7 +2661,8 @@ impl App {
             | UiAction::MarkAllRead
             | UiAction::OpenInIde
             | UiAction::WarmPoolIncrement
-            | UiAction::WarmPoolDecrement => {
+            | UiAction::WarmPoolDecrement
+            | UiAction::SandboxProfile => {
                 self.dispatch_session_action(&action, fx);
             }
             UiAction::OpenHelp
@@ -2865,6 +2945,18 @@ impl App {
             UiAction::ExportLayout => self.export_layout(fx),
             UiAction::OpenLazygit => self.open_tool(ToolKind::Lazygit, fx),
             UiAction::OpenEditor => self.open_tool(ToolKind::Editor, fx),
+            UiAction::ToggleFilesDrawer | UiAction::OpenYazi => self.toggle_files_drawer(fx),
+            UiAction::CycleDrawer => self.cycle_drawer(fx),
+            UiAction::PickDrawer => self.pick_drawer(fx),
+            UiAction::SelectDrawer(occupant) => self.select_drawer(&occupant, fx),
+            UiAction::SearchGlobal => self.open_pane_search(),
+            UiAction::JumpToSearchHit {
+                pane,
+                line,
+                from_tail,
+            } => self.jump_to_search_hit(pane, &line, from_tail, fx),
+            UiAction::EnterReplay => self.enter_replay(fx),
+            UiAction::ExportCast => self.export_cast(fx),
             UiAction::Refresh => fx.push(Effect::Net(NetCmd::Refresh)),
             UiAction::Redraw => {
                 self.damage.full = true;
@@ -3085,6 +3177,7 @@ impl App {
             UiAction::CopySelection,
             UiAction::CopyPane,
             UiAction::SearchPane,
+            UiAction::SearchGlobal,
             UiAction::SearchFiles,
             UiAction::SearchReplaceOpen,
             UiAction::LaunchMenu,
@@ -3136,6 +3229,13 @@ impl App {
             UiAction::ExportLayout,
             UiAction::OpenLazygit,
             UiAction::OpenEditor,
+            UiAction::ToggleFilesDrawer,
+            UiAction::OpenYazi,
+            UiAction::CycleDrawer,
+            UiAction::PickDrawer,
+            UiAction::SandboxProfile,
+            UiAction::EnterReplay,
+            UiAction::ExportCast,
             UiAction::QuitKill,
             UiAction::ForkSession,
             UiAction::MarkAllRead,
@@ -3233,12 +3333,25 @@ impl App {
             selected: 0,
             top: 0,
             input: Default::default(),
+            pane_search: None,
+            caption: None,
         });
         self.motion.palette_opened(self.now);
         self.input_chrome();
     }
 
     fn refilter(&mut self) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|p| p.pane_search.is_some())
+        {
+            // Typing in the pane search arms one debounce deadline; the match
+            // runs when it fires, over the text read when the search opened.
+            self.arm_pane_search();
+            self.input_chrome();
+            return;
+        }
         if let Some(p) = &mut self.palette {
             let mut scored: Vec<(i32, usize)> = p
                 .all
@@ -3379,12 +3492,7 @@ impl App {
             return;
         }
         let layout = self.layout();
-        let visible: HashSet<PaneId> = layout
-            .panes
-            .iter()
-            .chain(&layout.pin_panes)
-            .map(|pane| pane.id)
-            .collect();
+        let visible: HashSet<PaneId> = layout.all_panes().map(|pane| pane.id).collect();
         let Some(focused) = self.input_target_id() else {
             return;
         };
@@ -3612,7 +3720,7 @@ impl App {
     }
 
     fn pane_cell(&self, l: &Layout, id: PaneId, x: f32, y: f32) -> Option<(u16, u16)> {
-        let g = l.panes.iter().chain(&l.pin_panes).find(|p| p.id == id)?;
+        let g = l.all_panes().find(|p| p.id == id)?;
         let p = self.panes.get(&id)?;
         let (rows, cols) = p.term.size();
         let (cw, ch) = (self.cell.0.max(1.0), self.cell.1.max(1.0));
@@ -3930,6 +4038,7 @@ mod ci_ops;
 pub mod dialog;
 mod diff_git;
 mod diff_keys;
+pub mod drawer_ops;
 mod git_ops;
 pub mod input;
 mod launch_menu;
@@ -3942,12 +4051,14 @@ pub mod net_hooks;
 pub mod outcome;
 pub mod overlay_data;
 pub mod pair;
+mod pane_search_ops;
 pub mod panel_focus;
 pub mod panel_git;
 pub mod panel_scroll;
 pub mod pin_strip;
 mod pipeline_ops;
 mod registers_ops;
+mod replay_ops;
 pub mod reqs;
 mod review_ops;
 pub mod scroll;
@@ -3964,6 +4075,8 @@ pub mod theme_builder_ops;
 pub mod tui_mode;
 pub mod view_store;
 
+#[cfg(test)]
+mod p2_tests;
 #[cfg(test)]
 mod terminal_tests;
 #[cfg(test)]

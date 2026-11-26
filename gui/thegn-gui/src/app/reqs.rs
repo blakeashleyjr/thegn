@@ -32,6 +32,10 @@ pub enum ReqKind {
     SessionAction,
     /// A notification mark-read mutation.
     Notification,
+    /// The isolation-profile read that opens the profile picker.
+    SandboxPick,
+    /// The isolation-profile read that gates a drawer launch.
+    DrawerGate,
 }
 
 /// The current request of each kind.

@@ -213,7 +213,8 @@ impl Zone for SurfaceBox {
             Overlay::Help(_)
             | Overlay::Keymap(_)
             | Overlay::ThemeBuilder(_)
-            | Overlay::Media(_) => {}
+            | Overlay::Media(_)
+            | Overlay::Replay(_) => {}
         }
         ix_hash(h, cx, owns);
     }
@@ -317,6 +318,7 @@ impl Zone for SurfaceBox {
             Overlay::ThemeBuilder(b) => super::theme_builder::paint(p, &g, b, a),
             Overlay::SetupWizard(s) => setup_box(p, &g, s),
             Overlay::Media(s) => super::media::paint(p, &g, s),
+            Overlay::Replay(s) => super::replay::paint(p, &g, s),
         }
     }
 }

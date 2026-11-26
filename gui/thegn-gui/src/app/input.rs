@@ -333,6 +333,10 @@ impl App {
     /// editing every text input has (select all, word delete, Home/End, the
     /// clipboard).
     fn palette_type(&mut self, k: &KeyInput, fx: &mut Vec<Effect>) {
+        // The pane search's scope keys (Alt+S, Alt+Shift+S).
+        if self.pane_search_key(k) {
+            return;
+        }
         match edit_for_key(k) {
             Some(KeyEdit::Paste) => fx.push(Effect::ReadClipboard),
             Some(KeyEdit::Edit(e)) => self.palette_edit(e, fx),

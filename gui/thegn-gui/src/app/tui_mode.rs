@@ -208,6 +208,7 @@ pub fn fullscreen(mut base: Layout, pane: PaneId) -> Layout {
     base.center = none;
     base.pin_strip = None;
     base.pin_panes.clear();
+    base.drawer = None;
     base.bottom_band = none;
     base.status = Rect::new(0.0, w.h, w.w, 0.0);
     base.sidebar = None;

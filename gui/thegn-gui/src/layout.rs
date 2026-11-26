@@ -216,8 +216,12 @@ pub struct Layout {
     /// Pinned panes laid out side by side in the strip.
     pub pin_panes: Vec<PaneGeom>,
     /// The full-width band above the status bar reserved by
-    /// [`LayoutInput::bottom_band`] (empty when none).
+    /// [`LayoutInput::bottom_band`] (empty when none). Once a drawer is docked
+    /// ([`Layout::dock_drawer`]) this is what the band has left.
     pub bottom_band: Rect,
+    /// The worktree drawer: a pane docked across the bottom of the window,
+    /// above the status bar, while one is open.
+    pub drawer: Option<PaneGeom>,
     /// Right panel.
     pub panel: Option<Rect>,
     /// Its resize edge.
@@ -399,6 +403,7 @@ pub fn compute_with_pins(
         pin_strip,
         pin_panes,
         bottom_band,
+        drawer: None,
         panel,
         panel_edge,
         status: Rect::new(0.0, h - sh, w, sh),
@@ -992,7 +997,58 @@ pub fn palette(window: Rect, s: f32, n: usize) -> PaletteGeom {
     }
 }
 
+/// The drawer's height (logical px) at most.
+pub const DRAWER_H: f32 = 280.0;
+
+/// The share of the window's height the drawer may take.
+pub const DRAWER_MAX_SHARE: f32 = 0.4;
+
+/// The drawer's height (logical px) in a window `window_h` logical px tall:
+/// [`DRAWER_H`], and never more than [`DRAWER_MAX_SHARE`] of the window, so the
+/// panes above always keep most of it.
+pub fn drawer_logical_h(window_h: f32) -> f32 {
+    DRAWER_H.min((window_h * DRAWER_MAX_SHARE).max(0.0)).floor()
+}
+
+/// Whether a window `window_h` logical px tall has room to dock the drawer:
+/// its height, [`drawer_logical_h`], must hold a header and some rows. Used
+/// to decide before the band is reserved, so a window too short to dock it
+/// never gets a blank strip.
+pub fn drawer_fits(window_h: f32) -> bool {
+    drawer_logical_h(window_h) >= 2.0 * PANE_HEADER_H + 2.0
+}
+
 impl Layout {
+    /// Every pane geometry on screen: the center's, the pins' and the drawer's.
+    pub fn all_panes(&self) -> impl Iterator<Item = &PaneGeom> {
+        self.panes
+            .iter()
+            .chain(&self.pin_panes)
+            .chain(self.drawer.as_ref())
+    }
+
+    /// Dock the drawer pane `id` in the top `height` px (logical) of the
+    /// reserved bottom band. The columns were already laid out above the whole
+    /// band, so nothing else moves; what the touch row (or any later user of
+    /// the band) sees is the rest. Does nothing when the band holds no room.
+    pub fn dock_drawer(&mut self, id: PaneId, height: f32) {
+        let band = self.bottom_band;
+        let s = self.scale;
+        let h = snap(height * s).min(band.h).max(0.0);
+        if h < snap(PANE_HEADER_H * s) * 2.0 {
+            return;
+        }
+        let outer = Rect::new(band.x, band.y, band.w, h);
+        self.drawer = Some(pane_geom(
+            id,
+            outer,
+            snap(PANE_HEADER_H * s),
+            snap(PANE_PAD * s),
+            s,
+        ));
+        self.bottom_band = Rect::new(band.x, band.y + h, band.w, (band.h - h).max(0.0));
+    }
+
     /// A hash of the geometry the hit map depends on: when it differs from
     /// the stamp a map was built under, the map is stale.
     pub fn stamp(&self) -> u64 {
@@ -1017,6 +1073,9 @@ impl Layout {
         }
         for p in &self.pin_panes {
             h.put(&p.id).rect(p.outer);
+        }
+        if let Some(d) = &self.drawer {
+            h.put(&d.id).rect(d.outer).rect(self.bottom_band);
         }
         for t in &self.tabs {
             h.rect(t.rect);

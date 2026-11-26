@@ -440,6 +440,7 @@ pub fn default_shell() -> Vec<String> {
 fn tool_argv(tool: ToolKind) -> Vec<String> {
     match tool {
         ToolKind::Lazygit => vec!["lazygit".to_string()],
+        ToolKind::Yazi => vec!["yazi".to_string()],
         ToolKind::Editor => {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(e) = std::env::var_os("EDITOR").filter(|e| !e.is_empty()) {
@@ -544,8 +545,10 @@ pub async fn run(
                     }
                     match killed {
                         Ok(_) => {}
-                        // It is already gone: that is what was asked for.
+                        // It is already gone (ended, or never there): that is
+                        // what was asked for, so a second kill is not an error.
                         Err(e) if Fault::of(&e) == Fault::Gone => {}
+                        Err(ClientError::Http { status: 404, .. }) => {}
                         Err(e) => ctx.notice(format!("kill {session}: {}", describe(&e))),
                     }
                     ctx.request_refresh();
@@ -723,6 +726,23 @@ pub async fn run(
             }
             NetCmd::LaunchOpen { body, generation } => {
                 spawn(Box::pin(launch::open(ctx.clone(), body, generation)));
+            }
+            NetCmd::OpenDrawer {
+                token,
+                worktree,
+                rows,
+                cols,
+                tool,
+            } => spawn(Box::pin(open_drawer(
+                ctx.clone(),
+                token,
+                worktree,
+                rows,
+                cols,
+                tool,
+            ))),
+            NetCmd::ReadSandboxProfile { req, worktree } => {
+                spawn(Box::pin(read_sandbox_profile(ctx.clone(), req, worktree)))
             }
             NetCmd::Shutdown => break,
         }
@@ -948,6 +968,60 @@ async fn open_task(
             ctx.release(pane, generation);
         }
     }
+}
+
+/// Open the drawer's program. The call is never raced against a cancel: a
+/// session the daemon started is always reported (with the launch's token), so
+/// the app can end it when the launch is no longer wanted. Opening is not
+/// repeated; a lost reply is announced like any other.
+async fn open_drawer(
+    ctx: Rc<Ctx>,
+    token: u64,
+    worktree: String,
+    rows: u16,
+    cols: u16,
+    tool: ToolKind,
+) {
+    let spec = OpenSpec {
+        argv: tool_argv(tool),
+        cwd: Some(worktree.clone()),
+        rows,
+        cols,
+        worktree: Some(worktree),
+        ..Default::default()
+    };
+    let result = open_session(&ctx, &spec)
+        .await
+        .map(|info| info.id)
+        .map_err(|e| describe(&e));
+    if result.is_ok() {
+        ctx.request_refresh();
+    }
+    ctx.sink.send(NetEvent::DrawerOpened { token, result });
+}
+
+/// `GET /v1/worktrees/sandbox-profile`: the worktree's pinned profile.
+async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
+    let result = calls::read(
+        &ctx,
+        "isolation profile",
+        "GET",
+        routes::sandbox_profile(&worktree),
+        None,
+        calls::Budget::Read,
+    )
+    .await
+    .map(|v| {
+        v.get("profile")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+    .map_err(|e| describe(&e));
+    ctx.sink.send(NetEvent::SandboxProfileRead {
+        req,
+        worktree,
+        result,
+    });
 }
 
 /// `POST /v1/sessions` under the slow budget: opening starts a process.

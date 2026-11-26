@@ -18,12 +18,50 @@ use super::id_table;
 /// only if the GUI is built ahead of its verb.
 pub const PROPOSED: &[(&str, &str)] = &[];
 
-/// TUI actions whose audited route is host-only or catalog-missing but that
-/// have a distinct native desktop equivalent: the recorder records the GUI's
-/// composed view, and the first-run walkthrough writes this seat's own
-/// `gui.toml` (no daemon verb). They retain their audited route while the GUI
-/// performs the same user intent through its own platform lifecycle.
-pub const NATIVE_EQUIVALENTS: &[&str] = &["toggle-recorder", "setup-wizard"];
+/// TUI actions the GUI implements as a different feature under the same id: the
+/// recorder records the GUI's composed view, the first-run walkthrough writes
+/// this seat's own `gui.toml` (no daemon verb), and replay and cast export act
+/// on the GUI's own recordings, where the TUI replays a pane's retained PTY
+/// output. They retain their audited route. Counted as implemented, and said
+/// to be native equivalents, never full parity.
+pub const NATIVE_EQUIVALENTS: &[&str] = &[
+    "toggle-recorder",
+    "setup-wizard",
+    "enter-replay",
+    "export-cast",
+];
+
+/// TUI actions the GUI implements as the same feature with stated limits, each
+/// with its exact limit. Counted as implemented, and said to be partial.
+pub const PARTIAL: &[(&str, &str)] = &[
+    (
+        "search-global",
+        "only panes this window has shown (no daemon scrollback search); worktree, tab and pane scopes only; smart-case literal match only",
+    ),
+    (
+        "files-drawer",
+        "fixed occupants (file manager, lazygit), no `[drawer]` config, no memory containment, refused in a sealed worktree, a hidden drawer keeps its program running",
+    ),
+    ("yazi", "as `files-drawer`"),
+    ("drawer-cycle", "as `files-drawer`"),
+    ("drawer-pick", "as `files-drawer`"),
+];
+
+/// The implemented ids that are native equivalents, in table order.
+pub fn native_equivalent() -> Vec<&'static str> {
+    implemented()
+        .into_iter()
+        .filter(|id| NATIVE_EQUIVALENTS.contains(id))
+        .collect()
+}
+
+/// The implemented ids that are partial, in table order.
+pub fn partial() -> Vec<&'static str> {
+    implemented()
+        .into_iter()
+        .filter(|id| PARTIAL.iter().any(|(p, _)| p == id))
+        .collect()
+}
 
 /// The TUI action ids the GUI implements, in table order.
 pub fn implemented() -> Vec<&'static str> {
@@ -96,25 +134,28 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 120 of the 158 ids, i.e. the 69-action baseline plus
+    /// The audited count: 128 of the 158 ids, i.e. the 69-action baseline plus
     /// the following 21 actions verified end to end, the nine seat-local media
     /// transport rows, `switch-font`, `toggle-recorder`, `setup-wizard`, the
-    /// panel, sidebar and surface actions of later rounds, and the five tab and
+    /// panel, sidebar and surface actions of later rounds, the five tab and
     /// pane rearranging actions (`move-tab-left`, `move-tab-right`,
-    /// `move-pane-to-prev-tab`, `move-pane-to-next-tab`, `break-pane-to-tab`);
-    /// the 21 were (see `tests/` and the gate notes): `switch-account`,
+    /// `move-pane-to-prev-tab`, `move-pane-to-next-tab`, `break-pane-to-tab`),
+    /// and the eight of the second parity lane (`sandbox-profile`,
+    /// `search-global`, `enter-replay`, `export-cast`, `files-drawer`, `yazi`,
+    /// `drawer-cycle`, `drawer-pick`); the 21 were (see `tests/` and the gate notes): `switch-account`,
     /// `switch-bundle`, `switch-identity`, `quit-kill`, `fork-session`,
     /// `mark-all-read`, `open-in-ide`, `paste-register`, `warm-pool-increment`,
     /// `warm-pool-decrement`, `open-usage`, `open-monitor`, `open-calendar`,
     /// `sync-panes` and `focus-panel`, the palette-only `detach` alias, and
     /// `search-replace-open` (daemon-backed by `search.v1`; file search is the
     /// GUI's own `gui-search-files`, NOT the TUI's `search-global`, which
-    /// searches every pane's scrollback), `open-pipeline-board` (`pipeline.v1`) and `open-shares`
+    /// searches every pane's scrollback and is its own native action now),
+    /// `open-pipeline-board` (`pipeline.v1`) and `open-shares`
     /// (`shares.v1`), and `launch-menu` (`launch.v1`).
     #[test]
     fn the_implemented_count_never_shrinks() {
         assert!(
-            implemented().len() >= 120,
+            implemented().len() >= 128,
             "{} implemented",
             implemented().len()
         );
@@ -124,6 +165,28 @@ mod tests {
                 "{id} is proposed ({verb}) but not implemented"
             );
         }
+    }
+
+    /// The count is stated in three parts: implemented, of which native
+    /// equivalents (a different feature under the same id) and partial (the
+    /// same feature with limits). The three lists never overlap, and every
+    /// member is implemented.
+    #[test]
+    fn implemented_native_equivalent_and_partial_are_counted_apart() {
+        let all = implemented();
+        assert_eq!(all.len(), 128);
+        assert_eq!(native_equivalent().len(), NATIVE_EQUIVALENTS.len());
+        assert_eq!(partial().len(), PARTIAL.len());
+        for id in NATIVE_EQUIVALENTS {
+            assert!(all.contains(id), "{id}");
+            assert!(!PARTIAL.iter().any(|(p, _)| p == id), "{id} is in both");
+        }
+        for (id, limit) in PARTIAL {
+            assert!(all.contains(id), "{id}");
+            assert!(!limit.is_empty(), "{id} names its limit");
+        }
+        // 128 implemented: 4 native equivalents, 5 partial, 119 the TUI's own.
+        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 119);
     }
 
     /// Prints the coverage table (`cargo test -p thegn-gui tui_coverage -- --nocapture`).
@@ -159,17 +222,18 @@ mod tests {
         }
         // Local and Session actions are what the GUI can do client-side; the
         // rest are waiting on daemon verbs or are host-only. A ratchet: the
-        // number only goes down as local/session actions land. The audited
-        // route table has 7 outstanding Local/Session ids: `enter-replay`,
-        // `export-cast`, `search-global` and the four drawer actions
-        // (`drawer-cycle`, `drawer-pick`, `files-drawer`, `yazi`).
+        // number only goes down as local/session actions land. Every Local and
+        // Session id of the route table is implemented now (the last seven,
+        // `enter-replay`, `export-cast`, `search-global` and the four drawer
+        // actions, landed with the second parity lane): the gap is closed and
+        // may not reopen.
         let local_session_left: usize = ["Local", "Session"]
             .iter()
             .map(|r| by_route.get(r).map_or(0, |e| e.1.len()))
             .sum();
-        assert!(
-            local_session_left <= 7,
-            "implementing an action must shrink the gap, never grow it"
+        assert_eq!(
+            local_session_left, 0,
+            "a Local or Session action lost its native implementation"
         );
     }
 }

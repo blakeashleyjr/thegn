@@ -688,6 +688,8 @@ pub enum ToolKind {
     Lazygit,
     /// The user's `$EDITOR` (`vi` when unset).
     Editor,
+    /// The `yazi` file manager (the worktree drawer's files occupant).
+    Yazi,
 }
 
 impl ToolKind {
@@ -696,6 +698,7 @@ impl ToolKind {
         match self {
             Self::Lazygit => "lazygit",
             Self::Editor => "editor",
+            Self::Yazi => "yazi",
         }
     }
 
@@ -704,6 +707,7 @@ impl ToolKind {
         match name {
             "lazygit" => Some(Self::Lazygit),
             "editor" => Some(Self::Editor),
+            "yazi" => Some(Self::Yazi),
             _ => None,
         }
     }
@@ -921,6 +925,29 @@ pub enum NetCmd {
         body: thegn_proto::control_dto::LaunchOpenReq,
         generation: u64,
     },
+    /// Open the drawer's program in a fresh daemon session. Unlike
+    /// [`NetCmd::Open`] it is never abandoned: the driver always finishes the
+    /// call and answers [`NetEvent::DrawerOpened`] with the same `token`, so a
+    /// launch the app has since forgotten still has its session ended.
+    OpenDrawer {
+        /// Which launch this is (unique per launch).
+        token: u64,
+        /// The worktree it runs in (also its working directory).
+        worktree: String,
+        /// Rows.
+        rows: u16,
+        /// Columns.
+        cols: u16,
+        /// The program.
+        tool: ToolKind,
+    },
+    /// Read a worktree's pinned isolation profile (`worktrees.sandbox_profile`).
+    ReadSandboxProfile {
+        /// Request number echoed in the answer.
+        req: u64,
+        /// The worktree.
+        worktree: String,
+    },
     /// Detach everything and stop.
     Shutdown,
 }
@@ -1098,6 +1125,19 @@ pub enum NetEvent {
     LaunchCatalogResult {
         generation: u64,
         result: Result<thegn_proto::control_dto::LaunchCatalogReply, MutationError>,
+    },
+    /// The answer to [`NetCmd::OpenDrawer`]: the new session's id, or why the
+    /// daemon refused. `token` is the launch's own.
+    DrawerOpened {
+        token: u64,
+        result: Result<String, String>,
+    },
+    /// The answer to [`NetCmd::ReadSandboxProfile`]: the pinned profile's wire
+    /// name (`None` when nothing is pinned), or why it could not be read.
+    SandboxProfileRead {
+        req: u64,
+        worktree: String,
+        result: Result<Option<String>, String>,
     },
     /// Launch open result.
     LaunchOpenResult {

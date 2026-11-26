@@ -122,6 +122,80 @@ pub struct Pick {
     pub allow_new: bool,
 }
 
+/// What is known of a worktree's pinned isolation profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxCurrent {
+    /// Pinned to this profile (its wire name).
+    Pinned(String),
+    /// Nothing pinned: the configured profile applies.
+    Unpinned,
+    /// The read failed or was refused: the pin is not known.
+    Unknown,
+}
+
+/// The "leave it as it is" entry's prefix (the picker opens on it when the
+/// current value is not a pin).
+pub const SANDBOX_KEEP: &str = "no change";
+
+impl SandboxCurrent {
+    fn sealed(&self) -> bool {
+        matches!(self, Self::Pinned(p) if crate::app::drawer_ops::is_sealed(p))
+    }
+
+    /// The dialog's "Current:" line.
+    fn line(&self) -> String {
+        match self {
+            Self::Pinned(p) => format!("Current: {p}"),
+            Self::Unpinned => "Current: not pinned (the configured profile applies)".into(),
+            Self::Unknown => "Current: unknown (it could not be read)".into(),
+        }
+    }
+
+    /// The current value in a few words.
+    fn short(&self) -> String {
+        match self {
+            Self::Pinned(p) => p.clone(),
+            Self::Unpinned => "inherit".into(),
+            Self::Unknown => "unknown".into(),
+        }
+    }
+
+    /// Whether choosing `label` may lower isolation: standard or clear on a
+    /// sealed pin, and either on a pin that is not known.
+    pub fn weakened_by(&self, label: &str) -> bool {
+        matches!(label, "standard" | "clear override")
+            && (self.sealed() || matches!(self, Self::Unknown))
+    }
+}
+
+/// The picker's options and the one it opens on.
+fn sandbox_options(current: &SandboxCurrent) -> (Vec<String>, usize) {
+    let own = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    match current {
+        SandboxCurrent::Pinned(p) => (
+            own(&["standard", "sealed", "clear override"]),
+            usize::from(crate::app::drawer_ops::is_sealed(p)),
+        ),
+        SandboxCurrent::Unpinned => (
+            own(&[
+                "no change (inherits the configured profile)",
+                "standard",
+                "sealed",
+            ]),
+            0,
+        ),
+        SandboxCurrent::Unknown => (
+            own(&[
+                "no change (the current profile is unknown)",
+                "standard",
+                "sealed",
+                "clear override",
+            ]),
+            0,
+        ),
+    }
+}
+
 /// Rows of a pick list shown at once.
 pub const PICK_ROWS: usize = 7;
 
@@ -259,6 +333,23 @@ pub enum Purpose {
     /// Choose the register that keeps `text`, the selection as it was when the
     /// picker opened.
     YankRegister { text: String },
+    /// Pick (or clear) the isolation profile pinned to a registered worktree.
+    SandboxProfile {
+        /// The worktree's path, as the daemon registered it.
+        worktree: String,
+        /// Its branch, for the confirmation text.
+        branch: String,
+        /// What was read of its pin when the picker opened.
+        current: SandboxCurrent,
+    },
+    /// Confirm a change that lowers a worktree's isolation; the request to
+    /// send once confirmed.
+    SandboxConfirm {
+        /// The worktree's path.
+        worktree: String,
+        /// The catalog action's arguments.
+        args: serde_json::Value,
+    },
 }
 
 /// Which element has the keyboard.
@@ -727,6 +818,87 @@ impl Dialog {
         d
     }
 
+    /// The isolation-profile picker for one registered worktree: the TUI's
+    /// menu (standard, sealed, and clearing the override), same notes, opened
+    /// on the worktree's CURRENT value as the daemon reported it. "Clear
+    /// override" is offered only when a pin is known to exist; when the pin
+    /// was not read, nothing is chosen for the user (the preselected entry is
+    /// "no change") and the current value is said to be unknown.
+    pub fn sandbox_profile(worktree: &str, branch: &str, current: SandboxCurrent) -> Self {
+        let (options, index) = sandbox_options(&current);
+        let mut d = Self {
+            title: "Isolation profile".into(),
+            lines: vec![
+                format!("Worktree: {branch}"),
+                current.line(),
+                "standard: Accident guard, not a hostile-agent boundary.".into(),
+                "sealed: SSH/provider environments and run-on-host are refused.".into(),
+                "clear override: Remove the worktree override and inherit the configured profile."
+                    .into(),
+            ],
+            fields: vec![Field::Choice {
+                label: "Profile".into(),
+                options,
+                index,
+            }],
+            pick: None,
+            buttons: vec![cancel(), button("Apply", Role::Primary, true)],
+            focus: Focus::Field(0),
+            purpose: Purpose::SandboxProfile {
+                worktree: worktree.into(),
+                branch: branch.into(),
+                current,
+            },
+            busy: None,
+            error: None,
+        };
+        d.sync();
+        d
+    }
+
+    /// The confirmation a change that weakens isolation needs. Cancel is
+    /// focused: Enter on a fresh dialog changes nothing.
+    pub fn sandbox_confirm(
+        worktree: &str,
+        branch: &str,
+        args: serde_json::Value,
+        current: &SandboxCurrent,
+        to: &str,
+    ) -> Self {
+        let mut d = Self {
+            title: "Weaken isolation?".into(),
+            lines: vec![
+                format!("Worktree: {branch}"),
+                format!("{} → {to}", current.short()),
+                "Applies to new panes; restart open panes.".into(),
+            ],
+            fields: Vec::new(),
+            pick: None,
+            buttons: vec![cancel(), button("Weaken isolation", Role::Danger, true)],
+            focus: Focus::Button(0),
+            purpose: Purpose::SandboxConfirm {
+                worktree: worktree.into(),
+                args,
+            },
+            busy: None,
+            error: None,
+        };
+        d.sync();
+        d
+    }
+
+    /// The text of the option the Choice called `label` is on.
+    pub fn choice_text(&self, label: &str) -> Option<&str> {
+        self.fields.iter().find_map(|f| match f {
+            Field::Choice {
+                label: l,
+                options,
+                index,
+            } if l == label => options.get(*index).map(String::as_str),
+            _ => None,
+        })
+    }
+
     /// The "paste from register" picker over `items` (see
     /// `crate::registers::paste_items`).
     pub fn paste_register(items: Vec<PickItem>) -> Self {
@@ -854,6 +1026,8 @@ impl Dialog {
             | Purpose::DiscardFiles { .. }
             | Purpose::CancelCiRun { .. }
             | Purpose::DiscardReport
+            | Purpose::SandboxProfile { .. }
+            | Purpose::SandboxConfirm { .. }
             | Purpose::KillSession { .. } => true,
         };
         let idle = self.busy.is_none();

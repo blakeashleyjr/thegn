@@ -528,6 +528,15 @@ pub fn defaults() -> Vec<Binding> {
     add(one(ch(ctrl | alt, 'y')), g, false, UiAction::SyncPanes);
     add(one(ch(alt, '.')), g, false, UiAction::FocusPanel);
     add(one(ch(alt, 'd')), g, true, UiAction::OpenCalendar);
+    // The TUI's chords for the pane search (Ctrl+/), the replay (Alt+R) and
+    // the drawer's yazi toggle (Alt+Y). A program may want each of them
+    // (readline's undo, a shell's Meta-R, Meta-Y), so they yield in an
+    // interactive pane; the leader forms below are the way in from one. The
+    // TUI's Ctrl+Alt+F for `files-drawer` is the GUI's file search, so the
+    // drawer's toggle is on the leader (Shift+O) here, and `yazi` shares it.
+    add(one(ch(ctrl, '/')), g, true, UiAction::SearchGlobal);
+    add(one(ch(alt, 'r')), g, true, UiAction::EnterReplay);
+    add(one(ch(alt, 'y')), g, true, UiAction::OpenYazi);
 
     // ---- yielding: a terminal program may want these --------------------
     add(one(ch(ctrl, 'k')), g, true, UiAction::OpenPalette);
@@ -725,6 +734,10 @@ pub fn defaults() -> Vec<Binding> {
     add(lead(ch(shift, 'm')), g, false, UiAction::OpenPrQueue);
     add(lead(ch(shift, 'u')), g, false, UiAction::OpenUsage);
     add(lead(ch(shift, 't')), g, false, UiAction::OpenMonitor);
+    add(lead(ch(shift, 'g')), g, false, UiAction::SearchGlobal);
+    add(lead(ch(shift, 'e')), g, false, UiAction::EnterReplay);
+    add(lead(ch(shift, 'o')), g, false, UiAction::ToggleFilesDrawer);
+    add(lead(ch(shift, 'y')), g, false, UiAction::OpenYazi);
     // The TUI's Alt+B is the GUI's sidebar toggle (a browser-safe alternate), so
     // the pipeline board takes Ctrl+Alt+B here.
     add(

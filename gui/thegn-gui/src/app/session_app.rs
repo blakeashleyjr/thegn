@@ -114,9 +114,21 @@ impl App {
                 _ => None,
             })
             .collect();
+        // The reducer released a drawer's session (the occupant was switched,
+        // the worktree's last tab closed, the group renamed): a drawer is
+        // chrome, never an orphan lease, so every release ends it whatever mode
+        // the group's close policy asked for, and the daemon is told once.
+        for effect in &out.authority {
+            if let AuthorityEffect::ReleaseDrawer { session, .. } = effect {
+                fx.push(Effect::Net(NetCmd::Kill {
+                    session: session.clone(),
+                }));
+            }
+        }
         let mut wanted = self.session.shown_panes();
         wanted.extend(planned);
         self.materialize(&wanted, fx);
+        self.sync_drawer(fx);
         self.damage.switch = true;
         self.urgent = true;
         // A structural change that must be saved now is; any other change, and
@@ -175,11 +187,12 @@ impl App {
             want.insert(pin.pane, (None, pin.slot.session.clone()));
         }
         let tui = self.tui_pane();
+        let drawer = self.drawer.pane;
         let gone: Vec<PaneId> = self
             .panes
             .keys()
             .copied()
-            .filter(|p| Some(*p) != tui && !want.contains_key(p))
+            .filter(|p| Some(*p) != tui && Some(*p) != drawer && !want.contains_key(p))
             .collect();
         for p in gone {
             // Always said, attached or not: ending an attach that never began
@@ -584,10 +597,24 @@ impl App {
         // Visible in the layout the keyboard would give it: a window showing
         // one zone at a time puts the panes on screen only once they have it.
         let layout = self.layout_for(Focus::Center);
-        let visible = layout.panes.iter().any(|pane| pane.id == id)
-            || layout.pin_panes.iter().any(|pane| pane.id == id);
+        let visible = layout.all_panes().any(|pane| pane.id == id);
         if !visible {
             return;
+        }
+        if self.drawer.pane == Some(id) {
+            // The drawer is not a leaf of any tab: the keyboard goes to it
+            // through `input_target_id`.
+            if !self.drawer.focused || self.focus != Focus::Center {
+                self.drawer.focused = true;
+                self.focus = Focus::Center;
+                self.input_chrome();
+            }
+            return;
+        }
+        // Any other pane takes the keyboard back from the drawer.
+        if self.drawer.focused {
+            self.drawer.focused = false;
+            self.input_chrome();
         }
         if layout.pin_panes.iter().any(|pane| pane.id == id) {
             // A pin is not a leaf of any tab, so the model cannot focus it:
@@ -619,12 +646,7 @@ impl App {
         // window showing one zone at a time, the zone on screen now (the
         // sidebar, say) is not where the panes are.
         let layout = self.layout_for(Focus::Center);
-        let visible: Vec<PaneId> = layout
-            .panes
-            .iter()
-            .chain(&layout.pin_panes)
-            .map(|pane| pane.id)
-            .collect();
+        let visible: Vec<PaneId> = layout.all_panes().map(|pane| pane.id).collect();
         let Some(id) = self
             .input_target_id()
             .filter(|id| visible.contains(id))
@@ -674,7 +696,21 @@ impl App {
         let Some(from) = self.input_target_id() else {
             return;
         };
-        let cells = self.pane_cells();
+        let mut cells = self.pane_cells();
+        // The drawer takes part in directional moves (down into it, up out of
+        // it) but not in `pane_cells`, which swaps and resizes also read.
+        if let Some(d) = self.layout().drawer {
+            let r = d.outer;
+            cells.push((
+                d.id,
+                CellRect {
+                    x: r.x as usize,
+                    y: r.y as usize,
+                    cols: r.w as usize,
+                    rows: r.h as usize,
+                },
+            ));
+        }
         let pins = &self.session.pin_strip().panes;
         // From a pin, a direction key walks the strip first: the centre panes
         // sit under the whole strip, so by distance alone they would always
@@ -690,11 +726,16 @@ impl App {
             neighbor(&cells, from, m)
         };
         if let Some(n) = target {
-            if self.session.pin_strip().panes.contains(&n) {
+            if self.drawer.pane == Some(n) {
+                // Not a tab leaf either: only this client's keyboard moves.
+                self.drawer.focused = true;
+            } else if self.session.pin_strip().panes.contains(&n) {
                 // A pin is not a tab leaf (see `focus_pane`).
+                self.drawer.focused = false;
                 self.session.pin_strip_mut().select(n);
                 self.set_focused_pin(n);
             } else {
+                self.drawer.focused = false;
                 self.clear_focused_pin();
                 self.session.navigate(Navigate::KeyboardPane(n));
                 self.project();

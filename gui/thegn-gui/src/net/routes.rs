@@ -60,6 +60,15 @@ pub fn escape(value: &str) -> String {
     out
 }
 
+/// `GET /v1/worktrees/sandbox-profile?worktree=…`: the pinned isolation
+/// profile (read scope).
+pub fn sandbox_profile(worktree: &str) -> String {
+    format!(
+        "/v1/worktrees/sandbox-profile?worktree={}",
+        escape(worktree)
+    )
+}
+
 /// `DELETE /v1/sessions/{id}`: kill one session.
 pub fn session(id: &str) -> String {
     format!("/v1/sessions/{}", escape(id).replace('/', "%2F"))

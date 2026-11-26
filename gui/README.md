@@ -507,9 +507,19 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   and the first live frame lifts it. Fetch only reads, so it stays on.
 - **Status bar widgets** from the `weather`, `metrics` and `usage` topics, shed
   lowest priority first like the TUI's (`surfaces/widgets.rs`).
-- **File search and replace** (`gui-search-files`, `Ctrl+Alt+F`, a GUI-only action: the
-  TUI's `search-global` is cross-pane scrollback search, which this client does not
-  have; `search-replace-open`, palette only): daemon-backed (`search.v1`). The limits the daemon enforces (query 4 KiB,
+- **Pane search, replay, export and the drawer** (`search-global` `Ctrl+/`,
+  `enter-replay` `Alt+R`, `export-cast`, `files-drawer` leader `Shift+O`, `yazi`
+  `Alt+Y`, `drawer-cycle`, `drawer-pick`, `sandbox-profile`; each also on the
+  leader where the direct chord yields to a program). Pane search is the palette
+  over the retained text of the panes this client has opened (`Alt+S` cycles the
+  scope: pane, tab, worktree). Replay and export work on the GUI's own recordings
+  (desktop only; native equivalents, not the TUI's pane-history replay); the
+  drawer is a pane docked above the status bar whose program runs in a daemon PTY
+  (refused in a sealed worktree). Pane search and the drawer are partial. Details
+  and limits: `openspec/changes/add-native-client/action-routes.md`.
+- **File search and replace** (`gui-search-files`, `Ctrl+Alt+F`, a GUI-only action,
+  distinct from the TUI's `search-global` pane-history search above;
+  `search-replace-open`, palette only): daemon-backed (`search.v1`). The limits the daemon enforces (query 4 KiB,
   replacement 8 KiB, 16 globs of 256 bytes, no absolute or `..` globs, at most
   three wildcard groups) are checked in the field that breaks them before any
   request (`surfaces/search_rules.rs`). A replacement is a preview, then an apply

@@ -91,6 +91,8 @@ struct State {
     /// Hold every attach after the first for this long before accepting it
     /// (a daemon that is slow to come back).
     attach_delay: Duration,
+    /// The pinned isolation profile the scripted daemon reports.
+    sandbox_profile: Option<String>,
 }
 
 /// What the scripted daemon does with the next request to `(method, route)`.
@@ -373,6 +375,27 @@ impl Daemon {
                 json(200, serde_json::json!({"op":op,"note":"ok"}))
             }
             ("GET", "/v1/pr/status") => json(200, serde_json::json!({ "prs": [] })),
+            ("GET", "/v1/worktrees/sandbox-profile") => json(
+                200,
+                serde_json::json!({
+                    "worktree": query(&req.path, "worktree").unwrap_or_default(),
+                    "profile": st.sandbox_profile,
+                }),
+            ),
+            ("DELETE", p) if p.starts_with("/v1/sessions/") => {
+                let id = p.trim_start_matches("/v1/sessions/").to_owned();
+                let before = st.sessions.len();
+                st.sessions.retain(|s| s.id != id);
+                if st.sessions.len() == before {
+                    json(
+                        404,
+                        serde_json::json!({ "error": "no such session", "code": "not_found" }),
+                    )
+                } else {
+                    st.changed("sessions");
+                    json(200, serde_json::json!({}))
+                }
+            }
             ("GET", "/v1/ci/runs") => json(
                 412,
                 serde_json::json!({ "error": "no forge", "code": "failed_precondition" }),
@@ -2139,4 +2162,245 @@ fn a_reconnected_view_stream_resubscribes_only_what_the_app_still_follows() {
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
+}
+
+// ---- the drawer's launches, through the real driver --------------------------
+
+use crate::actions::UiAction;
+use crate::app::drawer_ops::DRAWER_PANE;
+use crate::app::{App, Effect, UiEvent};
+use crate::net::ToolKind;
+
+fn drawer_wired_app() -> App {
+    let mut app = App::new(crate::theme::Theme::default(), true);
+    app.update(UiEvent::Resized {
+        width: 1600,
+        height: 1000,
+    });
+    app.update(UiEvent::CellSize { w: 10.0, h: 20.0 });
+    app
+}
+
+/// Send what the app asked of the driver.
+fn send_nets(h: &Harness, fx: Vec<Effect>) {
+    for e in fx {
+        if let Effect::Net(c) = e {
+            h.send(c);
+        }
+    }
+}
+
+/// Move everything the driver reported into the app.
+fn feed(app: &mut App, h: &Harness) -> Vec<Effect> {
+    h.drain();
+    let events: Vec<NetEvent> = std::mem::take(&mut *h.trace.borrow_mut());
+    let mut fx = Vec::new();
+    for ev in events {
+        fx.extend(app.update(UiEvent::Net(ev)));
+    }
+    fx
+}
+
+/// Run app and driver against each other until neither has anything to say.
+async fn flush(app: &mut App, h: &Harness, mut fx: Vec<Effect>) {
+    let mut quiet = 0;
+    while quiet < 8 {
+        let mut busy = !fx.is_empty();
+        send_nets(h, std::mem::take(&mut fx));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let more = feed(app, h);
+        busy |= !more.is_empty();
+        fx = more;
+        quiet = if busy { 0 } else { quiet + 1 };
+    }
+}
+
+fn open_cmds(fx: &[Effect]) -> Vec<(u64, ToolKind)> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Net(NetCmd::OpenDrawer { token, tool, .. }) => Some((*token, *tool)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn kills_of(d: &Daemon) -> Vec<String> {
+    d.0.lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, _, _)| m == "DELETE")
+        .map(|(_, r, _)| r.trim_start_matches("/v1/sessions/").to_owned())
+        .collect()
+}
+
+/// A wired app showing the first demo worktree with the daemon's rosters in.
+async fn drawer_scene(h: &Harness) -> App {
+    let mut app = drawer_wired_app();
+    flush(&mut app, h, Vec::new()).await;
+    let fx = app.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
+    flush(&mut app, h, fx).await;
+    app
+}
+
+/// Toggle the drawer and answer its profile read, stopping with the launch
+/// command in hand (not yet sent): the open is "in flight" when the caller
+/// sends it.
+async fn toggle_to_launch(app: &mut App, h: &Harness, action: UiAction) -> Vec<(u64, ToolKind)> {
+    let fx = app.update(UiEvent::Action(action));
+    send_nets(h, fx);
+    h.until("the profile read answered", |t| {
+        t.iter()
+            .any(|e| matches!(e, NetEvent::SandboxProfileRead { .. }))
+    })
+    .await;
+    let fx = feed(app, h);
+    let launches = open_cmds(&fx);
+    send_nets(h, fx);
+    launches
+}
+
+/// The shown worktree's drawer slot, as the model has it.
+fn drawer_slot(app: &App) -> thegn_ui_core::session::DrawerSlot {
+    app.session_model()
+        .groups
+        .iter()
+        .find(|g| g.path.ends_with("merry-stream"))
+        .map(|g| g.drawer.clone())
+        .expect("the merry-stream group")
+}
+
+#[test]
+fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_once() {
+    let daemon = scripted(Daemons::Stream);
+    let d = daemon.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        h.send(NetCmd::OpenDrawer {
+            token: 7,
+            worktree: "/home/demo/code/thegn/merry-stream".into(),
+            rows: 20,
+            cols: 80,
+            tool: ToolKind::Yazi,
+        });
+        // The pane the launch was for is detached before the reply: the old
+        // driver cancelled the open here and lost the session.
+        h.send(NetCmd::Detach { pane: DRAWER_PANE });
+        h.until("the open is answered", |t| {
+            t.iter().any(|e| {
+                matches!(e, NetEvent::DrawerOpened { token: 7, result: Ok(id) } if id == "live-1")
+            })
+        })
+        .await;
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    assert_eq!(daemon.0.lock().unwrap().opened, 1);
+}
+
+#[test]
+fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
+    let daemon = scripted(Daemons::Stream);
+    let d = daemon.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let mut app = drawer_scene(&h).await;
+        let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        assert_eq!(launched.len(), 1, "one launch is in flight");
+        // Hide it before the reply is read.
+        let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
+        flush(&mut app, &h, fx).await;
+        let slot = drawer_slot(&app);
+        assert!(
+            !slot.open && slot.session.is_none(),
+            "nothing is recorded for a launch nobody waits for"
+        );
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    assert_eq!(daemon.0.lock().unwrap().opened, 1);
+    assert_eq!(kills_of(&daemon), ["live-1"], "the stray session is ended");
+}
+
+#[test]
+fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_recorded() {
+    let daemon = scripted(Daemons::Stream);
+    let d = daemon.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let mut app = drawer_scene(&h).await;
+        let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        assert_eq!(first[0].1, ToolKind::Yazi);
+        // Cycle to lazygit before the first answer is read.
+        let fx = app.update(UiEvent::Action(UiAction::CycleDrawer));
+        flush(&mut app, &h, fx).await;
+        let slot = drawer_slot(&app);
+        assert_eq!(slot.occupant.as_deref(), Some("tool:lazygit"));
+        assert_eq!(
+            slot.session.as_deref(),
+            Some("live-2"),
+            "the lazygit launch is the one recorded, not the yazi one"
+        );
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    let st = daemon.0.lock().unwrap();
+    assert_eq!(st.opened, 2);
+    drop(st);
+    let kills = kills_of(&daemon);
+    assert_eq!(kills, ["live-1"], "only the stale session was ended");
+}
+
+#[test]
+fn every_kill_names_a_session_this_clients_own_launch_returned_and_a_double_kill_is_harmless() {
+    let daemon = scripted(Daemons::Stream);
+    let d = daemon.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let mut app = drawer_scene(&h).await;
+        toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
+        flush(&mut app, &h, fx).await;
+        // The same session ended twice more: the second and third find it gone.
+        h.send(NetCmd::Kill {
+            session: "live-1".into(),
+        });
+        h.send(NetCmd::Kill {
+            session: "live-1".into(),
+        });
+        h.settle().await;
+        h.send(NetCmd::Refresh);
+        h.until("the driver is still serving", |t| {
+            t.iter().any(|e| matches!(e, NetEvent::View { .. }))
+        })
+        .await;
+        assert!(
+            !h.trace
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, NetEvent::Notice(n) if n.contains("kill live-1"))),
+            "a session that is already gone is not an error"
+        );
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    let launched: Vec<String> = (1..=daemon.0.lock().unwrap().opened)
+        .map(|n| format!("live-{n}"))
+        .collect();
+    let kills = kills_of(&daemon);
+    assert!(!kills.is_empty());
+    assert!(
+        kills.iter().all(|k| launched.contains(k)),
+        "{kills:?} not all from {launched:?}"
+    );
 }

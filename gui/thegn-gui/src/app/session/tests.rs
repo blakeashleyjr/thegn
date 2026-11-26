@@ -1,6 +1,8 @@
 use super::*;
 use thegn_ui_core::center::Move;
-use thegn_ui_core::session::{ClosePolicy, MAX_PANES_PER_TAB, ReleaseMode};
+use thegn_ui_core::session::{
+    ClosePolicy, DrawerAttachment, DrawerPlan, MAX_PANES_PER_TAB, ReleaseMode, SessionOp,
+};
 
 /// A host with one group `/w` holding one tab with one pane, shown.
 fn host_with_group() -> (SessionHost, GroupId, TabId, PaneId) {
@@ -217,6 +219,146 @@ fn a_session_is_attached_to_one_pane_only() {
         slot: slot("dup"),
     });
     assert!(matches!(err, Err(OpError::SessionInUse(_))), "{err:?}");
+}
+
+#[test]
+fn concurrent_drawer_requests_share_one_launch_and_adopt_its_winning_session() {
+    let (mut h, group, _, _) = host_with_group();
+    h.submit(SessionOp::SetDrawer {
+        group,
+        open: true,
+        occupant: Some("tool:yazi".into()),
+    })
+    .unwrap();
+
+    let DrawerPlan::Launch(ticket) = h.drawer_plan(group, |id| id == "tool:yazi").unwrap() else {
+        panic!("the open drawer should launch");
+    };
+    assert!(
+        h.drawer_plan(group, |id| id == "tool:yazi").is_none(),
+        "a second concurrent request must not launch another PTY"
+    );
+
+    h.finish_drawer_launch(&ticket, "drawer-pty".into())
+        .expect("the current launch claims the slot");
+    assert_eq!(
+        h.model().group(group).unwrap().drawer.session.as_deref(),
+        Some("drawer-pty")
+    );
+    assert!(matches!(
+        h.drawer_plan(group, |_| true),
+        Some(DrawerPlan::Attach(DrawerAttachment { session, .. })) if session == "drawer-pty"
+    ));
+}
+
+#[test]
+fn detaching_one_drawer_client_keeps_the_shared_session_and_other_attachment() {
+    let (mut h, group, _, _) = host_with_group();
+    h.submit(SessionOp::SetDrawer {
+        group,
+        open: true,
+        occupant: None,
+    })
+    .unwrap();
+    let DrawerPlan::Launch(ticket) = h.drawer_plan(group, |_| true).unwrap() else {
+        panic!("the open drawer should launch");
+    };
+    h.finish_drawer_launch(&ticket, "shared-drawer".into())
+        .unwrap();
+    let attachment = DrawerAttachment {
+        group,
+        worktree: "/w".into(),
+        occupant: "files".into(),
+        session: "shared-drawer".into(),
+        visible: true,
+    };
+    h.attach_drawer_client(10, attachment.clone());
+    h.attach_drawer_client(20, attachment.clone());
+
+    assert_eq!(h.detach_drawer_client(10, group), Some(attachment));
+    assert_eq!(h.detach_drawer_client(10, group), None);
+    assert_eq!(
+        h.drawer_attachments.session(20, group),
+        Some("shared-drawer")
+    );
+    assert_eq!(
+        h.model().group(group).unwrap().drawer.session.as_deref(),
+        Some("shared-drawer")
+    );
+}
+
+#[test]
+fn stale_drawer_launch_returns_kill_cleanup_without_claiming_the_slot() {
+    let (mut h, group, _, _) = host_with_group();
+    h.submit(SessionOp::SetDrawer {
+        group,
+        open: true,
+        occupant: None,
+    })
+    .unwrap();
+    let DrawerPlan::Launch(ticket) = h.drawer_plan(group, |_| true).unwrap() else {
+        panic!("the open drawer should launch");
+    };
+    h.submit(SessionOp::SetDrawer {
+        group,
+        open: true,
+        occupant: Some("tool:yazi".into()),
+    })
+    .unwrap();
+
+    let (error, cleanup) = h
+        .finish_drawer_launch(&ticket, "stale-drawer".into())
+        .expect_err("a launch for the previous occupant must be rejected");
+    assert!(matches!(error, OpError::DrawerOccupantConflict(_)));
+    assert!(matches!(
+        cleanup,
+        AuthorityEffect::ReleaseDrawer { session, mode: ReleaseMode::Kill, .. }
+            if session == "stale-drawer"
+    ));
+    assert_eq!(h.model().group(group).unwrap().drawer.session, None);
+}
+
+#[test]
+fn drawer_exit_clears_only_the_matching_recorded_session() {
+    let (mut h, group, _, _) = host_with_group();
+    h.submit(SessionOp::SetDrawer {
+        group,
+        open: true,
+        occupant: None,
+    })
+    .unwrap();
+    let DrawerPlan::Launch(ticket) = h.drawer_plan(group, |_| true).unwrap() else {
+        panic!("the open drawer should launch");
+    };
+    h.finish_drawer_launch(&ticket, "old-drawer".into())
+        .unwrap();
+    let slot = &h.model().group(group).unwrap().drawer;
+    h.author(SessionOp::SetDrawerSession {
+        group,
+        expected_worktree: Some("/w".into()),
+        occupant: None,
+        selection_generation: slot.selection_generation,
+        session_generation: slot.session_generation,
+        expected_session: Some("old-drawer".into()),
+        session: Some("replacement-drawer".into()),
+    })
+    .unwrap();
+
+    assert!(
+        h.drawer_session_exited(group, "old-drawer")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.model().group(group).unwrap().drawer.session.as_deref(),
+        Some("replacement-drawer")
+    );
+    assert!(
+        h.drawer_session_exited(group, "replacement-drawer")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(h.model().group(group).unwrap().drawer.session, None);
 }
 
 /// An authority that lies about one delta's base revision, as a follower that

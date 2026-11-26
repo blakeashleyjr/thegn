@@ -118,6 +118,8 @@ impl Zone for PaletteBox {
         h.rect(cx.layout.window).put(&self.pair.observe(&a.pair));
         if let Some(pal) = &a.palette {
             h.put(&pal.query)
+                .put(&pal.caption)
+                .put(&pal.pane_search.is_some())
                 .put(&pal.input.selection())
                 .put(&pal.input.caret())
                 .put(&pal.selected)
@@ -148,13 +150,27 @@ fn palette_modal(p: &mut Painter<'_>, g: &PaletteGeom, pal: &crate::app::Palette
     let bid = p.id("box");
     p.area(bid, g.panel, Hit::PaletteBox);
     let pad = p.sp(space::LG);
-    let input_rect = crate::layout::inset(g.input, pad, 0.0, pad, 0.0);
-    p.text_input(
-        input_rect,
-        &pal.input,
-        "Type a command, session or theme…",
-        true,
-    );
+    let mut input_rect = crate::layout::inset(g.input, pad, 0.0, pad, 0.0);
+    // The pane search says its scope and count beside the query.
+    if let Some(caption) = &pal.caption {
+        let cap = p.style(Type::MonoLabel);
+        let right = input_rect.x + input_rect.w;
+        let w = p.text_right(
+            caption,
+            &cap,
+            right,
+            input_rect.y,
+            input_rect.h,
+            roles.text_3,
+        );
+        input_rect.w = (input_rect.w - w - p.sp(space::MD)).max(0.0);
+    }
+    let placeholder = if pal.pane_search.is_some() {
+        "Search the panes this window has shown…"
+    } else {
+        "Type a command, session or theme…"
+    };
+    p.text_input(input_rect, &pal.input, placeholder, true);
     p.hline(g.panel.x, g.input.y + g.input.h, g.panel.w, roles.border);
     let (body, mono) = (p.style(Type::Body), p.style(Type::MonoLabel));
     if pal.items.is_empty() {

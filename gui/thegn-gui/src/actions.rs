@@ -16,6 +16,7 @@ pub mod sidebar_keys;
 pub mod tui;
 
 use thegn_term::input::Mods;
+use thegn_ui_core::PaneId;
 use thegn_ui_core::center::Move;
 
 pub use chord::{Chord, ChordKey, Step};
@@ -211,6 +212,10 @@ pub enum UiAction {
     TogglePerfHud,
     /// Record the composed native GUI view to an asciicast file.
     ToggleRecorder,
+    /// Replay the newest GUI recording, read-only.
+    EnterReplay,
+    /// Export the open (or newest) GUI recording as a `.cast` file.
+    ExportCast,
     /// Toggle the key lock: every key but the lock chord goes to the focused
     /// interactive pane's program.
     ToggleKeyLock,
@@ -228,6 +233,19 @@ pub enum UiAction {
     CopyPane,
     /// Search the focused pane's screen and scrollback.
     SearchPane,
+    /// Search the history of every pane of the shown worktree that this
+    /// client holds (the TUI's `search-global`).
+    SearchGlobal,
+    /// Show a line the pane search found: its pane, scrolled to it. A row of
+    /// the search, never bound or listed.
+    JumpToSearchHit {
+        /// The pane the line is in.
+        pane: PaneId,
+        /// The line's text.
+        line: String,
+        /// Lines between it and that pane's newest line.
+        from_tail: usize,
+    },
     /// Search files in the selected worktree or every registered worktree.
     SearchFiles,
     /// Open the guarded search and replace preview.
@@ -313,6 +331,8 @@ pub enum UiAction {
     SwitchBundle,
     /// Open the identity picker.
     SwitchIdentity,
+    /// Pick the isolation profile pinned to the shown worktree.
+    SandboxProfile,
     /// Show this project (its first worktree).
     GoProject(String),
     /// Jump to the next pane that rang while out of sight.
@@ -345,6 +365,16 @@ pub enum UiAction {
     OpenLazygit,
     /// An editor tab in the shown worktree.
     OpenEditor,
+    /// Show or hide the shown worktree's drawer (the TUI's `files-drawer`).
+    ToggleFilesDrawer,
+    /// The TUI's `yazi`: the same toggle as `files-drawer`.
+    OpenYazi,
+    /// Switch the drawer to its next occupant.
+    CycleDrawer,
+    /// Pick the drawer's occupant from a list.
+    PickDrawer,
+    /// A row of that list: show the drawer with this occupant.
+    SelectDrawer(String),
     /// A new worktree in the project under the selection (a dialog).
     NewWorktree,
     /// A new worktree from a configured template.
@@ -491,6 +521,8 @@ impl UiAction {
             Self::ToggleKeyLock => "Toggle key lock (keys go to the program)".into(),
             Self::TogglePerfHud => "Toggle performance readout".into(),
             Self::ToggleRecorder => "Toggle GUI recorder".into(),
+            Self::EnterReplay => "Replay the latest GUI recording".into(),
+            Self::ExportCast => "Export the GUI recording as a cast file".into(),
             Self::ScrollUp => "Scroll back one page".into(),
             Self::ScrollDown => "Scroll forward one page".into(),
             Self::ScrollTop => "Scroll to the oldest line".into(),
@@ -498,6 +530,8 @@ impl UiAction {
             Self::CopySelection => "Copy selection".into(),
             Self::CopyPane => "Copy pane contents".into(),
             Self::SearchPane => "Search pane history".into(),
+            Self::SearchGlobal => "Search across all panes (worktree scope)".into(),
+            Self::JumpToSearchHit { line, .. } => line.clone(),
             Self::SearchFiles => "Search files in worktree…".into(),
             Self::SearchReplaceOpen => "Search & Replace — workspace-wide find and replace".into(),
             Self::LaunchMenu => "Launch menu — presets, agents, tools, shell".into(),
@@ -561,6 +595,7 @@ impl UiAction {
             Self::SwitchAccount => "Switch agent account".into(),
             Self::SwitchBundle => "Switch environment bundle".into(),
             Self::SwitchIdentity => "Switch identity".into(),
+            Self::SandboxProfile => "Isolation profile for this worktree…".into(),
             Self::GoProject(root) => format!(
                 "Project: {}",
                 root.trim_end_matches('/')
@@ -585,6 +620,11 @@ impl UiAction {
             Self::DismissToasts => "Dismiss notifications on screen".into(),
             Self::OpenLazygit => "Open lazygit".into(),
             Self::OpenEditor => "Open the editor".into(),
+            Self::ToggleFilesDrawer => "Toggle files drawer".into(),
+            Self::OpenYazi => "Open yazi drawer".into(),
+            Self::CycleDrawer => "Cycle drawer occupant".into(),
+            Self::PickDrawer => "Pick drawer occupant".into(),
+            Self::SelectDrawer(id) => crate::app::drawer_ops::occupant_label(id),
             Self::NewWorktree => "New worktree…".into(),
             Self::NewWorktreeFromTemplate => "New worktree from template…".into(),
             Self::BranchWorktree => "Branch a new worktree off this one…".into(),
@@ -750,6 +790,8 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("toggle-key-lock", A::ToggleKeyLock),
         ("gui-perf-hud", A::TogglePerfHud),
         ("toggle-recorder", A::ToggleRecorder),
+        ("enter-replay", A::EnterReplay),
+        ("export-cast", A::ExportCast),
         ("scroll-up", A::ScrollUp),
         ("scroll-down", A::ScrollDown),
         ("gui-scroll-top", A::ScrollTop),
@@ -757,6 +799,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("gui-copy-selection", A::CopySelection),
         ("copy-pane", A::CopyPane),
         ("search-pane", A::SearchPane),
+        ("search-global", A::SearchGlobal),
         ("gui-search-files", A::SearchFiles),
         ("search-replace-open", A::SearchReplaceOpen),
         ("launch-menu", A::LaunchMenu),
@@ -831,6 +874,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("switch-account", A::SwitchAccount),
         ("switch-bundle", A::SwitchBundle),
         ("switch-identity", A::SwitchIdentity),
+        ("sandbox-profile", A::SandboxProfile),
         ("attention-next", A::AttentionNext),
         ("new-terminal", A::NewTerminal),
         ("toggle-region", A::ToggleRegion),
@@ -845,6 +889,10 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("gui-dismiss-toasts", A::DismissToasts),
         ("lazygit", A::OpenLazygit),
         ("editor", A::OpenEditor),
+        ("files-drawer", A::ToggleFilesDrawer),
+        ("yazi", A::OpenYazi),
+        ("drawer-cycle", A::CycleDrawer),
+        ("drawer-pick", A::PickDrawer),
         ("new-worktree", A::NewWorktree),
         ("new-worktree-from-template", A::NewWorktreeFromTemplate),
         ("gui-branch-worktree", A::BranchWorktree),
@@ -1045,18 +1093,58 @@ mod tests {
     }
 
     /// The TUI's `search-global` is cross-pane SCROLLBACK search; the GUI's
-    /// surface searches files, so it must not wear that id or label.
+    /// file search is its own action and must not wear that id or label.
     #[test]
-    fn file_search_is_a_gui_action_that_does_not_claim_the_tuis_search_global() {
+    fn file_search_and_pane_search_are_distinct_actions() {
         assert_eq!(
             UiAction::SearchFiles.id().as_deref(),
             Some("gui-search-files")
         );
         assert_eq!(UiAction::SearchFiles.tui_id(), None);
         assert_eq!(UiAction::SearchFiles.label(), "Search files in worktree…");
-        assert!(UiAction::from_id("search-global").is_none());
-        assert!(!super::tui::implemented().contains(&"search-global"));
         assert!(!UiAction::SearchFiles.label().contains("panes"));
+        assert_eq!(
+            UiAction::from_id("search-global"),
+            Some(UiAction::SearchGlobal)
+        );
+        assert_eq!(UiAction::SearchGlobal.tui_id(), Some("search-global"));
+        assert!(super::tui::implemented().contains(&"search-global"));
+        assert_eq!(
+            UiAction::SearchGlobal.label(),
+            "Search across all panes (worktree scope)"
+        );
+    }
+
+    /// The eight actions the second parity lane added: their ids are the TUI's
+    /// own and every one is implemented.
+    #[test]
+    fn the_second_parity_lane_actions_carry_the_tuis_ids() {
+        for (id, action) in [
+            ("sandbox-profile", UiAction::SandboxProfile),
+            ("search-global", UiAction::SearchGlobal),
+            ("enter-replay", UiAction::EnterReplay),
+            ("export-cast", UiAction::ExportCast),
+            ("files-drawer", UiAction::ToggleFilesDrawer),
+            ("yazi", UiAction::OpenYazi),
+            ("drawer-cycle", UiAction::CycleDrawer),
+            ("drawer-pick", UiAction::PickDrawer),
+        ] {
+            assert_eq!(UiAction::from_id(id), Some(action.clone()), "{id}");
+            assert_eq!(action.tui_id(), Some(id));
+            assert!(super::tui::implemented().contains(&id), "{id}");
+        }
+        assert_eq!(
+            UiAction::SandboxProfile.label(),
+            "Isolation profile for this worktree…"
+        );
+        // Rows of the two lists carry no id: they are payloads, not bindings.
+        assert_eq!(UiAction::SelectDrawer("files".into()).id(), None);
+        let hit = UiAction::JumpToSearchHit {
+            pane: 1,
+            line: "x".into(),
+            from_tail: 0,
+        };
+        assert_eq!(hit.id(), None);
     }
 
     #[test]

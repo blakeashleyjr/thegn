@@ -75,7 +75,11 @@ impl Tree {
                 Hit::MastPanel => node.states.expanded = Some(app.panel_shown()),
                 Hit::SidebarRow(i) => name_row(app, i, node),
                 Hit::Pane(id) => {
-                    node.name = format!("Terminal: {}", pane_title(app, id));
+                    node.name = if id == crate::app::drawer_ops::DRAWER_PANE {
+                        format!("Drawer terminal: {}", app.drawer_title())
+                    } else {
+                        format!("Terminal: {}", pane_title(app, id))
+                    };
                     node.states.focused =
                         app.focus == Focus::Center && focused_pane(app) == Some(id);
                     node.description = app.panes.get(&id).map(|pane| {
@@ -389,7 +393,16 @@ impl Tree {
             }
         } else if app.palette.is_some() {
             let group = self.ensure_group(21);
-            self.group_listbox(group, "palette-listbox", "Commands", |hit| {
+            let list_name = if app
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.pane_search.is_some())
+            {
+                "Pane search results"
+            } else {
+                "Commands"
+            };
+            self.group_listbox(group, "palette-listbox", list_name, |hit| {
                 matches!(hit, Some(Hit::PaletteItem(_)))
             });
             if let Some(node) = self.nodes.get_mut(&group) {
@@ -461,6 +474,7 @@ impl Tree {
             Overlay::ThemeBuilder(_) => Some("Theme colour roles"),
             Overlay::SetupWizard(_) => None,
             Overlay::Media(_) => None,
+            Overlay::Replay(_) => None,
             Overlay::PullRequest(_)
             | Overlay::Queues(_)
             | Overlay::Usage(_)
@@ -585,6 +599,13 @@ impl Tree {
                 }
                 if state.launching {
                     lines.push("Launching selected entry".into());
+                }
+            }
+            Overlay::Replay(state) => {
+                lines.push(format!("Replay of {}", state.cast.name));
+                lines.push(state.status());
+                if let Some(note) = &state.note {
+                    lines.push(note.clone());
                 }
             }
             Overlay::Media(state) => {
@@ -825,6 +846,7 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
         Overlay::ThemeBuilder(_) => "Theme builder",
         Overlay::SetupWizard(_) => "Setup wizard",
         Overlay::Media(_) => "Now Playing",
+        Overlay::Replay(_) => "Replay of a GUI recording",
     }
 }
 
@@ -1358,7 +1380,7 @@ fn overlay_selected_row(app: &App) -> Option<usize> {
         Overlay::Pipeline(state) => Some(state.selected),
         Overlay::Shares(state) => Some(state.selected),
         Overlay::Calendar(state) => Some(calendar_slot(app, state)),
-        Overlay::SetupWizard(_) | Overlay::Media(_) => None,
+        Overlay::SetupWizard(_) | Overlay::Media(_) | Overlay::Replay(_) => None,
         Overlay::PullRequest(_) | Overlay::Queues(_) | Overlay::Usage(_) | Overlay::Monitor(_) => {
             None
         }
@@ -1419,7 +1441,7 @@ fn focus_for(app: &App) -> FocusTarget {
             Overlay::SetupWizard(state) => {
                 Some(Hit::Surface(SurfaceHit::Action(state.focused_action())))
             }
-            Overlay::Media(_) => None,
+            Overlay::Media(_) | Overlay::Replay(_) => None,
         };
     } else if app.focus == Focus::Sidebar && app.menu.is_none() && app.pair.is_none() {
         focus.hit = app

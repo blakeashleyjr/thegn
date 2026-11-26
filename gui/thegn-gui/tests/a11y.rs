@@ -1094,3 +1094,126 @@ fn a_cost_without_enough_frames_reads_as_a_dash_in_the_tree_too() {
             .any(|n| n.name.starts_with("Stale: Metrics data is stale"))
     );
 }
+
+fn tree_names(rig: &mut Rig) -> Vec<String> {
+    rig.settle(40);
+    rig.frame();
+    let map = rig.view.hit_map().lock().clone();
+    Tree::from_app(&rig.app, &map)
+        .nodes()
+        .map(|n| n.name.clone())
+        .collect()
+}
+
+#[test]
+fn the_replay_overlay_is_named_and_says_where_it_is() {
+    use thegn_gui::app::Effect;
+    let mut rig = Rig::new(1280, 800, 1.0);
+    rig.view.set_a11y_names(true);
+    let fx = rig.act(UiAction::EnterReplay);
+    let token = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::LoadReplay { token } => Some(*token),
+            _ => None,
+        })
+        .expect("a load was asked for");
+    let cast = thegn_gui::surfaces::replay::Cast::parse(
+        "gui_1.cast",
+        &[
+            r#"{"version":2,"width":8,"height":2}"#,
+            r#"[0.5,"o","\u001b[2J\u001b[Hone\r\nrow"]"#,
+            r#"[2.0,"o","\u001b[2J\u001b[Htwo\r\nrow"]"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    rig.update(UiEvent::ReplayLoaded {
+        token,
+        result: Ok(Box::new(cast)),
+    });
+    let names = tree_names(&mut rig);
+    assert!(
+        names.iter().any(|n| n == "Replay of a GUI recording"),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "Replay of gui_1.cast"),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("⏸ 0:00 / 0:02")),
+        "the position and state are readable: {names:?}"
+    );
+}
+
+#[test]
+fn the_pane_search_results_are_a_named_list_of_the_matching_lines() {
+    let mut rig = Rig::new(1280, 800, 1.0);
+    rig.view.set_a11y_names(true);
+    let pane = rig.attach_demo("build-7f3a", 14);
+    rig.output(pane, b"zzneedle line here\r\n");
+    rig.act(UiAction::SearchGlobal);
+    rig.update(UiEvent::Ime("zzneedle".into()));
+    for _ in 0..20 {
+        let hits = rig.app.palette.as_ref().map_or(0, |p| p.items.len());
+        if hits > 0 {
+            break;
+        }
+        let Some(due) = rig.app.next_deadline() else {
+            break;
+        };
+        rig.update(UiEvent::Deadline { now: due });
+    }
+    let names = tree_names(&mut rig);
+    assert!(
+        names.iter().any(|n| n == "Pane search results"),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("zzneedle line here")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_drawer_terminal_is_named_as_a_drawer() {
+    use thegn_gui::app::Effect;
+    use thegn_gui::net::{NetCmd, NetEvent};
+    let mut rig = Rig::new(1280, 800, 1.0);
+    rig.view.set_a11y_names(true);
+    rig.attach_demo("build-7f3a", 14);
+    let fx = rig.act(UiAction::ToggleFilesDrawer);
+    let (req, worktree) = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Net(NetCmd::ReadSandboxProfile { req, worktree }) => {
+                Some((*req, worktree.clone()))
+            }
+            _ => None,
+        })
+        .expect("the profile is read first");
+    let fx = rig.update(UiEvent::Net(NetEvent::SandboxProfileRead {
+        req,
+        worktree,
+        result: Ok(None),
+    }));
+    let token = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Net(NetCmd::OpenDrawer { token, .. }) => Some(*token),
+            _ => None,
+        })
+        .expect("the daemon is asked to run it");
+    rig.update(UiEvent::Net(NetEvent::DrawerOpened {
+        token,
+        result: Ok("drawer-1".into()),
+    }));
+    let names = tree_names(&mut rig);
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("Drawer terminal: Files (yazi)")),
+        "{names:?}"
+    );
+}
