@@ -194,9 +194,7 @@ fn agrees(h: Hit, l: &Layout, rig: &Rig, x: f32, y: f32) -> Result<(), String> {
         | Hit::MastSidebar
         | Hit::MastPanel
         | Hit::MastTerminal
-        | Hit::MastTui => {
-            contains(&l.masthead, x, y)
-        }
+        | Hit::MastTui => contains(&l.masthead, x, y),
         Hit::SidebarHeader | Hit::SidebarRow(_) | Hit::SidebarPlus(_) | Hit::SidebarEmpty => {
             opt(&l.sidebar, x, y)
         }

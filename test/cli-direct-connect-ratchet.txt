@@ -3,12 +3,19 @@
 # ControlClient directly. Route each caller through the handle and delete its
 # path; the coordinator seeds the ten known baseline files with
 # `just ratchet-update` on the gate box.
+#
+# TRANSPLANT RESEED (2026-11-26, T13): cmd/inbox.rs, cmd/pair.rs and
+# cmd/repo_forget.rs (as main has them) connect to the daemon directly and are
+# pinned at their current state; route them through open_for_cli to pay down.
 
 crates/thegn-host/src/cmd/agent_spawn.rs
 crates/thegn-host/src/cmd/attach.rs
 crates/thegn-host/src/cmd/dispatch.rs
 crates/thegn-host/src/cmd/doctor.rs
 crates/thegn-host/src/cmd/events.rs
+crates/thegn-host/src/cmd/inbox.rs
 crates/thegn-host/src/cmd/merge.rs
+crates/thegn-host/src/cmd/pair.rs
+crates/thegn-host/src/cmd/repo_forget.rs
 crates/thegn-host/src/cmd/session_move.rs
 crates/thegn-host/src/cmd/wt.rs

@@ -33,10 +33,16 @@ fi
 
 if [ -z "${WASM_BINDGEN:-}" ]; then
   for c in "$root/target/tools/bin/wasm-bindgen" "$HOME/wasm-tools/bin/wasm-bindgen"; do
-    if [ -x "$c" ]; then WASM_BINDGEN="$c"; break; fi
+    if [ -x "$c" ]; then
+      WASM_BINDGEN="$c"
+      break
+    fi
   done
 fi
-[ -n "${WASM_BINDGEN:-}" ] || { echo "check-wasm: no wasm-bindgen CLI (see the header of $0)" >&2; exit 1; }
+[ -n "${WASM_BINDGEN:-}" ] || {
+  echo "check-wasm: no wasm-bindgen CLI (see the header of $0)" >&2
+  exit 1
+}
 export WASM_BINDGEN
 
 if ! command -v wasm-opt >/dev/null 2>&1; then
@@ -59,7 +65,11 @@ fail=0
 check() {
   local name="$1" have="$2" want
   want="$(awk -v n="$name" '$1 == n { print $2 }' "$budget")"
-  [ -n "$want" ] || { echo "check-wasm: no '$name' budget in $budget" >&2; fail=1; return; }
+  [ -n "$want" ] || {
+    echo "check-wasm: no '$name' budget in $budget" >&2
+    fail=1
+    return
+  }
   if [ "$have" -gt "$want" ]; then
     echo "OVER BUDGET: $name is $have bytes, the budget is $want ($((have - want)) over)" >&2
     fail=1

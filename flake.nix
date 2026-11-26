@@ -730,20 +730,21 @@
       # stable binary explicitly — README and docs/help document this command as
       # the zero-install try, and `test/nix_metadata_test.py` pins the path so a
       # rename cannot silently document a program that does not exist.
-      apps = {
-        default = {
-          type = "app";
-          # The stable host: same wrapper `nix profile install` would put on PATH.
-          program = "${defaultPkg}/bin/thegn";
+      apps =
+        {
+          default = {
+            type = "app";
+            # The stable host: same wrapper `nix profile install` would put on PATH.
+            program = "${defaultPkg}/bin/thegn";
+          };
+        }
+        # The native GPU client (the `gui/` workspace), Linux only.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          thegn-gui = {
+            type = "app";
+            program = "${thegnGui}/bin/thegn-gui";
+          };
         };
-      }
-      # The native GPU client (the `gui/` workspace), Linux only.
-      // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
-        thegn-gui = {
-          type = "app";
-          program = "${thegnGui}/bin/thegn-gui";
-        };
-      };
 
       # `nix fmt` formats every tracked file via treefmt.toml.
       formatter = treefmtWrapper;

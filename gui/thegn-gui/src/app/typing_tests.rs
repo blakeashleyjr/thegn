@@ -9,16 +9,18 @@
 //! `a b` afterwards. A routing test of `edit_for_key` alone proved nothing: the
 //! bug lived in what each target did with the key it was handed.
 
-use thegn_proto::control_dto::{GitDiffFile, GitDiffReply, GitSyncOp, SearchQueryReply, SearchReplaceReply, SearchResultRow};
+use thegn_proto::control_dto::{
+    GitDiffFile, GitDiffReply, GitSyncOp, SearchQueryReply, SearchReplaceReply, SearchResultRow,
+};
 use thegn_term::input::{Key, Mods};
 use thegn_ui_core::center::Grow;
 use winit::keyboard::{Key as WKey, KeyLocation, NamedKey};
 
 use super::dialog::Purpose;
 use super::*;
+use crate::app::input::ImeTarget;
 use crate::demo;
 use crate::keys::{self, Host, KeyFact, KeyPolicy, ModState};
-use crate::app::input::ImeTarget;
 use crate::net::{DaemonFeatures, MutationError};
 use crate::surfaces::Overlay;
 use crate::surfaces::diff::DiffFocus;
@@ -182,7 +184,10 @@ fn focus_panel_does_not_unhide_details_when_fullscreen_hides_it() {
 
     act(&mut a, UiAction::FocusPanel);
 
-    assert!(!a.panel_visible, "fullscreen focus preserves the saved preference");
+    assert!(
+        !a.panel_visible,
+        "fullscreen focus preserves the saved preference"
+    );
     assert!(a.layout().panel.is_none());
     assert_ne!(a.focus, Focus::Panel);
 
@@ -206,7 +211,11 @@ fn sidebar_filter_action_switches_the_narrow_view_before_taking_input() {
     assert!(a.layout().sidebar.is_some());
     assert!(a.layout().panes.is_empty());
     let fx = feed(&mut a, &letter('x'));
-    assert!(nets(&fx).iter().all(|cmd| !matches!(cmd, NetCmd::Input { pane: id, .. } if *id == pane)));
+    assert!(
+        nets(&fx)
+            .iter()
+            .all(|cmd| !matches!(cmd, NetCmd::Input { pane: id, .. } if *id == pane))
+    );
     assert_eq!(a.sb.filter.text(), "x");
 }
 
@@ -415,11 +424,18 @@ fn fork_and_open_in_ide_name_the_session_or_worktree_the_route_takes() {
 #[test]
 fn fork_uses_the_focused_session_id_when_another_session_runs_the_same_program() {
     let mut a = app();
-    a.update(UiEvent::Action(UiAction::AttachSession("build-7f3a".into())));
+    a.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
     a.update(UiEvent::Action(UiAction::AttachSession("test-9d0c".into())));
-    let (id, session, _, _, _) = session_action(&a.update(UiEvent::Action(UiAction::ForkSession))).expect("fork request");
+    let (id, session, _, _, _) =
+        session_action(&a.update(UiEvent::Action(UiAction::ForkSession))).expect("fork request");
     assert_eq!(id, "fork-session");
-    assert_eq!(session.as_deref(), Some("test-9d0c"), "the request carries the focused session id, not a cargo label lookup");
+    assert_eq!(
+        session.as_deref(),
+        Some("test-9d0c"),
+        "the request carries the focused session id, not a cargo label lookup"
+    );
 }
 
 #[test]
@@ -821,22 +837,28 @@ fn paste_register_requires_the_terminal_zone_at_open_and_delivery() {
 
         let fx = act(&mut a, UiAction::Paste);
         assert!(
-            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            fx.iter()
+                .all(|effect| !matches!(effect, Effect::ReadClipboard)),
             "ordinary paste does not start a clipboard read from {zone}"
         );
 
         let mut fx = Vec::new();
         a.paste_register('a', &mut fx);
-        assert!(inputs(&fx).is_empty(), "register bytes stay out of {pane:?}");
         assert!(
-            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            inputs(&fx).is_empty(),
+            "register bytes stay out of {pane:?}"
+        );
+        assert!(
+            fx.iter()
+                .all(|effect| !matches!(effect, Effect::ReadClipboard)),
             "clipboard reads are not started from {zone}"
         );
 
         let mut fx = Vec::new();
         a.paste_register(crate::registers::CLIPBOARD, &mut fx);
         assert!(
-            fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)),
+            fx.iter()
+                .all(|effect| !matches!(effect, Effect::ReadClipboard)),
             "the register picker's clipboard choice is ignored from {zone}"
         );
 
@@ -1145,7 +1167,10 @@ fn the_theme_builder_hex_and_name_fields_hold_a_space_in_every_web_shape() {
             panic!("theme builder ({shape})")
         };
         assert_eq!(b.name.text(), "a b", "{shape}: the name field");
-        assert!(b.name_problem().is_some(), "{shape}: a space cannot be in a name");
+        assert!(
+            b.name_problem().is_some(),
+            "{shape}: a space cannot be in a name"
+        );
     });
 }
 
@@ -2013,12 +2038,17 @@ fn a_window_too_small_for_the_editor_gives_the_keyboard_to_the_diff() {
 fn global_search_discards_a_reply_after_the_query_changes() {
     let mut a = app();
     act(&mut a, UiAction::SearchFiles);
-    for c in "main".chars() { feed(&mut a, &letter(c)); }
+    for c in "main".chars() {
+        feed(&mut a, &letter(c));
+    }
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let (old_generation, request) = nets(&fx).into_iter().find_map(|cmd| match cmd {
-        NetCmd::SearchQuery { body, generation } => Some((*generation, body.clone())),
-        _ => None,
-    }).expect("Enter sends one global search request");
+    let (old_generation, request) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::SearchQuery { body, generation } => Some((*generation, body.clone())),
+            _ => None,
+        })
+        .expect("Enter sends one global search request");
     assert_eq!(request.query, "main");
     assert!(!request.all_worktrees);
     assert!(request.worktree.is_some());
@@ -2032,13 +2062,25 @@ fn global_search_discards_a_reply_after_the_query_changes() {
     a.update(UiEvent::Net(NetEvent::SearchQueryResult {
         generation: old_generation,
         result: Ok(SearchQueryReply {
-            results: vec![SearchResultRow { path: "old.rs".into(), line: 1, column: 1, preview: "main".into(), replacement: None, worktree: "/demo/alpha".into() }],
+            results: vec![SearchResultRow {
+                path: "old.rs".into(),
+                line: 1,
+                column: 1,
+                preview: "main".into(),
+                replacement: None,
+                worktree: "/demo/alpha".into(),
+            }],
             offset: 0,
             truncated: false,
         }),
     }));
-    let Some(Overlay::Search(state)) = a.surfaces.overlay.as_ref() else { panic!("search remains open") };
-    assert!(state.results.is_empty(), "old query cannot repaint newer input");
+    let Some(Overlay::Search(state)) = a.surfaces.overlay.as_ref() else {
+        panic!("search remains open")
+    };
+    assert!(
+        state.results.is_empty(),
+        "old query cannot repaint newer input"
+    );
 }
 
 #[test]
@@ -2047,33 +2089,117 @@ fn launch_menu_filters_opens_session_and_closes_in_demo_mode() {
     act(&mut a, UiAction::FocusSidebar);
     a.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).expect("picker asks for catalog");
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result: Ok(thegn_proto::control_dto::LaunchCatalogReply { entries: vec![
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"agent:claude".into(), label:"Claude".into(), kind:"agent".into(), description:"Interactive coding agent".into(), launchable:true },
-        thegn_proto::control_dto::LaunchCatalogEntry { id:"shell".into(), label:"Shell".into(), kind:"shell".into(), description:"Interactive command line".into(), launchable:true },
-    ]}) }));
-    for c in "claude".chars() { feed(&mut a, &letter(c)); }
-    assert_eq!(match a.surfaces.overlay.as_ref() { Some(Overlay::Launch(s)) => s.filtered().len(), _ => 0 }, 1);
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .expect("picker asks for catalog");
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "agent:claude".into(),
+                    label: "Claude".into(),
+                    kind: "agent".into(),
+                    description: "Interactive coding agent".into(),
+                    launchable: true,
+                },
+                thegn_proto::control_dto::LaunchCatalogEntry {
+                    id: "shell".into(),
+                    label: "Shell".into(),
+                    kind: "shell".into(),
+                    description: "Interactive command line".into(),
+                    launchable: true,
+                },
+            ],
+        }),
+    }));
+    for c in "claude".chars() {
+        feed(&mut a, &letter(c));
+    }
+    assert_eq!(
+        match a.surfaces.overlay.as_ref() {
+            Some(Overlay::Launch(s)) => s.filtered().len(),
+            _ => 0,
+        },
+        1
+    );
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let (open_generation, body) = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchOpen { body, generation } => Some((*generation, body.clone())), _ => None }).expect("Enter opens the filtered catalog id");
+    let (open_generation, body) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchOpen { body, generation } => Some((*generation, body.clone())),
+            _ => None,
+        })
+        .expect("Enter opens the filtered catalog id");
     assert_eq!(body.id, "agent:claude");
     assert!(body.worktree.starts_with('/'));
-    let session = |id: &str| thegn_proto::control_dto::SessionInfo { id:id.into(), worktree:Some(body.worktree.clone()), program:"claude".into(), rows:24, cols:80, ..Default::default() };
+    let session = |id: &str| thegn_proto::control_dto::SessionInfo {
+        id: id.into(),
+        worktree: Some(body.worktree.clone()),
+        program: "claude".into(),
+        rows: 24,
+        cols: 80,
+        ..Default::default()
+    };
     let launched = vec![session("demo-launched"), session("demo-launched-2")];
     let mut roster = demo::sessions();
     roster.extend(launched.iter().map(crate::live::session_from_wire));
     a.update(UiEvent::Net(NetEvent::sessions(roster)));
-    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation:open_generation, result:Ok(thegn_proto::control_dto::LaunchOpenReply { sessions:launched.clone(), split:false }) }));
-    assert!(a.surfaces.overlay.is_none(), "successful launch closes the picker");
-    assert_eq!(a.tabs.len(), 2, "a tab reply creates one tab per returned session");
-    let mut attached: Vec<_> = nets(&fx).iter().filter_map(|cmd| match cmd { NetCmd::Attach { pane, session, interactive, .. } => Some((*pane, session.clone(), *interactive)), _ => None }).collect();
+    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation: open_generation,
+        result: Ok(thegn_proto::control_dto::LaunchOpenReply {
+            sessions: launched.clone(),
+            split: false,
+        }),
+    }));
+    assert!(
+        a.surfaces.overlay.is_none(),
+        "successful launch closes the picker"
+    );
+    assert_eq!(
+        a.tabs.len(),
+        2,
+        "a tab reply creates one tab per returned session"
+    );
+    let mut attached: Vec<_> = nets(&fx)
+        .iter()
+        .filter_map(|cmd| match cmd {
+            NetCmd::Attach {
+                pane,
+                session,
+                interactive,
+                ..
+            } => Some((*pane, session.clone(), *interactive)),
+            _ => None,
+        })
+        .collect();
     attached.sort_by(|a, b| a.1.cmp(&b.1));
-    assert_eq!(attached.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["demo-launched", "demo-launched-2"]);
-    assert!(attached.iter().all(|a| a.2), "new reply sessions attach interactively");
+    assert_eq!(
+        attached.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(),
+        ["demo-launched", "demo-launched-2"]
+    );
+    assert!(
+        attached.iter().all(|a| a.2),
+        "new reply sessions attach interactively"
+    );
     for (pane, session, _) in attached {
-        assert_eq!(a.session_model().pane(pane).and_then(|(_, tab)| tab.panes.get(&pane)).and_then(|slot| slot.session.as_deref()), Some(session.as_str()), "reply id belongs to its own pane");
+        assert_eq!(
+            a.session_model()
+                .pane(pane)
+                .and_then(|(_, tab)| tab.panes.get(&pane))
+                .and_then(|slot| slot.session.as_deref()),
+            Some(session.as_str()),
+            "reply id belongs to its own pane"
+        );
         let info = launched.iter().find(|info| info.id == session).unwrap();
-        assert_eq!(a.panes[&pane].label, crate::model::session_label(&crate::live::session_from_wire(info)));
+        assert_eq!(
+            a.panes[&pane].label,
+            crate::model::session_label(&crate::live::session_from_wire(info))
+        );
     }
 }
 
@@ -2087,20 +2213,68 @@ fn launch_reply_for_an_observed_id_does_not_make_its_pane_interactive() {
     act(&mut a, UiAction::FocusSidebar);
     a.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).unwrap();
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result: Ok(thegn_proto::control_dto::LaunchCatalogReply { entries: vec![thegn_proto::control_dto::LaunchCatalogEntry { id:"tool:lazygit".into(), label:"Lazygit".into(), kind:"tool".into(), description:"Git terminal interface".into(), launchable:true }] }) }));
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![thegn_proto::control_dto::LaunchCatalogEntry {
+                id: "tool:lazygit".into(),
+                label: "Lazygit".into(),
+                kind: "tool".into(),
+                description: "Git terminal interface".into(),
+                launchable: true,
+            }],
+        }),
+    }));
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchOpen { generation, .. } => Some(*generation), _ => None }).unwrap();
-    let observed = demo::sessions().into_iter().find(|s| s.id == existing).unwrap();
-    let observed = thegn_proto::control_dto::SessionInfo { id: observed.id, worktree: observed.worktree, program: observed.program, cwd: observed.cwd, rows: observed.rows, cols: observed.cols, ..Default::default() };
-    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation, result: Ok(thegn_proto::control_dto::LaunchOpenReply { sessions: vec![observed], split: false }) }));
-    assert!(!a.panes[&pane_before].interactive, "launch must not change an observed pane's mode");
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchOpen { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    let observed = demo::sessions()
+        .into_iter()
+        .find(|s| s.id == existing)
+        .unwrap();
+    let observed = thegn_proto::control_dto::SessionInfo {
+        id: observed.id,
+        worktree: observed.worktree,
+        program: observed.program,
+        cwd: observed.cwd,
+        rows: observed.rows,
+        cols: observed.cols,
+        ..Default::default()
+    };
+    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchOpenReply {
+            sessions: vec![observed],
+            split: false,
+        }),
+    }));
     assert!(
-        !nets(&fx).iter().any(|cmd| matches!(cmd, NetCmd::Attach { session, .. } if session == existing)),
+        !a.panes[&pane_before].interactive,
+        "launch must not change an observed pane's mode"
+    );
+    assert!(
+        !nets(&fx)
+            .iter()
+            .any(|cmd| matches!(cmd, NetCmd::Attach { session, .. } if session == existing)),
         "an id a pane already shows is never attached again (the model refuses it), let alone interactively: {fx:?}"
     );
     assert_eq!(a.tabs.len(), 1, "no second tab for the same session");
-    assert_eq!(a.tabs[a.active].focus, pane_before, "the pane that already shows it is brought forward");
+    assert_eq!(
+        a.tabs[a.active].focus, pane_before,
+        "the pane that already shows it is brought forward"
+    );
     assert!(!a.panes[&pane_before].interactive);
 }
 
@@ -2117,25 +2291,93 @@ fn launching_lazygit_beside_an_observed_btop_makes_a_new_lazygit_tab_and_leaves_
     act(&mut a, UiAction::FocusSidebar);
     a.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).unwrap();
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result: Ok(thegn_proto::control_dto::LaunchCatalogReply { entries: vec![thegn_proto::control_dto::LaunchCatalogEntry { id:"tool:lazygit".into(), label:"Lazygit".into(), kind:"tool".into(), description:"Git terminal interface".into(), launchable:true }] }) }));
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![thegn_proto::control_dto::LaunchCatalogEntry {
+                id: "tool:lazygit".into(),
+                label: "Lazygit".into(),
+                kind: "tool".into(),
+                description: "Git terminal interface".into(),
+                launchable: true,
+            }],
+        }),
+    }));
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let (generation, requested) = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchOpen { generation, body } => Some((*generation, body.id.clone())), _ => None }).expect("Enter asks the daemon to launch the entry");
+    let (generation, requested) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchOpen { generation, body } => Some((*generation, body.id.clone())),
+            _ => None,
+        })
+        .expect("Enter asks the daemon to launch the entry");
     assert_eq!(requested, "tool:lazygit");
     // The daemon's reply names a session the roster has not listed yet.
-    let launched = thegn_proto::control_dto::SessionInfo { id: "launch-lazygit-0001".into(), worktree: a.panel_worktree(), program: "lazygit".into(), rows: 40, cols: 100, ..Default::default() };
-    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation, result: Ok(thegn_proto::control_dto::LaunchOpenReply { sessions: vec![launched.clone()], split: false }) }));
+    let launched = thegn_proto::control_dto::SessionInfo {
+        id: "launch-lazygit-0001".into(),
+        worktree: a.panel_worktree(),
+        program: "lazygit".into(),
+        rows: 40,
+        cols: 100,
+        ..Default::default()
+    };
+    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchOpenReply {
+            sessions: vec![launched.clone()],
+            split: false,
+        }),
+    }));
     assert_eq!(a.tabs.len(), 2, "its own tab");
     let new_pane = a.tabs[a.active].focus;
     assert_ne!(new_pane, btop_pane);
-    assert_eq!(a.panes[&new_pane].session.as_deref(), Some("launch-lazygit-0001"));
-    assert!(a.panes[&new_pane].interactive, "the session the user launched is theirs to type into");
-    assert_eq!(a.panes[&new_pane].label, crate::model::session_label(&crate::live::session_from_wire(&launched)), "labelled for what was launched");
-    assert!(a.panes[&new_pane].label.starts_with("lazygit"), "{:?}", a.panes[&new_pane].label);
-    assert_eq!(a.panes[&btop_pane].session.as_deref(), Some(btop), "btop keeps its own session");
+    assert_eq!(
+        a.panes[&new_pane].session.as_deref(),
+        Some("launch-lazygit-0001")
+    );
+    assert!(
+        a.panes[&new_pane].interactive,
+        "the session the user launched is theirs to type into"
+    );
+    assert_eq!(
+        a.panes[&new_pane].label,
+        crate::model::session_label(&crate::live::session_from_wire(&launched)),
+        "labelled for what was launched"
+    );
+    assert!(
+        a.panes[&new_pane].label.starts_with("lazygit"),
+        "{:?}",
+        a.panes[&new_pane].label
+    );
+    assert_eq!(
+        a.panes[&btop_pane].session.as_deref(),
+        Some(btop),
+        "btop keeps its own session"
+    );
     assert!(!a.panes[&btop_pane].interactive, "and stays an observer");
-    let attaches: Vec<(String, bool)> = nets(&fx).iter().filter_map(|c| match c { NetCmd::Attach { session, interactive, .. } => Some((session.clone(), *interactive)), _ => None }).collect();
-    assert_eq!(attaches, [("launch-lazygit-0001".to_string(), true)], "exactly one attach, of the new id");
+    let attaches: Vec<(String, bool)> = nets(&fx)
+        .iter()
+        .filter_map(|c| match c {
+            NetCmd::Attach {
+                session,
+                interactive,
+                ..
+            } => Some((session.clone(), *interactive)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attaches,
+        [("launch-lazygit-0001".to_string(), true)],
+        "exactly one attach, of the new id"
+    );
 }
 
 #[test]
@@ -2144,26 +2386,97 @@ fn launch_split_reply_places_sessions_in_one_split_tab() {
     act(&mut a, UiAction::FocusSidebar);
     a.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).unwrap();
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result:Ok(thegn_proto::control_dto::LaunchCatalogReply { entries:vec![thegn_proto::control_dto::LaunchCatalogEntry { id:"preset:review".into(), label:"Review".into(), kind:"preset".into(), description:"two panes".into(), launchable:true }] }) }));
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![thegn_proto::control_dto::LaunchCatalogEntry {
+                id: "preset:review".into(),
+                label: "Review".into(),
+                kind: "preset".into(),
+                description: "two panes".into(),
+                launchable: true,
+            }],
+        }),
+    }));
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchOpen { generation, .. } => Some(*generation), _ => None }).unwrap();
-    let session = |id: &str| thegn_proto::control_dto::SessionInfo { id:id.into(), worktree:Some("/demo/worktree".into()), program:"demo".into(), ..Default::default() };
-    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation, result:Ok(thegn_proto::control_dto::LaunchOpenReply { sessions:vec![session("split-a"), session("split-b")], split:true }) }));
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchOpen { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    let session = |id: &str| thegn_proto::control_dto::SessionInfo {
+        id: id.into(),
+        worktree: Some("/demo/worktree".into()),
+        program: "demo".into(),
+        ..Default::default()
+    };
+    let fx = a.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchOpenReply {
+            sessions: vec![session("split-a"), session("split-b")],
+            split: true,
+        }),
+    }));
     assert_eq!(a.tabs.len(), 1);
-    assert_eq!(a.tabs[0].tree.pane_ids().len(), 2, "split reply uses one tab with both sessions");
+    assert_eq!(
+        a.tabs[0].tree.pane_ids().len(),
+        2,
+        "split reply uses one tab with both sessions"
+    );
     let panes = a.tabs[0].tree.pane_ids();
-    assert_ne!(panes[0], panes[1], "each returned session gets a unique pane id");
-    let mut pane_sessions: Vec<_> = panes.iter().map(|pane| a.session_model().pane(*pane).and_then(|(_, tab)| tab.panes.get(pane)).and_then(|slot| slot.session.clone()).unwrap()).collect();
+    assert_ne!(
+        panes[0], panes[1],
+        "each returned session gets a unique pane id"
+    );
+    let mut pane_sessions: Vec<_> = panes
+        .iter()
+        .map(|pane| {
+            a.session_model()
+                .pane(*pane)
+                .and_then(|(_, tab)| tab.panes.get(pane))
+                .and_then(|slot| slot.session.clone())
+                .unwrap()
+        })
+        .collect();
     pane_sessions.sort();
     assert_eq!(pane_sessions, ["split-a", "split-b"]);
-    let mut attached: Vec<_> = nets(&fx).iter().filter_map(|cmd| match cmd { NetCmd::Attach { pane, session, .. } => Some((*pane, session.clone())), _ => None }).collect();
+    let mut attached: Vec<_> = nets(&fx)
+        .iter()
+        .filter_map(|cmd| match cmd {
+            NetCmd::Attach { pane, session, .. } => Some((*pane, session.clone())),
+            _ => None,
+        })
+        .collect();
     attached.sort_by(|a, b| a.1.cmp(&b.1));
     assert_eq!(attached.len(), 2);
-    assert_ne!(attached[0].0, attached[1].0, "no pane id reuse in the attach effects");
-    assert_eq!(attached.iter().map(|(_, session)| session.as_str()).collect::<Vec<_>>(), ["split-a", "split-b"]);
+    assert_ne!(
+        attached[0].0, attached[1].0,
+        "no pane id reuse in the attach effects"
+    );
+    assert_eq!(
+        attached
+            .iter()
+            .map(|(_, session)| session.as_str())
+            .collect::<Vec<_>>(),
+        ["split-a", "split-b"]
+    );
     for (pane, session) in attached {
-        assert_eq!(a.session_model().pane(pane).and_then(|(_, tab)| tab.panes.get(&pane)).and_then(|slot| slot.session.as_deref()), Some(session.as_str()));
+        assert_eq!(
+            a.session_model()
+                .pane(pane)
+                .and_then(|(_, tab)| tab.panes.get(&pane))
+                .and_then(|slot| slot.session.as_deref()),
+            Some(session.as_str())
+        );
     }
 }
 
@@ -2173,53 +2486,134 @@ fn launch_refusals_keep_the_picker_open_and_explain_scope_and_topic() {
     act(&mut a, UiAction::FocusSidebar);
     a.update(UiEvent::Net(NetEvent::LaunchFeature(true)));
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).unwrap();
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result:Err(MutationError { code:Some("forbidden_topic".into()), message:"launch denied".into() }) }));
-    assert!(match a.surfaces.overlay.as_ref() { Some(Overlay::Launch(s)) => s.error.as_deref().is_some_and(|e| e.contains("--allow-topic launch")), _ => false });
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Err(MutationError {
+            code: Some("forbidden_topic".into()),
+            message: "launch denied".into(),
+        }),
+    }));
+    assert!(match a.surfaces.overlay.as_ref() {
+        Some(Overlay::Launch(s)) => s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("--allow-topic launch")),
+        _ => false,
+    });
 
     let fx = act(&mut a, UiAction::LaunchMenu);
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchCatalog { generation } => Some(*generation), _ => None }).unwrap();
-    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult { generation, result:Ok(thegn_proto::control_dto::LaunchCatalogReply { entries:vec![thegn_proto::control_dto::LaunchCatalogEntry { id:"tool:nope".into(), label:"Unavailable".into(), kind:"tool".into(), description:"Disabled by daemon".into(), launchable:false }] }) }));
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchCatalog { generation } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    a.update(UiEvent::Net(NetEvent::LaunchCatalogResult {
+        generation,
+        result: Ok(thegn_proto::control_dto::LaunchCatalogReply {
+            entries: vec![thegn_proto::control_dto::LaunchCatalogEntry {
+                id: "tool:nope".into(),
+                label: "Unavailable".into(),
+                kind: "tool".into(),
+                description: "Disabled by daemon".into(),
+                launchable: false,
+            }],
+        }),
+    }));
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    assert!(!nets(&fx).iter().any(|cmd| matches!(cmd, NetCmd::LaunchOpen { .. })), "daemon-disabled entries never issue exec requests");
-    if let Some(Overlay::Launch(s)) = &mut a.surfaces.overlay { s.entries[0].launchable = true; }
+    assert!(
+        !nets(&fx)
+            .iter()
+            .any(|cmd| matches!(cmd, NetCmd::LaunchOpen { .. })),
+        "daemon-disabled entries never issue exec requests"
+    );
+    if let Some(Overlay::Launch(s)) = &mut a.surfaces.overlay {
+        s.entries[0].launchable = true;
+    }
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd { NetCmd::LaunchOpen { generation, .. } => Some(*generation), _ => None }).expect("enabled selection launches");
-    a.update(UiEvent::Net(NetEvent::LaunchOpenResult { generation, result:Err(MutationError { code:Some("no_scope".into()), message:"missing required scope: exec".into() }) }));
-    assert!(match a.surfaces.overlay.as_ref() { Some(Overlay::Launch(s)) => s.error.as_deref().is_some_and(|e| e.contains("exec scope")), _ => false });
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::LaunchOpen { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("enabled selection launches");
+    a.update(UiEvent::Net(NetEvent::LaunchOpenResult {
+        generation,
+        result: Err(MutationError {
+            code: Some("no_scope".into()),
+            message: "missing required scope: exec".into(),
+        }),
+    }));
+    assert!(match a.surfaces.overlay.as_ref() {
+        Some(Overlay::Launch(s)) => s.error.as_deref().is_some_and(|e| e.contains("exec scope")),
+        _ => false,
+    });
 }
 
 #[test]
 fn launch_feature_absence_is_reported_without_a_catalog_request() {
     let mut a = app();
     let fx = act(&mut a, UiAction::LaunchMenu);
-    assert!(!nets(&fx).iter().any(|cmd| matches!(cmd, NetCmd::LaunchCatalog { .. })));
-    assert!(matches!(a.surfaces.overlay.as_ref(), Some(Overlay::Launch(state)) if state.error.as_deref() == Some("not available on this daemon")));
+    assert!(
+        !nets(&fx)
+            .iter()
+            .any(|cmd| matches!(cmd, NetCmd::LaunchCatalog { .. }))
+    );
+    assert!(
+        matches!(a.surfaces.overlay.as_ref(), Some(Overlay::Launch(state)) if state.error.as_deref() == Some("not available on this daemon"))
+    );
 }
 
 #[test]
 fn replacement_requires_preview_then_explicit_apply_confirmation() {
     let mut a = app();
     act(&mut a, UiAction::SearchReplaceOpen);
-    for c in "main".chars() { feed(&mut a, &letter(c)); }
+    for c in "main".chars() {
+        feed(&mut a, &letter(c));
+    }
     feed(&mut a, &chord(Key::Tab, Mods::NONE));
-    for c in "start".chars() { feed(&mut a, &letter(c)); }
+    for c in "start".chars() {
+        feed(&mut a, &letter(c));
+    }
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let generation = nets(&fx).into_iter().find_map(|cmd| match cmd {
-        NetCmd::SearchReplace { body, generation } if body.plan_id.is_none() => Some(*generation),
-        _ => None,
-    }).expect("first Enter requests a preview");
+    let generation = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::SearchReplace { body, generation } if body.plan_id.is_none() => {
+                Some(*generation)
+            }
+            _ => None,
+        })
+        .expect("first Enter requests a preview");
     a.update(UiEvent::Net(NetEvent::SearchReplaceResult {
         generation,
         result: Ok(SearchReplaceReply {
             plan_id: "guarded-plan".into(),
-            replacements: vec![SearchResultRow { path: "src/main.rs".into(), line: 1, column: 1, preview: "main".into(), replacement: Some("start".into()), worktree: "/demo/alpha".into() }],
+            replacements: vec![SearchResultRow {
+                path: "src/main.rs".into(),
+                line: 1,
+                column: 1,
+                preview: "main".into(),
+                replacement: Some("start".into()),
+                worktree: "/demo/alpha".into(),
+            }],
             applied: 0,
             files: Vec::new(),
         }),
     }));
     feed(&mut a, &chord(Key::Enter, Mods::NONE));
-    let Some(Overlay::Search(state)) = a.surfaces.overlay.as_ref() else { panic!("confirmation remains open") };
+    let Some(Overlay::Search(state)) = a.surfaces.overlay.as_ref() else {
+        panic!("confirmation remains open")
+    };
     assert_eq!(state.mode, crate::surfaces::search::Mode::Confirm);
     assert!(!state.confirm_apply, "Cancel is the default");
     feed(&mut a, &chord(Key::Right, Mods::NONE));

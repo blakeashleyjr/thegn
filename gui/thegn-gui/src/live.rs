@@ -69,8 +69,8 @@ mod git;
 mod launch;
 mod notifications;
 mod policy;
-mod session_actions;
 mod search;
+mod session_actions;
 mod sidebar;
 mod views;
 pub(crate) use views::session_from_wire;
@@ -369,7 +369,9 @@ fn stream_notice(pane: Option<PaneId>, code: Option<&str>, message: &str) -> Str
         // say what to do (the surface says so too).
         Some("malformed_view") => format!("{who}{message}"),
         Some("input_dropped") => {
-            format!("{who}reconnected; {message} (typed more than 3 s before the connection returned)")
+            format!(
+                "{who}reconnected; {message} (typed more than 3 s before the connection returned)"
+            )
         }
         Some(c) => format!("{who}refused ({c}): {message}"),
         None => format!("{who}refused: {message}"),
@@ -801,7 +803,9 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                         );
                         ctx.sink
                             .send(NetEvent::Features(DaemonFeatures::from_hello(&h.features)));
-                        ctx.sink.send(NetEvent::LaunchFeature(h.features.iter().any(|f| f == "launch.v1")));
+                        ctx.sink.send(NetEvent::LaunchFeature(
+                            h.features.iter().any(|f| f == "launch.v1"),
+                        ));
                         ctx.sink.send(NetEvent::Hello { server: h.server });
                         // Events in a reconnect gap are lost: the chrome feed
                         // re-lists (poll) or follows its own greeting (stream).
@@ -1240,7 +1244,11 @@ mod tests {
             "{dropped}"
         );
         assert_eq!(
-            stream_notice(None, Some("malformed_view"), "View sidebar could not be read; this view needs a newer app."),
+            stream_notice(
+                None,
+                Some("malformed_view"),
+                "View sidebar could not be read; this view needs a newer app."
+            ),
             "View sidebar could not be read; this view needs a newer app."
         );
     }

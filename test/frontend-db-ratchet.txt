@@ -4,17 +4,27 @@
 # deleting its path here; the coordinator seeds today's baseline with
 # `just ratchet-update` on the gate box. This typed gate supersedes the DB
 # matches inside the broader test/api-bypass-ratchet.txt.
+#
+# TRANSPLANT RESEED (2026-11-26, T13): main-landed host files (automation_*,
+# lead/*, cmd/env_*, cmd/fleet, cmd/inbox, ...) that open or write the state
+# database directly are pinned at their current state; two entries whose code
+# main removed (agent_ssh.rs, panes.rs) were deleted. Existing main code meeting
+# this ratchet for the first time, not debt written by the transplant.
 
 crates/thegn-host/src/actions.rs
 crates/thegn-host/src/agent.rs
 crates/thegn-host/src/agent_configs.rs
 crates/thegn-host/src/agent_run.rs
-crates/thegn-host/src/agent_ssh.rs
 crates/thegn-host/src/agent_teardown.rs
 crates/thegn-host/src/attention_status.rs
+crates/thegn-host/src/automation_arming.rs
+crates/thegn-host/src/automation_budget.rs
 crates/thegn-host/src/automation_events.rs
 crates/thegn-host/src/automation_executor.rs
+crates/thegn-host/src/automation_pipeline.rs
+crates/thegn-host/src/automation_proposal.rs
 crates/thegn-host/src/automation_runtime.rs
+crates/thegn-host/src/automation_schedule.rs
 crates/thegn-host/src/autopilot_driver.rs
 crates/thegn-host/src/autoscale.rs
 crates/thegn-host/src/blast_radius.rs
@@ -35,14 +45,22 @@ crates/thegn-host/src/cmd/dispatch.rs
 crates/thegn-host/src/cmd/dispatch_commit.rs
 crates/thegn-host/src/cmd/dispatch_gate.rs
 crates/thegn-host/src/cmd/doctor.rs
+crates/thegn-host/src/cmd/doctor_lead.rs
 crates/thegn-host/src/cmd/doctor_pins.rs
+crates/thegn-host/src/cmd/doctor_remote.rs
 crates/thegn-host/src/cmd/env.rs
+crates/thegn-host/src/cmd/env_pool.rs
+crates/thegn-host/src/cmd/env_reap.rs
+crates/thegn-host/src/cmd/fleet.rs
 crates/thegn-host/src/cmd/forward.rs
 crates/thegn-host/src/cmd/host.rs
+crates/thegn-host/src/cmd/inbox.rs
+crates/thegn-host/src/cmd/info.rs
 crates/thegn-host/src/cmd/integrate.rs
 crates/thegn-host/src/cmd/issue.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/land.rs
+crates/thegn-host/src/cmd/lead.rs
 crates/thegn-host/src/cmd/list.rs
 crates/thegn-host/src/cmd/map.rs
 crates/thegn-host/src/cmd/mcp.rs
@@ -55,6 +73,7 @@ crates/thegn-host/src/cmd/pr.rs
 crates/thegn-host/src/cmd/pr_queue.rs
 crates/thegn-host/src/cmd/project.rs
 crates/thegn-host/src/cmd/proxy.rs
+crates/thegn-host/src/cmd/repo_forget.rs
 crates/thegn-host/src/cmd/repos.rs
 crates/thegn-host/src/cmd/sandbox.rs
 crates/thegn-host/src/cmd/sandbox_profile.rs
@@ -67,6 +86,7 @@ crates/thegn-host/src/cmd/supervise.rs
 crates/thegn-host/src/cmd/wt.rs
 crates/thegn-host/src/cmd/zone.rs
 crates/thegn-host/src/config_startup.rs
+crates/thegn-host/src/detail/info.rs
 crates/thegn-host/src/diff_watch.rs
 crates/thegn-host/src/env_halt.rs
 crates/thegn-host/src/env_ui.rs
@@ -84,6 +104,7 @@ crates/thegn-host/src/handlers/pr_queue.rs
 crates/thegn-host/src/handlers/provision.rs
 crates/thegn-host/src/handlers/repo_trust.rs
 crates/thegn-host/src/handlers/sidebar_actions.rs
+crates/thegn-host/src/handlers/sidebar_activate.rs
 crates/thegn-host/src/handlers/sidebar_folder.rs
 crates/thegn-host/src/handlers/sidebar_reorder.rs
 crates/thegn-host/src/handlers/startup.rs
@@ -109,12 +130,17 @@ crates/thegn-host/src/integrate.rs
 crates/thegn-host/src/integrate_persistence.rs
 crates/thegn-host/src/iroh_home.rs
 crates/thegn-host/src/launch_notice.rs
+crates/thegn-host/src/lead/launch.rs
+crates/thegn-host/src/lead/mcp.rs
+crates/thegn-host/src/lead/status.rs
+crates/thegn-host/src/lead/wake.rs
 crates/thegn-host/src/lifecycle.rs
 crates/thegn-host/src/loading/track.rs
 crates/thegn-host/src/main.rs
 crates/thegn-host/src/measure/disk.rs
 crates/thegn-host/src/measure/loc.rs
 crates/thegn-host/src/measure/mod.rs
+crates/thegn-host/src/mem_watch.rs
 crates/thegn-host/src/merge_driver.rs
 crates/thegn-host/src/merge_driver_claim.rs
 crates/thegn-host/src/merge_lifecycle.rs
@@ -122,12 +148,12 @@ crates/thegn-host/src/merge_notify.rs
 crates/thegn-host/src/merge_ops.rs
 crates/thegn-host/src/merge_sweep.rs
 crates/thegn-host/src/mise_provider.rs
+crates/thegn-host/src/model_credential_prompt.rs
 crates/thegn-host/src/model_proxy_daemon.rs
 crates/thegn-host/src/monitor.rs
 crates/thegn-host/src/notify.rs
 crates/thegn-host/src/palette.rs
 crates/thegn-host/src/panel/sections/merge_queue.rs
-crates/thegn-host/src/panes.rs
 crates/thegn-host/src/parity.rs
 crates/thegn-host/src/perf_workloads.rs
 crates/thegn-host/src/pipeline_board/action.rs
@@ -136,12 +162,14 @@ crates/thegn-host/src/placement_flow.rs
 crates/thegn-host/src/platform/perf_workloads_hydration.rs
 crates/thegn-host/src/pr_agent_lease.rs
 crates/thegn-host/src/pr_driver.rs
+crates/thegn-host/src/producer_yield.rs
 crates/thegn-host/src/provider_factory.rs
 crates/thegn-host/src/provider_git.rs
 crates/thegn-host/src/provision_gate.rs
 crates/thegn-host/src/pty_drain.rs
 crates/thegn-host/src/reaper_policy.rs
 crates/thegn-host/src/remote_enqueue_auth.rs
+crates/thegn-host/src/remote_health_sampler.rs
 crates/thegn-host/src/remote_poll.rs
 crates/thegn-host/src/repo_index.rs
 crates/thegn-host/src/review_handoff_headless.rs
@@ -155,8 +183,11 @@ crates/thegn-host/src/search_everywhere.rs
 crates/thegn-host/src/session.rs
 crates/thegn-host/src/share.rs
 crates/thegn-host/src/skill_seed.rs
+crates/thegn-host/src/sprites_reaper.rs
 crates/thegn-host/src/ssh_seed.rs
 crates/thegn-host/src/subsystem.rs
+crates/thegn-host/src/vercel_bridge.rs
+crates/thegn-host/src/vercel_reaper.rs
 crates/thegn-host/src/vps_reaper.rs
 crates/thegn-host/src/warmcache.rs
 crates/thegn-host/src/wizard.rs

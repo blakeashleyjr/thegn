@@ -285,11 +285,9 @@ impl Toasts {
             .filter(|t| Some(t.id) != hover)
             .map(|t| t.expires)
             .min();
-        let frame = self.now.and_then(|now| {
-            self.enter
-                .end(now)
-                .map(|end| (now + FRAME).min(end))
-        });
+        let frame = self
+            .now
+            .and_then(|now| self.enter.end(now).map(|end| (now + FRAME).min(end)));
         match (expiry, frame) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

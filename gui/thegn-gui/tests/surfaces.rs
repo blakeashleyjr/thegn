@@ -128,7 +128,11 @@ fn synchronized_typing_excludes_an_interactive_pin_hidden_with_the_strip() {
     open(&mut r, UiAction::OpenPalette);
     type_text(&mut r, "Focus panes");
     press(&mut r, Key::Enter);
-    assert_ne!(r.app.tab().unwrap().focus, hidden_pin, "palette focus cannot select the hidden pin");
+    assert_ne!(
+        r.app.tab().unwrap().focus,
+        hidden_pin,
+        "palette focus cannot select the hidden pin"
+    );
     let sent = routed(&r.update(UiEvent::Ime("status --short".into())));
     assert!(
         !sent.contains(&hidden_pin),
@@ -141,7 +145,11 @@ fn synchronized_typing_excludes_an_interactive_pin_hidden_with_the_strip() {
     r.attach_demo("logs-55e0", 5);
     r.settle(20);
     click(&mut r, Hit::Tab(0));
-    assert_ne!(r.app.tab().unwrap().focus, hidden_pin, "clicking back to a tab cannot focus its hidden pin");
+    assert_ne!(
+        r.app.tab().unwrap().focus,
+        hidden_pin,
+        "clicking back to a tab cannot focus its hidden pin"
+    );
 }
 
 #[test]

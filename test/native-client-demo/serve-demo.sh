@@ -25,16 +25,16 @@ api="http://127.0.0.1:$api_port"
 origin="http://127.0.0.1:$static_port"
 
 [ -x "$thegn" ] || {
-	echo "serve-demo: no thegn binary at $thegn (cargo build -p thegn-host, or set DEMO_THEGN_BIN)" >&2
-	exit 1
+  echo "serve-demo: no thegn binary at $thegn (cargo build -p thegn-host, or set DEMO_THEGN_BIN)" >&2
+  exit 1
 }
 command -v python3 >/dev/null || {
-	echo "serve-demo: python3 is required for the static server" >&2
-	exit 1
+  echo "serve-demo: python3 is required for the static server" >&2
+  exit 1
 }
 command -v curl >/dev/null || {
-	echo "serve-demo: curl is required for the readiness probe" >&2
-	exit 1
+  echo "serve-demo: curl is required for the readiness probe" >&2
+  exit 1
 }
 
 # Never inherit a surrounding thegn's identity: this shell may itself be a
@@ -85,34 +85,34 @@ static_pid=""
 # pids and state for stop-demo.sh (written as soon as each exists).
 printf '%s\n' "$root" >"$pointer"
 printf 'THEGN=%s\nXDG_STATE_HOME=%s\nXDG_RUNTIME_DIR=%s\nXDG_CONFIG_HOME=%s\nXDG_DATA_HOME=%s\nXDG_CACHE_HOME=%s\n' \
-	"$thegn" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" >"$root/stop.env"
+  "$thegn" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" >"$root/stop.env"
 record_pid() { printf '%s %s\n' "$1" "$2" >>"$root/pids"; }
 cleanup() {
-	trap - EXIT INT TERM
-	echo
-	echo "serve-demo: stopping…"
-	if [ -n "$static_pid" ] && kill -0 "$static_pid" 2>/dev/null; then
-		kill "$static_pid" 2>/dev/null || true
-		wait "$static_pid" 2>/dev/null || true
-	fi
-	if [ -n "$serve_pid" ] && kill -0 "$serve_pid" 2>/dev/null; then
-		# Graceful first: the daemon ends its sessions and removes its socket.
-		"$thegn" daemon stop >/dev/null 2>&1 || true
-		for _ in $(seq 1 50); do
-			kill -0 "$serve_pid" 2>/dev/null || break
-			sleep 0.1
-		done
-		if kill -0 "$serve_pid" 2>/dev/null; then
-			kill "$serve_pid" 2>/dev/null || true
-		fi
-		wait "$serve_pid" 2>/dev/null || true
-	fi
-	if [ "${KEEP_DEMO_STATE:-0}" = 1 ]; then
-		echo "serve-demo: state kept at $root"
-	else
-		rm -rf "$root"
-		rm -f "$pointer"
-	fi
+  trap - EXIT INT TERM
+  echo
+  echo "serve-demo: stopping…"
+  if [ -n "$static_pid" ] && kill -0 "$static_pid" 2>/dev/null; then
+    kill "$static_pid" 2>/dev/null || true
+    wait "$static_pid" 2>/dev/null || true
+  fi
+  if [ -n "$serve_pid" ] && kill -0 "$serve_pid" 2>/dev/null; then
+    # Graceful first: the daemon ends its sessions and removes its socket.
+    "$thegn" daemon stop >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+      kill -0 "$serve_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$serve_pid" 2>/dev/null; then
+      kill "$serve_pid" 2>/dev/null || true
+    fi
+    wait "$serve_pid" 2>/dev/null || true
+  fi
+  if [ "${KEEP_DEMO_STATE:-0}" = 1 ]; then
+    echo "serve-demo: state kept at $root"
+  else
+    rm -rf "$root"
+    rm -f "$pointer"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -123,17 +123,17 @@ record_pid serve "$serve_pid"
 
 ready=0
 for _ in $(seq 1 100); do
-	if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
-	if curl -fsS "$api/health" >/dev/null 2>&1; then
-		ready=1
-		break
-	fi
-	sleep 0.2
+  if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
+  if curl -fsS "$api/health" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.2
 done
 if [ "$ready" != 1 ]; then
-	echo "serve-demo: thegn serve did not come up on $api; its log:" >&2
-	cat "$root/serve.log" >&2
-	exit 1
+  echo "serve-demo: thegn serve did not come up on $api; its log:" >&2
+  cat "$root/serve.log" >&2
+  exit 1
 fi
 
 # A real repository with two feature worktrees, so the sidebar's worktree tree
@@ -150,40 +150,40 @@ demo_git -C "$repo" add -A
 demo_git -C "$repo" commit -q -m "initial commit"
 worktrees=()
 for name in search-bar dark-mode; do
-	if wt="$("$thegn" wt new --repo "$repo" "$name" 2>>"$root/wt.log" | tail -n 1)" && [ -d "$wt" ]; then
-		worktrees+=("$wt")
-	else
-		echo "serve-demo: could not create worktree '$name' (see $root/wt.log); continuing without it" >&2
-	fi
+  if wt="$("$thegn" wt new --repo "$repo" "$name" 2>>"$root/wt.log" | tail -n 1)" && [ -d "$wt" ]; then
+    worktrees+=("$wt")
+  else
+    echo "serve-demo: could not create worktree '$name' (see $root/wt.log); continuing without it" >&2
+  fi
 done
 # Uncommitted work in the first worktree, so the panel has changes to list.
 if [ "${#worktrees[@]}" -gt 0 ]; then
-	printf '\npub fn search(q: &str) -> Vec<String> {\n    vec![q.to_owned()]\n}\n' >>"${worktrees[0]}/src/main.rs"
-	printf 'notes for the search bar\n' >"${worktrees[0]}/NOTES.md"
+  printf '\npub fn search(q: &str) -> Vec<String> {\n    vec![q.to_owned()]\n}\n' >>"${worktrees[0]}/src/main.rs"
+  printf 'notes for the search bar\n' >"${worktrees[0]}/NOTES.md"
 fi
 
 # open_in <dir> <worktree-or-empty> <argv…>
 open_in() {
-	local dir="$1" wt="$2" params
-	shift 2
-	params="$(python3 -c 'import json,sys
+  local dir="$1" wt="$2" params
+  shift 2
+  params="$(python3 -c 'import json,sys
 d={"argv": sys.argv[3:], "cwd": sys.argv[1], "rows": 24, "cols": 80}
 if sys.argv[2]: d["worktree"]=sys.argv[2]
 print(json.dumps(d))' "$dir" "$wt" "$@")"
-	"$thegn" api call sessions.open --params "$params" >/dev/null
+  "$thegn" api call sessions.open --params "$params" >/dev/null
 }
 for wt in "${worktrees[@]}"; do
-	open_in "$wt" "$wt" "${SHELL:-/bin/sh}" -i
+  open_in "$wt" "$wt" "${SHELL:-/bin/sh}" -i
 done
 if [ "${#worktrees[@]}" -gt 1 ]; then
-	# shellcheck disable=SC2016 # the loop body is for the session's shell, not this one
-	open_in "${worktrees[1]}" "${worktrees[1]}" /bin/sh -c 'while :; do git status --short --branch; printf "\033[2m%s\033[0m\n" "$(date +%T)"; sleep 5; done'
+  # shellcheck disable=SC2016 # the loop body is for the session's shell, not this one
+  open_in "${worktrees[1]}" "${worktrees[1]}" /bin/sh -c 'while :; do git status --short --branch; printf "\033[2m%s\033[0m\n" "$(date +%T)"; sleep 5; done'
 fi
 
 open_session() {
-	local params
-	params="$(python3 -c 'import json,sys; print(json.dumps({"argv": sys.argv[2:], "cwd": sys.argv[1], "rows": 24, "cols": 80}))' "$root/work" "$@")"
-	"$thegn" api call sessions.open --params "$params" >/dev/null
+  local params
+  params="$(python3 -c 'import json,sys; print(json.dumps({"argv": sys.argv[2:], "cwd": sys.argv[1], "rows": 24, "cols": 80}))' "$root/work" "$@")"
+  "$thegn" api call sessions.open --params "$params" >/dev/null
 }
 open_session "${SHELL:-/bin/sh}" -i
 # shellcheck disable=SC2016 # the loop body is for the session's shell, not this one
@@ -195,16 +195,16 @@ open_session /bin/sh -c 'while :; do printf "\033[H\033[2J\033[7m clock \033[0m 
 pair_out="$("$thegn" pair new --scope read,write --label "$label" --ttl-mins 10)"
 code="$(printf '%s\n' "$pair_out" | sed -n 's/.*#t=\(tgp1_[0-9a-f_]*\).*/\1/p' | head -n 1)"
 [ -n "$code" ] || {
-	echo "serve-demo: could not read a pairing code from 'thegn pair new':" >&2
-	printf '%s\n' "$pair_out" >&2
-	exit 1
+  echo "serve-demo: could not read a pairing code from 'thegn pair new':" >&2
+  printf '%s\n' "$pair_out" >&2
+  exit 1
 }
 
 if [ ! -d "$static_dir" ]; then
-	echo "serve-demo: $static_dir does not exist; serving a placeholder page." >&2
-	static_dir="$root/placeholder"
-	mkdir -p "$static_dir"
-	printf '<!doctype html><meta charset="utf-8"><title>thegn web demo</title><p>No web client build here yet (expected %s).</p>\n' "${1:-gui/web/dist}" >"$static_dir/index.html"
+  echo "serve-demo: $static_dir does not exist; serving a placeholder page." >&2
+  static_dir="$root/placeholder"
+  mkdir -p "$static_dir"
+  printf '<!doctype html><meta charset="utf-8"><title>thegn web demo</title><p>No web client build here yet (expected %s).</p>\n' "${1:-gui/web/dist}" >"$static_dir/index.html"
 fi
 python3 -m http.server "$static_port" --bind 127.0.0.1 --directory "$static_dir" >"$root/static.log" 2>&1 &
 static_pid=$!

@@ -13,9 +13,18 @@ perf_sandbox_off_default
 mkdir -p "$PERF_TMP/artifacts/THE-2499" "$XDG_CONFIG_HOME/thegn"
 artifact="$PERF_TMP/artifacts/THE-2499"
 THEGN_BIN="${requested_thegn_bin:-$(command -v thegn || true)}"
-[[ -x "$THEGN_BIN" ]] || { echo 'set THEGN_BIN to the already-built thegn binary' >&2; exit 2; }
-command -v strace >/dev/null || { echo 'strace is required in the Linux guest' >&2; exit 2; }
-command -v timeout >/dev/null || { echo 'timeout is required' >&2; exit 2; }
+[[ -x $THEGN_BIN ]] || {
+  echo 'set THEGN_BIN to the already-built thegn binary' >&2
+  exit 2
+}
+command -v strace >/dev/null || {
+  echo 'strace is required in the Linux guest' >&2
+  exit 2
+}
+command -v timeout >/dev/null || {
+  echo 'timeout is required' >&2
+  exit 2
+}
 artifact_tmp="$PERF_TMP/artifacts/THE-2499"
 artifact_out="${THE2499_ARTIFACT_DIR:-$PWD/artifacts/THE-2499}"
 mkdir -p "$artifact_out"
@@ -38,29 +47,31 @@ cleanup() {
   set +e
   if ((exit_status != 0)); then
     proof_status='FAIL'
-    [[ -n "$failure_reason" ]] || failure_reason="command exited with status $exit_status at $stage"
+    [[ -n $failure_reason ]] || failure_reason="command exited with status $exit_status at $stage"
   fi
-  [[ -n "$sidebar_pid" ]] && kill "$sidebar_pid" 2>/dev/null
-  [[ -n "$panel_pid" ]] && kill "$panel_pid" 2>/dev/null
-  [[ -n "$sidebar_pid" ]] && wait "$sidebar_pid" 2>/dev/null
-  [[ -n "$panel_pid" ]] && wait "$panel_pid" 2>/dev/null
-  if [[ -n "$daemon_pid" ]] && kill -0 "$daemon_pid" 2>/dev/null; then
+  [[ -n $sidebar_pid ]] && kill "$sidebar_pid" 2>/dev/null
+  [[ -n $panel_pid ]] && kill "$panel_pid" 2>/dev/null
+  [[ -n $sidebar_pid ]] && wait "$sidebar_pid" 2>/dev/null
+  [[ -n $panel_pid ]] && wait "$panel_pid" 2>/dev/null
+  if [[ -n $daemon_pid ]] && kill -0 "$daemon_pid" 2>/dev/null; then
     "$THEGN_BIN" daemon stop >/dev/null 2>&1 || kill "$daemon_pid" 2>/dev/null
   fi
-  if [[ -n "$trace_pid" ]]; then
+  if [[ -n $trace_pid ]]; then
     kill -INT "$trace_pid" 2>/dev/null
     wait "$trace_pid" 2>/dev/null
   fi
-  if [[ -d "$artifact_tmp" ]]; then
+  if [[ -d $artifact_tmp ]]; then
     {
       printf 'verdict=%s\nstage=%s\n' "$proof_status" "$stage"
-      [[ -z "$failure_reason" ]] || printf 'failure_reason=%s\n' "$failure_reason"
+      [[ -z $failure_reason ]] || printf 'failure_reason=%s\n' "$failure_reason"
       if [[ -s "$artifact/strace.stderr" ]]; then
-        printf 'strace_stderr='; tr '\n' ' ' <"$artifact/strace.stderr"; printf '\n'
+        printf 'strace_stderr='
+        tr '\n' ' ' <"$artifact/strace.stderr"
+        printf '\n'
       fi
     } >"$artifact/result.txt"
   fi
-  if [[ -d "$artifact_tmp" ]]; then
+  if [[ -d $artifact_tmp ]]; then
     cp -a "$artifact_tmp/." "$artifact_out/"
   fi
   perf_cleanup
@@ -90,20 +101,23 @@ milestone 'strace_launched'
 daemon_pid=''
 for _ in $(seq 1 100); do
   for proc_exe in /proc/[0-9]*/exe; do
-    [[ -e "$proc_exe" ]] || continue
+    [[ -e $proc_exe ]] || continue
     candidate="${proc_exe#/proc/}"
     candidate="${candidate%/exe}"
     [[ "$(readlink -f "$proc_exe" 2>/dev/null || true)" == "$(readlink -f "$THEGN_BIN")" ]] || continue
     candidate_args="$(tr '\0' ' ' <"/proc/$candidate/cmdline" 2>/dev/null || true)"
-    [[ "$candidate_args" == *' daemon'* ]] || continue
+    [[ $candidate_args == *' daemon'* ]] || continue
     candidate_parent="$(awk '/^PPid:/ {print $2}' "/proc/$candidate/status" 2>/dev/null || true)"
-    if [[ "$candidate_parent" == "$trace_pid" ]]; then daemon_pid="$candidate"; break; fi
+    if [[ $candidate_parent == "$trace_pid" ]]; then
+      daemon_pid="$candidate"
+      break
+    fi
   done
-  [[ -n "$daemon_pid" ]] && break
+  [[ -n $daemon_pid ]] && break
   kill -0 "$trace_pid" 2>/dev/null || break
   sleep .1
 done
-[[ -n "$daemon_pid" ]] || fail "could not identify daemon child of strace pid $trace_pid; see daemon.log and strace.stderr"
+[[ -n $daemon_pid ]] || fail "could not identify daemon child of strace pid $trace_pid; see daemon.log and strace.stderr"
 daemon_start="$(awk '{print $22}' "/proc/$daemon_pid/stat")"
 trace_start="$(awk '{print $22}' "/proc/$trace_pid/stat")"
 milestone 'daemon_process_identified'
@@ -114,10 +128,10 @@ printf 'thegn_executable=%s\ndaemon_cmdline=%s\n' \
   "$(tr '\0' ' ' <"/proc/$daemon_pid/cmdline")" >>"$artifact/identity.txt"
 for _ in $(seq 1 100); do
   socket="$(find "$XDG_RUNTIME_DIR" -type s -name daemon.sock -print -quit 2>/dev/null || true)"
-  [[ -n "$socket" ]] && break
+  [[ -n $socket ]] && break
   sleep .1
 done
-[[ -S "${socket:-}" ]] || fail "isolated daemon did not create its socket; see daemon.log and strace.stderr"
+[[ -S ${socket:-} ]] || fail "isolated daemon did not create its socket; see daemon.log and strace.stderr"
 milestone 'daemon_socket_ready'
 export THEGN_CONTROL_SOCKET="$socket"
 printf 'socket=%s\n' "$socket" >>"$artifact/identity.txt"
@@ -136,8 +150,9 @@ linked="$($THEGN_BIN wt new --repo "$repo" --exact-branch pane-checkout)"
 # worktree. `session open` and `session send` are the existing RPC clients.
 session_main="$("$THEGN_BIN" session open --agent shell --worktree "$repo")"
 session_linked="$("$THEGN_BIN" session open --agent shell --worktree "$linked")"
-[[ "$session_main" =~ ^[0-9a-f]{16}$ && "$session_linked" =~ ^[0-9a-f]{16}$ ]] || {
-  echo "unexpected session IDs: $session_main / $session_linked" >&2; exit 1;
+[[ $session_main =~ ^[0-9a-f]{16}$ && $session_linked =~ ^[0-9a-f]{16}$ ]] || {
+  echo "unexpected session IDs: $session_main / $session_linked" >&2
+  exit 1
 }
 printf 'repo=%s\nlinked=%s\nsession_main=%s\nsession_linked=%s\n' \
   "$repo" "$linked" "$session_main" "$session_linked" >>"$artifact/identity.txt"
@@ -151,8 +166,8 @@ sidebar_pid=$!
 panel_pid=$!
 printf 'sidebar_subscriber_pid=%s\npanel_subscriber_pid=%s\n' "$sidebar_pid" "$panel_pid" >>"$artifact/identity.txt"
 for _ in $(seq 1 100); do
-  if grep -q 'view_snapshot' "$artifact/sidebar.ndjson" 2>/dev/null \
-      && grep -q 'view_snapshot' "$artifact/panel.ndjson" 2>/dev/null; then break; fi
+  if grep -q 'view_snapshot' "$artifact/sidebar.ndjson" 2>/dev/null &&
+    grep -q 'view_snapshot' "$artifact/panel.ndjson" 2>/dev/null; then break; fi
   sleep .1
 done
 grep -q 'view_snapshot' "$artifact/sidebar.ndjson" || fail 'sidebar subscriber did not receive its initial view snapshot'
@@ -163,7 +178,7 @@ thread_ids() {
   local task comm
   for task in "/proc/$daemon_pid"/task/*; do
     comm="$(cat "$task/comm" 2>/dev/null || true)"
-    [[ "$comm" == thegn-gitwatch ]] && basename "$task"
+    [[ $comm == thegn-gitwatch ]] && basename "$task"
   done
 }
 for _ in $(seq 1 100); do
@@ -172,7 +187,8 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 [[ -s "$artifact/watcher-thread-ids-before.txt" ]] || {
-  echo 'could not identify the daemon Git facts watcher thread in /proc' >&2; exit 1;
+  echo 'could not identify the daemon Git facts watcher thread in /proc' >&2
+  exit 1
 }
 milestone 'git_watcher_thread_ready'
 
@@ -252,13 +268,13 @@ linked_branch="$(git -C "$linked" symbolic-ref --short HEAD)"
 linked_head_ref="$(git -C "$linked" symbolic-ref HEAD)"
 linked_head_oid="$(git -C "$linked" rev-parse HEAD)"
 worktree_listing="$(git -C "$repo" worktree list --porcelain)"
-[[ "$main_commit" == pane-commit ]] || fail "main pane did not create the expected commit object (subject=$main_commit)"
-[[ -n "$main_commit_parent" && "$main_file_content" == proof-main ]] || \
+[[ $main_commit == pane-commit ]] || fail "main pane did not create the expected commit object (subject=$main_commit)"
+[[ -n $main_commit_parent && $main_file_content == proof-main ]] ||
   fail 'main pane commit does not contain the expected file and seed parent'
-[[ "$main_branch" == main ]] || fail "main pane commit changed unexpected branch $main_branch"
-[[ "$linked_branch" == pane-checkout-live && "$linked_head_ref" == refs/heads/pane-checkout-live ]] || \
+[[ $main_branch == main ]] || fail "main pane commit changed unexpected branch $main_branch"
+[[ $linked_branch == pane-checkout-live && $linked_head_ref == refs/heads/pane-checkout-live ]] ||
   fail "linked pane checkout did not update its per-worktree branch ref (branch=$linked_branch ref=$linked_head_ref)"
-[[ "$linked_head_oid" == "$main_commit_parent" ]] || \
+[[ $linked_head_oid == "$main_commit_parent" ]] ||
   fail "linked checkout does not point at the seed commit (head=$linked_head_oid parent=$main_commit_parent)"
 grep -Fqx "worktree $linked" <<<"$worktree_listing" || fail 'linked worktree path is absent from Git worktree refs'
 grep -Fqx "branch refs/heads/pane-checkout-live" <<<"$worktree_listing" || fail 'linked branch ref is absent from Git worktree listing'
@@ -317,7 +333,9 @@ PY
 # Drop one route and prove the watcher remains while whole-panel Git interest
 # is live, then drop the last route and wait for the watcher to exit.
 stage='subscriber_disconnect_and_watcher_release'
-kill "$sidebar_pid"; wait "$sidebar_pid" 2>/dev/null || true; sidebar_pid=''
+kill "$sidebar_pid"
+wait "$sidebar_pid" 2>/dev/null || true
+sidebar_pid=''
 milestone 'sidebar_subscriber_process_reaped'
 for _ in $(seq 1 100); do
   thread_ids >"$artifact/watcher-thread-ids-after-sidebar.txt"
@@ -325,7 +343,9 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 [[ -s "$artifact/watcher-thread-ids-after-sidebar.txt" ]] || fail 'watcher stopped while whole-panel subscriber remained'
-kill "$panel_pid"; wait "$panel_pid" 2>/dev/null || true; panel_pid=''
+kill "$panel_pid"
+wait "$panel_pid" 2>/dev/null || true
+panel_pid=''
 milestone 'panel_subscriber_process_reaped'
 for _ in $(seq 1 100); do
   thread_ids >"$artifact/watcher-thread-ids-after-last-subscriber.txt"
@@ -340,9 +360,9 @@ printf 'last_interest_released=true\n' >"$artifact/release-assertion.txt"
 # daemon was traced from launch, avoiding sibling ptrace attach entirely.
 stage='quiet_idle_sample'
 sample_secs="${THE2499_IDLE_SECONDS:-120}"
-[[ "$sample_secs" =~ ^[0-9]+$ ]] && ((sample_secs >= 10 && sample_secs <= 120)) || {
+if ! { [[ $sample_secs =~ ^[0-9]+$ ]] && ((sample_secs >= 10 && sample_secs <= 120)); }; then
   fail 'THE2499_IDLE_SECONDS must be 10..120 (default 120)'
-}
+fi
 idle_start_epoch="$(date -u +%s.%N)"
 date -u +%FT%TZ >"$artifact/idle-start-utc.txt"
 milestone 'quiet_idle_interval_started'

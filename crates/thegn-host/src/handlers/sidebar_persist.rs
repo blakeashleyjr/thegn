@@ -197,7 +197,9 @@ impl SidebarState {
             self.mode = crate::layout::SidebarMode::from_key(mode);
         }
         self.view.more_open.extend(prefs.more_open.iter().cloned());
-        self.view.batch_open.extend(prefs.batch_open.iter().cloned());
+        self.view
+            .batch_open
+            .extend(prefs.batch_open.iter().cloned());
         self.view.other_open.extend(
             prefs
                 .other_open

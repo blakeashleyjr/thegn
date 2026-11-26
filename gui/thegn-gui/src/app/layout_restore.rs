@@ -78,9 +78,7 @@ mod tests {
     use thegn_client::SessionInfo;
 
     fn hello() -> NetEvent {
-        NetEvent::Hello {
-            server: "d".into(),
-        }
+        NetEvent::Hello { server: "d".into() }
     }
 
     fn roster(stale: Option<bool>) -> NetEvent {
@@ -117,7 +115,10 @@ mod tests {
         let mut g = RestoreGate::default();
         g.observe(&hello());
         g.observe(&roster(Some(true)));
-        assert!(!g.ready(), "a retained roster is not the daemon's present one");
+        assert!(
+            !g.ready(),
+            "a retained roster is not the daemon's present one"
+        );
         g.observe(&NetEvent::View {
             topic: Topic::Worktrees,
             epoch: 1,
@@ -142,8 +143,16 @@ mod tests {
     #[test]
     fn vanished_panes_produce_one_notice_with_the_right_count() {
         assert_eq!(dropped_notice(0), None);
-        assert!(dropped_notice(1).unwrap().starts_with("1 saved pane was removed"));
-        assert!(dropped_notice(3).unwrap().starts_with("3 saved panes were removed"));
+        assert!(
+            dropped_notice(1)
+                .unwrap()
+                .starts_with("1 saved pane was removed")
+        );
+        assert!(
+            dropped_notice(3)
+                .unwrap()
+                .starts_with("3 saved panes were removed")
+        );
     }
 
     #[test]

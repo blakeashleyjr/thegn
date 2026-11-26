@@ -62,11 +62,11 @@ Record per-step PASS/FAIL/BLOCKED in `$E/outcomes.md` and capture each checkpoin
    for _ in $(seq 1 50); do
      thegn_smoke api call sessions.snapshot --params "{\"s\":\"$session\"}" >"$E/snapshot-disconnected.json"
      python3 - "$E/snapshot-disconnected.json" "$E/snapshot-disconnected.ansi" <<'PY'
-import base64, json, sys
-doc = json.load(open(sys.argv[1]))
-doc = doc.get("data", doc)
-open(sys.argv[2], "wb").write(base64.b64decode(doc["ansi_b64"]))
-PY
+   import base64, json, sys
+   doc = json.load(open(sys.argv[1]))
+   doc = doc.get("data", doc)
+   open(sys.argv[2], "wb").write(base64.b64decode(doc["ansi_b64"]))
+   PY
      if grep -a -q NATIVE_SMOKE_DISCONNECTED_MARKER "$E/snapshot-disconnected.ansi"; then break; fi
      sleep 0.1
    done
@@ -76,6 +76,7 @@ PY
    ```
 
    Restore the same relay path with `"$THEGN_SMOKE_RELAY" start`; capture `reconnected`. Confirm the GUI shows the same session, the disconnected marker, and accepts one post-reconnect input with a unique reply. Do not stop or restart the daemon.
+
 7. **Accessibility.** In Accessibility Inspector, select the GUI process and inspect window, tabs, pane/splitter, focused pane, status and controls. Check names/roles and focus/label updates after split/focus/close. Perform a short VoiceOver pass with Cmd+F5 and capture Inspector evidence. Inspect terminal text before and after moving focus; the current adapter may expose only the focused pane's log, leaving sibling text absent from the required tree. Record a confirmed product gap if observed. THE-2538 owns the multi-pane accessibility scene projection; report projection gaps there while retaining the desktop observation here.
 
 The capture helper records UTC time, dimensions and SHA-256. It captures the active desktop, so bring the target GUI or Inspector forward and use a clean desktop for evidence.

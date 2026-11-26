@@ -103,11 +103,7 @@ impl App {
                 if id == "mark-all-read" {
                     // A toast only: an inbox entry would be the one unread row
                     // the clear just promised there is not.
-                    self.surfaces.toasts.push(
-                        self.now,
-                        Level::Success,
-                        &text,
-                    );
+                    self.surfaces.toasts.push(self.now, Level::Success, &text);
                     self.input_chrome();
                 } else {
                     self.notify(Level::Success, &text);

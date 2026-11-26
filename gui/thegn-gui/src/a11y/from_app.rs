@@ -537,11 +537,19 @@ impl Tree {
                 } else if !state.available {
                     lines.push("not available on this daemon (calendar.v1)".into());
                 } else if let Some(view) = app.calendar_view(state.year, state.month) {
-                    if app.calendar_stale(state.year, state.month).is_some_and(|(stale, _)| stale == Some(true)) {
-                        lines.push("Calendar data is stale; showing the last saved snapshot".into());
+                    if app
+                        .calendar_stale(state.year, state.month)
+                        .is_some_and(|(stale, _)| stale == Some(true))
+                    {
+                        lines
+                            .push("Calendar data is stale; showing the last saved snapshot".into());
                     }
-                    if let Some(error) = &view.error { lines.push(format!("Calendar: {error}")); }
-                    if view.truncated { lines.push("Calendar data was truncated".into()); }
+                    if let Some(error) = &view.error {
+                        lines.push(format!("Calendar: {error}"));
+                    }
+                    if view.truncated {
+                        lines.push("Calendar data was truncated".into());
+                    }
                 } else {
                     lines.push("Waiting for this month's calendar topic".into());
                 }
@@ -551,22 +559,41 @@ impl Tree {
             Overlay::Search(_) => {}
             Overlay::ThemeBuilder(state) => {
                 if state.dirty() {
-                    lines.push("The theme is edited and not saved; Escape puts the old one back".into());
+                    lines.push(
+                        "The theme is edited and not saved; Escape puts the old one back".into(),
+                    );
                 }
             }
             Overlay::SetupWizard(state) => {
-                lines.push(format!("Step {} of 8: {}", state.current + 1, state.step().title()));
+                lines.push(format!(
+                    "Step {} of 8: {}",
+                    state.current + 1,
+                    state.step().title()
+                ));
                 lines.push(state.step().body().into());
-                lines.push(format!("Step {} of 8; checkpoint is kept if you cancel.", state.current + 1));
+                lines.push(format!(
+                    "Step {} of 8; checkpoint is kept if you cancel.",
+                    state.current + 1
+                ));
             }
             Overlay::Launch(state) => {
-                if let Some(error) = &state.error { lines.push(error.clone()); }
-                if state.loading { lines.push("Loading launch catalog".into()); }
-                if state.launching { lines.push("Launching selected entry".into()); }
+                if let Some(error) = &state.error {
+                    lines.push(error.clone());
+                }
+                if state.loading {
+                    lines.push("Loading launch catalog".into());
+                }
+                if state.launching {
+                    lines.push("Launching selected entry".into());
+                }
             }
             Overlay::Media(state) => {
-                if state.loading { lines.push("Checking the local media adapter".into()); }
-                if let Some(error) = &state.error { lines.push(format!("Media adapter: {error}")); }
+                if state.loading {
+                    lines.push("Checking the local media adapter".into());
+                }
+                if let Some(error) = &state.error {
+                    lines.push(format!("Media adapter: {error}"));
+                }
                 if let Some(snapshot) = &state.snapshot {
                     lines.push(format!("Player: {}", snapshot.player));
                     lines.push(format!("Now playing: {}", snapshot.now_playing));
@@ -787,7 +814,13 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
             Some(crate::surfaces::bindings::PickerMode::Identity) => "Switch identity",
             None => "Binding picker",
         },
-        Overlay::Search(state) => if state.mode != crate::surfaces::search::Mode::Search { "Search and replace" } else { "Global search" },
+        Overlay::Search(state) => {
+            if state.mode != crate::surfaces::search::Mode::Search {
+                "Search and replace"
+            } else {
+                "Global search"
+            }
+        }
         Overlay::Launch(_) => "Launch menu",
         Overlay::ThemeBuilder(_) => "Theme builder",
         Overlay::SetupWizard(_) => "Setup wizard",
@@ -1046,7 +1079,9 @@ fn name_surface(app: &App, surface: SurfaceHit, node: &mut Node) {
                 node.description = if state.hex_valid() {
                     Some(state.readout().sentence(state.role()))
                 } else {
-                    Some(crate::surfaces::theme_builder::hex_problem(state.hex.text()))
+                    Some(crate::surfaces::theme_builder::hex_problem(
+                        state.hex.text(),
+                    ))
                 };
             }
             if let Some(Overlay::Search(state)) = app.surfaces.overlay.as_ref() {
@@ -1061,9 +1096,21 @@ fn name_surface(app: &App, surface: SurfaceHit, node: &mut Node) {
                         if state.regex { "on" } else { "off" },
                         if state.case_sensitive { "on" } else { "off" },
                         if state.whole_word { "on" } else { "off" },
-                        if state.scope == crate::surfaces::search::Scope::All { "all worktrees" } else { "selected worktree" },
-                        if state.include.text().is_empty() { "all files" } else { state.include.text() },
-                        if state.exclude.text().is_empty() { "none" } else { state.exclude.text() },
+                        if state.scope == crate::surfaces::search::Scope::All {
+                            "all worktrees"
+                        } else {
+                            "selected worktree"
+                        },
+                        if state.include.text().is_empty() {
+                            "all files"
+                        } else {
+                            state.include.text()
+                        },
+                        if state.exclude.text().is_empty() {
+                            "none"
+                        } else {
+                            state.exclude.text()
+                        },
                     ))
                 };
             }
@@ -1108,7 +1155,13 @@ fn name_surface(app: &App, surface: SurfaceHit, node: &mut Node) {
                     node.description = Some("not available on this daemon".into());
                 } else if app.worktrees_stale() || state.worktree.is_none() || state.launching {
                     node.states.disabled = true;
-                    node.description = Some(if app.worktrees_stale() { "worktree data is stale".into() } else if state.worktree.is_none() { "select a worktree first".into() } else { "launch in progress".into() });
+                    node.description = Some(if app.worktrees_stale() {
+                        "worktree data is stale".into()
+                    } else if state.worktree.is_none() {
+                        "select a worktree first".into()
+                    } else {
+                        "launch in progress".into()
+                    });
                 }
             }
         }
@@ -1138,7 +1191,8 @@ fn name_surface(app: &App, surface: SurfaceHit, node: &mut Node) {
                 node.states.selected = true;
             }
             if let Some(Overlay::Search(state)) = app.surfaces.overlay.as_ref() {
-                node.states.selected |= (i == 4 && !state.confirm_apply) || (i == 5 && state.confirm_apply);
+                node.states.selected |=
+                    (i == 4 && !state.confirm_apply) || (i == 5 && state.confirm_apply);
                 // The replacement and glob fields are text fields.
                 let field = match i {
                     6 => Some(("Replacement", state.replacement.text(), 1)),
@@ -1177,8 +1231,11 @@ fn name_surface(app: &App, surface: SurfaceHit, node: &mut Node) {
                     .then(|| state.name_problem())
                     .flatten();
             }
-            if let Some(Overlay::Launch(state)) = app.surfaces.overlay.as_ref() && (10..=14).contains(&i) {
-                node.states.selected = crate::surfaces::launch::KindFilter::ALL[usize::from(i - 10)] == state.kind;
+            if let Some(Overlay::Launch(state)) = app.surfaces.overlay.as_ref()
+                && (10..=14).contains(&i)
+            {
+                node.states.selected =
+                    crate::surfaces::launch::KindFilter::ALL[usize::from(i - 10)] == state.kind;
             }
             name_action_reason(app, i, node)
         }
@@ -1216,7 +1273,9 @@ fn name_action_reason(app: &App, index: u8, node: &mut Node) {
         ),
         Some(Overlay::Inbox(_)) => Some("There are no client notifications to clear".into()),
         Some(Overlay::Diff(_)) => diff_action_reason(app, index),
-        Some(Overlay::ThemeBuilder(state)) if index == crate::app::theme_builder_ops::code::SAVE => {
+        Some(Overlay::ThemeBuilder(state))
+            if index == crate::app::theme_builder_ops::code::SAVE =>
+        {
             state.name_problem()
         }
         Some(Overlay::Search(state)) if index == 5 => Some(if !app.daemon_features.search_v1 {
@@ -1225,7 +1284,11 @@ fn name_action_reason(app: &App, index: u8, node: &mut Node) {
             "worktree data is stale; wait for a live update".into()
         } else if state.in_flight {
             "a search or replacement request is in progress".into()
-        } else if state.preview.as_ref().is_some_and(|p| p.replacements.is_empty()) {
+        } else if state
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.replacements.is_empty())
+        {
             "there are no replacements to apply".into()
         } else {
             "move focus to Apply to confirm the destructive replacement".into()
@@ -1274,7 +1337,8 @@ fn diff_action_reason(app: &App, index: u8) -> Option<String> {
 
 /// The grid cell the calendar's cursor is in: the row id of its day.
 fn calendar_slot(app: &App, state: &crate::surfaces::calendar::CalendarState) -> usize {
-    let sunday = crate::surfaces::calendar::sunday_first(app.calendar_view(state.year, state.month));
+    let sunday =
+        crate::surfaces::calendar::sunday_first(app.calendar_view(state.year, state.month));
     crate::surfaces::calendar::selected_slot(state, sunday)
 }
 
@@ -1334,7 +1398,9 @@ fn focus_for(app: &App) -> FocusTarget {
                 .then_some(Hit::Surface(SurfaceHit::Row(state.selected as u16))),
             Overlay::Checks(state) => Some(Hit::Surface(SurfaceHit::Row(state.selected as u16))),
             Overlay::Bindings(_) => Some(Hit::Surface(SurfaceHit::Search)),
-            Overlay::Calendar(state) => Some(Hit::Surface(SurfaceHit::Row(calendar_slot(app, state) as u16))),
+            Overlay::Calendar(state) => Some(Hit::Surface(SurfaceHit::Row(
+                calendar_slot(app, state) as u16,
+            ))),
             Overlay::PullRequest(_)
             | Overlay::Queues(_)
             | Overlay::Usage(_)
@@ -1350,7 +1416,9 @@ fn focus_for(app: &App) -> FocusTarget {
                     SurfaceHit::Action(crate::app::theme_builder_ops::code::NAME)
                 }
             })),
-            Overlay::SetupWizard(state) => Some(Hit::Surface(SurfaceHit::Action(state.focused_action()))),
+            Overlay::SetupWizard(state) => {
+                Some(Hit::Surface(SurfaceHit::Action(state.focused_action())))
+            }
             Overlay::Media(_) => None,
         };
     } else if app.focus == Focus::Sidebar && app.menu.is_none() && app.pair.is_none() {

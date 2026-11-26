@@ -51,12 +51,16 @@ toml.workspace = true
 sha2.workspace = true
 libc.workspace = true
 thegn-media = { path = "../../crates/thegn-media" }
-env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+env_logger = { version = "0.11", default-features = false, features = [
+  "auto-color",
+] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 # Paste (Ctrl+Shift+V / Shift+Insert). X11 + the Wayland data-control protocol.
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = [
+  "wayland-data-control",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android launches this library through NativeActivity. Winit disables this
@@ -68,7 +72,30 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "Node", "NodeList", "HtmlElement", "HtmlCanvasElement", "HtmlTextAreaElement", "CompositionEvent", "InputEvent", "CssStyleDeclaration", "EventTarget", "Event", "PointerEvent", "KeyboardEvent", "KeyboardEventInit", "Location", "History", "Storage", "MediaQueryList", "VisibilityState", "console"] }
+web-sys = { workspace = true, features = [
+  "Window",
+  "Document",
+  "Element",
+  "Node",
+  "NodeList",
+  "HtmlElement",
+  "HtmlCanvasElement",
+  "HtmlTextAreaElement",
+  "CompositionEvent",
+  "InputEvent",
+  "CssStyleDeclaration",
+  "EventTarget",
+  "Event",
+  "PointerEvent",
+  "KeyboardEvent",
+  "KeyboardEventInit",
+  "Location",
+  "History",
+  "Storage",
+  "MediaQueryList",
+  "VisibilityState",
+  "console",
+] }
 console_error_panic_hook = "0.1"
 
 # Tests only: property tests, and the software renderer (`cpu`) so the app can

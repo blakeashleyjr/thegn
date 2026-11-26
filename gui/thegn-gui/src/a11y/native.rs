@@ -403,7 +403,10 @@ mod tests {
         assert_eq!(pane(201).label(), Some("Terminal pane 21 output"));
         let observer_lines = pane(201).children();
         assert_eq!(observer_lines.len(), 1);
-        assert_eq!(pane(observer_lines[0].0).value(), Some("output from build-7f3a"));
+        assert_eq!(
+            pane(observer_lines[0].0).value(),
+            Some("output from build-7f3a")
+        );
         assert_eq!(pane(202).label(), Some("Terminal pane 22 output"));
         assert_eq!(update.focus, AccessNodeId(202));
     }

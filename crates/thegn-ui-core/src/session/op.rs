@@ -85,18 +85,29 @@ pub enum SessionOp {
     },
     /// Remove a pane, ending its process. The tab's last pane is refused
     /// (`OpError::LastPane`). (close-pane.)
-    ClosePane { pane: PaneId },
+    ClosePane {
+        pane: PaneId,
+    },
     /// Remove a pane from its tab **without** ending its process: it is handed
     /// to someone else (the pin strip). Same refusals as `ClosePane`.
     /// (promote-to-pin.)
-    DetachPane { pane: PaneId },
+    DetachPane {
+        pane: PaneId,
+    },
     /// Move a non-sole tab pane and its slot into the shared pin strip.
-    PromotePaneToPin { pane: PaneId },
+    PromotePaneToPin {
+        pane: PaneId,
+    },
     /// Remove a pin and release its process exactly once.
-    UnpinPane { pane: PaneId },
+    UnpinPane {
+        pane: PaneId,
+    },
     /// Move a pin into `tab` beside its current tree without ending its
     /// process. The caller names the visible destination tab explicitly.
-    PromotePinToCenter { pane: PaneId, tab: TabId },
+    PromotePinToCenter {
+        pane: PaneId,
+        tab: TabId,
+    },
     /// Toggle shared pin-strip visibility.
     TogglePinStrip,
     /// Grow or shrink the shared strip by one step, clamped to supported bounds.
@@ -114,12 +125,16 @@ pub enum SessionOp {
     /// Set the focused pane of the tab holding `pane`, which must be a pane the
     /// sender can *see* (a click in its content). Moves nothing else.
     /// Keyboard focus uses [`SessionOp::ActivateStackMember`].
-    FocusPane { pane: PaneId },
+    FocusPane {
+        pane: PaneId,
+    },
     /// Focus `pane` and, if it is a stack member, expand it. What keyboard
     /// directional focus sends (the host's `pane_zoom::activate_stack_member`),
     /// and a click on a collapsed title bar. Without the expansion, restoring
     /// a tiled layout would show a different pane from the one receiving input.
-    ActivateStackMember { pane: PaneId },
+    ActivateStackMember {
+        pane: PaneId,
+    },
     /// Grow `pane` one step toward `dir`. `drag` marks one of a stream of
     /// steps from a mouse border drag: the host persists once, on release, so
     /// the layout write is debounced rather than per step. (resize-*.)
@@ -133,7 +148,10 @@ pub enum SessionOp {
     /// stack trade places within it). Focus does not move: a keyboard swap's
     /// `a` is already the focused pane, and a mouse drag-swap leaves focus
     /// where it was. (swap-pane-*, drag-to-swap.)
-    SwapPanes { a: PaneId, b: PaneId },
+    SwapPanes {
+        a: PaneId,
+        b: PaneId,
+    },
     /// Re-anchor `dragged` as a new split on `side` of `target` (the drag-to-edge
     /// rearrange).
     AnchorPane {
@@ -144,11 +162,16 @@ pub enum SessionOp {
     /// Make `tab` of `group` the active tab of the active group... and the
     /// active group. Only a *following* client sends this; see
     /// [`ClientView`](super::ClientView). (next-tab, prev-tab, tab click.)
-    SelectTab { group: GroupId, tab: TabId },
+    SelectTab {
+        group: GroupId,
+        tab: TabId,
+    },
     /// Make `group` the active group; it restores its own active tab.
     /// (next/prev-worktree, attention-next, summon-worktree-N, every project
     /// switch once the client resolved the target group.)
-    ActivateGroup { group: GroupId },
+    ActivateGroup {
+        group: GroupId,
+    },
     /// Append a whole group, activating it when `activate` is set. A background
     /// worktree creation and a warm adoption of persisted groups append
     /// *without* activating (the host stays where it was); a new terminal
@@ -168,7 +191,10 @@ pub enum SessionOp {
         mode: ReleaseMode,
     },
     /// Retitle a tab.
-    RenameTab { tab: TabId, title: String },
+    RenameTab {
+        tab: TabId,
+        title: String,
+    },
     /// Name a pane (`None` clears the name).
     RenamePane {
         pane: PaneId,
@@ -185,10 +211,15 @@ pub enum SessionOp {
     },
     /// Put the groups in `order` (a permutation of all group ids). The active
     /// group stays the same group. (sidebar reorder.)
-    ReorderGroups { order: Vec<GroupId> },
+    ReorderGroups {
+        order: Vec<GroupId>,
+    },
     /// Mark or unmark a group as a creation placeholder; clearing it lets its
     /// panes materialize.
-    SetGroupCreating { group: GroupId, creating: bool },
+    SetGroupCreating {
+        group: GroupId,
+        creating: bool,
+    },
     /// Show or hide a worktree's file drawer. `occupant: None` preserves the
     /// last occupant, which makes close/reopen reuse the selected manager.
     SetDrawer {
@@ -227,12 +258,17 @@ pub enum SessionOp {
     /// Authority only. Refused when the pane already has a different session
     /// ([`SessionOp::RespawnPane`] first) or another pane holds this one.
     /// Consumes the pane's one-shot `startup_input`.
-    SetPaneSession { pane: PaneId, session: SessionId },
+    SetPaneSession {
+        pane: PaneId,
+        session: SessionId,
+    },
     /// Throw away a pane's session (its process died) and materialize a fresh
     /// one in the same leaf — the host's `replace_single_dead_center_pane`, but
     /// the pane id is kept. The old session is released (`Kill`). A pane with
     /// no session has nothing to throw away: not a change.
-    RespawnPane { pane: PaneId },
+    RespawnPane {
+        pane: PaneId,
+    },
     /// Replace a tab's whole tree with `tree` backed by `panes`, focused on
     /// `focused`. A pane id already in the tab is kept, **with its session**
     /// (the given slot's other fields replace the old ones; a different

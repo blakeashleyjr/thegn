@@ -72,7 +72,8 @@ fn snapshot(name: &str, build: fn(&mut Rig)) -> String {
 fn keyboard_mode_is_exposed_as_a_live_status() {
     let mut rig = Rig::new(1280, 800, 1.0);
     rig.view.set_a11y_names(true);
-    rig.app.update(UiEvent::Action(UiAction::from_id("mode-emacs").unwrap()));
+    rig.app
+        .update(UiEvent::Action(UiAction::from_id("mode-emacs").unwrap()));
     let map = rig.view.hit_map().lock().clone();
     let tree = Tree::from_app(&rig.app, &map);
     let mode = tree
@@ -169,8 +170,14 @@ fn demo_and_each_current_overlay_match_accessibility_text_goldens() {
         ),
         ("search", scenes::search_open),
         ("global_search", surface_scenes::global_search),
-        ("search_replace_confirm", surface_scenes::search_replace_confirm),
-        ("search_replace_applied", surface_scenes::search_replace_applied),
+        (
+            "search_replace_confirm",
+            surface_scenes::search_replace_confirm,
+        ),
+        (
+            "search_replace_applied",
+            surface_scenes::search_replace_applied,
+        ),
         ("search_replace_stale", surface_scenes::search_replace_stale),
         ("search_invalid_glob", surface_scenes::search_invalid_glob),
         ("diff", surface_scenes::diff_open),
@@ -215,7 +222,10 @@ fn demo_and_each_current_overlay_match_accessibility_text_goldens() {
         ("calendar_stale", surface_scenes::calendar_stale),
         ("calendar_refused", surface_scenes::calendar_refused),
         ("theme_builder", surface_scenes::theme_builder),
-        ("theme_builder_invalid", surface_scenes::theme_builder_invalid),
+        (
+            "theme_builder_invalid",
+            surface_scenes::theme_builder_invalid,
+        ),
         ("monitor", surface_scenes::monitor_open),
         ("pipeline", surface_scenes::pipeline_open),
         ("pipeline_stale", surface_scenes::pipeline_stale),
@@ -310,17 +320,31 @@ fn bindings_picker_exposes_active_and_disabled_choice_state() {
 #[test]
 fn launch_picker_names_filter_rows_and_the_daemon_disabled_reason() {
     let (_, tree) = tree_of("launch_picker", surface_scenes::launch_picker);
-    let filter = tree.nodes().find(|node| node.name == "Filter launch catalog").expect("filter has an a11y name");
+    let filter = tree
+        .nodes()
+        .find(|node| node.name == "Filter launch catalog")
+        .expect("filter has an a11y name");
     assert_eq!(filter.value.as_deref(), Some(""));
-    let disabled = tree.nodes().find(|node| node.name.contains("Unavailable tool")).expect("disabled catalog row is named");
+    let disabled = tree
+        .nodes()
+        .find(|node| node.name.contains("Unavailable tool"))
+        .expect("disabled catalog row is named");
     assert!(disabled.states.disabled);
-    assert!(disabled.description.as_deref().is_some_and(|text| text.contains("Not configured on this daemon")));
+    assert!(
+        disabled
+            .description
+            .as_deref()
+            .is_some_and(|text| text.contains("Not configured on this daemon"))
+    );
 }
 
 #[test]
 fn launch_exec_refusal_is_an_explicit_a11y_state() {
     let (_, tree) = tree_of("launch_exec_refused", surface_scenes::launch_exec_refused);
-    assert!(tree.nodes().any(|node| node.name.contains("needs the exec scope")));
+    assert!(
+        tree.nodes()
+            .any(|node| node.name.contains("needs the exec scope"))
+    );
 }
 
 /// Whether any node's name contains `needle`.
@@ -331,61 +355,152 @@ fn named(tree: &Tree, needle: &str) -> bool {
 #[test]
 fn the_theme_builder_names_each_role_with_its_colour_and_verdict_and_both_fields() {
     let (_, tree) = tree_of("theme_builder", surface_scenes::theme_builder);
-    let muted = tree.nodes().find(|n| n.name.starts_with("Muted text, #")).expect("a role row names its colour");
+    let muted = tree
+        .nodes()
+        .find(|n| n.name.starts_with("Muted text, #"))
+        .expect("a role row names its colour");
     assert!(muted.name.contains("AA"), "{}", muted.name);
     assert!(muted.states.selected, "the selected role is selected");
-    let hex = tree.nodes().find(|n| n.name == "Hex value").expect("the hex field is a named text field");
-    assert!(hex.value.as_deref().is_some_and(|v| v.starts_with('#')) && hex.states.focused, "{hex:?}");
-    assert!(tree.nodes().any(|n| n.name == "Theme name" && n.value.as_deref() == Some("")), "the name field is a text field too");
-    let save = tree.nodes().find(|n| n.name == "Save").expect("Save is a control");
+    let hex = tree
+        .nodes()
+        .find(|n| n.name == "Hex value")
+        .expect("the hex field is a named text field");
+    assert!(
+        hex.value.as_deref().is_some_and(|v| v.starts_with('#')) && hex.states.focused,
+        "{hex:?}"
+    );
+    assert!(
+        tree.nodes()
+            .any(|n| n.name == "Theme name" && n.value.as_deref() == Some("")),
+        "the name field is a text field too"
+    );
+    let save = tree
+        .nodes()
+        .find(|n| n.name == "Save")
+        .expect("Save is a control");
     assert!(save.states.disabled, "no name, no save");
-    assert!(save.description.as_deref().is_some_and(|d| d.contains("Give the theme a name")), "{save:?}");
-    assert!(named(&tree, "Muted text on the surfaces is") || named(&tree, "Muted text on"), "the status line says how the role reads");
+    assert!(
+        save.description
+            .as_deref()
+            .is_some_and(|d| d.contains("Give the theme a name")),
+        "{save:?}"
+    );
+    assert!(
+        named(&tree, "Muted text on the surfaces is") || named(&tree, "Muted text on"),
+        "the status line says how the role reads"
+    );
 }
 
 #[test]
 fn a_refused_hex_and_an_unusable_name_are_said_in_the_tree() {
-    let (_, tree) = tree_of("theme_builder_invalid", surface_scenes::theme_builder_invalid);
-    let name = tree.nodes().find(|n| n.name == "Theme name").expect("the name field");
-    assert_eq!(name.value.as_deref(), Some("My Theme!"), "the name field holds what was typed");
-    assert!(name.description.as_deref().is_some_and(|d| d.contains("lower-case letters")), "{name:?}");
-    assert!(named(&tree, "Use lower-case letters"), "the name's problem is the status: {}", tree.dump());
-    let hex = tree.nodes().find(|n| n.name == "Hex value").expect("the hex field");
-    assert_eq!(hex.value.as_deref(), Some("#12"), "the half-typed colour is in its field");
-    assert!(hex.description.as_deref().is_some_and(|d| d.contains("hex digits")), "{hex:?}");
+    let (_, tree) = tree_of(
+        "theme_builder_invalid",
+        surface_scenes::theme_builder_invalid,
+    );
+    let name = tree
+        .nodes()
+        .find(|n| n.name == "Theme name")
+        .expect("the name field");
+    assert_eq!(
+        name.value.as_deref(),
+        Some("My Theme!"),
+        "the name field holds what was typed"
+    );
+    assert!(
+        name.description
+            .as_deref()
+            .is_some_and(|d| d.contains("lower-case letters")),
+        "{name:?}"
+    );
+    assert!(
+        named(&tree, "Use lower-case letters"),
+        "the name's problem is the status: {}",
+        tree.dump()
+    );
+    let hex = tree
+        .nodes()
+        .find(|n| n.name == "Hex value")
+        .expect("the hex field");
+    assert_eq!(
+        hex.value.as_deref(),
+        Some("#12"),
+        "the half-typed colour is in its field"
+    );
+    assert!(
+        hex.description
+            .as_deref()
+            .is_some_and(|d| d.contains("hex digits")),
+        "{hex:?}"
+    );
 }
 
 #[test]
 fn the_calendar_names_today_events_and_clocks_in_the_display_zone() {
     let (_, tree) = tree_of("calendar", surface_scenes::calendar_open);
-    assert!(named(&tree, "Wed 10 Mar, today, has events"), "today in Los Angeles, not in UTC: {}", tree.dump());
-    for want in ["all day, Quarterly planning", "09:30\u{2013}10:00, Standup", "13:00\u{2013}14:30, Design review", "23:00 \u{2192}, Deploy window", "home  04:00  UTC-8", "berlin  13:00  UTC+1", "tokyo  21:00  UTC+9"] {
-        assert!(named(&tree, want), "{want:?} is in the tree: {}", tree.dump());
+    assert!(
+        named(&tree, "Wed 10 Mar, today, has events"),
+        "today in Los Angeles, not in UTC: {}",
+        tree.dump()
+    );
+    for want in [
+        "all day, Quarterly planning",
+        "09:30\u{2013}10:00, Standup",
+        "13:00\u{2013}14:30, Design review",
+        "23:00 \u{2192}, Deploy window",
+        "home  04:00  UTC-8",
+        "berlin  13:00  UTC+1",
+        "tokyo  21:00  UTC+9",
+    ] {
+        assert!(
+            named(&tree, want),
+            "{want:?} is in the tree: {}",
+            tree.dump()
+        );
     }
     let (_, stale) = tree_of("calendar_stale", surface_scenes::calendar_stale);
     assert!(named(&stale, "Calendar data is stale"), "stale is said");
     let (_, refused) = tree_of("calendar_refused", surface_scenes::calendar_refused);
-    assert!(named(&refused, "--allow-topic calendar:2027-03"), "the refusal names the topic to allow");
+    assert!(
+        named(&refused, "--allow-topic calendar:2027-03"),
+        "the refusal names the topic to allow"
+    );
 }
 
 #[test]
 fn pipeline_cards_say_status_and_elapsed_only_for_runs_still_going() {
     let (_, tree) = tree_of("pipeline", surface_scenes::pipeline_open);
-    for want in ["GUI-42, running, merry-stream \u{b7} codex \u{b7} 4m 02s", "GUI-47, waiting for you, bright-field \u{b7} codex \u{b7} 1h 02m", "GUI-31, failed, old-branch \u{b7} codex"] {
+    for want in [
+        "GUI-42, running, merry-stream \u{b7} codex \u{b7} 4m 02s",
+        "GUI-47, waiting for you, bright-field \u{b7} codex \u{b7} 1h 02m",
+        "GUI-31, failed, old-branch \u{b7} codex",
+    ] {
         assert!(named(&tree, want), "{want:?}: {}", tree.dump());
     }
-    assert!(!named(&tree, "GUI-31, failed, old-branch \u{b7} codex \u{b7}"), "a finished run shows no elapsed time");
+    assert!(
+        !named(&tree, "GUI-31, failed, old-branch \u{b7} codex \u{b7}"),
+        "a finished run shows no elapsed time"
+    );
     let (_, stale) = tree_of("pipeline_stale", surface_scenes::pipeline_stale);
     assert!(named(&stale, "Pipeline data is stale"), "{}", stale.dump());
 }
 
 #[test]
 fn an_applied_replacement_lists_each_file_and_a_refused_glob_is_the_status() {
-    let (_, tree) = tree_of("search_replace_applied", surface_scenes::search_replace_applied);
+    let (_, tree) = tree_of(
+        "search_replace_applied",
+        surface_scenes::search_replace_applied,
+    );
     assert!(named(&tree, "src/main.rs, 1 replaced"));
-    assert!(named(&tree, "src/lib.rs, not written: the final rename failed: permission denied"));
+    assert!(named(
+        &tree,
+        "src/lib.rs, not written: the final rename failed: permission denied"
+    ));
     let (_, glob) = tree_of("search_invalid_glob", surface_scenes::search_invalid_glob);
-    assert!(named(&glob, "must be relative to the worktree"), "{}", glob.dump());
+    assert!(
+        named(&glob, "must be relative to the worktree"),
+        "{}",
+        glob.dump()
+    );
     let (_, stale) = tree_of("search_replace_stale", surface_scenes::search_replace_stale);
     assert!(named(&stale, "nothing was written"), "{}", stale.dump());
 }
@@ -451,14 +566,15 @@ fn every_visible_pane_has_output_and_only_the_focused_pane_owns_terminal_focus()
             .is_some_and(|value| value.contains("interactive-pane-marker"))
     }));
     assert_eq!(logs.iter().filter(|node| node.states.focused).count(), 1);
-    assert!(logs
-        .iter()
-        .find(|node| node.states.focused)
-        .unwrap()
-        .value
-        .as_deref()
-        .unwrap()
-        .contains("interactive-pane-marker"));
+    assert!(
+        logs.iter()
+            .find(|node| node.states.focused)
+            .unwrap()
+            .value
+            .as_deref()
+            .unwrap()
+            .contains("interactive-pane-marker")
+    );
 }
 
 #[test]
@@ -484,15 +600,21 @@ fn chipless_observer_mode_and_output_are_exposed_in_single_and_split_layouts() {
         single_pane.description.as_deref(),
         Some("Observer terminal: output is readable; keyboard input is not sent to this program.")
     );
-    assert!(!single.nodes().any(|node| node.hit == Some(Hit::PaneMode(observer))));
+    assert!(
+        !single
+            .nodes()
+            .any(|node| node.hit == Some(Hit::PaneMode(observer)))
+    );
     let single_log = single
         .nodes()
         .find(|node| node.role == thegn_gui::a11y::Role::Log)
         .expect("the observer output is projected");
-    assert!(single_log
-        .value
-        .as_deref()
-        .is_some_and(|value| value.contains("obs1")));
+    assert!(
+        single_log
+            .value
+            .as_deref()
+            .is_some_and(|value| value.contains("obs1"))
+    );
 
     // Widen the window so the interactive shell has room to render its marker;
     // the initial state above specifically exercises the chipless width.
@@ -516,18 +638,24 @@ fn chipless_observer_mode_and_output_are_exposed_in_single_and_split_layouts() {
         pane_description(interactive),
         Some("Interactive terminal: keyboard input is sent to this program.")
     );
-    assert!(!split.nodes().any(|node| node.hit == Some(Hit::PaneMode(observer))));
+    assert!(
+        !split
+            .nodes()
+            .any(|node| node.hit == Some(Hit::PaneMode(observer)))
+    );
     let logs: Vec<_> = split
         .nodes()
         .filter(|node| node.role == thegn_gui::a11y::Role::Log)
         .collect();
     assert_eq!(logs.len(), 2);
-    assert!(logs
-        .iter()
-        .any(|node| node.value.as_deref().is_some_and(|v| v.contains("obs2"))));
-    assert!(logs
-        .iter()
-        .any(|node| node.value.as_deref().is_some_and(|v| v.contains("sh2"))));
+    assert!(
+        logs.iter()
+            .any(|node| node.value.as_deref().is_some_and(|v| v.contains("obs2")))
+    );
+    assert!(
+        logs.iter()
+            .any(|node| node.value.as_deref().is_some_and(|v| v.contains("sh2")))
+    );
     assert_eq!(logs.iter().filter(|node| node.states.focused).count(), 1);
 }
 
@@ -603,7 +731,10 @@ fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() 
                 .and_then(|(_, line)| line.value())
                 .is_some_and(|line| line.contains(expected_marker))
         });
-        assert!(marker_is_in_own_log, "native pane log lacks {expected_marker:?}");
+        assert!(
+            marker_is_in_own_log,
+            "native pane log lacks {expected_marker:?}"
+        );
         log_id
     }
 
@@ -636,7 +767,8 @@ fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() 
     rig.output(neighbor, b"\nsh2\r\n");
     rig.settle(80);
     let (split_tree, split_update) = tree_and_update(&rig);
-    let (split_survivor_id, split_survivor) = pane_access_node(&split_tree, &split_update, observer);
+    let (split_survivor_id, split_survivor) =
+        pane_access_node(&split_tree, &split_update, observer);
     assert_eq!(split_survivor_id, survivor_id);
     assert_eq!(split_survivor.label(), single_pane.label());
     assert_eq!(
@@ -659,16 +791,14 @@ fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() 
         .filter(|node| node.role == thegn_gui::a11y::Role::Log)
         .collect();
     assert_eq!(logs.len(), 2);
-    assert!(logs.iter().any(|node| {
-        node.value
-            .as_deref()
-            .is_some_and(|v| v.contains("obs1"))
-    }));
-    assert!(logs.iter().any(|node| {
-        node.value
-            .as_deref()
-            .is_some_and(|v| v.contains("sh2"))
-    }));
+    assert!(
+        logs.iter()
+            .any(|node| { node.value.as_deref().is_some_and(|v| v.contains("obs1")) })
+    );
+    assert!(
+        logs.iter()
+            .any(|node| { node.value.as_deref().is_some_and(|v| v.contains("sh2")) })
+    );
     let observer_log = native_log_marker(
         &split_update,
         pane_access_node(&split_tree, &split_update, observer).1,
@@ -684,14 +814,15 @@ fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() 
         logs.iter().find(|node| node.states.focused).unwrap().id.0
     );
     assert_eq!(split_update.focus, interactive_log);
-    assert!(logs
-        .iter()
-        .find(|node| node.states.focused)
-        .unwrap()
-        .value
-        .as_deref()
-        .unwrap()
-        .contains("sh2"));
+    assert!(
+        logs.iter()
+            .find(|node| node.states.focused)
+            .unwrap()
+            .value
+            .as_deref()
+            .unwrap()
+            .contains("sh2")
+    );
 
     rig.act(UiAction::FocusPane(thegn_ui_core::center::Move::Left));
     rig.settle(80);
@@ -708,11 +839,7 @@ fn native_pane_projection_uses_model_mode_and_keeps_identity_across_neighbors() 
         observer_log
     );
     assert_eq!(focused_update.focus, observer_log);
-    assert!(focused_logs[0]
-        .value
-        .as_deref()
-        .unwrap()
-        .contains("obs1"));
+    assert!(focused_logs[0].value.as_deref().unwrap().contains("obs1"));
 
     rig.act(UiAction::FocusPane(thegn_ui_core::center::Move::Right));
     rig.act(UiAction::ClosePane);

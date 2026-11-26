@@ -54,7 +54,13 @@ impl ApplyOutcome {
     /// The headline: what happened, in a line.
     pub fn headline(&self) -> String {
         let files = self.files.len();
-        let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+        let plural = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                one.to_string()
+            } else {
+                many.to_string()
+            }
+        };
         if self.failed() == 0 {
             format!(
                 "Applied {} {} in {files} {}",
@@ -243,7 +249,12 @@ pub mod rows {
     pub const CONFIRM: f32 = Type::Body.spec().line + space::SM + size::CONTROL_H + space::SM;
     /// One text field, with its caption when `labels`.
     pub const fn field(labels: bool) -> f32 {
-        (if labels { Type::Caption.spec().line } else { 0.0 }) + size::CONTROL_H + space::SM
+        (if labels {
+            Type::Caption.spec().line
+        } else {
+            0.0
+        }) + size::CONTROL_H
+            + space::SM
     }
 }
 
@@ -251,7 +262,11 @@ pub mod rows {
 pub fn plan(body_h: f32, mode: Mode) -> Plan {
     let wants_replacement = mode == Mode::Replace;
     let wants_globs = matches!(mode, Mode::Search | Mode::Replace);
-    let confirm = if mode == Mode::Confirm { rows::CONFIRM } else { 0.0 };
+    let confirm = if mode == Mode::Confirm {
+        rows::CONFIRM
+    } else {
+        0.0
+    };
     let candidates = [
         (true, true, true, true),
         (true, true, true, false),
@@ -259,7 +274,12 @@ pub fn plan(body_h: f32, mode: Mode) -> Plan {
         (false, true, false, false),
         (false, false, false, false),
     ];
-    let mut last = Plan { labels: false, replacement: false, globs: false, options: false };
+    let mut last = Plan {
+        labels: false,
+        replacement: false,
+        globs: false,
+        options: false,
+    };
     for (labels, replacement, globs, options) in candidates {
         let plan = Plan {
             labels,
@@ -271,8 +291,16 @@ pub fn plan(body_h: f32, mode: Mode) -> Plan {
             + confirm
             + crate::surfaces::geom::TWO_LINE_ROW_H
             + if plan.options { rows::OPTIONS } else { 0.0 }
-            + if plan.replacement { rows::field(plan.labels) } else { 0.0 }
-            + if plan.globs { rows::field(plan.labels) } else { 0.0 };
+            + if plan.replacement {
+                rows::field(plan.labels)
+            } else {
+                0.0
+            }
+            + if plan.globs {
+                rows::field(plan.labels)
+            } else {
+                0.0
+            };
         last = plan;
         if used <= body_h {
             return plan;
@@ -328,7 +356,13 @@ pub fn summary(rows: &[SearchResultRow], one: &str, many: &str, truncated: bool)
         return None;
     }
     let files = groups(rows).len();
-    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            one.to_string()
+        } else {
+            many.to_string()
+        }
+    };
     let mut line = format!(
         "{} {} in {} {}",
         rows.len(),
@@ -366,23 +400,45 @@ mod tests {
     use super::*;
 
     fn row(path: &str, line: usize) -> SearchResultRow {
-        SearchResultRow { path: path.into(), line, column: 1, preview: "match".into(), replacement: None, worktree: "/repo".into() }
+        SearchResultRow {
+            path: path.into(),
+            line,
+            column: 1,
+            preview: "match".into(),
+            replacement: None,
+            worktree: "/repo".into(),
+        }
     }
 
     #[test]
     fn a_short_box_drops_its_options_then_labels_then_globs_and_keeps_the_list() {
         let full = plan(900.0, Mode::Replace);
-        assert_eq!((full.labels, full.replacement, full.globs, full.options), (true, true, true, true));
+        assert_eq!(
+            (full.labels, full.replacement, full.globs, full.options),
+            (true, true, true, true)
+        );
         assert_eq!(full.fields().len(), 4);
         let search = plan(900.0, Mode::Search);
-        assert_eq!((search.replacement, search.globs, search.options), (false, true, true), "search mode has no replacement field");
+        assert_eq!(
+            (search.replacement, search.globs, search.options),
+            (false, true, true),
+            "search mode has no replacement field"
+        );
         assert_eq!(search.fields(), [0, 2, 3]);
         // Each plan leaves a list row.
         let mut last = plan(900.0, Mode::Replace);
         for h in (0..900).rev().step_by(10) {
             let p = plan(h as f32, Mode::Replace);
-            let count = |p: Plan| [p.labels, p.replacement, p.globs, p.options].iter().filter(|b| **b).count();
-            assert!(count(p) <= count(last), "{h}: parts only go as the box shrinks");
+            let count = |p: Plan| {
+                [p.labels, p.replacement, p.globs, p.options]
+                    .iter()
+                    .filter(|b| **b)
+                    .count()
+            };
+            assert!(
+                count(p) <= count(last),
+                "{h}: parts only go as the box shrinks"
+            );
             last = p;
         }
         let tiny = plan(99.0, Mode::Replace);
@@ -397,7 +453,11 @@ mod tests {
     #[test]
     fn the_highlight_uses_the_daemons_column_then_falls_back_to_the_text() {
         assert_eq!(highlight("let main = 1;", "main", false, 5), Some((4, 8)));
-        assert_eq!(highlight("let Main = 1;", "main", false, 5), Some((4, 8)), "case is not significant");
+        assert_eq!(
+            highlight("let Main = 1;", "main", false, 5),
+            Some((4, 8)),
+            "case is not significant"
+        );
         // A column past the clipped preview, or inside a character, finds the text.
         assert_eq!(highlight("let main = 1;", "main", false, 900), Some((4, 8)));
         assert_eq!(highlight("é main", "main", false, 2), Some((3, 7)));
@@ -406,17 +466,41 @@ mod tests {
         // A regex's length is unknown: the word at the column.
         assert_eq!(highlight("let main_fn(x)", "ma.n", true, 5), Some((4, 11)));
         assert_eq!(highlight("let", "x", true, 99), None);
-        assert_eq!(highlight("a-b", "-", true, 2), Some((1, 2)), "a non-word character is a run of one");
+        assert_eq!(
+            highlight("a-b", "-", true, 2),
+            Some((1, 2)),
+            "a non-word character is a run of one"
+        );
     }
 
     #[test]
     fn the_summary_counts_rows_and_files_and_says_when_the_cap_hid_more() {
         let rows = vec![
-            SearchResultRow { path: "a.rs".into(), line: 1, column: 1, preview: String::new(), replacement: None, worktree: "/w".into() },
-            SearchResultRow { path: "a.rs".into(), line: 2, column: 1, preview: String::new(), replacement: None, worktree: "/w".into() },
+            SearchResultRow {
+                path: "a.rs".into(),
+                line: 1,
+                column: 1,
+                preview: String::new(),
+                replacement: None,
+                worktree: "/w".into(),
+            },
+            SearchResultRow {
+                path: "a.rs".into(),
+                line: 2,
+                column: 1,
+                preview: String::new(),
+                replacement: None,
+                worktree: "/w".into(),
+            },
         ];
-        assert_eq!(summary(&rows, "match", "matches", false).as_deref(), Some("2 matches in 1 file"));
-        assert_eq!(summary(&rows[..1], "replacement", "replacements", true).as_deref(), Some("1 replacement in 1 file (the daemon stops at 2,000 rows)"));
+        assert_eq!(
+            summary(&rows, "match", "matches", false).as_deref(),
+            Some("2 matches in 1 file")
+        );
+        assert_eq!(
+            summary(&rows[..1], "replacement", "replacements", true).as_deref(),
+            Some("1 replacement in 1 file (the daemon stops at 2,000 rows)")
+        );
         assert_eq!(summary(&[], "match", "matches", false), None);
     }
 

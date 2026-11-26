@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::surface_scenes::{calm, press, press_with};
 use common::Rig;
+use common::surface_scenes::{calm, press, press_with};
 use thegn_gui::a11y::Tree;
 use thegn_gui::actions::UiAction;
 use thegn_gui::app::Focus;
@@ -39,16 +39,24 @@ fn panel_edge_accent(r: &Rig) -> bool {
     let panel = r.app.layout().panel.expect("panel shown");
     let ring = r.view.tokens().roles.focus_ring;
     r.scene.lists().any(|(_, l)| {
-        l.quads().iter().any(|q| {
-            q.border == ring && q.rect[2] > panel.w * 0.9 && q.rect[3] > panel.h * 0.9
-        })
+        l.quads()
+            .iter()
+            .any(|q| q.border == ring && q.rect[2] > panel.w * 0.9 && q.rect[3] > panel.h * 0.9)
     })
 }
 
 fn assert_panel_focused(r: &mut Rig, how: &str) {
-    assert_eq!(r.app.focus, Focus::Panel, "{how}: the panel has the keyboard");
+    assert_eq!(
+        r.app.focus,
+        Focus::Panel,
+        "{how}: the panel has the keyboard"
+    );
     let names = focused_names(r);
-    assert_eq!(names.len(), 1, "{how}: exactly one focused node, got {names:?}");
+    assert_eq!(
+        names.len(),
+        1,
+        "{how}: exactly one focused node, got {names:?}"
+    );
     assert!(
         r.app.panel_focus_hit().is_some() || panel_edge_accent(r),
         "{how}: a visible focus indicator on the panel (a ring on its row, or its accent edge)"
@@ -58,8 +66,15 @@ fn assert_panel_focused(r: &mut Rig, how: &str) {
 fn assert_sidebar_focused(r: &mut Rig, how: &str) {
     assert_eq!(r.app.focus, Focus::Sidebar, "{how}: back on the sidebar");
     let names = focused_names(r);
-    assert_eq!(names.len(), 1, "{how}: exactly one focused node, got {names:?}");
-    assert!(!panel_edge_accent(r), "{how}: the panel no longer shows focus");
+    assert_eq!(
+        names.len(),
+        1,
+        "{how}: exactly one focused node, got {names:?}"
+    );
+    assert!(
+        !panel_edge_accent(r),
+        "{how}: the panel no longer shows focus"
+    );
 }
 
 #[test]
@@ -102,5 +117,8 @@ fn an_empty_panel_still_shows_the_keyboard() {
         r.app.panel_focus_hit().is_none(),
         "the demo panel has no rows before its data arrives"
     );
-    assert!(panel_edge_accent(&r), "the whole panel wears the focus ring");
+    assert!(
+        panel_edge_accent(&r),
+        "the whole panel wears the focus ring"
+    );
 }

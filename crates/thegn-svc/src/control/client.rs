@@ -555,8 +555,9 @@ impl StreamGuard {
                 self.last_seq = Some(*seq);
                 Ok(())
             }
-            (StreamMode::Attach { .. }, EventFrame::InputAck { .. })
-                if self.last_seq.is_some() => Ok(()),
+            (StreamMode::Attach { .. }, EventFrame::InputAck { .. }) if self.last_seq.is_some() => {
+                Ok(())
+            }
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
                 self.check_identity(session)?;
                 let Some(last_seq) = self.last_seq else {

@@ -3773,8 +3773,13 @@ enum AttachClientMsg {
         #[serde(default)]
         seq: Option<u64>,
     },
-    Resize { rows: u16, cols: u16 },
-    Paste { text: String },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Paste {
+        text: String,
+    },
 }
 
 /// Warm-attach over WebSocket: the snapshot frame arrives first, then live
@@ -4080,17 +4085,21 @@ async fn pump_attach(
     // client id reattaches on another socket, closing this one must not
     // detach the replacement.
     let subscription = reply.subscription;
-    let client_advertised_input_ack = q
-        .caps
-        .as_deref()
-        .is_some_and(|caps| caps.split(',').any(|cap| cap == thegn_core::control_wire::FEATURE_INPUT_ACK_V1));
+    let client_advertised_input_ack = q.caps.as_deref().is_some_and(|caps| {
+        caps.split(',')
+            .any(|cap| cap == thegn_core::control_wire::FEATURE_INPUT_ACK_V1)
+    });
     let acknowledge_input = client_advertised_input_ack
-        && state.api.features().iter().any(|feature| {
-            feature == thegn_core::control_wire::FEATURE_INPUT_ACK_V1
-        });
+        && state
+            .api
+            .features()
+            .iter()
+            .any(|feature| feature == thegn_core::control_wire::FEATURE_INPUT_ACK_V1);
     let mut hello = hello_body(&state, &ctx);
     if acknowledge_input {
-        hello.features.push(thegn_core::control_wire::FEATURE_INPUT_ACK_V1.to_owned());
+        hello
+            .features
+            .push(thegn_core::control_wire::FEATURE_INPUT_ACK_V1.to_owned());
     }
     let hello = EventFrame::Hello(hello);
     if !super::http_liveness::send(&mut socket, Message::Binary(hello.encode().into())).await

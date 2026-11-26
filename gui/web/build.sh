@@ -15,13 +15,13 @@ dist="$here/dist"
 bindgen="${WASM_BINDGEN:-$repo/target/tools/bin/wasm-bindgen}"
 profile="${PROFILE:-release}"
 
-if [[ ! -x "$bindgen" ]]; then
+if [[ ! -x $bindgen ]]; then
   echo "build.sh: wasm-bindgen CLI not found at $bindgen (set WASM_BINDGEN)" >&2
   exit 1
 fi
 want="0.2.130"
 have="$("$bindgen" --version | awk '{print $2}')"
-if [[ "$have" != "$want" ]]; then
+if [[ $have != "$want" ]]; then
   echo "build.sh: wasm-bindgen CLI is $have, the crate is $want; they must match" >&2
   exit 1
 fi
@@ -37,7 +37,7 @@ CARGO_PROFILE_RELEASE_STRIP=debuginfo CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFIL
   --target wasm32-unknown-unknown --profile "$profile"
 
 out_dir="release"
-[[ "$profile" == "dev" ]] && out_dir="debug"
+[[ $profile == "dev" ]] && out_dir="debug"
 # CARGO_TARGET_DIR relocates the build products (a private gate build, a shared
 # box target dir); the default is the workspace's own target/.
 wasm="${CARGO_TARGET_DIR:-$gui/target}/wasm32-unknown-unknown/$out_dir/thegn_gui.wasm"
@@ -45,7 +45,7 @@ wasm="${CARGO_TARGET_DIR:-$gui/target}/wasm32-unknown-unknown/$out_dir/thegn_gui
 rm -rf "$dist"
 mkdir -p "$dist"
 "$bindgen" --target web --no-typescript --out-dir "$dist" "$wasm"
-if command -v wasm-opt >/dev/null 2>&1 && [[ "$profile" != "dev" ]]; then
+if command -v wasm-opt >/dev/null 2>&1 && [[ $profile != "dev" ]]; then
   # --converge reruns the passes to a fixed point: measured 2026-11-19 -0.18% raw,
   # -0.26% gzip, same behaviour (-Os/-O3 gain only 0.5-0.6% gzip and change inlining).
   wasm-opt -O2 --converge --enable-bulk-memory --enable-nontrapping-float-to-int \
@@ -58,7 +58,7 @@ fi
 : >"$dist/help-pages.txt"
 first=1
 for page in "$repo"/docs/help/*.md; do
-  [[ "$first" == 1 ]] || printf '\036' >>"$dist/help-pages.txt"
+  [[ $first == 1 ]] || printf '\036' >>"$dist/help-pages.txt"
   cat "$page" >>"$dist/help-pages.txt"
   first=0
 done
@@ -79,13 +79,13 @@ connect_extra=""
 origin_re='^(https?)://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$'
 extra_origins="${THEGN_WEB_CONNECT_ORIGINS:-}"
 for origin in ${extra_origins//,/ }; do
-  if [[ ! "$origin" =~ $origin_re ]]; then
+  if [[ ! $origin =~ $origin_re ]]; then
     echo "build.sh: THEGN_WEB_CONNECT_ORIGINS entry '$origin' is not a bare http(s) origin" >&2
     exit 1
   fi
   scheme="${BASH_REMATCH[1]}"
   host="${BASH_REMATCH[2]}"
-  if [[ "$scheme" == http && "$host" != localhost && "$host" != "[::1]" && ! "$host" =~ ^127(\.[0-9]{1,3}){3}$ ]]; then
+  if [[ $scheme == http && $host != localhost && $host != "[::1]" && ! $host =~ ^127(\.[0-9]{1,3}){3}$ ]]; then
     echo "build.sh: refusing plaintext non-loopback origin '$origin'; use https://" >&2
     exit 1
   fi
@@ -100,5 +100,5 @@ gz="$(gzip -9 -c "$dist/thegn_gui_bg.wasm" | wc -c | tr -d ' ')"
 echo "bundle: $dist"
 echo "  thegn_gui_bg.wasm  $size bytes ($gz gzipped)"
 echo "  help-pages.txt     $(stat -c %s "$dist/help-pages.txt" 2>/dev/null || stat -f %z "$dist/help-pages.txt") bytes (fetched the first time the help opens)"
-[[ -z "$connect_extra" ]] || echo "  connect-src pinned:$connect_extra"
+[[ -z $connect_extra ]] || echo "  connect-src pinned:$connect_extra"
 echo "  serve: python3 -m http.server -d $dist 8090  →  http://127.0.0.1:8090/#demo"

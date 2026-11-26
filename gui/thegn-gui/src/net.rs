@@ -45,11 +45,11 @@ pub fn clamp_geometry(rows: u16, cols: u16) -> (u16, u16) {
 }
 
 pub mod bindings;
-pub mod launch;
 mod channel;
 pub mod facts;
 pub mod fault;
 mod keymodes;
+pub mod launch;
 mod pending;
 pub mod review;
 pub mod routes;
@@ -917,7 +917,10 @@ pub enum NetCmd {
     /// Fetch the launch catalog.
     LaunchCatalog { generation: u64 },
     /// Open a daemon catalog entry in the selected worktree.
-    LaunchOpen { body: thegn_proto::control_dto::LaunchOpenReq, generation: u64 },
+    LaunchOpen {
+        body: thegn_proto::control_dto::LaunchOpenReq,
+        generation: u64,
+    },
     /// Detach everything and stop.
     Shutdown,
 }
@@ -1092,9 +1095,15 @@ pub enum NetEvent {
         result: Result<thegn_proto::control_dto::SearchReplaceReply, MutationError>,
     },
     /// Launch catalog read result.
-    LaunchCatalogResult { generation: u64, result: Result<thegn_proto::control_dto::LaunchCatalogReply, MutationError> },
+    LaunchCatalogResult {
+        generation: u64,
+        result: Result<thegn_proto::control_dto::LaunchCatalogReply, MutationError>,
+    },
     /// Launch open result.
-    LaunchOpenResult { generation: u64, result: Result<thegn_proto::control_dto::LaunchOpenReply, MutationError> },
+    LaunchOpenResult {
+        generation: u64,
+        result: Result<thegn_proto::control_dto::LaunchOpenReply, MutationError>,
+    },
     /// Completion of a catalog action invocation.
     SessionActionResult {
         /// Request generation echoed by the driver.
@@ -1196,7 +1205,10 @@ impl MutationError {
 
     /// The provider (or the daemon build) has no such operation.
     pub fn is_unimplemented(&self) -> bool {
-        matches!(self.code.as_deref(), Some("unimplemented" | "not_implemented"))
+        matches!(
+            self.code.as_deref(),
+            Some("unimplemented" | "not_implemented")
+        )
     }
 }
 

@@ -73,7 +73,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if explicit_target && args.forwarded_socket.is_none() && inherited_socket.is_some() {
         eprintln!(
             "thegn-gui: {} given inside a thegn pane: using {}, not this pane's daemon",
-            if args.profile.is_some() { "--profile" } else { "--socket" },
+            if args.profile.is_some() {
+                "--profile"
+            } else {
+                "--socket"
+            },
             if args.profile.is_some() {
                 "that profile's own daemon"
             } else {
@@ -228,7 +232,10 @@ mod tests {
 
     #[test]
     fn a_demo_before_the_first_normal_launch_does_not_consume_first_run() {
-        assert!(!first_run_eligible(true, false, false), "demo never opens setup");
+        assert!(
+            !first_run_eligible(true, false, false),
+            "demo never opens setup"
+        );
         // A demo may have written window/session state, but those files do
         // not make an otherwise fresh normal launch ineligible.
         assert!(first_run_eligible(false, false, false));

@@ -140,9 +140,9 @@ fn layout_storage() -> Result<web_sys::Storage, String> {
 /// `Err`: storage could not be read, with a sentence for the user.
 pub(crate) fn load_session(origin: &str) -> Result<Option<String>, String> {
     let storage = layout_storage()?;
-    let doc = storage
-        .get_item(&layout_key(origin))
-        .map_err(|_| "browser storage could not be read: the saved layout was not restored".to_string())?;
+    let doc = storage.get_item(&layout_key(origin)).map_err(|_| {
+        "browser storage could not be read: the saved layout was not restored".to_string()
+    })?;
     Ok(doc.filter(|doc| {
         let fits = doc.len() <= crate::app::session::MAX_PERSISTED_SESSION_BYTES;
         if !fits {
@@ -160,7 +160,10 @@ pub(crate) fn save_session(origin: &str, doc: &str) -> Result<(), String> {
     };
     layout_storage()?
         .set_item(&layout_key(origin), doc)
-        .map_err(|_| "browser storage refused the layout (full or blocked): it will not be remembered".to_string())
+        .map_err(|_| {
+            "browser storage refused the layout (full or blocked): it will not be remembered"
+                .to_string()
+        })
 }
 
 fn forget_layout(origin: &str) {
@@ -501,7 +504,9 @@ pub(crate) fn save_setup_progress(cfg: &crate::shell::ClientConfig) -> Result<()
             .map_err(|e| format!("stored config is invalid: {e}"))?,
         None => serde_json::json!({}),
     };
-    let object = value.as_object_mut().ok_or("stored config is not an object")?;
+    let object = value
+        .as_object_mut()
+        .ok_or("stored config is not an object")?;
     if cfg.setup_step == 0 {
         object.remove("setup_step");
     } else {

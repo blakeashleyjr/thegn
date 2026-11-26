@@ -1232,12 +1232,12 @@ impl Keymap {
             let Ok(seq) = parse(spec) else {
                 continue;
             };
-            let when = if matches!(action, UiAction::SetInputMode(_)) || !starts_bare_printable(&seq)
-            {
-                Ctxs::GLOBAL
-            } else {
-                Ctxs::UI
-            };
+            let when =
+                if matches!(action, UiAction::SetInputMode(_)) || !starts_bare_printable(&seq) {
+                    Ctxs::GLOBAL
+                } else {
+                    Ctxs::UI
+                };
             self.bindings.retain(|binding| {
                 !(binding.source == Source::User
                     && (binding.action == action

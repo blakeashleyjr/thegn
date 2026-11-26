@@ -94,13 +94,19 @@ fn layout_delta_schedules_one_full_frame_then_attached_quiet_wake_skips() {
         pane: visible_pane,
         status: PaneStatus::Attached { cols: 80, rows: 24 },
     }));
-    assert!(matches!(a.panes[&visible_pane].status, PaneStatus::Attached { .. }));
+    assert!(matches!(
+        a.panes[&visible_pane].status,
+        PaneStatus::Attached { .. }
+    ));
 
     // Settle startup/layout and attach damage before the reducer's layout-only delta.
     a.take_damage();
     let old_tree = a.tabs[a.active].tree.clone();
     a.update(UiEvent::Action(UiAction::LayoutPreset("even-rows".into())));
-    assert_ne!(a.tabs[a.active].tree, old_tree, "the visible tab layout changed");
+    assert_ne!(
+        a.tabs[a.active].tree, old_tree,
+        "the visible tab layout changed"
+    );
     let (delta_damage, urgent) = a.take_damage();
     assert!(delta_damage.full || delta_damage.switch || delta_damage.chrome);
     assert!(!delta_damage.bars && !delta_damage.statusbar && !delta_damage.sidebar);
@@ -109,17 +115,27 @@ fn layout_delta_schedules_one_full_frame_then_attached_quiet_wake_skips() {
     core.merge(delta_damage, urgent);
     let mut painter = LayoutDeltaPainter::default();
     let now = Instant::now();
-    assert_eq!(core.schedule(now), Pace::Now, "the delta schedules a redraw");
+    assert_eq!(
+        core.schedule(now),
+        Pace::Now,
+        "the delta schedules a redraw"
+    );
     assert_eq!(core.frame(now, &mut painter), RenderPlan::Full);
     assert_eq!((painter.full_rebuilds, painter.presents), (1, 1));
 
     // The pane remains attached. A spurious wake with no new app damage skips all painter work.
-    assert!(matches!(a.panes[&visible_pane].status, PaneStatus::Attached { .. }));
+    assert!(matches!(
+        a.panes[&visible_pane].status,
+        PaneStatus::Attached { .. }
+    ));
     let effects = a.update(UiEvent::Net(NetEvent::PaneStatus {
         pane: visible_pane,
         status: PaneStatus::Attached { cols: 80, rows: 24 },
     }));
-    assert!(effects.is_empty(), "an unchanged attached status has no effects");
+    assert!(
+        effects.is_empty(),
+        "an unchanged attached status has no effects"
+    );
     let (attached_damage, attached_urgent) = a.take_damage();
     core.merge(attached_damage, attached_urgent);
     assert_eq!(core.schedule(now), Pace::Idle);
@@ -183,7 +199,10 @@ fn native_host_only_actions_report_the_platform_gap_without_network_effects() {
         let fx = a.update(named(Key::Enter));
         assert!(a.palette.is_none(), "palette activation closes normally");
         assert_eq!(a.notice.as_deref(), Some(expected));
-        assert!(nets(&fx).is_empty(), "host-only feedback must not call the daemon");
+        assert!(
+            nets(&fx).is_empty(),
+            "host-only feedback must not call the daemon"
+        );
         let (damage, urgent) = a.take_damage();
         assert!(damage.statusbar, "feedback must repaint the status area");
         assert!(urgent, "feedback must be visible immediately");
@@ -220,7 +239,10 @@ fn profile_picker_opens_injected_choices_and_emits_only_the_selected_profile() {
 fn browser_profile_action_reports_its_platform_limit_immediately() {
     let mut a = app();
     let fx = a.update(UiEvent::Action(UiAction::SwitchProfile));
-    assert!(a.palette.is_none(), "the browser has no native profile picker");
+    assert!(
+        a.palette.is_none(),
+        "the browser has no native profile picker"
+    );
     assert_eq!(
         a.notice.as_deref(),
         Some("Profile switching requires the native desktop client.")
@@ -243,7 +265,10 @@ fn redraw_is_searchable_and_dispatches_from_the_palette_by_keyboard_and_pointer(
     assert_eq!(items[0].action, UiAction::Redraw);
     let fx = a.update(named(Key::Enter));
     assert!(a.palette.is_none());
-    assert!(nets(&fx).is_empty(), "palette redraw does not refresh daemon state");
+    assert!(
+        nets(&fx).is_empty(),
+        "palette redraw does not refresh daemon state"
+    );
     assert_eq!(plan_of(&mut a), RenderPlan::Full);
 
     a.take_damage();
@@ -261,7 +286,10 @@ fn redraw_is_searchable_and_dispatches_from_the_palette_by_keyboard_and_pointer(
         pressed: true,
     });
     assert!(a.palette.is_none());
-    assert!(nets(&fx).is_empty(), "palette redraw does not refresh daemon state");
+    assert!(
+        nets(&fx).is_empty(),
+        "palette redraw does not refresh daemon state"
+    );
     assert_eq!(plan_of(&mut a), RenderPlan::Full);
 }
 
@@ -580,7 +608,10 @@ fn hidden_terminal_output_updates_content_without_pane_damage() {
         height: 700,
     });
     a.update(UiEvent::Action(UiAction::FocusSidebar));
-    assert!(a.layout().panes.is_empty(), "the sidebar replaces the panes");
+    assert!(
+        a.layout().panes.is_empty(),
+        "the sidebar replaces the panes"
+    );
     plan_of(&mut a);
 
     let term = a.panes[&id].term.clone();
@@ -621,7 +652,10 @@ fn leaving_the_narrow_terminal_zone_closes_its_live_search() {
 
     assert_eq!(a.focus, Focus::Sidebar);
     assert!(a.layout().sidebar.is_some());
-    assert!(a.search().is_none(), "hidden pane no longer owns search input");
+    assert!(
+        a.search().is_none(),
+        "hidden pane no longer owns search input"
+    );
 
     a.update(UiEvent::Action(UiAction::ToggleSidebar));
     assert_eq!(a.focus, Focus::Center);
@@ -672,7 +706,10 @@ fn hidden_sidebar_update_preserves_and_reclamps_scroll() {
 
     a.update(UiEvent::Action(UiAction::FocusSidebar));
     let new_max = a.max_scroll();
-    assert!(new_max > 0.0, "the hidden sidebar still has scrollable rows");
+    assert!(
+        new_max > 0.0,
+        "the hidden sidebar still has scrollable rows"
+    );
     assert!(new_max < old_max, "the roster update shortened the list");
     assert_eq!(a.scroll, new_max);
     assert_eq!(a.scroll_target, new_max);
@@ -1254,20 +1291,29 @@ fn git_refresh_is_debounced_after_output_and_no_deadline_exists_when_idle() {
 #[test]
 fn daemon_view_stream_replaces_the_gui_git_poll_after_pane_output() {
     let mut a = app();
-    a.update(UiEvent::Net(NetEvent::Features(crate::net::DaemonFeatures {
-        views_v1: true,
-        ..Default::default()
-    })));
-    let fx = a.update(UiEvent::Action(UiAction::AttachSession("build-7f3a".into())));
+    a.update(UiEvent::Net(NetEvent::Features(
+        crate::net::DaemonFeatures {
+            views_v1: true,
+            ..Default::default()
+        },
+    )));
+    let fx = a.update(UiEvent::Action(UiAction::AttachSession(
+        "build-7f3a".into(),
+    )));
     let NetCmd::Attach { term, .. } = nets(&fx)[0] else {
         panic!()
     };
     term.feed(b"git commit\n");
     term.mark_dirty();
 
-    a.update(UiEvent::PaneOutput { now: Instant::now() });
+    a.update(UiEvent::PaneOutput {
+        now: Instant::now(),
+    });
 
-    assert!(a.git_due.is_empty(), "the daemon watcher pushes view updates");
+    assert!(
+        a.git_due.is_empty(),
+        "the daemon watcher pushes view updates"
+    );
 }
 
 #[test]
@@ -1360,12 +1406,18 @@ fn paste_reads_the_clipboard_and_brackets_when_asked() {
     a.update(UiEvent::Action(UiAction::FocusSidebar));
     assert!(a.layout().panes.is_empty());
     let fx = a.update(UiEvent::Action(UiAction::Paste));
-    assert!(fx.iter().all(|effect| !matches!(effect, Effect::ReadClipboard)));
+    assert!(
+        fx.iter()
+            .all(|effect| !matches!(effect, Effect::ReadClipboard))
+    );
     let fx = a.update(UiEvent::Paste("hidden terminal".into()));
     assert!(nets(&fx).is_empty());
     a.update(UiEvent::Action(UiAction::FocusCenter));
     let fx = a.update(UiEvent::Action(UiAction::Paste));
-    assert!(fx.iter().any(|effect| matches!(effect, Effect::ReadClipboard)));
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, Effect::ReadClipboard))
+    );
     a.update(UiEvent::Action(UiAction::FocusSidebar));
     let fx = a.update(UiEvent::Paste("late clipboard response".into()));
     assert!(nets(&fx).is_empty());
@@ -1605,7 +1657,11 @@ fn font_picker_opens_on_the_bundled_list_and_refreshes_when_installed_fonts_arri
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    let loads = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::LoadSystemFonts)).count();
+    let loads = |fx: &[Effect]| {
+        fx.iter()
+            .filter(|e| matches!(e, Effect::LoadSystemFonts))
+            .count()
+    };
     let fx = a.update(UiEvent::Action(UiAction::SwitchFont));
     assert_eq!(loads(&fx), 1, "the first use asks for the installed fonts");
     assert!(

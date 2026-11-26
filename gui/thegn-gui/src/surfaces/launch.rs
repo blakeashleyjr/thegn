@@ -13,7 +13,13 @@ pub enum KindFilter {
 }
 
 impl KindFilter {
-    pub const ALL: [Self; 5] = [Self::All, Self::Preset, Self::Agent, Self::Tool, Self::Shell];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Preset,
+        Self::Agent,
+        Self::Tool,
+        Self::Shell,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -57,12 +63,18 @@ pub struct LaunchState {
 impl LaunchState {
     pub fn filtered(&self) -> Vec<&LaunchCatalogEntry> {
         let query = self.filter.text().to_lowercase();
-        let mut rows: Vec<_> = self.entries
+        let mut rows: Vec<_> = self
+            .entries
             .iter()
             .filter(|entry| self.kind.accepts(&entry.kind))
             .filter_map(|entry| score(entry, &query).map(|score| (score, entry)))
             .collect();
-        rows.sort_by(|(ascore, a), (bscore, b)| ascore.cmp(bscore).then_with(|| a.label.cmp(&b.label)).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_by(|(ascore, a), (bscore, b)| {
+            ascore
+                .cmp(bscore)
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         rows.into_iter().map(|(_, entry)| entry).collect()
     }
 
@@ -98,7 +110,13 @@ pub struct Failure {
 /// Words for a failed `launch.catalog` / `launch.open`, by the daemon's code.
 pub fn explain(error: &crate::net::MutationError) -> Failure {
     let detail = error.message.trim();
-    let with = |head: &str| if detail.is_empty() { head.to_string() } else { format!("{head}: {detail}") };
+    let with = |head: &str| {
+        if detail.is_empty() {
+            head.to_string()
+        } else {
+            format!("{head}: {detail}")
+        }
+    };
     let (text, reload) = match error.code.as_deref() {
         Some("no_scope") => (
             "Launching needs the exec scope, which this connection lacks. Pair again with a token that grants it.".to_string(),
@@ -131,17 +149,27 @@ pub fn explain(error: &crate::net::MutationError) -> Failure {
 }
 
 fn score(entry: &LaunchCatalogEntry, query: &str) -> Option<u8> {
-    if query.is_empty() { return Some(0); }
+    if query.is_empty() {
+        return Some(0);
+    }
     let label = entry.label.to_lowercase();
     let kind = entry.kind.to_lowercase();
     let description = entry.description.to_lowercase();
-    if label == query { Some(0) }
-    else if label.starts_with(query) { Some(1) }
-    else if label.split_whitespace().any(|word| word.starts_with(query)) { Some(2) }
-    else if label.contains(query) { Some(3) }
-    else if kind.contains(query) { Some(4) }
-    else if description.contains(query) { Some(5) }
-    else { None }
+    if label == query {
+        Some(0)
+    } else if label.starts_with(query) {
+        Some(1)
+    } else if label.split_whitespace().any(|word| word.starts_with(query)) {
+        Some(2)
+    } else if label.contains(query) {
+        Some(3)
+    } else if kind.contains(query) {
+        Some(4)
+    } else if description.contains(query) {
+        Some(5)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +190,12 @@ mod tests {
     fn kind_and_text_filters_compose_over_labels_and_descriptions() {
         let state = LaunchState {
             entries: vec![
-                entry("preset:review", "preset", "Review", "Two panes for code review"),
+                entry(
+                    "preset:review",
+                    "preset",
+                    "Review",
+                    "Two panes for code review",
+                ),
                 entry("agent:code", "agent", "Code agent", "Review code"),
                 entry("shell", "shell", "Shell", "Interactive command line"),
             ],
@@ -179,25 +212,70 @@ mod tests {
     }
 
     fn err(code: &str, message: &str) -> crate::net::MutationError {
-        crate::net::MutationError { code: Some(code.into()), message: message.into() }
+        crate::net::MutationError {
+            code: Some(code.into()),
+            message: message.into(),
+        }
     }
 
     #[test]
     fn launch_failures_are_explained_by_code_and_an_unknown_id_reloads_the_list() {
         let scope = explain(&err("no_scope", "missing required scope: exec"));
-        assert!(scope.text.contains("needs the exec scope") && !scope.reload, "{}", scope.text);
+        assert!(
+            scope.text.contains("needs the exec scope") && !scope.reload,
+            "{}",
+            scope.text
+        );
         let gone = explain(&err("not_found", "unknown launch id preset:nope"));
-        assert!(gone.reload && gone.text.contains("no longer in the daemon's launch catalog"), "{}", gone.text);
-        assert!(explain(&err("failed_precondition", "preset has no commands")).text.contains("preset has no commands"));
-        assert!(explain(&err("bad_request", "env key HOME is not allowed")).text.contains("HOME"));
-        assert!(explain(&err("forbidden_topic", "")).text.contains("--allow-topic launch"));
+        assert!(
+            gone.reload
+                && gone
+                    .text
+                    .contains("no longer in the daemon's launch catalog"),
+            "{}",
+            gone.text
+        );
+        assert!(
+            explain(&err("failed_precondition", "preset has no commands"))
+                .text
+                .contains("preset has no commands")
+        );
+        assert!(
+            explain(&err("bad_request", "env key HOME is not allowed"))
+                .text
+                .contains("HOME")
+        );
+        assert!(
+            explain(&err("forbidden_topic", ""))
+                .text
+                .contains("--allow-topic launch")
+        );
         assert!(explain(&err("unavailable", "")).text.contains("busy"));
-        assert!(explain(&err("rate_limited", "")).text.contains("busy"), "429 is the busy answer now");
+        assert!(
+            explain(&err("rate_limited", "")).text.contains("busy"),
+            "429 is the busy answer now"
+        );
         let unknown = explain(&err("outcome_unknown", ""));
-        assert!(unknown.text.contains("may have started") && unknown.text.contains("outcome unknown") && !unknown.reload, "{}", unknown.text);
-        assert!(explain(&err("in_progress", "")).text.contains("already running"));
-        assert!(explain(&err("gone", "")).reload, "a vanished entry reloads the list");
-        assert_eq!(explain(&crate::net::MutationError::from("connection reset")).text, "connection reset");
+        assert!(
+            unknown.text.contains("may have started")
+                && unknown.text.contains("outcome unknown")
+                && !unknown.reload,
+            "{}",
+            unknown.text
+        );
+        assert!(
+            explain(&err("in_progress", ""))
+                .text
+                .contains("already running")
+        );
+        assert!(
+            explain(&err("gone", "")).reload,
+            "a vanished entry reloads the list"
+        );
+        assert_eq!(
+            explain(&crate::net::MutationError::from("connection reset")).text,
+            "connection reset"
+        );
     }
 
     #[test]
@@ -212,7 +290,16 @@ mod tests {
             ..LaunchState::default()
         };
         let mut state = state;
-        state.filter.apply(crate::ui::text_input::Edit::Insert("review".into()));
-        assert_eq!(state.filtered().into_iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["c", "b", "a", "d"]);
+        state
+            .filter
+            .apply(crate::ui::text_input::Edit::Insert("review".into()));
+        assert_eq!(
+            state
+                .filtered()
+                .into_iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b", "a", "d"]
+        );
     }
 }

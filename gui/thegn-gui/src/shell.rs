@@ -604,9 +604,7 @@ impl Shell {
         use crate::platform_touch::Gesture;
         let (x, y, button, activate_ime) = match gesture {
             Gesture::Tap { x, y } => (x, y, Some(crate::app::PointerButton::Left), true),
-            Gesture::ContextMenu { x, y } => {
-                (x, y, Some(crate::app::PointerButton::Right), false)
-            }
+            Gesture::ContextMenu { x, y } => (x, y, Some(crate::app::PointerButton::Right), false),
             Gesture::Scroll { dx, dy } => {
                 self.update(
                     UiEvent::Wheel {
@@ -697,9 +695,13 @@ impl Shell {
         let problems = opts.config.apply(&mut app, &mut keys);
         let first_run = {
             #[cfg(not(target_arch = "wasm32"))]
-            { opts.setup_first_run }
+            {
+                opts.setup_first_run
+            }
             #[cfg(target_arch = "wasm32")]
-            { false }
+            {
+                false
+            }
         };
         // Both clients restore the durable checkpoint before the first App
         // event. Only the native launcher has automatic first-run opening.
@@ -1107,7 +1109,8 @@ impl Shell {
             }
         };
         let mut preserve = Vec::new();
-        if self.opts.launch_overrides.option_as_meta && edited != Some(ConfigSetting::OptionAsMeta) {
+        if self.opts.launch_overrides.option_as_meta && edited != Some(ConfigSetting::OptionAsMeta)
+        {
             preserve.push("option_as_meta");
         }
         if self.opts.launch_overrides.app_first && edited != Some(ConfigSetting::AppFirst) {
@@ -1116,7 +1119,8 @@ impl Shell {
         if self.opts.launch_overrides.osc52_write && edited != Some(ConfigSetting::Osc52Write) {
             preserve.push("osc52_write");
         }
-        if self.opts.launch_overrides.reduced_motion && edited != Some(ConfigSetting::ReducedMotion) {
+        if self.opts.launch_overrides.reduced_motion && edited != Some(ConfigSetting::ReducedMotion)
+        {
             preserve.push("reduced_motion");
         }
         let out = cfg.patch_toml_preserving(&src, &preserve);
@@ -1266,21 +1270,28 @@ impl Shell {
                 Effect::Net(cmd) => self.net.send(cmd),
                 #[cfg(not(target_arch = "wasm32"))]
                 Effect::OpenProfile(profile) => {
-                    let result = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
-                        launch_profile_window(
-                            exe,
-                            profile.clone(),
-                            self.opts.profile_environment.clone(),
-                            self.proxy.clone(),
-                        )
-                    });
+                    let result =
+                        std::env::current_exe()
+                            .map_err(|e| e.to_string())
+                            .and_then(|exe| {
+                                launch_profile_window(
+                                    exe,
+                                    profile.clone(),
+                                    self.opts.profile_environment.clone(),
+                                    self.proxy.clone(),
+                                )
+                            });
                     if let Err(error) = result {
-                        let _ = self.app.update(UiEvent::Notice(format!("Could not open profile {profile}: {error}")));
+                        let _ = self.app.update(UiEvent::Notice(format!(
+                            "Could not open profile {profile}: {error}"
+                        )));
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 Effect::OpenProfile(_) => {
-                    let _ = self.app.update(UiEvent::Notice("Profile switching requires a native desktop client.".into()));
+                    let _ = self.app.update(UiEvent::Notice(
+                        "Profile switching requires a native desktop client.".into(),
+                    ));
                 }
                 // Desktop: exit. Browser: a tab does not close itself, so detach
                 // returns to the landing state (`detach`); either way the daemon
@@ -1363,9 +1374,9 @@ impl Shell {
                             self.apply(fx, event_loop);
                         }
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                            let fx = self
-                                .app
-                                .update(UiEvent::MediaSnapshot(Err("media worker is unavailable".into())));
+                            let fx = self.app.update(UiEvent::MediaSnapshot(Err(
+                                "media worker is unavailable".into(),
+                            )));
                             self.apply(fx, event_loop);
                         }
                     }
@@ -1536,7 +1547,8 @@ impl Shell {
             A11yEvent::ActionRequested(request) => {
                 let map = self.app.hit_map().lock().clone();
                 let tree = crate::a11y::Tree::from_app(&self.app, &map);
-                if let Some((id, action)) = crate::a11y::native::action_for_request(&tree, &request) {
+                if let Some((id, action)) = crate::a11y::native::action_for_request(&tree, &request)
+                {
                     let effects = if action == accesskit::Action::Focus {
                         tree.focus(id, &mut self.app)
                     } else {
@@ -1653,9 +1665,7 @@ impl Shell {
         if let Err(error) = spawned {
             log::error!("could not start the font scan: {error}");
             self.font_scan_started = false;
-            let _ = self
-                .proxy
-                .send_event(UserEvent::SystemFonts(None));
+            let _ = self.proxy.send_event(UserEvent::SystemFonts(None));
         }
     }
 
@@ -1847,12 +1857,12 @@ impl Shell {
     fn sync_ime(&mut self) {
         let Some(g) = &self.gfx else { return };
         let target = self.app.ime_target();
-        let mobile_focused = !cfg!(any(target_os = "ios", target_os = "android"))
-            || self.app.window_focused;
+        let mobile_focused =
+            !cfg!(any(target_os = "ios", target_os = "android")) || self.app.window_focused;
         let allowed = mobile_focused
             && (target != ImeTarget::Nowhere
-            || (cfg!(any(target_os = "ios", target_os = "android"))
-                && self.app.touch_accessory_visible()));
+                || (cfg!(any(target_os = "ios", target_os = "android"))
+                    && self.app.touch_accessory_visible()));
         if allowed != self.ime.allowed {
             g.window.set_ime_allowed(allowed);
             self.ime = ImeState {
@@ -2084,7 +2094,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             UserEvent::SystemFonts(scanned) => self.system_fonts_ready(scanned, event_loop),
             #[cfg(not(target_arch = "wasm32"))]
             UserEvent::ProfileStartupFailed(n) => self.update(UiEvent::Notice(n), event_loop),
-            UserEvent::MediaSnapshot(result) => self.update(UiEvent::MediaSnapshot(result), event_loop),
+            UserEvent::MediaSnapshot(result) => {
+                self.update(UiEvent::MediaSnapshot(result), event_loop)
+            }
             UserEvent::HelpPages(result) => self.update(UiEvent::HelpPages(result), event_loop),
             #[cfg(target_arch = "wasm32")]
             UserEvent::ImePreedit { session, text }
@@ -2510,7 +2522,11 @@ fn spawn_media_worker(
                 // `thegn_media`'s types stop here: the app sees the GUI's own.
                 let result = runtime
                     .block_on(run_media_command(command, enqueued_at))
-                    .map(|snapshot| snapshot.as_ref().map(crate::surfaces::media::MediaSnapshot::from));
+                    .map(|snapshot| {
+                        snapshot
+                            .as_ref()
+                            .map(crate::surfaces::media::MediaSnapshot::from)
+                    });
                 let _ = proxy.send_event(UserEvent::MediaSnapshot(result));
             }
         })

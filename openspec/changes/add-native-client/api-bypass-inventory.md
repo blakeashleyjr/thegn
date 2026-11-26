@@ -810,11 +810,10 @@ Lines each slice deletes:
   Status: every preference group now lives in `client-prefs.json` (sidebar,
   monitor and keymap earlier; palette usage, yank registers and panel state with
   the `palette`, `registers` and `panel` migration groups), and `thegn session
-  move` carries the sidebar entries between profiles' documents. Three of the
+move` carries the sidebar entries between profiles' documents. Three of the
   five files left the ratchet. `run_palette_db.rs` and `loading/track.rs` stay:
   their matches are the palette's other database-backed pickers and the loading
-  screen's environment read, never preferences, so they belong to slices 15 and
-  13. `panel_util.rs` (a `Command::new` for the editor launch) and `palette.rs`
+  screen's environment read, never preferences, so they belong to slices 15 and 13. `panel_util.rs` (a `Command::new` for the editor launch) and `palette.rs`
   (workspace and folder rows) lost their preference database calls but stay
   pinned for those other reasons.
 - Slice 3, Statusbar and masthead widgets (10): `hydrate_weather.rs`, `hydrate_calendar.rs`, `calendar_docs.rs`, `handlers/calendar.rs`, `fleet_read.rs`, `handlers/usage_alert.rs`, `metrics.rs`, `measure/disk.rs`, `measure/loc.rs`, `measure/mod.rs`.

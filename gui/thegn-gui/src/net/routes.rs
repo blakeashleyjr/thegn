@@ -72,7 +72,12 @@ pub fn bindings_list(worktree: &str) -> String {
 
 /// `GET /v1/git/diff`: the file list of `worktree`, or one file's hunks when
 /// `path` is given, against `against` (`index`, `head`, `base`) when given.
-pub fn git_diff(worktree: &str, path: Option<&str>, against: Option<&str>, offset: usize) -> String {
+pub fn git_diff(
+    worktree: &str,
+    path: Option<&str>,
+    against: Option<&str>,
+    offset: usize,
+) -> String {
     let mut url = format!("{GIT_DIFF}?worktree={}", escape(worktree));
     if let Some(path) = path {
         url.push_str(&format!("&path={}", escape(path)));
@@ -120,7 +125,10 @@ mod tests {
 
     #[test]
     fn the_diff_route_builds_every_shape_the_drivers_ask_for() {
-        assert_eq!(git_diff("/w", None, None, 0), "/v1/git/diff?worktree=/w&offset=0");
+        assert_eq!(
+            git_diff("/w", None, None, 0),
+            "/v1/git/diff?worktree=/w&offset=0"
+        );
         assert_eq!(
             git_diff("/w", None, Some("head"), 5),
             "/v1/git/diff?worktree=/w&against=head&offset=5"

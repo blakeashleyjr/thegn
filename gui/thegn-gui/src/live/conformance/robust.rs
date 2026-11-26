@@ -31,7 +31,11 @@ fn asked_timeout(d: &Daemon, method: &str, route: &str) -> Option<Duration> {
 }
 
 fn fault(method: &'static str, route: &'static str, reply: Reply) -> Fault {
-    Fault { method, route, reply }
+    Fault {
+        method,
+        route,
+        reply,
+    }
 }
 
 async fn live(d: &Daemon) -> (Harness, tokio::task::JoinHandle<()>) {
@@ -39,7 +43,8 @@ async fn live(d: &Daemon) -> (Harness, tokio::task::JoinHandle<()>) {
     let client = Client::new(Arc::new(Scripted(d.clone())));
     let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
     h.until("connection", |t| {
-        t.iter().any(|e| matches!(e, NetEvent::Conn(ConnState::Connected)))
+        t.iter()
+            .any(|e| matches!(e, NetEvent::Conn(ConnState::Connected)))
     })
     .await;
     (h, driver)
@@ -50,7 +55,11 @@ fn every_call_hands_the_library_its_budget() {
     let d = scripted(Daemons::Old);
     run_local(async {
         let (h, driver) = live(&d).await;
-        h.send(NetCmd::GitDiffList { worktree: "/demo".into(), offset: 0, req: 1 });
+        h.send(NetCmd::GitDiffList {
+            worktree: "/demo".into(),
+            offset: 0,
+            req: 1,
+        });
         h.send(NetCmd::GitSync {
             worktree: "/demo".into(),
             op: thegn_proto::control_dto::GitSyncOp::Fetch,
@@ -90,25 +99,45 @@ fn every_call_hands_the_library_its_budget() {
         let term = PaneTerm::new(24, 80);
         open_shell(&h, &term, 24, 80);
         h.until("every reply", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::GitDiffList { req: 1, .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::GitResult { req: 2, .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::SearchQueryResult { .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::LaunchOpenResult { .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::CiResult { req: 3, .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::PaneSession { pane: 1, .. }))
+            t.iter()
+                .any(|e| matches!(e, NetEvent::GitDiffList { req: 1, .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::GitResult { req: 2, .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::SearchQueryResult { .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::LaunchOpenResult { .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::CiResult { req: 3, .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::PaneSession { pane: 1, .. }))
         })
         .await;
         let secs = Duration::from_secs;
-        assert_eq!(asked_timeout(&d, "GET", routes::GIT_DIFF), Some(secs(15)), "a read is short");
+        assert_eq!(
+            asked_timeout(&d, "GET", routes::GIT_DIFF),
+            Some(secs(15)),
+            "a read is short"
+        );
         assert_eq!(
             asked_timeout(&d, "POST", routes::GIT_SYNC),
             Some(secs(15 * 60 + 30)),
             "a git mutation gets the daemon's deadline plus 30 s"
         );
-        assert_eq!(asked_timeout(&d, "POST", routes::SEARCH_QUERY), Some(secs(25)));
-        assert_eq!(asked_timeout(&d, "POST", routes::LAUNCH_OPEN), Some(secs(60)));
+        assert_eq!(
+            asked_timeout(&d, "POST", routes::SEARCH_QUERY),
+            Some(secs(25))
+        );
+        assert_eq!(
+            asked_timeout(&d, "POST", routes::LAUNCH_OPEN),
+            Some(secs(60))
+        );
         assert_eq!(asked_timeout(&d, "POST", routes::CI_RERUN), Some(secs(60)));
-        assert_eq!(asked_timeout(&d, "POST", routes::SESSIONS), Some(secs(60)), "opening a session starts a process");
+        assert_eq!(
+            asked_timeout(&d, "POST", routes::SESSIONS),
+            Some(secs(60)),
+            "opening a session starts a process"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -117,7 +146,10 @@ fn every_call_hands_the_library_its_budget() {
 #[test]
 fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once() {
     let d = scripted(Daemons::Old);
-    d.0.lock().unwrap().faults.push(fault("POST", routes::GIT_SYNC, Reply::Timeout));
+    d.0.lock()
+        .unwrap()
+        .faults
+        .push(fault("POST", routes::GIT_SYNC, Reply::Timeout));
     run_local(async {
         let (h, driver) = live(&d).await;
         h.send(NetCmd::GitSync {
@@ -125,8 +157,11 @@ fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once(
             op: thegn_proto::control_dto::GitSyncOp::Push,
             req: 7,
         });
-        h.until("the result", |t| t.iter().any(|e| matches!(e, NetEvent::GitResult { req: 7, .. })))
-            .await;
+        h.until("the result", |t| {
+            t.iter()
+                .any(|e| matches!(e, NetEvent::GitResult { req: 7, .. }))
+        })
+        .await;
         // Give a (wrong) automatic retry time to show itself.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let result = h
@@ -142,7 +177,10 @@ fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once(
         assert!(err.is_outcome_unknown(), "{err:?}");
         assert_eq!(err.message, OUTCOME_UNKNOWN_TEXT);
         assert_eq!(requests_to(&d, "POST", routes::GIT_SYNC), 1, "never resent");
-        assert!(d.0.lock().unwrap().git_calls.is_empty(), "and the daemon never saw it twice");
+        assert!(
+            d.0.lock().unwrap().git_calls.is_empty(),
+            "and the daemon never saw it twice"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -151,17 +189,31 @@ fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once(
 #[test]
 fn the_text_only_channels_announce_a_lost_reply_before_their_result_and_send_once() {
     let d = scripted(Daemons::Old);
-    d.0.lock().unwrap().faults.push(fault("POST", routes::NOTIFY_READ, Reply::Timeout));
+    d.0.lock()
+        .unwrap()
+        .faults
+        .push(fault("POST", routes::NOTIFY_READ, Reply::Timeout));
     run_local(async {
         let (h, driver) = live(&d).await;
         h.send(NetCmd::NotificationRead { id: 4, req: 5 });
-        h.until("its result", |t| t.iter().any(|e| matches!(e, NetEvent::NotificationResult { req: 5, .. })))
-            .await;
+        h.until("its result", |t| {
+            t.iter()
+                .any(|e| matches!(e, NetEvent::NotificationResult { req: 5, .. }))
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let trace = h.trace.borrow().clone();
         let unknown = trace
             .iter()
-            .position(|e| matches!(e, NetEvent::OutcomeUnknown { affects: Affects::Notifications, .. }))
+            .position(|e| {
+                matches!(
+                    e,
+                    NetEvent::OutcomeUnknown {
+                        affects: Affects::Notifications,
+                        ..
+                    }
+                )
+            })
             .expect("announced");
         let result = trace
             .iter()
@@ -172,7 +224,11 @@ fn the_text_only_channels_announce_a_lost_reply_before_their_result_and_send_onc
             &trace[result],
             NetEvent::NotificationResult { result: Err(why), .. } if why == OUTCOME_UNKNOWN_TEXT
         ));
-        assert_eq!(requests_to(&d, "POST", routes::NOTIFY_READ), 1, "never resent");
+        assert_eq!(
+            requests_to(&d, "POST", routes::NOTIFY_READ),
+            1,
+            "never resent"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -184,13 +240,25 @@ fn a_gone_notification_counts_as_read() {
     d.0.lock().unwrap().faults.push(fault(
         "POST",
         routes::NOTIFY_READ,
-        Reply::Status(410, serde_json::json!({"error": "no such notification", "code": "gone"})),
+        Reply::Status(
+            410,
+            serde_json::json!({"error": "no such notification", "code": "gone"}),
+        ),
     ));
     run_local(async {
         let (h, driver) = live(&d).await;
         h.send(NetCmd::NotificationRead { id: 4, req: 5 });
         h.until("its result", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::NotificationResult { req: 5, result: Ok(()), .. }))
+            t.iter().any(|e| {
+                matches!(
+                    e,
+                    NetEvent::NotificationResult {
+                        req: 5,
+                        result: Ok(()),
+                        ..
+                    }
+                )
+            })
         })
         .await;
         h.send(NetCmd::Shutdown);
@@ -203,13 +271,22 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
     let d = scripted(Daemons::Old);
     {
         let mut st = d.0.lock().unwrap();
-        let busy = || Reply::Status(429, serde_json::json!({"error": "busy", "code": "rate_limited"}));
+        let busy = || {
+            Reply::Status(
+                429,
+                serde_json::json!({"error": "busy", "code": "rate_limited"}),
+            )
+        };
         st.faults.push(fault("GET", routes::GIT_DIFF, busy()));
         st.faults.push(fault("POST", routes::GIT_STAGE, busy()));
     }
     run_local(async {
         let (h, driver) = live(&d).await;
-        h.send(NetCmd::GitDiffList { worktree: "/demo".into(), offset: 0, req: 1 });
+        h.send(NetCmd::GitDiffList {
+            worktree: "/demo".into(),
+            offset: 0,
+            req: 1,
+        });
         h.send(NetCmd::GitStage {
             worktree: "/demo".into(),
             paths: vec!["a.rs".into()],
@@ -217,27 +294,52 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
             req: 2,
         });
         h.until("the read, repeated", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::GitDiffList { req: 1, result: Ok(_) }))
-                && t.iter().any(|e| matches!(e, NetEvent::GitResult { req: 2, .. }))
+            t.iter().any(|e| {
+                matches!(
+                    e,
+                    NetEvent::GitDiffList {
+                        req: 1,
+                        result: Ok(_)
+                    }
+                )
+            }) && t
+                .iter()
+                .any(|e| matches!(e, NetEvent::GitResult { req: 2, .. }))
         })
         .await;
-        assert_eq!(requests_to(&d, "GET", routes::GIT_DIFF), 2, "one refusal, one repeat");
+        assert_eq!(
+            requests_to(&d, "GET", routes::GIT_DIFF),
+            2,
+            "one refusal, one repeat"
+        );
         let trace = h.trace.borrow().clone();
         let throttles: Vec<u64> = trace
             .iter()
             .filter_map(|e| match e {
-                NetEvent::Throttled { what, retry_in_ms, attempt: 1 } if what == "diff" => Some(*retry_in_ms),
+                NetEvent::Throttled {
+                    what,
+                    retry_in_ms,
+                    attempt: 1,
+                } if what == "diff" => Some(*retry_in_ms),
                 _ => None,
             })
             .collect();
-        assert!(!throttles.is_empty(), "the user is shown a countdown: {trace:#?}");
+        assert!(
+            !throttles.is_empty(),
+            "the user is shown a countdown: {trace:#?}"
+        );
         assert!(
             throttles.windows(2).all(|w| w[0] > w[1]),
             "and it counts down: {throttles:?}"
         );
-        assert!(throttles[0] <= 1_000, "the daemon's own default wait: {throttles:?}");
         assert!(
-            trace.iter().any(|e| matches!(e, NetEvent::Throttled { retry_in_ms: 0, .. })),
+            throttles[0] <= 1_000,
+            "the daemon's own default wait: {throttles:?}"
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| matches!(e, NetEvent::Throttled { retry_in_ms: 0, .. })),
             "and the countdown is cleared when the wait ends"
         );
         let stage = trace
@@ -248,7 +350,11 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
             })
             .unwrap();
         assert!(stage.expect_err("refused").is_rate_limited());
-        assert_eq!(requests_to(&d, "POST", routes::GIT_STAGE), 1, "a mutation is never repeated");
+        assert_eq!(
+            requests_to(&d, "POST", routes::GIT_STAGE),
+            1,
+            "a mutation is never repeated"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -263,15 +369,32 @@ fn a_read_that_stays_rate_limited_gives_up_after_its_bound() {
             st.faults.push(fault(
                 "GET",
                 routes::GIT_DIFF,
-                Reply::Status(429, serde_json::json!({"error": "busy", "code": "rate_limited"})),
+                Reply::Status(
+                    429,
+                    serde_json::json!({"error": "busy", "code": "rate_limited"}),
+                ),
             ));
         }
     }
     run_local(async {
         let (h, driver) = live(&d).await;
-        h.send(NetCmd::GitDiffList { worktree: "/demo".into(), offset: 0, req: 1 });
-        h.until("the failure", |t| t.iter().any(|e| matches!(e, NetEvent::GitDiffList { req: 1, result: Err(_) })))
-            .await;
+        h.send(NetCmd::GitDiffList {
+            worktree: "/demo".into(),
+            offset: 0,
+            req: 1,
+        });
+        h.until("the failure", |t| {
+            t.iter().any(|e| {
+                matches!(
+                    e,
+                    NetEvent::GitDiffList {
+                        req: 1,
+                        result: Err(_)
+                    }
+                )
+            })
+        })
+        .await;
         assert_eq!(
             requests_to(&d, "GET", routes::GIT_DIFF),
             1 + crate::net::fault::MAX_READ_RETRIES as usize,
@@ -283,12 +406,15 @@ fn a_read_that_stays_rate_limited_gives_up_after_its_bound() {
 }
 
 #[test]
-fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_but_a_read_is_just_an_error() {
+fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_but_a_read_is_just_an_error()
+ {
     let d = scripted(Daemons::Old);
     {
         let mut st = d.0.lock().unwrap();
-        st.faults.push(fault("POST", routes::GIT_COMMIT, Reply::Broken));
-        st.faults.push(fault("GET", routes::GIT_DIFF, Reply::Broken));
+        st.faults
+            .push(fault("POST", routes::GIT_COMMIT, Reply::Broken));
+        st.faults
+            .push(fault("GET", routes::GIT_DIFF, Reply::Broken));
     }
     run_local(async {
         let (h, driver) = live(&d).await;
@@ -298,10 +424,16 @@ fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_b
             expected_index_tree: None,
             req: 1,
         });
-        h.send(NetCmd::GitDiffList { worktree: "/demo".into(), offset: 0, req: 2 });
+        h.send(NetCmd::GitDiffList {
+            worktree: "/demo".into(),
+            offset: 0,
+            req: 2,
+        });
         h.until("both answers", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::GitResult { req: 1, .. }))
-                && t.iter().any(|e| matches!(e, NetEvent::GitDiffList { req: 2, .. }))
+            t.iter()
+                .any(|e| matches!(e, NetEvent::GitResult { req: 1, .. }))
+                && t.iter()
+                    .any(|e| matches!(e, NetEvent::GitDiffList { req: 2, .. }))
         })
         .await;
         let trace = h.trace.borrow().clone();
@@ -312,7 +444,10 @@ fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_b
                 _ => None,
             })
             .unwrap();
-        assert!(commit.expect_err("broken").is_outcome_unknown(), "the reply to a mutation may be lost with the connection");
+        assert!(
+            commit.expect_err("broken").is_outcome_unknown(),
+            "the reply to a mutation may be lost with the connection"
+        );
         let diff = trace
             .iter()
             .find_map(|e| match e {
@@ -324,7 +459,11 @@ fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_b
             !diff.expect_err("broken").contains("outcome unknown"),
             "a read has no outcome to be unknown about"
         );
-        assert_eq!(requests_to(&d, "POST", routes::GIT_COMMIT), 1, "never resent");
+        assert_eq!(
+            requests_to(&d, "POST", routes::GIT_COMMIT),
+            1,
+            "never resent"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -344,14 +483,23 @@ fn a_view_socket_refused_with(status: u16) {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
-        h.until("the roster, from the stream", |t| t.iter().any(|e| is_view(e, &Topic::Sessions)))
-            .await;
+        h.until("the roster, from the stream", |t| {
+            t.iter().any(|e| is_view(e, &Topic::Sessions))
+        })
+        .await;
         {
             let st = d.0.lock().unwrap();
             assert_eq!(st.view_attempts, 2, "one refusal, then the stream");
-            assert!(st.view_topics.contains("sessions"), "the stream carries the chrome, not a poll");
+            assert!(
+                st.view_topics.contains("sessions"),
+                "the stream carries the chrome, not a poll"
+            );
         }
-        assert_eq!(requests_to(&d, "GET", routes::SESSIONS), 0, "it never fell back to polling the list");
+        assert_eq!(
+            requests_to(&d, "GET", routes::SESSIONS),
+            0,
+            "it never fell back to polling the list"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });
@@ -366,14 +514,28 @@ fn a_body_this_build_cannot_read_is_reported_once_and_requested_a_bounded_number
         let client = Client::new(Arc::new(Scripted(d.clone())));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
         h.until("the unreadable topic, and the rest", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::View { topic: Topic::Status, body: ViewBody::Malformed, .. }))
-                && t.iter().any(|e| is_view(e, &Topic::Sessions))
+            t.iter().any(|e| {
+                matches!(
+                    e,
+                    NetEvent::View {
+                        topic: Topic::Status,
+                        body: ViewBody::Malformed,
+                        ..
+                    }
+                )
+            }) && t.iter().any(|e| is_view(e, &Topic::Sessions))
         })
         .await;
         // Long enough for the first retry (1 s) and not the second (2 s later).
         tokio::time::sleep(Duration::from_millis(2_500)).await;
         h.drain();
-        let subscribes = d.0.lock().unwrap().subscribes.get("status").copied().unwrap_or(0);
+        let subscribes =
+            d.0.lock()
+                .unwrap()
+                .subscribes
+                .get("status")
+                .copied()
+                .unwrap_or(0);
         assert!(
             (1..=3).contains(&subscribes),
             "the unreadable topic is asked for at most a couple of times, not in a loop: {subscribes}"
@@ -381,11 +543,22 @@ fn a_body_this_build_cannot_read_is_reported_once_and_requested_a_bounded_number
         let trace = h.trace.borrow().clone();
         let malformed = trace
             .iter()
-            .filter(|e| matches!(e, NetEvent::View { topic: Topic::Status, body: ViewBody::Malformed, .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    NetEvent::View {
+                        topic: Topic::Status,
+                        body: ViewBody::Malformed,
+                        ..
+                    }
+                )
+            })
             .count();
         assert!(malformed >= 1);
         assert!(
-            trace.iter().any(|e| matches!(e, NetEvent::Notice(n) if n.contains("needs a newer app"))),
+            trace
+                .iter()
+                .any(|e| matches!(e, NetEvent::Notice(n) if n.contains("needs a newer app"))),
             "the library's own words reach the status line"
         );
         assert!(
@@ -408,7 +581,10 @@ fn typing_across_a_slow_reconnect_sends_what_is_fresh_drops_what_is_stale_and_sa
         let term = PaneTerm::new(4, 20);
         open_shell(&h, &term, 4, 20);
         h.until("attached", |t| attached_count(t) == 1).await;
-        h.send(NetCmd::Input { pane: 1, bytes: b"before".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 1,
+            bytes: b"before".to_vec(),
+        });
         for _ in 0..2500 {
             if d.0.lock().unwrap().inputs == b"before" {
                 break;
@@ -421,16 +597,33 @@ fn typing_across_a_slow_reconnect_sends_what_is_fresh_drops_what_is_stale_and_sa
             .attach_txs
             .last()
             .unwrap()
-            .unbounded_send(WsIncoming::Closed { clean: false, reason: "reset".into() })
+            .unbounded_send(WsIncoming::Closed {
+                clean: false,
+                reason: "reset".into(),
+            })
             .unwrap();
         h.until("reconnecting", |t| {
-            t.iter().any(|e| matches!(e, NetEvent::PaneStatus { pane: 1, status: PaneStatus::Reconnecting(_) }))
+            t.iter().any(|e| {
+                matches!(
+                    e,
+                    NetEvent::PaneStatus {
+                        pane: 1,
+                        status: PaneStatus::Reconnecting(_)
+                    }
+                )
+            })
         })
         .await;
-        h.send(NetCmd::Input { pane: 1, bytes: b"stale".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 1,
+            bytes: b"stale".to_vec(),
+        });
         // 3.2 s into the outage: older input is now past the library's bound, this is fresh.
         tokio::time::sleep(Duration::from_millis(3_200)).await;
-        h.send(NetCmd::Input { pane: 1, bytes: b"fresh".to_vec() });
+        h.send(NetCmd::Input {
+            pane: 1,
+            bytes: b"fresh".to_vec(),
+        });
         h.until("attached again", |t| attached_count(t) >= 2).await;
         for _ in 0..2500 {
             if d.0.lock().unwrap().inputs == b"beforefresh" {
@@ -452,8 +645,15 @@ fn typing_across_a_slow_reconnect_sends_what_is_fresh_drops_what_is_stale_and_sa
                 _ => None,
             })
             .collect();
-        assert_eq!(notices.len(), 1, "one place drops input, so the user is told once: {notices:?}");
-        assert!(notices[0].contains("reconnected") && notices[0].contains("pane 1"), "{notices:?}");
+        assert_eq!(
+            notices.len(),
+            1,
+            "one place drops input, so the user is told once: {notices:?}"
+        );
+        assert!(
+            notices[0].contains("reconnected") && notices[0].contains("pane 1"),
+            "{notices:?}"
+        );
         h.send(NetCmd::Shutdown);
         driver.await.unwrap();
     });

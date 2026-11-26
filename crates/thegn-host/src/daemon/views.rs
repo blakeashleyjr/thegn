@@ -1037,7 +1037,10 @@ impl HubInner {
     /// The worktrees a git facts watch is wanted for, given the live topics:
     /// every local registered worktree while the sidebar is subscribed, plus
     /// each subscribed git panel's own. Empty means no watcher at all.
-    fn watch_interest(&self, topics: &HashMap<TopicId, TopicState>) -> std::collections::HashSet<String> {
+    fn watch_interest(
+        &self,
+        topics: &HashMap<TopicId, TopicState>,
+    ) -> std::collections::HashSet<String> {
         let mut want = std::collections::HashSet::new();
         if topics.contains_key(&TopicId::Sidebar) {
             want.extend(
@@ -2100,8 +2103,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
     svc.views.set_remote_worktrees(
         rows.iter()
             .filter(|row| {
-                thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location))
-                    .is_remote()
+                thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote()
             })
             .map(|row| row.worktree.clone())
             .collect(),

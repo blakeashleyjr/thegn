@@ -114,7 +114,12 @@ pub(crate) fn keybind_projection(
         config
             .effective_keybinds(root, slug)
             .into_iter()
-            .map(|layer| layer.normal.into_iter().collect::<std::collections::BTreeMap<_, _>>())
+            .map(|layer| {
+                layer
+                    .normal
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
             .collect::<Vec<_>>()
     };
     let keybind_layers = layers_for(None, None);
@@ -155,10 +160,7 @@ pub(crate) fn keybind_projection(
 
 fn workspace_keybind_projection(
     config: &Config,
-) -> std::collections::BTreeMap<
-    String,
-    Vec<std::collections::BTreeMap<String, String>>,
-> {
+) -> std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>> {
     config
         .workspace
         .keys()

@@ -44,17 +44,17 @@ pub mod monitor;
 pub mod pipeline;
 pub mod pr;
 pub mod queues;
-pub mod shares;
 pub mod readout;
-pub mod settings;
 pub mod search;
 pub mod search_rules;
+pub mod settings;
 pub mod setup;
+pub mod shares;
 pub mod stale;
+pub mod theme_builder;
 pub mod toast;
 pub mod usage;
 pub mod widgets;
-pub mod theme_builder;
 
 /// What a pointer press or hover landed on inside a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -218,10 +218,18 @@ impl Overlay {
             Self::Monitor(s) => {
                 h.put(&s.refusal).put(&s.scroll);
             }
-            Self::Pipeline(s) => { h.put(&s.selected).put(&s.scroll); }
-            Self::Shares(s) => { h.put(&s.selected).put(&s.scroll); }
+            Self::Pipeline(s) => {
+                h.put(&s.selected).put(&s.scroll);
+            }
+            Self::Shares(s) => {
+                h.put(&s.selected).put(&s.scroll);
+            }
             Self::Calendar(s) => {
-                h.put(&s.year).put(&s.month).put(&s.selected_day).put(&s.available).put(&s.refusal);
+                h.put(&s.year)
+                    .put(&s.month)
+                    .put(&s.selected_day)
+                    .put(&s.available)
+                    .put(&s.refusal);
             }
             Self::Bindings(s) => s.hash_into(h),
             Self::Search(s) => s.hash_into(h),
@@ -229,7 +237,9 @@ impl Overlay {
             Self::ThemeBuilder(s) => s.hash_into(h),
             Self::SetupWizard(s) => s.hash_into(h),
             Self::Media(s) => {
-                h.put(&s.loading).put(&s.error).put(&format!("{:?}", s.snapshot));
+                h.put(&s.loading)
+                    .put(&s.error)
+                    .put(&format!("{:?}", s.snapshot));
             }
         }
     }

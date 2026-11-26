@@ -1,22 +1,50 @@
 //! Small deterministic catalog and session replies for the demo.
 
-use thegn_proto::control_dto::{LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply, SessionInfo};
+use thegn_proto::control_dto::{
+    LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply, SessionInfo,
+};
 
 pub(super) fn catalog() -> LaunchCatalogReply {
-    let entry = |id: &str, label: &str, kind: &str, description: &str, launchable: bool| LaunchCatalogEntry {
-        id: id.into(),
-        label: label.into(),
-        kind: kind.into(),
-        description: description.into(),
-        launchable,
+    let entry = |id: &str, label: &str, kind: &str, description: &str, launchable: bool| {
+        LaunchCatalogEntry {
+            id: id.into(),
+            label: label.into(),
+            kind: kind.into(),
+            description: description.into(),
+            launchable,
+        }
     };
     LaunchCatalogReply {
         entries: vec![
-            entry("preset:review", "Code review", "preset", "Two panes for review and tests", true),
-            entry("agent:claude", "Claude", "agent", "Interactive coding agent", true),
-            entry("tool:lazygit", "Lazygit", "tool", "Git terminal interface", true),
+            entry(
+                "preset:review",
+                "Code review",
+                "preset",
+                "Two panes for review and tests",
+                true,
+            ),
+            entry(
+                "agent:claude",
+                "Claude",
+                "agent",
+                "Interactive coding agent",
+                true,
+            ),
+            entry(
+                "tool:lazygit",
+                "Lazygit",
+                "tool",
+                "Git terminal interface",
+                true,
+            ),
             entry("shell", "Shell", "shell", "Interactive shell", true),
-            entry("tool:missing", "Unavailable tool", "tool", "Not configured on this daemon", false),
+            entry(
+                "tool:missing",
+                "Unavailable tool",
+                "tool",
+                "Not configured on this daemon",
+                false,
+            ),
         ],
     }
 }
@@ -30,14 +58,26 @@ pub(super) fn open(id: &str, serial: u32, worktree: &str, rows: u16, cols: u16) 
         _ => &[],
     };
     LaunchOpenReply {
-        sessions: programs.iter().enumerate().map(|(offset, program)| SessionInfo {
-            id: format!("launch-{program}-{:04}", serial + offset as u32),
-            worktree: Some(worktree.to_owned()),
-            program: (*program).into(), cwd: Some(worktree.to_owned()),
-            rows, cols, created_at_ms: 0, attached_clients: 0, error_active: false,
-            lease_expires_at: None, pid: None, exited_at_ms: None, exit_code: None,
-            ..SessionInfo::default()
-        }).collect(),
+        sessions: programs
+            .iter()
+            .enumerate()
+            .map(|(offset, program)| SessionInfo {
+                id: format!("launch-{program}-{:04}", serial + offset as u32),
+                worktree: Some(worktree.to_owned()),
+                program: (*program).into(),
+                cwd: Some(worktree.to_owned()),
+                rows,
+                cols,
+                created_at_ms: 0,
+                attached_clients: 0,
+                error_active: false,
+                lease_expires_at: None,
+                pid: None,
+                exited_at_ms: None,
+                exit_code: None,
+                ..SessionInfo::default()
+            })
+            .collect(),
         split: id == "preset:review",
     }
 }

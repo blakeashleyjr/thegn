@@ -1427,7 +1427,11 @@ impl App {
             return false;
         };
         let layout = self.layout();
-        layout.panes.iter().chain(&layout.pin_panes).any(|pane| pane.id == id)
+        layout
+            .panes
+            .iter()
+            .chain(&layout.pin_panes)
+            .any(|pane| pane.id == id)
     }
 
     /// Whether the focused interactive pane is on screen with the keyboard
@@ -1597,7 +1601,9 @@ impl App {
         }
         self.sync_search();
         let keymap_context = self.panel_worktree().and_then(|path| {
-            self.store.worktrees()?.iter()
+            self.store
+                .worktrees()?
+                .iter()
                 .find(|worktree| worktree.path == path)
                 .map(|worktree| worktree.id.clone())
         });
@@ -1616,7 +1622,9 @@ impl App {
             || self.surfaces.prefs.setup_started != saved_setup_started
             || self.surfaces.prefs.setup_run_complete != saved_setup_run_complete
         {
-            fx.push(Effect::PersistSetupProgress(Box::new(self.surfaces.prefs.clone())));
+            fx.push(Effect::PersistSetupProgress(Box::new(
+                self.surfaces.prefs.clone(),
+            )));
         }
         if self.damage.full || self.damage.chrome || self.damage.switch {
             self.sync_sizes(&mut fx);
@@ -1724,9 +1732,7 @@ impl App {
     /// saved scroll must be clamped against the sidebar's own geometry.
     fn sidebar_layout(&self) -> Layout {
         let current = self.layout();
-        if current.sidebar.is_some()
-            || !self.is_narrow()
-            || self.session.zoom() == Grow::Fullscreen
+        if current.sidebar.is_some() || !self.is_narrow() || self.session.zoom() == Grow::Fullscreen
         {
             return current;
         }
@@ -3816,8 +3822,7 @@ impl App {
                 self.dispatch(a, fx);
             }
             (Hit::Pane(id) | Hit::PaneHeader(id), _) => {
-                let focus_click =
-                    self.input_target_id() != Some(id) || self.focus != Focus::Center;
+                let focus_click = self.input_target_id() != Some(id) || self.focus != Focus::Center;
                 if self.session.pin_strip().panes.contains(&id) {
                     self.session.pin_strip_mut().select(id);
                     self.focus_pin(id, fx);

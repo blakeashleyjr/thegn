@@ -13,19 +13,25 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 thegn="${THEGN_BIN:-$root/target/debug/thegn}"
 gui="${THEGN_GUI_BIN:-$root/target/debug/thegn-gui}"
 out="${1:-$root/target/gui-shots/remote-view-fixture}"
-[ -x "$thegn" ] || { echo "missing thegn binary: $thegn" >&2; exit 2; }
-[ -x "$gui" ] || { echo "missing thegn-gui binary: $gui" >&2; exit 2; }
+[ -x "$thegn" ] || {
+  echo "missing thegn binary: $thegn" >&2
+  exit 2
+}
+[ -x "$gui" ] || {
+  echo "missing thegn-gui binary: $gui" >&2
+  exit 2
+}
 
 # The fixture runs from a disposable HOME and XDG profile. In particular, the
 # client gets a separate, empty state directory from the daemon.
 while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep '^THEGN_' || true)
 while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep -E '^(GIT_|KUBECONFIG$|NETRC$|CURL_HOME$|AWS_|AZURE_|GOOGLE_|GCP_|GH_|GITHUB_|GITLAB_|GLAB_|BITBUCKET_|DOCKER_)' || true)
 while IFS= read -r var; do
-	case "$var" in
-		*_TOKEN|*_SECRET|*_PASSWORD|*_PASS|*_CREDENTIAL|*_CREDENTIALS|*_API_KEY|*_ACCESS_KEY|*_PRIVATE_KEY|*_AUTH)
-			unset "$var"
-			;;
-	 esac
+  case "$var" in
+  *_TOKEN | *_SECRET | *_PASSWORD | *_PASS | *_CREDENTIAL | *_CREDENTIALS | *_API_KEY | *_ACCESS_KEY | *_PRIVATE_KEY | *_AUTH)
+    unset "$var"
+    ;;
+  esac
 done < <(compgen -e)
 unset SSH_AUTH_SOCK GPG_AGENT_INFO HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 export GIT_CONFIG_NOSYSTEM=1
@@ -36,28 +42,28 @@ fixture="$(mktemp -d /tmp/thegn-remote-view.XXXXXX)"
 daemon_pid=""
 pair_id=""
 cleanup() {
-	if [ -s "$fixture/client/read-token" ] && [ -f "$out/run.log" ]; then
-		python3 - "$fixture/client/read-token" "$out/run.log" <<'PY'
+  if [ -s "$fixture/client/read-token" ] && [ -f "$out/run.log" ]; then
+    python3 - "$fixture/client/read-token" "$out/run.log" <<'PY'
 import pathlib, sys
 token = pathlib.Path(sys.argv[1]).read_bytes().strip()
 log = pathlib.Path(sys.argv[2])
 log.write_bytes(log.read_bytes().replace(token, b"[redacted fixture credential]"))
 PY
-	fi
-	if [ -n "$pair_id" ] && [ -x "$thegn" ]; then
-		HOME="$fixture/home" XDG_STATE_HOME="$fixture/daemon-state" XDG_CONFIG_HOME="$fixture/daemon-config" XDG_DATA_HOME="$fixture/daemon-data" XDG_CACHE_HOME="$fixture/daemon-cache" XDG_RUNTIME_DIR="$fixture/daemon-run" THEGN_CONTROL_SOCKET="$sock" \
-			"$thegn" pair revoke "$pair_id" >"$fixture/revoke.log" 2>&1 || true
-	fi
-	rm -f "$fixture/client/read-token"
-	if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
-		kill "$daemon_pid" 2>/dev/null || true
-		wait "$daemon_pid" 2>/dev/null || true
-	fi
-	if [ "${KEEP_REMOTE_VIEW_FIXTURE:-0}" = 1 ]; then
-		echo "fixture state kept at $fixture"
-	else
-		rm -rf "$fixture"
-	fi
+  fi
+  if [ -n "$pair_id" ] && [ -x "$thegn" ]; then
+    HOME="$fixture/home" XDG_STATE_HOME="$fixture/daemon-state" XDG_CONFIG_HOME="$fixture/daemon-config" XDG_DATA_HOME="$fixture/daemon-data" XDG_CACHE_HOME="$fixture/daemon-cache" XDG_RUNTIME_DIR="$fixture/daemon-run" THEGN_CONTROL_SOCKET="$sock" \
+      "$thegn" pair revoke "$pair_id" >"$fixture/revoke.log" 2>&1 || true
+  fi
+  rm -f "$fixture/client/read-token"
+  if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
+    kill "$daemon_pid" 2>/dev/null || true
+    wait "$daemon_pid" 2>/dev/null || true
+  fi
+  if [ "${KEEP_REMOTE_VIEW_FIXTURE:-0}" = 1 ]; then
+    echo "fixture state kept at $fixture"
+  else
+    rm -rf "$fixture"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -77,8 +83,8 @@ socket = "$sock"
 EOF
 
 git_demo() {
-	git -c user.name='GUI fixture' -c user.email='gui-fixture@example.invalid' \
-		-c commit.gpgsign=false -c init.defaultBranch=main "$@"
+  git -c user.name='GUI fixture' -c user.email='gui-fixture@example.invalid' \
+    -c commit.gpgsign=false -c init.defaultBranch=main "$@"
 }
 git_demo -C "$fixture/repo" init -q
 mkdir -p "$fixture/repo/src"
@@ -92,17 +98,29 @@ git_demo -C "$fixture/repo" commit -q -m 'create remote GUI fixture'
 "$thegn" serve --bind 127.0.0.1:0 --no-pair-url >"$fixture/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do
-	grep -q 'control backend listening on 127.0.0.1:' "$fixture/daemon.log" && break
-	kill -0 "$daemon_pid" 2>/dev/null || break
-	sleep 0.1
+  grep -q 'control backend listening on 127.0.0.1:' "$fixture/daemon.log" && break
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 0.1
 done
-[ -S "$sock" ] || { cat "$fixture/daemon.log" >&2; echo 'daemon control socket did not appear' >&2; exit 1; }
+[ -S "$sock" ] || {
+  cat "$fixture/daemon.log" >&2
+  echo 'daemon control socket did not appear' >&2
+  exit 1
+}
 origin="http://$(sed -n 's/^thegn control backend listening on \(127\.0\.0\.1:[0-9][0-9]*\).*/\1/p' "$fixture/daemon.log" | head -n 1)"
-[ "$origin" != http:// ] || { cat "$fixture/daemon.log" >&2; echo 'loopback TCP listener did not appear' >&2; exit 1; }
+[ "$origin" != http:// ] || {
+  cat "$fixture/daemon.log" >&2
+  echo 'loopback TCP listener did not appear' >&2
+  exit 1
+}
 
 # Register a daemon-side worktree and make its git panel visibly non-empty.
 wt="$(HOME="$fixture/home" XDG_STATE_HOME="$fixture/daemon-state" XDG_CONFIG_HOME="$fixture/daemon-config" XDG_DATA_HOME="$fixture/daemon-data" XDG_CACHE_HOME="$fixture/daemon-cache" XDG_RUNTIME_DIR="$fixture/daemon-run" THEGN_CONTROL_SOCKET="$sock" "$thegn" wt new --repo "$fixture/repo" gui-remote 2>>"$fixture/worktree.log" | tail -n 1)"
-[ -d "$wt" ] || { cat "$fixture/worktree.log" >&2; echo "worktree was not created: $wt" >&2; exit 1; }
+[ -d "$wt" ] || {
+  cat "$fixture/worktree.log" >&2
+  echo "worktree was not created: $wt" >&2
+  exit 1
+}
 printf '\n// changed on daemon side\n' >>"$wt/src/lib.rs"
 printf 'daemon-only note\n' >"$wt/REMOTE-NOTE.md"
 
@@ -112,8 +130,8 @@ client="$fixture/client"
 mkdir -p "$client/home" "$client/state" "$client/config" "$client/data" "$client/cache" "$client/run"
 chmod 700 "$client/run"
 if find "$client/state" -mindepth 1 -print -quit | grep -q .; then
-	echo 'client state must be empty before launch' >&2
-	exit 1
+  echo 'client state must be empty before launch' >&2
+  exit 1
 fi
 export HOME="$client/home" XDG_STATE_HOME="$client/state" XDG_CONFIG_HOME="$client/config"
 export XDG_DATA_HOME="$client/data" XDG_CACHE_HOME="$client/cache" XDG_RUNTIME_DIR="$client/run"
@@ -125,14 +143,17 @@ echo 'client route: native thegn-gui --connect <private loopback origin> --token
 # Mint and redeem an ephemeral read-only capability. Keep both the one-time
 # code and redeemed token out of logs and command output.
 pair_output="$(HOME="$fixture/home" XDG_STATE_HOME="$fixture/daemon-state" XDG_CONFIG_HOME="$fixture/daemon-config" XDG_DATA_HOME="$fixture/daemon-data" XDG_CACHE_HOME="$fixture/daemon-cache" XDG_RUNTIME_DIR="$fixture/daemon-run" THEGN_CONTROL_SOCKET="$sock" "$thegn" pair new --scope read --ttl-mins 2 --label native-remote-view --host 127.0.0.1 --port "${origin##*:}" 2>"$fixture/pair.log")" || {
-	cat "$fixture/pair.log" >&2
-	echo 'could not mint fixture read capability' >&2
-	exit 1
+  cat "$fixture/pair.log" >&2
+  echo 'could not mint fixture read capability' >&2
+  exit 1
 }
 pair_code="$(printf '%s\n' "$pair_output" | sed -n 's/.*&t=\(tgp1_[A-Za-z0-9_-]*\).*/\1/p' | head -n 1)"
 pair_id="$(printf '%s\n' "$pair_output" | sed -n 's/^pairing id *: *//p' | head -n 1)"
 unset pair_output
-[ -n "$pair_code" ] && [ -n "$pair_id" ] || { echo 'pair command did not return a pairing code and id' >&2; exit 1; }
+[ -n "$pair_code" ] && [ -n "$pair_id" ] || {
+  echo 'pair command did not return a pairing code and id' >&2
+  exit 1
+}
 token_file="$fixture/client/read-token"
 printf '%s' "$pair_code" | python3 -c 'import json,sys,urllib.request
 origin, token_file = sys.argv[1:]
@@ -161,30 +182,40 @@ mkdir -p "$out"
 : >"$receipt"
 rm -f "$out/native-demo.png"
 if [ "$(uname -s)" = Darwin ]; then
-	"$gui" --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml" >"$out/run.log" 2>&1 &
-	gui_pid=$!
-	cleanup_gui() { kill "$gui_pid" 2>/dev/null || true; wait "$gui_pid" 2>/dev/null || true; gui_pid=""; }
-	trap 'cleanup_gui; cleanup' EXIT INT TERM
-	for _ in $(seq 1 300); do
-		[ -s "$receipt" ] && break
-		kill -0 "$gui_pid" 2>/dev/null || { echo 'native GUI exited before its first presented-frame receipt; see private run log' >&2; exit 1; }
-		sleep 0.1
-	done
-	if [ ! -s "$receipt" ]; then
-		echo 'native renderer receipt unavailable: no presented frame within 30 seconds' >&2
-		exit 1
-	fi
-	if window_id="$(/usr/bin/swift "$root/test/gui/capture-pid-window.swift" "$gui_pid" 2>"$fixture/window-query.log")" && [[ "$window_id" =~ ^[0-9]+$ ]] && /usr/sbin/screencapture -x -l "$window_id" "$out/native-demo.png" 2>"$fixture/screencapture.log"; then
-		echo "fixture-window screenshot: $out/native-demo.png (PID $gui_pid, window $window_id)"
-	else
-		rm -f "$out/native-demo.png"
-		echo 'screenshot unavailable: could not verify and capture one unambiguous onscreen window owned by the fixture PID; renderer receipt retained'
-	fi
-	cleanup_gui
+  "$gui" --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml" >"$out/run.log" 2>&1 &
+  gui_pid=$!
+  cleanup_gui() {
+    kill "$gui_pid" 2>/dev/null || true
+    wait "$gui_pid" 2>/dev/null || true
+    gui_pid=""
+  }
+  trap 'cleanup_gui; cleanup' EXIT INT TERM
+  for _ in $(seq 1 300); do
+    [ -s "$receipt" ] && break
+    kill -0 "$gui_pid" 2>/dev/null || {
+      echo 'native GUI exited before its first presented-frame receipt; see private run log' >&2
+      exit 1
+    }
+    sleep 0.1
+  done
+  if [ ! -s "$receipt" ]; then
+    echo 'native renderer receipt unavailable: no presented frame within 30 seconds' >&2
+    exit 1
+  fi
+  if window_id="$(/usr/bin/swift "$root/test/gui/capture-pid-window.swift" "$gui_pid" 2>"$fixture/window-query.log")" && [[ $window_id =~ ^[0-9]+$ ]] && /usr/sbin/screencapture -x -l "$window_id" "$out/native-demo.png" 2>"$fixture/screencapture.log"; then
+    echo "fixture-window screenshot: $out/native-demo.png (PID $gui_pid, window $window_id)"
+  else
+    rm -f "$out/native-demo.png"
+    echo 'screenshot unavailable: could not verify and capture one unambiguous onscreen window owned by the fixture PID; renderer receipt retained'
+  fi
+  cleanup_gui
 else
-	"$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml"
+  "$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml"
 fi
-[ -s "$receipt" ] || { echo 'native renderer receipt missing or empty after GUI launch' >&2; exit 1; }
+[ -s "$receipt" ] || {
+  echo 'native renderer receipt missing or empty after GUI launch' >&2
+  exit 1
+}
 python3 - "$receipt" <<'PY'
 import sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
@@ -207,13 +238,13 @@ if not any("REMOTE-NOTE.md" in line for line in panel):
 PY
 echo 'rendered receipt: daemon sidebar selection, selected-worktree panel data, unavailable Git/review field observed'
 if find "$client/state" -mindepth 1 -print -quit | grep -q .; then
-	echo 'client created unexpected state/database files:' >&2
-	find "$client/state" -mindepth 1 -maxdepth 3 -print >&2
-	exit 1
+  echo 'client created unexpected state/database files:' >&2
+  find "$client/state" -mindepth 1 -maxdepth 3 -print >&2
+  exit 1
 fi
 if find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print -quit | grep -q .; then
-	echo 'client profile contains an unexpected database:' >&2
-	find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print >&2
-	exit 1
+  echo 'client profile contains an unexpected database:' >&2
+  find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print >&2
+  exit 1
 fi
 echo 'client state after launch: empty'

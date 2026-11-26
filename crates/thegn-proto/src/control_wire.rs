@@ -326,7 +326,9 @@ pub enum EventFrame {
     },
     /// Attach only: all sequenced input through `seq` reached the session
     /// actor's PTY writer. This frame is sent only to `input-ack.v1` clients.
-    InputAck { seq: u64 },
+    InputAck {
+        seq: u64,
+    },
     /// View stream only: the full body of `topic` at revision `rev`. Replaces
     /// whatever the client holds for the topic. `body` is JSON typed by the
     /// topic (`thegn_proto::view`); `schema` numbers its shape.
@@ -1500,7 +1502,10 @@ mod tests {
         for frame in observer_frames {
             assert!(OBSERVER_KINDS.contains(&frame.kind()));
         }
-        assert_eq!(PANE_ATTACH_KINDS, &["hello", "snapshot", "delta", "exit", "input_ack"]);
+        assert_eq!(
+            PANE_ATTACH_KINDS,
+            &["hello", "snapshot", "delta", "exit", "input_ack"]
+        );
         assert!(!OBSERVER_KINDS.contains(&"hello"));
         assert!(!OBSERVER_KINDS.contains(&"lagged"));
         assert!(!OBSERVER_KINDS.contains(&"snapshot"));
@@ -2137,7 +2142,13 @@ mod view_frame_tests {
         // Tag 9 is the Lead-feed `Notice` (main), 10-12 are the view frames and
         // 13 is `InputAck`; 14 is the next free tag.
         assert_eq!(
-            [T_NOTICE, T_VIEW_SNAPSHOT, T_VIEW_DELTA, T_VIEW_GONE, T_INPUT_ACK],
+            [
+                T_NOTICE,
+                T_VIEW_SNAPSHOT,
+                T_VIEW_DELTA,
+                T_VIEW_GONE,
+                T_INPUT_ACK
+            ],
             [9, 10, 11, 12, 13]
         );
         let notice = EventFrame::Notice {

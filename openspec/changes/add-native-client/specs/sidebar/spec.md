@@ -10,15 +10,16 @@ group of the document defined by the native-client capability), never in the
 workspace state database. It is state of the seat, not of a workspace, so a
 second client attached to the same workspace keeps its own. Boolean keys
 (`collapse:*`, `pin:*`, `more_open:*`) MUST be stored by presence and removed
+
 - never tombstoned with a `"0"` value - when they return to their default
-state. A document that is missing or predates the store MUST import the legacy
-`ui_state` scope `sidebar` once and mark the `sidebar` group migrated; the
-import sweeps legacy tombstone rows and rewrites legacy sort-mode spellings
-(`activity`) to the canonical value, and the legacy rows are never read or
-written again. Removing a workspace, worktree, or folder MUST prune its
-`collapse:`/`pin:` keys by whole path segment (`myrepo/fix` never takes
-`myrepo/fixup`, and `folder:1` never takes `folder:10`) so the document never
-accumulates orphans. Writes MUST be coalesced and performed off the event loop.
+  state. A document that is missing or predates the store MUST import the legacy
+  `ui_state` scope `sidebar` once and mark the `sidebar` group migrated; the
+  import sweeps legacy tombstone rows and rewrites legacy sort-mode spellings
+  (`activity`) to the canonical value, and the legacy rows are never read or
+  written again. Removing a workspace, worktree, or folder MUST prune its
+  `collapse:`/`pin:` keys by whole path segment (`myrepo/fix` never takes
+  `myrepo/fixup`, and `folder:1` never takes `folder:10`) so the document never
+  accumulates orphans. Writes MUST be coalesced and performed off the event loop.
 
 #### Scenario: Unpinning deletes the key
 

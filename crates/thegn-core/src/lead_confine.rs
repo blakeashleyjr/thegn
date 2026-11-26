@@ -107,10 +107,13 @@ const NO_ACTIONS: &str = "the native action palette dispatches host-UI, git and 
 const NO_VIEWS: &str = "view topics carry unredacted pane, notification and share bodies; the Lead reads through events and its own verbs";
 const NO_WS_TICKET: &str = "a WebSocket ticket is a browser credential; the Lead holds a bearer token and reads events over its listener";
 const NO_LAUNCH_MENU: &str = "the launch menu is the operator's; the Lead opens a configured agent by name with sessions.open";
-const NO_FORGE_WRITE: &str = "acts on the forge with the operator's credentials, outside any sandbox";
-const NO_HOST_WORKTREES: &str = "adds, removes or renames workspaces and worktrees on the host, outside any sandbox";
+const NO_FORGE_WRITE: &str =
+    "acts on the forge with the operator's credentials, outside any sandbox";
+const NO_HOST_WORKTREES: &str =
+    "adds, removes or renames workspaces and worktrees on the host, outside any sandbox";
 const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks); the Lead acknowledges notifications with notifications.ack";
-const NO_BINDINGS: &str = "account bindings choose which credentials a worktree uses; operator-only";
+const NO_BINDINGS: &str =
+    "account bindings choose which credentials a worktree uses; operator-only";
 const NO_POOL: &str = "resizes the remote pool the operator pays for";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new

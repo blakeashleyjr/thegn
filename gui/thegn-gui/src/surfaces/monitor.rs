@@ -136,7 +136,11 @@ pub fn rows(facts: Option<&MetricsFacts>, refused: bool, cols: usize) -> Vec<Row
     v.push(Row::Gap);
     v.push(Row::Section("This client · frame stats", None));
     let cols = cols.max(1);
-    v.extend((0..TILES).step_by(cols).map(|first| Row::Tiles(first, cols)));
+    v.extend(
+        (0..TILES)
+            .step_by(cols)
+            .map(|first| Row::Tiles(first, cols)),
+    );
     v.push(Row::Footnote);
     v
 }
@@ -151,7 +155,12 @@ pub fn content_h(rows: &[Row]) -> f32 {
 /// a healthy target in a live topic is current; in a stale topic it is as old
 /// as the topic; a target whose last scrape failed shows an earlier one; one
 /// that never worked has no time.
-pub fn last_seen(health: Health, topic_stale_since_ms: Option<u64>, topic_stale: bool, now_ms: u64) -> String {
+pub fn last_seen(
+    health: Health,
+    topic_stale_since_ms: Option<u64>,
+    topic_stale: bool,
+    now_ms: u64,
+) -> String {
     match health {
         Health::Up if topic_stale => crate::surfaces::stale::as_of(topic_stale_since_ms, now_ms),
         Health::Up => "now".into(),
@@ -283,7 +292,13 @@ mod tests {
         );
         assert_eq!(r.last(), Some(&Row::Footnote));
         let narrow = rows(Some(&facts), false, 2);
-        assert_eq!(narrow.iter().filter(|x| matches!(x, Row::Tiles(..))).count(), 3);
+        assert_eq!(
+            narrow
+                .iter()
+                .filter(|x| matches!(x, Row::Tiles(..)))
+                .count(),
+            3
+        );
         assert!(content_h(&narrow) > content_h(&r));
     }
 
@@ -292,7 +307,11 @@ mod tests {
         for (facts, refused, want) in [
             (None, true, "The daemon refused the metrics topic"),
             (None, false, "Waiting for the metrics topic"),
-            (Some(MetricsFacts::default()), false, "No configured metrics targets"),
+            (
+                Some(MetricsFacts::default()),
+                false,
+                "No configured metrics targets",
+            ),
         ] {
             let r = rows(facts.as_ref(), refused, 3);
             assert!(r.contains(&Row::Message(want)), "{want}: {r:?}");
@@ -323,7 +342,10 @@ mod tests {
             last_seen(Health::Up, Some(now - 5 * 60_000), true, now),
             "as of 5m ago"
         );
-        assert_eq!(last_seen(Health::Stale, None, false, now), "an earlier scrape");
+        assert_eq!(
+            last_seen(Health::Stale, None, false, now),
+            "an earlier scrape"
+        );
         assert_eq!(last_seen(Health::Error, None, false, now), "never");
     }
 
@@ -335,7 +357,10 @@ mod tests {
         assert_eq!(cost_text(None), "—");
         assert_eq!(cost_text(Some(3.254)), "3.25 ms");
         let early = cost_footnote(12);
-        assert!(early.contains("Shown after 30 frames; 12 so far"), "{early}");
+        assert!(
+            early.contains("Shown after 30 frames; 12 so far"),
+            "{early}"
+        );
         assert!(early.contains("GPU time is not included"));
         assert!(cost_footnote(240).contains("last 240 frames"));
     }

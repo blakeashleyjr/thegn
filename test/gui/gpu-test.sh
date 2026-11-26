@@ -25,7 +25,10 @@ cd "$root"
 mesa="$(nix build --no-link --print-out-paths --inputs-from "$root" nixpkgs#mesa | head -n1)"
 loader="$(nix build --no-link --print-out-paths --inputs-from "$root" nixpkgs#vulkan-loader | head -n1)"
 icd="$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"
-[ -f "$icd" ] || { echo "no lavapipe ICD at $icd" >&2; exit 1; }
+[ -f "$icd" ] || {
+  echo "no lavapipe ICD at $icd" >&2
+  exit 1
+}
 
 export VK_ICD_FILENAMES="$icd"
 export VK_DRIVER_FILES="$icd"

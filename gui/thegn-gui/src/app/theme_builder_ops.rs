@@ -49,15 +49,28 @@ impl App {
         };
         // The draft is the theme without the high-contrast derivation, so a
         // saved theme never bakes it in; the preview puts it back on.
-        let draft = self.resolve_theme(&name).unwrap_or_else(|| self.theme.clone());
-        Builder::open(self.theme.clone(), draft, &base, custom.map(|t| t.name.as_str()))
+        let draft = self
+            .resolve_theme(&name)
+            .unwrap_or_else(|| self.theme.clone());
+        Builder::open(
+            self.theme.clone(),
+            draft,
+            &base,
+            custom.map(|t| t.name.as_str()),
+        )
     }
 
     /// Show the draft on the whole app.
     fn builder_preview(&mut self) {
-        let Some(Overlay::ThemeBuilder(b)) = &self.surfaces.overlay else { return };
+        let Some(Overlay::ThemeBuilder(b)) = &self.surfaces.overlay else {
+            return;
+        };
         let draft = b.draft.clone();
-        self.theme = if self.surfaces.prefs.high_contrast { draft.high_contrast() } else { draft };
+        self.theme = if self.surfaces.prefs.high_contrast {
+            draft.high_contrast()
+        } else {
+            draft
+        };
         self.geometry();
     }
 
@@ -70,31 +83,48 @@ impl App {
     fn builder_rows_visible(&self) -> usize {
         self.surface_geom().map_or(1, |g| {
             let (_, _, list) = crate::surfaces::geom::builder_areas(g.body, self.scale);
-            crate::surfaces::geom::capacity(list, crate::surfaces::geom::BUILDER_ROW_H * self.scale).max(1)
+            crate::surfaces::geom::capacity(list, crate::surfaces::geom::BUILDER_ROW_H * self.scale)
+                .max(1)
         })
     }
 
     /// Save the draft under the name in the name field.
     pub(super) fn builder_save(&mut self, fx: &mut Vec<Effect>) {
-        let Some(Overlay::ThemeBuilder(b)) = &mut self.surfaces.overlay else { return };
+        let Some(Overlay::ThemeBuilder(b)) = &mut self.surfaces.overlay else {
+            return;
+        };
         let Some(custom) = b.custom() else {
             b.focus = Field::Name;
-            b.notice = b.name_problem().map(|text| Notice { text, problem: true });
+            b.notice = b.name_problem().map(|text| Notice {
+                text,
+                problem: true,
+            });
             self.input_chrome();
             return;
         };
-        let replaced = self.surfaces.prefs.themes.iter().any(|t| t.name == custom.name);
+        let replaced = self
+            .surfaces
+            .prefs
+            .themes
+            .iter()
+            .any(|t| t.name == custom.name);
         let name = custom.name.clone();
         self.surfaces.prefs.themes.retain(|t| t.name != name);
         self.surfaces.prefs.themes.push(custom.clone());
         // Selecting it applies it, remembers the choice and writes the config.
         self.apply_change(Change::Theme(name.clone()), fx);
-        if let (Some(Overlay::ThemeBuilder(b)), Some(saved)) = (&mut self.surfaces.overlay, Theme::custom(&custom)) {
+        if let (Some(Overlay::ThemeBuilder(b)), Some(saved)) =
+            (&mut self.surfaces.overlay, Theme::custom(&custom))
+        {
             // What Esc restores is now the saved theme.
             b.original = self.theme.clone();
             b.draft = saved;
             b.notice = Some(Notice {
-                text: if replaced { format!("Saved over `{name}` and selected it") } else { format!("Saved as `{name}` and selected it") },
+                text: if replaced {
+                    format!("Saved over `{name}` and selected it")
+                } else {
+                    format!("Saved as `{name}` and selected it")
+                },
                 problem: false,
             });
         }
@@ -142,7 +172,9 @@ impl App {
             }
         }
         use crate::surfaces::keys::OKey;
-        let Some(ok) = crate::surfaces::keys::okey(k) else { return true };
+        let Some(ok) = crate::surfaces::keys::okey(k) else {
+            return true;
+        };
         let mut close = false;
         let mut save = false;
         let mut preview = false;
@@ -150,7 +182,11 @@ impl App {
             match ok {
                 OKey::Close => close = true,
                 OKey::Tab | OKey::BackTab => {
-                    b.focus = if b.focus == Field::Hex { Field::Name } else { Field::Hex };
+                    b.focus = if b.focus == Field::Hex {
+                        Field::Name
+                    } else {
+                        Field::Hex
+                    };
                 }
                 OKey::Enter if b.focus == Field::Name => save = true,
                 OKey::Enter => {
@@ -186,7 +222,9 @@ impl App {
 
     /// Clipboard or IME text for the field that has the keyboard.
     pub(super) fn theme_builder_text(&mut self, text: &str) -> bool {
-        let Some(Overlay::ThemeBuilder(b)) = &mut self.surfaces.overlay else { return false };
+        let Some(Overlay::ThemeBuilder(b)) = &mut self.surfaces.overlay else {
+            return false;
+        };
         let changed = b.edit(Edit::Insert(text.to_owned()));
         if changed {
             self.builder_preview();
@@ -222,14 +260,21 @@ impl App {
     fn builder_reset(&mut self) {
         if let Some(Overlay::ThemeBuilder(b)) = &mut self.surfaces.overlay {
             b.reset();
-            b.notice = Some(Notice { text: format!("Back to {}", b.base), problem: false });
+            b.notice = Some(Notice {
+                text: format!("Back to {}", b.base),
+                problem: false,
+            });
         }
         self.builder_preview();
         self.input_chrome();
     }
 
     /// A click or press on one of the builder's hits.
-    pub(super) fn theme_builder_click(&mut self, hit: crate::surfaces::SurfaceHit, fx: &mut Vec<Effect>) {
+    pub(super) fn theme_builder_click(
+        &mut self,
+        hit: crate::surfaces::SurfaceHit,
+        fx: &mut Vec<Effect>,
+    ) {
         use crate::surfaces::SurfaceHit as H;
         let visible = self.builder_rows_visible();
         match hit {

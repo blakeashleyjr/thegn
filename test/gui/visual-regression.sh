@@ -7,17 +7,17 @@ root="$(cd "$root" && pwd -P)"
 head="$(git -C "$root" rev-parse HEAD)"
 disposable_root="$root"
 operator_dir="$HOME/.cache/thegn-remote/thegn/operator"
-if [[ -d "$operator_dir" ]]; then
+if [[ -d $operator_dir ]]; then
   operator_dir="$(cd "$operator_dir" && pwd -P)"
   # mac-check.sh removes the whole run directory after executing the gate.
   case "$root" in
-    "$operator_dir/"*/src) disposable_root="${root%/src}" ;;
+  "$operator_dir/"*/src) disposable_root="${root%/src}" ;;
   esac
 fi
 output_root="${1:-${HOME}/.cache/thegn-remote/thegn/artifacts/gui-visual}"
 case "$output_root" in
-  /*) ;;
-  *) output_root="$PWD/$output_root" ;;
+/*) ;;
+*) output_root="$PWD/$output_root" ;;
 esac
 # Resolve the output before checking containment so relative paths and symlinks
 # are handled by their actual destination. The receipt itself is not created
@@ -25,10 +25,10 @@ esac
 mkdir -p "$output_root"
 output_root="$(cd -P "$output_root" && pwd)"
 case "$output_root/" in
-  "$disposable_root/"*)
-    printf 'GUI visual evidence must be outside the disposable run directory: %s\n' "$output_root" >&2
-    exit 2
-    ;;
+"$disposable_root/"*)
+  printf 'GUI visual evidence must be outside the disposable run directory: %s\n' "$output_root" >&2
+  exit 2
+  ;;
 esac
 out="$(mktemp -d "$output_root/${head:0:12}.XXXXXX")"
 printf 'GUI visual evidence: %s\n' "$out"
@@ -101,13 +101,13 @@ fi
 receipt="$out/artifacts.tsv"
 printf 'source\tdestination\tbytes\tsha256\n' >"$receipt"
 while IFS= read -r -d '' image; do
-  if [[ "$image" == "$out/source-images/app-gpu/"* ]]; then
+  if [[ $image == "$out/source-images/app-gpu/"* ]]; then
     relative="gpu-vs-cpu/${image##*/}"
-  elif [[ "$image" == "$out/source-images/renderer-gpu/"* ]]; then
+  elif [[ $image == "$out/source-images/renderer-gpu/"* ]]; then
     relative="renderer-gpu/${image##*/}"
-  elif [[ "$image" == "$out/source-images/app-pixels/"* ]]; then
+  elif [[ $image == "$out/source-images/app-pixels/"* ]]; then
     relative="app-pixels/${image##*/}"
-  elif [[ "$image" == "$out/source-images/renderer-pixels/"* ]]; then
+  elif [[ $image == "$out/source-images/renderer-pixels/"* ]]; then
     relative="renderer-pixels/${image##*/}"
   else
     relative="$image"
@@ -130,7 +130,7 @@ while IFS= read -r -d '' image; do
   fi
   source_hash="${source_hash%% *}"
   copied_hash="${copied_hash%% *}"
-  if [[ "$source_hash" != "$copied_hash" ]]; then
+  if [[ $source_hash != "$copied_hash" ]]; then
     printf 'copy verification failed for %q\n' "$image" >>"$out/collection-errors.log"
     failed=1
     continue

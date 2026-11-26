@@ -78,8 +78,8 @@ mod tests {
                 .1;
             let proposed = route == "CatalogMissing" && PROPOSED.iter().any(|(p, _)| *p == id);
             let native_host_only = route == "HostOnly" && NATIVE_HOST_ONLY.contains(&id);
-            let native_equivalent = matches!(route, "HostOnly" | "CatalogMissing")
-                && NATIVE_EQUIVALENTS.contains(&id);
+            let native_equivalent =
+                matches!(route, "HostOnly" | "CatalogMissing") && NATIVE_EQUIVALENTS.contains(&id);
             assert!(
                 matches!(route, "Local" | "Session" | "Catalog")
                     || proposed

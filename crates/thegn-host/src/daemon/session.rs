@@ -1786,23 +1786,50 @@ mod tests {
     #[test]
     fn sequenced_input_deduplicates_per_principal_and_client() {
         let mut sequences = HashMap::new();
-        assert_eq!(record_input_sequence(&mut sequences, "p1", "c1", 1), (true, 1));
-        assert_eq!(record_input_sequence(&mut sequences, "p1", "c1", 1), (false, 1));
-        assert_eq!(record_input_sequence(&mut sequences, "p1", "c1", 3), (true, 3));
-        assert_eq!(record_input_sequence(&mut sequences, "p1", "c1", 2), (false, 3));
-        assert_eq!(record_input_sequence(&mut sequences, "p2", "c1", 1), (true, 1));
-        assert_eq!(record_input_sequence(&mut sequences, "p1", "c2", 1), (true, 1));
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 1),
+            (true, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 1),
+            (false, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 3),
+            (true, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 2),
+            (false, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p2", "c1", 1),
+            (true, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c2", 1),
+            (true, 1)
+        );
     }
 
     #[test]
     fn sequenced_input_never_reorders_and_a_gap_applies_forward() {
         let mut sequences = HashMap::new();
         // 4 was refused by a full PTY queue and never typed; 5 arrives next.
-        assert_eq!(record_input_sequence(&mut sequences, "p", "c", 3), (true, 3));
-        assert_eq!(record_input_sequence(&mut sequences, "p", "c", 5), (true, 5));
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 3),
+            (true, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 5),
+            (true, 5)
+        );
         // A late resend of 4 is below the mark: acknowledged, never typed, so
         // it cannot land after 5.
-        assert_eq!(record_input_sequence(&mut sequences, "p", "c", 4), (false, 5));
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 4),
+            (false, 5)
+        );
     }
 
     #[test]
@@ -1933,7 +1960,14 @@ mod tests {
         }
         let linked = tmp.path().join("linked");
         let output = thegn_core::util::git_cmd(&main)
-            .args(["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()])
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                linked.to_str().unwrap(),
+            ])
             .output()
             .expect("linked-worktree fixture starts");
         assert!(
@@ -1973,7 +2007,12 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if seen.lock().expect("change collector").iter().any(|path| path == &key) {
+                if seen
+                    .lock()
+                    .expect("change collector")
+                    .iter()
+                    .any(|path| path == &key)
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1986,14 +2025,20 @@ mod tests {
             .output()
             .expect("read linked checkout branch");
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pane-checkout");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "pane-checkout"
+        );
 
         watch.reconcile(HashSet::new(), || unreachable!("last subscriber left"));
         let deadline = Instant::now() + Duration::from_secs(5);
         while watch.thread_alive() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(!watch.thread_alive(), "the final unsubscribe releases watcher interest");
+        assert!(
+            !watch.thread_alive(),
+            "the final unsubscribe releases watcher interest"
+        );
 
         harness
             .msg_tx
@@ -2489,7 +2534,11 @@ mod tests {
             }
         };
         assert_eq!(send(1, "one\n").await, 1);
-        assert_eq!(send(1, "one\n").await, 1, "a duplicate is acknowledged, not typed");
+        assert_eq!(
+            send(1, "one\n").await,
+            1,
+            "a duplicate is acknowledged, not typed"
+        );
         // The connection that carried seq 1 closes (half-open socket reaped):
         // the mark must survive it.
         h.msg_tx
@@ -2500,7 +2549,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(send(1, "one\n").await, 1, "a resend after reconnect stays a duplicate");
+        assert_eq!(
+            send(1, "one\n").await,
+            1,
+            "a resend after reconnect stays a duplicate"
+        );
         assert_eq!(send(2, "two\n").await, 2);
         // The explicit verb forgets the mark: the next lineage starts at 1.
         h.msg_tx

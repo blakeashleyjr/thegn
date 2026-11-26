@@ -28,22 +28,22 @@ Every frame is
 message carries exactly one frame; over a raw byte stream, frames are simply
 concatenated.
 
-| tag | kind       | payload                                                              |
-| --- | ---------- | -------------------------------------------------------------------- |
-| 0   | `hello`    | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"]}` |
-| 1   | `snapshot` | pane payload; header `{"session","seq","cols","rows"}`               |
-| 2   | `delta`    | pane payload; header `{"session","seq"}`                             |
-| 3   | `activity` | UTF-8 JSON text, opaque to the wire                                  |
-| 4   | `lease`    | JSON `{"session","kind"[,"expires_at"]}`; kind is lowercase          |
-| 5   | `pairing`  | JSON `{"pairing_id","label","scope","state"}`; state is lowercase    |
-| 6   | `sessions` | empty                                                                |
-| 7   | `exit`     | JSON `{"session"[,"code"]}`                                          |
-| 8   | `lagged`   | JSON `{"missed"}`                                                    |
-| 9   | `notice`   | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind |
-| 10  | `view_snapshot` | view payload; header `{"topic","epoch","incarnation","rev","schema"[,"stale"[,"stale_since_ms"]]}` |
-| 11  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}` |
-| 12  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                          |
-| 13  | `input_ack`     | JSON `{"seq"}`; attach only for clients advertising `input-ack.v1`     |
+| tag | kind            | payload                                                                                                                              |
+| --- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 0   | `hello`         | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"]}`                                                            |
+| 1   | `snapshot`      | pane payload; header `{"session","seq","cols","rows"}`                                                                               |
+| 2   | `delta`         | pane payload; header `{"session","seq"}`                                                                                             |
+| 3   | `activity`      | UTF-8 JSON text, opaque to the wire                                                                                                  |
+| 4   | `lease`         | JSON `{"session","kind"[,"expires_at"]}`; kind is lowercase                                                                          |
+| 5   | `pairing`       | JSON `{"pairing_id","label","scope","state"}`; state is lowercase                                                                    |
+| 6   | `sessions`      | empty                                                                                                                                |
+| 7   | `exit`          | JSON `{"session"[,"code"]}`                                                                                                          |
+| 8   | `lagged`        | JSON `{"missed"}`                                                                                                                    |
+| 9   | `notice`        | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind |
+| 10  | `view_snapshot` | view payload; header `{"topic","epoch","incarnation","rev","schema"[,"stale"[,"stale_since_ms"]]}`                                   |
+| 11  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}`                                                              |
+| 12  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                                                                                               |
+| 13  | `input_ack`     | JSON `{"seq"}`; attach only for clients advertising `input-ack.v1`                                                                   |
 
 A **pane payload** is
 
@@ -74,31 +74,31 @@ transport error, never a session exit.
 
 Valid frames, one per file (`*.bin` is exactly one frame):
 
-| file                 | frame                                                     |
-| -------------------- | --------------------------------------------------------- |
-| `hello.bin`          | `Hello`, proto 1, scopes read+write, no features          |
-| `hello-features.bin` | `Hello` advertising `example-feature`                     |
-| `hello-ranged.bin`   | `Hello` advertising a protocol range (`proto_min`/`proto_max`, additive; a legacy greeting omits both) |
-| `snapshot.bin`       | `PaneSnapshot` for `s1` at seq 10, 80×24                  |
-| `delta.bin`          | `PaneDelta` for `s1` at seq 11 (includes NUL and 0xFF)    |
-| `activity.bin`       | `Activity` with a session-tagged JSON body                |
-| `lease.bin`          | `Lease` opened, with an expiry                            |
-| `pairing.bin`        | `Pairing` approved                                        |
-| `sessions.bin`       | `Sessions` (empty payload)                                |
-| `exit.bin`           | `SessionExit` for `s1`, code 0                            |
-| `lagged.bin`         | `Lagged`, 3 missed                                        |
-| `view-snapshot.bin`  | `ViewSnapshot` of a `panel:` topic at rev 7               |
-| `view-snapshot-stale.bin` | `ViewSnapshot` of `sessions` at rev 0, `stale` (persisted copy) |
-| `view-delta.bin`     | `ViewDelta` of `status`, rev 7 to 8                       |
-| `view-gone.bin`      | `ViewGone` for a `panel:` topic                           |
-| `input-ack.bin`      | `InputAck` for input sequence 42                          |
-| `notice.bin`         | `Notice` of kind `dispatch` with a small JSON object      |
+| file                      | frame                                                                                                  |
+| ------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `hello.bin`               | `Hello`, proto 1, scopes read+write, no features                                                       |
+| `hello-features.bin`      | `Hello` advertising `example-feature`                                                                  |
+| `hello-ranged.bin`        | `Hello` advertising a protocol range (`proto_min`/`proto_max`, additive; a legacy greeting omits both) |
+| `snapshot.bin`            | `PaneSnapshot` for `s1` at seq 10, 80×24                                                               |
+| `delta.bin`               | `PaneDelta` for `s1` at seq 11 (includes NUL and 0xFF)                                                 |
+| `activity.bin`            | `Activity` with a session-tagged JSON body                                                             |
+| `lease.bin`               | `Lease` opened, with an expiry                                                                         |
+| `pairing.bin`             | `Pairing` approved                                                                                     |
+| `sessions.bin`            | `Sessions` (empty payload)                                                                             |
+| `exit.bin`                | `SessionExit` for `s1`, code 0                                                                         |
+| `lagged.bin`              | `Lagged`, 3 missed                                                                                     |
+| `view-snapshot.bin`       | `ViewSnapshot` of a `panel:` topic at rev 7                                                            |
+| `view-snapshot-stale.bin` | `ViewSnapshot` of `sessions` at rev 0, `stale` (persisted copy)                                        |
+| `view-delta.bin`          | `ViewDelta` of `status`, rev 7 to 8                                                                    |
+| `view-gone.bin`           | `ViewGone` for a `panel:` topic                                                                        |
+| `input-ack.bin`           | `InputAck` for input sequence 42                                                                       |
+| `notice.bin`              | `Notice` of kind `dispatch` with a small JSON object                                                   |
 
 Skew cases (`*.stream` is several concatenated frames):
 
-| file                        | expected client outcome                                     |
-| --------------------------- | ----------------------------------------------------------- |
-| `skew-unknown-tag.bin`      | decode error: unknown tag 200                                 |
+| file                        | expected client outcome                                      |
+| --------------------------- | ------------------------------------------------------------ |
+| `skew-unknown-tag.bin`      | decode error: unknown tag 200                                |
 | `skew-truncated.bin`        | `delta.bin` minus its last 4 bytes: truncated-frame error    |
-| `skew-missing-hello.stream` | snapshot then delta with no `hello`: missing-hello error    |
+| `skew-missing-hello.stream` | snapshot then delta with no `hello`: missing-hello error     |
 | `skew-stale-delta.stream`   | hello, snapshot@10, delta@10 (discarded), delta@11 (applied) |

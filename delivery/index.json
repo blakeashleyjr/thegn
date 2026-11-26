@@ -284,6 +284,14 @@
       "summary": "Program storage exists; multi-repository navigation and feature-set workflows remain."
     },
     {
+      "change": "add-native-client",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "Native client programme carried from the pre-rewrite history (THE-40 reopened). No single Linear issue owns the whole programme; its slices are tracked in openspec/changes/add-native-client/tasks.md.",
+      "summary": "One control API for every interface: shared proto, UI-core and client crates, the native GUI and the browser client, with a TUI action-parity ledger."
+    },
+    {
       "change": "add-native-inbox",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1258,6 +1266,14 @@
         }
       ],
       "summary": "The top-right fleet $/h meter hides while its burn is zero; [bars] fleet_always_show keeps it; render tests at several widths."
+    },
+    {
+      "change": "implement-native-gui-recorder-lifecycle",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "Native client programme slice carried from the pre-rewrite history; no Linear issue was supplied for the recorder lifecycle.",
+      "summary": "Make the native GUI toggle-recorder start, write and finalize a playable asciicast with reported failures and a separate recording per start."
     },
     {
       "change": "isolate-maintenance-regression-fixtures",

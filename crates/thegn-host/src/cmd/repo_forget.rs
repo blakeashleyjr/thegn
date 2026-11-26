@@ -415,7 +415,10 @@ fn forget_sidebar_prefs(sidebar: &mut SidebarPrefs, slug: &str) -> (usize, usize
     let (pins, collapsed) = (sidebar.pins.len(), sidebar.collapsed.len());
     sidebar.clear_segment("pin", slug);
     sidebar.clear_segment("collapse", slug);
-    (pins - sidebar.pins.len(), collapsed - sidebar.collapsed.len())
+    (
+        pins - sidebar.pins.len(),
+        collapsed - sidebar.collapsed.len(),
+    )
 }
 
 /// Resolve an argument to a REGISTERED workspace path: the exact registered

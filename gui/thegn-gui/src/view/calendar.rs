@@ -25,18 +25,34 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
     let crumb = format!("{} {}", calendar::month_name(state.month), state.year);
     frame(p, g, "Calendar", Some(&crumb), HINT);
     if !state.available {
-        p.empty_state(g.body, "The calendar is not available on this daemon", &["It needs a daemon that advertises calendar.v1."], roles.text_2);
+        p.empty_state(
+            g.body,
+            "The calendar is not available on this daemon",
+            &["It needs a daemon that advertises calendar.v1."],
+            roles.text_2,
+        );
         return;
     }
     let view = app.calendar_view(state.year, state.month);
     let snap = app.calendar_stale(state.year, state.month);
     let (stale, since) = snap.unwrap_or((None, None));
     let refusal = state.refusal.as_deref();
-    let mut status = ro::status_line("Calendar data", stale, since, app.wall_now_ms(), refusal, view.is_some_and(|v| v.truncated));
+    let mut status = ro::status_line(
+        "Calendar data",
+        stale,
+        since,
+        app.wall_now_ms(),
+        refusal,
+        view.is_some_and(|v| v.truncated),
+    );
     if let Some(error) = view.and_then(|v| v.error.as_deref()) {
         status.push_str(&format!(" · {error}"));
     }
-    let fresh = if view.is_none() && refusal.is_none() { ro::Freshness::Unknown } else { ro::freshness(stale, refusal.is_some()) };
+    let fresh = if view.is_none() && refusal.is_none() {
+        ro::Freshness::Unknown
+    } else {
+        ro::freshness(stale, refusal.is_some())
+    };
     let area = status_strip(p, g.body, fresh, &status, "calendar");
     if refusal.is_some() {
         p.empty_state(area, "The daemon refused this month", &[], roles.text_2);
@@ -63,7 +79,15 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
         line,
         total_rows,
         selected_slot / 7,
-        if view.show_agenda { agenda.len().max(2).min(if view.agenda_rows == 0 { 6 } else { view.agenda_rows.max(2) }) } else { 0 },
+        if view.show_agenda {
+            agenda.len().max(2).min(if view.agenda_rows == 0 {
+                6
+            } else {
+                view.agenda_rows.max(2)
+            })
+        } else {
+            0
+        },
         clocks.len(),
     );
     let today = calendar::home_zone(view).date_at(utc);
@@ -71,9 +95,21 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
 
     // Weekday headings.
     let heading = p.style(Type::Label);
-    let names = if sunday { ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] } else { ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] };
+    let names = if sunday {
+        ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    } else {
+        ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    };
     for (i, name) in names.iter().enumerate() {
-        p.text_fit(name, &heading, area.x + i as f32 * cell_w, area.y, line, cell_w, roles.text_3);
+        p.text_fit(
+            name,
+            &heading,
+            area.x + i as f32 * cell_w,
+            area.y,
+            line,
+            cell_w,
+            roles.text_3,
+        );
     }
     let grid_y = area.y + line;
 
@@ -88,8 +124,18 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
             let date = calendar::slot_date(state.year, state.month, sunday, slot);
             let key = calendar::date_key(date);
             let in_month = (date.0, date.1) == (state.year, state.month);
-            let rect = Rect::new(area.x + c as f32 * cell_w, grid_y + r as f32 * plan.cell_h, cell_w, plan.cell_h);
-            let inner = Rect::new(rect.x + hair, rect.y + hair, (rect.w - 2.0 * hair).max(0.0), (rect.h - 2.0 * hair).max(0.0));
+            let rect = Rect::new(
+                area.x + c as f32 * cell_w,
+                grid_y + r as f32 * plan.cell_h,
+                cell_w,
+                plan.cell_h,
+            );
+            let inner = Rect::new(
+                rect.x + hair,
+                rect.y + hair,
+                (rect.w - 2.0 * hair).max(0.0),
+                (rect.h - 2.0 * hair).max(0.0),
+            );
             let picked = slot == selected_slot;
             if picked {
                 p.rquad(inner, roles.selected, roles.accent, hair, radius::SM);
@@ -105,17 +151,40 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
                 if marked { ", has events" } else { "" }
             );
             p.name(id, &spoken);
-            p.area(id, rect, Hit::Surface(SurfaceHit::Row(u16::try_from(slot).unwrap_or(u16::MAX))));
-            let color = if date == today { roles.accent_text } else if in_month { roles.text } else { roles.text_3 };
+            p.area(
+                id,
+                rect,
+                Hit::Surface(SurfaceHit::Row(u16::try_from(slot).unwrap_or(u16::MAX))),
+            );
+            let color = if date == today {
+                roles.accent_text
+            } else if in_month {
+                roles.text
+            } else {
+                roles.text_3
+            };
             let style = if date == today { &today_style } else { &body };
             let pad = p.sp(space::SM);
-            p.text_fit(&date.2.to_string(), style, rect.x + pad, rect.y, rect.h, (rect.w - 2.0 * pad).max(0.0), color);
+            p.text_fit(
+                &date.2.to_string(),
+                style,
+                rect.x + pad,
+                rect.y,
+                rect.h,
+                (rect.w - 2.0 * pad).max(0.0),
+                color,
+            );
             if marked {
                 // A dot just after the number: it belongs to this day.
                 let d = p.px(size::DOT) * calendar::MARK;
                 let shown = p.measure(&date.2.to_string(), style);
                 let (dx, dy) = calendar::marker_center(rect.w, rect.h, pad, shown, d);
-                p.dot(rect.x + dx, rect.y + dy, d, if in_month { roles.accent } else { roles.text_3 });
+                p.dot(
+                    rect.x + dx,
+                    rect.y + dy,
+                    d,
+                    if in_month { roles.accent } else { roles.text_3 },
+                );
             }
         }
     }
@@ -123,33 +192,96 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
 
     // The agenda of the selected day.
     if plan.agenda_rows > 0 {
-        let home = if view.home_zone.is_empty() { String::new() } else { format!(" · {}", view.home_zone) };
-        let title = format!("{}{home}", calendar::short_date((state.year, state.month, state.selected_day)));
-        section(p, Rect::new(area.x, y, area.w, line), &title, Some(agenda.len()));
+        let home = if view.home_zone.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", view.home_zone)
+        };
+        let title = format!(
+            "{}{home}",
+            calendar::short_date((state.year, state.month, state.selected_day))
+        );
+        section(
+            p,
+            Rect::new(area.x, y, area.w, line),
+            &title,
+            Some(agenda.len()),
+        );
         y += line;
         let row_h = line * calendar::ROW;
         let time_w = p.px(calendar::TIME_W).min(area.w * calendar::TIME_FRAC);
         let (time_style, text_style) = (p.style(Type::Label), p.style(Type::Body));
         if agenda.is_empty() {
-            let note = if view.has_sources { "No events" } else { "No calendar sources are configured" };
+            let note = if view.has_sources {
+                "No events"
+            } else {
+                "No calendar sources are configured"
+            };
             let band = Rect::new(area.x, y, area.w, row_h);
             row_region(p, &"calendar-empty", band, note);
-            p.text_fit(note, &text_style, band.x, band.y, band.h, band.w, roles.text_3);
+            p.text_fit(
+                note,
+                &text_style,
+                band.x,
+                band.y,
+                band.h,
+                band.w,
+                roles.text_3,
+            );
             y += row_h;
         }
         for (i, event) in agenda.iter().take(plan.agenda_rows).enumerate() {
             let band = Rect::new(area.x, y, area.w, row_h);
             // The last line says how many more when there are two or more lines;
             // a one-line agenda shows the first event (the heading has the count).
-            let last = plan.agenda_rows >= 2 && i + 1 == plan.agenda_rows && agenda.len() > plan.agenda_rows;
+            let last = plan.agenda_rows >= 2
+                && i + 1 == plan.agenda_rows
+                && agenda.len() > plan.agenda_rows;
             let more = agenda.len() - (plan.agenda_rows - 1);
-            row_region(p, &("calendar-event", i), band, &if last { format!("{more} more events") } else { format!("{}, {}", event.time, event.title) });
+            row_region(
+                p,
+                &("calendar-event", i),
+                band,
+                &if last {
+                    format!("{more} more events")
+                } else {
+                    format!("{}, {}", event.time, event.title)
+                },
+            );
             if last {
-                p.text_fit(&format!("+{more} more"), &text_style, band.x, band.y, band.h, band.w, roles.text_3);
+                p.text_fit(
+                    &format!("+{more} more"),
+                    &text_style,
+                    band.x,
+                    band.y,
+                    band.h,
+                    band.w,
+                    roles.text_3,
+                );
             } else {
-                let tone = if event.all_day { roles.accent_text } else { roles.text_2 };
-                p.text_fit(&event.time, &time_style, band.x, band.y, band.h, time_w, tone);
-                p.text_fit(&event.title, &text_style, band.x + time_w, band.y, band.h, (band.w - time_w).max(0.0), roles.text);
+                let tone = if event.all_day {
+                    roles.accent_text
+                } else {
+                    roles.text_2
+                };
+                p.text_fit(
+                    &event.time,
+                    &time_style,
+                    band.x,
+                    band.y,
+                    band.h,
+                    time_w,
+                    tone,
+                );
+                p.text_fit(
+                    &event.title,
+                    &text_style,
+                    band.x + time_w,
+                    band.y,
+                    band.h,
+                    (band.w - time_w).max(0.0),
+                    roles.text,
+                );
             }
             y += row_h;
         }
@@ -158,7 +290,12 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
 
     // The world clocks, ticking from the client's clock.
     if plan.clock_rows > 0 {
-        section(p, Rect::new(area.x, y, area.w, line), "World clocks", Some(clocks.len()));
+        section(
+            p,
+            Rect::new(area.x, y, area.w, line),
+            "World clocks",
+            Some(clocks.len()),
+        );
         y += line;
         let row_h = line * calendar::ROW;
         let text_style = p.style(Type::Body);
@@ -166,7 +303,11 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &CalendarState, app: &
             let band = Rect::new(area.x, y, area.w, row_h);
             let text = calendar::clock_line(view, clock, utc);
             row_region(p, &("calendar-clock", i), band, &text);
-            let color = if clock.is_home { roles.text } else { roles.text_2 };
+            let color = if clock.is_home {
+                roles.text
+            } else {
+                roles.text_2
+            };
             p.text_fit(&text, &text_style, band.x, band.y, band.h, band.w, color);
             y += row_h;
         }

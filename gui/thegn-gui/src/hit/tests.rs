@@ -125,7 +125,10 @@ fn phone_width_selects_full_width_zones_and_preserves_the_focused_pane() {
     let wide = a.layout();
     assert!(wide.sidebar.is_some() && wide.panel.is_some());
     assert!(wide.panes.iter().any(|p| p.id == pane));
-    assert_eq!(wide.mast_terminal.w, 0.0, "no terminal button when every zone fits");
+    assert_eq!(
+        wide.mast_terminal.w, 0.0,
+        "no terminal button when every zone fits"
+    );
 }
 
 #[test]

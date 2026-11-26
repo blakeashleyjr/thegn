@@ -26,9 +26,7 @@ fn notices_read_as_a_level_from_their_wording() {
         assert_eq!(classify(text), level, "{text}");
     }
     assert!(
-        Level::Error > Level::Warn
-            && Level::Warn > Level::Success
-            && Level::Success > Level::Info
+        Level::Error > Level::Warn && Level::Warn > Level::Success && Level::Success > Level::Info
     );
 }
 

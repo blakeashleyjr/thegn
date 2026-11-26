@@ -34,9 +34,7 @@ pub fn is_name(c: char) -> bool {
 
 /// Every storable name, in the order a picker lists them.
 pub fn names() -> impl Iterator<Item = char> {
-    std::iter::once(DEFAULT)
-        .chain('a'..='z')
-        .chain('0'..='9')
+    std::iter::once(DEFAULT).chain('a'..='z').chain('0'..='9')
 }
 
 /// How a register is written as a config key (`"` is `default`).
@@ -147,7 +145,12 @@ pub fn paste_items(regs: &Registers) -> Vec<PickItem> {
 /// register can be overwritten knowingly (its old text is the preview).
 pub fn yank_items(regs: &Registers) -> Vec<PickItem> {
     names()
-        .map(|n| item(n, regs.get(&n).filter(|t| !t.is_empty()).map(String::as_str)))
+        .map(|n| {
+            item(
+                n,
+                regs.get(&n).filter(|t| !t.is_empty()).map(String::as_str),
+            )
+        })
         .collect()
 }
 
@@ -224,7 +227,11 @@ mod tests {
     fn the_yank_picker_lists_every_name_and_never_the_clipboard() {
         let items = yank_items(&Registers::new());
         assert_eq!(items.len(), 37);
-        assert!(items.iter().all(|i| i.value != PickValue::Register(CLIPBOARD)));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.value != PickValue::Register(CLIPBOARD))
+        );
         assert!(items[1].label.contains("(empty)"));
     }
 }

@@ -13,12 +13,18 @@ use crate::net::{
 
 pub(super) async fn invoke(ctx: Rc<Ctx>, action: Invoke) {
     let body = session_actions::body(&action);
-    let result = once(&ctx, "POST", routes::ACTIONS_INVOKE.into(), Some(&body), Budget::Slow)
-        .await
-        .inspect_err(|e| {
-            announce_unknown(&ctx, e, Affects::Sessions, &format!("action {}", action.id));
-        })
-        .map_err(|e| describe(&e));
+    let result = once(
+        &ctx,
+        "POST",
+        routes::ACTIONS_INVOKE.into(),
+        Some(&body),
+        Budget::Slow,
+    )
+    .await
+    .inspect_err(|e| {
+        announce_unknown(&ctx, e, Affects::Sessions, &format!("action {}", action.id));
+    })
+    .map_err(|e| describe(&e));
     if result.is_ok() {
         ctx.chrome.refresh(&ctx);
     }

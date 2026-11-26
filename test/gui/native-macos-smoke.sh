@@ -5,16 +5,28 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 thegn="${THEGN_BIN:-}"
 gui="${THEGN_GUI:-}"
-[[ -x "$thegn" ]] || { echo "set THEGN_BIN to an executable thegn build" >&2; exit 2; }
-[[ -x "$gui" ]] || { echo "set THEGN_GUI to an executable thegn-gui build" >&2; exit 2; }
+[[ -x $thegn ]] || {
+  echo "set THEGN_BIN to an executable thegn build" >&2
+  exit 2
+}
+[[ -x $gui ]] || {
+  echo "set THEGN_GUI to an executable thegn-gui build" >&2
+  exit 2
+}
 for tool in python3 shasum sw_vers; do
-  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
+  command -v "$tool" >/dev/null || {
+    echo "missing required tool: $tool" >&2
+    exit 2
+  }
 done
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 artifact_root="${THEGN_2496_ARTIFACT_ROOT:-$HOME/.cache/thegn-remote/thegn/artifacts/THE-2496}"
 out="${1:-$artifact_root/$stamp-$$/evidence}"
-[[ ! -e "$out" ]] || { echo "evidence directory already exists: $out" >&2; exit 2; }
+[[ ! -e $out ]] || {
+  echo "evidence directory already exists: $out" >&2
+  exit 2
+}
 mkdir -p "$out/screenshots"
 out="$(cd "$out" && pwd)"
 runtime="$(mktemp -d /tmp/tgng.XXXXXX)"
@@ -26,12 +38,13 @@ relay_control_sock="$runtime/r.ctl"
 gui_pid=""
 daemon_sock="$runtime/d.sock"
 gui_sock="$runtime/g.sock"
+# shellcheck disable=SC2329 # invoked by the EXIT trap below
 cleanup() {
-  if [[ -n "$gui_pid" ]] && kill -0 "$gui_pid" 2>/dev/null; then
+  if [[ -n $gui_pid ]] && kill -0 "$gui_pid" 2>/dev/null; then
     kill "$gui_pid" 2>/dev/null || true
     wait "$gui_pid" 2>/dev/null || true
   fi
-  if [[ -n "$relay_pid" ]] && kill -0 "$relay_pid" 2>/dev/null; then
+  if [[ -n $relay_pid ]] && kill -0 "$relay_pid" 2>/dev/null; then
     # Ask the relay to retire its listener and active bridges before reaping
     # its supervisor. Bound both waits so a stuck bridge cannot stall cleanup.
     "$relay_control" stop >/dev/null 2>&1 || true
@@ -43,7 +56,7 @@ cleanup() {
     if kill -0 "$relay_pid" 2>/dev/null; then kill -KILL "$relay_pid" 2>/dev/null || true; fi
     wait "$relay_pid" 2>/dev/null || true
   fi
-  if [[ -n "$daemon_pid" ]] && kill -0 "$daemon_pid" 2>/dev/null; then
+  if [[ -n $daemon_pid ]] && kill -0 "$daemon_pid" 2>/dev/null; then
     kill -TERM "$daemon_pid" 2>/dev/null || true
     for _ in $(seq 1 50); do
       kill -0 "$daemon_pid" 2>/dev/null || break
@@ -334,10 +347,16 @@ printf '%s\n' "$daemon_pid" >"$out/daemon.pid"
 ready=0
 for _ in $(seq 1 100); do
   if ! kill -0 "$daemon_pid" 2>/dev/null; then break; fi
-  if "$client" "$thegn" api call hello >"$out/hello.json" 2>/dev/null; then ready=1; break; fi
+  if "$client" "$thegn" api call hello >"$out/hello.json" 2>/dev/null; then
+    ready=1
+    break
+  fi
   sleep 0.2
 done
-if [[ "$ready" != 1 ]]; then echo "isolated daemon not ready; see $out/daemon.log" >&2; exit 1; fi
+if [[ $ready != 1 ]]; then
+  echo "isolated daemon not ready; see $out/daemon.log" >&2
+  exit 1
+fi
 "$client" "$thegn" wt new --repo "$root/work" native-smoke-selection \
   >"$out/worktree-register.log" 2>&1
 
@@ -362,7 +381,8 @@ PY
 params="$(python3 -c 'import json,sys; print(json.dumps({"argv":[sys.argv[1]],"cwd":sys.argv[2],"rows":24,"cols":80}))' "$root/work/native-smoke-fixture.sh" "$root/work")"
 "$client" "$thegn" api call sessions.open --params "$params" >"$out/session-open.json"
 "$client" "$thegn" api call sessions.list >"$out/sessions-before-gui.json"
-session="$(python3 - "$out/sessions-before-gui.json" <<'PY'
+session="$(
+  python3 - "$out/sessions-before-gui.json" <<'PY'
 import json,sys
 v=json.load(open(sys.argv[1])); v=v.get("data",v) if isinstance(v,dict) else v
 s=v.get("sessions",[]) if isinstance(v,dict) else v
@@ -377,15 +397,19 @@ printf 'session=%s\nsocket=%s\ngui_socket=%s\ndaemon_pid=%s\n' "$session" "$daem
 relay_pid=$!
 relay_ready=0
 for _ in $(seq 1 50); do
-  kill -0 "$relay_pid" 2>/dev/null || { cat "$out/relay.log" >&2; exit 1; }
+  kill -0 "$relay_pid" 2>/dev/null || {
+    cat "$out/relay.log" >&2
+    exit 1
+  }
   if "$relay_control" start >"$out/relay-ready.txt" 2>&1; then
     relay_ready=1
     break
   fi
   sleep 0.1
 done
-[[ "$relay_ready" == 1 ]] || {
-  echo 'relay supervisor failed readiness check' >&2; exit 1;
+[[ $relay_ready == 1 ]] || {
+  echo 'relay supervisor failed readiness check' >&2
+  exit 1
 }
 
 # Independently qualify relay stop/reconnect before the desktop smoke: force a

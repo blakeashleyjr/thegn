@@ -7,9 +7,9 @@
 //! never goes straight out: it opens a confirmation whose default is to keep
 //! the run going.
 
+use super::outcome::Treatment;
 use super::reqs::ReqKind;
 use super::{App, Effect, NetCmd};
-use super::outcome::Treatment;
 use crate::net::{Affects, CiOp, MutationError, ReviewSurface};
 use crate::surfaces::Overlay;
 use crate::surfaces::checks::{CiButton, CiEnv, availability, rerun_scope};

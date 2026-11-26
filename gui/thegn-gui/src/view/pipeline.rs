@@ -38,18 +38,46 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, a: &App, state: &pipeline::Pi
     let roles = p.roles();
     frame(p, g, "Pipeline board", None, HINT);
     if !a.daemon_features.pipeline_v1 {
-        p.empty_state(g.body, "Pipeline is not available on this daemon", &["It needs a daemon that advertises pipeline.v1."], roles.text_2);
+        p.empty_state(
+            g.body,
+            "Pipeline is not available on this daemon",
+            &["It needs a daemon that advertises pipeline.v1."],
+            roles.text_2,
+        );
         return;
     }
     let refusal = a.topic_refusal("pipeline");
     let snap = a.pipeline_snapshot();
     let truncated = snap.data.as_ref().is_some_and(|v| v.truncated);
-    let status = ro::status_line("Pipeline data", snap.stale, snap.stale_since_ms, a.wall_now_ms(), refusal.as_deref(), truncated);
-    let strip_below = status_strip(p, g.body, ro::freshness(snap.stale, refusal.is_some()), &status, "pipeline");
+    let status = ro::status_line(
+        "Pipeline data",
+        snap.stale,
+        snap.stale_since_ms,
+        a.wall_now_ms(),
+        refusal.as_deref(),
+        truncated,
+    );
+    let strip_below = status_strip(
+        p,
+        g.body,
+        ro::freshness(snap.stale, refusal.is_some()),
+        &status,
+        "pipeline",
+    );
     let gap_below = p.sp(space::XS);
-    let area = Rect::new(strip_below.x, strip_below.y + gap_below, strip_below.w, (strip_below.h - gap_below).max(0.0));
+    let area = Rect::new(
+        strip_below.x,
+        strip_below.y + gap_below,
+        strip_below.w,
+        (strip_below.h - gap_below).max(0.0),
+    );
     if refusal.is_some() {
-        p.empty_state(area, "The daemon refused the pipeline topic", &["Pair again with --allow-topic pipeline."], roles.text_2);
+        p.empty_state(
+            area,
+            "The daemon refused the pipeline topic",
+            &["Pair again with --allow-topic pipeline."],
+            roles.text_2,
+        );
         return;
     }
     let Some(view) = snap.data else {
@@ -61,7 +89,12 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, a: &App, state: &pipeline::Pi
         return;
     };
     if view.rows.is_empty() {
-        p.empty_state(area, "No pipeline runs", &["Runs appear when an issue is dispatched to an agent."], roles.text_2);
+        p.empty_state(
+            area,
+            "No pipeline runs",
+            &["Runs appear when an issue is dispatched to an agent."],
+            roles.text_2,
+        );
         return;
     }
     if snap.stale == Some(true) {
@@ -75,25 +108,54 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, a: &App, state: &pipeline::Pi
     let head_h = p.px(pipeline::STAGE_HEADER_H);
     let content = pipeline::content_h(&view, board);
     let viewport = pipeline::viewport_h(area.h / scale, board);
-    let offset = (ro::clamp_scroll(i64::from(state.scroll), content, viewport) as f32 * scale).round();
+    let offset =
+        (ro::clamp_scroll(i64::from(state.scroll), content, viewport) as f32 * scale).round();
     let now = a.wall_now_ms();
     let selected_row = pipeline::ordered_rows(&view);
     // The rectangle rows scroll within (columns keep their headings fixed).
-    let rows_area = if board { Rect::new(area.x, area.y + head_h, area.w, (area.h - head_h).max(0.0)) } else { area };
-    let gutter = if p.px(content) > rows_area.h { p.px(size::SCROLLBAR) + p.sp(space::SM) } else { 0.0 };
+    let rows_area = if board {
+        Rect::new(area.x, area.y + head_h, area.w, (area.h - head_h).max(0.0))
+    } else {
+        area
+    };
+    let gutter = if p.px(content) > rows_area.h {
+        p.px(size::SCROLLBAR) + p.sp(space::SM)
+    } else {
+        0.0
+    };
     let gap = p.sp(space::MD);
     let usable_w = (area.w - gutter).max(0.0);
-    let col_w = if board { ((usable_w - gap * (stages.len() - 1) as f32) / stages.len() as f32).max(0.0) } else { usable_w };
+    let col_w = if board {
+        ((usable_w - gap * (stages.len() - 1) as f32) / stages.len() as f32).max(0.0)
+    } else {
+        usable_w
+    };
     let mut index = 0usize;
     let mut y_stack = area.y - offset;
     for (col, stage) in stages.iter().enumerate() {
-        let rows: Vec<&thegn_proto::view::PipelineRowView> = view.rows.iter().filter(|r| &r.stage == stage).collect();
-        let x = if board { area.x + col as f32 * (col_w + gap) } else { area.x };
+        let rows: Vec<&thegn_proto::view::PipelineRowView> =
+            view.rows.iter().filter(|r| &r.stage == stage).collect();
+        let x = if board {
+            area.x + col as f32 * (col_w + gap)
+        } else {
+            area.x
+        };
         if board {
             // A lane: its own quiet background from the heading to the bottom.
-            p.rquad(Rect::new(x, area.y, col_w, (area.h - p.sp(space::XS)).max(0.0)), roles.base, roles.border_soft, p.hair(), radius::MD);
+            p.rquad(
+                Rect::new(x, area.y, col_w, (area.h - p.sp(space::XS)).max(0.0)),
+                roles.base,
+                roles.border_soft,
+                p.hair(),
+                radius::MD,
+            );
             let inset = p.sp(space::SM);
-            section(p, Rect::new(x + inset, area.y, (col_w - 2.0 * inset).max(0.0), head_h), stage, Some(rows.len()));
+            section(
+                p,
+                Rect::new(x + inset, area.y, (col_w - 2.0 * inset).max(0.0), head_h),
+                stage,
+                Some(rows.len()),
+            );
         } else {
             let band = Rect::new(x, y_stack, col_w, head_h);
             if shows(area, band.y, band.h) {
@@ -102,7 +164,11 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, a: &App, state: &pipeline::Pi
             y_stack += head_h;
         }
         for (i, row) in rows.iter().enumerate() {
-            let y = if board { rows_area.y + i as f32 * row_h - offset } else { y_stack };
+            let y = if board {
+                rows_area.y + i as f32 * row_h - offset
+            } else {
+                y_stack
+            };
             if !board {
                 y_stack += row_h;
             }
@@ -113,19 +179,37 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, a: &App, state: &pipeline::Pi
                 continue;
             }
             let inset = if board { p.sp(space::XS) } else { 0.0 };
-            card(p, Rect::new(x + inset, y, (col_w - 2.0 * inset).max(0.0), row_h), row, this, this == state.selected, now);
+            card(
+                p,
+                Rect::new(x + inset, y, (col_w - 2.0 * inset).max(0.0), row_h),
+                row,
+                this,
+                this == state.selected,
+                now,
+            );
         }
     }
     p.scrollbar(rows_area, p.px(content), offset, true);
 }
 
 /// One run: the issue and its status chip, then where and for how long.
-fn card(p: &mut Painter<'_>, rect: Rect, row: &thegn_proto::view::PipelineRowView, index: usize, selected: bool, now_ms: u64) {
+fn card(
+    p: &mut Painter<'_>,
+    rect: Rect,
+    row: &thegn_proto::view::PipelineRowView,
+    index: usize,
+    selected: bool,
+    now_ms: u64,
+) {
     let roles = p.roles();
     let id = p.id(&("pipeline-card", index));
     let label = pipeline::status_label(&row.status);
     let elapsed = pipeline::elapsed_label(row, now_ms);
-    let issue = if row.issue.is_empty() { format!("run {}", row.id) } else { row.issue.clone() };
+    let issue = if row.issue.is_empty() {
+        format!("run {}", row.id)
+    } else {
+        row.issue.clone()
+    };
     let detail = [row.worktree.as_str(), row.agent.as_str()]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -135,7 +219,12 @@ fn card(p: &mut Painter<'_>, rect: Rect, row: &thegn_proto::view::PipelineRowVie
         .join(" · ");
     p.name(id, &format!("{issue}, {label}, {detail}"));
     let idx = u16::try_from(index).unwrap_or(u16::MAX);
-    p.list_row(Control::new(id, rect, Hit::Surface(SurfaceHit::Row(idx))).selected(selected), rect, true, false);
+    p.list_row(
+        Control::new(id, rect, Hit::Surface(SurfaceHit::Row(idx))).selected(selected),
+        rect,
+        true,
+        false,
+    );
     let pad = p.sp(space::MD);
     let (title, caption) = (p.bold(Type::Body), p.style(Type::Caption));
     let half = rect.h / 2.0;
@@ -145,10 +234,37 @@ fn card(p: &mut Painter<'_>, rect: Rect, row: &thegn_proto::view::PipelineRowVie
     // status in the accessibility name above.
     if chip_w <= (rect.w - 2.0 * pad) * 0.5 {
         let chip_h = p.px(size::CHIP_H);
-        let chip = Rect::new(right - chip_w, rect.y + ((half - chip_h) / 2.0).max(0.0), chip_w, chip_h.min(half));
-        p.chip_box(chip, &label, tone(p, pipeline::class(&row.status)), true, false);
+        let chip = Rect::new(
+            right - chip_w,
+            rect.y + ((half - chip_h) / 2.0).max(0.0),
+            chip_w,
+            chip_h.min(half),
+        );
+        p.chip_box(
+            chip,
+            &label,
+            tone(p, pipeline::class(&row.status)),
+            true,
+            false,
+        );
         right -= chip_w + p.sp(space::SM);
     }
-    p.text_fit(&issue, &title, rect.x + pad, rect.y, half, (right - rect.x - pad).max(0.0), roles.text);
-    p.text_fit(&detail, &caption, rect.x + pad, rect.y + half, half, (rect.w - 2.0 * pad).max(0.0), roles.text_2);
+    p.text_fit(
+        &issue,
+        &title,
+        rect.x + pad,
+        rect.y,
+        half,
+        (right - rect.x - pad).max(0.0),
+        roles.text,
+    );
+    p.text_fit(
+        &detail,
+        &caption,
+        rect.x + pad,
+        rect.y + half,
+        half,
+        (rect.w - 2.0 * pad).max(0.0),
+        roles.text_2,
+    );
 }

@@ -453,7 +453,10 @@ mod tests {
             cell.1,
         );
         assert_eq!(a.ime_cursor_area(), Some(caret_area));
-        assert!(a.ime_target_ready(), "the attached pane can accept IME input");
+        assert!(
+            a.ime_target_ready(),
+            "the attached pane can accept IME input"
+        );
 
         let preedit = crate::keys::ime(&Ime::Preedit("にほ".into(), Some((0, 3))))
             .expect("preedit is an app event");
@@ -489,7 +492,10 @@ mod tests {
             cursor: None,
         });
         assert_eq!(a.preedit(), None, "background cancels preedit");
-        assert!(pane_inputs(&cancelled).is_empty(), "cancel is never committed");
+        assert!(
+            pane_inputs(&cancelled).is_empty(),
+            "cancel is never committed"
+        );
 
         // Browser resume reconnects the pane and replaces its view with a
         // real terminal snapshot whose cursor moved to a new cell.
@@ -509,7 +515,10 @@ mod tests {
                 rows: 40,
             },
         }));
-        assert!(a.ime_target_ready(), "the resumed snapshot restores IME input");
+        assert!(
+            a.ime_target_ready(),
+            "the resumed snapshot restores IME input"
+        );
         let resumed_rect = a.content_of(id).expect("resumed pane remains laid out");
         let resumed_area = (
             resumed_rect.x + 10.0 * cell.0,
@@ -583,7 +592,11 @@ mod tests {
         let (mut a, id) = app_with_shell();
         let want = a.panes[&id].sent.expect("fit sent");
         let fx = attached(&mut a, id, 24, 80);
-        assert_eq!(resized(&fx), Some(want), "the first screen is reconciled: {fx:?}");
+        assert_eq!(
+            resized(&fx),
+            Some(want),
+            "the first screen is reconciled: {fx:?}"
+        );
         // The same screen again (a resync after a gap) asks for nothing more.
         let fx = attached(&mut a, id, 24, 80);
         assert_eq!(resized(&fx), None, "{fx:?}");
@@ -610,8 +623,16 @@ mod tests {
             status: PaneStatus::Reconnecting("connection reset".into()),
         }));
         let fx = attached(&mut a, id, 40, 120);
-        assert_eq!(resized(&fx), None, "the snapshot after a reconnect is taken as it is: {fx:?}");
-        assert_eq!(a.panes[&id].sent, Some(want), "what the pane last asked for is unchanged");
+        assert_eq!(
+            resized(&fx),
+            None,
+            "the snapshot after a reconnect is taken as it is: {fx:?}"
+        );
+        assert_eq!(
+            a.panes[&id].sent,
+            Some(want),
+            "what the pane last asked for is unchanged"
+        );
         // A fresh attach of the same pane (detach and attach again) is a first screen again.
         a.update(UiEvent::Net(NetEvent::PaneStatus {
             pane: id,

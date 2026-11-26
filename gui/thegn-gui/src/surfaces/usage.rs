@@ -48,7 +48,11 @@ impl Row {
 
 /// The body's rows for `facts`.
 pub fn rows(facts: &UsageFacts) -> Vec<Row> {
-    let mut v = vec![Row::Section("Model proxy · last 7 days", None), Row::Spend, Row::Gap];
+    let mut v = vec![
+        Row::Section("Model proxy · last 7 days", None),
+        Row::Spend,
+        Row::Gap,
+    ];
     v.push(Row::Section("Accounts", Some(facts.accounts.len())));
     if facts.accounts.is_empty() {
         v.push(Row::Message("No usage accounts are available"));
@@ -246,7 +250,10 @@ mod tests {
         assert!(rows.contains(&Row::Section("Accounts", Some(3))));
         assert!(rows.contains(&Row::Window(0, 1)));
         assert!(rows.contains(&Row::Window(1, 1)));
-        assert!(rows.contains(&Row::Note(2)), "the logged-out account says why");
+        assert!(
+            rows.contains(&Row::Note(2)),
+            "the logged-out account says why"
+        );
         assert!(!rows.contains(&Row::Window(2, 0)));
         assert!(content_h(&rows) > 300.0);
         let empty = super::rows(&UsageFacts::default());
@@ -277,8 +284,14 @@ mod tests {
     fn a_reset_reads_as_a_coarse_countdown_and_a_past_one_says_nothing() {
         let now_ms = 1_000_000_000_000u64;
         let now_s = (now_ms / 1000) as i64;
-        assert_eq!(reset_label(Some(now_s + 45), now_ms).as_deref(), Some("resets in 1m"));
-        assert_eq!(reset_label(Some(now_s + 48 * 60), now_ms).as_deref(), Some("resets in 48m"));
+        assert_eq!(
+            reset_label(Some(now_s + 45), now_ms).as_deref(),
+            Some("resets in 1m")
+        );
+        assert_eq!(
+            reset_label(Some(now_s + 48 * 60), now_ms).as_deref(),
+            Some("resets in 48m")
+        );
         assert_eq!(
             reset_label(Some(now_s + 2 * 3600 + 14 * 60), now_ms).as_deref(),
             Some("resets in 2h 14m")
@@ -327,7 +340,10 @@ mod tests {
         };
         let (total, notes) = spend_figures(&f).expect("spend");
         assert_eq!(total, "$12.48");
-        assert_eq!(notes, vec!["143 requests".to_string(), "avg $0.087 / request".into()]);
+        assert_eq!(
+            notes,
+            vec!["143 requests".to_string(), "avg $0.087 / request".into()]
+        );
         let no_requests = UsageFacts {
             proxy_spend_usd: Some(1.0),
             ..Default::default()

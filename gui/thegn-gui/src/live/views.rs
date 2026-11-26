@@ -61,7 +61,10 @@ pub(super) fn topic_from_wire(t: &TopicId) -> Topic {
         TopicId::Weather => Topic::Weather,
         TopicId::Metrics => Topic::Metrics,
         TopicId::Usage => Topic::Usage,
-        TopicId::Calendar { year, month } => Topic::Calendar { year: *year, month: *month },
+        TopicId::Calendar { year, month } => Topic::Calendar {
+            year: *year,
+            month: *month,
+        },
         TopicId::Pipeline => Topic::Pipeline,
         TopicId::Shares => Topic::Shares,
         TopicId::Notifications => Topic::Notifications,
@@ -91,7 +94,10 @@ pub(super) fn topic_to_wire(t: &Topic) -> Option<TopicId> {
         Topic::Weather => Some(TopicId::Weather),
         Topic::Metrics => Some(TopicId::Metrics),
         Topic::Usage => Some(TopicId::Usage),
-        Topic::Calendar { year, month } => Some(TopicId::Calendar { year: *year, month: *month }),
+        Topic::Calendar { year, month } => Some(TopicId::Calendar {
+            year: *year,
+            month: *month,
+        }),
         Topic::Pipeline => Some(TopicId::Pipeline),
         Topic::Shares => Some(TopicId::Shares),
         Topic::Notifications => Some(TopicId::Notifications),
@@ -592,11 +598,7 @@ fn poll_topic(ctx: &Rc<Ctx>, topic: Topic) {
 /// caller. Reconciles panes against the roster, as the stream path does.
 pub(super) async fn poll_lists(ctx: &Rc<Ctx>) {
     let client = &ctx.client;
-    let (w, s) = future::join(
-        client.list_worktrees(),
-        client.list_sessions(),
-    )
-    .await;
+    let (w, s) = future::join(client.list_worktrees(), client.list_sessions()).await;
     match w {
         Ok(w) => ctx
             .sink
@@ -948,7 +950,10 @@ mod tests {
             Topic::Sidebar,
             Topic::Notifications,
             Topic::Config,
-            Topic::Calendar { year: 2026, month: 3 },
+            Topic::Calendar {
+                year: 2026,
+                month: 3,
+            },
         ] {
             assert_eq!(topic_from_wire(&topic_to_wire(&t).unwrap()), t);
         }

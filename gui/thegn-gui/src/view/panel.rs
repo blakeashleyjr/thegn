@@ -3,8 +3,8 @@
 use thegn_gfx::{ListId, Rect, Rgba};
 
 use super::ids;
-use crate::app::panel_focus::{self, MAX_FILES, MAX_RUNS, PanelItem};
 use crate::app::overlay_data::UNREADABLE_TEXT;
+use crate::app::panel_focus::{self, MAX_FILES, MAX_RUNS, PanelItem};
 use crate::app::panel_git;
 use crate::app::panel_scroll::{self, PanelExtent};
 use crate::app::{Focus, PanelState};

@@ -365,9 +365,7 @@ impl ClientConfig {
                     let px = v.as_f64().ok_or("font_px: expected a number")? as f32;
                     cfg.font_px = Some(check_font(px)?);
                 }
-                "font_family" => {
-                    cfg.font_family = Some(word("font_family")?.to_string())
-                }
+                "font_family" => cfg.font_family = Some(word("font_family")?.to_string()),
                 "latency" => cfg.latency = Some(check_latency(word("latency")?)?),
                 "setup_step" => {
                     cfg.setup_step = v.as_u64().ok_or("setup_step: expected an integer")? as usize
@@ -401,11 +399,12 @@ impl ClientConfig {
                     }
                     // A JSON object has no order: restore the order `to_json`
                     // writes (and TOML files conventionally use).
-                    cfg.mode_keybinds.sort_by_key(|(mode, _, _)| match mode.as_str() {
-                        "vim_normal" => 0,
-                        "vim_insert" => 1,
-                        _ => 2,
-                    });
+                    cfg.mode_keybinds
+                        .sort_by_key(|(mode, _, _)| match mode.as_str() {
+                            "vim_normal" => 0,
+                            "vim_insert" => 1,
+                            _ => 2,
+                        });
                 }
                 "registers" => {
                     let m = v.as_object().ok_or("registers: expected an object")?;
@@ -593,9 +592,21 @@ impl ClientConfig {
         self.patch_keys(
             src,
             vec![
-                ("setup_step", self.setup_step.to_string(), self.setup_step != 0),
-                ("setup_complete", self.setup_complete.to_string(), self.setup_complete),
-                ("setup_started", self.setup_started.to_string(), self.setup_started),
+                (
+                    "setup_step",
+                    self.setup_step.to_string(),
+                    self.setup_step != 0,
+                ),
+                (
+                    "setup_complete",
+                    self.setup_complete.to_string(),
+                    self.setup_complete,
+                ),
+                (
+                    "setup_started",
+                    self.setup_started.to_string(),
+                    self.setup_started,
+                ),
                 (
                     "setup_run_complete",
                     self.setup_run_complete.to_string(),

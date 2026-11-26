@@ -325,23 +325,71 @@ state!(
     "usage",
     common::surface_scenes::usage_open
 );
-state!(calendar_month_overlay, "calendar", common::surface_scenes::calendar_open);
-state!(calendar_stale_overlay, "calendar_stale", common::surface_scenes::calendar_stale);
-state!(calendar_refused_overlay, "calendar_refused", common::surface_scenes::calendar_refused);
-state!(theme_builder_overlay, "theme_builder", common::surface_scenes::theme_builder);
-state!(theme_builder_invalid_overlay, "theme_builder_invalid", common::surface_scenes::theme_builder_invalid);
+state!(
+    calendar_month_overlay,
+    "calendar",
+    common::surface_scenes::calendar_open
+);
+state!(
+    calendar_stale_overlay,
+    "calendar_stale",
+    common::surface_scenes::calendar_stale
+);
+state!(
+    calendar_refused_overlay,
+    "calendar_refused",
+    common::surface_scenes::calendar_refused
+);
+state!(
+    theme_builder_overlay,
+    "theme_builder",
+    common::surface_scenes::theme_builder
+);
+state!(
+    theme_builder_invalid_overlay,
+    "theme_builder_invalid",
+    common::surface_scenes::theme_builder_invalid
+);
 state!(
     bindings_picker_overlay,
     "bindings_picker",
     common::surface_scenes::bindings_picker
 );
-state!(launch_picker_overlay, "launch_picker", common::surface_scenes::launch_picker);
-state!(launch_exec_refused_overlay, "launch_exec_refused", common::surface_scenes::launch_exec_refused);
-state!(global_search_overlay, "global_search", common::surface_scenes::global_search);
-state!(search_replace_confirmation, "search_replace_confirm", common::surface_scenes::search_replace_confirm);
-state!(search_replace_applied_overlay, "search_replace_applied", common::surface_scenes::search_replace_applied);
-state!(search_replace_stale_overlay, "search_replace_stale", common::surface_scenes::search_replace_stale);
-state!(search_invalid_glob_overlay, "search_invalid_glob", common::surface_scenes::search_invalid_glob);
+state!(
+    launch_picker_overlay,
+    "launch_picker",
+    common::surface_scenes::launch_picker
+);
+state!(
+    launch_exec_refused_overlay,
+    "launch_exec_refused",
+    common::surface_scenes::launch_exec_refused
+);
+state!(
+    global_search_overlay,
+    "global_search",
+    common::surface_scenes::global_search
+);
+state!(
+    search_replace_confirmation,
+    "search_replace_confirm",
+    common::surface_scenes::search_replace_confirm
+);
+state!(
+    search_replace_applied_overlay,
+    "search_replace_applied",
+    common::surface_scenes::search_replace_applied
+);
+state!(
+    search_replace_stale_overlay,
+    "search_replace_stale",
+    common::surface_scenes::search_replace_stale
+);
+state!(
+    search_invalid_glob_overlay,
+    "search_invalid_glob",
+    common::surface_scenes::search_invalid_glob
+);
 state!(
     panel_with_the_keyboard_on_a_file,
     "panel_focused",
@@ -357,13 +405,41 @@ state!(
     "usage_refused",
     common::surface_scenes::usage_refused
 );
-state!(pipeline_board_overlay, "pipeline", common::surface_scenes::pipeline_open);
-state!(pipeline_board_stale, "pipeline_stale", common::surface_scenes::pipeline_stale);
-state!(pipeline_board_refused, "pipeline_refused", common::surface_scenes::pipeline_refused);
-state!(pipeline_board_empty, "pipeline_empty", common::surface_scenes::pipeline_empty);
-state!(shares_overlay, "shares", common::surface_scenes::shares_open);
-state!(shares_refused, "shares_refused", common::surface_scenes::shares_refused);
-state!(shares_empty, "shares_empty", common::surface_scenes::shares_empty);
+state!(
+    pipeline_board_overlay,
+    "pipeline",
+    common::surface_scenes::pipeline_open
+);
+state!(
+    pipeline_board_stale,
+    "pipeline_stale",
+    common::surface_scenes::pipeline_stale
+);
+state!(
+    pipeline_board_refused,
+    "pipeline_refused",
+    common::surface_scenes::pipeline_refused
+);
+state!(
+    pipeline_board_empty,
+    "pipeline_empty",
+    common::surface_scenes::pipeline_empty
+);
+state!(
+    shares_overlay,
+    "shares",
+    common::surface_scenes::shares_open
+);
+state!(
+    shares_refused,
+    "shares_refused",
+    common::surface_scenes::shares_refused
+);
+state!(
+    shares_empty,
+    "shares_empty",
+    common::surface_scenes::shares_empty
+);
 state!(
     paste_register_picker,
     "register_picker",

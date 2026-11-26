@@ -4510,7 +4510,9 @@ impl PrefetchDbSlot {
     /// Wait for a free slot. Runs on a blocking worker, so parking is fine.
     fn take() -> Self {
         let (held, free) = &PREFETCH_SLOTS;
-        let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *held >= PREFETCH_DB_SLOTS {
             held = free
                 .wait(held)
@@ -4524,7 +4526,9 @@ impl PrefetchDbSlot {
 impl Drop for PrefetchDbSlot {
     fn drop(&mut self) {
         let (held, free) = &PREFETCH_SLOTS;
-        *held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        *held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
         free.notify_one();
     }
 }
@@ -6308,7 +6312,9 @@ mod prefetch_slot_tests {
         assert!(PEAK.load(Ordering::SeqCst) <= PREFETCH_DB_SLOTS);
         assert!(PEAK.load(Ordering::SeqCst) >= 1);
         // Every slot was released: a full set can be taken again at once.
-        let held: Vec<_> = (0..PREFETCH_DB_SLOTS).map(|_| PrefetchDbSlot::take()).collect();
+        let held: Vec<_> = (0..PREFETCH_DB_SLOTS)
+            .map(|_| PrefetchDbSlot::take())
+            .collect();
         assert_eq!(held.len(), PREFETCH_DB_SLOTS);
     }
 }

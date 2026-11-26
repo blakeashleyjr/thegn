@@ -814,13 +814,25 @@ mod tests {
             base: "nord".into(),
             colors: vec![(crate::theme::Role::Bg0, Rgba::rgb8(1, 2, 3))],
         };
-        let broken = crate::theme::CustomTheme { name: "lost".into(), base: "no-such".into(), colors: vec![] };
+        let broken = crate::theme::CustomTheme {
+            name: "lost".into(),
+            base: "no-such".into(),
+            colors: vec![],
+        };
         let s = SettingsState::open(Tab::Theme, "dusk").with_customs(&[custom.clone(), broken]);
-        assert_eq!(s.themes.len(), thegn_proto::theme::PRESETS.len() + 1, "a theme whose base is gone is not offered");
+        assert_eq!(
+            s.themes.len(),
+            thegn_proto::theme::PRESETS.len() + 1,
+            "a theme whose base is gone is not offered"
+        );
         let at = s.themes.iter().position(|t| t.name == "dusk").unwrap();
         assert!(s.themes[at].custom && !s.themes[0].custom);
         assert_eq!(s.themes[at].swatch.bg, Rgba::rgb8(1, 2, 3));
-        assert_eq!((s.selected_theme(), s.theme_sel), (Some("dusk"), at), "the cursor starts on the one in use");
+        assert_eq!(
+            (s.selected_theme(), s.theme_sel),
+            (Some("dusk"), at),
+            "the cursor starts on the one in use"
+        );
         assert!(!s.previewing());
         let plain = SettingsState::open(Tab::Theme, "prism").with_customs(&[custom]);
         assert_eq!(plain.selected_theme(), Some("prism"));

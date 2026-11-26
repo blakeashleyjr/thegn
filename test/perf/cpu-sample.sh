@@ -297,7 +297,7 @@ proc_running() { # true only for a live, non-zombie process
   fi
 }
 wait_process_bounded() { # $1 pid, $2 seconds -> return nonzero if still running
-  local pid=$1 ticks=$(( ${2:-5} * 10 ))
+  local pid=$1 ticks=$((${2:-5} * 10))
   while [ "$ticks" -gt 0 ] && proc_running "$pid"; do
     sleep 0.1
     ticks=$((ticks - 1))
@@ -592,9 +592,9 @@ if [ "$SCENARIO" = soak-daemon ]; then
       DAEMON_TRACER_PGID="$(ps -o pgid= -p "$DAEMON_LAUNCHER" 2>/dev/null | tr -d ' ' || true)"
       DAEMON_TRACER_COMM="$(cat "/proc/$DAEMON_LAUNCHER/comm" 2>/dev/null || true)"
       DAEMON_TRACER_PPID="$(ps -o ppid= -p "$DAEMON_LAUNCHER" 2>/dev/null | tr -d ' ' || true)"
-      if [ "$DAEMON_TRACER_PGID" = "$DAEMON_LAUNCHER" ] \
-          && [ "$DAEMON_TRACER_COMM" = strace ] \
-          && [ "$DAEMON_TRACER_PPID" = "$$" ] && proc_running "$DAEMON_LAUNCHER"; then
+      if [ "$DAEMON_TRACER_PGID" = "$DAEMON_LAUNCHER" ] &&
+        [ "$DAEMON_TRACER_COMM" = strace ] &&
+        [ "$DAEMON_TRACER_PPID" = "$$" ] && proc_running "$DAEMON_LAUNCHER"; then
         DAEMON_TRACER_READY=1
         break
       fi
@@ -635,7 +635,7 @@ if [ "$SCENARIO" = soak-daemon ]; then
   done
   if [ -n "${DAEMON_PIDFILE:-}" ]; then
     DPID_AT_LAUNCH="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-    if [[ "$DPID_AT_LAUNCH" =~ ^[0-9]+$ ]]; then
+    if [[ $DPID_AT_LAUNCH =~ ^[0-9]+$ ]]; then
       DAEMON_STARTTIME="$(proc_starttime "$DPID_AT_LAUNCH" 2>/dev/null || true)"
     fi
   else
@@ -647,9 +647,9 @@ if [ "$SCENARIO" = soak-daemon ]; then
   }
   # Synthetic guard: a changed PID or start time must never be accepted as the
   # process that bound this run's isolated socket.
-  if ! daemon_identity_matches 101 900 101 900 \
-      || daemon_identity_matches 101 900 102 900 \
-      || daemon_identity_matches 101 900 101 901; then
+  if ! daemon_identity_matches 101 900 101 900 ||
+    daemon_identity_matches 101 900 102 900 ||
+    daemon_identity_matches 101 900 101 901; then
     echo 'FAIL: daemon PID identity mismatch fixture failed' >&2
     exit 1
   fi
@@ -1061,8 +1061,8 @@ if [ "$SAMPLER" = proc ]; then
     DCOMM="$(cat "/proc/$DPID/comm" 2>/dev/null || true)"
     DPID_NOW="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
     DSTART_ID_NOW="$(proc_starttime "$DPID" 2>/dev/null || true)"
-    if ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_NOW" "$DSTART_ID_NOW" \
-        || [ "$DCOMM" = strace ] || [ "$DCOMM" != "$(basename "$BIN_ABS" | cut -c1-15)" ]; then
+    if ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_NOW" "$DSTART_ID_NOW" ||
+      [ "$DCOMM" = strace ] || [ "$DCOMM" != "$(basename "$BIN_ABS" | cut -c1-15)" ]; then
       echo "FAIL: soak-daemon would sample pid $DPID comm='$DCOMM', not the thegn daemon" >&2
       DAEMON_WRONG_PID=1
       DAEMON_SAMPLE_FAIL=1
@@ -1073,8 +1073,8 @@ if [ "$SAMPLER" = proc ]; then
     DSTART_SAMPLE="$(res_sample "$DPID")" || DSTART_SAMPLE=""
     DPID_AFTER_SAMPLE="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
     DSTART_AFTER_SAMPLE="$(proc_starttime "$DPID" 2>/dev/null || true)"
-    if [ -z "$DSTART0" ] || [ -z "$DSTART_SAMPLE" ] || ! proc_running "$DPID" \
-        || ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_AFTER_SAMPLE" "$DSTART_AFTER_SAMPLE"; then
+    if [ -z "$DSTART0" ] || [ -z "$DSTART_SAMPLE" ] || ! proc_running "$DPID" ||
+      ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_AFTER_SAMPLE" "$DSTART_AFTER_SAMPLE"; then
       echo 'FAIL: daemon start resource sample could not be attributed to a live daemon' >&2
       DAEMON_SAMPLE_FAIL=1
     else
@@ -1091,7 +1091,7 @@ if [ "$SAMPLER" = proc ]; then
       DAEMON_READ_START_EPOCH="$(date +%s.%N)"
       DSR0="$(proc_syscr "$DPID")" || DSR0=""
       DAEMON_READ_END_EPOCH="$(date +%s.%N)"
-      if [[ ! "$DJ0" =~ ^[0-9]+$ || ! "$DSR0" =~ ^[0-9]+$ ]]; then
+      if [[ ! $DJ0 =~ ^[0-9]+$ || ! $DSR0 =~ ^[0-9]+$ ]]; then
         echo 'FAIL: daemon CPU or read counter is not numeric at window start' >&2
         DAEMON_SAMPLE_FAIL=1
       fi
@@ -1178,9 +1178,9 @@ if [ "$SAMPLER" = proc ]; then
       DSTART1="$(proc_starttime "$DPID" 2>/dev/null || true)"
       DSR1="$(proc_syscr "$DPID")" || DSR1=""
       DAEMON_READ_END_EPOCH="$(date +%s.%N)"
-      if [ -z "$DEND_SAMPLE" ] || [ -z "$DSTART1" ] || [ "${DSTART0:-}" != "$DSTART1" ] \
-          || ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_END" "$DSTART1" \
-          || [ -z "$DSR1" ] || [ -z "${DJ0:-}" ] || [ -z "${DSR0:-}" ]; then
+      if [ -z "$DEND_SAMPLE" ] || [ -z "$DSTART1" ] || [ "${DSTART0:-}" != "$DSTART1" ] ||
+        ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_END" "$DSTART1" ||
+        [ -z "$DSR1" ] || [ -z "${DJ0:-}" ] || [ -z "${DSR0:-}" ]; then
         echo 'FAIL: daemon end resource sample is missing or belongs to a reused pid' >&2
         DAEMON_SAMPLE_FAIL=1
       else
@@ -1199,7 +1199,7 @@ if [ "$SAMPLER" = proc ]; then
           echo 'FAIL: the daemon exited before the sample window ended' >&2
           SPAWN_FAIL=1
         fi
-        if [[ ! "$DJ1" =~ ^[0-9]+$ ]]; then
+        if [[ ! $DJ1 =~ ^[0-9]+$ ]]; then
           echo 'FAIL: daemon CPU counter is not numeric at window end' >&2
           DAEMON_SAMPLE_FAIL=1
         else
@@ -1234,15 +1234,15 @@ if [ "$SAMPLER" = proc ]; then
   done
   THREAD_END_EPOCH="$(date +%s.%N)"
   THREAD_WINDOW_S="$(awk -v start="$THREAD_START_EPOCH" -v end="$THREAD_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
-  if [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = subscriber ] \
-      && [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+  if [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = subscriber ] &&
+    [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
     kill -TERM "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
     wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
-  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = daemon-strace ] \
-      && [ -n "${DAEMON_LAUNCHER:-}" ]; then
+  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = daemon-strace ] &&
+    [ -n "${DAEMON_LAUNCHER:-}" ]; then
     kill -TERM "$DAEMON_LAUNCHER" 2>/dev/null || true
-  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = ui-strace ] \
-      && [ -n "${TRACE_UI_PID:-}" ]; then
+  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = ui-strace ] &&
+    [ -n "${TRACE_UI_PID:-}" ]; then
     kill -TERM "$TRACE_UI_PID" 2>/dev/null || true
   fi
   if [ "$SPAWN_ENABLED" = 1 ]; then
@@ -1299,11 +1299,11 @@ if [ "$SAMPLER" = proc ]; then
   READ_TABLE=""
   LOOP_READS_PER_S=0
   for tid in "${!T0[@]}"; do
-    dr=$(( ${TR1[$tid]} - ${TR0[$tid]} ))
+    dr=$((${TR1[$tid]} - ${TR0[$tid]}))
     rps="$(awk "BEGIN{printf \"%.1f\", $dr/$THREAD_WINDOW_S}")"
     if [ "$tid" = "$PID" ]; then LOOP_READS_PER_S="$rps"; fi
     [ "$dr" -gt 0 ] && READ_TABLE="$READ_TABLE$rps ${TN[$tid]} (tid $tid)"$'\n'
-    dj=$(( ${T1[$tid]} - ${T0[$tid]} ))
+    dj=$((${T1[$tid]} - ${T0[$tid]}))
     [ "$dj" -gt 0 ] || continue
     c="$(awk "BEGIN{printf \"%.4f\", $dj/($CLK_TCK*$THREAD_WINDOW_S)}")"
     THREAD_JSON="$THREAD_JSON{\"tid\":$tid,\"comm\":\"${TN[$tid]}\",\"cores\":$c,\"reads_per_s\":$rps},"
@@ -1345,7 +1345,8 @@ if [ "$SAMPLER" = proc ]; then
   RSS_DAEMON_JSON="${DRSS_PEAK:-null}"
   DAEMON_RES_JSON="null"
   if [ -n "${DPID:-}" ] && [ -n "${DC1:-}" ] && [ "$DAEMON_SAMPLE_FAIL" != 1 ]; then
-    DAEMON_RES_JSON="$(python3 - "$D_TREE0" "$D_TREE1" "$DFDDB0" "$DFDDB1" "$DCORES_TOTAL" "$DSYSCR_RATE" "$DTH0" "$DTH1" <<'PY'
+    DAEMON_RES_JSON="$(
+      python3 - "$D_TREE0" "$D_TREE1" "$DFDDB0" "$DFDDB1" "$DCORES_TOTAL" "$DSYSCR_RATE" "$DTH0" "$DTH1" <<'PY'
 import json
 import sys
 start, end = json.loads(sys.argv[1]), json.loads(sys.argv[2])
@@ -1364,7 +1365,7 @@ print(json.dumps({
     "threads": {"start": int(sys.argv[7]), "end": int(sys.argv[8])},
 }, separators=(",", ":")))
 PY
-)"
+    )"
   fi
   RES_JSON="{\"children\":{\"start\":$C0,\"end\":$C1,\"peak\":$CHILD_PEAK},\
 \"zombies\":{\"start\":$Z0,\"end\":$Z1,\"peak\":$ZOMBIE_PEAK},\
@@ -1545,13 +1546,14 @@ else
     fi
   fi
   if [ -f "$BASELINE" ]; then
-    BASE_CORES="$(python3 - "$BASELINE" <<'PY'
+    BASE_CORES="$(
+      python3 - "$BASELINE" <<'PY'
 import json
 import sys
 with open(sys.argv[1], encoding="utf-8") as baseline:
     print(json.load(baseline)["cores_total"])
 PY
-)"
+    )"
     echo "baseline=$BASE_CORES  delta=$(awk "BEGIN{printf \"%+.4f\", $CORES_TOTAL-$BASE_CORES}")"
   fi
 fi
@@ -1614,12 +1616,13 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
       "daemon descriptors accumulating across a settled window"
     if [ -n "${D_TREE0:-}" ] && [ -n "${D_TREE1:-}" ]; then
-      TREE_FD_GROWTH="$(python3 - "$D_TREE0" "$D_TREE1" <<'PY'
+      TREE_FD_GROWTH="$(
+        python3 - "$D_TREE0" "$D_TREE1" <<'PY'
 import json
 import sys
 print(json.loads(sys.argv[2])["descendant_fds"] - json.loads(sys.argv[1])["descendant_fds"])
 PY
-)"
+      )"
       res_check daemon_descendant_fd_growth "$TREE_FD_GROWTH" "$FD_GROWTH_CEILING" \
         "descriptors accumulating in daemon child processes"
     fi

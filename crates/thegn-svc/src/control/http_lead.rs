@@ -213,7 +213,10 @@ mod tests {
             // An unrelated topic grant does not help.
             assert!(inbox_refused(verb, &pairing("phone", false, &["calendar"])));
             // The grant, or the wildcard, does.
-            assert!(!inbox_refused(verb, &pairing("phone", false, &["notifications"])));
+            assert!(!inbox_refused(
+                verb,
+                &pairing("phone", false, &["notifications"])
+            ));
             assert!(!inbox_refused(verb, &pairing("phone", false, &["*"])));
             // The local peer and the Lead are exempt by design.
             assert!(!inbox_refused(verb, &AuthCtx::local_admin()));
