@@ -121,7 +121,7 @@ impl EventStreamMetrics {
     }
 
     fn try_admit(&self, ctx: &AuthCtx) -> Option<EventStreamGuard> {
-        if ctx.is_local() {
+        if ctx.is_local_owner() {
             return Some(EventStreamGuard(None));
         }
         let mut active = self.0.active.load(Ordering::Relaxed);
@@ -165,12 +165,21 @@ pub(super) struct RequestAuth {
     pub(super) headers: HttpHeaderMap,
     pub(super) peer: Option<PeerIdentity>,
     pub(super) admitted_capability: Option<String>,
+    /// Capability the OWNER's in-process handle is calling ([`dispatch_owner`]).
+    /// It is only the routed-verb cross-check: the caller stays the local
+    /// owner. Never accepted from an external HTTP peer.
+    pub(super) owner_capability: Option<String>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
 /// in-process request extension, never accepted from an external HTTP peer.
 #[derive(Clone)]
 struct AdmittedCapability(String);
+
+/// Capability the owner's own in-process handle is calling, set by
+/// [`dispatch_owner`]; a private request extension like [`AdmittedCapability`].
+#[derive(Clone)]
+struct OwnerCapability(String);
 
 impl<S> FromRequestParts<S> for RequestAuth
 where
@@ -189,6 +198,10 @@ where
             admitted_capability: parts
                 .extensions
                 .get::<AdmittedCapability>()
+                .map(|cap| cap.0.clone()),
+            owner_capability: parts
+                .extensions
+                .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
         })
     }
@@ -377,6 +390,11 @@ const DISPATCH_BODY_LIMIT: usize = 1024 * 1024;
 /// not expose this. The admitted capability is carried in a private request
 /// extension and rechecked against the handler's routed verb before the API is
 /// invoked.
+///
+/// The caller is NOT the local owner: the envelope came from a REMOTE sender,
+/// so the handlers see [`AuthCtx::admitted`] (the one admitted capability, at
+/// its scope, no user-level topics, never the whole report). The owner's own
+/// in-process handle uses [`dispatch_owner`] instead.
 pub async fn dispatch_local(
     state: ControlState,
     admitted_capability: &str,
@@ -384,7 +402,77 @@ pub async fn dispatch_local(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
+    dispatch_in_process(
+        state,
+        InProcessGrant::Admitted(admitted_capability.to_string()),
+        method,
+        path,
+        body,
+    )
+    .await
+}
+
+/// [`dispatch_local`] for the machine OWNER's own in-process handle (the
+/// pairing approve/revoke handlers over the pairing store): the caller is
+/// [`AuthCtx::local_admin`], exactly as a unix-socket peer with the daemon's
+/// uid, and `capability` is only the routed-verb cross-check. Not for any
+/// envelope that came from a remote sender.
+pub async fn dispatch_owner(
+    state: ControlState,
+    capability: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    dispatch_in_process(
+        state,
+        InProcessGrant::Owner(capability.to_string()),
+        method,
+        path,
+        body,
+    )
+    .await
+}
+
+/// Who an in-process dispatch speaks for.
+enum InProcessGrant {
+    /// A remote sender admitted for one capability by the push inbox.
+    Admitted(String),
+    /// The local owner's own handle.
+    Owner(String),
+}
+
+impl InProcessGrant {
+    fn capability(&self) -> &str {
+        match self {
+            InProcessGrant::Admitted(capability) | InProcessGrant::Owner(capability) => capability,
+        }
+    }
+}
+
+async fn dispatch_in_process(
+    state: ControlState,
+    grant: InProcessGrant,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
     use tower::ServiceExt;
+    // A stream never completes under `oneshot` and would pin the caller (the
+    // inbox executor is sequential): refuse streaming capabilities outright.
+    if thegn_core::capability::lookup(grant.capability()).is_some_and(|cap| cap.verb.is_streaming())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::to_value(super::ErrorBody {
+                error: "streaming capabilities cannot be dispatched in-process".into(),
+                code: ControlErrorCode::BadRequest,
+                retryable: false,
+                retry_after_ms: None,
+            })
+            .expect("ErrorBody serialization is infallible"),
+        );
+    }
     let builder = axum::http::Request::builder().method(method).uri(path);
     let request = match body {
         Some(b) => builder
@@ -407,9 +495,16 @@ pub async fn dispatch_local(
     request
         .extensions_mut()
         .insert(ConnectInfo(IpcConnectInfo::trusted_internal()));
-    request
-        .extensions_mut()
-        .insert(AdmittedCapability(admitted_capability.to_string()));
+    match grant {
+        InProcessGrant::Admitted(capability) => {
+            request
+                .extensions_mut()
+                .insert(AdmittedCapability(capability));
+        }
+        InProcessGrant::Owner(capability) => {
+            request.extensions_mut().insert(OwnerCapability(capability));
+        }
+    }
     let response = match router(state).oneshot(request).await {
         Ok(r) => r,
         // The router service is infallible (`Error = Infallible`); this arm is
@@ -670,12 +765,25 @@ pub(super) fn authenticate(
     } else {
         None
     };
-    let ctx = if auth::implicit_local_admin(
-        state.local_admin,
-        state.daemon_euid,
-        headers.peer.as_ref(),
-    ) {
-        AuthCtx::local_admin()
+    let in_process =
+        auth::implicit_local_admin(state.local_admin, state.daemon_euid, headers.peer.as_ref());
+    // An admitted capability only ever rides an in-process dispatch. If one
+    // shows up on any other path, refuse rather than guess: the ctx below would
+    // not carry the admission.
+    if headers.admitted_capability.is_some() && !in_process {
+        audit_anon(verb, target, AuditOutcome::Unauthorized);
+        return Err(error_json(
+            StatusCode::UNAUTHORIZED,
+            ControlErrorCode::Unauthorized,
+            "an admitted capability is only valid in-process",
+        ));
+    }
+    let ctx = if in_process {
+        match headers.admitted_capability.as_deref() {
+            // On behalf of a remote sender: the admitted capability alone.
+            Some(capability) => AuthCtx::admitted(capability),
+            None => AuthCtx::local_admin(),
+        }
     } else if let Some(ticket) = ticket_ctx {
         match ticket {
             // A ticket redeemed on the Lead's dedicated listener is confined
@@ -727,8 +835,11 @@ pub(super) fn authenticate(
             }
         }
     };
-    if let Some(admitted) = headers.admitted_capability.as_deref()
-        && thegn_core::capability::lookup(admitted).is_none_or(|cap| cap.verb != verb)
+    if let Some(routed) = headers
+        .admitted_capability
+        .as_deref()
+        .or(headers.owner_capability.as_deref())
+        && thegn_core::capability::lookup(routed).is_none_or(|cap| cap.verb != verb)
     {
         audit(&ctx, verb, target, AuditOutcome::NoScope);
         return Err(error_json(
@@ -757,9 +868,7 @@ fn authed_with(
             return Err(error.into_response());
         }
     }
-    if matches!(verb, Verb::MergeAdd | Verb::MergeDrain)
-        && !thegn_core::control::route_to_host_token_allows_worktree(ctx.scopes, &ctx.label, target)
-    {
+    if matches!(verb, Verb::MergeAdd | Verb::MergeDrain) && !ctx.may_route_merge(target) {
         audit(&ctx, verb, target, AuditOutcome::NoScope);
         return Err(error_json(
             StatusCode::FORBIDDEN,
@@ -841,6 +950,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
         admitted_capability: parts
             .extensions
             .get::<AdmittedCapability>()
+            .map(|cap| cap.0.clone()),
+        owner_capability: parts
+            .extensions
+            .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
     }
 }
@@ -1227,9 +1340,9 @@ pub(super) async fn mint_ws_ticket(
             "websocket tickets require a pairing token",
         );
     }
-    // The push inbox dispatches in-process as local admin; a ticket minted
-    // there would launder an inbox grant into an admin WebSocket credential.
-    if headers.admitted_capability.is_some() {
+    // A ticket minted from an admitted in-process dispatch would launder an
+    // inbox grant into a WebSocket credential.
+    if ctx.admitted.is_some() {
         return error_json(
             StatusCode::FORBIDDEN,
             ControlErrorCode::NoScope,
@@ -1313,11 +1426,11 @@ pub(super) async fn actions_invoke(
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
-    // The push inbox dispatches in-process as local admin, and the inbox admits
-    // `actions.invoke` at Write scope only: letting that through would judge the
-    // target action (Git, Admin) against admin authority and defeat the inbox's
-    // unconditional admin deny. The in-process path never invokes actions.
-    if headers.admitted_capability.is_some() {
+    // The inbox admits `actions.invoke` at Write scope only: letting that
+    // through would judge the target action (Git, Admin) on behalf of a remote
+    // sender and defeat the inbox's unconditional admin deny. The admitted
+    // in-process path never invokes actions.
+    if ctx.admitted.is_some() {
         audit(&ctx, Verb::ActionsInvoke, &req.id, AuditOutcome::NoScope);
         return error_json(
             StatusCode::FORBIDDEN,
@@ -2832,11 +2945,9 @@ pub(super) async fn info_get(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
-    // An envelope the push inbox admitted is dispatched in-process as the
-    // local admin; it is on behalf of a remote sender, so it is never "full"
-    // (the same guard `actions.invoke` has).
-    let full = headers.admitted_capability.is_none()
-        && (ctx.is_local() || ctx.scopes.allows(thegn_core::control::Scope::Admin));
+    // An envelope the push inbox admitted is on behalf of a remote sender, so
+    // it is neither the local owner nor holds admin: never "full".
+    let full = ctx.is_local_owner() || ctx.scopes.allows(thegn_core::control::Scope::Admin);
     match state.api.info_get(query, full).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(e) => e.into_response(),
@@ -4284,6 +4395,25 @@ async fn pump_attach(
 mod tests {
     use super::*;
     use tower::ServiceExt as _;
+
+    /// The event-stream connection cap exempts the local OWNER only: an
+    /// in-process dispatch admitted for a remote sender counts against it.
+    #[test]
+    fn the_event_stream_cap_exempts_the_owner_but_not_an_admitted_caller() {
+        let metrics = EventStreamMetrics::default();
+        let admitted = AuthCtx::admitted("sessions.list");
+        let held: Vec<_> = (0..EVENT_STREAM_CONNECTION_CAP)
+            .map(|_| metrics.try_admit(&admitted).expect("under the cap"))
+            .collect();
+        assert!(metrics.try_admit(&admitted).is_none(), "at the cap");
+        assert!(
+            metrics.try_admit(&AuthCtx::local_admin()).is_some(),
+            "the owner is exempt"
+        );
+        assert_eq!(metrics.rejected(), 1);
+        drop(held);
+        assert!(metrics.try_admit(&admitted).is_some());
+    }
 
     #[test]
     fn resize_keep_overrides_the_attach_geometry() {

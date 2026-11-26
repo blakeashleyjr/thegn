@@ -294,6 +294,7 @@ mod tests {
                 scopes: ScopeSet::parse(scopes),
                 lead_confined: false,
                 allow_topics: Vec::new(),
+                admitted: None,
             },
             token_backed: true,
         }

@@ -27,8 +27,15 @@ pub struct AuthCtx {
     /// authentication time, from the stored pairing label the host minted or
     /// from the listener the request arrived on. No request field reaches it.
     pub lead_confined: bool,
-    /// User-level view topics this pairing may read. Local callers are unrestricted.
+    /// User-level view topics this pairing may read. The local owner is
+    /// unrestricted ([`AuthCtx::is_local_owner`]).
     pub allow_topics: Vec<String>,
+    /// `Some(capability id)` for an in-process dispatch the push inbox admitted
+    /// on behalf of a REMOTE sender ([`AuthCtx::admitted`]). It is set only by
+    /// [`AuthCtx::admitted`], from the transport-owned request extension, and
+    /// travels with the ctx so no handler has to remember to consult a
+    /// separate header: such a caller is never the local owner.
+    pub(crate) admitted: Option<String>,
 }
 
 /// `pairing_id` carried by [`AuthCtx::local_admin`]. Minted token ids are
@@ -36,15 +43,30 @@ pub struct AuthCtx {
 pub const LOCAL_PAIRING_ID: &str = "local";
 
 impl AuthCtx {
-    /// Whether this is a transport-authenticated local peer rather than a
-    /// stored token (it has no pairing row to revoke or expire).
+    /// TRANSPORT locality: this caller arrived over a local transport and
+    /// carries no stored pairing (there is no row to revoke or expire). It is
+    /// true for the owner AND for an in-process dispatch admitted on behalf of
+    /// a remote sender, so it answers "is there a credential row to
+    /// re-verify?", never "is this the owner?". Every entitlement (whole vs
+    /// redacted, user-level topics, caps and rate-limit exemptions, ...) asks
+    /// [`Self::is_local_owner`] instead; `control_locality_ratchet_tests`
+    /// pins the sites that may still use this one.
     pub fn is_local(&self) -> bool {
         self.pairing_id == LOCAL_PAIRING_ID
     }
 
+    /// OWNERSHIP: this is the machine's own operator (the unix-socket peer
+    /// with the daemon's uid, or the owner's in-process handle), not an
+    /// in-process dispatch admitted on behalf of a remote sender. The one
+    /// predicate every entitlement keyed on "the caller is the local admin"
+    /// goes through.
+    pub fn is_local_owner(&self) -> bool {
+        self.is_local() && self.admitted.is_none()
+    }
+
     /// Whether this principal may read a registered user-level view topic.
     pub fn allows_user_topic(&self, topic: &str) -> bool {
-        self.is_local()
+        self.is_local_owner()
             || self
                 .allow_topics
                 .iter()
@@ -58,7 +80,12 @@ impl AuthCtx {
     /// seen through the Lead's confinement is a different policy, so a stored
     /// reply recorded unconfined is never replayed to it (and vice versa).
     pub fn principal(&self) -> String {
-        if self.is_local() {
+        if let Some(capability) = &self.admitted {
+            // An admitted dispatch is a different principal from the owner and
+            // from every token: it must never share the owner's attach
+            // subscriptions or idempotency records.
+            format!("a:{capability}")
+        } else if self.is_local() {
             super::LOCAL_PRINCIPAL.to_string()
         } else if self.lead_confined {
             format!("l:{}", self.pairing_id)
@@ -76,7 +103,68 @@ impl AuthCtx {
             scopes: ScopeSet::parse("admin"),
             lead_confined: false,
             allow_topics: vec!["*".into()],
+            admitted: None,
         }
+    }
+
+    /// The caller for an in-process dispatch the push inbox admitted on
+    /// behalf of a REMOTE sender: exactly the one capability it was admitted
+    /// for, at that capability's scope, and nothing else.
+    ///
+    /// - `scopes` is the catalog scope of `capability` alone (the same
+    ///   `capability::scope_of` the admission judged), empty for an unknown id
+    ///   and never `admin` (the inbox's unconditional admin deny, repeated
+    ///   here so a direct call cannot widen it);
+    /// - `allow_topics` is empty: user-level view topics are refused unless
+    ///   an admission itself names them (none does today);
+    /// - [`Self::is_local_owner`] is false, so every ownership entitlement
+    ///   (full Info report, the notification inbox, cap and rate-limit
+    ///   exemptions, ...) treats it as a remote caller.
+    pub fn admitted(capability: &str) -> Self {
+        let scope = thegn_core::capability::lookup(capability)
+            .map(thegn_core::capability::scope_of)
+            .filter(|scope| *scope != thegn_core::control::Scope::Admin);
+        AuthCtx {
+            pairing_id: LOCAL_PAIRING_ID.into(),
+            label: format!("push inbox: {capability}"),
+            scopes: scope.map_or_else(ScopeSet::empty, |scope| ScopeSet::of(&[scope])),
+            lead_confined: false,
+            allow_topics: Vec::new(),
+            admitted: Some(capability.to_string()),
+        }
+    }
+
+    /// The capability an in-process dispatch was admitted for on behalf of a
+    /// remote sender, or `None` for the owner and for every token.
+    pub fn admitted_capability(&self) -> Option<&str> {
+        self.admitted.as_deref()
+    }
+
+    /// A stored-pairing caller holding exactly `scopes`, for tests in other
+    /// crates (the fields that mark ownership are not constructible there).
+    pub fn scoped_token(pairing_id: &str, label: &str, scopes: ScopeSet) -> Self {
+        AuthCtx {
+            pairing_id: pairing_id.into(),
+            label: label.into(),
+            scopes,
+            lead_confined: false,
+            allow_topics: Vec::new(),
+            admitted: None,
+        }
+    }
+
+    /// Whether this caller may use `merge.add` / `merge.drain` for
+    /// `worktree`. An admitted dispatch for exactly one of those two
+    /// capabilities (the inbox allowlist named it) skips the route-to-host
+    /// token binding, which exists to confine provider credentials; any other
+    /// admitted capability gets no exemption of its own.
+    pub fn may_route_merge(&self, worktree: &str) -> bool {
+        matches!(self.admitted.as_deref(), Some("merge.add" | "merge.drain"))
+            || thegn_core::control::route_to_host_token_allows_worktree(
+                self.scopes,
+                &self.label,
+                worktree,
+            )
     }
 
     /// Confine this caller when it arrived on the Lead listener. Only ever
@@ -243,6 +331,7 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
         allow_topics: row.allow_topics,
+        admitted: None,
     })
 }
 
@@ -567,6 +656,83 @@ mod tests {
         );
     }
 
+    /// R14: an in-process dispatch the push inbox admitted for a REMOTE sender
+    /// is on a local transport but is never the local owner, and holds exactly
+    /// the one capability's scope.
+    #[test]
+    fn an_admitted_caller_is_local_transport_but_never_the_owner() {
+        let owner = AuthCtx::local_admin();
+        assert!(owner.is_local() && owner.is_local_owner());
+
+        let info = AuthCtx::admitted("info.get");
+        assert!(info.is_local(), "no pairing row: the transport is local");
+        assert!(!info.is_local_owner());
+        assert_eq!(info.admitted.as_deref(), Some("info.get"));
+        // Exactly the capability's scope (info.get is read), nothing wider.
+        assert!(info.scopes.allows(Scope::Read));
+        assert!(!info.scopes.allows(Scope::Write) && !info.scopes.allows(Scope::Admin));
+        // User-level topics are refused unless an admission names them.
+        for topic in ["notifications", "calendar:2026-03", "shares", "usage"] {
+            assert!(!info.allows_user_topic(topic), "{topic}");
+            assert!(owner.allows_user_topic(topic), "{topic}");
+        }
+        // Its own principal: never the owner's namespace, never a token's.
+        assert_eq!(info.principal(), "a:info.get");
+        assert_ne!(info.principal(), owner.principal());
+        assert!(!info.lead_confined);
+
+        // A write capability holds write (and read) but not git or admin.
+        let write = AuthCtx::admitted("notifications.ack");
+        assert!(write.scopes.allows(Scope::Write) && write.scopes.allows(Scope::Read));
+        assert!(!write.scopes.allows(Scope::Git) && !write.scopes.allows(Scope::Admin));
+
+        // The inbox's admin deny is repeated: an admin capability, or an id the
+        // catalog does not know, holds no scope at all.
+        for id in ["approvals.resolve", "no.such.capability"] {
+            let ctx = AuthCtx::admitted(id);
+            assert!(ctx.scopes.is_empty(), "{id}");
+            assert!(!ctx.is_local_owner(), "{id}");
+        }
+
+        // A stored pairing is not the owner either.
+        let token = AuthCtx {
+            pairing_id: "0123456789abcdef".into(),
+            label: String::new(),
+            scopes: ScopeSet::parse("admin"),
+            lead_confined: false,
+            allow_topics: Vec::new(),
+            admitted: None,
+        };
+        assert!(!token.is_local() && !token.is_local_owner());
+    }
+
+    /// The route-to-host binding confines provider credentials; an admitted
+    /// capability is not one, and an ordinary caller still needs git or admin.
+    #[test]
+    fn merge_routing_binding_applies_to_tokens_not_to_an_admitted_capability() {
+        assert!(AuthCtx::admitted("merge.add").may_route_merge("/w"));
+        assert!(AuthCtx::local_admin().may_route_merge("/w"));
+        // Only the two merge capabilities are exempt; any other admission gets
+        // no route-to-host exemption of its own.
+        assert!(AuthCtx::admitted("merge.drain").may_route_merge("/w"));
+        assert!(!AuthCtx::admitted("info.get").may_route_merge("/w"));
+        assert!(!AuthCtx::admitted("sessions.list").may_route_merge("/w"));
+        assert_eq!(
+            AuthCtx::admitted("info.get").admitted_capability(),
+            Some("info.get")
+        );
+        assert_eq!(AuthCtx::local_admin().admitted_capability(), None);
+        let naked = AuthCtx {
+            pairing_id: "0123456789abcdef".into(),
+            label: "x".into(),
+            scopes: ScopeSet::parse("merge_add"),
+            lead_confined: false,
+            allow_topics: Vec::new(),
+            admitted: None,
+        };
+        assert!(!naked.may_route_merge("/w"));
+    }
+
     #[test]
     fn principals_never_collide_between_local_and_tokens() {
         let local = AuthCtx::local_admin();
@@ -578,6 +744,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         };
         assert_eq!(real.principal(), "t:0123456789abcdef");
         assert_ne!(real.principal(), local.principal());
@@ -591,6 +758,7 @@ mod tests {
             scopes: ScopeSet::parse("read,write"),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         };
         // The same token arriving on the Lead listener is confined.
         let confined = plain.clone().on_listener(true);
@@ -616,6 +784,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: false,
             allow_topics: vec!["weather".into()],
+            admitted: None,
         };
         assert!(remote.allows_user_topic("weather"));
         assert!(!remote.allows_user_topic("usage"));
@@ -694,6 +863,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: confined,
             allow_topics: Vec::new(),
+            admitted: None,
         }
     }
 

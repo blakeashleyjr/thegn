@@ -728,8 +728,12 @@ async fn chaos_a_severed_attach_reconnects_with_a_resnapshot() {
 }
 
 // ---------------------------------------------------------------------------
-// Invariants that are NOT true yet. They exist, compile and are counted; each
-// names the R8 item that makes it true. Run them with `--run-ignored all`.
+// Exactly-once invariants. Both preconditions are implemented, so these run in
+// the default suite: HTTP `Idempotency-Key` (`idempotency.v1`) makes a keyed
+// mutation replayable after a lost response, and the input `seq` + `InputAck`
+// (`input-ack.v1`) make attach input replayable without a duplicate or a gap.
+// The unkeyed corollary is below: with no key a lost response is never
+// retried behind the caller's back.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -761,6 +765,46 @@ async fn chaos_a_mutation_retried_after_a_lost_response_runs_once() {
         1,
         "the daemon executed the retried mutation twice"
     );
+}
+
+/// Without an idempotency key the daemon cannot recognise a replay, so the
+/// client must not retry on its own: one call is one request, the lost
+/// response is surfaced as an error, and only the caller's explicit second
+/// call runs the mutation again (it is a new operation, not a duplicate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried() {
+    let d = daemon(vec![]).await;
+    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let link = ChaosLink::new(transport, Fault::DropResponse);
+    let c = Client::new(link.clone());
+    let body = serde_json::json!({ "title": "unkeyed" });
+    let first = c
+        .call_json_with(
+            "POST",
+            "/v1/notify".into(),
+            Some(&body),
+            thegn_client::CallOptions::default(),
+        )
+        .await;
+    assert!(
+        matches!(first, Err(ClientError::Transport(_))),
+        "a lost response to a mutation must reach the caller as a transport error: {first:?}"
+    );
+    assert_eq!(
+        d.api.pushes.lock().unwrap().len(),
+        1,
+        "the client retried an unkeyed mutation behind the caller's back"
+    );
+    // The caller's own second call is a new operation and runs.
+    c.call_json_with(
+        "POST",
+        "/v1/notify".into(),
+        Some(&body),
+        thegn_client::CallOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(d.api.pushes.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -861,10 +905,13 @@ async fn chaos_input_queued_during_a_blackout_is_not_replayed_stale() {
     ])
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, quick_reconnect()).await;
+    // The replay window is the sender's own setting; a short one keeps the
+    // blackout short without changing what is proved (the default is 3 s).
+    s.sender().set_input_ttl(Duration::from_millis(100));
     link.pause();
     s.sender().send_input(b"stale".to_vec()).unwrap();
-    // The blackout outlasts any plausible intent (input_ttl is 3 s).
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // The blackout outlasts the window.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     link.sever();
     link.resume();
     let deadline = tokio::time::Instant::now() + DEADLINE;
@@ -887,7 +934,7 @@ async fn chaos_input_queued_during_a_blackout_is_not_replayed_stale() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         d.api.inputs.lock().unwrap().is_empty(),
-        "keystrokes typed 3.5 s before the link returned were replayed into the program"
+        "keystrokes typed before the replay window closed were replayed into the program"
     );
 }
 

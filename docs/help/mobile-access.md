@@ -119,6 +119,14 @@ caller over HTTP, the Lead included, is refused. The only paths are the
 signed inbox envelope and a caller on the local machine's own control socket. Never let an agent read the inbox secret: thegn
 hides `env:` and `file:` refs for it and the push tokens from the Lead.
 
+An inbox-admitted call is a remote caller, not you at the keyboard. It holds
+exactly the one capability its envelope names, at that capability's scope,
+and nothing else. It cannot read user-level topics (`views.get` of
+`notifications`, `calendar` or `shares`), the notification inbox
+(`notifications.list`, `overview.get`) or the whole `info.get` report; such a
+capability in `allow` answers `forbidden_topic` or a redacted report. It
+cannot invoke actions, mint a WebSocket ticket or open a stream.
+
 ## A terminal on your phone (mosh)
 
 For a full interactive session, use a mosh client app (Blink, Termius) to

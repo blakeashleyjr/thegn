@@ -157,6 +157,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         };
         let admission = FeedAdmission::with_caps(1, 1);
         let slot = admission.admit(&ctx).unwrap();
@@ -218,6 +219,7 @@ mod tests {
             scopes: ScopeSet::parse("read"),
             lead_confined: false,
             allow_topics: Vec::new(),
+            admitted: None,
         };
         let admission = FeedAdmission::with_caps(1, 1);
         let slot = admission.admit(&ctx).unwrap();
