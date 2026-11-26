@@ -92,9 +92,22 @@ Recipes:
   either mode. A separate verify launch checks that the seeded worktree count
   was collected before the measured launch. The `soak` and `soak-daemon`
   fixtures set `[git] auto_fetch = false` so initial per-worktree remote
-  discovery stays outside the measurement window. Fixed resource ceilings
-  apply to every non-debug procfs run; the CPU ceiling applies to non-debug
-  idle runs.
+  discovery stays outside the measurement window. On Linux, `soak-daemon`
+  first acquires exactly one fresh sidebar row for the selected fixture path,
+  then subscribes to `sidebar` and that row's Git topic
+  (`panel:<worktree-id>:git`). It waits for fresh snapshots for both topics
+  before settling and starting the measurement window, and checks stream
+  continuity through the ending edge. Those snapshots and selection are warm-up.
+  The report includes exact descriptor counts for the daemon and each process in
+  its descendant tree at both window edges, daemon `thegn.db` descriptors,
+  aggregate Git executable starts and their daemon subset during the settled
+  window. It requires typed numeric `wakes_per_s`, `idle_ratio`, and
+  `render_p50_us` values from an idle (`idle_ratio > 0.95`) profiler rollup,
+  within the fixed 20 wakes/s and 16,000us frame budgets. A slow-frame warning
+  or an idle rollup whose p50 exceeds budget is reported as a stall and fails
+  the proof, even when wake rate is quiet. The rollup is piggy-backed on the
+  benchmark's existing shutdown wake. Fixed resource ceilings apply to every
+  non-debug procfs run; the CPU ceiling applies to non-debug idle runs.
   Cleanup signals a process group only while its tracked launcher is still a
   child of the harness, and only for groups registered by the harness; it does
   not signal a launcher group after that child has been reaped. Fixture cleanup

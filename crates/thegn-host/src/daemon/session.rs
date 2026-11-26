@@ -1891,6 +1891,126 @@ mod tests {
         harness
     }
 
+    /// A Git command typed into the pane is an event source independent of
+    /// daemon verbs and the control API. The registered linked worktree must be
+    /// refreshed through the PTY output and Git metadata watcher routes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::disallowed_methods, reason = "isolated live-pane Git fixture")]
+    async fn a_live_pane_checkout_pokes_the_registered_linked_worktree() {
+        use super::super::git_facts_watch::{GitFactsWatch, OnChange};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex as StdMutex};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().expect("isolated Git fixture");
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).expect("main checkout directory");
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=thegn",
+                "-c",
+                "user.email=thegn@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let output = thegn_core::util::git_cmd(&main)
+                .args(&args)
+                .output()
+                .expect("fixture Git command starts");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let linked = tmp.path().join("linked");
+        let output = thegn_core::util::git_cmd(&main)
+            .args(["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()])
+            .output()
+            .expect("linked-worktree fixture starts");
+        assert!(
+            output.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let key = linked.to_string_lossy().into_owned();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let sink = seen.clone();
+        let on_change: OnChange = Arc::new(move |path| {
+            sink.lock().expect("change collector").push(path.to_owned());
+        });
+        let watch = GitFactsWatch::new();
+        watch.reconcile(HashSet::from([key.clone()]), || on_change);
+        watch.wait_for_registration();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            seen.lock().expect("change collector").is_empty(),
+            "subscribed idle produces no refresh event"
+        );
+
+        let linked_script_path = linked.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "printf 'pane-checkout-started\\n'; git -C '{linked_script_path}' checkout -q -b pane-checkout; sleep 0.3"
+        );
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            harness,
+        } = build_actor_cfg(&script, None, "sh", Config::default());
+        actor.meta.worktree = Some(key.clone());
+        let mut feed = harness.feed;
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if seen.lock().expect("change collector").iter().any(|path| path == &key) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the live-pane checkout pokes its registered linked worktree");
+        let output = thegn_core::util::git_cmd(&linked)
+            .args(["branch", "--show-current"])
+            .output()
+            .expect("read linked checkout branch");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pane-checkout");
+
+        watch.reconcile(HashSet::new(), || unreachable!("last subscriber left"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.thread_alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!watch.thread_alive(), "the final unsubscribe releases watcher interest");
+
+        harness
+            .msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("live pane accepts teardown");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("live pane actor tears down");
+    }
+
     fn build_actor_cfg(
         script: &str,
         sub_cap: Option<usize>,
@@ -2304,7 +2424,9 @@ mod tests {
             let (_, screen) = snapshot_parts(&probe.snapshot);
             h.msg_tx
                 .send(SessionMsg::Detach {
+                    principal: "local".into(),
                     client_id: probe_id,
+                    subscription: None,
                 })
                 .await
                 .unwrap();

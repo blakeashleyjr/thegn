@@ -32,7 +32,7 @@ window "thegn"
     button "Close tab cargo · build-7f3a" (actionable)
     button "New tab" (actionable)
   group "Terminal panes"
-    group "Terminal: cargo · build-7f3a" [focused] (actionable)
+    group "Terminal: cargo · build-7f3a" [focused] (actionable) -- "Observer terminal: output is readable; keyboard input is not sent to this program."
       button "Pane interaction mode: observer, keys do not reach the program" (actionable)
       button "Fit terminal to pane, cargo · build-7f3a" (actionable)
       button "Split pane right, cargo · build-7f3a" (actionable)

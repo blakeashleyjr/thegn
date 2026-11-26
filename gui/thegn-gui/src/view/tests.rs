@@ -502,6 +502,433 @@ fn the_sidebar_builds_only_rows_near_the_viewport_and_scrolls_by_transform() {
 }
 
 #[test]
+fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable() {
+    let mut r = Rig::sized(1600, 220, 1.0);
+    let mut worktrees = demo::worktrees();
+    let template = worktrees[0].clone();
+    let root = format!("{}/zzzz-registered", template.repo_root);
+    let prefix = format!("{root}/registered");
+    for i in 0..240 {
+        let mut row = template.clone();
+        row.id = format!("registered-{i}");
+        row.path = format!("{prefix}-{i}");
+        row.repo_root = root.clone();
+        row.branch = format!("registered/{i}");
+        worktrees.push(row);
+    }
+    r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
+    r.frame();
+
+    let last = r.app.rows.len() - 1;
+    let last_key = r.app.rows[last].key.clone();
+    let hit_map = r.app.hit_map().lock().clone();
+    let painted = hit_map
+        .zone(12)
+        .unwrap()
+        .regions
+        .iter()
+        .filter(|region| matches!(region.hit, Hit::SidebarRow(_)))
+        .count();
+    assert!(painted < r.app.rows.len(), "the list is virtualized");
+
+    // The screen-reader tree includes off-window rows under the visible tree
+    // and keeps their stable key identity when they enter the painted window.
+    let tree = crate::a11y::Tree::from_app(&r.app, &hit_map);
+    let last_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &last_key));
+    let node = tree.get(last_id).expect("the off-window row is accessible");
+    assert_eq!(node.role, crate::a11y::Role::TreeItem);
+    assert!(node.name.contains("registered/"));
+    assert!(
+        !tree.orphans().contains(&last_id),
+        "the off-window row is reachable from the window root"
+    );
+    assert_eq!(
+        node.action,
+        Some(crate::a11y::Action::Activate(Hit::SidebarRow(last)))
+    );
+
+    // A native Focus request selects and reveals the row without activating
+    // its worktree. Start keyboard navigation independently from the top.
+    r.app.update(UiEvent::Action(UiAction::FocusSidebar));
+    tree.focus(last_id, &mut r.app);
+    assert_eq!(r.app.selected.as_ref(), Some(&last_key));
+    r.app.focus_sidebar_row(0);
+    assert_ne!(r.app.selected.as_ref(), Some(&last_key));
+
+    // Keyboard navigation independently reaches the same tail row.
+    r.app.update(UiEvent::Key(crate::app::KeyInput {
+        key: Some(thegn_term::input::Key::End),
+        text: None,
+        mods: thegn_term::input::Mods::NONE,
+    }));
+    assert_eq!(r.app.selected.as_ref(), Some(&last_key));
+    r.app.focus_sidebar_row(0);
+    assert_ne!(r.app.selected.as_ref(), Some(&last_key));
+    tree.activate(last_id, &mut r.app);
+    assert_eq!(r.app.selected.as_ref(), Some(&last_key));
+    for _ in 0..40 {
+        r.app.update(UiEvent::FramePresented);
+    }
+    r.frame();
+    let (rects, _) = crate::layout::sidebar_rows(&r.app.rows, r.app.layout().sidebar.unwrap(), 1.0);
+    let row = rects[last];
+    let y = row.y - r.app.scroll + row.h / 2.0;
+    let x = row.x + row.w / 2.0;
+    r.app.update(UiEvent::PointerMoved { x, y });
+    r.app.update(UiEvent::Button {
+        button: crate::app::PointerButton::Right,
+        pressed: true,
+    });
+    assert!(
+        r.app.menu.is_some(),
+        "the virtualized tail row opens its menu"
+    );
+}
+
+#[test]
+#[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+fn accessibility_sidebar_actions_follow_row_keys_before_redraw() {
+    let mut r = Rig::sized(1200, 700, 1.0);
+    r.frame();
+    let retained = r.app.hit_map().lock().clone();
+    let mut worktrees = demo::worktrees();
+    let old_key = crate::model::RowKey::Worktree(worktrees[0].path.clone());
+    let mut replacement = worktrees[0].clone();
+    replacement.id = "replacement-before-redraw".into();
+    replacement.path = format!("{}/replacement-before-redraw", replacement.repo_root);
+    let moved_path = replacement.path.clone();
+    worktrees[0] = replacement;
+    r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
+    let moved_key = crate::model::RowKey::Worktree(moved_path);
+    let moved_index = r
+        .app
+        .rows
+        .iter()
+        .position(|row| row.key == moved_key)
+        .expect("the replacement worktree remains in the model");
+    let moved_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &moved_key));
+
+    // Build before another paint: the retained map still names old indices.
+    let tree = crate::a11y::Tree::from_app(&r.app, &retained);
+    let old_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &old_key));
+    assert!(
+        tree.get(old_id).is_none(),
+        "removed row is not dispatchable"
+    );
+    let node = tree
+        .get(moved_id)
+        .expect("the replacement row has a current node");
+    assert_eq!(node.sidebar_key.as_ref(), Some(&moved_key));
+    assert_eq!(
+        node.action,
+        Some(crate::a11y::Action::Activate(Hit::SidebarRow(moved_index)))
+    );
+
+    let request = |id: crate::a11y::NodeId, action| accesskit::ActionRequest {
+        action,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(id.0),
+        data: None,
+    };
+    let focus = crate::a11y::native::action_for_request(
+        &tree,
+        &request(moved_id, accesskit::Action::Focus),
+    )
+    .expect("Focus is supported for a row");
+    assert_eq!(focus.1, accesskit::Action::Focus);
+    tree.focus(focus.0, &mut r.app);
+    assert_eq!(r.app.selected.as_ref(), Some(&moved_key));
+    assert_eq!(r.app.focus, crate::app::Focus::Sidebar);
+
+    r.app.focus = crate::app::Focus::Center;
+    let click = crate::a11y::native::action_for_request(
+        &tree,
+        &request(moved_id, accesskit::Action::Click),
+    )
+    .expect("Click is supported for a row");
+    assert_eq!(click.1, accesskit::Action::Click);
+    tree.activate(click.0, &mut r.app);
+    assert_eq!(r.app.selected.as_ref(), Some(&moved_key));
+    assert_eq!(
+        r.app.focus,
+        crate::app::Focus::Sidebar,
+        "Click preserves pointer focus behavior"
+    );
+
+    let (repo_key, was_collapsed) = r
+        .app
+        .rows
+        .iter()
+        .find_map(|row| match &row.kind {
+            crate::model::RowKind::Repo { collapsed, .. } => Some((row.key.clone(), *collapsed)),
+            _ => None,
+        })
+        .expect("demo sidebar has an expandable repo row");
+    let repo_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &repo_key));
+    let focus =
+        crate::a11y::native::action_for_request(&tree, &request(repo_id, accesskit::Action::Focus))
+            .expect("Focus is supported for expandable rows");
+    tree.focus(focus.0, &mut r.app);
+    assert_eq!(
+        r.app
+            .rows
+            .iter()
+            .find(|row| row.key == repo_key)
+            .and_then(|row| match &row.kind {
+                crate::model::RowKind::Repo { collapsed, .. } => Some(*collapsed),
+                _ => None,
+            }),
+        Some(was_collapsed),
+        "Focus selects the row without toggling it"
+    );
+    r.app.focus = crate::app::Focus::Center;
+    let click =
+        crate::a11y::native::action_for_request(&tree, &request(repo_id, accesskit::Action::Click))
+            .expect("Click is supported for expandable rows");
+    tree.activate(click.0, &mut r.app);
+    let now_collapsed = r
+        .app
+        .rows
+        .iter()
+        .find(|row| row.key == repo_key)
+        .and_then(|row| match &row.kind {
+            crate::model::RowKind::Repo { collapsed, .. } => Some(*collapsed),
+            _ => None,
+        })
+        .expect("the repository row remains in the model");
+    assert_ne!(now_collapsed, was_collapsed, "Click toggles the repo row");
+    assert_eq!(r.app.focus, crate::app::Focus::Sidebar);
+}
+
+#[test]
+#[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+fn delayed_native_sidebar_requests_are_invalidated_by_visibility_and_layout() {
+    let mut r = Rig::sized(1200, 700, 1.0);
+    r.app
+        .update(UiEvent::Action(UiAction::AttachSession("build-7f3a".into())));
+    r.frame();
+    assert!(!r.app.tabs.is_empty(), "fullscreen zoom requires an attached tab");
+    let retained = r.app.hit_map().lock().clone();
+    let previous = crate::a11y::Tree::from_app(&r.app, &retained);
+    let worktree_keys: Vec<_> = r
+        .app
+        .rows
+        .iter()
+        .filter(|row| matches!(&row.kind, crate::model::RowKind::Worktree { .. }))
+        .map(|row| row.key.clone())
+        .collect();
+    let key = worktree_keys[1].clone();
+    let removed_key = worktree_keys[0].clone();
+    let old_index = r.app.rows.iter().position(|row| row.key == key).unwrap();
+    let row_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &key));
+    let plus_id =
+        crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &key).child("plus"));
+    let removed_id =
+        crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &removed_key));
+    assert!(previous.get(row_id).is_some() && previous.get(plus_id).is_some());
+
+    let request = |id: crate::a11y::NodeId, action| accesskit::ActionRequest {
+        action,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(id.0),
+        data: None,
+    };
+    let focus = request(row_id, accesskit::Action::Focus);
+    let click = request(row_id, accesskit::Action::Click);
+    let plus_click = request(plus_id, accesskit::Action::Click);
+
+    // Hide the sidebar and change the daemon roster before another paint.
+    // The retained hit map still has the old index-backed controls.
+    r.app.update(UiEvent::Action(UiAction::ToggleSidebar));
+    let mut worktrees = demo::worktrees();
+    worktrees
+        .retain(|worktree| crate::model::RowKey::Worktree(worktree.path.clone()) != removed_key);
+    let target_path = match &key {
+        crate::model::RowKey::Worktree(path) => path,
+        _ => unreachable!(),
+    };
+    for worktree in &mut worktrees {
+        if &worktree.path == target_path {
+            worktree.branch = "zzzz-delayed-a11y-target".into();
+        }
+    }
+    r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
+    let hidden = crate::a11y::Tree::from_app(&r.app, &retained);
+    assert!(hidden.get(row_id).is_none(), "hidden rows leave the tree");
+    assert!(
+        hidden.get(plus_id).is_none(),
+        "hidden plus buttons leave the tree"
+    );
+    assert!(hidden.get(removed_id).is_none());
+    assert!(crate::a11y::native::action_for_request(&hidden, &focus).is_none());
+    assert!(crate::a11y::native::action_for_request(&hidden, &click).is_none());
+    assert!(crate::a11y::native::action_for_request(&hidden, &plus_click).is_none());
+
+    // The same daemon key is actionable again once visible, at its current
+    // sorted position; the removed key is never resurrected from the hit map.
+    r.app.update(UiEvent::Action(UiAction::ToggleSidebar));
+    let visible = crate::a11y::Tree::from_app(&r.app, &retained);
+    assert!(visible.get(row_id).is_some());
+    assert!(visible.get(plus_id).is_some());
+    assert!(visible.get(removed_id).is_none());
+    assert_eq!(
+        visible
+            .get(row_id)
+            .and_then(|node| node.sidebar_key.as_ref()),
+        Some(&key)
+    );
+    let current_index = r.app.rows.iter().position(|row| row.key == key).unwrap();
+    assert_ne!(current_index, old_index, "daemon update moves the row");
+    assert_eq!(
+        visible.get(row_id).and_then(|node| node.action),
+        Some(crate::a11y::Action::Activate(Hit::SidebarRow(current_index)))
+    );
+    assert!(crate::a11y::native::action_for_request(&visible, &focus).is_some());
+    assert!(crate::a11y::native::action_for_request(&visible, &click).is_some());
+    assert!(crate::a11y::native::action_for_request(&visible, &plus_click).is_some());
+
+    // Fullscreen layout removes the sidebar too; delayed requests from the
+    // preceding visible tree must not survive that layout transition.
+    r.app.update(UiEvent::Action(UiAction::Zoom));
+    r.app.update(UiEvent::Action(UiAction::Zoom));
+    assert!(r.app.layout().sidebar.is_none());
+    let narrow = crate::a11y::Tree::from_app(&r.app, &retained);
+    assert!(narrow.get(row_id).is_none());
+    assert!(narrow.get(plus_id).is_none());
+    assert!(crate::a11y::native::action_for_request(&narrow, &focus).is_none());
+    assert!(crate::a11y::native::action_for_request(&narrow, &click).is_none());
+    assert!(crate::a11y::native::action_for_request(&narrow, &plus_click).is_none());
+    r.app.update(UiEvent::Action(UiAction::Zoom));
+    let restored = crate::a11y::Tree::from_app(&r.app, &retained);
+    assert!(restored.get(row_id).is_some());
+    assert!(restored.get(plus_id).is_some());
+    assert!(restored.get(removed_id).is_none());
+    assert!(crate::a11y::native::action_for_request(&restored, &focus).is_some());
+    assert!(crate::a11y::native::action_for_request(&restored, &click).is_some());
+    assert!(crate::a11y::native::action_for_request(&restored, &plus_click).is_some());
+}
+
+#[test]
+fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows() {
+    let mut r = Rig::sized(1200, 700, 1.0);
+    let retained = r.app.hit_map().lock().clone();
+    let tree = crate::a11y::Tree::from_app(&r.app, &retained);
+    let worktree_keys: Vec<_> = r
+        .app
+        .rows
+        .iter()
+        .filter(|row| matches!(&row.kind, crate::model::RowKind::Worktree { .. }))
+        .map(|row| row.key.clone())
+        .collect();
+    let target = worktree_keys[1].clone();
+    let removed = worktree_keys[0].clone();
+    let id = |key: &crate::model::RowKey, plus: bool| {
+        let element = crate::ui::id::ElementId::new(12, key);
+        crate::a11y::NodeId::from_element(if plus {
+            element.child("plus")
+        } else {
+            element
+        })
+    };
+    let row_id = id(&target, false);
+    let plus_id = id(&target, true);
+    let removed_plus_id = id(&removed, true);
+    assert!(tree.get(row_id).is_some() && tree.get(plus_id).is_some());
+
+    let selected_before = r.app.selected.clone();
+    r.act(UiAction::OpenPalette);
+    tree.activate(row_id, &mut r.app);
+    tree.activate(plus_id, &mut r.app);
+    assert_eq!(r.app.selected, selected_before, "a palette owns activation");
+    assert!(r.app.dialog.is_none(), "the stale plus does not open a dialog");
+    r.act(UiAction::ClosePalette);
+
+    r.act(UiAction::ToggleSidebar);
+    tree.activate(row_id, &mut r.app);
+    tree.activate(plus_id, &mut r.app);
+    assert_eq!(r.app.selected, selected_before, "a hidden sidebar is inert");
+    assert!(r.app.dialog.is_none(), "the hidden plus is inert");
+
+    // Remove an earlier daemon row before the browser can publish a new tree.
+    // The retained controls still dispatch by RowKey, so the surviving target
+    // resolves at its new index and the removed plus cannot target a neighbor.
+    r.act(UiAction::ToggleSidebar);
+    let mut worktrees = demo::worktrees();
+    worktrees.retain(|worktree| {
+        crate::model::RowKey::Worktree(worktree.path.clone()) != removed
+    });
+    r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
+    let current_index = r.app.rows.iter().position(|row| row.key == target).unwrap();
+    tree.activate(row_id, &mut r.app);
+    assert_eq!(r.app.selected.as_ref(), Some(&target));
+    assert_eq!(
+        r.app.rows.get(current_index).map(|row| &row.key),
+        r.app.selected.as_ref(),
+        "the delayed row resolves against the current daemon projection"
+    );
+    let tabs_before = r.app.tabs.len();
+    let removed_fx = tree.activate(removed_plus_id, &mut r.app);
+    assert!(removed_fx.is_empty(), "removed identities stay inert");
+    assert!(r.app.dialog.is_none(), "removed identities stay inert");
+    assert_eq!(r.app.tabs.len(), tabs_before, "no shell opens for a removed row");
+    // The plus opens a new shell tab for its worktree (it never opens a dialog),
+    // so the surviving control is witnessed by its effects and the new tab.
+    let plus_fx = tree.activate(plus_id, &mut r.app);
+    assert!(!plus_fx.is_empty(), "the surviving plus still activates");
+    assert_eq!(r.app.tabs.len(), tabs_before + 1, "the surviving plus opens a shell");
+}
+
+#[test]
+fn accessible_worktree_plus_keeps_its_identity_and_order_after_window_shift() {
+    let mut r = Rig::sized(1400, 220, 1.0);
+    let mut worktrees = demo::worktrees();
+    let template = worktrees[0].clone();
+    let root = format!("{}/plus-rows", template.repo_root);
+    for i in 0..180 {
+        let mut row = template.clone();
+        row.id = format!("plus-{i}");
+        row.path = format!("{root}/{i}");
+        row.repo_root = root.clone();
+        row.branch = format!("plus/{i}");
+        worktrees.push(row);
+    }
+    r.app.update(UiEvent::Net(NetEvent::worktrees(worktrees)));
+    r.frame();
+    let index = r
+        .app
+        .rows
+        .iter()
+        .position(|row| matches!(&row.kind, crate::model::RowKind::Worktree { .. }))
+        .unwrap();
+    let key = r.app.rows[index].key.clone();
+    let row_id = crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &key));
+    let plus_id =
+        crate::a11y::NodeId::from_element(crate::ui::id::ElementId::new(12, &key).child("plus"));
+    let first = crate::a11y::Tree::from_app(&r.app, &r.app.hit_map().lock().clone());
+    assert_eq!(
+        first.children_of(row_id).first().map(|node| node.id),
+        Some(plus_id)
+    );
+
+    let last = r.app.rows.len() - 1;
+    let last_key = r.app.rows[last].key.clone();
+    r.app.focus_sidebar_key(&last_key);
+    for _ in 0..40 {
+        r.app.update(UiEvent::FramePresented);
+    }
+    r.frame();
+    let shifted = crate::a11y::Tree::from_app(&r.app, &r.app.hit_map().lock().clone());
+    let plus = shifted
+        .get(plus_id)
+        .expect("plus remains reachable after scrolling");
+    assert_eq!(plus.sidebar_key.as_ref(), Some(&key));
+    assert_eq!(
+        shifted.children_of(row_id).first().map(|node| node.id),
+        Some(plus_id)
+    );
+}
+
+#[test]
 fn the_live_hit_map_and_the_throwaway_one_are_the_same_map() {
     for (w, h, scale, open_palette, attach) in [
         (1600, 1000, 1.0, false, false),

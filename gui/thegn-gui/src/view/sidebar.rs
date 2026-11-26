@@ -82,9 +82,7 @@ impl Zone for SidebarFrame {
                 .map(|st| stale::as_of(st.since_ms, a.wall_now_ms())),
         );
         h.put(&a.sidebar_detail_available())
-            .f32(cx.layout.sidebar.map_or(0.0, |side| {
-                layout::sidebar_rows(&a.rows, side, cx.layout.scale).1
-            }));
+            .f32(a.sidebar_geometry.content_height() + (space::SM * cx.layout.scale).round());
         ix_hash(h, cx, |x| x == Hit::SidebarFilterClear);
     }
 
@@ -164,7 +162,7 @@ impl Zone for SidebarFrame {
         } else if matches!(a.conn, ConnState::Connected) && !a.sidebar_detail_available() {
             // A daemon without the sidebar topic: the rows are the roster alone.
             let list = layout::sidebar_list(r, cx.layout.scale);
-            let (_, total) = layout::sidebar_rows(&a.rows, r, cx.layout.scale);
+            let total = a.sidebar_geometry.content_height() + (space::SM * cx.layout.scale).round();
             let note = p.style(Type::Caption);
             let lines = p.wrap(
                 "Git and review badges: not available on this daemon",
@@ -325,12 +323,11 @@ impl Zone for SidebarRows {
         // Heights only change with the rows or the scale.
         let key = {
             let mut k = InputHasher::new();
-            k.put(&rows_ver).f32(l.scale).rect(side);
+            k.put(&rows_ver).f32(l.scale);
             k.finish()
         };
         if key != self.heights_for {
-            let (rects, _) = layout::sidebar_rows(&a.rows, side, l.scale);
-            self.list.set_heights(rects.iter().map(|r| r.h));
+            self.list.set_heights(a.sidebar_geometry.heights());
             self.heights_for = key;
         }
         // The rows to build: sticky, so a pixel scroll within the overscan
@@ -366,8 +363,18 @@ impl Zone for SidebarRows {
     fn build(&mut self, p: &mut Painter<'_>, cx: &BuildCx<'_>) {
         let (a, l) = (cx.app, cx.layout);
         let Some(side) = l.sidebar else { return };
-        let list = layout::sidebar_list(side, l.scale);
-        let (rects, _) = layout::sidebar_rows(&a.rows, side, l.scale);
+        let viewport = layout::sidebar_list(side, l.scale);
+        // The rows scroll by list transform, so their regions live in scroll
+        // space; the zone's screen-space clip is not their bound.
+        p.set_bounds(None);
+        let row_rect = |i| {
+            Rect::new(
+                side.x,
+                viewport.y + a.sidebar_geometry.top(i),
+                side.w,
+                a.sidebar_geometry.height(i),
+            )
+        };
         let roles = p.roles();
         // The detail behind the badges is the last one known, not live: the
         // rows are drawn dimmer (the header says since when).
@@ -381,15 +388,15 @@ impl Zone for SidebarRows {
             p.bold(Type::Label),
         );
         let eid = p.id("empty");
-        p.area(eid, list, Hit::SidebarEmpty);
+        p.area(eid, viewport, Hit::SidebarEmpty);
         let pad = p.sp(space::LG);
         let tab = p.sp(space::MD);
         let ringing = Self::ringing_worktrees(a);
         for i in self.window.clone() {
-            let (Some(row), Some(r)) = (a.rows.get(i), rects.get(i)) else {
+            let Some(row) = a.rows.get(i) else {
                 continue;
             };
-            let r = *r;
+            let r = row_rect(i);
             let selected = a.selected.as_ref() == Some(&row.key);
             let band = Rect::new(
                 r.x + p.sp(space::XS),
@@ -625,7 +632,8 @@ impl Zone for SidebarRows {
         if let Some(d) = a.drag_view() {
             let line = p.px(border::STRONG).max(p.hair());
             let tone = if d.ok { roles.accent } else { roles.error.fill };
-            if let Some(from) = rects.get(d.from) {
+            if d.from < self.list.len() {
+                let from = row_rect(d.from);
                 let band = Rect::new(
                     from.x + p.sp(space::XS),
                     from.y + p.hair(),
@@ -634,10 +642,10 @@ impl Zone for SidebarRows {
                 );
                 p.rounded(band, roles.hover, radius::MD);
             }
-            if let (Some(over), Some(row)) = (
-                d.over.and_then(|o| rects.get(o)),
-                d.over.and_then(|o| a.rows.get(o)),
-            ) {
+            if let Some(o) = d.over.filter(|o| *o < self.list.len())
+                && let Some(row) = a.rows.get(o)
+            {
+                let over = row_rect(o);
                 if matches!(row.kind, RowKind::Worktree { .. }) {
                     // The insertion rule: the dragged worktree lands above this row.
                     p.fill(
@@ -784,8 +792,8 @@ fn hovering_list(h: Hit) -> bool {
 }
 
 impl SidebarBar {
-    fn content_height(cx: &BuildCx<'_>, side: Rect) -> f32 {
-        layout::sidebar_rows(&cx.app.rows, side, cx.layout.scale).1
+    fn content_height(cx: &BuildCx<'_>) -> f32 {
+        cx.app.sidebar_geometry.content_height() + (space::SM * cx.layout.scale).round()
     }
 }
 
@@ -801,7 +809,7 @@ impl Zone for SidebarBar {
     fn placement(&mut self, cx: &BuildCx<'_>) -> Option<Placement> {
         let side = cx.layout.sidebar?;
         let list = layout::sidebar_list(side, cx.layout.scale);
-        let visible = hovering_list(cx.ix.hover) && Self::content_height(cx, side) > list.h;
+        let visible = hovering_list(cx.ix.hover) && Self::content_height(cx) > list.h;
         visible.then_some(Placement {
             z: z::PANE_TOP,
             clip: Some(list),
@@ -824,7 +832,7 @@ impl Zone for SidebarBar {
         };
         h.rect(side)
             .f32(cx.app.scroll.round())
-            .f32(Self::content_height(cx, side));
+            .f32(Self::content_height(cx));
     }
 
     fn build(&mut self, p: &mut Painter<'_>, cx: &BuildCx<'_>) {
@@ -832,11 +840,6 @@ impl Zone for SidebarBar {
             return;
         };
         let list = layout::sidebar_list(side, cx.layout.scale);
-        p.scrollbar(
-            list,
-            Self::content_height(cx, side),
-            cx.app.scroll.round(),
-            true,
-        );
+        p.scrollbar(list, Self::content_height(cx), cx.app.scroll.round(), true);
     }
 }

@@ -199,6 +199,7 @@ final values; THE-667 must not silently turn a proposal into a claim of achievem
 | Soak: descriptor growth                   | ≤8 over the settled window                                                                                  | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
 | Soak: thread growth                       | ≤2 over the settled window                                                                                  | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
 | Soak: database descriptors                | ≤16                                                                                                         | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
+| Soak: daemon database descriptors         | ≤16                                                                                                         | Gate (`bench-soak-daemon`, `cpu-sample.sh`); sampled on the daemon itself while native sidebar and panel view topics remain subscribed.                         |
 | Soak: peak threads                        | ≤64                                                                                                         | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
 | Soak: resident memory                     | Unset until the first measured 1/8/32/64 sweep fixes it (see [Resident memory](#resident-memory-the-2664))  | Gate (`bench-soak`, `--rss-ceiling`); deliberately not invented before a measurement.                                                                         |
 | Soak: read syscalls                       | ≤5,000/sec                                                                                                  | Gate (`bench-soak`, `cpu-sample.sh`); fixed ceiling applies to procfs scenarios.                                                                              |
@@ -242,6 +243,21 @@ the command output and environment. `just bench-idle` and `just bench-steady` us
 existing CPU harness. `just perf-flood` and `just perf-t3` read current rollup fields;
 `just bench-soak` and `just bench-soak-daemon` enforce their fixed resource ceilings.
 `just bench-micro` covers Criterion microbenchmarks, not interactive latency.
+
+On Linux, `bench-soak-daemon` first resolves the selected fixture worktree ID,
+then starts `thegn views tail` subscribed to `sidebar` and
+`panel:<worktree-id>:git`. It waits for fresh usable snapshots and keeps both
+topics held through the settled window, failing on a stream exit, topic gap,
+unusable frame, or discontinuous delta. The resource JSON records the isolated
+daemon's `thegn.db` descriptors and thread counts at both window boundaries.
+`spawn_rate` counts aggregate traced non-pane executable starts; `git_execs` is
+the successful Git executable subset across the trace roots, and
+`daemon_git_execs` is the same subset from the daemon trace alone. Ordinary
+`soak` has no daemon sample and reports a null daemon resource object.
+`cores_total`, thread activity and `syscr_per_s` describe steady-state activity
+in that same window. Warm-up snapshot work is excluded. Stop ordering is
+subscriber, client, then isolated daemon. These measurements do not capture the
+GUI startup frame; THE-2495 owns that timing comparison.
 
 Until the remaining THE-644 work automates paired manifests and missing fixtures,
 perform these manual steps for each baseline/variant pair:

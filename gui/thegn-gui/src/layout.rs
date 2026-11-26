@@ -117,6 +117,18 @@ pub struct LayoutInput {
     pub bottom_band: f32,
 }
 
+/// Main content zone selected when the shared layout collapses for a narrow
+/// viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowZone {
+    /// Workspace navigation.
+    Sidebar,
+    /// Tabs and panes.
+    Center,
+    /// Worktree details.
+    Panel,
+}
+
 /// One pane's rects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaneGeom {
@@ -347,6 +359,61 @@ pub fn compute(input: &LayoutInput, tree: Option<&CenterTree>) -> Layout {
         mast_panel,
         mast_tui,
     }
+}
+
+/// Compute the configured multi-zone layout at normal widths, and a
+/// single-zone layout below the minimum width needed to show all three zones.
+/// The caller supplies the focused zone so rendering and hit testing share
+/// the same choice. A zone that is not configured falls back to the center.
+pub fn compute_adaptive(
+    input: &LayoutInput,
+    tree: Option<&CenterTree>,
+    selected: NarrowZone,
+) -> Layout {
+    let breakpoint = (SIDEBAR_MIN + CENTER_MIN + PANEL_MIN) * input.scale.max(0.25);
+    if input.size.0.max(1.0) >= breakpoint {
+        return compute(input, tree);
+    }
+
+    let selected = match selected {
+        NarrowZone::Sidebar if input.sidebar.is_some() => selected,
+        NarrowZone::Panel if input.panel.is_some() => selected,
+        _ => NarrowZone::Center,
+    };
+    if selected == NarrowZone::Center {
+        return compute(
+            &LayoutInput {
+                sidebar: None,
+                panel: None,
+                ..*input
+            },
+            tree,
+        );
+    }
+
+    let mut layout = compute(
+        &LayoutInput {
+            sidebar: None,
+            panel: None,
+            ..*input
+        },
+        None,
+    );
+    let body_y = layout.masthead.y + layout.masthead.h;
+    let body_h = (layout.status.y - body_y - layout.bottom_band.h).max(0.0);
+    let body = Rect::new(0.0, body_y, layout.window.w, body_h);
+    layout.tabbar = Rect::default();
+    layout.center = Rect::default();
+    layout.panes.clear();
+    layout.splitters.clear();
+    layout.tabs.clear();
+    layout.new_tab = Rect::default();
+    match selected {
+        NarrowZone::Sidebar => layout.sidebar = Some(body),
+        NarrowZone::Panel => layout.panel = Some(body),
+        NarrowZone::Center => unreachable!("center case returned above"),
+    }
+    layout
 }
 
 fn to_cells(r: Rect) -> CellRect {
@@ -729,6 +796,53 @@ mod tests {
             tabs: 2,
             bottom_band: 0.0,
         }
+    }
+
+    #[test]
+    fn narrow_viewports_select_one_interactive_zone_and_widening_restores_all_zones() {
+        let input = input(620.0, 800.0);
+        let tree = Some(CenterTree::Leaf(1));
+
+        let sidebar = compute_adaptive(&input, tree.as_ref(), NarrowZone::Sidebar);
+        assert_eq!(
+            sidebar.sidebar,
+            Some(Rect::new(
+                0.0,
+                sidebar.masthead.h,
+                620.0,
+                sidebar.status.y - sidebar.masthead.h
+            ))
+        );
+        assert!(sidebar.center.w == 0.0 && sidebar.center.h == 0.0);
+        assert!(sidebar.panel.is_none());
+        assert!(sidebar.panes.is_empty() && sidebar.splitters.is_empty());
+
+        let center = compute_adaptive(&input, tree.as_ref(), NarrowZone::Center);
+        assert!(center.sidebar.is_none() && center.panel.is_none());
+        assert!(center.center.w > 0.0 && center.center.h > 0.0);
+        assert_eq!(center.panes.len(), 1);
+
+        let panel = compute_adaptive(&input, tree.as_ref(), NarrowZone::Panel);
+        assert_eq!(
+            panel.panel,
+            Some(Rect::new(
+                0.0,
+                panel.masthead.h,
+                620.0,
+                panel.status.y - panel.masthead.h
+            ))
+        );
+        assert!(panel.sidebar.is_none());
+        assert!(panel.center.w == 0.0 && panel.center.h == 0.0);
+        assert!(panel.panes.is_empty() && panel.splitters.is_empty());
+
+        let wide = LayoutInput {
+            size: (1200.0, 800.0),
+            ..input
+        };
+        let restored = compute_adaptive(&wide, tree.as_ref(), NarrowZone::Panel);
+        assert!(restored.sidebar.is_some() && restored.panel.is_some());
+        assert!(restored.center.w > 0.0 && !restored.panes.is_empty());
     }
 
     #[test]

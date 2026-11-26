@@ -89,3 +89,18 @@ double-counting parent-thread spans or implying subprocess CPU coverage.
 
 - **WHEN** no existing loop event requires a rollup
 - **THEN** writer measurements add no timer or success wake
+
+### Requirement: The daemon resource soak holds native view subscriptions
+
+The Linux daemon soak SHALL keep a native view-stream client subscribed to the
+sidebar and a fixture panel for the settled measurement window. It MUST report
+daemon database descriptor counts and count Git executable starts in the same
+window, with initial view snapshots completed before measurement starts.
+
+#### Scenario: Native subscriber warm-up and idle window
+
+- **WHEN** `just bench-soak-daemon` runs on Linux
+- **THEN** the harness observes initial sidebar and panel snapshots before the
+  resource window, holds the stream through that window, and reports the daemon
+  database descriptor counts, Git starts, process starts, CPU and read activity
+- **AND** the native stream is stopped before the isolated daemon is torn down

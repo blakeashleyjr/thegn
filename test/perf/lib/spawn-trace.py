@@ -137,6 +137,14 @@ def argv_from_args(call: str) -> list[str]:
     return values
 
 
+def executable_from_args(call: str) -> str | None:
+    """Return execve's filename (distinct from argv[0]), if it is readable."""
+    if not call.startswith('"'):
+        return None
+    path, _ = c_string(call, 0)
+    return path
+
+
 def result_of(text: str) -> str:
     found = RESULT.findall(text)
     if not found:
@@ -265,58 +273,106 @@ def full_label(argv: list[str]) -> str:
     return normalise(" ".join([Path(argv[0]).name or argv[0], *argv[1:]]))
 
 
+def event_context(events, pane_shell: str | None):
+    """Track ancestry and pane ownership in event order, including pid reuse."""
+    parent: dict[int, int] = {}
+    tgid: dict[int, int] = {}
+    panes: set[int] = set()
+    pane_owned: dict[int, bool] = {}
+    context = {}
+    for stamp, pid, name, call_args, result in sorted(events, key=lambda event: event[0]):
+        if name in SPAWN_CALLS and result.isdigit() and int(result) > 0:
+            child = int(result)
+            # The child PID may be reused. Its old ancestry and pane identity end
+            # at this event, before the new parent relationship is installed.
+            parent.pop(child, None)
+            tgid.pop(child, None)
+            panes.discard(child)
+            pane_owned.pop(child, None)
+            parent[child] = pid
+            tgid[child] = tgid.get(pid, pid) if "CLONE_THREAD" in call_args else child
+            # Ownership follows the process lifetime. Walking numeric ancestors
+            # later can cross a PID reuse boundary and misclassify unrelated work.
+            pane_owned[child] = pane_owned.get(pid, pid in panes)
+            context[(stamp, child, "clone")] = (pid, tgid.get(pid, pid), tgid[child])
+            continue
+        if name != "execve":
+            continue
+        path = executable_from_args(call_args) if result == "0" else None
+        try:
+            argv = argv_from_args(call_args)
+        except TraceError:
+            argv = []
+        if pane_shell is not None and result == "0" and argv and argv[0] == pane_shell:
+            panes.add(pid)
+            pane_owned[pid] = True
+        in_pane = pane_owned.get(pid, pid in panes)
+        forker = parent.get(pid, 0)
+        context[(stamp, pid, "execve")] = (in_pane, forker, tgid.get(forker, forker), tgid.get(pid, pid), path)
+    return context
+
+
+def successful_git_execs(events, start: float, end: float, pane_shell: str | None) -> int:
+    """Count successful Git executable starts using event-time pane ownership."""
+    context = event_context(events, pane_shell)
+    count = 0
+    for stamp, pid, name, _, result in events:
+        if name != "execve" or result != "0" or not start <= stamp <= end:
+            continue
+        in_pane, _, _, _, path = context.get((stamp, pid, "execve"), (False, 0, pid, pid, None))
+        if not in_pane and path is not None:
+            executable = Path(path).name
+            count += executable == "git" or executable.startswith("git-")
+    return count
+
+
 def parse_traces(
-    paths: list[Path], start: float, end: float, pane_shell: str | None = None, full_argv: bool = False
+    paths: list[Path], start: float, end: float, pane_shell: str | None = None, full_argv: bool = False,
+    git_only: bool = False,
 ) -> dict:
     counted = Counter()
     excluded = Counter()
     groups: dict[str, dict] = {}
     total_execs = 0
+    git_execs = 0
     for path in paths:
         events = read_events(path)
-        parent = {}
-        tgid = {}  # tid -> thread-group leader (strace -f shows TIDs, not TGIDs)
-        for _, pid, name, call_args, result in sorted(events, key=lambda event: event[0]):
-            if name in SPAWN_CALLS and result.isdigit() and int(result) > 0:
-                parent[int(result)] = pid
-                tgid[int(result)] = tgid.get(pid, pid) if "CLONE_THREAD" in call_args else int(result)
+        git_execs += successful_git_execs(events, start, end, pane_shell)
+        contexts = event_context(events, pane_shell)
         proc_argv: dict[int, str] = {}  # process -> argv[0] basename of its latest exec
+        reused = sorted(
+            (stamp, child)
+            for (stamp, child, kind), (_, _, owner) in contexts.items()
+            if kind == "clone" and child == owner
+        )
+        reuse_index = 0
         spawns = collapse_execs(events, start, end)
         if not spawns:
             raise TraceError(f"trace contains no execve events: {path}")
         total_execs += len(spawns)
-        panes: set[int] = set()
-
-        def in_pane(pid: int) -> bool:
-            seen = set()
-            while pid and pid not in seen:
-                if pid in panes:
-                    return True
-                seen.add(pid)
-                pid = parent.get(pid, 0)
-            return False
-
         for stamp, pid, argv in spawns:
-            skip = in_pane(pid)
-            if not skip and pane_shell is not None and argv[0] == pane_shell and parent.get(pid):
-                panes.add(pid)
-                skip = True
+            while reuse_index < len(reused) and reused[reuse_index][0] <= stamp:
+                proc_argv.pop(reused[reuse_index][1], None)
+                reuse_index += 1
+            skip, forker, forker_group, owner, _ = contexts.get(
+                (stamp, pid, "execve"), (False, 0, pid, pid, None)
+            )
             if start <= stamp <= end:
                 (excluded if skip else counted)[label_of(argv)] += 1
                 if full_argv:
-                    forker = parent.get(pid, 0)
-                    owner = tgid.get(forker, forker)
                     group = groups.setdefault(
                         ("pane: " if skip else "") + full_label(argv),
                         {"count": 0, "parents": Counter(), "threads": Counter()},
                     )
                     group["count"] += 1
-                    group["parents"][proc_argv.get(owner, "?")] += 1
+                    group["parents"][proc_argv.get(forker_group, "?")] += 1
                     group["threads"][forker] += 1
             if not argv[0].startswith(UNREADABLE):
-                proc_argv[tgid.get(pid, pid)] = Path(argv[0]).name or argv[0]
+                proc_argv[owner] = Path(argv[0]).name or argv[0]
     if total_execs == 0:
         raise TraceError("trace contains no execve events")
+    if git_only:
+        return {"status": "measured", "git_execs": git_execs}
 
     def listing(counter: Counter) -> list[dict]:
         return [
@@ -329,6 +385,7 @@ def parse_traces(
             "status": "measured",
             "method": "strace",
             "count": sum(counted.values()),
+            "git_execs": git_execs,
             "groups": [
                 {
                     "count": group["count"],
@@ -343,6 +400,7 @@ def parse_traces(
         "status": "measured",
         "method": "strace",
         "count": sum(counted.values()),
+        "git_execs": git_execs,
         "ceiling": 0,
         "offenders": listing(counted),
         "excluded": listing(excluded),
@@ -406,6 +464,19 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         # --- synthetic edge cases ------------------------------------------
+        reused = directory / "pid-reused-by-daemon.execve"
+        reused.write_text(
+            '100 10.000000 clone(child_stack=NULL, flags=SIGCHLD) = 200\n'
+            '200 10.100000 execve("/tmp/pane-shell", ["/tmp/pane-shell"], 0x1) = 0\n'
+            '100 20.000000 clone(child_stack=NULL, flags=SIGCHLD) = 200\n'
+            '200 20.100000 execve("/usr/bin/git", ["git", "status"], 0x1) = 0\n',
+            encoding="utf-8",
+        )
+        result = parse_traces([reused], 0.0, 1e12, pane_shell="/tmp/pane-shell")
+        assert result["count"] == result["git_execs"] == 1, result
+        assert result["excluded"] == [{"command": "pane-shell", "count": 1}], result
+        cases += 1
+
         trace = directory / "t"
         trace.write_text(
             '100 10.000000 execve("/usr/bin/true", ["true"], 0x1) = 0\n'
@@ -512,13 +583,42 @@ def self_test() -> None:
         )
         result = parse_traces([trace], 2.0, 9.0, pane_shell=marker)
         assert result["count"] == 1 and result["offenders"][0]["command"] == "git status", result
+        assert result["git_execs"] == 1, result
         assert sum(o["count"] for o in result["excluded"]) == 2, result
         # with no marker given, nothing is ever excluded
         assert parse_traces([trace], 2.0, 9.0)["count"] == 3
         cases += 1
-        # window boundary
-        trace.write_text('90 19.999999 execve("/bin/true", ["true"], 0x1) = 0\n', encoding="utf-8")
-        assert parse_traces([trace], 20.0, 30.0)["count"] == 0
+        # executable filename, not argv[0], defines successful Git starts;
+        # failed PATH attempts and the pane subtree do not count.
+        trace.write_text(
+            thegn + '100 5.0 clone(child_stack=NULL) = 101\n'
+            f'101 5.1 execve("{marker}", ["{marker}"], 0x1) = 0\n'
+            '101 5.2 clone(child_stack=NULL) = 102\n'
+            '102 5.3 execve("/usr/bin/git", ["custom-name", "status"], 0x1) = 0\n'
+            '100 5.4 clone(child_stack=NULL) = 103\n'
+            '103 5.5 execve("/nix/store/git/bin/git", ["not-git", "status"], 0x1) = -1 ENOENT\n'
+            '103 5.6 execve("/usr/bin/git", ["not-git", "status"], 0x1) = 0\n',
+            encoding="utf-8",
+        )
+        assert parse_traces([trace], 2.0, 9.0, pane_shell=marker)["git_execs"] == 1
+        assert parse_traces([trace], 2.0, 9.0, pane_shell=marker, git_only=True)["git_execs"] == 1
+        cases += 1
+        # Inclusive window boundaries: activity observed during either edge's
+        # resource scan must be counted; only events outside the captured epoch
+        # interval are excluded.
+        trace.write_text(
+            '90 19.999999 execve("/bin/before", ["before"], 0x1) = 0\n'
+            '91 20.000000 execve("/bin/start-edge", ["start-edge"], 0x1) = 0\n'
+            '92 25.000000 execve("/bin/inside", ["inside"], 0x1) = 0\n'
+            '93 30.000000 execve("/bin/end-edge", ["end-edge"], 0x1) = 0\n'
+            '94 30.000001 execve("/bin/after", ["after"], 0x1) = 0\n',
+            encoding="utf-8",
+        )
+        boundary = parse_traces([trace], 20.0, 30.0)
+        assert boundary["count"] == 3, boundary
+        assert {row["command"] for row in boundary["offenders"]} == {
+            "start-edge", "inside", "end-edge"
+        }, boundary
         cases += 1
         # unclassifiable input fails closed
         for bad in ("", "not a strace event\n", '5 1.0 execve("/bin/a", ["a"\n',
@@ -543,6 +643,7 @@ def self_test() -> None:
         )
         full = parse_traces([trace], 2.5, 9.0, full_argv=True)
         assert full["count"] == 3, full
+        assert full["git_execs"] == 3, full
         top = full["groups"][0]
         assert top["argv"] == "git -C <wt> rev-parse wt-N" and top["count"] == 2, top
         assert top["parents"] == {"thegn": 2} and top["forking_tids"] == {110: 2}, top
@@ -559,15 +660,18 @@ def main() -> int:
         return 0
     pane_shell = None
     full_argv = False
+    git_only = False
     if args[:1] == ["--full-argv"]:
         full_argv, args = True, args[1:]
+    if args[:1] == ["--git-execs-only"]:
+        git_only, args = True, args[1:]
     if len(args) >= 2 and args[0] == "--pane-shell":
         pane_shell, args = args[1], args[2:]
     if len(args) < 3:
         print("usage: spawn-trace.py [--full-argv] [--pane-shell PATH] START_EPOCH END_EPOCH TRACE [TRACE ...]", file=sys.stderr)
         return 1
     try:
-        result = parse_traces([Path(path) for path in args[2:]], float(args[0]), float(args[1]), pane_shell, full_argv)
+        result = parse_traces([Path(path) for path in args[2:]], float(args[0]), float(args[1]), pane_shell, full_argv, git_only)
     except (TraceError, ValueError) as error:
         print(f"spawn-rate trace invalid: {error}", file=sys.stderr)
         return 2

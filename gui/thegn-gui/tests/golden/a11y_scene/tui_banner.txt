@@ -7,7 +7,7 @@ window "thegn"
   tablist "Tabs"
     button "New tab" (actionable)
   group "Terminal panes"
-    group "Terminal: thegn" [focused] (actionable)
+    group "Terminal: thegn" [focused] (actionable) -- "Interactive terminal: keyboard input is sent to this program."
       log "thegn output" [focused] (43 lines)
       text "Cursor at row 1, column 1"
   group "Status bar"

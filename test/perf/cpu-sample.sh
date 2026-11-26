@@ -235,6 +235,7 @@ done
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
 SPAWN_FAIL=0
+NATIVE_VIEWS_FAIL=0
 if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   SPAWN_ENABLED=1
   case "$SAMPLER" in
@@ -281,7 +282,71 @@ GIT_SHA="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 perf_make_tmp
 perf_trap_cleanup
 PERF_SOCK_DIR=""
-trap perf_cleanup EXIT
+proc_starttime() { # $1 = pid -> /proc stat field 22, empty on failure
+  awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); if (a[20] !~ /^[0-9]+$/) exit 1; print a[20] }' "/proc/$1/stat" 2>/dev/null
+}
+proc_running() { # true only for a live, non-zombie process
+  local state
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/stat" ]; then
+    state="$(awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[1] }' "/proc/$1/stat" 2>/dev/null || true)"
+    [ -n "$state" ] && [ "$state" != Z ]
+  else
+    state="$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ' || true)"
+    [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+  fi
+}
+wait_process_bounded() { # $1 pid, $2 seconds -> return nonzero if still running
+  local pid=$1 ticks=$(( ${2:-5} * 10 ))
+  while [ "$ticks" -gt 0 ] && proc_running "$pid"; do
+    sleep 0.1
+    ticks=$((ticks - 1))
+  done
+  ! proc_running "$pid"
+}
+stop_isolated_daemon() {
+  local failed=0
+  local cleanup_pid="${DPID_AT_LAUNCH:-}" cleanup_start="${DAEMON_STARTTIME:-}" current_start=""
+  if [ -n "$cleanup_pid" ] && [ -n "$cleanup_start" ] && proc_running "$cleanup_pid"; then
+    current_start="$(proc_starttime "$cleanup_pid" 2>/dev/null || true)"
+  fi
+  if [ -n "$cleanup_pid" ] && [ -n "$cleanup_start" ] && [ "$current_start" = "$cleanup_start" ]; then
+    kill -TERM "$cleanup_pid" 2>/dev/null || true
+    if ! wait_process_bounded "$cleanup_pid" 5; then
+      current_start="$(proc_starttime "$cleanup_pid" 2>/dev/null || true)"
+      if [ "$current_start" = "$cleanup_start" ]; then kill -KILL "$cleanup_pid" 2>/dev/null || true; fi
+      wait_process_bounded "$cleanup_pid" 2 || failed=1
+    fi
+  fi
+  if [ -n "${DAEMON_LAUNCHER:-}" ]; then
+    perf_stop_process_group "$DAEMON_LAUNCHER"
+    wait "$DAEMON_LAUNCHER" 2>/dev/null || true
+    DAEMON_LAUNCHER=""
+  fi
+  if [ -n "$cleanup_pid" ] && [ -n "$cleanup_start" ] && proc_running "$cleanup_pid"; then
+    current_start="$(proc_starttime "$cleanup_pid" 2>/dev/null || true)"
+    if [ "$current_start" = "$cleanup_start" ]; then failed=1; fi
+  fi
+  if [ "$failed" != 0 ]; then
+    echo 'FAIL: isolated daemon did not complete bounded teardown' >&2
+    SPAWN_FAIL=1
+  fi
+  return "$failed"
+}
+cpu_sample_cleanup() {
+  local status=$?
+  trap - EXIT
+  if [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+    perf_stop_process_group "$VIEW_SUBSCRIBER_PID"
+    wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+  fi
+  # Close the UI client and subscriber before stopping its daemon.
+  if [ -n "${LAUNCHER:-}" ]; then perf_stop_process_group "$LAUNCHER" "${PIDFILE:-}"; fi
+  if [ -n "${DAEMON_LAUNCHER:-}" ]; then stop_isolated_daemon || status=1; fi
+  perf_cleanup
+  exit "$status"
+}
+trap cpu_sample_cleanup EXIT
 HOST_TAG="$(perf_host_tag)"
 REPO="$(perf_build_fixture "$WORKTREES" "$DIRTY")"
 if [ "$LFS_FIXTURE" = 1 ]; then perf_add_lfs_fixture "$REPO"; fi
@@ -352,11 +417,21 @@ LOG_ENV=""
 if [ "$WORKLOAD" = 1 ]; then
   LOG_ENV=THEGN_LOG=thegn::input=debug
 fi
+if [ "$SCENARIO" = soak-daemon ]; then
+  # The profiler emits on an existing wake, never on its own timer. The final
+  # benchmark shutdown pulse closes the idle window and flushes the last rollup.
+  WAKE_LIMIT=20
+  FRAME_BUDGET_US=16000
+  LOG_ENV="THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=1000 THEGN_PERF_WAKE_LIMIT=$WAKE_LIMIT THEGN_FRAME_BUDGET_US=$FRAME_BUDGET_US THEGN_LOG=thegn::perf=info,thegn::input=debug"
+fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
 # is read once at startup, and the UI must see the same path the harness binds.
 DAEMON_LAUNCHER=""
 DAEMON_SOCK=""
+DAEMON_STARTTIME=""
+VIEW_SUBSCRIBER_PID=""
+VIEW_SUBSCRIBER_OUTPUT=""
 if [ "$SCENARIO" = soak-daemon ]; then
   mkdir -p "$XDG_RUNTIME_DIR/thegn"
   DAEMON_SOCK="$XDG_RUNTIME_DIR/thegn/perf.sock"
@@ -481,6 +556,7 @@ fi
 # `soak-daemon` starts an isolated daemon and the workload input opens panes on
 # it. Use the configured socket so the UI and daemon resolve the same path.
 if [ "$SCENARIO" = soak-daemon ]; then
+  set -m
   if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
     TRACE_DAEMON_FILE="$PERF_TMP/daemon.execve"
     DAEMON_PIDFILE="$PERF_TMP/daemon.pid"
@@ -488,15 +564,55 @@ if [ "$SCENARIO" = soak-daemon ]; then
     # (find_daemon_pid) would pick up strace -- and strace has 1 child, 0 zombies
     # and 1 thread, passing every ceiling the daemon exists to be held to. Same
     # trampoline as the UI: the daemon records its OWN pid, then exec()s into it.
+    # Disable job control for the launch: otherwise Bash makes the background
+    # command a process-group leader and util-linux setsid forks, leaving us
+    # tracking the exited wrapper instead of the live tracer.
+    set +m
     # shellcheck disable=SC2016,SC2086
-    "$STRACE_BIN" $SPAWN_STRACE_FLAGS -o "$TRACE_DAEMON_FILE" \
-      bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$DAEMON_PIDFILE" \
+    setsid "$STRACE_BIN" $SPAWN_STRACE_FLAGS -o "$TRACE_DAEMON_FILE" \
+      bash -c 'echo $$ > "$1"; shift; delay_ms=$1; shift; if [ "$delay_ms" -gt 0 ]; then sleep "$(awk -v ms="$delay_ms" '\''BEGIN { printf "%.3f", ms/1000 }'\'')"; fi; exec "$@"' _ "$DAEMON_PIDFILE" "${TG_PERF_DAEMON_START_DELAY_MS:-0}" \
       "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
+    DAEMON_LAUNCHER=$!
+    set -m
   else
     DAEMON_PIDFILE=""
+    DAEMON_LAUNCHER=""
+    # Job control already gives this background daemon its own process group;
+    # keep the top-backed macOS path free of the Linux-only setsid utility.
     "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
   fi
-  DAEMON_LAUNCHER=$!
+  [ -n "$DAEMON_LAUNCHER" ] || DAEMON_LAUNCHER=$!
+  set +m
+  perf_track_process_group "$DAEMON_LAUNCHER"
+  if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
+    # Background launch is asynchronous: do not classify a healthy `setsid`
+    # transition or exec as a bad tracer after one immediate ps/procfs read.
+    DAEMON_TRACER_READY=0
+    for _ in $(seq 1 50); do
+      DAEMON_TRACER_PGID="$(ps -o pgid= -p "$DAEMON_LAUNCHER" 2>/dev/null | tr -d ' ' || true)"
+      DAEMON_TRACER_COMM="$(cat "/proc/$DAEMON_LAUNCHER/comm" 2>/dev/null || true)"
+      DAEMON_TRACER_PPID="$(ps -o ppid= -p "$DAEMON_LAUNCHER" 2>/dev/null | tr -d ' ' || true)"
+      if [ "$DAEMON_TRACER_PGID" = "$DAEMON_LAUNCHER" ] \
+          && [ "$DAEMON_TRACER_COMM" = strace ] \
+          && [ "$DAEMON_TRACER_PPID" = "$$" ] && proc_running "$DAEMON_LAUNCHER"; then
+        DAEMON_TRACER_READY=1
+        break
+      fi
+      sleep 0.1
+    done
+    if [ "$DAEMON_TRACER_READY" != 1 ]; then
+      echo 'FAIL: daemon strace did not become a live, waitable process-group leader' >&2
+      # Before the process-group identity is proven, signal only our direct
+      # child; group signaling here could target an unrelated process group.
+      kill -TERM "$DAEMON_LAUNCHER" 2>/dev/null || true
+      if ! wait_process_bounded "$DAEMON_LAUNCHER" 5; then
+        kill -KILL "$DAEMON_LAUNCHER" 2>/dev/null || true
+        wait_process_bounded "$DAEMON_LAUNCHER" 2 || true
+      fi
+      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
+      exit 1
+    fi
+  fi
   # The socket is the readiness signal; the UI attaches to the same path.
   for _ in $(seq 1 100); do
     [ -S "$DAEMON_SOCK" ] && break
@@ -509,8 +625,32 @@ if [ "$SCENARIO" = soak-daemon ]; then
     fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    kill "$DAEMON_LAUNCHER" 2>/dev/null || true
+    perf_stop_process_group "$DAEMON_LAUNCHER"
     wait "$DAEMON_LAUNCHER" 2>/dev/null || true
+    exit 1
+  fi
+  for _ in $(seq 1 50); do
+    [ -s "${DAEMON_PIDFILE:-}" ] || [ -z "${DAEMON_PIDFILE:-}" ] && break
+    sleep 0.1
+  done
+  if [ -n "${DAEMON_PIDFILE:-}" ]; then
+    DPID_AT_LAUNCH="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+    if [[ "$DPID_AT_LAUNCH" =~ ^[0-9]+$ ]]; then
+      DAEMON_STARTTIME="$(proc_starttime "$DPID_AT_LAUNCH" 2>/dev/null || true)"
+    fi
+  else
+    DPID_AT_LAUNCH="$DAEMON_LAUNCHER"
+    DAEMON_STARTTIME="$(proc_starttime "$DPID_AT_LAUNCH" 2>/dev/null || true)"
+  fi
+  daemon_identity_matches() {
+    [ "$1" = "$3" ] && [ -n "$2" ] && [ "$2" = "$4" ]
+  }
+  # Synthetic guard: a changed PID or start time must never be accepted as the
+  # process that bound this run's isolated socket.
+  if ! daemon_identity_matches 101 900 101 900 \
+      || daemon_identity_matches 101 900 102 900 \
+      || daemon_identity_matches 101 900 101 901; then
+    echo 'FAIL: daemon PID identity mismatch fixture failed' >&2
     exit 1
   fi
 fi
@@ -532,10 +672,6 @@ if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
   fi
   perf_stop_process_group "$LAUNCHER" "$PIDFILE"
   if [ "$WORKLOAD" = 1 ]; then exec 3>&-; fi
-  if [ -n "$DAEMON_LAUNCHER" ]; then
-    kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-    wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-  fi
   [ "$SPAWN_ENABLED" = 1 ] && exit 2
   exit 1
 fi
@@ -543,20 +679,7 @@ fi
 # /proc/<pid>/stat fields 14,15 = utime,stime (in CLK_TCK). The comm field (2)
 # may contain spaces/parens, so split on the LAST ')'.
 proc_jiffies() { # $1 = pid -> utime+stime
-  awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[12]+a[13] }' "/proc/$1/stat" 2>/dev/null || echo 0
-}
-
-proc_running() { # true only for a live, non-zombie process
-  local state
-  kill -0 "$1" 2>/dev/null || return 1
-  if [ -r "/proc/$1/stat" ]; then
-    state="$(awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[1] }' "/proc/$1/stat" 2>/dev/null || true)"
-    [ -n "$state" ] && [ "$state" != Z ]
-  else
-    # No /proc (macOS): ask ps, and reject a zombie (state starts with Z).
-    state="$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ' || true)"
-    [ -n "$state" ] && [ "${state#Z}" = "$state" ]
-  fi
+  awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); if (a[12] !~ /^[0-9]+$/ || a[13] !~ /^[0-9]+$/) exit 1; print a[12]+a[13] }' "/proc/$1/stat" 2>/dev/null
 }
 
 # --- resource accumulation --------------------------------------------------
@@ -567,23 +690,36 @@ proc_running() { # true only for a live, non-zombie process
 # and parens, so only the LAST ") " is the real delimiter. After it, field 1 is the
 # state and field 2 the ppid.
 proc_children() { # $1 = pid -> "children zombies"
-  awk -v target="$1" '
-    FNR == 1 {
-      s = $0; sub(/^[0-9]+ \(.*\) /, "", s); split(s, a, " ")
-      if (a[2] == target) { c++; if (a[1] == "Z") z++ }
-    }
-    END { printf "%d %d", c + 0, z + 0 }
-  ' /proc/[0-9]*/stat 2>/dev/null || printf '0 0'
+  local target=$1 entry pid stat children=0 zombies=0 target_seen=0 state ppid
+  [ -d /proc ] || return 1
+  for entry in /proc/[0-9]*/stat; do
+    [ -r "$entry" ] || continue
+    pid="${entry#/proc/}"
+    pid="${pid%/stat}"
+    if ! stat="$(cat "$entry" 2>/dev/null)"; then
+      [ "$pid" = "$target" ] && return 1
+      continue
+    fi
+    if [ "$pid" = "$target" ]; then target_seen=1; fi
+    read -r state ppid < <(awk '{ s=$0; sub(/^[0-9]+ \(.*\) /, "", s); split(s, a, " "); print a[1], a[2] }' <<<"$stat")
+    if [ "$ppid" = "$target" ]; then
+      children=$((children + 1))
+      [ "$state" = Z ] && zombies=$((zombies + 1))
+    fi
+  done
+  [ "$target_seen" = 1 ] || return 1
+  printf '%d %d' "$children" "$zombies"
 }
 
 # fds by class, because "47 fds" says nothing about which subsystem is leaking.
 # `thegn.db` is called out by name: the incident held 64 connections to it.
 proc_fds() { # $1 = pid -> "total db procfs sock pipe"
   local total=0 db=0 pr=0 sk=0 pi=0 link target
+  [ -d "/proc/$1/fd" ] && [ -r "/proc/$1/fd" ] || return 1
   for link in "/proc/$1/fd"/*; do
-    [ -e "$link" ] || continue # glob stays literal if the process vanished
+    [ -L "$link" ] || continue # readlink counts open-but-unlinked SQLite descriptors too
     total=$((total + 1))
-    target="$(readlink "$link" 2>/dev/null)" || continue
+    target="$(readlink "$link" 2>/dev/null)" || return 1
     case "$target" in
     *thegn.db*) db=$((db + 1)) ;;
     /proc/*) pr=$((pr + 1)) ;;
@@ -596,10 +732,12 @@ proc_fds() { # $1 = pid -> "total db procfs sock pipe"
 
 proc_threads() { # $1 = pid -> live thread count
   local n=0 d
+  [ -d "/proc/$1/task" ] || return 1
   for d in "/proc/$1/task"/*; do
-    [ -e "$d" ] || continue
+    [ -d "$d" ] || return 1
     n=$((n + 1))
   done
+  [ "$n" -gt 0 ] || return 1
   printf '%d' "$n"
 }
 
@@ -607,7 +745,7 @@ proc_threads() { # $1 = pid -> live thread count
 # against 0.6 MB/s of real disk — i.e. it was re-reading the page cache, which
 # shows up in the syscall count and not in any I/O-bytes metric.
 proc_syscr() { # $1 = pid -> cumulative read syscalls
-  awk '/^syscr:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/$1/io" 2>/dev/null || echo 0
+  awk '/^syscr:/ { if ($2 !~ /^[0-9]+$/) exit 1; print $2; found = 1 } END { if (!found) exit 1 }' "/proc/$1/io" 2>/dev/null
 }
 
 # The pane daemon this run started, or empty.
@@ -632,8 +770,15 @@ find_daemon_pid() {
 }
 
 res_sample() { # $1 = pid -> "children zombies fdtotal fddb fdproc fdsock fdpipe threads syscr"
-  printf '%s %s %s %s' \
-    "$(proc_children "$1")" "$(proc_fds "$1")" "$(proc_threads "$1")" "$(proc_syscr "$1")"
+  local identity_before identity_after children fds threads reads
+  identity_before="$(proc_starttime "$1")" || return 1
+  children="$(proc_children "$1")" || return 1
+  fds="$(proc_fds "$1")" || return 1
+  threads="$(proc_threads "$1")" || return 1
+  reads="$(proc_syscr "$1")" || return 1
+  identity_after="$(proc_starttime "$1")" || return 1
+  [ "$identity_before" = "$identity_after" ] || return 1
+  printf '%s %s %s %s' "$children" "$fds" "$threads" "$reads"
 }
 
 # Peak resident memory over the window, sampled once a second rather than
@@ -664,10 +809,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     if [ "$JSON_ONLY" = 1 ]; then printf '%s\n' '{"input":{"status":"failed"}}'; fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    if [ -n "$DAEMON_LAUNCHER" ]; then
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-    fi
     exit 1
   fi
   if ! EXPECTED_CHARS="$(python3 "$HERE/lib/key-events.py" chars "$KEYS")"; then
@@ -675,10 +816,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     if [ "$JSON_ONLY" = 1 ]; then printf '%s\n' '{"input":{"status":"failed"}}'; fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    if [ -n "$DAEMON_LAUNCHER" ]; then
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-    fi
     exit 1
   fi
   sleep 3
@@ -698,10 +835,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     if [ "$JSON_ONLY" = 1 ]; then printf '%s\n' '{"input":{"status":"failed"}}'; fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    if [ -n "$DAEMON_LAUNCHER" ]; then
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-    fi
     exit 1
   fi
   DISPATCH_LINES=0
@@ -726,10 +859,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    if [ -n "$DAEMON_LAUNCHER" ]; then
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-    fi
     exit 1
   fi
   if [ "$EXPECTED_CHARS" -gt 0 ] && { [ "$CHAR_FORWARDED" -lt "$EXPECTED_CHARS" ] || [ "$CHAR_OTHER" -gt 0 ]; }; then
@@ -739,10 +868,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    if [ -n "$DAEMON_LAUNCHER" ]; then
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
-    fi
     exit 1
   fi
   if [ "$SCENARIO" = soak-daemon ] && [ "$MATCHED_LINES" -lt 1 ]; then
@@ -752,8 +877,6 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     fi
     perf_stop_process_group "$LAUNCHER" "$PIDFILE"
     exec 3>&-
-    "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-    wait "$DAEMON_LAUNCHER" 2>/dev/null || true
     exit 1
   fi
   SESSION_COUNT=null
@@ -775,9 +898,79 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
       fi
       perf_stop_process_group "$LAUNCHER" "$PIDFILE"
       exec 3>&-
-      "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-      wait "$DAEMON_LAUNCHER" 2>/dev/null || true
       exit 1
+    fi
+    # Acquire the selected fixture row first, then subscribe only to its stable
+    # native Git topic. The path alias also subscribes PR and CI topics, whose
+    # scheduled refreshes can start Git during the measured idle window.
+    VIEW_SUBSCRIBER_OUTPUT="$PERF_TMP/native-views.ndjson"
+    VIEW_SUBSCRIBER_LOG="$PERF_TMP/native-views.stderr"
+    PANEL_WORKTREE="$PERF_TMP/worktrees/wt-1"
+    [ "$WORKTREES" -gt 0 ] || PANEL_WORKTREE="$REPO"
+    if [ "$SAMPLER" = proc ]; then
+      set +m
+      setsid "$BIN_ABS" views tail --topic sidebar --json \
+        >"$VIEW_SUBSCRIBER_OUTPUT" 2>"$VIEW_SUBSCRIBER_LOG" &
+      VIEW_SUBSCRIBER_PID=$!
+      set -m
+      perf_track_process_group "$VIEW_SUBSCRIBER_PID"
+      PANEL_ID=""
+      for _ in $(seq 1 200); do
+        if ! proc_running "$VIEW_SUBSCRIBER_PID"; then break; fi
+        PANEL_ID="$(python3 "$HERE/lib/native-view-proof.py" select "$VIEW_SUBSCRIBER_OUTPUT" "$PANEL_WORKTREE" 2>/dev/null || true)"
+        [ -n "$PANEL_ID" ] && break
+        sleep 0.1
+      done
+      perf_stop_process_group "$VIEW_SUBSCRIBER_PID"
+      wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+      if [ -z "$PANEL_ID" ]; then
+        echo 'FAIL: native view subscriber did not receive a fresh selected sidebar row' >&2
+        NATIVE_VIEWS_FAIL=1
+      else
+        : >"$VIEW_SUBSCRIBER_OUTPUT"
+        set +m
+        setsid "$BIN_ABS" views tail --topic sidebar --topic "panel:$PANEL_ID:git" --json \
+          >"$VIEW_SUBSCRIBER_OUTPUT" 2>>"$VIEW_SUBSCRIBER_LOG" &
+        VIEW_SUBSCRIBER_PID=$!
+        set -m
+        perf_track_process_group "$VIEW_SUBSCRIBER_PID"
+        VIEWS_READY=0
+        for _ in $(seq 1 200); do
+          if ! proc_running "$VIEW_SUBSCRIBER_PID"; then break; fi
+          if python3 "$HERE/lib/native-view-proof.py" ready "$VIEW_SUBSCRIBER_OUTPUT" "$PANEL_WORKTREE" "$PANEL_ID"; then
+            VIEWS_READY=1
+            if [ "${TG_PERF_FORCE_VIEW_WARMUP_FAILURE:-0}" = 1 ]; then
+              echo 'FAIL: forced native view warm-up failure fixture after combined subscription evidence' >&2
+              VIEWS_READY=0
+              break
+            fi
+            break
+          fi
+          sleep 0.1
+        done
+        if [ "$VIEWS_READY" != 1 ] || ! proc_running "$VIEW_SUBSCRIBER_PID"; then
+          echo 'FAIL: native view subscriber did not receive fresh sidebar and selected Git-panel snapshots' >&2
+          NATIVE_VIEWS_FAIL=1
+        else
+          NATIVE_VIEWS_JSON="{\"status\":\"ok\",\"topics\":[\"sidebar\",\"panel:$PANEL_ID:git\"],\"fresh\":true}"
+        fi
+      fi
+      if [ "$NATIVE_VIEWS_FAIL" != 0 ]; then
+        if [ "${TG_PERF_KEEP_TRACE:-}" = 1 ]; then
+          KEEP_DIR="${TG_PERF_KEEP_DIR:-${TMPDIR:-/tmp}/thegn-perf-trace}"
+          mkdir -p "$KEEP_DIR"
+          cp "$VIEW_SUBSCRIBER_OUTPUT" "$KEEP_DIR/native-views.ndjson" 2>/dev/null || true
+          cp "$VIEW_SUBSCRIBER_LOG" "$KEEP_DIR/native-views.stderr" 2>/dev/null || true
+        fi
+        perf_stop_process_group "$VIEW_SUBSCRIBER_PID"
+        wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+        perf_stop_process_group "$LAUNCHER" "$PIDFILE"
+        exec 3>&-
+        stop_isolated_daemon || true
+        exit 1
+      fi
+    else
+      NATIVE_VIEWS_JSON='{"status":"unsupported","reason":"procfs subscriber soak is Linux-only"}'
     fi
   fi
   INPUT_JSON="{\"status\":\"ok\",\"keys_bytes\":$KEYS_BYTES,\"dispatch_lines\":$DISPATCH_LINES,\"matched\":$MATCHED_LINES,\"sessions\":$SESSION_COUNT,\"expected_events\":$EXPECTED_EVENTS,\"forwarded_chars\":$CHAR_FORWARDED}"
@@ -795,6 +988,7 @@ RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
 
 if [ "$SAMPLER" = proc ]; then
+  RESOURCE_SAMPLE_FAIL=0
   # Settle, then capture the process + per-thread baseline at the SAME instant
   # (window start), sleep the window, and diff.
   sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
@@ -825,33 +1019,83 @@ if [ "$SAMPLER" = proc ]; then
     awk "BEGIN{exit !(($Q1-$Q0)/$CLK_TCK <= $QUIESCENT_CORES)}" && break
   done
 
-  J0="$(proc_jiffies "$PID")"
+  # Discard warm-up/workload profiler lines. Shutdown's existing pulse flushes
+  # the final rollup, so this log covers only the measured idle window.
+  if [ "$SCENARIO" = soak-daemon ]; then : >"$LOG_FILE"; fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then SPAWN_START_EPOCH="$(date +%s.%N)"; fi
+  CPU_START_EPOCH="$(date +%s.%N)"
+  J0="$(proc_jiffies "$PID")" || {
+    echo 'FAIL: initial /proc CPU counter is unavailable' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    J0=0
+  }
   # Resources at window start — AFTER the settle, so hydration and the lazy opens
   # it triggers are already accounted and any growth from here is accumulation.
-  read -r C0 Z0 FD0 FDDB0 FDPR0 FDSK0 FDPI0 TH0 SR0 <<<"$(res_sample "$PID")"
+  SAMPLE0="$(res_sample "$PID")" || {
+    echo 'FAIL: initial /proc resource sample is incomplete' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    SAMPLE0='0 0 0 0 0 0 0 0 0'
+  }
+  read -r C0 Z0 FD0 FDDB0 FDPR0 FDSK0 FDPI0 TH0 SR0 <<<"$SAMPLE0"
+  READ_START_EPOCH="$(date +%s.%N)"
+  SR0="$(proc_syscr "$PID")" || {
+    echo 'FAIL: initial /proc read counter is unavailable' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    SR0=0
+  }
   # Resident memory at the same window start. Sampled through the lib helper
   # (procfs VmRSS; `ps -o rss=` on a platform without procfs).
   RSS0="$(proc_rss_kb "$PID")"
   # The daemon, when this scenario started one. Sampled on the SAME axes: it is
   # the longest-lived process thegn runs, so it is the one where a per-event
   # leak compounds — and the one every other scenario is blind to.
-  if [ -n "${DAEMON_PIDFILE:-}" ]; then
-    DPID="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+  if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_PIDFILE:-}" ]; then
+    DPID="$DPID_AT_LAUNCH"
   else
-    DPID="$(find_daemon_pid || true)"
+    DPID=""
   fi
+  DAEMON_SAMPLE_FAIL=0
   # Never sample the wrong process. A tracer wrapper (or anything that is not the
   # thegn binary) here would make every daemon ceiling vacuous.
-  if [ -n "$DPID" ]; then
+  if [ -n "$DPID" ] && [ "$DAEMON_SAMPLE_FAIL" = 0 ]; then
     DCOMM="$(cat "/proc/$DPID/comm" 2>/dev/null || true)"
-    if [ "$DCOMM" = strace ] || [ "$DCOMM" != "$(basename "$BIN_ABS" | cut -c1-15)" ]; then
+    DPID_NOW="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+    DSTART_ID_NOW="$(proc_starttime "$DPID" 2>/dev/null || true)"
+    if ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_NOW" "$DSTART_ID_NOW" \
+        || [ "$DCOMM" = strace ] || [ "$DCOMM" != "$(basename "$BIN_ABS" | cut -c1-15)" ]; then
       echo "FAIL: soak-daemon would sample pid $DPID comm='$DCOMM', not the thegn daemon" >&2
       DAEMON_WRONG_PID=1
+      DAEMON_SAMPLE_FAIL=1
     fi
   fi
-  if [ -n "$DPID" ]; then
-    read -r DC0 DZ0 DFD0 _ _ _ _ DTH0 _ <<<"$(res_sample "$DPID")"
-    DRSS0="$(proc_rss_kb "$DPID")"
+  if [ -n "$DPID" ] && [ "$DAEMON_SAMPLE_FAIL" = 0 ]; then
+    DSTART0="$DAEMON_STARTTIME"
+    DSTART_SAMPLE="$(res_sample "$DPID")" || DSTART_SAMPLE=""
+    DPID_AFTER_SAMPLE="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+    DSTART_AFTER_SAMPLE="$(proc_starttime "$DPID" 2>/dev/null || true)"
+    if [ -z "$DSTART0" ] || [ -z "$DSTART_SAMPLE" ] || ! proc_running "$DPID" \
+        || ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_AFTER_SAMPLE" "$DSTART_AFTER_SAMPLE"; then
+      echo 'FAIL: daemon start resource sample could not be attributed to a live daemon' >&2
+      DAEMON_SAMPLE_FAIL=1
+    else
+      read -r DC0 DZ0 DFD0 DFDDB0 _ _ _ DTH0 _ <<<"$DSTART_SAMPLE"
+      DRSS0="$(proc_rss_kb "$DPID")"
+      D_TREE0="$(python3 "$HERE/lib/proc-tree-fds.py" "$DPID" "$DAEMON_STARTTIME")" || D_TREE0=""
+      if [ -z "$D_TREE0" ]; then
+        echo 'FAIL: daemon descendant descriptor sample was incomplete' >&2
+        DAEMON_SAMPLE_FAIL=1
+      fi
+      DAEMON_CPU_START_EPOCH="$(date +%s.%N)"
+      DJ0="$(proc_jiffies "$DPID")" || DJ0=""
+      DAEMON_CPU_END_EPOCH="$(date +%s.%N)"
+      DAEMON_READ_START_EPOCH="$(date +%s.%N)"
+      DSR0="$(proc_syscr "$DPID")" || DSR0=""
+      DAEMON_READ_END_EPOCH="$(date +%s.%N)"
+      if [[ ! "$DJ0" =~ ^[0-9]+$ || ! "$DSR0" =~ ^[0-9]+$ ]]; then
+        echo 'FAIL: daemon CPU or read counter is not numeric at window start' >&2
+        DAEMON_SAMPLE_FAIL=1
+      fi
+    fi
   fi
   # Per-thread CPU **and** per-thread reads. Both, because they answer different
   # questions and the second one is what settled this investigation: the
@@ -861,7 +1105,8 @@ if [ "$SAMPLER" = proc ]; then
   # total cost needs the process one, because the process counter RETAINS the
   # reads of threads that have since exited (which is also why the two never
   # reconcile, and why neither alone is enough).
-  declare -A T0 TN TR0
+  declare -A T0 TN TR0 T1 TR1
+  THREAD_START_EPOCH="$(date +%s.%N)"
   for tid_dir in "/proc/$PID/task"/*; do
     [ -e "$tid_dir" ] || continue # glob stays literal if the process vanished
     tid="${tid_dir##*/}"
@@ -879,7 +1124,6 @@ if [ "$SAMPLER" = proc ]; then
       echo 'FAIL: spawn-rate daemon strace exited before the idle window' >&2
       SPAWN_FAIL=1
     fi
-    SPAWN_START_EPOCH="$(date +%s.%N)"
   fi
   # One in-window RSS sampler per process, in the background so the CPU window
   # stays exactly WINDOW_S long. Each writes its high-water to a file the end of
@@ -899,30 +1143,72 @@ if [ "$SAMPLER" = proc ]; then
     echo 'FAIL: thegn exited before the sample window ended — the numbers below are not a measurement' >&2
     SPAWN_FAIL=1
   fi
-  if [ "$SPAWN_ENABLED" = 1 ]; then
-    SPAWN_END_EPOCH="$(date +%s.%N)"
-    if ! proc_running "$PID"; then
-      echo 'FAIL: thegn exited before the spawn-rate idle window ended' >&2
-      SPAWN_FAIL=1
-    fi
-    if [ -z "${TRACE_UI_PID:-}" ] || ! proc_running "$TRACE_UI_PID"; then
-      echo 'FAIL: spawn-rate UI strace exited before the idle window ended' >&2
-      SPAWN_FAIL=1
-    fi
-    if [ "$SCENARIO" = soak-daemon ] && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
-      echo 'FAIL: spawn-rate daemon strace exited before the idle window ended' >&2
-      SPAWN_FAIL=1
-    fi
+  if ! proc_running "$PID"; then
+    echo 'FAIL: thegn exited before final resource sampling' >&2
+    SPAWN_FAIL=1
   fi
-  J1="$(proc_jiffies "$PID")"
-  read -r C1 Z1 FD1 FDDB1 FDPR1 FDSK1 FDPI1 TH1 SR1 <<<"$(res_sample "$PID")"
+  J1="$(proc_jiffies "$PID")" || {
+    echo 'FAIL: final /proc CPU counter is unavailable' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    J1="$J0"
+  }
+  CPU_END_EPOCH="$(date +%s.%N)"
+  SAMPLE1="$(res_sample "$PID")" || {
+    echo 'FAIL: final /proc resource sample is incomplete' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    SAMPLE1='0 0 0 0 0 0 0 0 0'
+  }
+  read -r C1 Z1 FD1 FDDB1 FDPR1 FDSK1 FDPI1 TH1 _SR1 <<<"$SAMPLE1"
+  SR1="$(proc_syscr "$PID")" || {
+    echo 'FAIL: final /proc read counter is unavailable' >&2
+    RESOURCE_SAMPLE_FAIL=1
+    SR1="$SR0"
+  }
+  READ_END_EPOCH="$(date +%s.%N)"
   RSS1="$(proc_rss_kb "$PID")"
-  if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
-    read -r DC1 DZ1 DFD1 _ _ _ _ DTH1 _ <<<"$(res_sample "$DPID")"
-    DRSS1="$(proc_rss_kb "$DPID")"
+  READ_WINDOW_S="$(awk -v start="$READ_START_EPOCH" -v end="$READ_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+  if [ -n "${DPID:-}" ]; then
+    DPID_END="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+    DSTART_END_BEFORE="$(proc_starttime "$DPID" 2>/dev/null || true)"
+    if ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_END" "$DSTART_END_BEFORE"; then
+      echo 'FAIL: daemon end resource sample is missing or belongs to a reused pid' >&2
+      DAEMON_SAMPLE_FAIL=1
+    else
+      DEND_SAMPLE="$(res_sample "$DPID")" || DEND_SAMPLE=""
+      DSTART1="$(proc_starttime "$DPID" 2>/dev/null || true)"
+      DSR1="$(proc_syscr "$DPID")" || DSR1=""
+      DAEMON_READ_END_EPOCH="$(date +%s.%N)"
+      if [ -z "$DEND_SAMPLE" ] || [ -z "$DSTART1" ] || [ "${DSTART0:-}" != "$DSTART1" ] \
+          || ! daemon_identity_matches "$DPID_AT_LAUNCH" "$DAEMON_STARTTIME" "$DPID_END" "$DSTART1" \
+          || [ -z "$DSR1" ] || [ -z "${DJ0:-}" ] || [ -z "${DSR0:-}" ]; then
+        echo 'FAIL: daemon end resource sample is missing or belongs to a reused pid' >&2
+        DAEMON_SAMPLE_FAIL=1
+      else
+        read -r DC1 DZ1 DFD1 DFDDB1 _ _ _ DTH1 _ <<<"$DEND_SAMPLE"
+        DRSS1="$(proc_rss_kb "$DPID")"
+        D_TREE1="$(python3 "$HERE/lib/proc-tree-fds.py" "$DPID" "$DAEMON_STARTTIME")" || D_TREE1=""
+        if [ -z "$D_TREE1" ]; then
+          echo 'FAIL: daemon descendant descriptor sample was incomplete' >&2
+          DAEMON_SAMPLE_FAIL=1
+        fi
+      fi
+      if [ "$DAEMON_SAMPLE_FAIL" = 0 ]; then
+        DJ1="$(proc_jiffies "$DPID")" || DJ1=""
+        DAEMON_CPU_END_EPOCH="$(date +%s.%N)"
+        if ! proc_running "$DPID"; then
+          echo 'FAIL: the daemon exited before the sample window ended' >&2
+          SPAWN_FAIL=1
+        fi
+        if [[ ! "$DJ1" =~ ^[0-9]+$ ]]; then
+          echo 'FAIL: daemon CPU counter is not numeric at window end' >&2
+          DAEMON_SAMPLE_FAIL=1
+        else
+          DCORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($DJ1-$DJ0)/($CLK_TCK*$WINDOW_S)}")"
+          DSYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($DSR1-$DSR0)/$WINDOW_S}")"
+        fi
+      fi
+    fi
   fi
-  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($J1-$J0)/($CLK_TCK*$WINDOW_S)}")"
-  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$WINDOW_S}")"
   # High-water, not end-of-window: a child reaped just before the second sample
   # still happened, and the peak is what sizes the process table.
   CHILD_PEAK=$((C1 > C0 ? C1 : C0))
@@ -932,14 +1218,6 @@ if [ "$SAMPLER" = proc ]; then
   CHILD_GROWTH=$((C1 - C0))
   FD_GROWTH=$((FD1 - FD0))
   THREAD_GROWTH=$((TH1 - TH0))
-  RES_JSON="{\"children\":{\"start\":$C0,\"end\":$C1,\"peak\":$CHILD_PEAK},\
-\"zombies\":{\"start\":$Z0,\"end\":$Z1,\"peak\":$ZOMBIE_PEAK},\
-\"fds\":{\"start\":$FD0,\"end\":$FD1,\"peak\":$FD_PEAK,\
-\"db\":{\"start\":$FDDB0,\"end\":$FDDB1},\"procfs\":{\"start\":$FDPR0,\"end\":$FDPR1},\
-\"sock\":{\"start\":$FDSK0,\"end\":$FDSK1},\"pipe\":{\"start\":$FDPI0,\"end\":$FDPI1}},\
-\"threads\":{\"start\":$TH0,\"end\":$TH1,\"peak\":$THREAD_PEAK},\
-\"syscr_per_s\":$SYSCR_RATE}"
-
   # Per-thread deltas. Capture a sorted "comm cores" table for display and a JSON
   # array for the result. Read t1 BEFORE thegn exits (we're still inside the window
   # tail). Done set -e-safe — a vanished tid just contributes nothing.
@@ -951,18 +1229,83 @@ if [ "$SAMPLER" = proc ]; then
     [ -n "$t1" ] || t1="${T0[$tid]}"
     r1="$(awk '/^syscr:/ { print $2 }' "/proc/$PID/task/$tid/io" 2>/dev/null || true)"
     [ -n "$r1" ] || r1="${TR0[$tid]}"
-    dr=$((r1 - ${TR0[$tid]}))
-    rps="$(awk "BEGIN{printf \"%.1f\", $dr/$WINDOW_S}")"
-    # A thread whose tid equals the pid is the process's FIRST thread — the
-    # render/input loop. Called out by name because "no blocking I/O on the
-    # loop" is a hard invariant, and this is the one number that checks it.
-    if [ "$tid" = "$PID" ]; then
-      LOOP_READS_PER_S="$rps"
+    T1[$tid]="$t1"
+    TR1[$tid]="$r1"
+  done
+  THREAD_END_EPOCH="$(date +%s.%N)"
+  THREAD_WINDOW_S="$(awk -v start="$THREAD_START_EPOCH" -v end="$THREAD_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+  if [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = subscriber ] \
+      && [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+    kill -TERM "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+    wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = daemon-strace ] \
+      && [ -n "${DAEMON_LAUNCHER:-}" ]; then
+    kill -TERM "$DAEMON_LAUNCHER" 2>/dev/null || true
+  elif [ "${TG_PERF_STOP_OBSERVER_DURING_FINAL_SAMPLE:-}" = ui-strace ] \
+      && [ -n "${TRACE_UI_PID:-}" ]; then
+    kill -TERM "$TRACE_UI_PID" 2>/dev/null || true
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    SPAWN_END_EPOCH="$(date +%s.%N)"
+    MEASURED_WINDOW_S="$(awk -v start="$SPAWN_START_EPOCH" -v end="$SPAWN_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+    if ! awk "BEGIN{exit !($MEASURED_WINDOW_S > 0)}"; then
+      echo 'FAIL: measured resource window has invalid timestamps' >&2
+      SPAWN_FAIL=1
+      MEASURED_WINDOW_S="$WINDOW_S"
     fi
+    if [ -z "${TRACE_UI_PID:-}" ] || ! proc_running "$TRACE_UI_PID"; then
+      echo 'FAIL: spawn-rate UI strace was not live at the final sample edge' >&2
+      SPAWN_FAIL=1
+    fi
+    if [ "$SCENARIO" = soak-daemon ]; then
+      DAEMON_TRACER_PGID="$(ps -o pgid= -p "${DAEMON_LAUNCHER:-0}" 2>/dev/null | tr -d ' ' || true)"
+      if ! proc_running "${DAEMON_LAUNCHER:-0}" || [ "$DAEMON_TRACER_PGID" != "${DAEMON_LAUNCHER:-}" ]; then
+        echo 'FAIL: spawn-rate daemon strace was not live at the final sample edge' >&2
+        SPAWN_FAIL=1
+      fi
+    fi
+  else
+    MEASURED_WINDOW_S="$WINDOW_S"
+  fi
+  WAKE_PROOF_JSON="null"
+  WAKE_PROOF_FAIL=0
+  if [ "$SCENARIO" = soak-daemon ]; then
+    if WAKE_PROOF_JSON="$(python3 "$HERE/lib/perf-wake-proof.py" "$LOG_FILE" "$WAKE_LIMIT" "$FRAME_BUDGET_US" 2>"$PERF_TMP/perf-wake-proof.err")"; then
+      :
+    else
+      echo "FAIL: idle wake proof unavailable or over ceiling: $(cat "$PERF_TMP/perf-wake-proof.err")" >&2
+      WAKE_PROOF_FAIL=1
+      WAKE_PROOF_JSON='{"status":"failed"}'
+    fi
+  fi
+  if [ -n "${VIEW_SUBSCRIBER_PID:-}" ] && ! proc_running "$VIEW_SUBSCRIBER_PID"; then
+    echo 'FAIL: native view subscriber was not live at the final sample edge' >&2
+    NATIVE_VIEWS_FAIL=1
+  elif [ -n "${VIEW_SUBSCRIBER_PID:-}" ] && ! python3 "$HERE/lib/native-view-proof.py" window "$VIEW_SUBSCRIBER_OUTPUT" "$PANEL_WORKTREE" "$PANEL_ID"; then
+    echo 'FAIL: native sidebar or panel stream was incomplete, lost, stale, or unusable at the final sample edge' >&2
+    NATIVE_VIEWS_FAIL=1
+  fi
+  CPU_WINDOW_S="$(awk -v start="$CPU_START_EPOCH" -v end="$CPU_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$READ_WINDOW_S}")"
+  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($J1-$J0)/($CLK_TCK*$CPU_WINDOW_S)}")"
+  if [ -n "${DPID:-}" ] && [ -n "${DSR0:-}" ] && [ -n "${DSR1:-}" ] && [ -n "${DJ0:-}" ] && [ -n "${DJ1:-}" ]; then
+    DCPU_WINDOW_S="$(awk -v start="$DAEMON_CPU_START_EPOCH" -v end="$DAEMON_CPU_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+    DREAD_WINDOW_S="$(awk -v start="$DAEMON_READ_START_EPOCH" -v end="$DAEMON_READ_END_EPOCH" 'BEGIN { printf "%.6f", end - start }')"
+    DCORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($DJ1-$DJ0)/($CLK_TCK*$DCPU_WINDOW_S)}")"
+    DSYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($DSR1-$DSR0)/$DREAD_WINDOW_S}")"
+  fi
+  THREAD_JSON=""
+  THREAD_TABLE=""
+  READ_TABLE=""
+  LOOP_READS_PER_S=0
+  for tid in "${!T0[@]}"; do
+    dr=$(( ${TR1[$tid]} - ${TR0[$tid]} ))
+    rps="$(awk "BEGIN{printf \"%.1f\", $dr/$THREAD_WINDOW_S}")"
+    if [ "$tid" = "$PID" ]; then LOOP_READS_PER_S="$rps"; fi
     [ "$dr" -gt 0 ] && READ_TABLE="$READ_TABLE$rps ${TN[$tid]} (tid $tid)"$'\n'
-    dj=$((t1 - ${T0[$tid]}))
+    dj=$(( ${T1[$tid]} - ${T0[$tid]} ))
     [ "$dj" -gt 0 ] || continue
-    c="$(awk "BEGIN{printf \"%.4f\", $dj/($CLK_TCK*$WINDOW_S)}")"
+    c="$(awk "BEGIN{printf \"%.4f\", $dj/($CLK_TCK*$THREAD_WINDOW_S)}")"
     THREAD_JSON="$THREAD_JSON{\"tid\":$tid,\"comm\":\"${TN[$tid]}\",\"cores\":$c,\"reads_per_s\":$rps},"
     THREAD_TABLE="$THREAD_TABLE$c ${TN[$tid]} (tid $tid)"$'\n'
   done
@@ -1000,6 +1343,36 @@ if [ "$SAMPLER" = proc ]; then
   fi
   RSS_HOST_JSON="${RSS_PEAK:-null}"
   RSS_DAEMON_JSON="${DRSS_PEAK:-null}"
+  DAEMON_RES_JSON="null"
+  if [ -n "${DPID:-}" ] && [ -n "${DC1:-}" ] && [ "$DAEMON_SAMPLE_FAIL" != 1 ]; then
+    DAEMON_RES_JSON="$(python3 - "$D_TREE0" "$D_TREE1" "$DFDDB0" "$DFDDB1" "$DCORES_TOTAL" "$DSYSCR_RATE" "$DTH0" "$DTH1" <<'PY'
+import json
+import sys
+start, end = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+print(json.dumps({
+    "db_fds": {"start": int(sys.argv[3]), "end": int(sys.argv[4])},
+    "descriptors": {
+        "daemon": {"start": start["daemon_fds"], "end": end["daemon_fds"]},
+        "descendants": {"processes_start": start["descendant_processes"],
+                         "processes_end": end["descendant_processes"],
+                         "fds_start": start["descendant_fds"],
+                         "fds_end": end["descendant_fds"],
+                         "per_process_start": start["descendants"],
+                         "per_process_end": end["descendants"]},
+    },
+    "cores_total": float(sys.argv[5]), "syscr_per_s": float(sys.argv[6]),
+    "threads": {"start": int(sys.argv[7]), "end": int(sys.argv[8])},
+}, separators=(",", ":")))
+PY
+)"
+  fi
+  RES_JSON="{\"children\":{\"start\":$C0,\"end\":$C1,\"peak\":$CHILD_PEAK},\
+\"zombies\":{\"start\":$Z0,\"end\":$Z1,\"peak\":$ZOMBIE_PEAK},\
+\"fds\":{\"start\":$FD0,\"end\":$FD1,\"peak\":$FD_PEAK,\
+\"db\":{\"start\":$FDDB0,\"end\":$FDDB1},\"procfs\":{\"start\":$FDPR0,\"end\":$FDPR1},\
+\"sock\":{\"start\":$FDSK0,\"end\":$FDSK1},\"pipe\":{\"start\":$FDPI0,\"end\":$FDPI1}},\
+\"threads\":{\"start\":$TH0,\"end\":$TH1,\"peak\":$THREAD_PEAK},\
+\"syscr_per_s\":$SYSCR_RATE,\"daemon\":$DAEMON_RES_JSON}"
 else
   # darwin: `top -l 2 -s <window>` prints two samples; the SECOND is CPU%
   # averaged over the interval between them, which is the windowed measurement
@@ -1023,8 +1396,13 @@ else
   CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
 fi
 
-# Every measurement is taken. Stop thegn now instead of waiting out the bench
+# Every measurement is taken. Stop the subscriber before the UI it observes, then
+# stop thegn now instead of waiting out the bench
 # window's (deliberately generous) tail, then reap the launcher.
+if [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+  perf_stop_process_group "$VIEW_SUBSCRIBER_PID"
+  wait "$VIEW_SUBSCRIBER_PID" 2>/dev/null || true
+fi
 if [ "$WORKLOAD" = 1 ]; then
   exec 3>&-
 fi
@@ -1033,8 +1411,19 @@ perf_stop_process_group "$LAUNCHER" "$PIDFILE"
 # leaked one would not corrupt anything — but it WOULD sit on a socket under a
 # temp dir the EXIT trap is about to delete, and outlive every future run.
 if [ -n "${DAEMON_LAUNCHER:-}" ]; then
-  "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
-  wait "$DAEMON_LAUNCHER" 2>/dev/null || true
+  if [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+    if [ "${TG_PERF_KEEP_TRACE:-}" = 1 ]; then
+      KEEP_DIR="${TG_PERF_KEEP_DIR:-${TMPDIR:-/tmp}/thegn-perf-trace}"
+      mkdir -p "$KEEP_DIR"
+      cp "$VIEW_SUBSCRIBER_OUTPUT" "$KEEP_DIR/native-views.ndjson" 2>/dev/null || true
+      cp "$VIEW_SUBSCRIBER_LOG" "$KEEP_DIR/native-views.stderr" 2>/dev/null || true
+    fi
+    if proc_running "$VIEW_SUBSCRIBER_PID"; then
+      echo 'FAIL: native view subscriber survived teardown' >&2
+      NATIVE_VIEWS_FAIL=1
+    fi
+  fi
+  stop_isolated_daemon || true
 fi
 
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
@@ -1059,6 +1448,14 @@ if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   if SPAWN_RESULT="$(python3 "$HERE/lib/spawn-trace.py" --pane-shell "$PERF_PANE_SHELL" "$SPAWN_START_EPOCH" "$SPAWN_END_EPOCH" "${TRACE_FILES[@]}" 2>"$PERF_TMP/spawn-trace.err")"; then
     SPAWN_JSON="${SPAWN_RESULT%\}} ,\"roots\":${#TRACE_FILES[@]}}"
     SPAWN_COUNT="$(printf '%s' "$SPAWN_RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
+    if [ "$SCENARIO" = soak-daemon ]; then
+      DAEMON_GIT_EXEC_COUNT="$(python3 "$HERE/lib/spawn-trace.py" --git-execs-only --pane-shell "$PERF_PANE_SHELL" "$SPAWN_START_EPOCH" "$SPAWN_END_EPOCH" "$TRACE_DAEMON_FILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["git_execs"])')"
+      SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["daemon_git_execs"]=int(sys.argv[1]); print(json.dumps(d,separators=(",",":")))' "$DAEMON_GIT_EXEC_COUNT")"
+    else
+      DAEMON_GIT_EXEC_COUNT=null
+    fi
+    SPAWN_GIT_EXEC_COUNT="$(printf '%s' "$SPAWN_RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["git_execs"])')"
+    SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["git_execs"]=int(sys.argv[1]); print(json.dumps(d,separators=(",",":")))' "$SPAWN_GIT_EXEC_COUNT")"
     if [ "$BUILD" != debug ] && [ "$SPAWN_COUNT" -gt "$SPAWN_RATE_CEILING" ]; then
       echo "FAIL: spawn_rate=$SPAWN_COUNT exceeds fixed ceiling=$SPAWN_RATE_CEILING" >&2
       SPAWN_FAIL=1
@@ -1082,7 +1479,11 @@ fi
 
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
-RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+NATIVE_VIEWS_JSON="${NATIVE_VIEWS_JSON:-null}"
+if [ "$NATIVE_VIEWS_FAIL" != 0 ]; then
+  NATIVE_VIEWS_JSON='{"status":"failed","topics":["sidebar","selected-panel:git"],"fresh":false}'
+fi
+RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"native_views\":$NATIVE_VIEWS_JSON,\"idle_wakes\":${WAKE_PROOF_JSON:-null},\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
 
 BASELINE="$BASELINE_DIR/$HOST_TAG.$SCENARIO.json"
 if [ "$RECORD" = 1 ]; then
@@ -1118,9 +1519,15 @@ else
     echo "  ceilings: db fd=$DB_FD_CEILING  thread peak=$THREAD_PEAK_CEILING  rss=${RSS_CEILING:-unset}  lfs fixture=$LFS_FIXTURE"
     echo "  read syscalls=${SYSCR_RATE}/s"
     if [ -n "${DPID:-}" ]; then
-      echo "  daemon pid=$DPID comm=${DCOMM:-?}: children=${DC0:-?} -> ${DC1:-?}   zombies=${DZ0:-?} -> ${DZ1:-?}   fds=${DFD0:-?} -> ${DFD1:-?}   threads=${DTH0:-?} -> ${DTH1:-?}"
+      echo "  daemon pid=$DPID comm=${DCOMM:-?}: cpu=${DCORES_TOTAL:-?} cores  reads=${DSYSCR_RATE:-?}/s  children=${DC0:-?} -> ${DC1:-?}   zombies=${DZ0:-?} -> ${DZ1:-?}   daemon fds=${DFD0:-?} -> ${DFD1:-?} (db=${DFDDB0:-?} -> ${DFDDB1:-?})   descendants fds=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["descendant_fds"], "->", json.loads(sys.argv[2])["descendant_fds"])' "$D_TREE0" "$D_TREE1" 2>/dev/null || echo unavailable)   threads=${DTH0:-?} -> ${DTH1:-?}"
     elif [ "$SCENARIO" = soak-daemon ]; then
       echo "  daemon: NOT FOUND (see the check below)"
+    fi
+    if [ -n "${VIEW_SUBSCRIBER_PID:-}" ]; then
+      echo "  native views: subscribed sidebar + panel snapshots; stream was held through the ${WINDOW_MS}ms window"
+    fi
+    if [ "${WAKE_PROOF_JSON:-null}" != null ]; then
+      echo "  idle wake proof: $(printf '%s' "$WAKE_PROOF_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("max %.2f/s across %d idle rollup(s), ceiling %.0f/s" % (d["max_idle_wakes_per_s"], d["idle_rollups"], d["ceiling_per_s"]))')"
     fi
   else
     echo "resources: not measured on $(uname -s)"
@@ -1130,11 +1537,21 @@ else
       echo 'spawn rate: unsupported on macOS (no Linux strace axis in this lane)'
     elif [ "$SPAWN_JSON" != 'null' ]; then
       echo "spawn rate: status=$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])') method=strace count=${SPAWN_COUNT:-unavailable} ceiling=$SPAWN_RATE_CEILING roots=${#TRACE_FILES[@]}"
+      echo "  aggregate Git executable starts: ${SPAWN_GIT_EXEC_COUNT:-unavailable}"
+      if [ "$SCENARIO" = soak-daemon ]; then
+        echo "  daemon Git executable starts: ${DAEMON_GIT_EXEC_COUNT:-unavailable}"
+      fi
       printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  %s x%d" % (x["command"],x["count"])) for x in d.get("offenders",[])]; [print("  (pane subtree, not counted) %s x%d" % (x["command"],x["count"])) for x in d.get("excluded",[])]'
     fi
   fi
   if [ -f "$BASELINE" ]; then
-    BASE_CORES="$(grep -o '"cores_total":[0-9.]*' "$BASELINE" | cut -d: -f2)"
+    BASE_CORES="$(python3 - "$BASELINE" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as baseline:
+    print(json.load(baseline)["cores_total"])
+PY
+)"
     echo "baseline=$BASE_CORES  delta=$(awk "BEGIN{printf \"%+.4f\", $CORES_TOTAL-$BASE_CORES}")"
   fi
 fi
@@ -1196,8 +1613,20 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
       "daemon children accumulating across a settled window"
     res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
       "daemon descriptors accumulating across a settled window"
+    if [ -n "${D_TREE0:-}" ] && [ -n "${D_TREE1:-}" ]; then
+      TREE_FD_GROWTH="$(python3 - "$D_TREE0" "$D_TREE1" <<'PY'
+import json
+import sys
+print(json.loads(sys.argv[2])["descendant_fds"] - json.loads(sys.argv[1])["descendant_fds"])
+PY
+)"
+      res_check daemon_descendant_fd_growth "$TREE_FD_GROWTH" "$FD_GROWTH_CEILING" \
+        "descriptors accumulating in daemon child processes"
+    fi
     res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$THREAD_GROWTH_CEILING" \
       "daemon threads accumulating across a settled window"
+    res_check daemon_db_fds "$((${DFDDB0:-0} > ${DFDDB1:-0} ? ${DFDDB0:-0} : ${DFDDB1:-0}))" "$DB_FD_CEILING" \
+      "daemon thegn.db descriptors over the absolute ceiling"
   elif [ "$SCENARIO" = soak-daemon ]; then
     # A gate that silently measures nothing is worse than no gate: this scenario
     # exists ONLY to watch the daemon, so not finding one is a failure of the
@@ -1206,7 +1635,13 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     RES_FAIL=1
   fi
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
+  [ "$NATIVE_VIEWS_FAIL" = 0 ] || RES_FAIL=1
+  [ "${WAKE_PROOF_FAIL:-0}" = 0 ] || RES_FAIL=1
+  [ "${RESOURCE_SAMPLE_FAIL:-0}" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1
+  if [ "$SCENARIO" = soak-daemon ]; then
+    [ "${DAEMON_SAMPLE_FAIL:-0}" = 0 ] || RES_FAIL=1
+  fi
   [ "$RES_FAIL" = 0 ] || exit 2
 fi
 

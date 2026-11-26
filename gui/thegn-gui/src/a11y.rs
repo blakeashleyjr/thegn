@@ -132,6 +132,9 @@ pub struct Node {
     /// The painted region this node stands for, if any (a disabled control
     /// keeps its hit though it has no action).
     pub hit: Option<Hit>,
+    /// Current daemon row identity for virtual sidebar controls. The hit map
+    /// is retained until redraw, so its row index may already name another row.
+    pub sidebar_key: Option<crate::model::RowKey>,
 }
 
 impl Node {
@@ -147,6 +150,7 @@ impl Node {
             states: States::default(),
             action: None,
             hit: None,
+            sidebar_key: None,
         }
     }
 }
@@ -501,15 +505,62 @@ impl Tree {
     /// Activate an exposed control through the app's ordinary pointer path.
     /// This preserves confirmation semantics and keeps adapters out of the
     /// application's action dispatch details.
+    pub fn focus(&self, id: NodeId, app: &mut crate::app::App) -> Vec<crate::app::Effect> {
+        match self.nodes.get(&id) {
+            Some(node) if node.role == Role::TreeItem && node.sidebar_key.is_some() => {
+                app.focus_sidebar_key(node.sidebar_key.as_ref().unwrap())
+            }
+            Some(node) => match node.action {
+                Some(Action::Focus(Hit::SidebarRow(index)))
+                | Some(Action::Activate(Hit::SidebarRow(index))) => app.focus_sidebar_row(index),
+                Some(Action::Focus(Hit::Pane(_))) => app.update(crate::app::UiEvent::Action(
+                    crate::actions::UiAction::FocusCenter,
+                )),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
     pub fn activate(&self, id: NodeId, app: &mut crate::app::App) -> Vec<crate::app::Effect> {
         let Some(node) = self.nodes.get(&id) else {
             return Vec::new();
         };
+        if matches!(node.hit, Some(Hit::SidebarRow(_) | Hit::SidebarPlus(_))) {
+            if !app.sidebar_a11y_actions_available() {
+                return Vec::new();
+            }
+            let Some(key) = &node.sidebar_key else {
+                // Sidebar controls must carry stable identity. An index from
+                // a retained tree may refer to a different daemon row now.
+                return Vec::new();
+            };
+            return match node.hit {
+                Some(Hit::SidebarPlus(_)) => app.activate_sidebar_plus(key),
+                _ => app.activate_sidebar_key(key),
+            };
+        }
+        if node.role == Role::TreeItem
+            && let Some(key) = &node.sidebar_key
+        {
+            return app.activate_sidebar_key(key);
+        }
+        if node.role == Role::Button
+            && let Some(key) = &node.sidebar_key
+        {
+            return app.activate_sidebar_plus(key);
+        }
         let target = match node.action {
+            Some(Action::Focus(Hit::SidebarRow(index))) => {
+                return app.focus_sidebar_row(index);
+            }
             Some(Action::Focus(Hit::Pane(_))) => {
                 return app.update(crate::app::UiEvent::Action(
                     crate::actions::UiAction::FocusCenter,
                 ));
+            }
+            Some(Action::Activate(Hit::SidebarRow(index))) => {
+                return app.activate_sidebar_row(index);
             }
             Some(Action::Activate(_)) => {
                 let hit_map = app.hit_map();

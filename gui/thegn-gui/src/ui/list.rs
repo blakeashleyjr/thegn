@@ -66,6 +66,11 @@ impl VirtualList {
         self.top(i + 1) - self.top(i)
     }
 
+    /// Cached row heights, in model order.
+    pub fn heights(&self) -> impl Iterator<Item = f32> + '_ {
+        self.offsets.windows(2).map(|pair| pair[1] - pair[0])
+    }
+
     /// The largest scroll offset for a viewport of `viewport_h`.
     pub fn max_scroll(&self, viewport_h: f32) -> f32 {
         (self.content_height() - viewport_h).max(0.0)
@@ -219,6 +224,37 @@ mod tests {
         let w = l.window(1_000_000.0, 900.0, 300.0);
         assert!(w.len() < 80, "{}", w.len());
         assert!(w.contains(&l.row_at(1_000_100.0).unwrap()));
+    }
+
+    #[test]
+    fn a_long_mixed_height_window_keeps_cached_row_geometry() {
+        let heights: Vec<_> = (0..100_000)
+            .map(|i| match i % 3 {
+                0 => 24.0,
+                1 => 31.0,
+                _ => 37.0,
+            })
+            .collect();
+        let mut l = VirtualList::new();
+        l.set_heights(heights.iter().copied());
+
+        let target = 65_432;
+        let target_top: f32 = heights[..target].iter().sum();
+        let w = l.window(target_top + 15.0, 180.0, 60.0);
+        let cached_geometry = l.offsets.as_ptr();
+
+        assert!(w.len() < 20, "window should stay bounded: {w:?}");
+        assert!(w.contains(&target));
+        for step in 0..100 {
+            l.window(target_top + step as f32, 180.0, 60.0);
+            assert_eq!(l.offsets.as_ptr(), cached_geometry, "scroll {step} rebuilt geometry");
+        }
+        for i in w.clone() {
+            let expected_top: f32 = heights[..i].iter().sum();
+            assert_eq!(l.top(i), expected_top, "row {i}");
+            assert_eq!(l.height(i), heights[i], "row {i}");
+        }
+        assert_eq!(l.content_height(), heights.iter().sum::<f32>());
     }
 
     #[test]

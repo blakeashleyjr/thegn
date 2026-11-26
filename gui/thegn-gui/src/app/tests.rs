@@ -1052,6 +1052,25 @@ fn git_refresh_is_debounced_after_output_and_no_deadline_exists_when_idle() {
 }
 
 #[test]
+fn daemon_view_stream_replaces_the_gui_git_poll_after_pane_output() {
+    let mut a = app();
+    a.update(UiEvent::Net(NetEvent::Features(crate::net::DaemonFeatures {
+        views_v1: true,
+        ..Default::default()
+    })));
+    let fx = a.update(UiEvent::Action(UiAction::AttachSession("build-7f3a".into())));
+    let NetCmd::Attach { term, .. } = nets(&fx)[0] else {
+        panic!()
+    };
+    term.feed(b"git commit\n");
+    term.mark_dirty();
+
+    a.update(UiEvent::PaneOutput { now: Instant::now() });
+
+    assert!(a.git_due.is_empty(), "the daemon watcher pushes view updates");
+}
+
+#[test]
 fn wheel_scrolls_an_observer_pane_back_and_input_resets_it() {
     let mut a = app();
     let fx = a.update(UiEvent::Action(UiAction::AttachSession(

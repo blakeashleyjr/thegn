@@ -83,6 +83,11 @@ impl WebTransport {
                     "unix-socket endpoints in a browser (use an http(s) origin)",
                 ));
             }
+            Endpoint::Pipe(_) => {
+                return Err(ClientError::Unsupported(
+                    "Windows named-pipe endpoints in a browser (use an http(s) origin)",
+                ));
+            }
         };
         check_bearer_token(&token)?;
         Ok(Self {

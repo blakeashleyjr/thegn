@@ -29,7 +29,7 @@ window "thegn"
     button "Close tab shell-0002" (actionable)
     button "New tab" (actionable)
   group "Terminal panes"
-    group "Terminal: shell-0002" [focused] (actionable)
+    group "Terminal: shell-0002" [focused] (actionable) -- "Interactive terminal: keyboard input is sent to this program."
       button "Pane interaction mode: interactive, keys go to the program" (actionable)
       button "Fit terminal to pane, shell-0002" [disabled]
       button "Split pane right, shell-0002" (actionable)

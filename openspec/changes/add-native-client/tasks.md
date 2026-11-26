@@ -159,7 +159,9 @@ workspace = true` is already enforced for every member.
       subscriber-gated publisher in the daemon, `views.subscribe`, `views.get`
       and `views.fetch` catalog rows, `thegn views tail`.
 - [ ] 5.7 A test that no publisher, watcher or poller starts with zero view
-      subscribers, and a `just bench-soak` run with one subscriber attached.
+      subscribers, and an ARM `just bench-soak-daemon` proof with one native
+      `views tail` subscriber on sidebar and panel topics; record database
+      descriptors, Git subprocesses and settled activity.
 - [ ] 5.8 GUI: sidebar tree, panel accordion and sections, masthead and
       statusbar from view topics, virtualised rows, accesskit roles.
 - [ ] 5.9 B9: split the remaining zone builders under

@@ -1,0 +1,65 @@
+window "thegn"
+  group "Masthead"
+    button "Open command palette" (actionable)
+    button "Enter TUI mode" (actionable)
+    button "Toggle sidebar" [expanded] (actionable)
+    button "Toggle details panel" [expanded] (actionable)
+  group "Sidebar"
+    tree "Projects, worktrees and sessions"
+      treeitem "Project muse, 2 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 0 live sessions" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session cargo · test-9d0c, Exited" (actionable)
+        treeitem "Worktree feat/agent-session, 1 live session" (actionable)
+          button "New session in worktree feat/agent-session" (actionable)
+          treeitem "Session zsh · shell-0001, Live" (actionable)
+      treeitem "Project thegn, 3 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 1 live session" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session btop · top-a1b2, Live" (actionable)
+        treeitem "Worktree tg/merry-stream, 2 live sessions" [selected] (actionable)
+          button "New session in worktree tg/merry-stream" (actionable)
+          treeitem "Session claude · agent-2c91, Active" (actionable)
+          treeitem "Session cargo · build-7f3a, Live" (actionable)
+        treeitem "Worktree tg/quiet-river, 1 live session" (actionable)
+          button "New session in worktree tg/quiet-river" (actionable)
+          treeitem "Session tail · logs-55e0, Live" (actionable)
+  tablist "Tabs"
+    tab "shell-0002, and 1 more panes" [selected] (actionable)
+    button "Close tab shell-0002, and 1 more panes" (actionable)
+    button "New tab" (actionable)
+  group "Terminal panes"
+    group "Terminal: cargo · build-7f3a" (actionable) -- "Observer terminal: output is readable; keyboard input is not sent to this program."
+      button "Pane interaction mode: observer, keys do not reach the program" (actionable)
+      button "Fit terminal to pane, cargo · build-7f3a" (actionable)
+      button "Split pane right, cargo · build-7f3a" (actionable)
+      button "Split pane down, cargo · build-7f3a" (actionable)
+      button "Close pane, cargo · build-7f3a" (actionable)
+      log "cargo · build-7f3a output" (29 lines)
+        | $ cargo build --release
+        | observer-pane-marker
+      text "Cursor at row 4, column 1"
+    group "Terminal: shell-0002" [focused] (actionable) -- "Interactive terminal: keyboard input is sent to this program."
+      button "Pane interaction mode: interactive, keys go to the program" (actionable)
+      button "Fit terminal to pane, shell-0002" [disabled]
+      button "Split pane right, shell-0002" (actionable)
+      button "Split pane down, shell-0002" (actionable)
+      button "Close pane, shell-0002" (actionable)
+      log "shell-0002 output" [focused] (35 lines)
+        | thegn demo shell — type `help`
+        | merry-stream ❯
+        | interactive-pane-marker
+      text "Cursor at row 4, column 1"
+  group "Details panel"
+    text "Worktree panel"
+    text "WORKTREE"
+    text "tg/merry-stream"
+    text "/home/demo/code/thegn/merry-stream"
+    text "Loading…"
+  group "Status bar"
+    text "shell-0002  42×36"
+    text "INTERACTIVE"
+  group "Resize handles"
+    splitter "Resize pane divider 1" (actionable)
+    splitter "Resize sidebar" (actionable)
+    splitter "Resize details panel" (actionable)

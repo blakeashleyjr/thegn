@@ -170,6 +170,16 @@ pub fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
+/// Build the local endpoint from an explicit socket setting. Windows daemon
+/// endpoints are passed as their stable `\\.\pipe\...` name.
+pub fn local_endpoint(path: &Path) -> thegn_client::Endpoint {
+    const PIPE_PREFIX: &str = r"\\.\pipe\";
+    match path.to_str().filter(|s| s.starts_with(PIPE_PREFIX)) {
+        Some(name) => thegn_client::Endpoint::Pipe(name.to_owned()),
+        None => thegn_client::Endpoint::Unix(path.to_path_buf()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +214,19 @@ mod tests {
         assert!(!parse(&[]).unwrap().tui, "TUI mode is opt-in");
         assert!(parse(&argv("--session")).is_err());
         assert!(parse(&argv("--bogus")).is_err());
+    }
+
+    #[test]
+    fn local_endpoint_preserves_windows_named_pipe_names() {
+        let pipe = Path::new(r"\\.\pipe\thegn-gui-fixture");
+        assert_eq!(
+            local_endpoint(pipe),
+            thegn_client::Endpoint::Pipe(pipe.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            local_endpoint(Path::new("/tmp/thegn.sock")),
+            thegn_client::Endpoint::Unix(PathBuf::from("/tmp/thegn.sock"))
+        );
     }
 
     #[test]

@@ -176,6 +176,17 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Bound (or, with `None`, stop bounding) the regions registered from here
+    /// on. A zone's clip is a screen-space scissor, but a zone that scrolls by
+    /// transform registers its regions in scroll space, where the clip is not
+    /// their frame: such a zone sets `None` so that a row far down its content
+    /// is not intersected with the unscrolled viewport down to nothing. Scroll
+    /// offsets are not build inputs, so bounds that moved with them would break
+    /// memoisation.
+    pub fn set_bounds(&mut self, bounds: Option<Rect>) {
+        self.bounds = bounds;
+    }
+
     /// Draw only what lies wholly inside `viewport` (vertically) from here on;
     /// `None` draws everything again. Regions registered meanwhile are
     /// skipped when outside it.

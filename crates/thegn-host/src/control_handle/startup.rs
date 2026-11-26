@@ -41,23 +41,28 @@ pub(crate) async fn open_for_tui(
 ) -> HandleResult<ControlHandle> {
     let choice =
         select_transport(&tui_inputs(cfg)).map_err(|error| HandleError::Transport(error.into()))?;
-    match choice {
-        TransportChoice::InProcess => {
-            let cfg = cfg.clone();
-            let seed = tokio::task::spawn_blocking(move || crate::daemon::tui_seed::seed(&cfg))
+    // Keep the production TUI entry point on the same constructor used by the
+    // transport-selection tests. Only the selected branch's dependency runs:
+    // disabled mode opens its DB seed off-loop; enabled mode finds/starts the
+    // daemon; an explicit remote choice needs neither.
+    let cfg_for_seed = cfg.clone();
+    let seed = if matches!(&choice, TransportChoice::InProcess) {
+        Some(
+            tokio::task::spawn_blocking(move || crate::daemon::tui_seed::seed(&cfg_for_seed))
                 .await
                 .map_err(|error| HandleError::Transport(error.into()))?
-                .map_err(HandleError::Transport)?;
-            Ok(ControlHandle::in_process(seed, waker))
-        }
-        TransportChoice::LocalDaemon => crate::daemon::client::ensure_daemon(&cfg.daemon)
-            .await
-            .map(|client| ControlHandle::socket(client, waker))
-            .map_err(HandleError::Transport),
-        TransportChoice::Remote(addr) | TransportChoice::Existing(addr) => {
-            Ok(ControlHandle::socket(ControlClient::new(addr), waker))
-        }
-    }
+                .map_err(HandleError::Transport)?,
+        )
+    } else {
+        None
+    };
+    ControlHandle::from_choice(
+        choice,
+        waker,
+        || seed.expect("the in-process choice prepares its seed"),
+        || async { crate::daemon::client::ensure_daemon(&cfg.daemon).await },
+    )
+    .await
 }
 
 /// The selection inputs of the terminal UI. The daemon route is the one rule
