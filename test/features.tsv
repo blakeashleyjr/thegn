@@ -9,6 +9,7 @@ daemon	calendar.v1
 daemon	pipeline.v1
 daemon	shares.v1
 daemon	git-index.v1
+daemon	git-discard.v1
 daemon	ci-control.v1
 daemon	search.v1
 daemon	launch.v1
@@ -19,6 +20,7 @@ gui	sidebar.v1
 gui	ci-control.v1
 gui	review.v1
 gui	git-index.v1
+gui	git-discard.v1
 gui	notifications.v1
 gui	search.v1
 gui	pipeline.v1

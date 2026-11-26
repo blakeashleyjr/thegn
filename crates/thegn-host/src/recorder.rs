@@ -26,7 +26,7 @@ impl Recorder {
     }
 
     fn new_in(dir: &Path, cols: usize, rows: usize) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).context("create recordings directory")?;
 
         // Two starts in the same clock second must never truncate one another.
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
@@ -141,6 +141,8 @@ mod tests {
             Ok(_) => panic!("start must fail"),
             Err(error) => error,
         };
-        assert_eq!(error.to_string(), "create cast file");
+        // The recordings directory is made first, so an occupied path fails
+        // there, before any cast file is created.
+        assert_eq!(error.to_string(), "create recordings directory");
     }
 }

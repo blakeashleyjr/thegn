@@ -6,17 +6,23 @@
 # (a settled state-directory event + a moved `PRAGMA data_version`).
 src/agent_run.rs|tracked direct DB writer
 src/attention_status.rs|tracked direct DB writer
+src/automation_pipeline.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/automation_runtime.rs|tracked direct DB writer
 src/autopilot_driver.rs|tracked direct DB writer
 src/bridge_sup.rs|tracked direct DB writer
 src/ci_refresh.rs|tracked direct DB writer
+src/close_teardown.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/agent_spawn.rs|tracked direct DB writer
 src/cmd/dispatch.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/dispatch_gate.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/env.rs|tracked direct DB writer
+src/cmd/env_pool.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
+src/cmd/env_reap.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/forward.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
+src/cmd/info.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/issue.rs|tracked direct DB writer
 src/cmd/land.rs|tracked direct DB writer
+src/cmd/lead.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/merge.rs|tracked direct DB writer
 src/cmd/pr.rs|tracked direct DB writer
 src/cmd/project.rs|tracked direct DB writer
@@ -52,6 +58,7 @@ src/palette.rs|tracked direct DB writer
 src/pipeline_board/action.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/placement_flow.rs|tracked direct DB writer
 src/platform/perf_workloads_hydration.rs|tracked direct DB writer
+src/provider_git.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/provision_gate.rs|tracked direct DB writer
 src/pty_drain.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/review_task_handoff.rs|tracked direct DB writer

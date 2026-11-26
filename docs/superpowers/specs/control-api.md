@@ -629,6 +629,8 @@ means an observer attach's input and resizes are refused with a JSON text frame
 and never reach the PTY). An attach advertises `input-ack.v1` in `Hello.features`
 only when the client included that name in its `caps` query parameter.
 `git-index.v1` gates typed index operations,
+`git-discard.v1` gates reviewed discard (`git.discard` revalidates each file against
+the blob the client reviewed and preserves staged content),
 `ci-control.v1` gates CI rerun/cancel controls, `search.v1` gates workspace
 search and guarded replacement, and `launch.v1` gates the configured launch
 catalog and launch-open routes. The client then sends JSON **text** messages

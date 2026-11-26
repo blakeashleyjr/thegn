@@ -1730,7 +1730,11 @@ fn the_registry_serves_every_known_topic_kind_once() {
             "calendar.v1".to_owned(),
             "pipeline.v1".to_owned(),
             "shares.v1".to_owned(),
-            "observer-readonly".to_owned()
+            "observer-readonly".to_owned(),
+            // Added by the native-client work: attach input acknowledgements
+            // and replayable mutations.
+            "input-ack.v1".to_owned(),
+            "idempotency.v1".to_owned()
         ]
     );
 }

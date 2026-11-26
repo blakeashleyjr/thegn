@@ -2578,8 +2578,12 @@ mod tests {
         })
         .await
         .expect("all three distinct lines were typed");
-        assert_eq!(screen.matches("got:one").count(), 1, "{screen:?}");
-        assert!(screen.contains("got:two"), "{screen:?}");
+        // The snapshot is the scrollback tail followed by a repaint of the live
+        // screen (`ESC [ 2 J` onward), so a line still on screen appears in
+        // both. Count what the repaint shows: the screen as it stands.
+        let repaint = screen.rsplit("\x1b[2J").next().unwrap_or(&screen);
+        assert_eq!(repaint.matches("got:one").count(), 1, "{screen:?}");
+        assert!(repaint.contains("got:two"), "{screen:?}");
     }
 
     /// Idle/busy transitions drive the lease bookkeeping: last-out signals
