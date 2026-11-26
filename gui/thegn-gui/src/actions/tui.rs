@@ -42,6 +42,10 @@ pub const PARTIAL: &[(&str, &str)] = &[
         "files-drawer",
         "fixed occupants (file manager, lazygit), no `[drawer]` config, no memory containment, refused in a sealed worktree, a hidden drawer keeps its program running",
     ),
+    (
+        "open-info",
+        "a read-only dialog of the first 24 report lines, no scrolling and no sections of its own; the effective settings, backend candidates, overrides and notes are shown only to an admin-scoped connection and are named as withheld otherwise; the rest is `thegn info`",
+    ),
     ("yazi", "as `files-drawer`"),
     ("drawer-cycle", "as `files-drawer`"),
     ("drawer-pick", "as `files-drawer`"),
@@ -134,7 +138,9 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 128 of the 158 ids, i.e. the 69-action baseline plus
+    /// The audited count: 131 of the 158 ids (the three of the first daemon
+    /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
+    /// 128 below, which are the 69-action baseline plus
     /// the following 21 actions verified end to end, the nine seat-local media
     /// transport rows, `switch-font`, `toggle-recorder`, `setup-wizard`, the
     /// panel, sidebar and surface actions of later rounds, the five tab and
@@ -155,7 +161,7 @@ mod tests {
     #[test]
     fn the_implemented_count_never_shrinks() {
         assert!(
-            implemented().len() >= 128,
+            implemented().len() >= 131,
             "{} implemented",
             implemented().len()
         );
@@ -174,7 +180,7 @@ mod tests {
     #[test]
     fn implemented_native_equivalent_and_partial_are_counted_apart() {
         let all = implemented();
-        assert_eq!(all.len(), 128);
+        assert_eq!(all.len(), 131);
         assert_eq!(native_equivalent().len(), NATIVE_EQUIVALENTS.len());
         assert_eq!(partial().len(), PARTIAL.len());
         for id in NATIVE_EQUIVALENTS {
@@ -185,8 +191,8 @@ mod tests {
             assert!(all.contains(id), "{id}");
             assert!(!limit.is_empty(), "{id} names its limit");
         }
-        // 128 implemented: 4 native equivalents, 5 partial, 119 the TUI's own.
-        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 119);
+        // 131 implemented: 4 native equivalents, 6 partial, 121 the TUI's own.
+        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 121);
     }
 
     /// Prints the coverage table (`cargo test -p thegn-gui tui_coverage -- --nocapture`).

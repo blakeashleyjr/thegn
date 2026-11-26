@@ -21,9 +21,9 @@ use thegn_core::view::TopicId;
 use thegn_svc::control::{
     ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope,
     ControlErrorCode, GitDiffQuery, GitDiscardFile, GitDiscardReq, GitStageHunk, GitStageLinesReq,
-    GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, LaunchOpenReq, OpenSpec, PoolTargetReq,
-    SidebarReorderReq, WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq,
-    WorktreeRenameReq,
+    GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, InfoQuery, LaunchOpenReq, OpenSpec,
+    PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq, SidebarReorderReq, WaitCondition,
+    WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq, WorktreeRenameReq,
 };
 
 use super::fixture::{CountingWaker, hosted, hosted_with_scopes};
@@ -152,6 +152,41 @@ async fn script(h: &ControlHandle) -> Vec<String> {
         pr_queue.configured,
         pr_queue.rows.len(),
         pr_queue.truncated
+    ));
+
+    // The PR queue writes and the Info read refuse an unregistered target with
+    // the same stable code on both transports, before any forge or git call.
+    t.push(format!(
+        "pr_queue.add of an unregistered worktree: {}",
+        refusal(
+            &h.pr_queue_add(PrQueueAddReq {
+                worktree: "/not/registered".into(),
+                pr: None
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "pr_queue.refresh of an unregistered repo: {}",
+        refusal(
+            &h.pr_queue_refresh(PrQueueRefreshReq {
+                repo: "/not/registered".into()
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "info.get of an unregistered worktree: {}",
+        refusal(
+            &h.info_get(InfoQuery {
+                workspace: None,
+                worktree: Some("/not/registered".into())
+            })
+            .await
+            .unwrap_err()
+        )
     ));
 
     // --- errors carry the stable code, whatever the transport ---------------

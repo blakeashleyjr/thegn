@@ -69,9 +69,10 @@ pub use thegn_core::control_dto::{
     GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply, GitDiscardFile,
     GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk, GitStageLinesReply,
     GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq, GitUnstageReply,
-    GitUnstageReq, LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply, LaunchOpenReq,
-    MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings, NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec,
-    PoolTargetReply, PoolTargetReq, PrQueueChecks, PrQueueListReply, PrQueueListRow,
+    GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply,
+    LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings, NotifyMarkAllReadReq,
+    NotifyMarkReadReq, OpenSpec, PoolTargetReply, PoolTargetReq, PrQueueAddReply, PrQueueAddReq,
+    PrQueueChecks, PrQueueListReply, PrQueueListRow, PrQueueRefreshReply, PrQueueRefreshReq,
     PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, ReorderDirection,
     SESSION_PROGRAM_ENV_ALLOWLIST, SearchApplyFile, SearchQueryReply, SearchQueryReq,
     SearchReplaceReply, SearchReplaceReq, SearchResultRow, SessionActivityEvent, SessionInfo,
@@ -963,6 +964,17 @@ impl ControlError {
 /// constant instead of two copies of the sentence.
 pub const SEARCH_BUSY_MESSAGE: &str = "too many searches are running; retry shortly";
 
+/// The refusal text when every `info.get` slot is taken; answered `429
+/// rate_limited` like [`SEARCH_BUSY_MESSAGE`].
+pub const INFO_BUSY_MESSAGE: &str = "too many info reports are running; retry shortly";
+
+/// The refusal text when the forge is rate limiting a PR queue call; answered
+/// `429 rate_limited` like [`SEARCH_BUSY_MESSAGE`].
+pub const FORGE_BUSY_MESSAGE: &str = "the forge is rate limiting requests; retry shortly";
+
+/// Every `Unavailable` text the HTTP boundary answers `429 rate_limited`.
+pub const BUSY_MESSAGES: [&str; 3] = [SEARCH_BUSY_MESSAGE, INFO_BUSY_MESSAGE, FORGE_BUSY_MESSAGE];
+
 /// The additive HTTP error envelope. `error` retains the existing human
 /// message; `code` is stable for machine-readable branching. Internal errors
 /// include an optional request ID for daemon log correlation.
@@ -1645,6 +1657,36 @@ pub trait ControlApi: Send + Sync + 'static {
         _repo: &'a str,
     ) -> BoxFuture<'a, ControlResult<PrQueueListReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("pr_queue.list is not enabled")) })
+    }
+
+    /// Queue a pull request on a registered worktree's repository
+    /// (`pr_queue.add`). Asks the forge for the pull request, so it runs off
+    /// the request task and is bounded by the forge adapter's own timeouts.
+    fn pr_queue_add(&self, _req: PrQueueAddReq) -> BoxFuture<'_, ControlResult<PrQueueAddReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("pr_queue.add is not enabled")) })
+    }
+
+    /// Start one refresh pass over a repository's PR queue
+    /// (`pr_queue.refresh`). Returns once the pass is started (or joined); the
+    /// pass's result is the queue, read with `pr_queue.list`.
+    fn pr_queue_refresh(
+        &self,
+        _req: PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<PrQueueRefreshReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "pr_queue.refresh is not enabled",
+            ))
+        })
+    }
+
+    /// The Info report for a registered workspace or worktree (`info.get`).
+    /// `full` is the caller's entitlement, decided by the transport from the
+    /// authenticated caller (the local admin, or a pairing holding `admin`):
+    /// when `false` the implementation returns the redacted subset and names
+    /// what it withheld in [`InfoReply::redacted`].
+    fn info_get(&self, _query: InfoQuery, _full: bool) -> BoxFuture<'_, ControlResult<InfoReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("info.get is not enabled")) })
     }
 
     /// Cached CI run history, filled from the provider only on a cache miss.

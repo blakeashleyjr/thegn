@@ -36,6 +36,8 @@ pub enum ReqKind {
     SandboxPick,
     /// The isolation-profile read that gates a drawer launch.
     DrawerGate,
+    /// The Info report read that opens the Info dialog.
+    Info,
 }
 
 /// The current request of each kind.

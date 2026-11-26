@@ -659,7 +659,9 @@ impl IntoResponse for ControlError {
         };
         let message = self.to_string();
         if matches!(&self, ControlError::Unavailable(_))
-            && message.contains(super::SEARCH_BUSY_MESSAGE)
+            && super::BUSY_MESSAGES
+                .iter()
+                .any(|busy| message.contains(busy))
         {
             return rate_limited_response(&message);
         }
@@ -3830,6 +3832,73 @@ pub(super) async fn pr_queue_list(
         return r;
     }
     match state.api.pr_queue_list(&query.repo).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `pr_queue.add` (git scope): queue a pull request on a registered worktree's
+/// repository. The audit record names the worktree.
+pub(super) async fn pr_queue_add(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::PrQueueAddReq>,
+) -> Response {
+    // The audit record names the pull request as well as the worktree, so the
+    // trail says WHICH PR a remote token queued.
+    let target = match body.0.pr {
+        Some(number) => format!("{}#{number}", body.0.worktree),
+        None => body.0.worktree.clone(),
+    };
+    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueAdd, &target) {
+        return r;
+    }
+    match state.api.pr_queue_add(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `pr_queue.refresh` (git scope): start one refresh pass over a repository's
+/// queue. The audit record names the repository.
+pub(super) async fn pr_queue_refresh(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::PrQueueRefreshReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueRefresh, &body.0.repo) {
+        return r;
+    }
+    match state.api.pr_queue_refresh(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `info.get` (read scope): the Info report for a registered workspace or
+/// worktree. The full report goes to the local admin and to a pairing holding
+/// `admin`; every other caller gets the redacted subset, and the reply names
+/// what was withheld.
+pub(super) async fn info_get(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<super::InfoQuery>,
+) -> Response {
+    let target = query
+        .worktree
+        .clone()
+        .or_else(|| query.workspace.clone())
+        .unwrap_or_default();
+    let ctx = match authed_target(&state, &headers, Verb::InfoGet, &target) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    // An envelope the push inbox admitted is dispatched in-process as the
+    // local admin; it is on behalf of a remote sender, so it is never "full"
+    // (the same guard `actions.invoke` has).
+    let full = headers.admitted_capability.is_none()
+        && (ctx.is_local() || ctx.scopes.allows(thegn_core::control::Scope::Admin));
+    match state.api.info_get(query, full).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(e) => e.into_response(),
     }

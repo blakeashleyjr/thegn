@@ -948,6 +948,13 @@ pub enum NetCmd {
         /// The worktree.
         worktree: String,
     },
+    /// Read the Info report for a worktree (`info.get`).
+    ReadInfo {
+        /// Request number echoed in the answer.
+        req: u64,
+        /// The worktree.
+        worktree: String,
+    },
     /// Detach everything and stop.
     Shutdown,
 }
@@ -1138,6 +1145,13 @@ pub enum NetEvent {
         req: u64,
         worktree: String,
         result: Result<Option<String>, String>,
+    },
+    /// The answer to [`NetCmd::ReadInfo`]: the daemon's reply (`schema`,
+    /// `report`, `redacted`), or why it could not be read.
+    InfoRead {
+        req: u64,
+        worktree: String,
+        result: Result<serde_json::Value, String>,
     },
     /// Launch open result.
     LaunchOpenResult {

@@ -663,6 +663,17 @@ pub enum Verb {
     /// Mark stored notifications read (one worktree's repo, or all) and clear
     /// raised hands.
     NotifyMarkAllRead,
+    // --- info and PR queue rows (native-client lane V1) ----------------------
+    /// Read the Info screen's report for a workspace or worktree: identity, git,
+    /// sessions, effective sandbox and backend, overrides. A caller that is not
+    /// the local admin gets the redacted subset.
+    InfoGet,
+    /// Queue a pull request on a registered worktree's repository (forge read,
+    /// queue row write).
+    PrQueueAdd,
+    /// Start one refresh pass over a repository's PR queue (talks to the forge;
+    /// may request an auto-merge).
+    PrQueueRefresh,
 }
 
 impl Verb {
@@ -826,6 +837,9 @@ impl Verb {
         Verb::PoolTargetAdjust,
         Verb::NotifyMarkRead,
         Verb::NotifyMarkAllRead,
+        Verb::InfoGet,
+        Verb::PrQueueAdd,
+        Verb::PrQueueRefresh,
     ];
 
     /// Whether this verb produces a *stream* (pane output on attach, the event
@@ -911,6 +925,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::GitDiff
         | Verb::BindingsList
         | Verb::WorkspacesList
+        // The Info report: the redaction (not the scope) decides what a
+        // remote reader sees, see `info_model::redact_for_remote`.
+        | Verb::InfoGet
         | Verb::Me
         // The greeting is what every stream sends its reader first.
         | Verb::Hello
@@ -998,6 +1015,10 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2878: collecting lands a worker's commits in a worktree.
         | Verb::WorkersCollect => Scope::Git,
         Verb::ZoneAssign => Scope::Git,
+        // Queueing a pull request and refreshing the queue reach the forge and
+        // can end in an auto-merge request: a repository mutation, so `git`,
+        // never `write` and never the worktree-bound `merge_add`.
+        Verb::PrQueueAdd | Verb::PrQueueRefresh => Scope::Git,
         // Draining the queue folds already-enqueued branches: the same narrow
         // grant as enqueueing one.
         Verb::MergeAdd | Verb::MergeDrain => Scope::MergeAdd,
@@ -1475,6 +1496,7 @@ mod tests {
             GitDiff,
             BindingsList,
             WorkspacesList,
+            InfoGet,
         ];
         let write = [
             OpenSession,
@@ -1546,6 +1568,8 @@ mod tests {
             WorktreeRename,
             ZoneAssign,
             WorkersCollect,
+            PrQueueAdd,
+            PrQueueRefresh,
         ];
         let merge_add = [MergeAdd, MergeDrain];
         let exec = [

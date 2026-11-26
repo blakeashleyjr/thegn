@@ -744,6 +744,9 @@ pub async fn run(
             NetCmd::ReadSandboxProfile { req, worktree } => {
                 spawn(Box::pin(read_sandbox_profile(ctx.clone(), req, worktree)))
             }
+            NetCmd::ReadInfo { req, worktree } => {
+                spawn(Box::pin(read_info(ctx.clone(), req, worktree)))
+            }
             NetCmd::Shutdown => break,
         }
     }
@@ -1018,6 +1021,25 @@ async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
     })
     .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::SandboxProfileRead {
+        req,
+        worktree,
+        result,
+    });
+}
+
+/// `GET /v1/info`: the worktree's Info report, as the daemon answered it.
+async fn read_info(ctx: Rc<Ctx>, req: u64, worktree: String) {
+    let result = calls::read(
+        &ctx,
+        "info report",
+        "GET",
+        routes::info(&worktree),
+        None,
+        calls::Budget::Read,
+    )
+    .await
+    .map_err(|e| describe(&e));
+    ctx.sink.send(NetEvent::InfoRead {
         req,
         worktree,
         result,

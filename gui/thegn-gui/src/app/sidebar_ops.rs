@@ -662,7 +662,10 @@ impl App {
             // Handled above: confirmation only sends NetCmd::Kill on button 1.
             Purpose::KillSession { .. } => return,
             // Handled above: a discard dialog never builds a sidebar command.
-            Purpose::DiscardFiles { .. } | Purpose::DiscardReport | Purpose::CancelCiRun { .. } => {
+            Purpose::DiscardFiles { .. }
+            | Purpose::DiscardReport
+            | Purpose::InfoReport
+            | Purpose::CancelCiRun { .. } => {
                 return;
             }
             // Handled above: a register picker never builds a sidebar command.

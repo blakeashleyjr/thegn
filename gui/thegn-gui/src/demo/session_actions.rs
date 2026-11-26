@@ -9,6 +9,12 @@ pub(super) fn result(action: Invoke) -> NetEvent {
         "open-in-ide" => Ok(serde_json::json!({"queued": true})),
         "paste-register" => Ok(serde_json::json!({"sent": true})),
         "warm-pool-increment" | "warm-pool-decrement" => Ok(serde_json::json!({"target": 3})),
+        "pr-queue-add" => Ok(serde_json::json!({
+            "repo_root": "/demo/repo", "number": 42, "branch": "demo", "base_branch": "main"
+        })),
+        "pr-queue-refresh" => Ok(serde_json::json!({
+            "configured": true, "started": true, "already_running": false
+        })),
         _ => Err("unsupported demo session action".into()),
     };
     NetEvent::SessionActionResult {

@@ -175,6 +175,12 @@ pub enum UiAction {
     WarmPoolIncrement,
     /// Decrease the selected worktree's warm pool target.
     WarmPoolDecrement,
+    /// Show the Info report for the selected worktree.
+    OpenInfo,
+    /// Queue the selected worktree's pull request.
+    PrQueueAdd,
+    /// Start a refresh pass over the selected worktree's PR queue.
+    PrQueueRefresh,
     /// Cycle the frame-latency mode.
     CycleLatency,
     /// Toggle the focused pane between observer and interactive.
@@ -500,6 +506,9 @@ impl UiAction {
             Self::PasteRegister => "Paste from register".into(),
             Self::WarmPoolIncrement => "Warm pool: add a spare".into(),
             Self::WarmPoolDecrement => "Warm pool: remove a spare".into(),
+            Self::OpenInfo => "Info screen".into(),
+            Self::PrQueueAdd => "PR queue: watch this PR".into(),
+            Self::PrQueueRefresh => "PR queue: refresh now".into(),
             Self::CycleLatency => "Cycle latency mode".into(),
             Self::ToggleInteractive => "Toggle interactive / observer".into(),
             Self::FocusPane(m) => format!("Focus pane {m:?}")
@@ -770,6 +779,9 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("paste-register", A::PasteRegister),
         ("warm-pool-increment", A::WarmPoolIncrement),
         ("warm-pool-decrement", A::WarmPoolDecrement),
+        ("open-info", A::OpenInfo),
+        ("pr-queue-add", A::PrQueueAdd),
+        ("pr-queue-refresh", A::PrQueueRefresh),
         ("gui-cycle-latency", A::CycleLatency),
         ("gui-toggle-interactive", A::ToggleInteractive),
         ("focus-left", A::FocusPane(Move::Left)),

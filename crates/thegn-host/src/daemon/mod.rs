@@ -26,6 +26,7 @@ pub(crate) mod fork;
 mod git_facts_watch;
 pub(crate) mod in_process;
 pub(crate) mod inbox;
+pub(crate) mod info_rows;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;

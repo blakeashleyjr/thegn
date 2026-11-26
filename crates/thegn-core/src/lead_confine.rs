@@ -117,6 +117,7 @@ const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks)
 const NO_BINDINGS: &str =
     "account bindings choose which credentials a worktree uses; operator-only";
 const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
 /// [`Verb`] fails to compile until someone decides its row.
@@ -266,7 +267,10 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::WsTicket => Rule::Refuse(NO_WS_TICKET),
         Verb::LaunchCatalog => Rule::Refuse(NO_LAUNCH_MENU),
         Verb::LaunchOpen => Rule::Refuse(EXEC_ONLY),
-        Verb::CiRerun | Verb::CiCancel => Rule::Refuse(NO_FORGE_WRITE),
+        Verb::CiRerun | Verb::CiCancel | Verb::PrQueueAdd | Verb::PrQueueRefresh => {
+            Rule::Refuse(NO_FORGE_WRITE)
+        }
+        Verb::InfoGet => Rule::Refuse(NO_INFO),
         Verb::WorkspacesAdd
         | Verb::WorkspacesRemove
         | Verb::WorktreeRemove
@@ -892,6 +896,9 @@ mod tests {
         (Verb::PoolTargetAdjust, Refuse),
         (Verb::NotifyMarkRead, Refuse),
         (Verb::NotifyMarkAllRead, Refuse),
+        (Verb::InfoGet, Refuse),
+        (Verb::PrQueueAdd, Refuse),
+        (Verb::PrQueueRefresh, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {

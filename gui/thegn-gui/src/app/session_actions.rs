@@ -46,6 +46,8 @@ impl App {
                 | UiAction::OpenInIde
                 | UiAction::WarmPoolIncrement
                 | UiAction::WarmPoolDecrement
+                | UiAction::PrQueueAdd
+                | UiAction::PrQueueRefresh
         ) {
             return false;
         }
@@ -246,12 +248,43 @@ impl App {
     }
 }
 
+/// What the toast says once the daemon answered a refresh request: the TUI's
+/// own words for an off queue and for a pass already running.
+fn pr_queue_refresh_text(reply: &serde_json::Value) -> String {
+    let flag = |key: &str| reply.get(key).and_then(serde_json::Value::as_bool);
+    if flag("configured") == Some(false) {
+        "PR queue is off — set [pr_queue] enabled = true".into()
+    } else if flag("driven_by_ui") == Some(true) {
+        "The PR queue is driven by a terminal UI, not the daemon: refresh it there".into()
+    } else if let Some(ms) = reply
+        .get("retry_after_ms")
+        .and_then(serde_json::Value::as_u64)
+    {
+        format!(
+            "The PR queue was refreshed a moment ago; try again in {}s",
+            ms.div_ceil(1000).max(1)
+        )
+    } else if flag("already_running") == Some(true) {
+        "Already refreshing the PR queue…".into()
+    } else {
+        "Refreshing the PR queue…".into()
+    }
+}
+
 /// What the toast says once the daemon confirmed `id`.
 fn success_text(id: &str, reply: &serde_json::Value) -> String {
     match id {
         "mark-all-read" => "Notifications marked as read".into(),
         "fork-session" => "Session forked".into(),
         "open-in-ide" => "Opening the worktree in your editor".into(),
+        "pr-queue-add" => reply
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(
+                || "Queued the pull request".into(),
+                |n| format!("Queued PR #{n}"),
+            ),
+        "pr-queue-refresh" => pr_queue_refresh_text(reply),
         "warm-pool-increment" | "warm-pool-decrement" => reply
             .get("target")
             .and_then(serde_json::Value::as_u64)
@@ -260,5 +293,48 @@ fn success_text(id: &str, reply: &serde_json::Value) -> String {
                 |n| format!("Warm pool target: {n} spare"),
             ),
         other => format!("{other}: done"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_queue_toasts_use_the_tuis_words() {
+        let queued = serde_json::json!({"number": 42, "repo_root": "/r"});
+        assert_eq!(success_text("pr-queue-add", &queued), "Queued PR #42");
+        assert_eq!(
+            success_text("pr-queue-add", &serde_json::json!({})),
+            "Queued the pull request"
+        );
+        let started =
+            serde_json::json!({"configured": true, "started": true, "already_running": false});
+        assert_eq!(
+            success_text("pr-queue-refresh", &started),
+            "Refreshing the PR queue…"
+        );
+        let joined =
+            serde_json::json!({"configured": true, "started": false, "already_running": true});
+        assert_eq!(
+            success_text("pr-queue-refresh", &joined),
+            "Already refreshing the PR queue…"
+        );
+        let ui = serde_json::json!({"configured": true, "started": false, "already_running": false, "driven_by_ui": true});
+        assert_eq!(
+            success_text("pr-queue-refresh", &ui),
+            "The PR queue is driven by a terminal UI, not the daemon: refresh it there"
+        );
+        let cooling = serde_json::json!({"configured": true, "started": false, "already_running": false, "retry_after_ms": 12_500});
+        assert_eq!(
+            success_text("pr-queue-refresh", &cooling),
+            "The PR queue was refreshed a moment ago; try again in 13s"
+        );
+        let off =
+            serde_json::json!({"configured": false, "started": false, "already_running": false});
+        assert_eq!(
+            success_text("pr-queue-refresh", &off),
+            "PR queue is off — set [pr_queue] enabled = true"
+        );
     }
 }

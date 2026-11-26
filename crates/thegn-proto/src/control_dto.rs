@@ -1312,6 +1312,97 @@ pub struct NotifyMarkAllReadReq {
     pub worktree: Option<String>,
 }
 
+// --- info and PR queue rows (native-client lane V1) ----------------------------
+//
+// `info.get` (the Info screen's report), `pr_queue.add` and `pr_queue.refresh`.
+// The two PR queue requests refuse unknown fields: both reach a forge.
+
+/// `info.get`: which registered workspace or worktree to describe. At least
+/// one is required; a daemon has no working directory to default to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InfoQuery {
+    /// A registered workspace: its slug, name or absolute repository path.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// A registered worktree: its absolute path or its branch.
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+/// The Info report for one target. `report` is the document `thegn info
+/// --json` prints (`INFO_SCHEMA` 1: every value carries the layer that set it,
+/// or says it was not measured or is unknown). A caller that is not the local
+/// admin gets a subset: the facts withheld are named in `redacted`, never
+/// silently dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InfoReply {
+    /// The report layout version (`report.schema`).
+    pub schema: u32,
+    /// The report document.
+    pub report: serde_json::Value,
+    /// Field keys and section names withheld from this caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+/// `pr_queue.add`: queue a pull request on a registered worktree's repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrQueueAddReq {
+    /// Absolute path of a registered worktree. Without `pr`, the pull request
+    /// open for the branch this worktree is on.
+    pub worktree: String,
+    /// An explicit pull request number. The worktree is bound to the queue row
+    /// only when it is on that pull request's head branch; any other
+    /// worktree is refused, never silently left unbound.
+    #[serde(default)]
+    pub pr: Option<u64>,
+}
+
+/// What `pr_queue.add` queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueAddReply {
+    /// The repository root the row is filed under.
+    pub repo_root: String,
+    pub number: u64,
+    /// The pull request's head branch.
+    pub branch: String,
+    /// The pull request's base branch.
+    pub base_branch: String,
+}
+
+/// `pr_queue.refresh`: start one refresh pass over a repository's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrQueueRefreshReq {
+    /// Absolute path of a registered repository or one of its worktrees.
+    pub repo: String,
+}
+
+/// The outcome of asking for a refresh pass. The pass runs in the daemon after
+/// the reply; its result is the queue itself (`pr_queue.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueRefreshReply {
+    /// The effective policy for this repository enables the queue. When
+    /// `false` nothing ran.
+    pub configured: bool,
+    /// A pass was started by this call.
+    pub started: bool,
+    /// A pass for this repository was already running; this call joined it
+    /// instead of starting a second.
+    pub already_running: bool,
+    /// This daemon does not own the PR queue's producer (a terminal UI drives
+    /// the queue, or the daemon's headless producers are off): nothing was
+    /// started, so the queue is never driven twice at the forge.
+    #[serde(default)]
+    pub driven_by_ui: bool,
+    /// A pass for this repository finished too recently; nothing was started.
+    /// Ask again after this many milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
 #[cfg(test)]
 mod program_tests {
     use super::*;
@@ -1360,5 +1451,93 @@ mod program_tests {
                 "THEGN_PROBE_MS"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod info_pr_queue_tests {
+    use super::*;
+
+    #[test]
+    fn info_query_is_all_optional_and_refuses_unknown_fields() {
+        let empty: InfoQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, InfoQuery::default());
+        let both: InfoQuery =
+            serde_json::from_str(r#"{"workspace":"app","worktree":"/repo/wt"}"#).unwrap();
+        assert_eq!(both.workspace.as_deref(), Some("app"));
+        assert_eq!(both.worktree.as_deref(), Some("/repo/wt"));
+        assert!(serde_json::from_str::<InfoQuery>(r#"{"cwd":"/x"}"#).is_err());
+    }
+
+    #[test]
+    fn info_reply_names_what_it_withheld_and_omits_an_empty_list() {
+        let full = serde_json::to_value(InfoReply {
+            schema: 1,
+            report: serde_json::json!({"schema": 1}),
+            redacted: Vec::new(),
+        })
+        .unwrap();
+        assert!(full.get("redacted").is_none(), "nothing withheld: no key");
+        let cut = serde_json::to_value(InfoReply {
+            schema: 1,
+            report: serde_json::json!({"schema": 1}),
+            redacted: vec!["settings".into()],
+        })
+        .unwrap();
+        assert_eq!(cut["redacted"], serde_json::json!(["settings"]));
+        // An older daemon's reply has no `redacted`: it reads as nothing withheld.
+        let old: InfoReply = serde_json::from_str(r#"{"schema":1,"report":{}}"#).unwrap();
+        assert!(old.redacted.is_empty());
+    }
+
+    #[test]
+    fn pr_queue_add_takes_an_optional_number_and_refuses_unknown_fields() {
+        let current: PrQueueAddReq = serde_json::from_str(r#"{"worktree":"/repo/wt"}"#).unwrap();
+        assert_eq!((current.worktree.as_str(), current.pr), ("/repo/wt", None));
+        let numbered: PrQueueAddReq =
+            serde_json::from_str(r#"{"worktree":"/repo/wt","pr":42}"#).unwrap();
+        assert_eq!(numbered.pr, Some(42));
+        assert!(
+            serde_json::from_str::<PrQueueAddReq>(r#"{"worktree":"/w","base":"main"}"#).is_err(),
+            "an unknown field must not be silently ignored on a forge call"
+        );
+        assert!(serde_json::from_str::<PrQueueAddReq>(r#"{"pr":1}"#).is_err());
+    }
+
+    #[test]
+    fn pr_queue_refresh_requires_a_repo_and_refuses_unknown_fields() {
+        let req: PrQueueRefreshReq = serde_json::from_str(r#"{"repo":"/repo"}"#).unwrap();
+        assert_eq!(req.repo, "/repo");
+        assert!(serde_json::from_str::<PrQueueRefreshReq>("{}").is_err());
+        assert!(
+            serde_json::from_str::<PrQueueRefreshReq>(r#"{"repo":"/r","force":true}"#).is_err()
+        );
+        let reply = serde_json::to_value(PrQueueRefreshReply {
+            configured: true,
+            started: false,
+            already_running: true,
+            driven_by_ui: false,
+            retry_after_ms: None,
+        })
+        .unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({"configured": true, "started": false,
+                "already_running": true, "driven_by_ui": false})
+        );
+        // An older daemon's reply has neither gate field: they read as clear.
+        let old: PrQueueRefreshReply =
+            serde_json::from_str(r#"{"configured":true,"started":true,"already_running":false}"#)
+                .unwrap();
+        assert!(!old.driven_by_ui && old.retry_after_ms.is_none());
+        let cooling = serde_json::to_value(PrQueueRefreshReply {
+            configured: true,
+            started: false,
+            already_running: false,
+            driven_by_ui: false,
+            retry_after_ms: Some(12_000),
+        })
+        .unwrap();
+        assert_eq!(cooling["retry_after_ms"], 12_000);
     }
 }

@@ -68,6 +68,8 @@ OpenSession	yes	sessions	none:a retry opens a second session (R8 P1: needs a key
 OpenWorktree	yes	none:focuses a worktree in the compositor, no view	none:repo and branch	naturally	no	no
 OverviewGet	no	none:read over POST, no state change	none:read over POST	naturally	no	no
 PoolTargetAdjust	yes	none:no view carries pool targets	none:a retry steps the target twice (R8 P1: needs expected_target)	by-key	no	no
+PrQueueAdd	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:one queue row per pull request, so queueing it again refreshes that row; a worktree on another branch than the PR head is refused	by-key	no	no
+PrQueueRefresh	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:single-flight per repository; a pass already running is joined, not duplicated	naturally	no	yes
 PreviewFetch	yes	none:bounded credential-free fetch, no state change	none:read over POST	naturally	no	no
 ProducersStatus	no	none:read over POST, no state change	none:read over POST	naturally	no	no
 ProjectAssign	yes	sidebar	none:workspace and project ids	naturally	no	no

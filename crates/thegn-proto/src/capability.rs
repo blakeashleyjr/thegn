@@ -1234,6 +1234,26 @@ pub const CATALOG: &[HostCapability] = &[
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Mark stored notifications read (one worktree's repo, or every one) and lower raised hands",
     ),
+    // --- info and PR queue rows (native-client lane V1) ---------------------
+    // HTTP and CLI only, like the other rows behind the TUI's own actions.
+    cap(
+        "info.get",
+        Verb::InfoGet,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "The Info report for a workspace or worktree: identity, git, sessions, effective sandbox and backend, overrides (redacted for a remote caller)",
+    ),
+    cap(
+        "pr_queue.add",
+        Verb::PrQueueAdd,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Queue a pull request on a registered worktree's repository",
+    ),
+    cap(
+        "pr_queue.refresh",
+        Verb::PrQueueRefresh,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Start one refresh pass over a repository's PR queue",
+    ),
     // --- workspace search & replace (THE-5) ---------------------------------
     // The host reuses the TUI text-search worker and guarded apply path. It is
     // exposed on HTTP and CLI only; other transports have no implementation.
