@@ -372,15 +372,20 @@ pub fn parse(body: &str) -> Vec<Block> {
             }
             out.push(Block::Table { header, rows });
         } else if list_item(line).is_some() {
+            // Each item's raw text is kept until the list ends and parsed once:
+            // re-parsing the flattened text of a continued item would lose its
+            // `code` markup (so a `[[x]]` inside backticks became a link).
             let mut items: Vec<Item> = Vec::new();
+            let mut raw: Vec<String> = Vec::new();
             while i < lines.len() {
                 let l = lines[i];
                 if let Some((indent, number, text)) = list_item(l) {
                     items.push(Item {
                         depth: u8::from(indent >= 2),
                         number,
-                        spans: inlines(text.trim()),
+                        spans: Vec::new(),
                     });
+                    raw.push(text.trim().to_string());
                     i += 1;
                 } else if !l.trim().is_empty()
                     && l.starts_with("  ")
@@ -388,14 +393,17 @@ pub fn parse(body: &str) -> Vec<Block> {
                     && !starts_block(l)
                 {
                     // A continuation line flows into the item above.
-                    if let Some(last) = items.last_mut() {
-                        let joined = format!("{} {}", plain(&last.spans), l.trim());
-                        last.spans = inlines(&joined);
+                    if let Some(last) = raw.last_mut() {
+                        last.push(' ');
+                        last.push_str(l.trim());
                     }
                     i += 1;
                 } else {
                     break;
                 }
+            }
+            for (item, text) in items.iter_mut().zip(&raw) {
+                item.spans = inlines(text.trim());
             }
             out.push(Block::List(items));
         } else {

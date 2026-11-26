@@ -407,6 +407,7 @@ fn drawer_occupant_change_rejects_late_session_and_replicates_current_owner() {
     );
     assert_eq!(authority, before_late_result);
 
+    let yazi_session_generation = authority.group(group).unwrap().drawer.session_generation;
     apply_to_all(
         &mut authority,
         &mut desktop,
@@ -416,7 +417,7 @@ fn drawer_occupant_change_rejects_late_session_and_replicates_current_owner() {
             expected_worktree: None,
             occupant: Some("tool:yazi".into()),
             selection_generation: yazi_generation,
-            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            session_generation: yazi_session_generation,
             expected_session: None,
             session: Some("yazi-pty".into()),
         },
