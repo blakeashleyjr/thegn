@@ -7639,3 +7639,22 @@ fn recent_repos_propagates_row_errors() {
         .unwrap();
     assert!(db.recent_repos(10).is_err());
 }
+
+#[test]
+fn live_handles_count_until_dropped() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A private counter: the process-wide one is moved by every other test.
+    let counter: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let first = LiveHandle::on(counter);
+    let second = LiveHandle::on(counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 2);
+    drop(first);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    drop(second);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    // A real handle is counted while it lives (a lower bound only: other
+    // tests' handles share the process-wide counter).
+    let db = Db::open_memory().unwrap();
+    assert!(live_db_handles() >= 1);
+    drop(db);
+}

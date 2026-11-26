@@ -1,0 +1,15 @@
+# Request-only enums intentionally remain closed: unsupported choices must be
+# refused rather than ignored or mapped to another operation.
+crates/thegn-proto/src/control_dto.rs::CiRerunScope | Request enum: a newer operation/scope must not be silently accepted by an older daemon.
+crates/thegn-proto/src/control_dto.rs::AttachKind | Request enum: unknown attach modes must fail closed.
+crates/thegn-proto/src/control_dto.rs::WaitCondition | Request enum: unknown wait conditions must not be treated as a different wait.
+crates/thegn-proto/src/control_dto.rs::SplitDir | Request enum: unknown split directions must be rejected.
+crates/thegn-proto/src/control_dto.rs::RecordSpec | Request enum: unknown recording operations must be rejected.
+crates/thegn-proto/src/control_dto.rs::GitSyncOp | Request enum: unknown git operations must be rejected.
+crates/thegn-proto/src/control_dto.rs::GitDiffAgainst | Request enum: unknown diff baselines must not silently select another baseline.
+crates/thegn-proto/src/control_dto.rs::GitStageTarget | Request enum: unknown stage targets must be rejected.
+crates/thegn-proto/src/control_dto.rs::ReorderDirection | Request enum: unknown reorder directions must be rejected.
+crates/thegn-proto/src/control_dto.rs::SidebarReorderReq | Request enum: unknown reorder request forms must be rejected.
+crates/thegn-proto/src/view.rs::ViewCommand | Client command enum: unknown commands must be rejected rather than misapplied.
+crates/thegn-proto/src/control_dto.rs::BindingKind | Request enum (bindings.set): an unknown binding kind must be refused with 422, never mapped to another binding.
+crates/thegn-proto/src/control_dto.rs::SessionProgram | Request enum (sessions.open): an unknown daemon-chosen program must be refused, never launched as another program.

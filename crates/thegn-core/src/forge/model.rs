@@ -151,6 +151,12 @@ pub struct PrAuthor {
 pub struct PrStatus {
     pub number: u64,
     pub title: String,
+    /// PR description returned by providers that expose it.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Labels present when the provider status was fetched.
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub state: String, // OPEN | CLOSED | MERGED
     pub url: String,
     /// Old cache rows deserialize as unknown and cannot authorize own-PR work.

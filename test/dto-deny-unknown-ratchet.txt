@@ -1,0 +1,23 @@
+# fail-closed: a newer client's precondition must not be silently ignored.
+# Mutating request DTOs reject unknown fields; remove a pin only with a reviewed
+# compatibility change and a feature gate before clients send that new field.
+crates/thegn-proto/src/control_dto.rs::BindingSetReq
+crates/thegn-proto/src/control_dto.rs::BindingsQuery
+crates/thegn-proto/src/control_dto.rs::GitDiffQuery
+crates/thegn-proto/src/control_dto.rs::GitDiscardFile
+crates/thegn-proto/src/control_dto.rs::GitDiscardReq
+crates/thegn-proto/src/control_dto.rs::GitStageHunk
+crates/thegn-proto/src/control_dto.rs::GitStageLinesReq
+crates/thegn-proto/src/control_dto.rs::GitSyncReq
+crates/thegn-proto/src/control_dto.rs::GitUnstageReq
+crates/thegn-proto/src/control_dto.rs::LaunchOpenReq
+crates/thegn-proto/src/control_dto.rs::NotifyMarkAllReadReq
+crates/thegn-proto/src/control_dto.rs::NotifyMarkReadReq
+crates/thegn-proto/src/control_dto.rs::PoolTargetReq
+crates/thegn-proto/src/control_dto.rs::SearchQueryReq
+crates/thegn-proto/src/control_dto.rs::SearchReplaceReq
+crates/thegn-proto/src/control_dto.rs::SidebarReorderReq
+crates/thegn-proto/src/control_dto.rs::WorkspaceAddReq
+crates/thegn-proto/src/control_dto.rs::WorkspaceRemoveReq
+crates/thegn-proto/src/control_dto.rs::WorktreeRemoveReq
+crates/thegn-proto/src/control_dto.rs::WorktreeRenameReq

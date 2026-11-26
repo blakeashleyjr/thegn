@@ -18,7 +18,6 @@ use thegn_core::store::WorkspaceStore;
 
 use crate::chrome::FrameModel;
 use crate::panes::Panes;
-use crate::run::SIDEBAR_SCOPE;
 
 #[cfg(test)]
 use crate::run::{forget_worktree_group, now_secs};
@@ -299,8 +298,8 @@ pub(crate) fn remove_workspace_with_db(
         // Delete the EXACT key plus the segment-anchored `{slug}/` prefix, never
         // the bare `{slug}` prefix (audit run.rs:1457): a raw `LIKE 'pin:api%'`
         // also wipes an unrelated `pin:api-v2/…` sibling workspace's state.
-        del_ui_state_segment(db, SIDEBAR_SCOPE, "collapse", slug);
-        del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", slug);
+        clear_sidebar_segment("collapse", slug);
+        clear_sidebar_segment("pin", slug);
         // Persist the trimmed layout: otherwise `tab_groups`/`group_tabs`
         // resurrect the closed groups on the next launch (see `delete_groups`).
         let _ = session.persist(db, &session.id, now_secs()); // best-effort: cache write: the trimmed layout feed; git/disk removal already reported
@@ -357,7 +356,7 @@ pub(crate) fn forget_worktree_path_in_db(db: &thegn_core::db::Db, session_id: &s
     if let Ok(groups) = db.groups_for_session(session_id) {
         for group in groups.into_iter().filter(|group| group.worktree == path) {
             let _ = db.delete_tab_group(session_id, &group.name); // best-effort: cache write: layout is resurrection state
-            del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", &group.name);
+            clear_sidebar_segment("pin", &group.name);
         }
     }
     let _ = db.del_worktree(path); // best-effort: cache write: git is the source of truth
@@ -403,8 +402,8 @@ pub(crate) fn forget_workspace_in_db(
     if db.active_workspace().ok().flatten().as_deref() == Some(repo_path) {
         let _ = db.del_ui_state("", "active_workspace"); // best-effort: cache write: active-workspace pointer
     }
-    del_ui_state_segment(db, SIDEBAR_SCOPE, "collapse", slug);
-    del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", slug);
+    clear_sidebar_segment("collapse", slug);
+    clear_sidebar_segment("pin", slug);
     orphaned_sids
 }
 
@@ -426,14 +425,14 @@ fn daemon_sids_from_pane_sessions(json: &str) -> Vec<String> {
         .collect()
 }
 
-/// Segment-anchored delete of a `{prefix}:{name}` ui_state key family: removes
-/// the exact `{prefix}:{name}` key AND everything under `{prefix}:{name}/` (its
-/// per-branch / per-folder children), but NOT sibling names that merely share a
-/// leading substring (e.g. `pin:api` must not touch `pin:api-v2/…`). See audit
-/// run.rs:1457. All best-effort: these are cache-only sidebar view keys.
-pub(crate) fn del_ui_state_segment(db: &thegn_core::db::Db, scope: &str, prefix: &str, name: &str) {
-    let _ = db.del_ui_state(scope, &format!("{prefix}:{name}")); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-    let _ = db.del_ui_state_prefix(scope, &format!("{prefix}:{name}/")); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+/// Segment-anchored removal of a `{prefix}:{name}` sidebar key family from the
+/// client preferences: the exact `{prefix}:{name}` key AND everything under
+/// `{prefix}:{name}/` (its per-branch / per-folder children), but NOT sibling
+/// names that merely share a leading substring (e.g. `pin:api` must not touch
+/// `pin:api-v2/…`). See audit run.rs:1457. Safe from a worker thread: it only
+/// mutates the in-memory document and nudges the preferences writer.
+pub(crate) fn clear_sidebar_segment(prefix: &str, name: &str) {
+    crate::client_prefs::update(|prefs| prefs.sidebar.clear_segment(prefix, name));
 }
 
 /// Drop a just-removed workspace (and the registered-worktree rows its
@@ -914,46 +913,28 @@ mod tests {
     }
 
     #[test]
-    fn del_ui_state_segment_is_prefix_anchored() {
+    fn clear_sidebar_segment_is_prefix_anchored() {
         // audit run.rs:1457: deleting workspace `api` must NOT wipe `api-v2`.
-        let db_path = std::env::temp_dir().join(format!(
-            "tg-host-uistate-seg-{}-{}.sqlite",
-            std::process::id(),
-            now_secs()
-        ));
-        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
-        // Target workspace `api`: exact + child keys.
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api/main", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api/main/folder:3", "1")
-            .unwrap();
-        // Sibling `api-v2`: must survive.
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api-v2", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api-v2/main", "1")
-            .unwrap();
+        crate::client_prefs::reset_for_test();
+        crate::client_prefs::update(|prefs| {
+            // Target workspace `api`: exact + child keys.
+            for key in ["api", "api/main", "api/main/folder:3"] {
+                prefs.sidebar.set_key(&format!("pin:{key}"), "1");
+            }
+            // Sibling `api-v2`: must survive.
+            for key in ["api-v2", "api-v2/main"] {
+                prefs.sidebar.set_key(&format!("pin:{key}"), "1");
+            }
+        });
 
-        del_ui_state_segment(&db, SIDEBAR_SCOPE, "pin", "api");
+        clear_sidebar_segment("pin", "api");
 
-        assert_eq!(db.get_ui_state(SIDEBAR_SCOPE, "pin:api").unwrap(), None);
+        let pins = crate::client_prefs::snapshot().sidebar.pins;
         assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api/main").unwrap(),
-            None
+            pins,
+            ["api-v2", "api-v2/main"],
+            "the workspace's pins go, its sibling's survive"
         );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api/main/folder:3")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api-v2").unwrap(),
-            Some("1".to_string()),
-            "sibling workspace pin must survive"
-        );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api-v2/main").unwrap(),
-            Some("1".to_string()),
-            "sibling workspace child pin must survive"
-        );
-        let _ = std::fs::remove_file(&db_path); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+        crate::client_prefs::reset_for_test();
     }
 }

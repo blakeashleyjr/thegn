@@ -24,11 +24,11 @@ use thegn_core::store::{
 };
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
-    GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
-    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionFacts, SessionInfo,
-    SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
-    TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
-    check_pty_size,
+    GitFileStatus, IssueListGap, IssueListing, LOCAL_PRINCIPAL, LeadCaller, OpenSpec,
+    PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent,
+    SessionFacts, SessionInfo, SessionSearchHit, SessionSearchReply, TombstoneMatchLocator,
+    TombstoneReplayTail, TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest,
+    WaitCondition, WaitOutcome, check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
 
@@ -504,6 +504,9 @@ pub(crate) struct DaemonService {
     /// Stage launch ids are replayable only for this daemon's lifetime (THE-272).
     pub launches: Mutex<super::stage_launch::LaunchRegistry>,
     pub events: broadcast::Sender<Arc<EventFrame>>,
+    /// The view publisher (`views.subscribe`): runs nothing until a
+    /// subscription holds a topic. See [`super::views`].
+    pub views: super::views::ViewHub,
     pub db: SharedDb,
     /// `[daemon] lease_grace_secs`, in ms.
     pub grace_ms: i64,
@@ -524,7 +527,13 @@ pub(crate) struct DaemonService {
     /// The control endpoint's stable string form (the socket path on unix),
     /// exported into every session's environment as `THEGN_CONTROL_SOCKET`
     /// so a program inside a pane can reach the daemon that owns it.
-    pub endpoint: String,
+    ///
+    /// EMPTY means "no bound endpoint": a session is then handed no
+    /// `THEGN_CONTROL_SOCKET` at all rather than a path nothing listens on. A
+    /// daemon sets it at construction (it is bound before sessions exist); an
+    /// in-process host leaves it empty until its private socket is bound and
+    /// clears it again when that socket goes ([`Self::set_endpoint`]).
+    pub endpoint: std::sync::RwLock<String>,
     /// Agent-only cloud worker runtimes and Lead ownership (THE-2878).
     pub workers: super::workers::WorkerRegistry,
 }
@@ -893,6 +902,23 @@ impl DaemonService {
             .map_err(|_| Self::not_found(session))
     }
 
+    /// The endpoint to export to sessions; empty when none is bound.
+    pub(crate) fn endpoint(&self) -> String {
+        self.endpoint
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish (or, with an empty string, withdraw) the endpoint sessions are
+    /// told about.
+    pub(crate) fn set_endpoint(&self, endpoint: String) {
+        *self
+            .endpoint
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
+    }
+
     /// Protect a retry reservation from the stale-spawning reaper. Construct
     /// before changing the row to `spawning`; dropping the guard releases it
     /// on every success, failure, and early-return path.
@@ -1149,6 +1175,46 @@ impl Drop for SpawningRelaunchGuard {
     }
 }
 
+/// Turn [`OpenSpec::program`] into an ordinary raw launch the daemon chose.
+///
+/// `exe` is the daemon's own executable. Refused, never repaired: a spec that
+/// names both a program and an `argv` or agent is ambiguous, and an
+/// environment key outside [`thegn_svc::control::SESSION_PROGRAM_ENV_ALLOWLIST`]
+/// is not the client's to set on a program it did not choose.
+pub(crate) fn resolve_program(
+    mut spec: OpenSpec,
+    exe: Option<std::path::PathBuf>,
+) -> ControlResult<OpenSpec> {
+    use thegn_svc::control::{SESSION_PROGRAM_ENV_ALLOWLIST, SessionProgram};
+    let Some(program) = spec.program.take() else {
+        return Ok(spec);
+    };
+    if !spec.argv.is_empty() || spec.agent.is_some() {
+        return Err(ControlError::InvalidArgument(
+            "`program` is exclusive of `argv` and `agent`".into(),
+        ));
+    }
+    if let Some((key, _)) = spec
+        .env
+        .iter()
+        .find(|(key, _)| !SESSION_PROGRAM_ENV_ALLOWLIST.contains(&key.as_str()))
+    {
+        return Err(ControlError::InvalidArgument(format!(
+            "environment variable {key} may not be set on a daemon-chosen program (allowed: {})",
+            SESSION_PROGRAM_ENV_ALLOWLIST.join(", ")
+        )));
+    }
+    match program {
+        SessionProgram::Tui => {
+            let exe = exe.ok_or_else(|| {
+                ControlError::Unavailable("the daemon cannot locate its own executable".into())
+            })?;
+            spec.argv = vec![exe.to_string_lossy().into_owned()];
+        }
+    }
+    Ok(spec)
+}
+
 /// The identity a daemon session exports to its child: its own session id
 /// and the control endpoint — enough for an agent in the pane to address
 /// itself (`thegn session snapshot --session $THEGN_SESSION_ID`) or its
@@ -1171,7 +1237,12 @@ pub(crate) fn session_identity_env(
         .cloned()
         .collect();
     out.push(("THEGN_SESSION_ID".into(), id.to_string()));
-    out.push(("THEGN_CONTROL_SOCKET".into(), endpoint.to_string()));
+    // An unbound endpoint is not exported: a session must never be handed a
+    // path nothing listens on (a `thegn` there would conclude the daemon is
+    // gone and start a second one).
+    if !endpoint.is_empty() {
+        out.push(("THEGN_CONTROL_SOCKET".into(), endpoint.to_string()));
+    }
     out
 }
 
@@ -2016,7 +2087,7 @@ impl DaemonService {
     /// row's path is an opaque host-canonical identifier and must never trigger
     /// host filesystem access. NotFound, not a hard error, so an unknown path
     /// reads the same as a gone session.
-    async fn confine_worktree(&self, wt: &str) -> ControlResult<()> {
+    pub(crate) async fn confine_worktree(&self, wt: &str) -> ControlResult<()> {
         let requested = wt.to_string();
         let known = self
             .with_db(move |db| {
@@ -2033,6 +2104,25 @@ impl DaemonService {
             Err(ControlError::NotFound(format!(
                 "worktree not registered with thegn: {wt}"
             )))
+        }
+    }
+
+    /// The tree id of `worktree`'s staged index, for the panel's git section
+    /// (`GitStatusView::index_tree`): what a guarded commit must be handed to
+    /// land on this index. `None` when git cannot say. The caller has already
+    /// confined `worktree` (the panel built its file list from it).
+    pub(crate) async fn git_index_tree(&self, worktree: &str) -> Option<String> {
+        let wt = worktree.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            crate::gitmut::index_tree(std::path::Path::new(&wt))
+        })
+        .await
+        {
+            Ok(tree) => tree,
+            Err(error) => {
+                tracing::debug!(target: "thegn::views", %error, "index tree task failed");
+                None
+            }
         }
     }
 
@@ -2689,6 +2779,20 @@ impl DaemonService {
                 self.refuse_while_paused().await?;
                 self.lead_open_precheck(&spec, caller).await?;
             }
+            // A daemon-chosen program becomes an ordinary raw launch of the
+            // binary the DAEMON picked; the caller never names it. After the
+            // Lead precheck on purpose: a confined caller is judged on the
+            // request it sent, and the resolved raw launch still fails the
+            // post-resolution backend check (`lead_open_postcheck`).
+            let spec = resolve_program(spec, thegn_core::util::self_exe_path())?;
+            // The opener's session id is a client claim, so it only groups the
+            // new row under a parent that really is a live session.
+            let parent_session = match spec.parent_session.as_deref() {
+                Some(parent) if self.sessions.lock().await.contains_key(parent) => {
+                    Some(parent.to_string())
+                }
+                _ => None,
+            };
             // Hold the same per-worktree gate a migration owns exclusively.
             // Keep it through registry insertion: an open is therefore either
             // visible to migration's first listing or refused until cleanup is
@@ -3094,7 +3198,7 @@ impl DaemonService {
             // daemon's alone.
             let mut env = env_pairs;
             env.extend(spec.env.iter().cloned());
-            let env = session_identity_env(&id, &self.endpoint, &env);
+            let env = session_identity_env(&id, &self.endpoint(), &env);
             if resolved.is_none() {
                 let raw_argv = std::mem::take(&mut argv);
                 let launch_env = env.clone();
@@ -3112,6 +3216,7 @@ impl DaemonService {
             }
             let program = match &spec.agent {
                 Some(a) => a.agent.clone(),
+                None if !spec.argv.is_empty() => crate::pane::program_name(&spec.argv),
                 None => crate::pane::program_name(&argv),
             };
             let resolved_secret_env_file = resolved
@@ -3160,6 +3265,7 @@ impl DaemonService {
                     agent_launch,
                     recipe,
                     forked_from: None,
+                    parent_session,
                     handoff: None,
                     prompt_file,
                     secret_env_file,
@@ -3278,6 +3384,8 @@ impl DaemonService {
                         Err(error) => (Err(error.to_string()), BoundRowKind::Unknown),
                     };
                     let bind_error = bind_result.as_ref().err().cloned();
+                    // The row's `session_id` is part of the pipeline body.
+                    self.views.poke(&thegn_core::view::TopicId::Pipeline);
                     let action = bind_failure_action(
                         row,
                         effective_stage_launch(stage_launch, row_kind),
@@ -3328,6 +3436,8 @@ impl DaemonService {
             if let Some(caller) = &confine {
                 self.mark_lead_opened(&info.id, &caller.label).await;
             }
+            // The roster changed: a view subscriber re-reads it.
+            self.emit(EventFrame::Sessions);
             if let Some(guard) = launch_guard {
                 guard.commit(&info);
             }
@@ -3933,6 +4043,44 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn search_query(
+        &self,
+        req: thegn_svc::control::SearchQueryReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SearchQueryReply>> {
+        Box::pin(self.native_search_query(req))
+    }
+
+    fn search_replace(
+        &self,
+        req: thegn_svc::control::SearchReplaceReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SearchReplaceReply>> {
+        Box::pin(self.native_search_replace(req))
+    }
+
+    fn list_actions(&self) -> BoxFuture<'_, ControlResult<thegn_svc::control::ActionsListReply>> {
+        Box::pin(async { super::native_actions::list() })
+    }
+
+    fn invoke_action(
+        &self,
+        req: thegn_svc::control::ActionInvokeReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ActionInvokeReply>> {
+        Box::pin(async move { super::native_actions::invoke(self, req).await })
+    }
+
+    fn launch_catalog(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchCatalogReply>> {
+        Box::pin(async move { self.native_launch_catalog().await })
+    }
+
+    fn launch_open(
+        &self,
+        req: thegn_svc::control::LaunchOpenReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchOpenReply>> {
+        Box::pin(self.native_launch_open(req))
+    }
+
     fn env_status<'a>(
         &'a self,
         worktree: &'a str,
@@ -4024,12 +4172,35 @@ impl ControlApi for DaemonService {
         cols: u16,
         history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        // The un-principled entry is the local one (in-process host, tests).
+        self.attach_as(
+            LOCAL_PRINCIPAL,
+            client_id,
+            session,
+            kind,
+            rows,
+            cols,
+            history,
+        )
+    }
+
+    fn attach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         Box::pin(async move {
             check_pty_size(rows, cols)?;
             let tx = self.live_tx(session).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx
                 .send(SessionMsg::Attach {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
                     kind,
                     rows,
@@ -4062,12 +4233,42 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, None)
+    }
+
+    fn detach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(principal, client_id, session, None)
+    }
+
+    fn detach_subscription<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, subscription)
+    }
+
+    fn detach_subscription_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
             let tx = self.entry_tx(session).await?;
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = tx
                 .send(SessionMsg::Detach {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
+                    subscription,
                 })
                 .await;
             Ok(())
@@ -4105,6 +4306,44 @@ impl ControlApi for DaemonService {
                 entry.draft.note_keys(&bytes, now);
             }
             self.send_input_unheld(session, bytes).await
+        })
+    }
+
+    fn attach_admission(&self) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
+        // Process-global for the same reason as `ws_tickets`: one daemon
+        // process serves exactly one `DaemonService`, and a field would touch
+        // every construction site.
+        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::AttachAdmission> =
+            std::sync::LazyLock::new(Default::default);
+        Some(&ADMISSION)
+    }
+
+    fn feed_admission(&self) -> Option<&thegn_svc::control::stream_guard::FeedAdmission> {
+        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::FeedAdmission> =
+            std::sync::LazyLock::new(thegn_svc::control::stream_guard::AttachAdmission::feeds);
+        Some(&ADMISSION)
+    }
+
+    fn paste<'a>(&'a self, session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            if text.len() > thegn_svc::control::MAX_PASTE_BYTES {
+                return Err(ControlError::ResourceExhausted(format!(
+                    "paste exceeds {} bytes",
+                    thegn_svc::control::MAX_PASTE_BYTES
+                )));
+            }
+            // Same takeover rule as `send_input`: a paste is never a
+            // Lead-confined input (the Lead cannot attach), so a human pasting
+            // into a Lead-opened worker takes it over.
+            if let Some(entry) = self.sessions.lock().await.get_mut(session)
+                && entry.lead_opener.take().is_some()
+            {
+                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+            }
+            let tx = self.live_tx(session).await?;
+            tx.send(SessionMsg::Paste { text })
+                .await
+                .map_err(|_| Self::not_found(session))
         })
     }
 
@@ -4157,6 +4396,39 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn send_input_sequenced<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(async move {
+            // Same takeover rule as `send_input`: a sequenced input is never a
+            // Lead-confined one, so the user typing through an attach stream
+            // takes the session over and the Lead may no longer type into it.
+            if let Some(entry) = self.sessions.lock().await.get_mut(session)
+                && entry.lead_opener.take().is_some()
+            {
+                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+            }
+            let tx = self.live_tx(session).await?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(SessionMsg::SequencedStdin {
+                principal: principal.to_owned(),
+                client_id: client_id.to_owned(),
+                seq,
+                bytes,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Self::not_found(session))?;
+            reply_rx
+                .await
+                .map_err(|_| Self::not_found(session))
+        })
+    }
     fn resize<'a>(
         &'a self,
         session: &'a str,
@@ -4249,6 +4521,24 @@ impl ControlApi for DaemonService {
                     // tearing down, which is what Kill asked for.
                     let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     self.on_session_busy(session).await; // drop any lease with it
+                    // Closing a session closes the sessions it opened (a hosted
+                    // TUI's panes), so they are not left running unowned. A
+                    // parent that merely EXITS does not cascade: its children
+                    // follow the ordinary detach / relay-lease rule, exactly as
+                    // when a TUI quits normally.
+                    let children: Vec<String> = self
+                        .sessions
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(_, entry)| entry.meta.parent_session.as_deref() == Some(session))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for child in children {
+                        if let Err(error) = self.kill(&child).await {
+                            tracing::warn!(target: "thegn::daemon", parent = %session, %child, %error, "could not close a child session");
+                        }
+                    }
                     Ok(())
                 }
                 // Killing something already dead is what the caller wanted.
@@ -4615,7 +4905,7 @@ impl ControlApi for DaemonService {
                     db.worktrees()
                 })
                 .await?;
-            tokio::task::spawn_blocking(move || {
+            let worktrees = tokio::task::spawn_blocking(move || {
                 let observations = crate::worktree_snapshot::observe_rows(
                     &*crate::git_handle::get(),
                     &rows,
@@ -4624,6 +4914,7 @@ impl ControlApi for DaemonService {
                 );
                 rows.into_iter()
                     .map(|r| thegn_svc::control::WorktreeInfo {
+                        id: super::views::worktree_id(&r.worktree),
                         path: r.worktree.clone(),
                         branch: observations
                             .get(&r.worktree)
@@ -4639,7 +4930,13 @@ impl ControlApi for DaemonService {
             .await
             .map_err(|e| {
                 ControlError::Internal(anyhow::anyhow!("worktree snapshot task join: {e}"))
-            })
+            })?;
+            let roster = worktrees
+                .iter()
+                .map(|worktree| (worktree.id.clone(), worktree.path.clone()))
+                .collect::<Vec<_>>();
+            self.views.register_paths(&roster);
+            Ok(worktrees)
         })
     }
 
@@ -4650,15 +4947,38 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
+            let location = self
+                .with_db({
+                    let wt = wt.clone();
+                    move |db| {
+                        use thegn_core::store::WorkspaceStore;
+                        Ok(db
+                            .worktrees()?
+                            .into_iter()
+                            .find(|row| row.worktree == wt)
+                            .map(|row| row.location)
+                            .unwrap_or_default())
+                    }
+                })
+                .await?;
             tokio::task::spawn_blocking(move || {
-                let loc = thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(&wt));
+                let loc = thegn_core::remote::GitLoc::from_db(&wt, Some(&location));
+                if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
+                    anyhow::bail!("remote worktree is unavailable in bridged-only status mode");
+                }
                 let files = CliGit.status(&loc)?;
+                // The discard blobs of the listed files, in one git call.
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                let blobs =
+                    super::cr1_rows::worktree_blobs(&loc, std::path::Path::new(&wt), &paths);
                 Ok::<_, anyhow::Error>(
                     files
-                        .into_iter()
-                        .map(|f| GitFileStatus {
-                            path: f.path,
+                        .iter()
+                        .zip(blobs)
+                        .map(|(f, blob)| GitFileStatus {
+                            path: f.path.clone(),
                             code: format!("{}{}", f.staged, f.unstaged),
+                            blob,
                         })
                         .collect(),
                 )
@@ -4675,15 +4995,22 @@ impl ControlApi for DaemonService {
         paths: &'a [String],
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            // Staging takes the index lock: it must not overlap a commit, a
+            // sync or any other mutation on this worktree.
+            let reservation = super::native_rows::reserve_git_mutation(worktree)?;
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
             let paths = paths.to_vec();
-            tokio::task::spawn_blocking(move || {
-                crate::gitmut::control_stage(std::path::Path::new(&wt), &paths)
+            let done = super::native_rows::spawn_git_mutation(Some(reservation), {
+                let wt = wt.clone();
+                move || crate::gitmut::control_stage(std::path::Path::new(&wt), &paths)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
-            .map_err(ControlError::Internal)
+            .map_err(ControlError::Internal);
+            // The panel's git section changed.
+            self.views.poke(&thegn_core::view::TopicId::Panel(wt));
+            done
         })
     }
 
@@ -4692,16 +5019,42 @@ impl ControlApi for DaemonService {
         worktree: &'a str,
         message: &'a str,
     ) -> BoxFuture<'a, ControlResult<String>> {
+        self.git_commit_guarded(worktree, message, None)
+    }
+
+    fn git_commit_guarded<'a>(
+        &'a self,
+        worktree: &'a str,
+        message: &'a str,
+        expected_index_tree: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<String>> {
         Box::pin(async move {
+            let _reservation = super::native_rows::reserve_git_mutation(worktree)?;
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
             let message = message.to_string();
-            tokio::task::spawn_blocking(move || {
-                crate::gitmut::control_commit(std::path::Path::new(&wt), &message)
+            let expected = expected_index_tree.map(str::to_owned);
+            let done = super::native_rows::spawn_git_mutation(Some(_reservation), {
+                let wt = wt.clone();
+                move || {
+                    crate::gitmut::control_commit(
+                        std::path::Path::new(&wt),
+                        &message,
+                        expected.as_deref(),
+                    )
+                }
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
-            .map_err(ControlError::Internal)
+            .map_err(|error| {
+                match error.downcast_ref::<crate::gitmut::IndexChanged>() {
+                    Some(changed) => ControlError::FailedPrecondition(changed.to_string()),
+                    None => ControlError::Internal(error),
+                }
+            });
+            // The panel's git section changed.
+            self.views.poke(&thegn_core::view::TopicId::Panel(wt));
+            done
         })
     }
 
@@ -4852,6 +5205,13 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn pr_queue_list<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, ControlResult<thegn_svc::control::PrQueueListReply>> {
+        Box::pin(async move { self.native_pr_queue_list(repo).await })
+    }
+
     /// `ci.runs`: cache-first run history. A provider miss is deliberately
     /// isolated in `spawn_blocking`; control requests must never make the
     /// daemon's async runtime wait on `gh`/`glab`.
@@ -4870,11 +5230,43 @@ impl ControlApi for DaemonService {
             };
             let path_string = path.to_string_lossy().into_owned();
             self.confine_worktree(&path_string).await?;
+            let location = self
+                .with_db({
+                    let path_string = path_string.clone();
+                    move |db| {
+                        use thegn_core::store::WorkspaceStore;
+                        Ok(db
+                            .worktrees()?
+                            .into_iter()
+                            .find(|row| row.worktree == path_string)
+                            .map(|row| row.location)
+                            .unwrap_or_default())
+                    }
+                })
+                .await?;
+            let registered_loc = thegn_core::remote::GitLoc::from_db(&path_string, Some(&location));
+            if registered_loc.is_remote() && thegn_svc::bridge::for_loc(&registered_loc).is_none() {
+                return Err(ControlError::Unavailable(
+                    "remote CI status is unavailable while its sandbox is suspended".into(),
+                ));
+            }
             let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
             let branch_path = path.clone();
+            let branch_location = location.clone();
             let branch_cfg = self.config.ci.clone();
-            let (branch, context, repo_root) = tokio::task::spawn_blocking(move || {
-                let loc = thegn_core::remote::GitLoc::for_worktree(&branch_path);
+            let (branch, context, repo_root, caps) = tokio::task::spawn_blocking(move || {
+                let loc = thegn_core::remote::GitLoc::from_db(
+                    &branch_path.to_string_lossy(),
+                    Some(&branch_location),
+                );
+                if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
+                    return (
+                        None,
+                        None,
+                        branch_path.clone(),
+                        thegn_svc::control::CiControlCaps::default(),
+                    );
+                }
                 let branch = loc
                     .git_out(&["rev-parse", "--abbrev-ref", "HEAD"])
                     // A detached HEAD reports the literal "HEAD": that is not a
@@ -4882,9 +5274,18 @@ impl ControlApi for DaemonService {
                     // may use it.
                     .filter(|branch| !branch.is_empty() && branch != "HEAD");
                 let context = thegn_svc::ci::cache_context(&loc, &branch_cfg);
+                let caps = thegn_svc::ci::provider_for(&loc, &branch_cfg)
+                    .map(|provider| provider.caps())
+                    .map(|caps| thegn_svc::control::CiControlCaps {
+                        rerun_all: caps.rerun_all,
+                        rerun_failed: caps.rerun_failed,
+                        rerun_failed_or_canceled: caps.rerun_failed_or_canceled,
+                        cancel: caps.cancel,
+                    })
+                    .unwrap_or_default();
                 let repo_root = thegn_core::repo::main_worktree(&branch_path)
                     .unwrap_or_else(|| branch_path.clone());
-                (branch, context, repo_root)
+                (branch, context, repo_root, caps)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI runs task join: {e}")))?;
@@ -4936,6 +5337,7 @@ impl ControlApi for DaemonService {
                     source: "cache".into(),
                     fetched_at,
                     stale_reason: None,
+                    caps,
                 });
             }
 
@@ -4955,6 +5357,7 @@ impl ControlApi for DaemonService {
             // configured history depth and truncate only this reply.
             let fetch_limit = crate::ci_refresh::daemon_ci_provider_limit(requested, cfg.max_runs);
             let provider_path = path.clone();
+            let provider_location = location.clone();
             let provider_branch = branch.clone();
             let runs_permit =
                 acquire_fetch_permit(&CI_RUNS_FETCH_PERMITS, CI_RUNS_FETCH_PERMIT_WAIT)
@@ -4964,7 +5367,10 @@ impl ControlApi for DaemonService {
             let _cancel_on_drop = CancelOnDrop(cancel.clone());
             let fetched = tokio::task::spawn_blocking(move || {
                 let _runs_permit = runs_permit;
-                let loc = thegn_core::remote::GitLoc::for_worktree(&provider_path);
+                let loc = thegn_core::remote::GitLoc::from_db(
+                    &provider_path.to_string_lossy(),
+                    Some(&provider_location),
+                );
                 match thegn_svc::ci::provider_and_context_for_cancellable(&loc, &cfg, cancel) {
                     Some((client, context)) => (
                         Some(
@@ -5024,6 +5430,7 @@ impl ControlApi for DaemonService {
                 source: reply.source.into(),
                 fetched_at: reply.fetched_at,
                 stale_reason: reply.stale_reason,
+                caps,
             })
         })
     }
@@ -5238,6 +5645,20 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn ci_rerun(
+        &self,
+        req: thegn_svc::control::CiRerunReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiRerunReply>> {
+        Box::pin(self.native_ci_rerun(req))
+    }
+
+    fn ci_cancel(
+        &self,
+        req: thegn_svc::control::CiCancelReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiCancelReply>> {
+        Box::pin(self.native_ci_cancel(req))
+    }
+
     /// `calendar.events`: the recurrence-expanded occurrences in `[from, to]`
     /// as a flat, start-sorted list, with `skipped_rows` and `incomplete`
     /// reporting cache rows that could not be decoded or expanded. The
@@ -5349,6 +5770,7 @@ impl ControlApi for DaemonService {
                 })
                 .await?;
             super::lead_caps::feed::notification(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
             Ok(id)
         })
     }
@@ -5484,6 +5906,8 @@ impl ControlApi for DaemonService {
                 worktree: Some(worktree),
                 already_capped: true,
                 automation_origin: request.automation_origin,
+                program: None,
+                parent_session: None,
                 ..Default::default()
             })
             .await
@@ -6192,6 +6616,7 @@ impl ControlApi for DaemonService {
                     other => other,
                 })?;
             super::lead_caps::feed::dispatch_status(&self.events, dispatch.id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             Ok(dispatch)
         })
     }
@@ -6211,6 +6636,7 @@ impl ControlApi for DaemonService {
                 other => other,
             })?;
             super::lead_caps::feed::dispatch_status(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             if status == thegn_core::issue::AgentDispatchStatus::Done {
                 super::stage_executor::kick_row(id);
             }
@@ -6244,6 +6670,7 @@ impl ControlApi for DaemonService {
                     other => other,
                 })?;
             super::lead_caps::feed::dispatch_status(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             if status == thegn_core::issue::AgentDispatchStatus::Done {
                 super::stage_executor::kick_row(id);
             }
@@ -6428,6 +6855,14 @@ impl ControlApi for DaemonService {
             thegn_core::git_operand::branch_name(&seed)
                 .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
+            // The caller's `base`, else its template's: an unknown template is
+            // refused before anything runs, and the ref is verified against the
+            // repository inside the plan phase below.
+            let explicit_base = super::native_rows::requested_base(
+                &cfg,
+                req.base.as_deref(),
+                req.template.as_deref(),
+            )?;
             let join = |e: tokio::task::JoinError| {
                 ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
             };
@@ -6450,7 +6885,10 @@ impl ControlApi for DaemonService {
                     .ok_or_else(|| {
                         anyhow::anyhow!("worktrees.create: no git repo (pass `repo`)")
                     })?;
-                let base = wt::resolve_base(&root, &cfg1);
+                let base = match &explicit_base {
+                    Some(base) => super::native_rows::verified_base(&root, base)?,
+                    None => wt::resolve_base(&root, &cfg1),
+                };
                 let taken =
                     taken_or_refuse(&root).map_err(|e| anyhow::anyhow!("worktrees.create: {e}"))?;
                 let (branch, reservation) = CreateReservation::claim(&root, &seed1, &taken);
@@ -6461,7 +6899,7 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(join)?
-            .map_err(ControlError::Internal)?;
+            .map_err(super::native_rows::map_create_plan_error)?;
             let (root, base, branch, path, _reservation) = plan;
 
             // Phase 2 (short DB lock): the workspace slug and the trust approvals
@@ -6613,7 +7051,11 @@ impl ControlApi for DaemonService {
                 })
                 .await?;
             }
+            // A new worktree changes what `worktrees` lists and which panel
+            // ids exist, whether or not anyone follows `worktrees`.
+            self.views.roster_changed();
             Ok(thegn_svc::control::WorktreeInfo {
+                id: super::views::worktree_id(&wt_str),
                 path: wt_str,
                 branch,
                 repo_root: root_s,
@@ -6880,6 +7322,127 @@ impl ControlApi for DaemonService {
         })
     }
 
+    // The rows behind the TUI's own actions live in `native_rows` (one inherent
+    // method per row); these are the trait's side of each.
+    fn git_sync(
+        &self,
+        req: thegn_svc::control::GitSyncReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitSyncReply>> {
+        Box::pin(self.native_git_sync(req))
+    }
+
+    fn git_diff(
+        &self,
+        query: thegn_svc::control::GitDiffQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitDiffReply>> {
+        Box::pin(self.native_git_diff(query))
+    }
+
+    fn git_unstage(
+        &self,
+        req: thegn_svc::control::GitUnstageReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitUnstageReply>> {
+        Box::pin(self.native_git_unstage(req))
+    }
+
+    fn git_discard(
+        &self,
+        req: thegn_svc::control::GitDiscardReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitDiscardReply>> {
+        Box::pin(self.native_git_discard(req))
+    }
+
+    fn git_stage_lines(
+        &self,
+        req: thegn_svc::control::GitStageLinesReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitStageLinesReply>> {
+        Box::pin(self.native_git_stage_lines(req))
+    }
+
+    fn bindings_list(
+        &self,
+        query: thegn_svc::control::BindingsQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_bindings_list(query))
+    }
+
+    fn bindings_set(
+        &self,
+        req: thegn_svc::control::BindingSetReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_bindings_set(req))
+    }
+
+    fn workspaces_list(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorkspaceInfo>>> {
+        Box::pin(self.native_workspaces_list())
+    }
+
+    fn workspace_add(
+        &self,
+        req: thegn_svc::control::WorkspaceAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorkspaceInfo>> {
+        Box::pin(self.native_workspace_add(req))
+    }
+
+    fn workspace_remove(
+        &self,
+        req: thegn_svc::control::WorkspaceRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorkspaceRemoveReply>> {
+        Box::pin(self.native_workspace_remove(req))
+    }
+
+    fn worktree_remove(
+        &self,
+        req: thegn_svc::control::WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
+        Box::pin(self.native_worktree_remove(req))
+    }
+
+    fn worktree_rename(
+        &self,
+        req: thegn_svc::control::WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+        Box::pin(self.native_worktree_rename(req))
+    }
+
+    fn sidebar_reorder(
+        &self,
+        req: thegn_svc::control::SidebarReorderReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(self.native_sidebar_reorder(req))
+    }
+
+    fn pool_target_adjust(
+        &self,
+        req: thegn_svc::control::PoolTargetReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PoolTargetReply>> {
+        Box::pin(self.native_pool_target_adjust(req))
+    }
+
+    fn notify_mark_read(
+        &self,
+        req: thegn_svc::control::NotifyMarkReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            self.native_notify_mark_read(req).await?;
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
+            Ok(())
+        })
+    }
+
+    fn notify_mark_all_read(
+        &self,
+        req: thegn_svc::control::NotifyMarkAllReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            self.native_notify_mark_all_read(req).await?;
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
+            Ok(())
+        })
+    }
+
     /// `agent.sessions`: a bounded filesystem scan of each harness's local
     /// session store. Off the runtime's worker threads (`spawn_blocking`) — it
     /// reads potentially many transcript heads. The DB supplies the tracked
@@ -6944,6 +7507,54 @@ impl ControlApi for DaemonService {
         });
     }
 
+    fn ws_tickets(&self) -> Option<&thegn_svc::control::ws_ticket::WsTicketStore> {
+        // One table per daemon process, shared by every listener (a ticket
+        // minted over the unix socket also opens a TCP WebSocket). Memory
+        // only: never persisted, gone on restart. Process-global rather than a
+        // `DaemonService` field so the struct's construction sites stay as
+        // they are; a daemon process serves exactly one `DaemonService`.
+        static WS_TICKETS: std::sync::LazyLock<thegn_svc::control::ws_ticket::WsTicketStore> =
+            std::sync::LazyLock::new(Default::default);
+        Some(&WS_TICKETS)
+    }
+
+    fn subscribe_views(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ViewSubscription>> {
+        Box::pin(async move { Ok(self.views.connect()) })
+    }
+
+    fn view_get<'a>(
+        &'a self,
+        topic: &'a thegn_core::view::TopicId,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::view::ViewReply>> {
+        Box::pin(async move { self.views.get(topic).await })
+    }
+
+    fn view_topic_user_level(&self, topic: &thegn_core::view::TopicId) -> bool {
+        super::views::spec_for(topic).is_some_and(|spec| spec.user_level)
+    }
+
+    fn features(&self) -> Vec<String> {
+        let mut features = super::views::features();
+        // `paste` message on the attach upstream (bracketed + sanitised by the
+        // daemon per the session's mode), and the typed `pending_approval`
+        // error code for a token awaiting operator approval.
+        features.push("attach-paste".to_owned());
+        // `resize=keep` on the attach query: a reconnect never resizes the
+        // shared PTY, and a re-attach of a held subscription never does either.
+        features.push("attach-keep-size".to_owned());
+        features.push("error-pending-approval".to_owned());
+        // `OpenSpec.program = "tui"` and the `parent_session` marker.
+        features.push("session-program-tui".to_owned());
+        features.push("session-parent".to_owned());
+        features.push("git-index.v1".to_owned());
+        features.push("ci-control.v1".to_owned());
+        features.push("search.v1".to_owned());
+        features.push("launch.v1".to_owned());
+        features
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<Arc<EventFrame>> {
         self.events.subscribe()
     }
@@ -6951,6 +7562,11 @@ impl ControlApi for DaemonService {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.shutdown_sessions().await;
+            // Blocking file writes: not on the runtime's worker threads.
+            let views = self.views.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || views.flush_snapshots()).await {
+                tracing::debug!(target: "thegn::views", %error, "snapshot flush task failed");
+            }
             self.shutdown.cancel();
         })
     }
@@ -6987,7 +7603,7 @@ fn redact_session_search_line(line: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7814,6 +8430,7 @@ mod tests {
                 created_at_ms: 0,
                 pid: None,
                 forked_from: None,
+                parent_session: None,
             },
             live: Arc::new(Mutex::new(LiveMeta {
                 rows: 24,
@@ -8460,6 +9077,7 @@ mod tests {
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -11357,7 +11975,7 @@ esac
 
     /// [`service`] with a caller-supplied config — the transport-retry tests
     /// shrink the backoff so a park→re-check cycle runs in milliseconds.
-    fn service_with_config(
+    pub(crate) fn service_with_config(
         grace_ms: i64,
         config: thegn_core::config::Config,
     ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
@@ -11393,6 +12011,7 @@ esac
             native_ids: Mutex::new(HashMap::new()),
             spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: super::super::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("in-memory db"))),
             grace_ms,
@@ -11405,7 +12024,7 @@ esac
                 std::process::id(),
                 NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             )),
-            endpoint: "/run/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
         };
         (svc, rx)
@@ -12883,6 +13502,49 @@ esac
         );
     }
 
+    /// A human paste into a Lead-opened worker takes the session over, the same
+    /// as typing does: the Lead's right to type into it is revoked.
+    #[tokio::test]
+    async fn a_paste_takes_a_lead_opened_session_over() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions.lock().await.insert(
+            "s1".into(),
+            SessionEntry {
+                msg_tx,
+                meta: SessionMeta {
+                    id: "s1".into(),
+                    worktree: None,
+                    program: "claude".into(),
+                    cwd: None,
+                    created_at_ms: 0,
+                    pid: None,
+                    forked_from: None,
+                    parent_session: None,
+                },
+                live: Arc::new(Mutex::new(LiveMeta {
+                    rows: 24,
+                    cols: 80,
+                    attached: 0,
+                    ..Default::default()
+                })),
+                recipe: None,
+                process: None,
+                lead_opener: Some("lead:g/0".into()),
+            },
+        );
+        svc.paste("s1", "echo hi".into()).await.expect("paste is delivered");
+        assert!(
+            matches!(msg_rx.recv().await, Some(SessionMsg::Paste { .. })),
+            "the paste reaches the session"
+        );
+        assert_eq!(
+            svc.sessions.lock().await.get("s1").unwrap().lead_opener,
+            None,
+            "the Lead no longer owns the session's input"
+        );
+    }
+
     /// A supervisor waiting for a line the agent never printed still has to
     /// learn how the run ended. The actor buries the tombstone before dropping
     /// its matchers, so by the time the waiter sees a closed channel the exit
@@ -12906,6 +13568,7 @@ esac
                     created_at_ms: 0,
                     pid: None,
                     forked_from: None,
+                    parent_session: None,
                 },
                 live: Arc::new(Mutex::new(LiveMeta {
                     rows: 24,
@@ -15628,6 +16291,7 @@ esac
             created_at_ms: 0,
             pid: None,
             forked_from: None,
+            parent_session: None,
         };
         let live = Arc::new(Mutex::new(LiveMeta {
             rows: 24,
@@ -15663,6 +16327,7 @@ esac
                             bytes: vec![],
                         },
                         frames: rx,
+                        subscription: None,
                     }));
                 }
             }
@@ -15694,6 +16359,135 @@ esac
         assert!(
             leases(&svc).is_empty(),
             "an interactive attach cancels the relay grace"
+        );
+    }
+
+    fn tui_spec() -> OpenSpec {
+        OpenSpec {
+            program: Some(thegn_svc::control::SessionProgram::Tui),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        }
+    }
+
+    /// The daemon picks the binary: a `Tui` program becomes a raw launch of the
+    /// daemon's own executable, with the caller's terminal-identity env intact.
+    #[test]
+    fn a_tui_program_resolves_to_the_daemons_own_executable() {
+        let exe = std::path::PathBuf::from("/opt/thegn/bin/thegn");
+        let resolved = resolve_program(tui_spec(), Some(exe.clone())).unwrap();
+        assert_eq!(resolved.argv, vec!["/opt/thegn/bin/thegn".to_string()]);
+        assert_eq!(resolved.program, None, "downstream sees an ordinary launch");
+        assert_eq!(resolved.env, tui_spec().env);
+        // No program: the spec is untouched, whatever the executable.
+        let raw = OpenSpec {
+            argv: vec!["sh".into()],
+            ..Default::default()
+        };
+        assert_eq!(resolve_program(raw.clone(), None).unwrap(), raw);
+    }
+
+    /// The refusals: ambiguity with `argv`/`agent`, any environment key beyond
+    /// the terminal-identity allowlist (refused, not silently dropped), and a
+    /// daemon that cannot find itself.
+    #[test]
+    fn a_daemon_chosen_program_refuses_what_is_not_the_clients_to_set() {
+        let exe = Some(std::path::PathBuf::from("/opt/thegn/bin/thegn"));
+        let with_argv = OpenSpec {
+            argv: vec!["thegn".into()],
+            ..tui_spec()
+        };
+        let with_agent = OpenSpec {
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "claude".into(),
+                prompt: String::new(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..tui_spec()
+        };
+        for spec in [with_argv, with_agent] {
+            assert!(
+                matches!(
+                    resolve_program(spec, exe.clone()),
+                    Err(ControlError::InvalidArgument(_))
+                ),
+                "program is exclusive of argv and agent"
+            );
+        }
+        for key in [
+            "PATH",
+            "LD_PRELOAD",
+            "THEGN_CONTROL_SOCKET",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+        ] {
+            let spec = OpenSpec {
+                env: vec![("TERM".into(), "xterm".into()), (key.into(), "x".into())],
+                ..tui_spec()
+            };
+            match resolve_program(spec, exe.clone()) {
+                Err(ControlError::InvalidArgument(message)) => {
+                    assert!(message.contains(key), "{message}");
+                }
+                other => panic!("{key} must be refused, got {other:?}"),
+            }
+        }
+        for key in thegn_svc::control::SESSION_PROGRAM_ENV_ALLOWLIST {
+            let spec = OpenSpec {
+                env: vec![((*key).into(), "x".into())],
+                ..tui_spec()
+            };
+            assert!(resolve_program(spec, exe.clone()).is_ok(), "{key}");
+        }
+        assert!(matches!(
+            resolve_program(tui_spec(), None),
+            Err(ControlError::Unavailable(_))
+        ));
+    }
+
+    /// Closing a session closes the sessions it opened (a hosted TUI's panes)
+    /// and only those; a sibling that merely shares no parent is untouched.
+    #[tokio::test]
+    async fn killing_a_session_kills_the_sessions_it_opened() {
+        let (svc, _rx) = service(0);
+        let mut receivers = HashMap::new();
+        for (id, parent) in [
+            ("tui", None),
+            ("pane1", Some("tui")),
+            ("pane2", Some("tui")),
+            ("grandchild", Some("pane1")),
+            ("other", None),
+        ] {
+            let (msg_tx, msg_rx) = mpsc::channel(4);
+            let mut entry = shutdown_test_entry(msg_tx);
+            entry.meta.id = id.into();
+            entry.meta.parent_session = parent.map(str::to_string);
+            svc.sessions.lock().await.insert(id.into(), entry);
+            receivers.insert(id, msg_rx);
+        }
+        svc.kill("tui").await.unwrap();
+        for id in ["tui", "pane1", "pane2", "grandchild"] {
+            assert!(
+                matches!(
+                    receivers.get_mut(id).unwrap().try_recv(),
+                    Ok(SessionMsg::Kill)
+                ),
+                "{id} must be killed with its ancestor"
+            );
+        }
+        assert!(
+            receivers.get_mut("other").unwrap().try_recv().is_err(),
+            "an unrelated session is untouched"
         );
     }
 
@@ -16142,6 +16936,52 @@ esac
             "aborted server task reports cancellation"
         );
         drop(root); // owns and removes the private socket directory
+    }
+
+    /// A session opened by a session is marked with it (only when the claimed
+    /// parent really is a live session), the marker reaches the roster, and an
+    /// explicit kill of the parent closes the child.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_opened_by_a_session_carry_and_follow_their_parent() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _events) = service(0);
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let spec = |parent: Option<&str>| OpenSpec {
+            argv: vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()],
+            rows: 24,
+            cols: 80,
+            parent_session: parent.map(str::to_string),
+            ..Default::default()
+        };
+        let tui = svc.open(spec(None)).await.expect("open the parent");
+        assert_eq!(tui.parent_session, None);
+        let pane = svc.open(spec(Some(&tui.id))).await.expect("open a child");
+        assert_eq!(pane.parent_session.as_deref(), Some(tui.id.as_str()));
+        let forged = svc
+            .open(spec(Some("not-a-session")))
+            .await
+            .expect("an unknown parent is ignored, not an error");
+        assert_eq!(
+            forged.parent_session, None,
+            "only a live session can be a parent"
+        );
+
+        let rows = svc.list_sessions().await.unwrap();
+        let listed = rows.iter().find(|r| r.id == pane.id).expect("child listed");
+        assert_eq!(listed.parent_session.as_deref(), Some(tui.id.as_str()));
+
+        svc.kill(&tui.id).await.unwrap();
+        let outcome = svc
+            .wait(
+                &pane.id,
+                thegn_svc::control::WaitCondition::Exited,
+                Some(10_000),
+            )
+            .await
+            .expect("the child is closed with its parent");
+        assert!(outcome.matched, "the child exited");
+        svc.kill(&forged.id).await.unwrap();
     }
 
     /// Exercise the actual control-plane fork through `ControlApi`. This keeps
@@ -17401,6 +18241,7 @@ esac
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -17521,6 +18362,22 @@ mod identity_env_tests {
         assert_eq!(
             out.iter().filter(|(k, _)| k == "THEGN_SESSION_ID").count(),
             1
+        );
+    }
+
+    #[test]
+    fn an_unbound_endpoint_is_not_exported() {
+        // Even a caller-supplied THEGN_CONTROL_SOCKET is dropped (the daemon's
+        // alone to set), so nothing names a path that is not bound.
+        let env = vec![(
+            "THEGN_CONTROL_SOCKET".to_string(),
+            "/elsewhere.sock".to_string(),
+        )];
+        let out = session_identity_env("abc123", "", &env);
+        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
+        assert!(
+            out.iter().all(|(key, _)| key != "THEGN_CONTROL_SOCKET"),
+            "{out:?}"
         );
     }
 

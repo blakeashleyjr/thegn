@@ -1,0 +1,108 @@
+# Every control Verb is either reachable through ControlHandle on BOTH transports
+# (a `Verb::X` mention inside a handle method that has a socket arm and an
+# in-process arm, called by the parity script) or listed here with a reason.
+# Shrink-only: a verb that gains a handle method must leave this list (the
+# test fails on a stale row); a new verb must be wired or listed with a reason.
+verb	reason
+MigrateSession	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ForkSession	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+Detach	stream-close: a LiveStream detaches itself when its socket closes; there is no separate handle call
+OpenWorktree	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+OpenEditor	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+PreviewFetch	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+Split	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+LaunchPreset	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+RecordSession	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+GitStatus	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+GitStage	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+GitCommit	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+MergeList	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+MergeAdd	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+MergeClear	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+CalendarEvents	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+CalendarClocks	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+CalendarIngest	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+LeaseStatus	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+Me	gui-http: the native client reaches it over its own HTTP transport (thegn-client); not a compositor call
+Hello	gui-http: the native client reaches it over its own HTTP transport (thegn-client); not a compositor call
+ActionsInvoke	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+WsTicket	gui-http: the native client reaches it over its own HTTP transport (thegn-client); not a compositor call
+IssuePairing	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ListPairings	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+Shutdown	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+PrStatus	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+CiRuns	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+CiLogs	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+NotifyPush	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+DoctorBundle	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretSet	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretRm	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretMigrate	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretAudit	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SecretSshRotate	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+McpProxyStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+McpProxyReload	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+PluginsStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectCreate	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectRename	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectRemove	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectAssign	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ProjectNewFeature	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+IssuesList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+IssuesGet	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+IssuesUpdate	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+IssuesComment	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesPut	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesSetStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesVerify	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesWait	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesReport	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesNote	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+DispatchesStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+WorktreeCreate	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+FolderAssign	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+WorktreeSandboxProfile	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+WorktreeSandboxProfileSet	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SearchQuery	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+SearchReplace	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
+HostDiscover	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ContainersList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ContainersControl	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ContainersPrune	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SemanticMap	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SemanticBlastRadius	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+AgentSessions	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+AgentList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+AutomationsList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+AutomationsTest	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ToolsRun	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SkillsList	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+SkillsSeed	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ModelProxyStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ModelProxyStats	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+AutopilotStatus	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ModelProxyStart	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ModelProxyStop	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
+ApprovalsList	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+ApprovalsRedeem	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+ApprovalsRequest	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+ApprovalsResolve	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsEnable	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsHalt	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsPause	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsPut	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsResume	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsRm	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AutomationsRuns	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+EnvStatus	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+FleetList	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+McpProxyProfileEnv	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+MergeDrain	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+NotificationsAck	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+NotificationsList	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+OverviewGet	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+ProducersStatus	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+AgentDispatch	mcp-only: reached through the MCP server's agent.dispatch tool, which writes its roster row in the MCP process; the compositor never calls it

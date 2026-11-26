@@ -78,14 +78,15 @@ location, `thegn config edit` to create or change it, and `thegn config validate
 to check it. Every key is listed in [[config-reference]]; [[configuration]]
 explains how settings are layered.
 
-| What             | Where                                                                           |
-| ---------------- | ------------------------------------------------------------------------------- |
-| Config file      | `$XDG_CONFIG_HOME/thegn/config.toml` (default: `~/.config/thegn/config.toml`)   |
-| Per-repo overlay | `.thegn.toml` in the repository root                                            |
-| State database   | `$XDG_STATE_HOME/thegn/thegn.db` (default: `~/.local/state/thegn/thegn.db`)     |
-| Crash reports    | `$XDG_STATE_HOME/thegn/crash` (default: `~/.local/state/thegn/crash`)           |
-| Log file         | `$XDG_STATE_HOME/thegn/logs/thegn.log` (`[log] file = true` or `THEGN_LOG` set) |
-| New worktrees    | `~/.thegn/worktrees/<repo>/<label>--<digest>` by default                        |
+| What               | Where                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| Config file        | `$XDG_CONFIG_HOME/thegn/config.toml` (default: `~/.config/thegn/config.toml`)                 |
+| Per-repo overlay   | `.thegn.toml` in the repository root                                                          |
+| State database     | `$XDG_STATE_HOME/thegn/thegn.db` (default: `~/.local/state/thegn/thegn.db`)                   |
+| Client preferences | `$XDG_STATE_HOME/thegn/client-prefs.json` (default: `~/.local/state/thegn/client-prefs.json`) |
+| Crash reports      | `$XDG_STATE_HOME/thegn/crash` (default: `~/.local/state/thegn/crash`)                         |
+| Log file           | `$XDG_STATE_HOME/thegn/logs/thegn.log` (`[log] file = true` or `THEGN_LOG` set)               |
+| New worktrees      | `~/.thegn/worktrees/<repo>/<label>--<digest>` by default                                      |
 
 On Unix, an empty or relative `XDG_CONFIG_HOME` or `XDG_STATE_HOME` is ignored
 and the corresponding default under `$HOME` is used.

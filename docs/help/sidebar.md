@@ -562,7 +562,9 @@ three sorts never move on their own, so it does nothing there.
 
 ## Width
 
-Four ways to set it, all persisted, all writing the same width:
+Four ways to set it, all persisted (with the rest of the sidebar's view
+state, in `client-prefs.json` under your state directory), all writing the same
+width:
 
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can

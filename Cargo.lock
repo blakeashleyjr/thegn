@@ -89,8 +89,6 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -108,7 +106,6 @@ dependencies = [
  "signal-hook 0.4.6",
  "unicode-width 0.2.3",
  "vte",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6620,17 +6617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustix-openpty"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1de16c7c59892b870a6336f185dc10943517f1327447096bbb7bb32cd85e2393"
-dependencies = [
- "errno",
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "rustls"
 version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6887,6 +6873,9 @@ name = "send_wrapper"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
+dependencies = [
+ "futures-core",
+]
 
 [[package]]
 name = "serde"
@@ -7692,6 +7681,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "thegn-client"
+version = "0.1.0-alpha.138"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.4.3",
+ "js-sys",
+ "libc",
+ "send_wrapper",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thegn-core",
+ "thegn-proto",
+ "thegn-svc",
+ "tokio",
+ "tokio-tungstenite",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "thegn-core"
 version = "0.1.0-alpha.182"
 dependencies = [
@@ -7725,6 +7738,7 @@ dependencies = [
  "thegn-core",
  "thegn-media",
  "thegn-proc",
+ "thegn-proto",
  "thegn-sandbox-proto",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit",
@@ -7760,7 +7774,6 @@ dependencies = [
 name = "thegn-host"
 version = "0.1.0-alpha.182"
 dependencies = [
- "alacritty_terminal",
  "anyhow",
  "axum",
  "base64 0.23.1",
@@ -7801,7 +7814,10 @@ dependencies = [
  "thegn-metrics",
  "thegn-plugin-ui",
  "thegn-proc",
+ "thegn-proto",
  "thegn-svc",
+ "thegn-term",
+ "thegn-ui-core",
  "thegn-voice",
  "tokei",
  "tokio",
@@ -7920,6 +7936,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "thegn-proto"
+version = "0.1.0-alpha.138"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "unicode-width 0.2.2",
+]
+
+[[package]]
 name = "thegn-proxy"
 version = "0.1.0-alpha.182"
 dependencies = [
@@ -8000,6 +8026,23 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.101.0",
  "zeroize",
+]
+
+[[package]]
+name = "thegn-term"
+version = "0.1.0-alpha.138"
+dependencies = [
+ "alacritty_terminal",
+ "web-time",
+]
+
+[[package]]
+name = "thegn-ui-core"
+version = "0.1.0-alpha.138"
+dependencies = [
+ "serde",
+ "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -8892,7 +8935,6 @@ dependencies = [
  "cursor-icon",
  "log",
  "memchr",
- "serde",
 ]
 
 [[package]]

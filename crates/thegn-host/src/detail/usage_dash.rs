@@ -5,10 +5,10 @@
 //! fields.
 //!
 //! Opened by `Action::OpenUsage`: the loop paints a loading shell instantly,
-//! `crate::actions::spawn_usage` gathers each harness's local state off-loop
-//! (`thegn_svc::usage::gather`), and [`apply_usage`] fills the live overlay when
-//! the payload lands on the refresh channel — file reads / live fetches never
-//! touch the loop.
+//! the service's `usage` topic gathers each harness's local state off-loop
+//! (`daemon::view_usage`, `thegn_svc::usage::gather`), and [`apply_usage`] fills
+//! the live overlay when the topic's body lands (`view_feed`) — file reads and
+//! live fetches never touch the loop.
 
 use super::{
     Cell, DetailContent, DetailOverlay, Placement, RowActs, Section, SectionsDetail, TableSection,
@@ -28,12 +28,13 @@ const TITLE: &str = "Usage";
 /// Bar width (cells) for each window's usage gauge.
 const BAR_W: usize = 24;
 
-/// The off-loop-gathered usage data, carried (boxed) over the loop's refresh
-/// channel.
-#[derive(Debug, Clone, Default)]
+/// The usage data the overlay lays out: what the `usage` topic carries, in the
+/// model's types.
 ///
-/// Carries no token rollup: that arrives on its own `RefreshKind`, because the
-/// scan behind it is far slower than a gather and must never delay one.
+/// Carries no token rollup: the overlay takes that from [`TokenRollupView`]
+/// separately, because the scan behind it is far slower than a gather and its
+/// result arrives on its own schedule.
+#[derive(Debug, Clone, Default)]
 pub struct UsagePayload {
     /// One entry per tracked account, in display order.
     pub accounts: Vec<AccountUsage>,
@@ -41,9 +42,6 @@ pub struct UsagePayload {
     /// first — the sparkline and the exhaustion forecast. Read back off-loop
     /// after the samples are written, so the loop never touches the DB.
     pub history: std::collections::BTreeMap<String, Vec<(i64, f32)>>,
-    /// Model-proxy spend rollup, computed off-loop from the audit tables during
-    /// the same poll (only when `[model_proxy]` is enabled). `None` otherwise.
-    pub proxy_spend: Option<thegn_core::proxy::stats::Rollup>,
 }
 
 /// Discard a spend result if the proxy was disabled while its poll was in flight.
@@ -196,11 +194,10 @@ pub fn usage_overlay(
     let payload = UsagePayload {
         accounts: accounts.to_vec(),
         history: history.clone(),
-        proxy_spend: proxy_spend.cloned(),
     };
     let mut sections = usage_sections(&payload, tokens, &visible_cfg).0;
     if cfg.enabled {
-        proxy_spend_sections(payload.proxy_spend.as_ref(), &mut sections);
+        proxy_spend_sections(proxy_spend, &mut sections);
     }
     shell(
         DetailContent::Sections(SectionsDetail {

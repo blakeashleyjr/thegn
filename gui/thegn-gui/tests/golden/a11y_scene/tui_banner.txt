@@ -1,0 +1,14 @@
+window "thegn"
+  status "TUI mode" [live] = "Starting thegn…  ·  Ctrl+Shift+Space returns to the native UI"
+  group "Masthead"
+    button "Open command palette" (actionable)
+    button "Toggle sidebar" [expanded] (actionable)
+    button "Toggle details panel" [expanded] (actionable)
+  tablist "Tabs"
+    button "New tab" (actionable)
+  group "Terminal panes"
+    group "Terminal: thegn" [focused] (actionable)
+      log "thegn output" [focused] (43 lines)
+      text "Cursor at row 1, column 1"
+  group "Status bar"
+    text "INTERACTIVE opening…  160×44"

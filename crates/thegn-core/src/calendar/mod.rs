@@ -26,6 +26,7 @@ pub mod recur;
 pub mod reminders;
 pub mod tz;
 pub mod validate;
+pub mod zone_math;
 
 pub use admission::{
     AdmissionBudget, AdmissionError, AdmissionLease, AdmissionLimit, AdmissionMeter, AdmissionPool,

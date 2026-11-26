@@ -126,6 +126,10 @@ for example `connect-root = "Alt ."`. Custom `[[actions]]` configured for the
 palette appear alongside built-in actions; see [[configuration]].
 
 Account, bundle, profile, identity, font and theme switchers are actions too.
+**Switch font** (`Alt-f`) in the GUI reports that only one bundled monospace
+face (DejaVu Sans Mono) is available; its regular, bold and oblique files are
+styles of that same family, not selectable terminal families. The Display
+settings tab shows the same status.
 **Switch identity** pins a named per-tool identity (git config, git SSH key,
 `gh` config, GnuPG home, agent accounts) at the focused scope. Each tool it
 sets overrides that credential for panes launched afterward, and tools it

@@ -1,0 +1,53 @@
+# Frontend files that import the service's own modules: the "frontend code
+# reaches the service only through ControlHandle" ratchet. A sibling of
+# test/api-bypass-ratchet.txt (owner decision 2026-11-18, openspec change
+# add-native-client; design in api-bypass-inventory.md section 7 and
+# docs/ARCHITECTURE.md "ControlHandle").
+#
+# THE RULE. Frontend code reaches the service only through `ControlHandle`
+# (crates/thegn-host/src/control_handle.rs): one typed handle with a socket
+# transport and an in-process transport behind the same methods. It does not
+# import `crate::daemon::` (DaemonService, the view hub, the pane client,
+# session actors and the rest), because that is how a second data path grows:
+# a frontend that can name `DaemonService` can call it, and a frontend that
+# calls it has skipped the authority check, the audit record and the stream
+# contract the handle applies on every transport.
+#
+# THE BOUNDARY. Scanned: every non-test file under crates/thegn-host/src. Not
+# scanned (service side or the handle itself): crates/thegn-host/src/daemon/**,
+# crates/thegn-host/src/control_handle* and tests, fixtures and test kits.
+# The pattern is file-level: a file is pinned while any non-comment line
+# matches `(crate|super)::daemon\b`.
+#
+# WHAT THE PINNED FILES ARE. Some are legitimate for good: `cmd/daemon.rs` and
+# `handlers/daemon_lifecycle.rs` start, stop and probe the daemon *process*,
+# which is not a call on the service. Most are the compositor reaching for the
+# pane client (`LazyDaemonSource`, `ensure_daemon`) or for service helpers, and
+# leave as the migration slices in api-bypass-inventory.md section 8 move their
+# zone onto ControlHandle; slice 17 (one pane path) retires the pane-client
+# imports. The list only shrinks: pay a file down and delete its line, never
+# add one without a reason written here. `RATCHET_UPDATE=1 bash test/ratchet.sh
+# daemon-import ...` (or `just ratchet-update`) regenerates it after a burn-down.
+
+crates/thegn-host/src/agent.rs
+crates/thegn-host/src/agent_run.rs
+crates/thegn-host/src/attention_status.rs
+crates/thegn-host/src/automation_executor.rs
+crates/thegn-host/src/cmd/automations.rs
+crates/thegn-host/src/cmd/daemon.rs
+crates/thegn-host/src/cmd/doctor.rs
+crates/thegn-host/src/cmd/session.rs
+crates/thegn-host/src/cmd/session_move.rs
+crates/thegn-host/src/cmd/wt.rs
+crates/thegn-host/src/handlers/daemon_lifecycle.rs
+crates/thegn-host/src/handlers/session_fork.rs
+crates/thegn-host/src/handlers/startup.rs
+crates/thegn-host/src/handlers/status.rs
+crates/thegn-host/src/handlers/worktree_attach.rs
+crates/thegn-host/src/handlers/worktree_launch.rs
+crates/thegn-host/src/hydrate_refresh_ticker.rs
+crates/thegn-host/src/main.rs
+crates/thegn-host/src/panes.rs
+crates/thegn-host/src/plugin_stats.rs
+crates/thegn-host/src/remote_enqueue_auth.rs
+crates/thegn-host/src/run.rs

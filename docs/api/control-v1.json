@@ -8,6 +8,26 @@
       "path": "/v1/me"
     },
     {
+      "cap": "hello",
+      "method": "GET",
+      "path": "/v1/hello"
+    },
+    {
+      "cap": "actions.list",
+      "method": "GET",
+      "path": "/v1/actions"
+    },
+    {
+      "cap": "actions.invoke",
+      "method": "POST",
+      "path": "/v1/actions/invoke"
+    },
+    {
+      "cap": "auth.ws_ticket",
+      "method": "POST",
+      "path": "/v1/auth/ws-ticket"
+    },
+    {
       "cap": "fleet.list",
       "method": "GET",
       "path": "/v1/fleet"
@@ -31,6 +51,16 @@
       "cap": "sessions.open",
       "method": "POST",
       "path": "/v1/sessions"
+    },
+    {
+      "cap": "launch.catalog",
+      "method": "GET",
+      "path": "/v1/launch/catalog"
+    },
+    {
+      "cap": "launch.open",
+      "method": "POST",
+      "path": "/v1/launch/open"
     },
     {
       "cap": "sessions.fork",
@@ -113,6 +143,16 @@
       "path": "/v1/events"
     },
     {
+      "cap": "views.subscribe",
+      "method": "WS",
+      "path": "/v1/views"
+    },
+    {
+      "cap": "views.get",
+      "method": "GET",
+      "path": "/v1/views/{topic}"
+    },
+    {
       "cap": "leases.list",
       "method": "GET",
       "path": "/v1/leases"
@@ -166,6 +206,96 @@
       "cap": "editor.open",
       "method": "POST",
       "path": "/v1/editor/open"
+    },
+    {
+      "cap": "worktrees.remove",
+      "method": "POST",
+      "path": "/v1/worktrees/remove"
+    },
+    {
+      "cap": "worktrees.rename",
+      "method": "POST",
+      "path": "/v1/worktrees/rename"
+    },
+    {
+      "cap": "sidebar.reorder",
+      "method": "POST",
+      "path": "/v1/sidebar/reorder"
+    },
+    {
+      "cap": "workspaces.list",
+      "method": "GET",
+      "path": "/v1/workspaces"
+    },
+    {
+      "cap": "workspaces.add",
+      "method": "POST",
+      "path": "/v1/workspaces"
+    },
+    {
+      "cap": "workspaces.remove",
+      "method": "POST",
+      "path": "/v1/workspaces/remove"
+    },
+    {
+      "cap": "bindings.list",
+      "method": "GET",
+      "path": "/v1/bindings"
+    },
+    {
+      "cap": "bindings.set",
+      "method": "POST",
+      "path": "/v1/bindings"
+    },
+    {
+      "cap": "pool.target_adjust",
+      "method": "POST",
+      "path": "/v1/pool/target"
+    },
+    {
+      "cap": "notify.mark_read",
+      "method": "POST",
+      "path": "/v1/notify/read"
+    },
+    {
+      "cap": "notify.mark_all_read",
+      "method": "POST",
+      "path": "/v1/notify/read-all"
+    },
+    {
+      "cap": "git.sync",
+      "method": "POST",
+      "path": "/v1/git/sync"
+    },
+    {
+      "cap": "git.diff",
+      "method": "GET",
+      "path": "/v1/git/diff"
+    },
+    {
+      "cap": "git.unstage",
+      "method": "POST",
+      "path": "/v1/git/unstage"
+    },
+    {
+      "cap": "git.discard",
+      "method": "POST",
+      "path": "/v1/git/discard"
+    },
+    {
+      "cap": "git.stage_lines",
+      "method": "POST",
+      "path": "/v1/git/stage-lines"
+    },
+    {
+      "cap": "search.query",
+      "method": "POST",
+      "path": "/v1/search/query"
+    },
+    {
+      "cap": "search.replace",
+      "method": "POST",
+      "path": "/v1/search/replace"
     },
     {
       "cap": "issues.list",
@@ -258,6 +388,11 @@
       "path": "/v1/pr/status"
     },
     {
+      "cap": "pr_queue.list",
+      "method": "GET",
+      "path": "/v1/pr_queue"
+    },
+    {
       "cap": "ci.runs",
       "method": "GET",
       "path": "/v1/ci/runs"
@@ -266,6 +401,16 @@
       "cap": "ci.logs",
       "method": "GET",
       "path": "/v1/ci/logs"
+    },
+    {
+      "cap": "ci.rerun",
+      "method": "POST",
+      "path": "/v1/ci/rerun"
+    },
+    {
+      "cap": "ci.cancel",
+      "method": "POST",
+      "path": "/v1/ci/cancel"
     },
     {
       "cap": "agent.sessions",

@@ -1,0 +1,7 @@
+window "thegn"
+  menu "Context menu" [modal]
+    menuitem "Stage" [selected] (actionable) -- "shortcut S"
+    menuitem "Unstage" [disabled] -- "unavailable: nothing staged in this file"
+    menuitem "Open full diff…" (actionable)
+    menuitem "Discard changes…" (actionable) -- "shortcut D"
+    menuitem "Copy path" (actionable)

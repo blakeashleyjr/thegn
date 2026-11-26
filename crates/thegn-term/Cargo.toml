@@ -1,0 +1,26 @@
+[package]
+name = "thegn-term"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "thegn pane terminal emulation and PTY input encoding, shared by every frontend"
+
+# The pane emulator seam (`PaneEmulator`, the neutral grid types, the
+# alacritty-backed emulator) plus a pure key/paste/mouse → PTY-bytes encoder.
+# Shared by the TUI host and the graphical client, so it takes no termwiz, no
+# winit and no async runtime; `crate_boundaries.rs` makes it the one owner of
+# `alacritty_terminal`. It builds for wasm32-unknown-unknown: the root (and
+# gui/) workspace patches alacritty_terminal to `vendor/alacritty_terminal`,
+# whose PTY, event loop and thread helper sit behind a default-on `pty`
+# feature that this crate leaves off (it only drives `Term` with bytes).
+
+[lints]
+workspace = true
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+# The synchronized-update deadline clock (`emulator::SyncTimeout`): std's
+# `Instant` on native, `performance.now()` on wasm32-unknown-unknown.
+web-time = "1.1"

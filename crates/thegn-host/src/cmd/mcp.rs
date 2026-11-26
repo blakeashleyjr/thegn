@@ -1855,6 +1855,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         automation_origin: None,
         pane_request_id: None,
         secret_env_file_path: None,
+        program: None,
+        parent_session: None,
     })
 }
 

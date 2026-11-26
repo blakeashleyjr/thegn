@@ -277,7 +277,9 @@ mod db_open_memo;
 /// (THE-3074).
 /// v140: CI log rows are keyed by provider run attempt as well as job identity.
 /// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
-pub const SCHEMA_VERSION: i64 = 141;
+/// v142: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v143: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+pub const SCHEMA_VERSION: i64 = 143;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1095,9 +1097,44 @@ pub struct Db {
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
+    /// Counts this handle in [`live_db_handles`] until it is dropped.
+    _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
+}
+
+/// Number of `Db` handles currently alive in this process.
+static LIVE_DB_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live `Db` handles in this process: every one holds a SQLite connection and
+/// therefore file descriptors on the state database (a main-file descriptor,
+/// and the WAL and shared-memory files while it is in WAL mode). Long-lived
+/// background loops must not hold one across awaits or other work: the idle
+/// descriptor ceiling (`bench-idle`'s `db_fds`) is only deterministic while
+/// this stays small. One relaxed atomic per open and per drop.
+pub fn live_db_handles() -> usize {
+    LIVE_DB_HANDLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one live [`Db`]; dropping it uncounts.
+struct LiveHandle(&'static std::sync::atomic::AtomicUsize);
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::on(&LIVE_DB_HANDLES)
+    }
+
+    fn on(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static BACKGROUND_WORKER_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -1179,6 +1216,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
                 };
@@ -1959,6 +1997,17 @@ impl Db {
         }
     }
 
+    /// SQLite's `data_version` for this connection: it differs between two
+    /// reads exactly when ANOTHER connection (another process, or another
+    /// handle in this one) committed in between. Its own commits never move it.
+    /// A cheap change signal for a reader that must notice other writers
+    /// without scanning tables (the daemon's DB-backed view topics).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
         self.conn()
@@ -2024,6 +2073,7 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             },
@@ -2055,6 +2105,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2089,6 +2140,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2353,6 +2405,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -2455,6 +2508,8 @@ impl Db {
                     crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     crate::db_migrate::verify_v140_schema(&conn)?;
                     crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_control::verify_v142_schema(&conn)?;
+                    crate::db_control::verify_v143_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2466,6 +2521,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -3224,6 +3280,8 @@ impl Db {
         crate::db_migrate::migrate_v138(&conn)?;
         crate::db_migrate::migrate_v140(&conn)?;
         crate::db_migrate::migrate_v141(&conn)?;
+        crate::db_control::migrate_v142(&conn)?;
+        crate::db_control::migrate_v143(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3358,6 +3416,8 @@ impl Db {
             crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             crate::db_migrate::verify_v140_schema(&conn)?;
             crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_control::verify_v142_schema(&conn)?;
+            crate::db_control::verify_v143_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3366,6 +3426,7 @@ impl Db {
         let db = Db {
             conn,
             schema_mismatch,
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         };

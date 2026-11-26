@@ -1,0 +1,15 @@
+window "thegn"
+  dialog "Global search" [modal]
+    button "Close" (actionable)
+    textfield "Search file contents" (actionable) -- "Regex off; case-sensitive off; whole-word off; scope selected worktree; include all files; exclude none" = "main"
+    textfield "Include globs" (actionable) = ""
+    textfield "Exclude globs" (actionable) = ""
+    button "Regex" [unchecked] (actionable)
+    button "Case" [unchecked] (actionable)
+    button "Whole word" [unchecked] (actionable)
+    button "This worktree" [unchecked] (actionable)
+    text "3 matches in 2 files"
+    listbox "Global search results"
+      listboxoption "src/lib.rs line 3, mod main;" [focused, selected] (actionable)
+      listboxoption "src/main.rs line 18, fn main() {" (actionable)
+      listboxoption "src/main.rs line 24, run_main();" (actionable)

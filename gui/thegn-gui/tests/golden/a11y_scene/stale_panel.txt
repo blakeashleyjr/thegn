@@ -1,0 +1,79 @@
+window "thegn"
+  status "Stale panel" [live] = "Panel is stale, as of 7m ago. Commit, stage, pull and push are disabled: waiting for a live update"
+  status "Stale sidebar" [live] = "Worktree list details are stale, as of 2m ago"
+  group "Masthead"
+    button "Open command palette" (actionable)
+    button "Enter TUI mode" (actionable)
+    button "Toggle sidebar" [expanded] (actionable)
+    button "Toggle details panel" [expanded] (actionable)
+  group "Sidebar"
+    tree "Projects, worktrees and sessions"
+      treeitem "Project muse, 2 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 0 live sessions, checks Pass" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session cargo · test-9d0c, Exited" (actionable)
+        treeitem "Worktree feat/agent-session, 1 live session, 1 changed file, pull request PrBadge { number: 88, state: Open }, checks Pass" (actionable)
+          button "New session in worktree feat/agent-session" (actionable)
+          treeitem "Session zsh · shell-0001, Live" (actionable)
+      treeitem "Project thegn, 3 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 1 live session, 3 commits behind, checks Pass" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session btop · top-a1b2, Live" (actionable)
+        treeitem "Worktree tg/merry-stream, 2 live sessions, 4 changed files, 2 commits ahead, pinned, pull request PrBadge { number: 2171, state: Draft }, checks Running" [selected] (actionable)
+          button "New session in worktree tg/merry-stream" (actionable)
+          treeitem "Session claude · agent-2c91, Active" (actionable)
+          treeitem "Session cargo · build-7f3a, Live" (actionable)
+        treeitem "Folder agents, 1 worktree" [expanded] (actionable)
+          treeitem "Worktree tg/quiet-river, 1 live session, 1 commit ahead, pull request PrBadge { number: 2102, state: Open }, checks Fail" (actionable)
+            button "New session in worktree tg/quiet-river" (actionable)
+            treeitem "Session tail · logs-55e0, Live" (actionable)
+  tablist "Tabs"
+    tab "cargo · build-7f3a" [selected] (actionable)
+    button "Close tab cargo · build-7f3a" (actionable)
+    button "New tab" (actionable)
+  group "Terminal panes"
+    group "Terminal: cargo · build-7f3a" [focused] (actionable)
+      button "Pane interaction mode: observer, keys do not reach the program" (actionable)
+      button "Fit terminal to pane, cargo · build-7f3a" (actionable)
+      button "Split pane right, cargo · build-7f3a" (actionable)
+      button "Split pane down, cargo · build-7f3a" (actionable)
+      button "Close pane, cargo · build-7f3a" (actionable)
+      log "cargo · build-7f3a output" [focused] (29 lines)
+        | $ cargo build --release
+        |    Compiling proc-macro2 v0.20.2
+        |    Compiling unicode-ident v0.6.8
+        |    Compiling quote v0.28.10
+      text "Cursor at row 16, column 1"
+  group "Details panel"
+    text "Worktree panel"
+    button "Open full diff…" (actionable)
+    button "Fetch" (actionable)
+    button "Pull" [disabled] -- "unavailable: waiting for a live update"
+    button "Push" [disabled] -- "unavailable: waiting for a live update"
+    button "Unstage all" [disabled] -- "unavailable: this daemon has no git index controls (git-index.v1)"
+    button "gui/thegn-gui/src/app.rs, unstaged modified" (actionable)
+    button "Stage gui/thegn-gui/src/app.rs" [disabled]
+    button "gui/thegn-gui/src/view.rs, unstaged modified" (actionable)
+    button "Stage gui/thegn-gui/src/view.rs" [disabled]
+    button "gui/thegn-gui/src/layout.rs, staged added" (actionable)
+    button "Unstage gui/thegn-gui/src/layout.rs" [disabled]
+    button "gui/web/index.html, untracked" (actionable)
+    button "Stage gui/web/index.html" [disabled]
+    button "Pull request #2171, feat(gui): native client shell, draft" (actionable)
+    button "ci / lint, success" (actionable)
+    button "ci / test, in_progress" (actionable)
+    button "ci / smoke, queued" (actionable)
+    text "WORKTREE"
+    text "tg/merry-stream"
+    text "/home/demo/code/thegn/merry-stream"
+    text "Stale, as of 7m ago · Pull and Push off:"
+    text "waiting for a live update"
+    text "CHANGES"
+    text "1 staged · 3 unstaged"
+    ... 16 more text lines
+  group "Status bar"
+    text "build-7f3a  100×30"
+    text "OBSERVER"
+  group "Resize handles"
+    splitter "Resize sidebar" (actionable)
+    splitter "Resize details panel" (actionable)

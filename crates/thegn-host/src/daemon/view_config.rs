@@ -1,0 +1,277 @@
+//! The configuration the view producers read, and how a live reload reaches it.
+//!
+//! A service is built with one `Config` snapshot (`DaemonService::config`) that
+//! never changes. The producers behind the view topics that take their inputs
+//! from configuration (`weather`'s location, `metrics`' targets, and the
+//! topics that follow) must not read that snapshot: a user who edits the file
+//! while thegn runs expects the widget to follow, as it did when the UI process
+//! owned those producers. They read [`current`] instead: the snapshot until a
+//! reload has been applied, the reloaded configuration after.
+//!
+//! # How the service learns of a change
+//!
+//! There is no `config.reload` verb in the catalog, and a daemon has no other
+//! way to notice that a client's file changed. So the service watches the
+//! configuration directory itself, exactly as the TUI's loop does for its own
+//! widgets: a notify watcher on a named background thread
+//! (`thegn-viewcfg`), a trailing-edge debounce, then a re-admission through
+//! `config_startup::reload` (the one admission path, single-flight, so the TUI's
+//! watcher and this one converge on the same generation when both run in one
+//! process). The result goes to [`apply`], which stores it and pokes exactly the
+//! topics whose inputs changed ([`changed_topics`]); each poked topic rebuilds
+//! through its normal pacing and re-arms its refresh timer from the new values.
+//!
+//! The same mechanism serves both transports. With a daemon the watcher runs in
+//! the daemon; with `[daemon] enabled = false` it runs in the UI process beside
+//! the hosted service. A frontend therefore never needs to tell the service
+//! about its reload, and a second client attached to the same service sees the
+//! same re-pointing.
+//!
+//! # Gating
+//!
+//! Nothing runs until a config-driven topic is first built, which needs a
+//! subscriber ([`ensure_watching`] is called from those builders only). With no
+//! subscriber there is no thread, no watcher and no file read. Once started the
+//! thread blocks on its channel: no timer and no polling, so it costs nothing
+//! while the file is quiet. It ends when the service is dropped (checked on the
+//! next event). Limits: it reloads what the *service's process* captured at
+//! start (`--config`, `--set`, profile), not a client's private overrides.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
+
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
+use thegn_core::config::Config;
+use thegn_core::view::TopicId;
+
+use super::service::DaemonService;
+
+/// Quiet time after the last file event before the configuration is re-read, so
+/// a truncate-then-write save is read once, complete.
+const DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// The reloaded configuration of each service in this process, by daemon id.
+/// Absent until a reload has been applied (the service's own snapshot is then
+/// current). One entry per service ever reloaded; a process runs one.
+static LIVE: LazyLock<Mutex<HashMap<String, Arc<Config>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Services whose watcher has been started (at most once each).
+static WATCHING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The configuration the view producers of `svc` read right now.
+pub(crate) fn current(svc: &DaemonService) -> Arc<Config> {
+    LIVE.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&svc.daemon_id)
+        .cloned()
+        .unwrap_or_else(|| svc.config.clone())
+}
+
+/// Whether `a` and `b` differ, compared through their serialized form (the
+/// producers' config sections are not all `PartialEq`).
+fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
+/// The non-parameterized topics whose inputs differ between two configurations. Pure.
+///
+/// Calendar months are invalidated separately by [`apply`] because each
+/// connection may hold several parameterized month keys.
+pub(crate) fn changed_topics(old: &Config, new: &Config) -> Vec<TopicId> {
+    let mut changed = Vec::new();
+    if old.weather != new.weather {
+        changed.push(TopicId::Weather);
+    }
+    if differs(&old.metrics, &new.metrics) {
+        changed.push(TopicId::Metrics);
+    }
+    // The gather reads `[usage]`; the spend block and the budget alerts read
+    // whether the proxy is on and its caps.
+    if differs(&old.usage, &new.usage)
+        || old.model_proxy.enabled != new.model_proxy.enabled
+        || differs(&old.model_proxy.budget, &new.model_proxy.budget)
+    {
+        changed.push(TopicId::Usage);
+    }
+    changed
+}
+
+fn calendar_config_changed(old: &Config, new: &Config) -> bool {
+    differs(&old.calendar, &new.calendar)
+}
+
+/// Make `next` the configuration `svc`'s producers read, and poke the topics
+/// whose inputs it changes. Returns the topics poked (a topic nobody subscribes
+/// to ignores the poke).
+///
+/// The store happens before the pokes: a rebuild started by one must read the
+/// new values.
+pub(crate) fn apply(svc: &DaemonService, next: Arc<Config>) -> Vec<TopicId> {
+    let previous = current(svc);
+    let calendar_changed = calendar_config_changed(&previous, &next);
+    let changed = changed_topics(&previous, &next);
+    LIVE.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(svc.daemon_id.clone(), next);
+    for topic in &changed {
+        svc.views.poke(topic);
+    }
+    if calendar_changed {
+        svc.views.poke_calendar_months();
+    }
+    changed
+}
+
+/// Start `svc`'s configuration watcher if it is not running. Idempotent; cheap
+/// after the first call. Call it from a config-driven topic's builder, never
+/// from construction: with no subscriber nothing may exist.
+pub(crate) fn ensure_watching(svc: &Arc<DaemonService>) {
+    let id = svc.daemon_id.clone();
+    if !WATCHING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id.clone())
+    {
+        return;
+    }
+    let path = crate::config_source::path().unwrap_or_else(Config::path);
+    let weak = Arc::downgrade(svc);
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-viewcfg", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        watch_service(&weak, &path);
+    });
+    if let Err(error) = spawned {
+        WATCHING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        tracing::warn!(
+            target: "thegn::views",
+            %error,
+            "config watcher thread not started; weather and metrics follow a restart, not a reload"
+        );
+    }
+}
+
+/// Whether a watcher was started for `daemon_id` (tests).
+#[cfg(test)]
+pub(crate) fn is_watching(daemon_id: &str) -> bool {
+    WATCHING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(daemon_id)
+}
+
+/// The watcher thread's body: catch up once, then reload on every settled burst
+/// of file events until the service is gone.
+fn watch_service(svc: &Weak<DaemonService>, path: &Path) {
+    // The file may have changed between the service's start and this first
+    // subscription; one reload up front closes that window.
+    if !reload_into(svc, reload_admitted) {
+        return;
+    }
+    let Some(dir) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    watch_dir(&dir, || reload_into(svc, reload_admitted));
+}
+
+/// Re-read the configuration through `reload` and apply it. `false` when the
+/// service no longer exists (the watcher should end).
+fn reload_into(svc: &Weak<DaemonService>, reload: impl FnOnce() -> Option<Arc<Config>>) -> bool {
+    let Some(svc) = svc.upgrade() else {
+        return false;
+    };
+    if let Some(next) = reload() {
+        let poked = apply(&svc, next);
+        if !poked.is_empty() {
+            tracing::debug!(target: "thegn::views", topics = ?poked, "config reload re-pointed view topics");
+        }
+    }
+    true
+}
+
+/// This process's latest admitted configuration, re-admitted from disk. `None`
+/// when this process performed no startup admission (a unit test) or the
+/// reload was refused (the producers keep their last good configuration; the
+/// TUI's own banner reports the refusal).
+fn reload_admitted() -> Option<Arc<Config>> {
+    let update = crate::config_startup::loop_update(
+        crate::config_startup::reload(),
+        crate::config_startup::display,
+    )?;
+    match update {
+        Ok(admitted) => Some(Arc::new(crate::channel_state::runtime_config(
+            admitted.config().clone(),
+            crate::channel_state::current(),
+        ))),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::views",
+                %error,
+                "config reload refused; view producers keep their last configuration"
+            );
+            None
+        }
+    }
+}
+
+/// Watch `dir` and call `on_settled` once after each burst of events (a
+/// trailing-edge debounce of [`DEBOUNCE`]); the loop ends when it returns
+/// `false` or the watcher dies. Blocks the calling thread.
+fn watch_dir(dir: &Path, on_settled: impl FnMut() -> bool) {
+    watch_dir_with(dir, false, on_settled);
+}
+
+/// [`watch_dir`], optionally calling `on_settled` once right after the watch is
+/// registered ("catch up"): a change that landed between the caller's last read
+/// and the registration raises no event, so a caller that read first needs
+/// this to close that window.
+pub(super) fn watch_dir_with(dir: &Path, catch_up: bool, mut on_settled: impl FnMut() -> bool) {
+    let (events, settled) = mpsc::channel::<()>();
+    let registered = RecommendedWatcher::new(
+        move |res: notify::Result<Event>| {
+            if let Ok(event) = res
+                && matches!(
+                    event.kind,
+                    notify::EventKind::Modify(_)
+                        | notify::EventKind::Create(_)
+                        | notify::EventKind::Remove(_)
+                )
+                && events.send(()).is_err()
+            {
+                tracing::trace!(target: "thegn::views", "config watcher consumer gone");
+            }
+        },
+        crate::diff_watch::watcher_config(),
+    );
+    let mut watcher = match registered {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            tracing::warn!(target: "thegn::views", %error, "config watcher unavailable");
+            return;
+        }
+    };
+    if let Err(error) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+        tracing::warn!(target: "thegn::views", %error, dir = %dir.display(), "config directory not watched");
+        return;
+    }
+    if catch_up && !on_settled() {
+        return;
+    }
+    while settled.recv().is_ok() {
+        // Trailing edge: wait for the burst to stop, then act once.
+        while settled.recv_timeout(DEBOUNCE).is_ok() {}
+        if !on_settled() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "view_config_tests.rs"]
+mod tests;

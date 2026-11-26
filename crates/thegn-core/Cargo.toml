@@ -32,6 +32,9 @@ thegn-sandbox-proto.workspace = true
 # `MediaConfig` into the leaf's `ResolveOpts`. Pure-Rust dep — does not affect
 # core's own (non-cross-compilable) status.
 thegn-media.workspace = true
+# The wire protocol and control-plane model: a portable leaf that every
+# frontend links. Core re-exports its modules under their original paths.
+thegn-proto.workspace = true
 # Only for the `clap::ValueEnum` derive on `github::MergeMethod` (a CLI arg type
 # that lives with its domain model). Cheap; keeps core CLI-usable.
 clap.workspace = true

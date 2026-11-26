@@ -21,6 +21,17 @@ fn partial(diff: &str, sel: &Selection, reverse: bool) -> Result<String> {
 }
 
 pub trait StageOps: GitBackend {
+    /// Unstage one literal path. Control-plane callers treat paths as names,
+    /// never as git pathspec programs.
+    fn unstage_literal(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["reset", "-q", "HEAD", "--", path],
+        )
+        .map(|_| ())
+    }
+
     /// Stage the selected lines of an unstaged diff
     /// (`git apply --cached -`).
     fn stage_lines(&self, loc: &GitLoc, diff: &str, sel: &Selection) -> Result<()> {

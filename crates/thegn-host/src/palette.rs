@@ -697,7 +697,7 @@ pub(crate) fn build_workspace_switch_palette(
             }
         }
     }
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     crate::palette::order_by_frecency(items, &usage)
 }
 
@@ -848,7 +848,7 @@ pub(crate) fn build_palette(
 
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
     // We surface up to 10 recently opened files so they appear immediately.
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     let now = thegn_core::util::now();
     let recent_files = thegn_core::frecency::rank(
         usage
@@ -2583,12 +2583,11 @@ mod tests {
     fn recent_files_are_capped_to_ten() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for index in 0..25 {
-            db.bump_palette_usage(&format!("open-file:src/f{index}.rs:1"))
-                .unwrap();
+            crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/f{index}.rs:1"), thegn_core::util::now()));
         }
         // The heaviest-used file must survive the cap.
         for _ in 0..3 {
-            db.bump_palette_usage("open-file:src/f24.rs:1").unwrap();
+            crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/f24.rs:1", thegn_core::util::now()));
         }
         let items = build_palette(
             &crate::session::Session::default(),
@@ -2610,11 +2609,10 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for line in 1..=10 {
             for _ in 0..3 {
-                db.bump_palette_usage(&format!("open-file:src/lib.rs:{line}"))
-                    .unwrap();
+                crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/lib.rs:{line}"), thegn_core::util::now()));
             }
         }
-        db.bump_palette_usage("open-file:src/main.rs:1").unwrap();
+        crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/main.rs:1", thegn_core::util::now()));
 
         let items = build_palette(
             &crate::session::Session::default(),

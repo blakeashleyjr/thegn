@@ -1,0 +1,1364 @@
+//! Control-plane request/response DTOs shared by every frontend.
+//!
+//! Pure serde data: the session table rows, open/fork/attach requests, the
+//! activity payload and the `wait`/`record`/`split`/preview wire shapes. The
+//! trait, the transports and anything that needs core's store or a runtime
+//! stay in `thegn-svc`, which re-exports each type here under its original
+//! `thegn_svc::control::` path. Doc text is the published schema's
+//! description (`docs/api/control-v1.json`), so edit it as wire text.
+
+use serde::{Deserialize, Serialize};
+
+/// Requested set of jobs for a CI run rerun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CiRerunScope {
+    All,
+    Failed,
+    FailedOrCanceled,
+}
+
+/// Re-run a provider CI run (`ci.rerun`, Exec scope).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiRerunReq {
+    pub worktree: String,
+    pub run_id: String,
+    pub scope: CiRerunScope,
+}
+
+/// Result of asking the provider to re-run a CI run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiRerunReply {
+    pub run_id: String,
+    pub scope_used: CiRerunScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Cancel a provider CI run (`ci.cancel`, Exec scope).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiCancelReq {
+    pub worktree: String,
+    pub run_id: String,
+}
+
+/// Result of asking the provider to cancel a CI run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiCancelReply {
+    pub run_id: String,
+    pub canceled: bool,
+}
+
+/// Provider operations advertised to a CI view consumer.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(default)]
+pub struct CiControlCaps {
+    pub rerun_all: bool,
+    pub rerun_failed: bool,
+    pub rerun_failed_or_canceled: bool,
+    pub cancel: bool,
+}
+
+/// Options shared by the daemon's bounded workspace text search routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchQueryReq {
+    /// A registered worktree path. Omit only when `all_worktrees` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub all_worktrees: bool,
+    pub query: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum number of returned rows (server clamps this to its hard cap).
+    #[serde(default)]
+    pub limit: usize,
+}
+
+/// One text-search hit, with 1-based line and column coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchResultRow {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+    pub worktree: String,
+}
+
+/// A bounded page of workspace text-search hits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchQueryReply {
+    pub results: Vec<SearchResultRow>,
+    pub offset: usize,
+    pub truncated: bool,
+}
+
+/// Preview or apply one safe text replacement plan. Omitting `plan_id` previews;
+/// supplying the returned id applies only while every participating blob is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchReplaceReq {
+    pub worktree: String,
+    pub query: String,
+    pub replacement: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+}
+
+/// Exact replacement preview, or the applied count for a confirmed plan.
+///
+/// A preview (`applied == 0`, `files` empty) lists every replacement and the
+/// `plan_id` that binds the options, the worktree and the exact bytes of every
+/// file those replacements were computed from. An apply returns the same
+/// `plan_id`, no `replacements`, and one `files` entry per file the plan names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchReplaceReply {
+    pub plan_id: String,
+    pub replacements: Vec<SearchResultRow>,
+    pub applied: usize,
+    /// Per-file outcome of an apply. A plan is verified whole before anything
+    /// is written (any mismatch refuses it with `failed_precondition` and
+    /// writes nothing); a file in this list with `error` set is one whose
+    /// final rename could not happen, and every file after it is also listed
+    /// with an error and was left untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SearchApplyFile>,
+}
+
+/// One file's outcome in an applied replacement plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchApplyFile {
+    pub path: String,
+    /// Replacements written to this file (0 when `error` is set).
+    pub applied: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The audited dispatch class of one native action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", content = "capability", rename_all = "snake_case")]
+pub enum ActionRouteKind {
+    Local,
+    Session,
+    Catalog(String),
+    CatalogMissing,
+    HostOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One action exposed by the native palette, enriched with the route audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ActionRegistryEntry {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    pub route: ActionRouteKind,
+    pub target_kind: String,
+    pub contexts: Vec<String>,
+    /// Whether the daemon currently implements this action route.
+    #[serde(default)]
+    pub invokable: bool,
+    /// Name of the typed argument schema, when one is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_schema: Option<String>,
+    pub default_chords: Vec<String>,
+}
+
+/// The complete action palette registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ActionsListReply {
+    pub actions: Vec<ActionRegistryEntry>,
+}
+
+/// Invoke a catalog-routed or session-routed native action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ActionInvokeReq {
+    pub id: String,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// Result of a successfully dispatched native action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ActionInvokeReply {
+    pub id: String,
+    pub result: serde_json::Value,
+}
+
+/// One worktree registered with thegn (the `worktrees.list` capability). A
+/// wire type, not the DB row: clients see what they can act on, not sort
+/// keys and tab names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeInfo {
+    /// Stable opaque identity derived from the registered path. Additive so
+    /// older daemon responses still decode.
+    #[serde(default)]
+    pub id: String,
+    /// Absolute path (the session `worktree` hint / `open_worktree` argument).
+    pub path: String,
+    pub branch: String,
+    pub repo_root: String,
+    /// Remote-location descriptor (JSON) for a remote worktree; empty = local.
+    #[serde(default)]
+    pub location: String,
+    /// Unix seconds (the DB's `created_at`).
+    pub created_at: i64,
+}
+
+/// One daemon-owned session (= one PTY + emulator). The compositor's tab/pane
+/// layout stays client-side; the daemon's registry is flat.
+///
+/// `Default` is for construction sites (mostly tests) that care about a few
+/// fields — see the note on [`OpenSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionInfo {
+    pub id: String,
+    /// Worktree hint (path) when the session was opened for one.
+    pub worktree: Option<String>,
+    pub program: String,
+    pub cwd: Option<String>,
+    pub rows: u16,
+    pub cols: u16,
+    pub created_at_ms: i64,
+    pub attached_clients: u32,
+    /// Whether the live session currently has a harness-level error banner.
+    /// This is included in session listings so a new event subscriber can
+    /// bootstrap its cache before consuming activity deltas.
+    #[serde(default)]
+    pub error_active: bool,
+    /// Set while a relay lease is keeping this detached session warm.
+    pub lease_expires_at: Option<i64>,
+    /// The PTY child's pid on the daemon's host. A same-host compositor uses
+    /// it for `/proc`-based cwd/foreground-command capture at persist time.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Set when this row is a session that has **finished** and is still being
+    /// held readable (see the daemon's tombstones). `None` means live.
+    ///
+    /// A supervisor polling its fleet needs "which of my workers are done" to
+    /// be answerable in one call, and a worker that exited thirty seconds ago
+    /// must not simply vanish from the roster — that is the same lost-result
+    /// race the tombstones exist to close, one level up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_at_ms: Option<i64>,
+    /// The finished child's exit code, when it exited and could be reaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The agent state this session held at the moment it finished
+    /// (`blocked` · `working` · `done` · `idle`). `None` for a live session —
+    /// read `state`, ask `wait`, or read the `Activity` feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_state: Option<String>,
+    /// Live agent state (`blocked` · `working` · `done` · `idle`) for a live
+    /// agent session. `None` for a finished session (see `final_state`) and
+    /// for a pane that does not run an agent program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// True when the live pane runs an agent program (same rule the sidebar
+    /// uses). Omitted when false. Finished rows report `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
+    /// Set while (or just after) this session is being recorded as an
+    /// asciicast: the on-disk path of the `.cast` file. The API returns the
+    /// path so a client can audit and locate the recording — never its
+    /// contents. `None` when nothing is being recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
+    /// Stable display form of the source session when this session was forked.
+    /// This is lineage metadata only; no launch recipe is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
+    /// Unix seconds when the session last produced PTY output. `None` when it
+    /// has produced none yet, or when the daemon predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_unix_secs: Option<i64>,
+    /// The daemon session that opened this one, when the opener was itself a
+    /// session (a `thegn` running in a session opens its panes as sessions of
+    /// their own). A hint for grouping or hiding such rows next to the TUI that
+    /// owns them; the daemon sets it only for a parent that is a live session.
+    /// Closing the parent with `sessions.kill` closes its children (see
+    /// [`OpenSpec::parent_session`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+    /// Security-relevant `OpenSpec` fields the daemon applied to this session's
+    /// spawn (the open reply only). Empty, and so never serialised, until a
+    /// field's owner fills it; see `thegn_svc::control::open_fields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub honoured: Vec<String>,
+    /// Command sandbox policy actually applied by daemon-side launch
+    /// composition. Present on the open reply only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_sandbox: Option<String>,
+}
+
+/// What to run when opening a fresh session.
+///
+/// `Default` exists so callers can spread `..Default::default()` and pick up
+/// new optional fields without a construction-site sweep — the three added for
+/// agent launch cost exactly that sweep, and there will be more.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OpenSpec {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    pub rows: u16,
+    pub cols: u16,
+    /// Worktree this session belongs to (listing/grouping hint).
+    #[serde(default)]
+    pub worktree: Option<String>,
+    /// Launch a configured agent instead of a raw `argv`.
+    ///
+    /// With this set the daemon resolves the command, the sandbox and the
+    /// environment itself — the same composition an interactive pane gets — so
+    /// a caller does not have to know how to build any of it. `argv` is then
+    /// ignored and may be empty.
+    #[serde(default)]
+    pub agent: Option<AgentLaunch>,
+    /// Also file an `adopt_session` intent, so a running compositor grafts this
+    /// session into a real pane instead of leaving it headless.
+    #[serde(default)]
+    pub adopt: bool,
+    /// The caller already CPU-capped `argv`.
+    ///
+    /// The compositor does: it wraps via `sandbox::enter_argv` before building
+    /// this spec, so the daemon must not wrap a second time. Everyone else
+    /// leaves this `false` and gets the cap applied for them.
+    #[serde(default)]
+    pub already_capped: bool,
+    /// Optional compositor correlation token for pane launch telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_request_id: Option<u64>,
+    /// Automation ancestry for sessions opened by a rule. Daemons preserve
+    /// this on activity/exit facts so generated sessions cannot re-trigger
+    /// their own rule chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_origin: Option<AutomationOrigin>,
+    /// Owner-only path for the private fallback env-file used by a pane spawn.
+    /// The daemon validates and adopts it before acknowledging the open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env_file_path: Option<String>,
+    /// Run a program the DAEMON chooses instead of a caller-named `argv`.
+    ///
+    /// `argv` is a bare command resolved on the daemon's `PATH`, which the
+    /// caller picks; a program the daemon must run (its own executable) is
+    /// therefore not expressible safely as `argv`. With this set `argv` must be
+    /// empty, `agent` must be unset, and `env` may carry only the keys in
+    /// [`SESSION_PROGRAM_ENV_ALLOWLIST`]. Scope is exactly that of a raw
+    /// `sessions.open` (write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<SessionProgram>,
+    /// The session that is opening this one, when the caller runs inside a
+    /// session (its `THEGN_SESSION_ID`). Honoured only when it names a live
+    /// session; otherwise ignored. It marks the new row
+    /// ([`SessionInfo::parent_session`]) and ties its lifetime to an explicit
+    /// kill of the parent: `sessions.kill` of a parent also kills the children
+    /// it opened, while a parent that merely exits leaves them to the normal
+    /// detach/relay-lease rule, exactly as a TUI quitting normally does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+}
+
+/// Cached check counts displayed beside a PR queue row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueChecks {
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub total: u32,
+}
+
+/// One PR as displayed by the TUI PR queue, enriched from its cached forge
+/// status when available. Queue state and waiting reason remain sourced from
+/// the same persisted row the TUI reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueListRow {
+    pub key: String,
+    pub repo_root: String,
+    pub number: u64,
+    pub worktree: Option<String>,
+    pub title: String,
+    pub branch: String,
+    pub author: Option<String>,
+    pub state: String,
+    /// One-based position in the TUI's oldest-first queue order.
+    pub position: u32,
+    pub checks: Option<PrQueueChecks>,
+    pub waiting_reason: Option<String>,
+    pub queued_at: i64,
+    pub updated_at: i64,
+}
+
+/// A repository's PR queue. Disabled or unconfigured queues are an explicit,
+/// empty result rather than an error or a guess from persisted rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueListReply {
+    pub configured: bool,
+    pub rows: Vec<PrQueueListRow>,
+    pub truncated: bool,
+}
+
+/// One row offered by the launch-menu picker. `id` is opaque to callers; the
+/// daemon resolves it against its current config when a launch is requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LaunchCatalogEntry {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub description: String,
+    pub launchable: bool,
+}
+
+/// The configured launch-menu rows known to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LaunchCatalogReply {
+    pub entries: Vec<LaunchCatalogEntry>,
+}
+
+/// Launch one daemon-configured launch-menu row into a registered worktree.
+/// The client sends only the catalog id; executable arguments and environment
+/// are resolved by the daemon from its own configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOpenReq {
+    pub id: String,
+    pub worktree: String,
+    pub rows: u16,
+    pub cols: u16,
+    /// Optional terminal identity; the service accepts only
+    /// [`SESSION_PROGRAM_ENV_ALLOWLIST`] keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+}
+
+/// Sessions opened for a launch-menu entry. Presets can contain multiple
+/// commands, so one catalog id may create more than one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LaunchOpenReply {
+    pub sessions: Vec<SessionInfo>,
+    /// Preset entries configured with `mode = "split"` should be presented in
+    /// one tab with their sessions split; false means one tab per session.
+    pub split: bool,
+}
+
+/// A program the daemon, not the caller, resolves (see [`OpenSpec::program`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionProgram {
+    /// The daemon's own executable, started with no arguments: the thegn TUI,
+    /// talking to the daemon that hosts it.
+    Tui,
+}
+
+/// The only environment a caller may set on a [`SessionProgram`] launch:
+/// terminal identity. Anything else is refused, not dropped, so a client that
+/// believes it set something finds out.
+pub const SESSION_PROGRAM_ENV_ALLOWLIST: &[&str] = &[
+    "TERM",
+    "COLORTERM",
+    "LC_CTYPE",
+    "TERM_PROGRAM",
+    "THEGN_PROBE_MS",
+];
+
+/// Largest PTY row count the daemon accepts: an upper bound on any PTY
+/// geometry the daemon accepts; the emulator allocates rows x cols cells.
+pub const MAX_PTY_ROWS: u16 = 1000;
+
+/// Largest PTY column count the daemon accepts: an upper bound on any PTY
+/// geometry the daemon accepts; the emulator allocates rows x cols cells.
+pub const MAX_PTY_COLS: u16 = 1000;
+
+/// Launch a configured agent in a worktree.
+///
+/// The point of this type is that a supervisor should say *what it wants*, not
+/// reconstruct how thegn launches things. Given an `[[agents]]` name it gets the
+/// worktree's sandbox, the bundle/identity environment, the provider credential
+/// directory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the
+/// `worktrees.agent` binding — all the machinery an interactive pane already
+/// goes through, none of which a raw `argv` can reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Doc links name thegn-core/-svc items this leaf crate cannot see; the
+// text is kept verbatim because schemars publishes it in control-v1.json.
+#[allow(rustdoc::broken_intra_doc_links)]
+pub struct AgentLaunch {
+    /// An `[[agents]]` name, or — when no entry is named that — a
+    /// provider id from thegn's provider registry (`claude`, `codex`), so a
+    /// supervisor need not know the operator's entry names. Anything else is
+    /// an error rather than a guess.
+    pub agent: String,
+    /// Name of one configured backend on the selected agent role. When absent,
+    /// the role's first backend with known usage headroom is selected by the
+    /// caller; old clients leave this unset and keep the role's primary launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// The task to seed the first turn with. Empty ⇒ launch interactively.
+    #[serde(default)]
+    pub prompt: String,
+    /// Run headlessly (`claude -p …`) rather than as an interactive TUI.
+    /// Defaults to headless exactly when a prompt is given.
+    #[serde(default)]
+    pub headless: Option<bool>,
+    /// Record this agent as the worktree's own (`worktrees.agent`), so
+    /// resurrection relaunches it and the sidebar attributes its activity.
+    #[serde(default)]
+    pub bind_worktree: bool,
+    /// Resume a prior harness session by id instead of launching cold. The id
+    /// is untrusted input (it crosses MCP/HTTP/CLI): it is validated against the
+    /// harness's discovered-id shape and refused if it fails, never interpolated
+    /// raw. A harness without resume support, or an empty id, launches normally.
+    /// See [`thegn_core::harness`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    /// Continue the harness's own most recent session in the worktree — the
+    /// id-free relaunch form the transport-retry observer uses (THE-86).
+    /// Resolved through [`thegn_core::harness::Harness::continue_command`]; a
+    /// harness without a continue form refuses, exactly like an unsupported
+    /// `resume`. Wire-additive with a `false` default: older clients are
+    /// unaffected.
+    #[serde(default)]
+    pub continue_last: bool,
+    /// A `[[pipeline.stages]]` name whose `model` / `env` / `permissions`
+    /// overrides are layered over the agent entry for this launch — how one
+    /// entry runs a cheap tier for coders and a strong one for reviewers.
+    /// Unknown stage ⇒ error. See `thegn_core::agent_task::effective_agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Per-launch permission grants over the agent entry's configured grants.
+    /// Claude only; by default this can narrow the configured grants, while
+    /// `widen_permissions` permits a wider launch-specific set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    /// Allow `permissions` to widen the configured grants for this launch.
+    #[serde(default)]
+    pub widen_permissions: bool,
+    /// Ask the selected harness to create a native child session rather than
+    /// resume the source in place. The daemon validates and resolves this
+    /// operation through the harness seam.
+    #[serde(default)]
+    pub fork: bool,
+    /// Native session id passed to the harness fork operation. It is kept
+    /// separate from `resume` so a fork cannot silently become an in-place
+    /// resume when the two launch forms are composed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+}
+
+/// Intent for creating a new session from a live daemon or recorded harness
+/// session. `harness` discriminates the source: absent means `session` is a
+/// live daemon id; present means it is a native id discovered from
+/// `agent.sessions`. No process recipe, environment, prompt, or transcript
+/// data crosses the control boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForkSpec {
+    /// Live daemon id, or native harness id when `harness` is set.
+    pub session: String,
+    /// Harness id for a recorded native session source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Configured agent name used to resolve the child launch context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional child working-directory override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional child worktree override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Request a bounded plain-text scrollback handoff file.
+    #[serde(default)]
+    pub scrollback: bool,
+    /// Ask a connected compositor to adopt the child.
+    #[serde(default)]
+    pub adopt: bool,
+    /// Adopt the child in a new tab instead of beside the source.
+    #[serde(default)]
+    pub tab: bool,
+}
+
+/// How a client attaches. `Observer` is a read-only view: it needs only read
+/// scope, never resizes the PTY, never holds the relay lease open, and its
+/// input and resize messages are refused. `Interactive` (write scope) is the
+/// compositor/CLI case — last interactive writer wins resizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachKind {
+    Interactive,
+    Observer,
+}
+
+/// A bounded, credential-free preview fetch request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PreviewFetchRequest {
+    /// Absolute `http`/`https` URL. The host applies its loopback policy before
+    /// connecting and again after every redirect.
+    pub url: String,
+    /// Optional worktree identity used only to select pane diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Include bounded, redacted dev-server pane error lines. This is not a
+    /// browser JavaScript-console claim.
+    #[serde(default)]
+    pub include_console: bool,
+}
+
+/// The bounded, JSON-safe result of [`PreviewFetchRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PreviewFetchReply {
+    /// Final URL after validated redirects.
+    pub url: String,
+    /// Origin server HTTP status, preserved as data (including non-2xx).
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Lossy UTF-8 rendering of at most `[preview] max_body_bytes` bytes.
+    pub body: String,
+    pub truncated: bool,
+    /// Bounded, redacted error-shaped lines from the associated dev-server pane.
+    #[serde(default)]
+    pub console_errors: Vec<String>,
+    /// `dev-server-pane` when those diagnostics were available, otherwise
+    /// `unavailable`.
+    pub diagnostics_source: String,
+}
+
+/// The payload of an [`EventFrame::Activity`] frame: one session's agent state
+/// changed.
+///
+/// Emitted on **transition only**, never per observation, so a fleet of
+/// chattering agents does not flood the feed. `state` is the four-word
+/// vocabulary a supervisor actually reasons about (`blocked · working · done ·
+/// idle`); `activity` is the underlying FSM state, exposed because the sidebar's
+/// dots speak it and a client correlating the two should not have to guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Doc links name thegn-core/-svc items this leaf crate cannot see; the
+// text is kept verbatim because schemars publishes it in control-v1.json.
+#[allow(rustdoc::broken_intra_doc_links)]
+pub struct SessionActivityEvent {
+    pub session: String,
+    /// Worktree owning this session, when it is attached to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// `blocked` | `working` | `done` | `idle`.
+    pub state: String,
+    /// `none` | `active` | `waiting` | `read`.
+    pub activity: String,
+    /// Unix ms at which this state was entered.
+    pub since_ms: i64,
+    /// The output sequence at the transition, so a client can order this
+    /// against the `PaneDelta` frames it has applied.
+    pub seq: u64,
+    /// What the agent said when it raised its hand, for a `blocked` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Whether the live agent has emitted a harness failure banner that has
+    /// not yet been cleared by resumed normal output. Drives the sidebar's
+    /// `Failure` tier (with `AttentionReason::AgentFailed`) via the
+    /// `AttentionInputs::agent_error_active` input the attention model
+    /// already understands.
+    ///
+    /// `#[serde(default)]` so older clients (v1.0 alpha) can still decode new
+    /// frames; the field defaults to `false` for them, which is exactly the
+    /// pre-THE-89 behaviour (no error banner ⇒ no error state).
+    #[serde(default)]
+    pub error_active: bool,
+}
+
+/// A condition for the agent-driving `wait` verb: block until a session reaches
+/// a state instead of polling it.
+///
+/// The activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane
+/// daemon's per-session observer of the activity FSM, projected through
+/// `thegn_core::attention::pane_agent_state`; `OutputMatches` scans the
+/// session's ANSI-stripped scrollback. **A session that has exited resolves
+/// every condition** as `exited` with its code rather than hanging or 404ing —
+/// nothing ever waits on a corpse (see the daemon's tombstones).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum WaitCondition {
+    /// The session's PTY child exited.
+    Exited,
+    /// The agent went idle after being active (finished a turn).
+    Idle,
+    /// The agent is blocked waiting on the user (asked for input).
+    Blocked,
+    /// The agent reported done.
+    Done,
+    /// The session's output matched this regex.
+    OutputMatches { regex: String },
+}
+
+/// The result of a `wait`: `matched=false` means the timeout elapsed first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WaitOutcome {
+    pub matched: bool,
+    /// Which condition fired (or the one waited on, if timed out).
+    pub condition: String,
+    /// The PTY exit code, when the condition was `Exited`.
+    pub exit_code: Option<i32>,
+}
+
+/// Where a `split` places the new pane relative to the target session. Mirrors
+/// the compositor's `center::Dir`; the wire type lives here so `thegn-svc` does
+/// not depend on `thegn-host`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDir {
+    /// New pane to the right (vertical divider).
+    #[default]
+    Right,
+    /// New pane below (horizontal divider).
+    Down,
+}
+
+/// The `sessions.record` request: what to do with a session's recording. The
+/// daemon owns the file, so a start returns the path but the caller never
+/// receives contents over the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "op")]
+pub enum RecordSpec {
+    /// Begin recording this session's PTY output to a fresh `.cast` file.
+    #[default]
+    Start,
+    /// Stop and finalize the current recording.
+    Stop,
+    /// Report the recording state without changing it.
+    Status,
+}
+
+/// The `sessions.record` response: the recording state after the operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RecordStatus {
+    /// Whether a recording is currently active.
+    pub recording: bool,
+    /// The on-disk path of the (active or just-finalized) `.cast` file, if any.
+    /// A path is a locator for audit — the contents are never returned.
+    pub path: Option<String>,
+    /// Bytes written to the cast file so far.
+    pub bytes: u64,
+    /// Set when the recording stopped because it reached `[recording] max_bytes`
+    /// (the file is finalized and valid; the session was unaffected).
+    pub capped: bool,
+    /// `Some(reason)` when the recording could NOT be finalized cleanly (the
+    /// final write or flush failed — a full disk, a quota). The `.cast` at
+    /// `path` is short of the session's last output, so a client must report it
+    /// as truncated rather than saved. `None` on every healthy path.
+    pub truncated: Option<String>,
+    /// PTY output bytes dropped under recording overload. Each gap has an `m`
+    /// marker in the cast; non-zero means the file is valid but incomplete.
+    #[serde(default)]
+    pub dropped_bytes: u64,
+    /// Admission is closed and the worker has not reported completion; the file is not yet final.
+    #[serde(default)]
+    pub stopping: bool,
+}
+
+/// Wire-safe automation ancestry shared by generated sessions and notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AutomationOrigin {
+    pub root_event_id: String,
+    pub rule_id: String,
+    pub run_id: String,
+}
+
+// --- catalog rows behind the TUI's own actions (native-client lane K) ---------
+//
+// Request/reply shapes for `git.sync`, `git.diff`, `bindings.*`, `workspaces.*`,
+// `worktrees.remove`/`rename`, `sidebar.reorder`, `pool.target_adjust` and
+// `notify.mark_*`. Requests refuse unknown fields: a typo must be an error, not
+// a silently ignored option on a call that mutates a repository.
+
+/// Which remote operation `git.sync` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitSyncOp {
+    /// `git push` of the current branch (to its configured upstream).
+    Push,
+    /// `git pull` of the current branch.
+    Pull,
+    /// `git fetch` of every remote, pruning deleted branches.
+    Fetch,
+}
+
+/// `git.sync`: push, pull or fetch a worktree's current branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitSyncReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// The operation.
+    pub op: GitSyncOp,
+}
+
+/// The outcome of a successful `git.sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitSyncReply {
+    /// The operation that ran.
+    pub op: GitSyncOp,
+    /// One line of human detail from git, when it had any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Query for `git.diff`. Without `path` the reply lists the changed files;
+/// with it, the reply carries that one file's hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffAgainst {
+    /// Compare the worktree with the current index (unstaged changes).
+    Index,
+    /// Compare the current index with `HEAD` (staged changes).
+    Head,
+    /// Compare the worktree with the merge-base of the selected base ref.
+    Base,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitDiffQuery {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// Base ref used when `against` is `base`. Omitted: the repository's
+    /// default branch, preserving the historical TUI diff behavior.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Which tree to compare with. Omitted preserves the historical base diff.
+    #[serde(default)]
+    pub against: Option<GitDiffAgainst>,
+    /// A path relative to the worktree: return this file's hunks.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Paging offset: files skipped in a listing, hunks skipped in a file.
+    #[serde(default)]
+    pub offset: usize,
+    /// Most files (listing) or hunks (one file) to return. Capped by the
+    /// service; the reply's `next_offset` says where to continue.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// One changed file in a `git.diff` listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiffFile {
+    /// New-side path, relative to the worktree.
+    pub path: String,
+    /// Old-side path when the file was renamed or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// A submodule pointer: its hunks are metadata, not source text.
+    #[serde(default)]
+    pub is_submodule: bool,
+    /// Added lines.
+    pub additions: u32,
+    /// Deleted lines.
+    pub deletions: u32,
+    /// Hunks in the file.
+    pub hunks: u32,
+    /// The file's worktree blob id (`git hash-object`): echo it as
+    /// `expected_blob` in `git.discard`, which recomputes it and refuses a file
+    /// whose content has since changed. Empty when the file has none (deleted,
+    /// a symlink, past the listing's blob cap, a remote worktree), in which
+    /// case it cannot be discarded from this listing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+}
+
+/// Whether a diff line is context, an addition or a deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffLineKind {
+    Context,
+    Add,
+    Del,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One line of a hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiffLine {
+    pub kind: GitDiffLineKind,
+    /// The line without its `+`/`-`/space marker.
+    pub text: String,
+    /// Old-side line number; absent for an addition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_lineno: Option<u64>,
+    /// New-side line number; absent for a deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_lineno: Option<u64>,
+}
+
+/// One hunk of a file's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiffHunk {
+    /// The `@@ -a,b +c,d @@` header.
+    pub header: String,
+    pub lines: Vec<GitDiffLine>,
+    /// Lines were dropped to keep the reply within its size budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One file's hunks, returned when `git.diff` names a `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiffFileBody {
+    pub path: String,
+    /// The file's worktree blob id; see [`GitDiffFile::blob`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+    /// Hunks in the file, whatever this page carries.
+    pub total_hunks: usize,
+    pub hunks: Vec<GitDiffHunk>,
+    /// Pass as `offset` to read the next hunks; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+}
+
+/// Reply of `git.diff`. Exactly one of `files` (a listing) and `file` (one
+/// file) is populated, by whether the query named a `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiffReply {
+    pub worktree: String,
+    /// SHA-256 fingerprint of the worktree, comparison trees, path and diff text.
+    pub diff_id: String,
+    /// The selected base ref, or `HEAD` for the head/index modes.
+    pub base: String,
+    /// The resolved comparison target (`INDEX`, `HEAD`, or a merge-base).
+    pub target: String,
+    /// Files changed in total, whatever this page carries.
+    pub total_files: usize,
+    /// The page of changed files (a listing query).
+    #[serde(default)]
+    pub files: Vec<GitDiffFile>,
+    /// Pass as `offset` to read the next files; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// The file's hunks (a query that named a `path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<GitDiffFileBody>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitStageTarget {
+    Unstaged,
+    Staged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitStageHunk {
+    pub index: usize,
+    /// Inclusive one-based diff-line ranges within this hunk. Omitted selects
+    /// the whole hunk.
+    #[serde(default)]
+    pub lines: Option<Vec<[usize; 2]>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitStageLinesReq {
+    pub worktree: String,
+    pub path: String,
+    pub target: GitStageTarget,
+    pub diff_id: String,
+    pub hunks: Vec<GitStageHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitStageLinesReply {
+    pub applied: usize,
+    pub diff_id: String,
+}
+
+/// `git.unstage`: remove selected paths, or the whole index, from the index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitUnstageReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// Paths relative to the worktree. Empty when `all` is true.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Unstage the entire index.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitUnstageReply {
+    pub unstaged: usize,
+}
+
+/// One file the caller reviewed before asking the daemon to discard it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitDiscardFile {
+    /// Path relative to the worktree.
+    pub path: String,
+    /// Whether this was an untracked file (which will be removed).
+    pub untracked: bool,
+    /// Blob hash the client observed. The daemon recomputes it before mutation.
+    pub expected_blob: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitDiscardReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub files: Vec<GitDiscardFile>,
+    /// Must be the literal confirmation token `discard`.
+    pub confirm: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiscardSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitDiscardReply {
+    pub discarded: usize,
+    pub skipped: Vec<GitDiscardSkipped>,
+}
+
+/// A coding-agent account a provider offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AccountChoice {
+    pub name: String,
+    /// The account's credential home holds a login.
+    pub authed: bool,
+}
+
+/// One provider's accounts and the one bound for the worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AccountBindings {
+    /// Provider id (`claude`, `codex`, …).
+    pub provider: String,
+    /// The bound account's name; absent when the CLI uses its own default home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    pub accounts: Vec<AccountChoice>,
+}
+
+/// The configured names of one binding kind and the bound one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedBindings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    pub names: Vec<String>,
+}
+
+/// Query for `bindings.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindingsQuery {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+}
+
+/// What a worktree is bound to, and what it could be bound to
+/// (`bindings.list`; also the reply of `bindings.set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BindingsReply {
+    pub worktree: String,
+    pub accounts: Vec<AccountBindings>,
+    pub bundles: NamedBindings,
+    pub identities: NamedBindings,
+}
+
+/// Which binding `bindings.set` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingKind {
+    Account,
+    Bundle,
+    Identity,
+}
+
+/// `bindings.set`: pin (`name`) or clear (no `name`) a binding. The scope is
+/// the worktree's workspace, as in the TUI's pickers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindingSetReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub kind: BindingKind,
+    /// The provider, for an `account` binding (required there, refused otherwise).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// The account, bundle or identity to pin. Omitted clears a bundle or
+    /// identity; an account cannot be cleared.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// One registered workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceInfo {
+    /// The repository's main worktree (a plain directory for a non-git workspace).
+    pub repo_path: String,
+    pub name: String,
+    /// `repo` or `dir`.
+    pub kind: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds of the last activity.
+    pub last_active: i64,
+}
+
+/// `workspaces.add`: register a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceAddReq {
+    /// A directory on the service host: the repository's main worktree or any
+    /// worktree of it. `~` expands; a relative path is refused.
+    pub path: String,
+}
+
+/// `workspaces.remove`: forget a workspace; its checkouts stay on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRemoveReq {
+    /// The workspace's `repo_path`.
+    pub repo: String,
+}
+
+/// Reply of `workspaces.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceRemoveReply {
+    pub repo: String,
+    /// Sessions of the workspace that were ended.
+    pub sessions_killed: usize,
+}
+
+/// `worktrees.remove`: close or delete a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRemoveReq {
+    /// Absolute path of a registered, non-home worktree.
+    pub worktree: String,
+    /// Delete the checkout from disk. Default: close it and keep the files.
+    #[serde(default)]
+    pub delete_files: bool,
+    /// Delete a checkout that has uncommitted changes, and let a failing
+    /// pre-destroy hook not block the removal.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Reply of `worktrees.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeRemoveReply {
+    pub worktree: String,
+    /// The checkout was deleted from disk (otherwise only closed).
+    pub deleted_files: bool,
+}
+
+/// `worktrees.rename`: rename a worktree's branch and directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRenameReq {
+    /// Absolute path of a registered, non-home worktree.
+    pub worktree: String,
+    /// The new branch name; made unique among the repository's branches.
+    pub to: String,
+}
+
+/// Which way a `sidebar.reorder` is meant to move its row. Optional on every
+/// request; set by the `move-item-up` / `move-item-down` actions so the action
+/// id cannot be used to move the other way. A request that carries it is
+/// refused with `bad_request` unless the placement really moves the row that
+/// way (and refused when it moves it nowhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReorderDirection {
+    Up,
+    Down,
+}
+
+/// `sidebar.reorder`: place one sidebar row in the manual order. The target run
+/// is always explicit, so a request never depends on the sidebar's current sort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SidebarReorderReq {
+    /// A worktree, into a folder or the loose list.
+    Worktree {
+        /// Absolute path of a registered worktree.
+        worktree: String,
+        /// Land before this worktree (which must be in the target run); absent
+        /// lands at the end of the run.
+        #[serde(default)]
+        before: Option<String>,
+        /// The target run: a folder's name in the worktree's repository, or
+        /// absent for the loose list.
+        #[serde(default)]
+        folder: Option<String>,
+        /// The direction this placement must move the row, if the caller pins
+        /// one (see [`ReorderDirection`]); only within one run, so it cannot
+        /// be combined with a change of folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<ReorderDirection>,
+    },
+    /// A folder, among its repository's folders.
+    Folder {
+        /// The repository's `repo_path`.
+        repo: String,
+        /// The folder to move.
+        folder: String,
+        /// Land before this folder; absent lands last.
+        #[serde(default)]
+        before: Option<String>,
+        /// The direction this placement must move the folder, if pinned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<ReorderDirection>,
+    },
+    /// A workspace, among all workspaces.
+    Workspace {
+        /// The workspace's `repo_path`.
+        repo: String,
+        /// Land before this workspace; absent lands last.
+        #[serde(default)]
+        before: Option<String>,
+        /// The direction this placement must move the workspace, if pinned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<ReorderDirection>,
+    },
+}
+
+impl SidebarReorderReq {
+    /// The path an authorization check and its audit record name: the worktree,
+    /// or the repository for a folder or workspace move. Every transport uses
+    /// this one rule, so the audit resource never depends on how a call came in.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Worktree { worktree, .. } => worktree,
+            Self::Folder { repo, .. } | Self::Workspace { repo, .. } => repo,
+        }
+    }
+}
+
+/// `pool.target_adjust`: move a provider workspace's warm-spare target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PoolTargetReq {
+    /// Absolute path of a registered provider (remote) worktree.
+    pub worktree: String,
+    /// The signed step; the result is clamped to `0..=8`.
+    pub delta: i64,
+}
+
+/// Reply of `pool.target_adjust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PoolTargetReply {
+    /// The target now in force, in spare environments.
+    pub target: u32,
+}
+
+/// `notify.mark_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyMarkReadReq {
+    /// The notification's id, as the inbox lists it.
+    pub id: i64,
+}
+
+/// `notify.mark_all_read`: clear the inbox. With `worktree` it clears what that
+/// worktree's repository inbox shows (the rows tagged with its worktrees, the
+/// untagged ones and those of paths no workspace knows); without it, every row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyMarkAllReadReq {
+    /// A registered worktree whose repository scopes the clear.
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+
+    /// Old clients and daemons never send or know `program`/`parent_session`;
+    /// both stay absent on the wire and default on the way in.
+    #[test]
+    fn the_new_open_fields_are_additive_on_the_wire() {
+        let old: OpenSpec = serde_json::from_str(r#"{"argv":["sh"],"rows":24,"cols":80}"#).unwrap();
+        assert_eq!((old.program, old.parent_session), (None, None));
+        let json = serde_json::to_value(OpenSpec {
+            argv: vec!["sh".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(json.get("program").is_none() && json.get("parent_session").is_none());
+
+        let tui: OpenSpec = serde_json::from_str(
+            r#"{"argv":[],"rows":24,"cols":80,"program":"tui","parent_session":"s1"}"#,
+        )
+        .unwrap();
+        assert_eq!(tui.program, Some(SessionProgram::Tui));
+        assert_eq!(tui.parent_session.as_deref(), Some("s1"));
+        assert!(
+            serde_json::from_str::<OpenSpec>(r#"{"argv":[],"rows":1,"cols":1,"program":"sh"}"#)
+                .is_err(),
+            "an unknown program is a decode error, never a guess"
+        );
+        let info: SessionInfo = serde_json::from_str(
+            r#"{"id":"s","worktree":null,"program":"sh","cwd":null,"rows":1,"cols":1,
+                "created_at_ms":0,"attached_clients":0,"lease_expires_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(info.parent_session, None);
+    }
+
+    #[test]
+    fn the_program_env_allowlist_is_terminal_identity_only() {
+        assert_eq!(
+            SESSION_PROGRAM_ENV_ALLOWLIST,
+            [
+                "TERM",
+                "COLORTERM",
+                "LC_CTYPE",
+                "TERM_PROGRAM",
+                "THEGN_PROBE_MS"
+            ]
+        );
+    }
+}

@@ -2213,7 +2213,10 @@ mod tests {
             let lines: Vec<&str> = source.lines().collect();
             let test_module_start = lines.windows(2).position(|pair| {
                 pair[0].trim() == "#[cfg(test)]"
-                    && pair[1].trim_start().starts_with("mod ")
+                    && pair[1]
+                        .trim_start()
+                        .trim_start_matches("pub(crate) ")
+                        .starts_with("mod ")
                     && pair[1].trim_end().ends_with('{')
             });
             for (index, line) in lines.iter().enumerate() {
