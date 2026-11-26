@@ -310,10 +310,12 @@ pub enum OpError {
     LocalIdReused(u32),
     /// A client is tracking more placeholders than the authority will hold.
     TooManyLocalIds,
-    /// A daemon session is already attached to another pane.
+    /// A daemon session is already attached elsewhere in the model.
     SessionInUse(String),
     /// The pane already has a different session; respawn it instead.
     SessionConflict(PaneId),
+    /// A drawer launch completed after its selected occupant or worktree changed.
+    DrawerOccupantConflict(GroupId),
     /// A client named a daemon session; only the authority attaches sessions.
     AuthorityOnly,
     /// The group already holds `MAX_TABS_PER_GROUP` tabs.
@@ -366,8 +368,14 @@ impl fmt::Display for OpError {
             OpError::UnknownLocalId(id) => write!(f, "placeholder {id} is not bound"),
             OpError::LocalIdReused(id) => write!(f, "placeholder {id} was already used"),
             OpError::TooManyLocalIds => f.write_str("too many outstanding placeholders"),
-            OpError::SessionInUse(s) => write!(f, "session {s:?} is attached to another pane"),
+            OpError::SessionInUse(s) => write!(f, "session {s:?} is already attached"),
             OpError::SessionConflict(p) => write!(f, "pane {p} already has a session"),
+            OpError::DrawerOccupantConflict(g) => {
+                write!(
+                    f,
+                    "drawer occupant changed before its session was attached in group {g}"
+                )
+            }
             OpError::AuthorityOnly => f.write_str("only the authority may attach sessions"),
             OpError::TabLimit { group } => write!(f, "group {group} is at the tab limit"),
             OpError::GroupLimit => f.write_str("the session is at the group limit"),

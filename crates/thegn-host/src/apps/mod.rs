@@ -950,30 +950,34 @@ fn rgb(frag: &str) -> tg_kit::Rgb {
 /// [`tg_kit::Theme::prism`]; a parity test pins the two together.
 ///
 pub fn kit_theme(p: &Palette) -> Theme {
+    let rgb_token = |token| {
+        p.resolve_style_token(token, thegn_core::termcaps::ColorDepth::Truecolor)
+            .unwrap_or_else(|| rgb(p.style_token(token)))
+    };
     Theme {
-        bg0: rgb(&p.bg0),
-        bg1: rgb(&p.bg1),
-        panel: rgb(&p.panel),
-        panel2: rgb(&p.panel2),
-        raise: rgb(&p.raise),
-        border: rgb(&p.border),
-        focus: rgb(&p.focus),
-        text: rgb(&p.text),
-        dim: rgb(&p.dim),
-        faint: rgb(&p.faint),
-        ghost: rgb(&p.ghost),
-        ghost2: rgb(&p.ghost2),
-        ghost3: rgb(&p.ghost3),
-        accent: rgb(&p.accent),
-        chip_fg: rgb(&p.chip_fg),
-        teal: rgb(&p.hues.teal),
-        magenta: rgb(&p.hues.magenta),
-        purple: rgb(&p.hues.purple),
-        green: rgb(&p.hues.green),
-        amber: rgb(&p.hues.amber),
-        red: rgb(&p.hues.red),
-        blue: rgb(&p.hues.blue),
-        orange: rgb(&p.hues.orange),
+        bg0: rgb_token(thegn_proto::theme::StyleToken::Bg0),
+        bg1: rgb_token(thegn_proto::theme::StyleToken::Bg1),
+        panel: rgb_token(thegn_proto::theme::StyleToken::Panel),
+        panel2: rgb_token(thegn_proto::theme::StyleToken::Panel2),
+        raise: rgb_token(thegn_proto::theme::StyleToken::Raise),
+        border: rgb_token(thegn_proto::theme::StyleToken::Border),
+        focus: rgb_token(thegn_proto::theme::StyleToken::Focus),
+        text: rgb_token(thegn_proto::theme::StyleToken::Text),
+        dim: rgb_token(thegn_proto::theme::StyleToken::Dim),
+        faint: rgb_token(thegn_proto::theme::StyleToken::Faint),
+        ghost: rgb_token(thegn_proto::theme::StyleToken::Ghost),
+        ghost2: rgb_token(thegn_proto::theme::StyleToken::Ghost2),
+        ghost3: rgb_token(thegn_proto::theme::StyleToken::Ghost3),
+        accent: rgb_token(thegn_proto::theme::StyleToken::Accent),
+        chip_fg: rgb_token(thegn_proto::theme::StyleToken::ChipFg),
+        teal: rgb_token(thegn_proto::theme::StyleToken::Teal),
+        magenta: rgb_token(thegn_proto::theme::StyleToken::Magenta),
+        purple: rgb_token(thegn_proto::theme::StyleToken::Purple),
+        green: rgb_token(thegn_proto::theme::StyleToken::Green),
+        amber: rgb_token(thegn_proto::theme::StyleToken::Amber),
+        red: rgb_token(thegn_proto::theme::StyleToken::Red),
+        blue: rgb_token(thegn_proto::theme::StyleToken::Blue),
+        orange: rgb_token(thegn_proto::theme::StyleToken::Orange),
     }
 }
 
@@ -1039,6 +1043,127 @@ mod tests {
 
         arm_feed(&armed, &feed, false);
         assert!(feed.is_empty());
+    }
+
+    #[test]
+    fn kit_theme_and_seg_slot_paths_resolve_shared_style_labels_from_same_palette() {
+        use crate::chrome::S;
+        use crate::seg::Tok as TuiTok;
+        use thegn_core::theme::Hue;
+        use thegn_proto::theme::StyleToken as GuiTok;
+
+        let palette = Palette {
+            bg0: "1;2;3".into(),
+            bg1: "4;5;6".into(),
+            panel: "7;8;9".into(),
+            panel2: "10;11;12".into(),
+            raise: "13;14;15".into(),
+            border: "16;17;18".into(),
+            focus: "19;20;21".into(),
+            text: "22;23;24".into(),
+            dim: "25;26;27".into(),
+            faint: "28;29;30".into(),
+            ghost: "31;32;33".into(),
+            ghost2: "34;35;36".into(),
+            ghost3: "37;38;39".into(),
+            accent: "40;41;42".into(),
+            chip_fg: "43;44;45".into(),
+            hues: thegn_core::theme::Hues {
+                teal: "46;47;48".into(),
+                magenta: "49;50;51".into(),
+                purple: "52;53;54".into(),
+                green: "55;56;57".into(),
+                amber: "58;59;60".into(),
+                red: "61;62;63".into(),
+                blue: "64;65;66".into(),
+                orange: "67;68;69".into(),
+            },
+            ..Palette::default()
+        };
+        let gui = kit_theme(&palette);
+        let tokens = [
+            (GuiTok::Bg0, TuiTok::Slot(S::Bg0)),
+            (GuiTok::Bg1, TuiTok::Slot(S::Bg1)),
+            (GuiTok::Panel, TuiTok::Slot(S::Panel)),
+            (GuiTok::Panel2, TuiTok::Slot(S::Panel2)),
+            (GuiTok::Raise, TuiTok::Slot(S::Raise)),
+            (GuiTok::Border, TuiTok::Slot(S::Border)),
+            (GuiTok::Focus, TuiTok::Slot(S::Focus)),
+            (GuiTok::Text, TuiTok::Slot(S::Text)),
+            (GuiTok::Dim, TuiTok::Slot(S::Dim)),
+            (GuiTok::Faint, TuiTok::Slot(S::Faint)),
+            (GuiTok::Ghost, TuiTok::Slot(S::Ghost)),
+            (GuiTok::Accent, TuiTok::Slot(S::Accent)),
+            (GuiTok::Teal, TuiTok::Hue(Hue::Teal)),
+            (GuiTok::Magenta, TuiTok::Hue(Hue::Magenta)),
+            (GuiTok::Purple, TuiTok::Hue(Hue::Purple)),
+            (GuiTok::Green, TuiTok::Hue(Hue::Green)),
+            (GuiTok::Amber, TuiTok::Hue(Hue::Amber)),
+            (GuiTok::Red, TuiTok::Hue(Hue::Red)),
+            (GuiTok::Blue, TuiTok::Hue(Hue::Blue)),
+        ];
+        assert_eq!(tokens.len(), 19);
+
+        for (gui_token, tui_token) in tokens {
+            let tui_label_token = match tui_token {
+                TuiTok::Slot(slot) => crate::chrome::style_token(slot).unwrap(),
+                TuiTok::Hue(hue) => crate::chrome::hue_style_token(hue),
+                _ => unreachable!(),
+            };
+            assert_eq!(tui_label_token.label(), gui_token.label());
+            let (r, g, b) = gui.rgb(gui_token);
+            assert_eq!(
+                tui_token.resolve(&palette, thegn_core::termcaps::ColorDepth::Truecolor),
+                crate::chrome::theme_color(&format!("{r};{g};{b}")),
+                "{}",
+                gui_token.label()
+            );
+        }
+        assert_eq!(gui.rgb(GuiTok::Text), (22, 23, 24));
+        assert_eq!(gui.rgb(GuiTok::Red), (61, 62, 63));
+    }
+
+    #[test]
+    fn tui_only_style_tokens_resolve_from_the_selected_palette() {
+        use crate::chrome::S;
+        use crate::seg::Tok;
+        use thegn_proto::theme::{Hues, StyleToken};
+
+        let palette = Palette {
+            ghost2: "34;35;36".into(),
+            ghost3: "37;38;39".into(),
+            chip_fg: "43;44;45".into(),
+            hues: Hues {
+                orange: "67;68;69".into(),
+                ..Hues::prism()
+            },
+            ..Palette::default()
+        };
+        let cases = [
+            (StyleToken::Ghost2, Tok::Slot(S::Ghost2), (34, 35, 36)),
+            (StyleToken::Ghost3, Tok::Slot(S::Ghost3), (37, 38, 39)),
+            (StyleToken::ChipFg, Tok::Slot(S::ChipFg), (43, 44, 45)),
+            (
+                StyleToken::Orange,
+                Tok::Hue(thegn_core::theme::Hue::Orange),
+                (67, 68, 69),
+            ),
+        ];
+        for (token, tui_token, expected) in cases {
+            let (r, g, b) = expected;
+            assert_eq!(
+                palette.resolve_style_token(token, thegn_core::termcaps::ColorDepth::Truecolor),
+                Some(expected),
+                "{}",
+                token.label()
+            );
+            assert_eq!(
+                tui_token.resolve(&palette, thegn_core::termcaps::ColorDepth::Truecolor),
+                crate::chrome::theme_color_rgb((r, g, b)),
+                "{}",
+                token.label()
+            );
+        }
     }
 
     /// THE-70 root cause B. The intercept must claim plain `Alt+<digit>` and

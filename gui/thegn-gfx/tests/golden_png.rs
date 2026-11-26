@@ -4,7 +4,8 @@
 //! Goldens live in `tests/golden/*.png`. Re-record after an intended change
 //! with `THEGN_GFX_UPDATE_GOLDEN=1 cargo test -p thegn-gfx --features cpu
 //! --test golden_png` and **look at the diff** (the PNGs are the point: open
-//! them). A mismatch writes `<name>.actual.png` next to the golden.
+//! them). A mismatch writes `<name>.actual.png` and a same-size `<name>.diff.png`
+//! next to the golden when the baseline can be compared.
 //!
 //! The comparison tolerates ±[`TOLERANCE`] per channel on at most
 //! [`MAX_OFF_PIXELS`] pixels, so a libm `pow`/`sin` last-ulp difference on
@@ -13,6 +14,7 @@
 
 #![cfg(feature = "cpu")]
 
+use std::path::PathBuf;
 use thegn_gfx::cpu::{CpuFrame, CpuRenderer};
 use thegn_gfx::sample::{Showcase, demo_showcase, layers_showcase, terminal_showcase};
 
@@ -36,19 +38,57 @@ fn check(name: &str, actual: &CpuFrame) {
         std::fs::write(&path, png).expect("write golden");
         return;
     }
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e} (record it with THEGN_GFX_UPDATE_GOLDEN=1)"));
-    let golden = CpuFrame::from_png(&bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let Some((max, over)) = actual.diff(&golden, TOLERANCE) else {
+    let artifact_dir = std::env::var_os("THEGN_GFX_GOLDEN_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&dir));
+    let actual_path = artifact_dir.join(format!("{name}.actual.png"));
+    let save_actual = || {
+        std::fs::create_dir_all(&artifact_dir)
+            .expect("required visual evidence export failed: create mismatch artifact dir");
+        std::fs::write(&actual_path, &png)
+            .expect("required visual evidence export failed: write actual");
+    };
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        save_actual();
         panic!(
-            "{name}: size {}x{} but the golden is {}x{}",
-            actual.width, actual.height, golden.width, golden.height
+            "{path}: {e} (record it with THEGN_GFX_UPDATE_GOLDEN=1); wrote {}",
+            actual_path.display()
+        );
+    });
+    let golden = CpuFrame::from_png(&bytes).unwrap_or_else(|e| {
+        save_actual();
+        panic!("{path}: {e}; wrote {}", actual_path.display());
+    });
+    let Some((max, over)) = actual.diff(&golden, TOLERANCE) else {
+        save_actual();
+        panic!(
+            "{name}: size {}x{} but the golden is {}x{}; wrote {}",
+            actual.width,
+            actual.height,
+            golden.width,
+            golden.height,
+            actual_path.display()
         );
     };
     if over > MAX_OFF_PIXELS {
-        let out = format!("{dir}/{name}.actual.png");
-        std::fs::write(&out, png).expect("write actual");
-        panic!("{name}: {over} pixels differ by more than {TOLERANCE} (max {max}); wrote {out}");
+        save_actual();
+        let diff_path = artifact_dir.join(format!("{name}.diff.png"));
+        let diff = actual
+            .difference_image(&golden)
+            .expect("same frame dimensions");
+        std::fs::create_dir_all(&artifact_dir)
+            .expect("required visual evidence export failed: create mismatch artifact dir");
+        std::fs::write(
+            &diff_path,
+            diff.to_png()
+                .expect("required visual evidence export failed: encode diff"),
+        )
+        .expect("required visual evidence export failed: write diff");
+        panic!(
+            "{name}: {over} pixels differ by more than {TOLERANCE} (max {max}); actual: {}; diff: {}",
+            actual_path.display(),
+            diff_path.display()
+        );
     }
 }
 

@@ -227,7 +227,7 @@ fn widget_snapshot_matrix_degrades_for_every_unicode_and_color_level() {
                         .tok()
                         .map(|tok| {
                             caps::test_override::with_color(depth, || {
-                                crate::chrome::with_palette(|p| tok.resolve(p))
+                                crate::chrome::with_palette(|p| tok.resolve(p, depth))
                             })
                         })
                         .unwrap_or_default();
@@ -245,7 +245,7 @@ fn widget_snapshot_matrix_degrades_for_every_unicode_and_color_level() {
                             .tok()
                             .map(|tok| {
                                 caps::test_override::with_color(depth, || {
-                                    crate::chrome::with_palette(|p| tok.resolve(p))
+                                    crate::chrome::with_palette(|p| tok.resolve(p, depth))
                                 })
                             })
                             .unwrap_or_default()
@@ -309,6 +309,63 @@ fn emitter_coalesces_style_runs_and_rebuilds_cache_only_for_a_new_key() {
     emitter.bump_test_generation();
     emitter.emit(&grid, Rect::full(6, 1), &mut surface, 0, 0);
     assert_eq!(emitter.rebuilds(), 2);
+}
+
+#[test]
+fn emitter_cold_rebuild_caches_every_ramp_level_with_the_existing_ids_and_colors() {
+    let palette = crate::chrome::palette_snapshot();
+    for depth in [
+        ColorDepth::None,
+        ColorDepth::Ansi16,
+        ColorDepth::Ansi256,
+        ColorDepth::Truecolor,
+    ] {
+        let mut grid = CellGrid::new(8, RampId::ALL.len());
+        for (row, id) in RampId::ALL.into_iter().enumerate() {
+            for level in 0..=7 {
+                grid.view(Rect {
+                    x: 0,
+                    y: row,
+                    cols: 8,
+                    rows: 1,
+                })
+                .put(
+                    usize::from(level),
+                    0,
+                    CellStyle {
+                        ch: 'x',
+                        fg: StyleTok::from_tok(Tok::Ramp(id, level)).unwrap(),
+                        ..CellStyle::default()
+                    },
+                );
+            }
+        }
+
+        let mut emitter = emit::Emitter::default();
+        let mut surface = Surface::new(8, RampId::ALL.len());
+        caps::test_override::with_color(depth, || {
+            emitter.emit(&grid, Rect::full(8, RampId::ALL.len()), &mut surface, 0, 0);
+        });
+        assert_eq!(emitter.rebuilds(), 1, "cold cache at {depth:?}");
+
+        for (row, id) in RampId::ALL.into_iter().enumerate() {
+            for level in 0..=7 {
+                let expected = Tok::Ramp(id, level).resolve(&palette, depth);
+                assert_eq!(
+                    surface.screen_cells()[row][usize::from(level)]
+                        .attrs()
+                        .foreground(),
+                    expected,
+                    "{id:?} level {level} at {depth:?}"
+                );
+                assert_eq!(
+                    grid.get(usize::from(level), row).unwrap().fg,
+                    StyleTok::from_tok(Tok::Ramp(id, level)).unwrap(),
+                    "packed ID for {id:?} level {level}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -517,7 +574,7 @@ fn warm_chrome_repaint_allocates_nothing() {
 fn ramps_clamp_and_ansi16_bands_have_three_roles() {
     let colors = crate::chrome::with_palette(|p| {
         (0..=7)
-            .map(|level| Tok::Ramp(RampId::Util, level).resolve(p))
+            .map(|level| Tok::Ramp(RampId::Util, level).resolve(p, ColorDepth::Truecolor))
             .collect::<Vec<_>>()
     });
     assert_eq!(colors.len(), 8);
@@ -528,18 +585,22 @@ fn ramps_clamp_and_ansi16_bands_have_three_roles() {
             .all(|(i, color)| !colors[..i].contains(color))
     );
     assert_ne!(
-        Tok::Ramp(RampId::Util, 255).resolve(&crate::chrome::palette_snapshot()),
+        Tok::Ramp(RampId::Util, 255)
+            .resolve(&crate::chrome::palette_snapshot(), ColorDepth::Truecolor),
         termwiz::color::ColorAttribute::Default
     );
     let indices = [0_u8, 4, 5, 6, 7].map(|level| {
-        caps::test_override::with_color(ColorDepth::Ansi16, || {
-            Tok::Ramp(RampId::Util, level).resolve(&crate::chrome::palette_snapshot())
-        })
+        Tok::Ramp(RampId::Util, level)
+            .resolve(&crate::chrome::palette_snapshot(), ColorDepth::Ansi16)
     });
     assert_eq!(indices[0], indices[1]);
     assert_eq!(indices[2], indices[3]);
     assert_ne!(indices[1], indices[2]);
     assert_ne!(indices[3], indices[4]);
+    assert_ne!(
+        indices[0], colors[0],
+        "ANSI16 uses the normal band, truecolor uses ramp level 0"
+    );
 }
 
 #[test]

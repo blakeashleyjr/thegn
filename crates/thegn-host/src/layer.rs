@@ -347,9 +347,9 @@ pub fn open_layer(surface: &mut Surface, screen: Rect, spec: &LayerSpec) -> Opti
 
     let (border, bg, title_col) = chrome::with_palette(|p| {
         (
-            spec.border.resolve(p),
-            spec.bg.resolve(p),
-            Tok::Slot(S::Text).resolve(p),
+            spec.border.resolve(p, crate::caps::color_depth()),
+            spec.bg.resolve(p, crate::caps::color_depth()),
+            Tok::Slot(S::Text).resolve(p, crate::caps::color_depth()),
         )
     });
     chrome::fill(surface, boxr, bg);

@@ -453,6 +453,99 @@ fn adopt_group_op_moves_a_resurrected_group_onto_fresh_ids() {
 }
 
 #[test]
+fn adopt_group_op_drops_drawer_sessions_already_owned_by_model_or_group() {
+    let mut m = SessionModel::new();
+    let mut owner = Group::new(
+        0,
+        "drawer-owner",
+        GroupKind::Branch,
+        "/owner",
+        Tab::single(0, "1", 0, live("center-session")),
+    );
+    owner.drawer.session = Some("drawer-session".into());
+    ok(
+        &mut m,
+        SessionOp::AddGroup {
+            group: owner,
+            activate: false,
+        },
+    );
+
+    let mut adopted = Group::new(
+        90,
+        "adopted-drawer",
+        GroupKind::Branch,
+        "/adopted",
+        Tab::single(90, "1", 90, live("new-session")),
+    );
+    adopted.drawer.session = Some("center-session".into());
+    let op = m.adopt_group_op(adopted, false).unwrap();
+    let SessionOp::AddGroup { group, .. } = op else {
+        panic!("adoption is AddGroup")
+    };
+    assert_eq!(
+        group.drawer.session, None,
+        "collision with live center is dropped"
+    );
+    ok(
+        &mut m,
+        SessionOp::AddGroup {
+            group,
+            activate: false,
+        },
+    );
+
+    let mut drawer_collision = Group::new(
+        91,
+        "adopted-drawer-collision",
+        GroupKind::Branch,
+        "/adopted-drawer-collision",
+        Tab::single(91, "1", 91, live("another-session")),
+    );
+    drawer_collision.drawer.session = Some("drawer-session".into());
+    let op = m.adopt_group_op(drawer_collision, false).unwrap();
+    let SessionOp::AddGroup { group, .. } = op else {
+        panic!("adoption is AddGroup")
+    };
+    assert_eq!(
+        group.drawer.session, None,
+        "collision with live drawer is dropped"
+    );
+    ok(
+        &mut m,
+        SessionOp::AddGroup {
+            group,
+            activate: false,
+        },
+    );
+
+    let mut duplicate_inside = Group::new(
+        92,
+        "duplicate-drawer",
+        GroupKind::Branch,
+        "/duplicate",
+        Tab::single(92, "1", 92, live("shared-incoming")),
+    );
+    duplicate_inside.drawer.session = Some("shared-incoming".into());
+    let op = m.adopt_group_op(duplicate_inside, false).unwrap();
+    let SessionOp::AddGroup { group, .. } = op else {
+        panic!("adoption is AddGroup")
+    };
+    assert_eq!(
+        group.drawer.session, None,
+        "incoming center owns the duplicate first"
+    );
+    ok(
+        &mut m,
+        SessionOp::AddGroup {
+            group,
+            activate: false,
+        },
+    );
+    assert_eq!(m.validate(), Ok(()));
+}
+
+#[test]
 fn captures_are_not_model_state() {
     // P6: scrollback in the replicated model made a stripped delta fail to
     // reproduce the authority's revision, looping followers on snapshot

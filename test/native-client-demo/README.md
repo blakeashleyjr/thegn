@@ -65,6 +65,31 @@ a web page. `check-csp.sh` verifies the page's CSP hashes.
    about 30 seconds; the server echoes only `thegn.v1`. A browser cannot set
    headers on a WebSocket, and a token must never ride in a URL.
 
+## TUI-mode input proof
+
+For a quick browser-side encoder check, build the web bundle and open
+`http://127.0.0.1:8090/#tui`. This uses the isolated in-process demo transport:
+the fixture displays the current terminal geometry, truecolor and basic Unicode
+samples, SGR mouse/paste/focus mode, and the input bytes it receives. Resize
+the browser window, click and wheel over the canvas, type ordinary keys and
+chords, and check that the geometry and input receipts update. `q` makes the
+fixture exit; `Ctrl+Shift+Space` (or `Cmd+Shift+Space` on macOS) leaves TUI mode.
+Both exits should show the native UI again.
+
+For the live browser/PTY check, run `serve-demo.sh` as above and append `&tui`
+to its printed pairing URL, before opening it. The demo server uses fresh
+throwaway XDG and HOME directories and loopback-only networking; TUI mode then
+opens the daemon's own `thegn` in a real PTY. Check that the app TUI responds to
+normal keys and its own chords, that mouse input reaches it, and that resizing
+changes its layout. Its `TERM=xterm-256color`, `COLORTERM=truecolor` and
+`LC_CTYPE=C.UTF-8` launch environment exercise the truecolor/basic-glyph
+capability path. Leave with `Ctrl+Shift+Space`; also quit the TUI itself and
+confirm both paths restore the native page.
+
+The in-process fixture is deterministic and suitable for browser automation;
+it checks the browser canvas and encoder path but does not replace the live
+daemon/PTY check above.
+
 `prove.sh <state-dir>/demo.env` checks the same path with curl instead of a
 browser: CORS preflight for the configured and a foreign origin, pairing (and
 that the code is single-use), an authenticated session list, a ticket, the

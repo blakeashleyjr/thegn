@@ -8,15 +8,15 @@
 //! integrated GPU; `THEGN_GUI_ALLOW_SOFTWARE=1` permits a software
 //! rasteriser (logged loudly).
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use thegn_gui::shell;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 #[allow(clippy::disallowed_macros)] // CLI usage errors: stderr is the channel.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use thegn_gfx::LatencyMode;
@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `gui.toml` (or `--config`) under the flags: a flag only ever turns a
 /// setting on. A missing default file is normal; an unreadable or invalid one
 /// is reported and ignored (the client must start).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn load_config(args: &thegn_gui::cli::Args) -> shell::ClientConfig {
     let explicit = args.config.is_some();
     let path = args
@@ -148,25 +148,40 @@ fn load_config(args: &thegn_gui::cli::Args) -> shell::ClientConfig {
 /// `$XDG_CONFIG_HOME/thegn` (else `~/.config/thegn`).
 #[cfg(not(target_arch = "wasm32"))]
 fn config_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    config_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn config_dir_from(
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let base = xdg_config_home
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-        })?;
+        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".config")))?;
     Some(base.join("thegn"))
 }
 
 /// Where the window geometry is remembered: `$XDG_STATE_HOME/thegn/gui-window.json`.
 #[cfg(not(target_arch = "wasm32"))]
 fn window_file() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
+    state_dir_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+        .map(|base| base.join("thegn/gui-window.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn state_dir_from(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    xdg_state_home
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
-        })?;
-    Some(base.join("thegn/gui-window.json"))
+        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".local/state")))
 }
 
 /// Where the session (tabs, panes, the client's place in them) is kept:
@@ -174,6 +189,44 @@ fn window_file() -> Option<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 fn session_file() -> Option<std::path::PathBuf> {
     window_file().map(|p| p.with_file_name("gui-session.json"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod path_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn xdg_config_and_state_are_kept_in_their_respective_roots() {
+        let home = Some(OsString::from("/home/tester"));
+        let config = config_dir_from(Some(OsString::from("/tmp/config")), home.clone());
+        let state = state_dir_from(Some(OsString::from("/tmp/state")), home.clone());
+
+        assert_eq!(config, Some(PathBuf::from("/tmp/config/thegn")));
+        assert_eq!(state, Some(PathBuf::from("/tmp/state")));
+        assert_eq!(
+            state.map(|base| base.join("thegn/gui-window.json")),
+            Some(PathBuf::from("/tmp/state/thegn/gui-window.json"))
+        );
+        assert_eq!(
+            config.map(|base| base.join("gui.toml")),
+            Some(PathBuf::from("/tmp/config/thegn/gui.toml"))
+        );
+    }
+
+    #[test]
+    fn empty_xdg_values_fall_back_to_home_conventions() {
+        let home = Some(OsString::from("/home/tester"));
+        assert_eq!(
+            config_dir_from(Some(OsString::new()), home.clone()),
+            Some(PathBuf::from("/home/tester/.config/thegn"))
+        );
+        assert_eq!(
+            state_dir_from(Some(OsString::new()), home),
+            Some(PathBuf::from("/home/tester/.local/state"))
+        );
+    }
 }
 
 /// The browser build starts from `lib.rs`'s `#[wasm_bindgen(start)]`.

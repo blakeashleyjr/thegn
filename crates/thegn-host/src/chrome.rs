@@ -14,6 +14,9 @@ use crate::spawn_progress::SpawnBlock;
 use thegn_core::theme;
 use unicode_width::UnicodeWidthStr;
 
+/// Palette-slot compatibility path; the shared model lives in `thegn_core`.
+pub use thegn_core::theme::PaletteSlot as S;
+
 // The masthead (top bar) layout + hit-test spans live in the `masthead` sibling
 // module (seg-layer, mirrors the statusbar); re-exported so callers that reach
 // for `chrome::masthead_item_spans` keep resolving.
@@ -40,7 +43,32 @@ static DEFAULT_NET_ICON: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| thegn_core::config::StatsConfig::default().net_icon);
 
 fn resolve_slots(p: &theme::Palette) -> [ColorAttribute; S::COUNT] {
-    S::ALL.map(|s| theme_color(slot_rgb(p, s)))
+    S::ALL.map(|s| {
+        style_token(s)
+            .map(|token| style_color(p, token, thegn_core::termcaps::ColorDepth::Truecolor))
+            .unwrap_or_else(|| theme_color(slot_rgb(p, s)))
+    })
+}
+
+/// Resolve shared semantic palette tokens through the portable palette model.
+pub(crate) fn style_color(
+    p: &theme::Palette,
+    token: thegn_proto::theme::StyleToken,
+    depth: thegn_core::termcaps::ColorDepth,
+) -> ColorAttribute {
+    p.resolve_style_token(token, depth)
+        .map(theme_color_rgb)
+        .unwrap_or(ColorAttribute::Default)
+}
+
+/// Build a termwiz color from already-parsed sRGB bytes.
+pub(crate) fn theme_color_rgb((r, g, b): (u8, u8, u8)) -> ColorAttribute {
+    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple(
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+        1.0,
+    ))
 }
 
 /// Install the resolved palette (startup and live config reload).
@@ -67,89 +95,47 @@ pub fn palette_generation() -> u64 {
     PALETTE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// A palette slot, resolvable to a live color via [`col`]. Kept complete even
-/// where a slot has no call site yet, so new chrome picks from one vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum S {
-    Bg0,
-    Bg1,
-    Panel,
-    /// The alternate list tint. Sidebar project blocks alternate between this
-    /// and [`S::Panel`] so two abutting projects read as two blocks.
-    PanelAlt,
-    Panel2,
-    Raise,
-    Border,
-    Focus,
-    Text,
-    Dim,
-    Faint,
-    Ghost,
-    Ghost2,
-    Ghost3,
-    ShadowBg,
-    ShadowFg,
-    ChipFg,
-    Accent,
-    ActivityActive,
-    ActivityWaiting,
-    ActivityDone,
-}
-
-impl S {
-    /// Every slot, in discriminant order — indexes [`RESOLVED`].
-    pub const ALL: [S; 21] = [
-        S::Bg0,
-        S::Bg1,
-        S::Panel,
-        S::PanelAlt,
-        S::Panel2,
-        S::Raise,
-        S::Border,
-        S::Focus,
-        S::Text,
-        S::Dim,
-        S::Faint,
-        S::Ghost,
-        S::Ghost2,
-        S::Ghost3,
-        S::ShadowBg,
-        S::ShadowFg,
-        S::ChipFg,
-        S::Accent,
-        S::ActivityActive,
-        S::ActivityWaiting,
-        S::ActivityDone,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-}
-
 /// The "R;G;B" fragment for a slot within a palette (shared by [`col`] and
 /// the seg layer's one-lock-per-line resolution).
 pub fn slot_rgb(p: &theme::Palette, s: S) -> &str {
-    match s {
-        S::Bg0 => &p.bg0,
-        S::Bg1 => &p.bg1,
-        S::Panel => &p.panel,
-        S::PanelAlt => &p.panel_alt,
-        S::Panel2 => &p.panel2,
-        S::Raise => &p.raise,
-        S::Border => &p.border,
-        S::Focus => &p.focus,
-        S::Text => &p.text,
-        S::Dim => &p.dim,
-        S::Faint => &p.faint,
-        S::Ghost => &p.ghost,
-        S::Ghost2 => &p.ghost2,
-        S::Ghost3 => &p.ghost3,
-        S::ShadowBg => &p.shadow_bg,
-        S::ShadowFg => &p.shadow_fg,
-        S::ChipFg => &p.chip_fg,
-        S::Accent => &p.accent,
-        S::ActivityActive => &p.activity_active,
-        S::ActivityWaiting => &p.activity_waiting,
-        S::ActivityDone => &p.activity_done,
+    p.slot(s)
+}
+
+/// Shared GUI/TUI semantic token for slots that belong to the public style
+/// vocabulary. Frontend-only chrome slots keep their local palette lookup.
+pub(crate) const fn style_token(s: S) -> Option<thegn_proto::theme::StyleToken> {
+    use thegn_proto::theme::StyleToken as T;
+    Some(match s {
+        S::Bg0 => T::Bg0,
+        S::Bg1 => T::Bg1,
+        S::Panel => T::Panel,
+        S::Panel2 => T::Panel2,
+        S::Raise => T::Raise,
+        S::Border => T::Border,
+        S::Focus => T::Focus,
+        S::Text => T::Text,
+        S::Dim => T::Dim,
+        S::Faint => T::Faint,
+        S::Ghost => T::Ghost,
+        S::Ghost2 => T::Ghost2,
+        S::Ghost3 => T::Ghost3,
+        S::Accent => T::Accent,
+        S::ChipFg => T::ChipFg,
+        _ => return None,
+    })
+}
+
+pub(crate) const fn hue_style_token(h: theme::Hue) -> thegn_proto::theme::StyleToken {
+    use thegn_proto::theme::StyleToken as T;
+    match h {
+        theme::Hue::Teal => T::Teal,
+        theme::Hue::Magenta => T::Magenta,
+        theme::Hue::Purple => T::Purple,
+        theme::Hue::Green => T::Green,
+        theme::Hue::Amber => T::Amber,
+        theme::Hue::Red => T::Red,
+        theme::Hue::Blue => T::Blue,
+        theme::Hue::Orange => T::Orange,
     }
 }
 

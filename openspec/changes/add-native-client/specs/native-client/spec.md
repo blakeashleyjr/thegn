@@ -161,3 +161,26 @@ lines as text.
 
 - **WHEN** a screen reader moves focus into the sidebar
 - **THEN** it reads the selected worktree's name and its position in the tree
+
+### Requirement: A worktree file drawer is shared session state
+
+Each worktree group SHALL carry the drawer's visibility, selected occupant and
+daemon pane-session identity in the shared session model. `SetDrawer` SHALL
+open or hide the worktree drawer while preserving the selected occupant when
+none is supplied. Hiding SHALL preserve its live pane session for reopen. A
+frontend's keyboard focus on the drawer SHALL remain client-local. Attaching a
+second frontend to the same worktree SHALL attach it to the existing drawer
+session; detaching one frontend SHALL leave the session available to its other
+attachments.
+
+#### Scenario: Two frontends share a drawer
+
+- **WHEN** a desktop and TUI attach to the same worktree with its drawer open
+- **THEN** both attach to the same daemon pane session, and detaching either
+  frontend leaves the other attached
+
+#### Scenario: Hide and reopen a drawer
+
+- **WHEN** a frontend hides and reopens the worktree drawer
+- **THEN** the drawer keeps its selected occupant and daemon pane session
+- **AND** keyboard focus remains local to the frontend that moved focus

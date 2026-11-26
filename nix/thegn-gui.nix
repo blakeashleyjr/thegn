@@ -126,6 +126,18 @@ in
       postInstall = ''
         install -Dm644 packaging/thegn-gui.desktop $out/share/applications/thegn-gui.desktop
         install -Dm644 packaging/thegn-gui.svg $out/share/icons/hicolor/scalable/apps/thegn-gui.svg
+
+        # Keep the installed launcher contract tied to the package output. A
+        # binary-only install can build successfully while leaving desktop
+        # environments without a launch entry or its matching icon.
+        test -x $out/bin/thegn-gui
+        desktop=$out/share/applications/thegn-gui.desktop
+        icon=$out/share/icons/hicolor/scalable/apps/thegn-gui.svg
+        test -s "$desktop"
+        test -s "$icon"
+        grep -Fqx 'Exec=thegn-gui %U' "$desktop"
+        grep -Fqx 'Icon=thegn-gui' "$desktop"
+        grep -Fqx 'StartupWMClass=thegn-gui' "$desktop"
       '';
 
       postFixup = ''

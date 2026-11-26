@@ -2189,6 +2189,173 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_and_status_projection_fixtures_round_trip_every_field() {
+        // Keep this fixture explicit: adding a projected field to either DTO
+        // must update the wire contract fixture instead of silently relying
+        // on `Default` or a partial sample.
+        let sidebar_json = r#"{
+            "worktrees":[{
+                "id":"wt-1",
+                "path":"/repos/app/worktrees/fix",
+                "workspace_slug":"app",
+                "workspace_name":"Application",
+                "workspace_kind":"repo",
+                "repo_root":"/repos/app",
+                "branch":"fix/sidebar",
+                "position":7,
+                "created_at":1700000000,
+                "location":"ssh://builder/app",
+                "env_name":"dev",
+                "sandbox_backend":"container",
+                "sandbox_profile":"strict",
+                "dirty":2,
+                "ahead":3,
+                "behind":4,
+                "pr":{"number":42,"state":"open"},
+                "ci":"running",
+                "tier":"active",
+                "pinned":true,
+                "folder":"In progress"
+            }],
+            "folders":[{
+                "repo_root":"/repos/app",
+                "name":"In progress",
+                "folder_id":9,
+                "position":2
+            }],
+            "templates":["rust"],
+            "truncated":true
+        }"#;
+        let status_json = r#"{
+            "daemon_version":"1.2.3",
+            "daemon_id":"daemon-a",
+            "session_count":5,
+            "accepting":true,
+            "proto":7,
+            "features":["views.v1","sidebar.v1"],
+            "truncated":true
+        }"#;
+
+        let sidebar: SidebarView = serde_json::from_str(sidebar_json).unwrap();
+        assert_eq!(
+            sidebar,
+            SidebarView {
+                worktrees: vec![SidebarWorktreeView {
+                    id: "wt-1".into(),
+                    path: "/repos/app/worktrees/fix".into(),
+                    workspace_slug: "app".into(),
+                    workspace_name: "Application".into(),
+                    workspace_kind: "repo".into(),
+                    repo_root: "/repos/app".into(),
+                    branch: "fix/sidebar".into(),
+                    position: 7,
+                    created_at: 1700000000,
+                    location: "ssh://builder/app".into(),
+                    env_name: Some("dev".into()),
+                    sandbox_backend: Some("container".into()),
+                    sandbox_profile: Some("strict".into()),
+                    dirty: 2,
+                    ahead: 3,
+                    behind: 4,
+                    pr: Some(SidebarPrView {
+                        number: 42,
+                        state: "open".into(),
+                    }),
+                    ci: Some("running".into()),
+                    tier: Some("active".into()),
+                    pinned: Some(true),
+                    folder: Some("In progress".into()),
+                }],
+                folders: vec![SidebarFolderView {
+                    repo_root: "/repos/app".into(),
+                    name: "In progress".into(),
+                    folder_id: 9,
+                    position: 2,
+                }],
+                templates: vec!["rust".into()],
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&sidebar).unwrap(),
+            serde_json::from_str::<serde_json::Value>(sidebar_json).unwrap()
+        );
+        let status: StatusView = serde_json::from_str(status_json).unwrap();
+        assert_eq!(
+            status,
+            StatusView {
+                daemon_version: "1.2.3".into(),
+                daemon_id: "daemon-a".into(),
+                session_count: 5,
+                accepting: true,
+                proto: 7,
+                features: vec!["views.v1".into(), "sidebar.v1".into()],
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::from_str::<serde_json::Value>(status_json).unwrap()
+        );
+    }
+
+    #[test]
+    fn sidebar_and_status_fixtures_ignore_unknown_and_absent_optional_fields() {
+        let sidebar: SidebarView = serde_json::from_str(
+            r#"{
+                "worktrees":[{
+                    "id":"wt-1",
+                    "path":"/repos/app/worktrees/fix",
+                    "future_badge":{"text":"new"},
+                    "pr":{"number":42,"state":"open","draft":true}
+                }],
+                "folders":[{"repo_root":"/repos/app","name":"Later","folder_id":3,"position":1,"color":"blue"}],
+                "templates":[],
+                "future_sidebar_field":true
+            }"#,
+        )
+        .unwrap();
+        let worktree = &sidebar.worktrees[0];
+        assert_eq!(worktree.pr.as_ref().map(|pr| pr.number), Some(42));
+        assert_eq!(worktree.env_name, None);
+        assert_eq!(worktree.sandbox_backend, None);
+        assert_eq!(worktree.sandbox_profile, None);
+        assert_eq!(worktree.ci, None);
+        assert_eq!(worktree.tier, None);
+        assert_eq!(worktree.pinned, None);
+        assert_eq!(worktree.folder, None);
+
+        let status: StatusView = serde_json::from_str(
+            r#"{"daemon_id":"daemon-a","future_status_field":{"mode":"new"}}"#,
+        )
+        .unwrap();
+        assert_eq!(status.daemon_id, "daemon-a");
+        assert_eq!(
+            status,
+            StatusView {
+                daemon_id: "daemon-a".into(),
+                ..StatusView::default()
+            }
+        );
+    }
+
+    #[test]
+    fn status_accepting_false_round_trips_as_an_explicit_boolean() {
+        let status = StatusView {
+            accepting: false,
+            truncated: true,
+            ..StatusView::default()
+        };
+
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["accepting"], false);
+        assert_eq!(value["truncated"], true);
+
+        let decoded: StatusView = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, status);
+    }
+
+    #[test]
     fn sections_encode_state_and_tolerate_future_states() {
         let ready: Section<GitStatusView> = Section::Ready(GitStatusView {
             files: vec![GitFileView {

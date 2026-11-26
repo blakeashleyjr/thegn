@@ -1579,7 +1579,7 @@ fn row_bg(
 
 /// Resolve a seg color token to a concrete color (for the focus bar's bg).
 fn tok_col(t: crate::seg::Tok) -> ColorAttribute {
-    with_palette(|p| t.resolve(p))
+    with_palette(|p| t.resolve(p, crate::caps::color_depth()))
 }
 
 /// One rendered row for the mouse path: on-screen geometry plus the identity

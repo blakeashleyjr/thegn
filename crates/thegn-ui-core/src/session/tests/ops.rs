@@ -118,6 +118,30 @@ fn add_group_rejections() {
     let mut dup = g(2, "x", 2, 2);
     dup.tabs[0].panes.insert(2, live("s0"));
     assert_eq!(err(&mut m, add(dup)), OpError::SessionInUse("s0".into()));
+
+    // An incoming drawer cannot claim a session already owned by a center
+    // pane or by another group's drawer. Rejection is atomic, including rev.
+    let mut drawer_on_center = g(2, "x", 2, 2);
+    drawer_on_center.drawer.session = Some("s0".into());
+    let before = m.clone();
+    assert_eq!(
+        err(&mut m, add(drawer_on_center)),
+        OpError::SessionInUse("s0".into())
+    );
+    assert_eq!(m, before);
+
+    let mut with_drawer = SessionModel::new();
+    let mut owner = g(0, "owner", 0, 0);
+    owner.drawer.session = Some("drawer-s".into());
+    ok(&mut with_drawer, add(owner));
+    let mut collision = g(1, "collision", 1, 1);
+    collision.drawer.session = Some("drawer-s".into());
+    let before = with_drawer.clone();
+    assert_eq!(
+        err(&mut with_drawer, add(collision)),
+        OpError::SessionInUse("drawer-s".into())
+    );
+    assert_eq!(with_drawer, before);
 }
 
 #[test]

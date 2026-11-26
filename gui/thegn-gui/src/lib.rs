@@ -31,6 +31,8 @@ pub mod keys;
 pub mod layout;
 pub mod live;
 pub mod loop_core;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile;
 pub mod model;
 pub mod net;
 pub mod platform;

@@ -63,6 +63,23 @@ fn a_follower_fed_the_deltas_converges() {
 }
 
 #[test]
+fn a_layout_delta_requests_a_view_relayout() {
+    let mut auth = two_groups();
+    let mut follower = auth.clone();
+    let new = auth.next_pane_id();
+    let focused = auth.active_tab().unwrap().focused;
+    let op = layout(1, row(vec![leaf(1), leaf(new)]), focused);
+
+    let (_, delta) = auth.apply_with_delta(&op).unwrap();
+    let delta = delta.expect("a changed layout has an authoritative delta");
+    let view = follower.apply_delta(&delta).unwrap();
+
+    assert_eq!(view, vec![ViewEffect::LayoutChanged { tab: 1 }]);
+    assert_eq!(follower, auth);
+    assert_eq!(follower.active_tab().unwrap().focused, focused);
+}
+
+#[test]
 fn deltas_that_do_not_extend_the_revision_need_a_snapshot() {
     let mut auth = two_groups();
     let mut follower = auth.clone();
@@ -222,6 +239,20 @@ fn every_op() -> Vec<SessionOp> {
             group: 1,
             creating: true,
         },
+        SessionOp::SetDrawer {
+            group: 1,
+            open: true,
+            occupant: Some("tool:yazi".into()),
+        },
+        SessionOp::SetDrawerSession {
+            group: 1,
+            expected_worktree: None,
+            occupant: None,
+            selection_generation: 0,
+            session_generation: 0,
+            expected_session: None,
+            session: Some("drawer-session".into()),
+        },
         SessionOp::SetPaneSession {
             pane: 1,
             session: "s".into(),
@@ -229,6 +260,402 @@ fn every_op() -> Vec<SessionOp> {
         SessionOp::RespawnPane { pane: 1 },
         layout(1, row(vec![leaf(1), stack(&[2, 3], 1)]), 2),
     ]
+}
+
+#[test]
+fn drawer_open_hide_reopen_keeps_the_worktree_session_and_replicates() {
+    let mut authority = two_groups();
+    let mut desktop = authority.clone();
+    let mut tui = authority.clone();
+    let group = authority.active().unwrap().id;
+
+    let (_, drawer_delta) = authority
+        .apply_with_delta(&SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("files".into()),
+        })
+        .unwrap();
+    let drawer_delta = drawer_delta.unwrap();
+    desktop.apply_delta(&drawer_delta).unwrap();
+    tui.apply_delta(&drawer_delta).unwrap();
+
+    let repeated_open_revision = authority.rev;
+    let (effects, delta) = authority
+        .apply_with_delta(&SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("files".into()),
+        })
+        .unwrap();
+    assert_eq!(effects, Effects::default());
+    assert!(delta.is_none());
+    assert_eq!(authority.rev, repeated_open_revision);
+
+    let selected_occupant = authority.group(group).unwrap().drawer.occupant.clone();
+    let selection_generation = authority.group(group).unwrap().drawer.selection_generation;
+    let (effects, delta) = authority
+        .apply_with_delta(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant.clone(),
+            selection_generation,
+            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            expected_session: None,
+            session: Some("drawer-pty".into()),
+        })
+        .unwrap();
+    assert!(effects.persists());
+    let delta = delta.unwrap();
+    desktop.apply_delta(&delta).unwrap();
+    tui.apply_delta(&delta).unwrap();
+
+    for (open, occupant) in [(false, None), (true, None)] {
+        let op = SessionOp::SetDrawer {
+            group,
+            open,
+            occupant: occupant.map(str::to_owned),
+        };
+        let (_, delta) = authority.apply_with_delta(&op).unwrap();
+        let delta = delta.unwrap();
+        desktop.apply_delta(&delta).unwrap();
+        tui.apply_delta(&delta).unwrap();
+        let drawer = &authority.group(group).unwrap().drawer;
+        assert_eq!(drawer.open, open);
+        assert_eq!(drawer.occupant.as_deref(), selected_occupant.as_deref());
+        assert_eq!(drawer.session.as_deref(), Some("drawer-pty"));
+        assert_eq!(desktop, authority);
+        assert_eq!(tui, authority);
+    }
+}
+
+#[test]
+fn drawer_session_identity_is_authority_only() {
+    assert!(
+        SessionOp::SetDrawerSession {
+            group: 1,
+            expected_worktree: None,
+            occupant: None,
+            selection_generation: 0,
+            session_generation: 0,
+            expected_session: None,
+            session: Some("drawer-pty".into()),
+        }
+        .names_session()
+    );
+    assert!(
+        !SessionOp::SetDrawer {
+            group: 1,
+            open: true,
+            occupant: Some("files".into()),
+        }
+        .names_session()
+    );
+}
+
+#[test]
+fn drawer_occupant_change_rejects_late_session_and_replicates_current_owner() {
+    let mut authority = two_groups();
+    let mut desktop = authority.clone();
+    let mut tui = authority.clone();
+    let group = authority.active().unwrap().id;
+
+    let apply_to_all = |authority: &mut SessionModel,
+                        desktop: &mut SessionModel,
+                        tui: &mut SessionModel,
+                        op: SessionOp| {
+        let (_, delta) = authority.apply_with_delta(&op).unwrap();
+        let delta = delta.unwrap();
+        desktop.apply_delta(&delta).unwrap();
+        tui.apply_delta(&delta).unwrap();
+    };
+
+    apply_to_all(
+        &mut authority,
+        &mut desktop,
+        &mut tui,
+        SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("files".into()),
+        },
+    );
+    apply_to_all(
+        &mut authority,
+        &mut desktop,
+        &mut tui,
+        SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("tool:yazi".into()),
+        },
+    );
+    let yazi_generation = authority.group(group).unwrap().drawer.selection_generation;
+    let before_late_result = authority.clone();
+    let files_generation = authority.group(group).unwrap().drawer.selection_generation;
+    assert_eq!(
+        authority.apply_with_delta(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: Some("files".into()),
+            selection_generation: files_generation,
+            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            expected_session: None,
+            session: Some("late-files-pty".into()),
+        }),
+        Err(OpError::DrawerOccupantConflict(group))
+    );
+    assert_eq!(authority, before_late_result);
+
+    apply_to_all(
+        &mut authority,
+        &mut desktop,
+        &mut tui,
+        SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: Some("tool:yazi".into()),
+            selection_generation: yazi_generation,
+            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            expected_session: None,
+            session: Some("yazi-pty".into()),
+        },
+    );
+    assert_eq!(desktop, authority);
+    assert_eq!(tui, authority);
+    assert_eq!(
+        authority.group(group).unwrap().drawer.session.as_deref(),
+        Some("yazi-pty")
+    );
+}
+
+#[test]
+fn drawer_selection_generation_and_expected_session_reject_stale_updates() {
+    let mut authority = two_groups();
+    let group = authority.active().unwrap().id;
+    let select = |authority: &mut SessionModel, occupant: &str| {
+        authority
+            .apply(&SessionOp::SetDrawer {
+                group,
+                open: true,
+                occupant: Some(occupant.into()),
+            })
+            .unwrap();
+    };
+
+    select(&mut authority, "files");
+    let old_generation = authority.group(group).unwrap().drawer.selection_generation;
+    select(&mut authority, "tool:yazi");
+    select(&mut authority, "files");
+    let current_generation = authority.group(group).unwrap().drawer.selection_generation;
+    assert_ne!(old_generation, current_generation);
+
+    // The old launch result arrives after selecting away and back, but before
+    // the replacement PTY is attached. All guards except the generation match.
+    let before_stale_launch = authority.clone();
+    assert_eq!(
+        authority.apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: Some("files".into()),
+            selection_generation: old_generation,
+            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            expected_session: None,
+            session: Some("stale-files-pty".into()),
+        }),
+        Err(OpError::DrawerOccupantConflict(group))
+    );
+    assert_eq!(authority, before_stale_launch);
+
+    let current_launch = SessionOp::SetDrawerSession {
+        group,
+        expected_worktree: None,
+        occupant: Some("files".into()),
+        selection_generation: current_generation,
+        session_generation: authority.group(group).unwrap().drawer.session_generation,
+        expected_session: None,
+        session: Some("current-files-pty".into()),
+    };
+    authority.apply(&current_launch).unwrap();
+
+    let before_stale_clear = authority.clone();
+    assert_eq!(
+        authority.apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: Some("files".into()),
+            selection_generation: current_generation,
+            session_generation: authority.group(group).unwrap().drawer.session_generation,
+            expected_session: Some("old-files-pty".into()),
+            session: None,
+        }),
+        Err(OpError::DrawerOccupantConflict(group))
+    );
+    assert_eq!(authority, before_stale_clear);
+    assert_eq!(
+        authority.group(group).unwrap().drawer.session.as_deref(),
+        Some("current-files-pty")
+    );
+}
+
+#[test]
+fn drawer_session_generation_rejects_launch_after_attach_and_clear() {
+    let mut authority = two_groups();
+    let group = authority.active().unwrap().id;
+    authority
+        .apply(&SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("files".into()),
+        })
+        .unwrap();
+    let drawer = &authority.group(group).unwrap().drawer;
+    let selected_occupant = drawer.occupant.clone();
+    let selection_generation = drawer.selection_generation;
+    let launch_generation = drawer.session_generation;
+    authority
+        .apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant.clone(),
+            selection_generation,
+            session_generation: launch_generation,
+            expected_session: None,
+            session: Some("new-files-pty".into()),
+        })
+        .unwrap();
+
+    let attached_generation = authority.group(group).unwrap().drawer.session_generation;
+    authority
+        .apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant.clone(),
+            selection_generation,
+            session_generation: attached_generation,
+            expected_session: Some("new-files-pty".into()),
+            session: None,
+        })
+        .unwrap();
+
+    let before_stale_launch = authority.clone();
+    assert_eq!(
+        authority.apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant,
+            selection_generation,
+            session_generation: launch_generation,
+            expected_session: None,
+            session: Some("stale-files-pty".into()),
+        }),
+        Err(OpError::DrawerOccupantConflict(group))
+    );
+    assert_eq!(authority, before_stale_launch);
+    assert_eq!(
+        authority.group(group).unwrap().drawer.session_generation,
+        launch_generation + 2
+    );
+}
+
+#[test]
+fn drawer_switch_releases_old_pty_and_group_close_uses_release_mode() {
+    let mut authority = two_groups();
+    let group = authority.active().unwrap().id;
+    authority
+        .apply(&SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("files".into()),
+        })
+        .unwrap();
+    let drawer = &authority.group(group).unwrap().drawer;
+    let selected_occupant = drawer.occupant.clone();
+    authority
+        .apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant,
+            selection_generation: drawer.selection_generation,
+            session_generation: drawer.session_generation,
+            expected_session: None,
+            session: Some("files-pty".into()),
+        })
+        .unwrap();
+
+    let switch = authority
+        .apply(&SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: Some("tool:yazi".into()),
+        })
+        .unwrap();
+    assert!(switch.authority.contains(&AuthorityEffect::ReleaseDrawer {
+        group,
+        session: "files-pty".into(),
+        mode: ReleaseMode::Kill,
+    }));
+    assert_eq!(authority.group(group).unwrap().drawer.session, None);
+
+    let drawer = &authority.group(group).unwrap().drawer;
+    let selected_occupant = drawer.occupant.clone();
+    authority
+        .apply(&SessionOp::SetDrawerSession {
+            group,
+            expected_worktree: None,
+            occupant: selected_occupant,
+            selection_generation: drawer.selection_generation,
+            session_generation: drawer.session_generation,
+            expected_session: None,
+            session: Some("yazi-pty".into()),
+        })
+        .unwrap();
+    authority
+        .apply(&SessionOp::SetDrawer {
+            group,
+            open: false,
+            occupant: None,
+        })
+        .unwrap();
+
+    let close = authority
+        .apply(&SessionOp::CloseGroup {
+            group,
+            mode: ReleaseMode::Detach,
+        })
+        .unwrap();
+    assert!(close.authority.contains(&AuthorityEffect::ReleaseDrawer {
+        group,
+        session: "yazi-pty".into(),
+        mode: ReleaseMode::Detach,
+    }));
+}
+
+#[test]
+fn drawer_ops_reject_unknown_groups_and_oversized_occupants() {
+    let mut model = two_groups();
+    assert_eq!(
+        err(
+            &mut model,
+            SessionOp::SetDrawer {
+                group: 99,
+                open: true,
+                occupant: None,
+            },
+        ),
+        OpError::UnknownGroup(99)
+    );
+    assert_eq!(
+        err(
+            &mut model,
+            SessionOp::SetDrawer {
+                group: 1,
+                open: true,
+                occupant: Some("x".repeat(MAX_TEXT_LEN + 1)),
+            },
+        ),
+        OpError::TextTooLong
+    );
 }
 
 #[test]
@@ -368,6 +795,7 @@ pub(super) fn all_errors() -> Vec<OpError> {
         OpError::TooManyLocalIds,
         OpError::SessionInUse("s".into()),
         OpError::SessionConflict(1),
+        OpError::DrawerOccupantConflict(1),
         OpError::AuthorityOnly,
         OpError::TabLimit { group: 1 },
         OpError::GroupLimit,

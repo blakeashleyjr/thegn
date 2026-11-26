@@ -39,8 +39,11 @@ mesa="$(pin mesa)"
 # sway-unwrapped: the `sway` wrapper insists on dbus-run-session, which a bare box lacks.
 sway="$(pin sway-unwrapped)"
 grim="$(pin grim)"
-icd="$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"
-[ -f "$icd" ] || { echo "no lavapipe ICD at $icd" >&2; exit 1; }
+icd="$(find "$mesa/share/vulkan/icd.d" -maxdepth 1 -type f -name 'lvp_icd.*.json' -print -quit)"
+[ -n "$icd" ] && [ -f "$icd" ] || {
+  echo "no lavapipe ICD under $mesa/share/vulkan/icd.d" >&2
+  exit 1
+}
 
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
@@ -54,16 +57,23 @@ cleanup() {
 trap cleanup EXIT
 
 export XDG_RUNTIME_DIR="$rt"
+# Never let a caller's compositor socket redirect this private session.
+unset SWAYSOCK I3SOCK
+export HOME="$rt/home" XDG_CONFIG_HOME="$rt/config" XDG_STATE_HOME="$rt/state"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
 echo "== compositor: headless sway ($sway), no dbus"
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
   "$sway/bin/sway" --unsupported-gpu -c /dev/null >"$out/sway.log" 2>&1 &
 sway_pid=$!
 for _ in $(seq 1 100); do
   sock="$(find "$rt" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' | head -n1)"
-  [ -n "$sock" ] && break
+  sway_sock="$(find "$rt" -maxdepth 1 -type s -name 'sway-ipc.*.sock' -print -quit)"
+  [ -n "$sock" ] && [ -n "$sway_sock" ] && break
   sleep 0.1
 done
 [ -n "${sock:-}" ] || { echo "sway never opened a socket; see $out/sway.log" >&2; exit 1; }
+[ -n "${sway_sock:-}" ] || { echo "sway never opened a private IPC socket; see $out/sway.log" >&2; exit 1; }
+export SWAYSOCK="$sway_sock"
 export WAYLAND_DISPLAY
 WAYLAND_DISPLAY="$(basename "$sock")"
 
@@ -89,5 +99,26 @@ kill -0 "$gui_pid" 2>/dev/null || { echo "thegn-gui died after the screenshot" >
 
 grep -qiE 'adapter|backend|llvmpipe|lavapipe' "$out/run.log" ||
   { echo "no adapter line in $out/run.log" >&2; exit 1; }
+
+# Close the window through the compositor so winit receives a normal close
+# request and the GUI can persist its geometry before the trap tears down sway.
+"$sway/bin/swaymsg" '[app_id="thegn-gui"] kill' >"$out/close.log"
+for _ in $(seq 1 50); do
+  kill -0 "$gui_pid" 2>/dev/null || break
+  ps -o stat= -p "$gui_pid" | grep -q '^[[:space:]]*Z' && break
+  sleep 0.1
+done
+if kill -0 "$gui_pid" 2>/dev/null && ! ps -o stat= -p "$gui_pid" | grep -q '^[[:space:]]*Z'; then
+  echo "thegn-gui did not exit after the compositor close request" >&2
+  exit 1
+fi
+wait "$gui_pid" || { echo "thegn-gui failed during normal close" >&2; exit 1; }
+gui_pid=""
+[ -s "$XDG_STATE_HOME/thegn/gui-window.json" ] || {
+  echo "GUI did not persist window geometry under isolated XDG_STATE_HOME" >&2
+  exit 1
+}
+
 echo "== ok: $out/native-demo.png ($(stat -c %s "$out/native-demo.png") bytes)"
+echo "== ok: isolated window state: $XDG_STATE_HOME/thegn/gui-window.json"
 grep -iE 'adapter|backend|present|software' "$out/run.log" | head -n 10

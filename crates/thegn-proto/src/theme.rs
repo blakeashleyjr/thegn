@@ -122,6 +122,154 @@ pub enum Hue {
     Orange,
 }
 
+/// A semantic color shared by native and terminal frontends.
+///
+/// This describes palette lookup only. Frontends retain their own painting
+/// rules, and terminal color-depth degradation remains at the terminal output
+/// boundary where [`crate::termcaps::ColorDepth`] is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StyleToken {
+    Bg0,
+    Bg1,
+    Panel,
+    Panel2,
+    Raise,
+    Border,
+    Focus,
+    Text,
+    Dim,
+    Faint,
+    Ghost,
+    Ghost2,
+    Ghost3,
+    Accent,
+    ChipFg,
+    Teal,
+    Magenta,
+    Purple,
+    Green,
+    Amber,
+    Red,
+    Blue,
+    Orange,
+}
+
+impl StyleToken {
+    /// All tokens in stable frontend-label order.
+    pub const ALL: [Self; 23] = [
+        Self::Bg0,
+        Self::Bg1,
+        Self::Panel,
+        Self::Panel2,
+        Self::Raise,
+        Self::Border,
+        Self::Focus,
+        Self::Text,
+        Self::Dim,
+        Self::Faint,
+        Self::Ghost,
+        Self::Ghost2,
+        Self::Ghost3,
+        Self::Accent,
+        Self::ChipFg,
+        Self::Teal,
+        Self::Magenta,
+        Self::Purple,
+        Self::Green,
+        Self::Amber,
+        Self::Red,
+        Self::Blue,
+        Self::Orange,
+    ];
+
+    /// Stable snake-case label shared by frontend token catalogs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bg0 => "bg0",
+            Self::Bg1 => "bg1",
+            Self::Panel => "panel",
+            Self::Panel2 => "panel2",
+            Self::Raise => "raise",
+            Self::Border => "border",
+            Self::Focus => "focus",
+            Self::Text => "text",
+            Self::Dim => "dim",
+            Self::Faint => "faint",
+            Self::Ghost => "ghost",
+            Self::Ghost2 => "ghost2",
+            Self::Ghost3 => "ghost3",
+            Self::Accent => "accent",
+            Self::ChipFg => "chip_fg",
+            Self::Teal => "teal",
+            Self::Magenta => "magenta",
+            Self::Purple => "purple",
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Red => "red",
+            Self::Blue => "blue",
+            Self::Orange => "orange",
+        }
+    }
+}
+
+/// A named palette slot used by the shared native and terminal chrome model.
+///
+/// Keep this order stable: the terminal segment layer packs each slot's
+/// position in [`PaletteSlot::ALL`] into its compact `StyleTok` identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum PaletteSlot {
+    Bg0,
+    Bg1,
+    Panel,
+    PanelAlt,
+    Panel2,
+    Raise,
+    Border,
+    Focus,
+    Text,
+    Dim,
+    Faint,
+    Ghost,
+    Ghost2,
+    Ghost3,
+    ShadowBg,
+    ShadowFg,
+    ChipFg,
+    Accent,
+    ActivityActive,
+    ActivityWaiting,
+    ActivityDone,
+}
+
+impl PaletteSlot {
+    /// Every slot in stable packed-token order.
+    pub const ALL: [Self; 21] = [
+        Self::Bg0,
+        Self::Bg1,
+        Self::Panel,
+        Self::PanelAlt,
+        Self::Panel2,
+        Self::Raise,
+        Self::Border,
+        Self::Focus,
+        Self::Text,
+        Self::Dim,
+        Self::Faint,
+        Self::Ghost,
+        Self::Ghost2,
+        Self::Ghost3,
+        Self::ShadowBg,
+        Self::ShadowFg,
+        Self::ChipFg,
+        Self::Accent,
+        Self::ActivityActive,
+        Self::ActivityWaiting,
+        Self::ActivityDone,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+}
+
 impl Hue {
     pub const ALL: [Hue; 8] = [
         Hue::Teal,
@@ -218,6 +366,14 @@ pub struct Palette {
     pub heat: [String; 5],
 }
 
+fn parse_rgb_fragment(fragment: &str) -> Option<(u8, u8, u8)> {
+    let mut channels = fragment
+        .split(';')
+        .map(|channel| channel.trim().parse::<u8>().ok());
+    let (r, g, b) = (channels.next()??, channels.next()??, channels.next()??);
+    channels.next().is_none().then_some((r, g, b))
+}
+
 impl Default for Palette {
     fn default() -> Self {
         Palette {
@@ -249,6 +405,115 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// Resolve a frontend palette slot to its color fragment (`R;G;B`).
+    pub fn slot(&self, slot: PaletteSlot) -> &str {
+        match slot {
+            PaletteSlot::Bg0 => &self.bg0,
+            PaletteSlot::Bg1 => &self.bg1,
+            PaletteSlot::Panel => &self.panel,
+            PaletteSlot::PanelAlt => &self.panel_alt,
+            PaletteSlot::Panel2 => &self.panel2,
+            PaletteSlot::Raise => &self.raise,
+            PaletteSlot::Border => &self.border,
+            PaletteSlot::Focus => &self.focus,
+            PaletteSlot::Text => &self.text,
+            PaletteSlot::Dim => &self.dim,
+            PaletteSlot::Faint => &self.faint,
+            PaletteSlot::Ghost => &self.ghost,
+            PaletteSlot::Ghost2 => &self.ghost2,
+            PaletteSlot::Ghost3 => &self.ghost3,
+            PaletteSlot::ShadowBg => &self.shadow_bg,
+            PaletteSlot::ShadowFg => &self.shadow_fg,
+            PaletteSlot::ChipFg => &self.chip_fg,
+            PaletteSlot::Accent => &self.accent,
+            PaletteSlot::ActivityActive => &self.activity_active,
+            PaletteSlot::ActivityWaiting => &self.activity_waiting,
+            PaletteSlot::ActivityDone => &self.activity_done,
+        }
+    }
+
+    /// Resolve a shared semantic token to its palette fragment (`R;G;B`).
+    pub fn style_token(&self, token: StyleToken) -> &str {
+        match token {
+            StyleToken::Bg0 => &self.bg0,
+            StyleToken::Bg1 => &self.bg1,
+            StyleToken::Panel => &self.panel,
+            StyleToken::Panel2 => &self.panel2,
+            StyleToken::Raise => &self.raise,
+            StyleToken::Border => &self.border,
+            StyleToken::Focus => &self.focus,
+            StyleToken::Text => &self.text,
+            StyleToken::Dim => &self.dim,
+            StyleToken::Faint => &self.faint,
+            StyleToken::Ghost => &self.ghost,
+            StyleToken::Ghost2 => &self.ghost2,
+            StyleToken::Ghost3 => &self.ghost3,
+            StyleToken::Accent => &self.accent,
+            StyleToken::ChipFg => &self.chip_fg,
+            StyleToken::Teal => &self.hues.teal,
+            StyleToken::Magenta => &self.hues.magenta,
+            StyleToken::Purple => &self.hues.purple,
+            StyleToken::Green => &self.hues.green,
+            StyleToken::Amber => &self.hues.amber,
+            StyleToken::Red => &self.hues.red,
+            StyleToken::Blue => &self.hues.blue,
+            StyleToken::Orange => &self.hues.orange,
+        }
+    }
+
+    /// Resolve a semantic token to sRGB for a frontend painter.
+    ///
+    /// Semantic palette roles remain sRGB at every depth. Terminal painters
+    /// apply wire quantization after this shared resolution step.
+    pub fn resolve_style_token(
+        &self,
+        token: StyleToken,
+        _depth: crate::termcaps::ColorDepth,
+    ) -> Option<(u8, u8, u8)> {
+        parse_rgb_fragment(self.style_token(token))
+    }
+
+    /// Resolve a monitor ramp level with the shared terminal depth policy.
+    /// ANSI16 terminals use three semantic bands; richer depths retain the
+    /// eight-step palette ramp. The level is clamped in both cases.
+    pub fn resolve_ramp_level(
+        &self,
+        id: RampId,
+        level: u8,
+        depth: crate::termcaps::ColorDepth,
+    ) -> Option<(u8, u8, u8)> {
+        let color = if depth == crate::termcaps::ColorDepth::Ansi16 {
+            let band = match level.min(7) {
+                0..=4 => Band::Normal,
+                5..=6 => Band::Warn,
+                _ => Band::Crit,
+            };
+            self.band(id, band)
+        } else {
+            // Own the value only on the richer-depth path; return a borrowed
+            // band fragment on ANSI16 so no allocation is needed there.
+            return parse_rgb_fragment(&self.ramp_level(id, level));
+        };
+        parse_rgb_fragment(color)
+    }
+
+    /// Resolve all eight monitor ramp levels together for a frontend cache.
+    ///
+    /// Richer depths build the palette ramp once, while ANSI16 delegates each
+    /// level to the same band policy as [`Self::resolve_ramp_level`].
+    pub fn resolve_ramp(
+        &self,
+        id: RampId,
+        depth: crate::termcaps::ColorDepth,
+    ) -> [Option<(u8, u8, u8)>; 8] {
+        if depth == crate::termcaps::ColorDepth::Ansi16 {
+            return std::array::from_fn(|level| self.resolve_ramp_level(id, level as u8, depth));
+        }
+
+        let ramp = self.ramp(id);
+        std::array::from_fn(|level| parse_rgb_fragment(&ramp[level]))
+    }
+
     /// Resolve a semantic hue to its "R;G;B" fragment.
     pub fn hue(&self, h: Hue) -> &str {
         match h {
@@ -991,8 +1256,136 @@ fn fnv1a(s: &str) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn palette_slots_match_the_host_lookup_field_for_field() {
+        let mut palette = Palette::default();
+        let expected = [
+            (PaletteSlot::Bg0, "slot-00"),
+            (PaletteSlot::Bg1, "slot-01"),
+            (PaletteSlot::Panel, "slot-02"),
+            (PaletteSlot::PanelAlt, "slot-03"),
+            (PaletteSlot::Panel2, "slot-04"),
+            (PaletteSlot::Raise, "slot-05"),
+            (PaletteSlot::Border, "slot-06"),
+            (PaletteSlot::Focus, "slot-07"),
+            (PaletteSlot::Text, "slot-08"),
+            (PaletteSlot::Dim, "slot-09"),
+            (PaletteSlot::Faint, "slot-10"),
+            (PaletteSlot::Ghost, "slot-11"),
+            (PaletteSlot::Ghost2, "slot-12"),
+            (PaletteSlot::Ghost3, "slot-13"),
+            (PaletteSlot::ShadowBg, "slot-14"),
+            (PaletteSlot::ShadowFg, "slot-15"),
+            (PaletteSlot::ChipFg, "slot-16"),
+            (PaletteSlot::Accent, "slot-17"),
+            (PaletteSlot::ActivityActive, "slot-18"),
+            (PaletteSlot::ActivityWaiting, "slot-19"),
+            (PaletteSlot::ActivityDone, "slot-20"),
+        ];
+        palette.bg0 = "slot-00".into();
+        palette.bg1 = "slot-01".into();
+        palette.panel = "slot-02".into();
+        palette.panel_alt = "slot-03".into();
+        palette.panel2 = "slot-04".into();
+        palette.raise = "slot-05".into();
+        palette.border = "slot-06".into();
+        palette.focus = "slot-07".into();
+        palette.text = "slot-08".into();
+        palette.dim = "slot-09".into();
+        palette.faint = "slot-10".into();
+        palette.ghost = "slot-11".into();
+        palette.ghost2 = "slot-12".into();
+        palette.ghost3 = "slot-13".into();
+        palette.shadow_bg = "slot-14".into();
+        palette.shadow_fg = "slot-15".into();
+        palette.chip_fg = "slot-16".into();
+        palette.accent = "slot-17".into();
+        palette.activity_active = "slot-18".into();
+        palette.activity_waiting = "slot-19".into();
+        palette.activity_done = "slot-20".into();
+
+        assert_eq!(PaletteSlot::ALL.len(), expected.len());
+        for (slot, value) in expected {
+            assert_eq!(palette.slot(slot), value, "{slot:?}");
+        }
+    }
+
     fn lum(s: &str) -> u32 {
         s.split(';').map(|n| n.parse::<u32>().unwrap()).sum::<u32>()
+    }
+
+    #[test]
+    fn shared_style_tokens_have_unique_labels_and_resolve_selected_palette() {
+        let palette = Palette {
+            accent: "1;2;3".into(),
+            hues: Hues {
+                orange: "4;5;6".into(),
+                ..Hues::prism()
+            },
+            ..Palette::default()
+        };
+
+        let labels: std::collections::HashSet<_> = StyleToken::ALL.map(StyleToken::label).into();
+        assert_eq!(labels.len(), StyleToken::ALL.len());
+        assert_eq!(palette.style_token(StyleToken::Accent), "1;2;3");
+        assert_eq!(palette.style_token(StyleToken::Orange), "4;5;6");
+        assert_eq!(palette.style_token(StyleToken::Ghost2), P_GHOST2);
+        assert_eq!(
+            palette.resolve_style_token(StyleToken::Accent, crate::termcaps::ColorDepth::Truecolor),
+            Some((1, 2, 3))
+        );
+        assert_eq!(
+            palette.resolve_style_token(StyleToken::Orange, crate::termcaps::ColorDepth::Ansi16),
+            Some((4, 5, 6))
+        );
+        assert_eq!(
+            palette.resolve_style_token(StyleToken::Accent, crate::termcaps::ColorDepth::None),
+            Some((1, 2, 3))
+        );
+        assert_eq!(
+            palette.resolve_style_token(StyleToken::Accent, crate::termcaps::ColorDepth::Ansi16),
+            Some((1, 2, 3)),
+            "semantic slots stay in sRGB until frontend painting"
+        );
+    }
+
+    #[test]
+    fn ramp_resolution_selects_ansi16_bands_and_keeps_truecolor_steps() {
+        let palette = Palette::default();
+        for (level, band) in [
+            (0, Band::Normal),
+            (4, Band::Normal),
+            (5, Band::Warn),
+            (6, Band::Warn),
+            (7, Band::Crit),
+            (255, Band::Crit),
+        ] {
+            assert_eq!(
+                palette.resolve_ramp_level(
+                    RampId::Util,
+                    level,
+                    crate::termcaps::ColorDepth::Ansi16
+                ),
+                parse_rgb_fragment(palette.band(RampId::Util, band)),
+                "ANSI16 level {level}"
+            );
+        }
+        for level in 0..=7 {
+            assert_eq!(
+                palette.resolve_ramp_level(
+                    RampId::Util,
+                    level,
+                    crate::termcaps::ColorDepth::Truecolor
+                ),
+                parse_rgb_fragment(&palette.ramp_level(RampId::Util, level)),
+                "truecolor level {level}"
+            );
+        }
+        assert_eq!(
+            palette.resolve_ramp_level(RampId::Util, 255, crate::termcaps::ColorDepth::Ansi256),
+            parse_rgb_fragment(&palette.ramp_level(RampId::Util, 7)),
+            "ANSI256 retains the full ramp, clamped to its last level"
+        );
     }
 
     #[test]

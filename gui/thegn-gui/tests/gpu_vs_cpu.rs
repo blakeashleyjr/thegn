@@ -118,22 +118,42 @@ fn check(state: &str, build: fn(&mut Rig), (w, h, s): (u32, u32, f32)) {
         st.over32,
         100.0 * st.over32 as f64 / st.total as f64
     );
-    let dir = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR")
-            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
-    )
-    .join("../../target/gui-shots/gpu-vs-cpu");
-    if std::fs::create_dir_all(&dir).is_ok() {
-        for (suffix, f) in [("gpu", &gpu_img), ("cpu", &cpu), ("diff", &diff)] {
-            match f.to_png() {
+    let dir = std::env::var_os("THEGN_GUI_VISUAL_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var("CARGO_MANIFEST_DIR")
+                    .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
+            )
+            .join("../../target/gui-shots/gpu-vs-cpu")
+        });
+    let required = std::env::var_os("THEGN_GUI_VISUAL_ARTIFACTS_REQUIRED").is_some();
+    let mut export_errors = Vec::new();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        export_errors.push(format!("could not create {}: {error}", dir.display()));
+    } else {
+        for (suffix, frame) in [("gpu", &gpu_img), ("cpu", &cpu), ("diff", &diff)] {
+            let path = dir.join(format!("{name}.{suffix}.png"));
+            match frame.to_png() {
                 Ok(png) => {
-                    if let Err(e) = std::fs::write(dir.join(format!("{name}.{suffix}.png")), png) {
-                        eprintln!("could not write {name}.{suffix}.png: {e}");
+                    if let Err(error) = std::fs::write(&path, png) {
+                        export_errors.push(format!("could not write {}: {error}", path.display()));
                     }
                 }
-                Err(e) => eprintln!("could not encode {name}.{suffix}.png: {e}"),
+                Err(error) => {
+                    export_errors.push(format!("could not encode {}: {error}", path.display()))
+                }
             }
         }
+    }
+    for error in &export_errors {
+        eprintln!("{error}");
+    }
+    if required && !export_errors.is_empty() {
+        panic!(
+            "required visual evidence export failed: {}",
+            export_errors.join("; ")
+        );
     }
     let frac = st.over32 as f64 / st.total as f64;
     assert!(

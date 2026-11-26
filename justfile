@@ -1962,9 +1962,12 @@ gui-golden *args:
     cd gui && cargo test -p thegn-gui --test pixels {{args}}
     cd gui && cargo test -p thegn-gfx --features cpu --test golden_png {{args}}
 
-# Native visual comparison with retained logs and mismatch images.
-gui-visual-gate *args:
-    bash test/gui/visual-regression.sh {{args}}
+# Native visual comparison with retained logs and mismatch images. On the
+# managed Mac route, assert Darwin/arm64 and Apple Metal in both GPU logs. The
+# receipt directory must be outside the disposable checkout; quote paths with
+# spaces, e.g. `just gui-visual-gate "$HOME/.cache/thegn-remote/thegn/artifacts/gui visual"`.
+gui-visual-gate output="":
+    bash test/gui/visual-regression.sh {{quote(output)}}
 
 # Re-record every golden after an intended change — then LOOK at the images and
 # review the text diffs (the scene dumps) in git.

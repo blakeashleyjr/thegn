@@ -125,6 +125,7 @@ pub(super) fn error_name(e: &OpError) -> &'static str {
         OpError::TooManyLocalIds => "too_many_local_ids",
         OpError::SessionInUse(_) => "session_in_use",
         OpError::SessionConflict(_) => "session_conflict",
+        OpError::DrawerOccupantConflict(_) => "drawer_occupant_conflict",
         OpError::AuthorityOnly => "authority_only",
         OpError::TabLimit { .. } => "tab_limit",
         OpError::GroupLimit => "group_limit",
@@ -391,7 +392,7 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
         };
     }
     let dirs = [Move::Left, Move::Right, Move::Up, Move::Down];
-    let weights: [(u64, u8); 22] = [
+    let weights: [(u64, u8); 24] = [
         (3, 0),
         (5, 1),
         (16, 2),
@@ -413,7 +414,9 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
         (2, 18),
         (5, 19),
         (3, 20),
-        (9, 21),
+        (3, 21),
+        (2, 22),
+        (9, 23),
     ];
     let total: u64 = weights.iter().map(|w| w.0).sum();
     let mut roll = rng.below(total);
@@ -533,6 +536,88 @@ pub(super) fn gen_op(rng: &mut Rng, m: &SessionModel, prev: Option<&SessionOp>) 
             session: SESSIONS[rng.below(6) as usize].to_string(),
         },
         20 => SessionOp::RespawnPane { pane: pane(rng) },
+        21 => SessionOp::SetDrawer {
+            group: group(rng),
+            open: rng.chance(2),
+            occupant: rng
+                .chance(3)
+                .then(|| ["files", "tool:yazi"][rng.below(2) as usize].into()),
+        },
+        22 => {
+            let selected_group = rng.pick(&groups).expect("non-empty model has a group");
+            let drawer = &m
+                .groups
+                .iter()
+                .find(|g| g.id == selected_group)
+                .expect("selected group comes from the model")
+                .drawer;
+            let occupant = drawer.occupant.clone();
+            let selection_generation = drawer.selection_generation;
+            let session_generation = drawer.session_generation;
+            let expected_session = drawer.session.clone();
+            let session = if expected_session.is_some() {
+                None
+            } else {
+                Some(format!("drawer-prop-{}", rng.next()))
+            };
+
+            // Most generated updates are valid against the selected slot and
+            // change its session, keeping applied-op coverage meaningful.
+            // The remaining updates make exactly one guard stale at a time.
+            match rng.below(5) {
+                0 => SessionOp::SetDrawerSession {
+                    group: selected_group,
+                    expected_worktree: None,
+                    occupant: match occupant.as_deref() {
+                        Some("files") => Some("tool:yazi".into()),
+                        Some(_) | None => Some("files".into()),
+                    },
+                    selection_generation,
+                    session_generation,
+                    expected_session,
+                    session,
+                },
+                1 => SessionOp::SetDrawerSession {
+                    group: selected_group,
+                    expected_worktree: None,
+                    occupant,
+                    selection_generation: selection_generation.wrapping_add(1),
+                    session_generation,
+                    expected_session,
+                    session,
+                },
+                2 => SessionOp::SetDrawerSession {
+                    group: selected_group,
+                    expected_worktree: None,
+                    occupant,
+                    selection_generation,
+                    session_generation,
+                    expected_session: match expected_session {
+                        Some(_) => None,
+                        None => Some(format!("stale-drawer-{}", rng.next())),
+                    },
+                    session,
+                },
+                3 => SessionOp::SetDrawerSession {
+                    group: selected_group,
+                    expected_worktree: None,
+                    occupant,
+                    selection_generation,
+                    session_generation: session_generation.wrapping_add(1),
+                    expected_session,
+                    session,
+                },
+                _ => SessionOp::SetDrawerSession {
+                    group: selected_group,
+                    expected_worktree: None,
+                    occupant,
+                    selection_generation,
+                    session_generation,
+                    expected_session,
+                    session,
+                },
+            }
+        }
         _ => {
             // A new layout over some of the tab's panes plus new ones; now and
             // then a big one past the pane limit, or a repeated leaf.
@@ -836,6 +921,8 @@ fn random_op_sequences_keep_the_model_valid_and_cover_everything() {
         "rename_group",
         "reorder_groups",
         "set_group_creating",
+        "set_drawer",
+        "set_drawer_session",
         "set_pane_session",
         "respawn_pane",
         "apply_layout",

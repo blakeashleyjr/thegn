@@ -64,26 +64,20 @@ impl Emitter {
                 .into_iter()
                 .filter_map(|tok| {
                     let packed = StyleTok::from_tok(tok)?;
-                    Some((packed, tok.resolve(palette)))
+                    Some((packed, tok.resolve(palette, key.depth)))
                 })
                 .collect();
             for id in thegn_core::theme::RampId::ALL {
-                if key.depth == ColorDepth::Ansi16 {
-                    for level in 0..=7 {
-                        let band = match level {
-                            0..=4 => thegn_core::theme::Band::Normal,
-                            5..=6 => thegn_core::theme::Band::Warn,
-                            _ => thegn_core::theme::Band::Crit,
-                        };
-                        if let Some(packed) = StyleTok::from_tok(Tok::Ramp(id, level)) {
-                            colors.insert(packed, chrome::theme_color(palette.band(id, band)));
-                        }
-                    }
-                } else {
-                    for (level, color) in palette.ramp(id).iter().enumerate() {
-                        if let Some(packed) = StyleTok::from_tok(Tok::Ramp(id, level as u8)) {
-                            colors.insert(packed, chrome::theme_color(color));
-                        }
+                for (level, color) in palette.resolve_ramp(id, key.depth).into_iter().enumerate() {
+                    let level = level as u8;
+                    let tok = Tok::Ramp(id, level);
+                    if let Some(packed) = StyleTok::from_tok(tok) {
+                        colors.insert(
+                            packed,
+                            color
+                                .map(chrome::theme_color_rgb)
+                                .unwrap_or(ColorAttribute::Default),
+                        );
                     }
                 }
             }

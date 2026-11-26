@@ -177,6 +177,40 @@ pub enum SessionOp {
     /// Mark or unmark a group as a creation placeholder; clearing it lets its
     /// panes materialize.
     SetGroupCreating { group: GroupId, creating: bool },
+    /// Show or hide a worktree's file drawer. `occupant: None` preserves the
+    /// last occupant, which makes close/reopen reuse the selected manager.
+    SetDrawer {
+        group: GroupId,
+        open: bool,
+        #[serde(default)]
+        occupant: Option<String>,
+    },
+    /// Record the daemon PTY backing the selected worktree drawer occupant.
+    /// Authority only. The occupant is an optimistic-concurrency guard so a
+    /// delayed launch cannot attach its PTY after the selection changed. The
+    /// same session id remains in the shared model while hidden and can be
+    /// attached by more than one frontend.
+    SetDrawerSession {
+        group: GroupId,
+        /// Worktree path observed before an asynchronous launch. When present,
+        /// a completion from a superseded path is rejected.
+        #[serde(default)]
+        expected_worktree: Option<String>,
+        #[serde(default)]
+        occupant: Option<String>,
+        /// Selection generation observed when the asynchronous launch began.
+        #[serde(default)]
+        selection_generation: u64,
+        /// PTY lifecycle generation observed when the launch or exit began.
+        #[serde(default)]
+        session_generation: u64,
+        /// Session currently attached when this update was requested. A
+        /// clear or replacement must not overwrite a newer launch result.
+        #[serde(default)]
+        expected_session: Option<SessionId>,
+        #[serde(default)]
+        session: Option<SessionId>,
+    },
     /// Record the daemon session attached to a pane (the result of a spawn).
     /// Authority only. Refused when the pane already has a different session
     /// ([`SessionOp::RespawnPane`] first) or another pane holds this one.
@@ -210,10 +244,11 @@ impl SessionOp {
     pub fn names_session(&self) -> bool {
         let slot = |s: &PaneSlot| s.session.is_some();
         match self {
-            SessionOp::SetPaneSession { .. } => true,
+            SessionOp::SetPaneSession { .. } | SessionOp::SetDrawerSession { .. } => true,
             SessionOp::AddTab { slot: s, .. } | SessionOp::SplitPane { slot: s, .. } => slot(s),
             SessionOp::AddGroup { group, .. } => {
-                group.tabs.iter().any(|t| t.panes.values().any(&slot))
+                group.drawer.session.is_some()
+                    || group.tabs.iter().any(|t| t.panes.values().any(&slot))
             }
             SessionOp::ApplyLayout { panes, .. } => panes.values().any(slot),
             _ => false,
@@ -242,6 +277,8 @@ impl SessionOp {
             SessionOp::RenameGroup { .. } => "rename_group",
             SessionOp::ReorderGroups { .. } => "reorder_groups",
             SessionOp::SetGroupCreating { .. } => "set_group_creating",
+            SessionOp::SetDrawer { .. } => "set_drawer",
+            SessionOp::SetDrawerSession { .. } => "set_drawer_session",
             SessionOp::SetPaneSession { .. } => "set_pane_session",
             SessionOp::RespawnPane { .. } => "respawn_pane",
             SessionOp::ApplyLayout { .. } => "apply_layout",
@@ -294,7 +331,9 @@ impl SessionOp {
             SessionOp::ActivateGroup { group }
             | SessionOp::CloseGroup { group, .. }
             | SessionOp::RenameGroup { group, .. }
-            | SessionOp::SetGroupCreating { group, .. } => *group = f(G, E, *group),
+            | SessionOp::SetGroupCreating { group, .. }
+            | SessionOp::SetDrawer { group, .. }
+            | SessionOp::SetDrawerSession { group, .. } => *group = f(G, E, *group),
             SessionOp::AddGroup { group, .. } => {
                 group.id = f(G, N, group.id);
                 for t in &mut group.tabs {

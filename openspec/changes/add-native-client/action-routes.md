@@ -32,6 +32,14 @@ composites are dispatched without a spec (section d). `switch-font` gained a
 spec after the first audit pass and is `Local`: it opens a client-side font
 picker and changes only per-client presentation.
 
+### Native HostOnly equivalents
+
+`redraw` remains `HostOnly`: it acts on the host GUI window without a daemon
+verb. The native GUI registers the shared action id and marks full render
+damage; the normal frame loop then rebuilds the scene and requests a window
+redraw. Other HostOnly actions still need their own native behavior before
+they can count as implemented.
+
 Catalog coverage is what bounds GUI parity: 18 actions
 need a catalog row that does not exist yet, against
 24 that map onto an existing row (15 moved over when lane K added the

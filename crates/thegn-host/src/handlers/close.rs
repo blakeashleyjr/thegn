@@ -37,11 +37,10 @@ pub(crate) fn close_pane(cx: &mut CloseCtx<'_>) {
     if pane_count <= 1 {
         cx.model.status = "Only one pane — use Close tab to close the tab".into();
     } else {
-        let removed = cx
-            .session
-            .active_tab_mut()
-            .map(|t| t.remove_pane_and_refocus(focused))
-            .unwrap_or(false);
+        let removed = crate::session_handle::SessionHandle::close_pane(
+            &mut crate::session_handle::LocalSession::new(cx.session),
+            focused,
+        );
         if removed {
             cx.panes.table.remove(&focused);
             *cx.need_relayout = true;

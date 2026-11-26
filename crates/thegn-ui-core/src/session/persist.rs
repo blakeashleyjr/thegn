@@ -315,6 +315,11 @@ impl SessionModel {
                 .collect();
             t.focused = to_new(t.focused);
         }
+        if let Some(session) = &group.drawer.session
+            && !used.insert(session.clone())
+        {
+            group.drawer.session = None;
+        }
         Ok(SessionOp::AddGroup { group, activate })
     }
 }

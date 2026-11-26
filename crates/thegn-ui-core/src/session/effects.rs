@@ -70,6 +70,13 @@ pub enum AuthorityEffect {
         session: Option<SessionId>,
         mode: ReleaseMode,
     },
+    /// The worktree drawer left the model or changed occupants. Its PTY is
+    /// independent of the center panes, but follows the same release policy.
+    ReleaseDrawer {
+        group: GroupId,
+        session: SessionId,
+        mode: ReleaseMode,
+    },
     /// Write the full layout (tree, focus, per-pane capture, scrollback).
     PersistLayout { when: PersistWhen },
     /// Write only the active pointers (the host's cheap

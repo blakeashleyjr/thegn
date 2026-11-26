@@ -597,13 +597,23 @@ mod tests {
     }
 
     #[test]
-    fn idle_attached_daemon_wake_skips() {
-        // An attached-but-quiet daemon generates zero damage; a spurious wake
-        // maps to Skip (spec: "Daemon work stays off the render loop").
-        assert_eq!(
-            plan(&Damage::default(), &Overlays::default()),
-            RenderPlan::Skip
-        );
+    fn layout_delta_requires_a_full_update() {
+        // Frontends map the reducer's LayoutChanged hint to heavy damage so
+        // panes are recomposed against their new geometry in one full frame.
+        let d = Damage {
+            chrome: true,
+            ..Default::default()
+        };
+        assert_eq!(plan(&d, &Overlays::default()), RenderPlan::Full);
+    }
+
+    #[test]
+    fn quiescent_attached_view_skips_rebuild_and_present() {
+        // An attached-but-quiet view generates zero damage; a spurious wake
+        // maps to Skip, so it composes, diffs, and presents no frame.
+        let d = Damage::default();
+        assert!(d.is_empty());
+        assert_eq!(plan(&d, &Overlays::default()), RenderPlan::Skip);
     }
 
     #[test]

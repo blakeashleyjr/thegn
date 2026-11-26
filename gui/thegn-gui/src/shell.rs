@@ -153,11 +153,17 @@ pub enum UserEvent {
     A11yActivate(crate::a11y::NodeId),
     /// Desktop: the platform accessibility adapter wants something (a
     /// screen reader connected, asked for an action, or left).
-    #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    ))]
     A11y(accesskit_winit::Event),
 }
 
-#[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "a11y",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::A11y(event)
@@ -402,22 +408,35 @@ pub struct Shell {
     keys: keys::ChordGate,
     /// The one clipboard read that may be in flight, with its deadline.
     clip: ClipboardGate,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     clip_thread: Option<clipboard::ClipThread>,
     ime: ImeState,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     touch: crate::platform_touch::TouchRecognizer,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     touch_epoch: Instant,
+    /// Native mobile lifecycle callbacks may recreate the graphics surface
+    /// without recreating the network client.
+    net_started: bool,
+    was_suspended: bool,
     #[cfg(target_arch = "wasm32")]
     a11y: Option<crate::a11y::web::WebA11y>,
     #[cfg(target_arch = "wasm32")]
     a11y_tree: crate::a11y::Tree,
     /// Desktop: the accessibility adapter, created with the window.
-    #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    ))]
     a11y_native: Option<crate::a11y::native::NativeA11y>,
     /// The painted model changed since the accessibility tree was built.
-    #[cfg(any(target_arch = "wasm32", feature = "a11y"))]
+    #[cfg(any(
+        target_arch = "wasm32",
+        all(
+            feature = "a11y",
+            not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+        )
+    ))]
     a11y_dirty: bool,
 }
 
@@ -432,7 +451,7 @@ struct ImeState {
 const FACTS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Shell {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     fn touch_event(&mut self, event: &winit::event::Touch, event_loop: &ActiveEventLoop) {
         use crate::platform_touch::TouchEvent;
         let at_ms = Instant::now()
@@ -471,7 +490,7 @@ impl Shell {
         self.handle_touch_gesture(gesture, event_loop);
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     fn handle_touch_gesture(
         &mut self,
         gesture: crate::platform_touch::Gesture,
@@ -532,7 +551,11 @@ impl Shell {
         let restore_doc = if opts.demo {
             None
         } else {
-            match opts.web.as_ref().map(|w| crate::web::load_session(&w.origin)) {
+            match opts
+                .web
+                .as_ref()
+                .map(|w| crate::web::load_session(&w.origin))
+            {
                 Some(Ok(doc)) => doc,
                 Some(Err(why)) => {
                     // Reported once, here: the page starts with an empty layout.
@@ -548,6 +571,12 @@ impl Shell {
             && let Ok(Some(query)) = window.match_media("(pointer: coarse)")
         {
             app.touch_device = query.matches();
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            // The native mobile shells use the same accessory row and gesture
+            // recognizer as the browser shell.
+            app.touch_device = true;
         }
         app.banner = opts.banner.clone();
         app.perf_hud = opts.log_stats;
@@ -587,7 +616,7 @@ impl Shell {
             proxy: proxy.clone(),
             pending: AtomicBool::new(false),
         });
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let clip_thread = match clipboard::ClipThread::spawn(proxy.clone()) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -623,13 +652,15 @@ impl Shell {
             facts_at: None,
             keys,
             clip: ClipboardGate::default(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             clip_thread,
             ime: ImeState::default(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch: crate::platform_touch::TouchRecognizer::default(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_epoch: Instant::now(),
+            net_started: false,
+            was_suspended: false,
             #[cfg(target_arch = "wasm32")]
             a11y: web_sys::window()
                 .and_then(|window| window.document())
@@ -642,9 +673,18 @@ impl Shell {
                 }),
             #[cfg(target_arch = "wasm32")]
             a11y_tree: crate::a11y::Tree::default(),
-            #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "a11y",
+                not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            ))]
             a11y_native: None,
-            #[cfg(any(target_arch = "wasm32", feature = "a11y"))]
+            #[cfg(any(
+                target_arch = "wasm32",
+                all(
+                    feature = "a11y",
+                    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                )
+            ))]
             a11y_dirty: true,
         }
     }
@@ -712,7 +752,10 @@ impl Shell {
         let window = Arc::new(event_loop.create_window(self.window_attributes(event_loop))?);
         // The accessibility adapter must exist before the window is first
         // shown (`window::attributes` created it hidden).
-        #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "a11y",
+            not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+        ))]
         {
             let adapter = accesskit_winit::Adapter::with_event_loop_proxy(
                 event_loop,
@@ -771,6 +814,11 @@ impl Shell {
     fn gfx_ready(&mut self, mut gfx: Gfx) {
         let size = gfx.window.inner_size();
         let scale = gfx.window.scale_factor() as f32;
+        // Use the OS-created window dimensions. Platform-specific usable
+        // content insets still need to be applied consistently to drawing
+        // and input; winit 0.30 does not forward Android content-rect changes.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.pacer.set_visibility(Visibility::Focused);
         // A saved font size takes effect before the first cell is measured.
         gfx.view.set_font_px(&mut gfx.text, self.app.mono_px);
         let cell = gfx.view.cell_size(&mut gfx.text);
@@ -783,6 +831,10 @@ impl Shell {
         // The browser mirrors the tree into the DOM from the first frame.
         #[cfg(target_arch = "wasm32")]
         gfx.view.set_a11y_names(true);
+        // IME permission belongs to a specific native window. A resumed
+        // mobile window starts with IME disabled even when the app focus did
+        // not change while its old surface was suspended.
+        self.ime = ImeState::default();
         self.gfx = Some(gfx);
         for ev in [
             UiEvent::ScaleFactor(scale),
@@ -843,8 +895,7 @@ impl Shell {
         if let Err(why) = crate::web::save_session(&w.origin, doc) {
             log::warn!("{why}");
             if self.layout_report.first() {
-                self.app
-                    .notify(crate::surfaces::toast::Level::Warn, &why);
+                self.app.notify(crate::surfaces::toast::Level::Warn, &why);
             }
         }
     }
@@ -891,6 +942,9 @@ impl Shell {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_net(&mut self) {
+        if self.net_started {
+            return;
+        }
         use crate::net_native::{NetKind, NetThread};
         let (sink, rx) = NetSink::new(self.waker.clone());
         let kind = match (&self.opts.remote, &self.opts.socket, self.opts.demo) {
@@ -907,6 +961,7 @@ impl Shell {
                 self.net = Box::new(t.driver());
                 self.net_thread = Some(t);
                 self.inbox = Some(rx);
+                self.net_started = true;
             }
             Err(e) => log::error!("could not start the network thread: {e}"),
         }
@@ -914,6 +969,9 @@ impl Shell {
 
     #[cfg(target_arch = "wasm32")]
     fn start_net(&mut self) {
+        if self.net_started {
+            return;
+        }
         let (sink, rx) = NetSink::new(self.waker.clone());
         let (tx, cmds) = futures::channel::mpsc::unbounded();
         match self.opts.web.clone() {
@@ -926,6 +984,7 @@ impl Shell {
         }
         self.net = Box::new(crate::net::ChannelDriver(tx));
         self.inbox = Some(rx);
+        self.net_started = true;
     }
 
     fn refresh_rate(&mut self) {
@@ -1019,7 +1078,13 @@ impl Shell {
             }
         }
         let (d, urgent) = self.app.take_damage();
-        #[cfg(any(target_arch = "wasm32", feature = "a11y"))]
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(
+                feature = "a11y",
+                not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            )
+        ))]
         {
             self.a11y_dirty |= d.full
                 || d.chrome
@@ -1067,7 +1132,10 @@ impl Shell {
     /// Desktop: hand the screen reader the current tree when it differs from
     /// the last one sent. Skipped entirely (the neutral tree is not even
     /// built) while no assistive technology is connected.
-    #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    ))]
     fn sync_a11y(&mut self) {
         let dirty = std::mem::take(&mut self.a11y_dirty);
         let Some(native) = self
@@ -1085,7 +1153,10 @@ impl Shell {
     }
 
     /// Desktop: one accessibility adapter event.
-    #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    ))]
     fn a11y_event(&mut self, event: accesskit_winit::Event, event_loop: &ActiveEventLoop) {
         use accesskit_winit::WindowEvent as A11yEvent;
         match event.window_event {
@@ -1163,7 +1234,7 @@ impl Shell {
                 return;
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         match &self.clip_thread {
             Some(t) => t.read(id),
             None => {
@@ -1186,6 +1257,14 @@ impl Shell {
             });
             let _ = event_loop;
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.clip.finish(id);
+            let fx = self
+                .app
+                .update(UiEvent::Notice("paste: clipboard unavailable".into()));
+            self.apply(fx, event_loop);
+        }
     }
 
     /// Fetch the help pages the browser bundle does not embed (`help-pages.txt`
@@ -1206,7 +1285,7 @@ impl Shell {
 
     /// Set the system clipboard (a user copy or an allowed OSC 52 store).
     fn write_clipboard(&mut self, text: String) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if let Some(t) = &self.clip_thread {
             t.write(text);
         }
@@ -1220,6 +1299,11 @@ impl Shell {
                     let _ = proxy.send_event(UserEvent::Notice(format!("copy: {e}")));
                 }
             });
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = text;
+            self.app.notice = Some("copy: clipboard unavailable".into());
         }
     }
 
@@ -1271,7 +1355,9 @@ impl Shell {
         if !self.restore_gate.ready() {
             return;
         }
-        let Some(doc) = self.restore_doc.take() else { return };
+        let Some(doc) = self.restore_doc.take() else {
+            return;
+        };
         let (fx, dropped) = self.app.restore_session_for_sessions(&doc);
         self.apply(fx, Some(event_loop));
         if let Some(notice) = crate::app::layout_restore::dropped_notice(dropped) {
@@ -1306,7 +1392,12 @@ impl Shell {
     /// the caret is so its candidate window opens there.
     fn sync_ime(&mut self) {
         let Some(g) = &self.gfx else { return };
-        let allowed = self.app.ime_target() != ImeTarget::Nowhere;
+        let mobile_focused = !cfg!(any(target_os = "ios", target_os = "android"))
+            || self.app.window_focused;
+        let allowed = mobile_focused
+            && (self.app.ime_target() != ImeTarget::Nowhere
+            || (cfg!(any(target_os = "ios", target_os = "android"))
+                && self.app.touch_accessory_visible()));
         if allowed != self.ime.allowed {
             g.window.set_ime_allowed(allowed);
             self.ime = ImeState {
@@ -1340,7 +1431,13 @@ impl Shell {
 
 impl ApplicationHandler<UserEvent> for Shell {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // TODO(mobile): drop GPU state on `suspended` and recreate here.
+        if self.was_suspended {
+            // The app loop may have been parked long enough for the transport
+            // to lose its socket. Refresh asks the client to re-list every
+            // held topic; reconnecting streams also resubscribe with snapshots.
+            self.net.send(crate::net::NetCmd::Refresh);
+            self.was_suspended = false;
+        }
         if !self.window_requested {
             self.window_requested = true;
             if let Err(e) = self.init_gfx(event_loop) {
@@ -1349,6 +1446,24 @@ impl ApplicationHandler<UserEvent> for Shell {
                 crate::web::fatal(&format!("GPU setup failed: {e}"));
                 event_loop.exit();
             }
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            // Mobile surfaces and GPU devices are not valid across an OS
+            // background transition. Keep app and transport state, then
+            // rebuild the surface and request a fresh snapshot on resume.
+            self.gfx = None;
+            self.touch = crate::platform_touch::TouchRecognizer::default();
+            self.keys.reset();
+            self.app.set_mods(self.keys.mods());
+            let _ = self.app.update(UiEvent::Focused(false));
+            self.ime = ImeState::default();
+            self.core.pacer.set_visibility(Visibility::Hidden);
+            self.window_requested = false;
+            self.was_suspended = true;
         }
     }
 
@@ -1372,7 +1487,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 let effects = self.a11y_tree.activate(id, &mut self.app);
                 self.apply(effects, Some(event_loop));
             }
-            #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "a11y",
+                not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            ))]
             UserEvent::A11y(event) => self.a11y_event(event, event_loop),
             UserEvent::GfxReady => {
                 #[cfg(target_arch = "wasm32")]
@@ -1396,7 +1514,10 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         // The adapter sees every window event before the app does.
-        #[cfg(all(feature = "a11y", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "a11y",
+            not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+        ))]
         if let (Some(gfx), Some(native)) = (&self.gfx, &mut self.a11y_native) {
             native.process_event(&gfx.window, &event);
         }
@@ -1409,7 +1530,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.flush_key(event_loop);
         }
         match event {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             WindowEvent::Touch(touch) => self.touch_event(&touch, event_loop),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1459,6 +1580,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if !focused {
                     self.keys.reset();
                     self.app.set_mods(self.keys.mods());
+                    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+                    {
+                        self.touch = crate::platform_touch::TouchRecognizer::default();
+                    }
                 }
                 if !self.core.pacer.hidden() {
                     self.core.pacer.set_visibility(if focused {
@@ -1560,7 +1685,17 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if self.core.counters().presents > before && self.app.animating() {
                     self.update(UiEvent::FramePresented, event_loop);
                 }
-                #[cfg(any(target_arch = "wasm32", feature = "a11y"))]
+                #[cfg(any(
+                    target_arch = "wasm32",
+                    all(
+                        feature = "a11y",
+                        not(any(
+                            target_arch = "wasm32",
+                            target_os = "ios",
+                            target_os = "android"
+                        ))
+                    )
+                ))]
                 self.sync_a11y();
             }
             _ => {}
@@ -1585,7 +1720,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 event_loop,
             );
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let touch_due = {
             let at_ms = now
                 .duration_since(self.touch_epoch)
@@ -1604,7 +1739,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         let deadlines = vec![
             self.app.next_deadline(),
             self.clip.deadline(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_due,
         ];
         let plan = self.core.wake_plan(now, deadlines);
@@ -1839,5 +1974,24 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         use winit::platform::web::EventLoopExtWebSys;
         event_loop.spawn_app(shell);
     }
+    Ok(())
+}
+
+/// Build and run the native Android shell with the `AndroidApp` supplied by
+/// the platform activity. Android requires this handle before winit creates
+/// its event loop.
+#[cfg(target_os = "android")]
+pub fn run_android(
+    opts: Options,
+    app: winit::platform::android::activity::AndroidApp,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    builder.with_android_app(app);
+    let event_loop = builder.build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut shell = Shell::new(opts, event_loop.create_proxy());
+    event_loop.run_app(&mut shell)?;
     Ok(())
 }

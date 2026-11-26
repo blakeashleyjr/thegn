@@ -339,7 +339,10 @@ fn reused_surface_clears_wide_cells_and_moves_the_entire_selection_band() {
                 }
                 let selected = y == 4;
                 let background = Tok::Slot(if selected { S::Panel2 } else { S::Panel });
-                assert_eq!(cell.attrs().background(), background.resolve(palette));
+                assert_eq!(
+                    cell.attrs().background(),
+                    background.resolve(palette, crate::caps::color_depth())
+                );
                 let local = x - 3;
                 let tone = match local {
                     0 if selected => S::Accent,
@@ -353,7 +356,10 @@ fn reused_surface_clears_wide_cells_and_moves_the_entire_selection_band() {
                     17..=20 => S::Ghost,
                     _ => S::Text,
                 };
-                assert_eq!(cell.attrs().foreground(), Tok::Slot(tone).resolve(palette));
+                assert_eq!(
+                    cell.attrs().foreground(),
+                    Tok::Slot(tone).resolve(palette, crate::caps::color_depth())
+                );
                 if matches!(local, 6 | 16 | 21..=31) || (local == 0 && !selected) {
                     assert_eq!(cell.str(), " ", "blank span {x},{y}");
                 }
@@ -392,11 +398,11 @@ fn empty_and_zero_width_metadata_clear_reused_rows_without_a_cursor() {
             for cell in &surface.screen_cells()[1][2..18] {
                 assert_eq!(
                     cell.attrs().background(),
-                    Tok::Slot(S::Panel).resolve(palette)
+                    Tok::Slot(S::Panel).resolve(palette, crate::caps::color_depth())
                 );
                 assert_eq!(
                     cell.attrs().foreground(),
-                    Tok::Slot(S::Text).resolve(palette)
+                    Tok::Slot(S::Text).resolve(palette, crate::caps::color_depth())
                 );
             }
         });
@@ -484,9 +490,12 @@ fn contiguous_spans_at_bottom_right_preserve_unicode_and_outside_sentinels() {
                         _ => S::Accent,
                     };
                     let mut expected = CellAttributes::default();
-                    expected.set_foreground(Tok::Slot(tone).resolve(palette));
+                    expected.set_foreground(
+                        Tok::Slot(tone).resolve(palette, crate::caps::color_depth()),
+                    );
                     expected.set_background(
-                        Tok::Slot(if cur { S::Panel2 } else { S::Panel }).resolve(palette),
+                        Tok::Slot(if cur { S::Panel2 } else { S::Panel })
+                            .resolve(palette, crate::caps::color_depth()),
                     );
                     assert_eq!(cell.attrs(), &expected, "complete attributes {x},{y}");
                 }

@@ -91,8 +91,8 @@ pub(super) fn draw(
             let background = Tok::Slot(if selected { S::Panel2 } else { S::Panel });
             let attrs = |tone: Tok| {
                 let mut attrs = CellAttributes::default();
-                attrs.set_foreground(tone.resolve(palette));
-                attrs.set_background(background.resolve(palette));
+                attrs.set_foreground(tone.resolve(palette, crate::caps::color_depth()));
+                attrs.set_background(background.resolve(palette, crate::caps::color_depth()));
                 attrs
             };
             // Paint disjoint spans, including blanks: a full-row preclear

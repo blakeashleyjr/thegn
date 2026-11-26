@@ -204,7 +204,11 @@ pub fn display_key(monitor: &winit::monitor::MonitorHandle) -> String {
 /// restored geometry or the default.
 pub fn attributes(title: &str, restore: Option<WindowGeometry>) -> WindowAttributes {
     let attrs = Window::default_attributes().with_title(title);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(
+        target_arch = "wasm32",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     let attrs = {
         let g = restore.and_then(WindowGeometry::sanitized);
         let (w, h) = g.map_or(DEFAULT_INNER, |g| (g.width, g.height));
@@ -227,6 +231,13 @@ pub fn attributes(title: &str, restore: Option<WindowGeometry>) -> WindowAttribu
             attrs = WindowAttributesExtWayland::with_name(attrs, APP_ID, APP_ID);
             attrs = WindowAttributesExtX11::with_name(attrs, APP_ID, APP_ID);
         }
+        attrs
+    };
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let attrs = {
+        // Mobile window size is owned by UIKit/NativeActivity. Supplying the
+        // desktop 1440x900 default becomes an initial frame request on iOS.
+        let _restore = restore;
         attrs
     };
     #[cfg(target_arch = "wasm32")]

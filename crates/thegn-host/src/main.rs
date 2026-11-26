@@ -304,6 +304,7 @@ mod seg;
 mod selected_runner;
 mod sequence;
 mod session;
+mod session_handle;
 mod share;
 mod shell_snippet;
 mod sidebar;

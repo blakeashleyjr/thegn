@@ -7986,6 +7986,7 @@ dependencies = [
  "ratatui",
  "serde",
  "thegn-core",
+ "thegn-proto",
  "toml 0.8.23",
 ]
 

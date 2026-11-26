@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! SessionModel { rev, groups[], active_group, workspace_active{}, next_* }
-//!   Group { id, name, kind, path, workspace, creating, tabs[], active_tab }
+//!   Group { id, name, kind, path, workspace, creating, tabs[], active_tab, drawer }
 //!     Tab { id, title, tree: CenterTree, focused, panes{} }
 //!       PaneSlot { session, sandbox, tool, provider, startup_input, title }   one per tree leaf
 //! ```
@@ -100,6 +100,7 @@ use crate::center::{CenterTree, PaneId};
 
 mod apply;
 mod capture;
+mod drawer;
 mod effects;
 mod error;
 mod ids;
@@ -115,6 +116,10 @@ mod view;
 mod tests;
 
 pub use capture::{Captures, PaneCapture};
+pub use drawer::{
+    DrawerAttachment, DrawerClientAttachments, DrawerLaunch, DrawerPlan, DrawerRelease,
+    consume_drawer_release, drawer_plan,
+};
 pub use effects::{AuthorityEffect, Effects, PersistWhen, ReleaseMode, ViewEffect};
 pub use error::{IdKind, NoEffect, OpError, TreeFault, Violation};
 pub use ids::{ClientIds, IdBinding, LOCAL_ID_BASE, is_local_id};
@@ -351,6 +356,30 @@ pub struct Group {
     pub tabs: Vec<Tab>,
     /// Index of the active tab.
     pub active_tab: usize,
+    /// Worktree-scoped file drawer. Its visibility is shared; each frontend
+    /// keeps keyboard focus locally. The session id names one daemon PTY that
+    /// multiple attached frontends may observe.
+    pub drawer: DrawerSlot,
+}
+
+/// Shared worktree drawer state. Hiding keeps the live session so another
+/// attachment and a later reopen can continue the same file-manager process.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawerSlot {
+    /// Whether the drawer is shown in this shared worktree session.
+    pub open: bool,
+    /// The selected configured occupant (for example `files` or `tool:yazi`).
+    pub occupant: Option<String>,
+    /// Advances whenever the selected occupant changes. Async launch results
+    /// carry this value so an old A selection cannot attach after A → B → A.
+    pub selection_generation: u64,
+    /// Advances whenever the attached PTY changes. Async launch and exit
+    /// results carry this value so an old result cannot match after attach,
+    /// clear, and an empty slot again.
+    pub session_generation: u64,
+    /// The daemon-owned PTY session shared by drawer attachments.
+    pub session: Option<SessionId>,
 }
 
 impl Default for Group {
@@ -365,6 +394,7 @@ impl Default for Group {
             creating: false,
             tabs: vec![Tab::default()],
             active_tab: 0,
+            drawer: DrawerSlot::default(),
         }
     }
 }
@@ -387,6 +417,7 @@ impl Group {
             creating: false,
             tabs: vec![first],
             active_tab: 0,
+            drawer: DrawerSlot::default(),
         }
     }
 
@@ -551,13 +582,16 @@ impl SessionModel {
         self.groups.iter().position(|g| g.id == id)
     }
 
-    /// Every session attached to a pane, in model order.
+    /// Every pane or drawer session in model order.
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &SessionId> {
-        self.groups
-            .iter()
-            .flat_map(|g| &g.tabs)
-            .flat_map(|t| t.panes.values())
-            .filter_map(|s| s.session.as_ref())
+        self.groups.iter().flat_map(|g| {
+            g.drawer.session.iter().chain(
+                g.tabs
+                    .iter()
+                    .flat_map(|t| t.panes.values())
+                    .filter_map(|s| s.session.as_ref()),
+            )
+        })
     }
 
     /// Check every invariant listed in the [module docs](self); the full list
@@ -701,6 +735,19 @@ impl Group {
         if [&self.name, &self.path, &self.workspace]
             .iter()
             .any(|s| s.len() > MAX_TEXT_LEN)
+        {
+            out.push(Violation::TextTooLong);
+        }
+        if let Some(session) = &self.drawer.session
+            && !seen.sessions.insert(session.clone())
+        {
+            out.push(Violation::DuplicateSession(session.clone()));
+        }
+        if self
+            .drawer
+            .occupant
+            .as_ref()
+            .is_some_and(|id| id.len() > MAX_TEXT_LEN)
         {
             out.push(Violation::TextTooLong);
         }

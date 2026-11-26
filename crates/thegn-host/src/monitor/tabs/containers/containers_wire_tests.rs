@@ -131,8 +131,10 @@ fn containers_ingest_is_visible_unpaused_and_absent_stats_keep_inventory_painted
         .visible_cells()
         .find(|cell| cell.str() == "o")
         .unwrap();
-    let selected_bg = crate::seg::Tok::Series(thegn_core::theme::SeriesRole::Selected)
-        .resolve(&crate::chrome::palette_snapshot());
+    let selected_bg = crate::seg::Tok::Series(thegn_core::theme::SeriesRole::Selected).resolve(
+        &crate::chrome::palette_snapshot(),
+        crate::caps::color_depth(),
+    );
     assert_eq!(
         before_cell.attrs().background(),
         selected_bg,
@@ -157,8 +159,10 @@ fn containers_ingest_is_visible_unpaused_and_absent_stats_keep_inventory_painted
         .visible_cells()
         .find(|cell| cell.str() == "f")
         .unwrap();
-    let ghost_fg =
-        crate::seg::Tok::Slot(crate::chrome::S::Ghost).resolve(&crate::chrome::palette_snapshot());
+    let ghost_fg = crate::seg::Tok::Slot(crate::chrome::S::Ghost).resolve(
+        &crate::chrome::palette_snapshot(),
+        crate::caps::color_depth(),
+    );
     assert_ne!(owned_cell.attrs().background(), selected_bg);
     assert_ne!(owned_cell.attrs().intensity(), Intensity::Bold);
     assert_eq!(foreign_cell.attrs().background(), selected_bg);

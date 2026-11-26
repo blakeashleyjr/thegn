@@ -177,7 +177,7 @@ workspace = true` is already enforced for every member.
       identified by the audit in 1.13.
 - [ ] 6.5 GUI: command palette, which-key, rebinds from the `config` topic,
       context menus, mouse and touch hit-testing through the element contract.
-- [ ] 6.6 `docs/help/native-client.md`; update any help page whose actions
+- [x] 6.6 `docs/help/native-client.md`; update any help page whose actions
       changed. `just help-ratchet-update` only to shrink.
 
 ## 7. M5 — web product

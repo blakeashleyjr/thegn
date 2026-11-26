@@ -20,7 +20,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::chrome::{self, S};
 use crate::compositor::Rect;
-use thegn_core::theme::{self, Band, OwnerRole, Palette, RampId, SeriesRole, StateRole};
+use thegn_core::termcaps::ColorDepth;
+use thegn_core::theme::{self, OwnerRole, Palette, RampId, SeriesRole, StateRole};
 
 /// Whether the outer terminal renders curly underlines; when false, [`Under::Curly`]
 /// degrades to a single underline at draw time so the surface never holds an
@@ -60,26 +61,21 @@ pub enum Tok {
 
 impl Tok {
     /// Resolve against a borrowed palette (callers hold the lock once).
-    pub fn resolve(&self, p: &Palette) -> ColorAttribute {
+    pub fn resolve(&self, p: &Palette, depth: ColorDepth) -> ColorAttribute {
         match self {
-            Tok::Slot(s) => chrome::theme_color(chrome::slot_rgb(p, *s)),
-            Tok::Hue(h) => chrome::theme_color(p.hue(*h)),
+            Tok::Slot(s) => chrome::style_token(*s)
+                .map(|token| chrome::style_color(p, token, depth))
+                .unwrap_or_else(|| chrome::theme_color(chrome::slot_rgb(p, *s))),
+            Tok::Hue(h) => chrome::style_color(p, chrome::hue_style_token(*h), depth),
             Tok::Heat(l) => chrome::theme_color(p.heat(*l as usize)),
             Tok::SelAccent => chrome::theme_color(&p.sel_accent()),
             Tok::Sel(h, pct) => chrome::theme_color(&p.sel(*h, *pct as f32 / 100.0)),
             Tok::Rgb(r, g, b) => chrome::theme_color(&format!("{r};{g};{b}")),
             Tok::Attr(c) => *c,
-            Tok::Ramp(id, level)
-                if crate::caps::color_depth() == thegn_core::termcaps::ColorDepth::Ansi16 =>
-            {
-                let band = match (*level).min(7) {
-                    0..=4 => Band::Normal,
-                    5..=6 => Band::Warn,
-                    _ => Band::Crit,
-                };
-                chrome::theme_color(p.band(*id, band))
-            }
-            Tok::Ramp(id, level) => chrome::theme_color(&p.ramp_level(*id, *level)),
+            Tok::Ramp(id, level) => p
+                .resolve_ramp_level(*id, *level, depth)
+                .map(chrome::theme_color_rgb)
+                .unwrap_or(ColorAttribute::Default),
             Tok::Series(role) => chrome::theme_color(p.series(*role)),
             Tok::State(role) => chrome::theme_color(p.state(*role)),
             Tok::Owner(role) => chrome::theme_color(p.owner(*role)),
@@ -523,10 +519,10 @@ fn atoms(s: &str) -> Vec<(bool, &str)> {
     out
 }
 
-fn attrs_for(s: &Seg, p: &Palette, pad_bg: Tok) -> CellAttributes {
+fn attrs_for(s: &Seg, p: &Palette, pad_bg: Tok, depth: ColorDepth) -> CellAttributes {
     let mut a = CellAttributes::default();
-    a.set_foreground(s.fg.resolve(p));
-    a.set_background(s.bg.unwrap_or(pad_bg).resolve(p));
+    a.set_foreground(s.fg.resolve(p, depth));
+    a.set_background(s.bg.unwrap_or(pad_bg).resolve(p, depth));
     if s.bold {
         a.set_intensity(Intensity::Bold);
     }
@@ -576,7 +572,12 @@ fn emit(surface: &mut Surface, x: usize, y: usize, segs: &[Seg], p: &Palette, pa
             crate::caret::claim(x + used, y);
         }
         used += s.width();
-        surface.add_change(Change::AllAttributes(attrs_for(s, p, pad_bg)));
+        surface.add_change(Change::AllAttributes(attrs_for(
+            s,
+            p,
+            pad_bg,
+            crate::caps::color_depth(),
+        )));
         surface.add_change(Change::Text(s.text.clone()));
     }
     surface.add_change(Change::AllAttributes(CellAttributes::default()));
@@ -1120,7 +1121,11 @@ mod tests {
                 Tok::State(StateRole::Warn),
                 Tok::Owner(OwnerRole::Pane),
             ] {
-                assert_ne!(tok.resolve(p), ColorAttribute::Default, "{tok:?}");
+                assert_ne!(
+                    tok.resolve(p, crate::caps::color_depth()),
+                    ColorAttribute::Default,
+                    "{tok:?}"
+                );
             }
         });
     }
@@ -1254,6 +1259,14 @@ mod tests {
 #[cfg(test)]
 mod style_tok_tests {
     use super::*;
+
+    #[test]
+    fn palette_slot_ids_keep_the_packed_order() {
+        for (index, slot) in S::ALL.into_iter().enumerate() {
+            let packed = StyleTok::from_tok(Tok::Slot(slot)).unwrap();
+            assert_eq!(packed.raw(), 0x0100 | index as u16, "{slot:?}");
+        }
+    }
 
     #[test]
     fn every_packable_token_round_trips_and_unrepresentable_tokens_are_rejected() {

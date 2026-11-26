@@ -499,9 +499,10 @@ fn inventory_cursor_keeps_ownership_foreground_and_scrolls_selected_row_into_vie
         .find(|panel| panel.id == super::INVENTORY)
         .unwrap();
     let palette = crate::chrome::palette_snapshot();
-    let selected_bg =
-        crate::seg::Tok::Series(thegn_core::theme::SeriesRole::Selected).resolve(&palette);
-    let ghost_fg = crate::seg::Tok::Slot(crate::chrome::S::Ghost).resolve(&palette);
+    let selected_bg = crate::seg::Tok::Series(thegn_core::theme::SeriesRole::Selected)
+        .resolve(&palette, crate::caps::color_depth());
+    let ghost_fg = crate::seg::Tok::Slot(crate::chrome::S::Ghost)
+        .resolve(&palette, crate::caps::color_depth());
 
     let mut before = Surface::new(240, 60);
     board.paint(&view, &mut before, area, 0, &[]);
