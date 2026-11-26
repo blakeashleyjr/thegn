@@ -7,10 +7,10 @@ q 53.0,43.0 20.0x20.0 fill=#10141fff border=#00000000 bw=0.0 r=5.0 style=0
 q 249.3,27.0 252.0x53.0 fill=#e6c26429 border=#e6c26466 bw=3.0 r=27.0 style=0
 q 270.0,43.0 21.0x21.0 fill=#e6c264ff border=#00000000 bw=0.0 r=10.5 style=0
 q 920.0,16.0 318.0x74.0 fill=#151a28ff border=#6f788eff bw=3.0 r=16.0 style=0
-q 761.0,43.0 32.0x20.0 fill=#00000000 border=#c6ccdbff bw=3.0 r=5.0 style=0
-q 761.0,43.0 12.0x20.0 fill=#6ee7d899 border=#c6ccdbff bw=3.0 r=5.0 style=0
-q 846.0,43.0 32.0x20.0 fill=#00000000 border=#c6ccdbff bw=3.0 r=5.0 style=0
-q 866.0,43.0 12.0x20.0 fill=#6ee7d899 border=#c6ccdbff bw=3.0 r=5.0 style=0
+q 761.0,43.0 32.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 761.0,43.0 12.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 846.0,43.0 32.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 866.0,43.0 12.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
 t "thegn" @105.0,0.0 #edf0f8ff
 t "connecting" @302.0,27.0 fit=178.0 #e6c264ff
 t "Ctrl+Shift+P" @978.0,16.0 fit=276.0 #c6ccdbff

@@ -836,17 +836,37 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     assert!(tree.get(row_id).is_some() && tree.get(plus_id).is_some());
 
     let selected_before = r.app.selected.clone();
+    let tabs_at_start = r.app.tabs.len();
     r.act(UiAction::OpenPalette);
-    tree.activate(row_id, &mut r.app);
-    tree.activate(plus_id, &mut r.app);
+    let focus_before = r.app.focus;
+    let focus_fx = tree.focus(row_id, &mut r.app);
+    assert!(focus_fx.is_empty(), "a palette refuses a delayed focus request");
+    assert_eq!(r.app.focus, focus_before, "focus does not move behind a palette");
+    let row_fx = tree.activate(row_id, &mut r.app);
+    let plus_fx = tree.activate(plus_id, &mut r.app);
     assert_eq!(r.app.selected, selected_before, "a palette owns activation");
+    assert!(
+        row_fx.is_empty() && plus_fx.is_empty(),
+        "a palette refuses a delayed row or plus: {row_fx:?} {plus_fx:?}"
+    );
+    assert_eq!(r.app.tabs.len(), tabs_at_start, "no tab opens under a palette");
+    assert!(r.app.palette.is_some(), "the refused activation left the palette alone");
     assert!(r.app.dialog.is_none(), "the stale plus does not open a dialog");
     r.act(UiAction::ClosePalette);
 
     r.act(UiAction::ToggleSidebar);
-    tree.activate(row_id, &mut r.app);
-    tree.activate(plus_id, &mut r.app);
+    let focus_before = r.app.focus;
+    assert!(tree.focus(row_id, &mut r.app).is_empty());
+    assert_eq!(r.app.focus, focus_before, "focus does not move to a hidden sidebar");
+    assert!(!r.app.sidebar_visible, "and the hidden sidebar stays hidden");
+    let row_fx = tree.activate(row_id, &mut r.app);
+    let plus_fx = tree.activate(plus_id, &mut r.app);
     assert_eq!(r.app.selected, selected_before, "a hidden sidebar is inert");
+    assert!(
+        row_fx.is_empty() && plus_fx.is_empty(),
+        "a hidden sidebar refuses a delayed row or plus: {row_fx:?} {plus_fx:?}"
+    );
+    assert_eq!(r.app.tabs.len(), tabs_at_start, "no tab opens from a hidden sidebar");
     assert!(r.app.dialog.is_none(), "the hidden plus is inert");
 
     // Remove an earlier daemon row before the browser can publish a new tree.
@@ -876,6 +896,31 @@ fn delayed_browser_sidebar_activation_uses_current_ownership_visibility_and_rows
     let plus_fx = tree.activate(plus_id, &mut r.app);
     assert!(!plus_fx.is_empty(), "the surviving plus still activates");
     assert_eq!(r.app.tabs.len(), tabs_before + 1, "the surviving plus opens a shell");
+    // It opened the tab for the RIGHT worktree, not a neighbour that shifted
+    // into the removed row's slot.
+    let target_path = r
+        .app
+        .rows
+        .iter()
+        .find_map(|row| match &row.kind {
+            crate::model::RowKind::Worktree { path, .. } if row.key == target => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .expect("the target is still a worktree row");
+    let opened: Vec<_> = plus_fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Net(NetCmd::Open { worktree, .. }) => Some(worktree.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opened,
+        vec![Some(target_path)],
+        "exactly one shell opens, in the plus's own worktree"
+    );
 }
 
 #[test]
@@ -1282,4 +1327,93 @@ fn reduced_motion_shows_the_end_state_at_once_and_arms_no_deadline() {
     r.act(UiAction::TogglePanel);
     r.frame();
     assert_eq!(r.app.motion.deadline(), None);
+}
+
+/// Click the centre of `rect` (physical px) with the left button, after a frame
+/// so the hit map is current.
+fn click_rect(r: &mut Rig, rect: thegn_gfx::Rect) {
+    r.frame();
+    r.app.update(UiEvent::PointerMoved {
+        x: rect.x + rect.w / 2.0,
+        y: rect.y + rect.h / 2.0,
+    });
+    for pressed in [true, false] {
+        r.app.update(UiEvent::Button {
+            button: crate::app::PointerButton::Left,
+            pressed,
+        });
+    }
+    r.frame();
+}
+
+fn mast_expanded(r: &Rig, hit: crate::hit::Hit) -> Option<bool> {
+    let tree = crate::a11y::Tree::from_app(&r.app, &r.app.hit_map().lock().clone());
+    tree.nodes().find(|n| n.hit == Some(hit)).and_then(|n| n.states.expanded)
+}
+
+/// 1280x800 at scale 2.65 is 483 logical px: too narrow for sidebar + panes +
+/// panel, so one zone shows at a time. A mouse- or touch-only user must reach
+/// the sidebar from the masthead and get back to the panes the same way, and
+/// the accessibility state must say what is on screen.
+#[test]
+fn a_narrow_window_reaches_the_sidebar_from_the_masthead_and_returns_to_the_pane() {
+    use crate::hit::Hit;
+    let mut r = Rig::sized(1280, 800, 2.65);
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    r.frame();
+    assert!(r.app.is_narrow());
+    let l = r.app.layout();
+    assert!(l.sidebar.is_none() && l.panel.is_none() && l.center.w > 0.0);
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(false), "nothing is shown yet");
+    assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(false));
+
+    // One click on the masthead sidebar button brings the sidebar up.
+    click_rect(&mut r, l.mast_sidebar);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_some(), "the masthead button shows the sidebar");
+    assert!(l.panes.is_empty() && l.center.w == 0.0, "one zone at a time");
+    assert_eq!(r.app.focus, crate::app::Focus::Sidebar);
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(true));
+    assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(false));
+
+    // The same button returns to the panes.
+    click_rect(&mut r, l.mast_sidebar);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_none() && l.center.w > 0.0 && !l.panes.is_empty());
+    assert_eq!(r.app.focus, crate::app::Focus::Center);
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(false));
+
+    // The panel button works the same way, and the sidebar button leaves it
+    // for the sidebar (never two zones).
+    click_rect(&mut r, l.mast_panel);
+    let l = r.app.layout();
+    assert!(l.panel.is_some() && l.sidebar.is_none() && l.panes.is_empty());
+    assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(true));
+    click_rect(&mut r, l.mast_sidebar);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_some() && l.panel.is_none());
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(true));
+    assert_eq!(mast_expanded(&r, Hit::MastPanel), Some(false));
+}
+
+/// The breakpoint follows the zones that are configured: with the panel
+/// hidden, sidebar + panes (408 logical px) fit in 483, so the window stays
+/// multi-zone and the masthead toggle is the plain show/hide.
+#[test]
+fn a_hidden_panel_keeps_a_window_that_fits_multi_zone() {
+    use crate::hit::Hit;
+    let mut r = Rig::sized(1280, 800, 2.65);
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    r.app.panel_visible = false;
+    r.frame();
+    assert!(!r.app.is_narrow(), "483 logical px fits sidebar + panes");
+    let l = r.app.layout();
+    assert!(l.sidebar.is_some(), "the sidebar stays beside the panes");
+    assert!(l.center.w > 0.0 && !l.panes.is_empty());
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(true));
+    // The toggle hides it, as in a wide window.
+    click_rect(&mut r, l.mast_sidebar);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_none() && !l.panes.is_empty());
+    assert_eq!(mast_expanded(&r, Hit::MastSidebar), Some(false));
 }

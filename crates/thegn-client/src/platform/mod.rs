@@ -31,6 +31,54 @@ pub use crate::backoff::{AttemptCounter, HEALTHY_AFTER};
 #[cfg(unix)]
 mod unix_peer;
 
+/// A manual clock for this crate's own unit tests. [`monotonic_ms`] reads the
+/// wall clock at millisecond granularity, so a test that scripts the transport's
+/// `sleep` races the real clock: if a millisecond boundary passes between a
+/// failure and the next poll, the reconnect delay has "already elapsed" and the
+/// scripted sleep is never taken. A test that needs exactness calls [`freeze`]:
+/// on that thread time then stands still until the scripted `sleep` calls
+/// [`advance`]. Without a freeze nothing changes, and none of this exists in a
+/// non-test build, so the production clock is untouched.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static MANUAL: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Restores the real clock for this thread when dropped.
+    pub(crate) struct Frozen(());
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            MANUAL.with(|c| c.set(None));
+        }
+    }
+
+    /// Stop this thread's [`monotonic_ms`](super::monotonic_ms) at zero.
+    pub(crate) fn freeze() -> Frozen {
+        MANUAL.with(|c| c.set(Some(0)));
+        Frozen(())
+    }
+
+    /// Move a frozen clock forward; a no-op on the real one.
+    pub(crate) fn advance(by: Duration) {
+        MANUAL.with(|c| {
+            if let Some(now) = c.get() {
+                let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+                c.set(Some(now.saturating_add(ms)));
+            }
+        });
+    }
+
+    /// The frozen time, when this thread froze it.
+    pub(super) fn now() -> Option<u64> {
+        MANUAL.with(Cell::get)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]

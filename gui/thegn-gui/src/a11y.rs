@@ -783,11 +783,48 @@ pub fn focus_target(
     }
 }
 
+/// Whether a key pressed on the web canvas may keep its browser default.
+///
+/// The canvas is told not to suppress defaults wholesale so that Tab and
+/// Shift+Tab can move browser focus out of it into the accessibility mirror
+/// (a keyboard-only user must not be trapped). Every other key is the
+/// terminal's, and its browser meaning (Ctrl+R reload, Ctrl+L, Ctrl+F, F5,
+/// Space/arrow scrolling, quick-find) must not fire. Tab with Ctrl, Alt or
+/// Meta held is a browser-tab or window-manager chord, not traversal, and is
+/// suppressed like the rest.
+#[must_use]
+pub fn browser_default_allowed(key: &str, ctrl: bool, alt: bool, meta: bool) -> bool {
+    key == "Tab" && !ctrl && !alt && !meta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::hit_map::{Region, Spoken, ZoneHits};
     use thegn_gfx::Rect;
+
+    #[test]
+    fn only_plain_and_shift_tab_keep_the_browser_default() {
+        // Tab and Shift+Tab (key is "Tab" either way) traverse focus.
+        assert!(browser_default_allowed("Tab", false, false, false));
+        // Every key that would reload, navigate, search or scroll is ours.
+        for key in [
+            "r", "R", "l", "f", "p", "s", "w", "t", "F5", "F11", "/", "'", " ", "ArrowDown",
+            "ArrowUp", "PageDown", "Backspace", "Enter", "Escape", "Dead",
+        ] {
+            for ctrl in [false, true] {
+                assert!(
+                    !browser_default_allowed(key, ctrl, false, false),
+                    "{key:?} ctrl={ctrl} must be suppressed"
+                );
+            }
+        }
+        // Ctrl+R in particular, and Tab with a command modifier is not traversal.
+        assert!(!browser_default_allowed("r", true, false, false));
+        assert!(!browser_default_allowed("Tab", true, false, false));
+        assert!(!browser_default_allowed("Tab", false, true, false));
+        assert!(!browser_default_allowed("Tab", false, false, true));
+    }
 
     fn region(id: &str, hit: Hit) -> Region {
         Region {

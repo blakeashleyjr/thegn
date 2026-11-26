@@ -247,6 +247,9 @@ pub fn attributes(title: &str, restore: Option<WindowGeometry>) -> WindowAttribu
         // Keep browser Tab traversal available between the canvas and the
         // accessibility mirror. Winit still delivers the key to the app, so
         // a focused interactive terminal retains its Tab input binding.
+        // `false` hands EVERY key's browser default back, so `a11y::web`
+        // installs a canvas keydown listener that suppresses all of them but
+        // Tab and Shift+Tab (`a11y::browser_default_allowed`).
         attrs.with_append(true).with_prevent_default(false)
     };
     attrs

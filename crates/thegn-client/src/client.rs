@@ -88,6 +88,63 @@ pub enum Endpoint {
     Web { origin: String, token: String },
 }
 
+/// The local named-pipe namespace. Only this exact spelling (host `.`, the
+/// `pipe` device) names a pipe on this machine.
+pub const PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// The longest pipe name Windows accepts after the namespace prefix.
+const PIPE_NAME_MAX: usize = 256;
+
+/// Check that `endpoint` is a local pipe name the daemon could have derived.
+///
+/// A pipe endpoint is trusted like a unix socket: no token is sent and the
+/// client types into whatever answers. So the name must stay inside the local
+/// pipe namespace, and a string that merely begins with `\\.\pipe\` is not
+/// enough: Win32 normalises `..` and `/` in `\\.\` device paths, so
+/// `\\.\pipe\..\UNC\host\pipe\x` would reach a *remote* SMB pipe (and start
+/// NTLM authentication to that host). Accepted:
+///
+/// * the literal local prefix `\\.\pipe\` (a remote host, or another device,
+///   is refused);
+/// * a name of at most 256 characters, made only of ASCII letters, digits,
+///   `-`, `_` and `.`, so no `\`, `/`, `:`, NUL or space;
+/// * no `..`, and no trailing `.` (Win32 strips trailing dots);
+/// * the `thegn-` prefix every name the daemon derives carries
+///   (`thegn-v2-<hex>`, see `thegn_svc::ipc::pipe_name_for_path`).
+///
+/// The reasons are for a human; they never include the token (there is none).
+pub fn validate_pipe_name(endpoint: &str) -> Result<(), &'static str> {
+    let Some(name) = endpoint.strip_prefix(PIPE_PREFIX) else {
+        return Err("a named pipe must be \\\\.\\pipe\\<name> (local host `.` only)");
+    };
+    if name.is_empty() || name.len() > PIPE_NAME_MAX {
+        return Err("the pipe name is empty or longer than 256 characters");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("the pipe name may hold only letters, digits, '-', '_' and '.'");
+    }
+    if name.contains("..") || name.ends_with('.') {
+        return Err("the pipe name may not contain '..' or end in '.'");
+    }
+    if !name.starts_with("thegn-") {
+        return Err("the pipe name must start with `thegn-`, as the daemon's does");
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// A local named-pipe endpoint, refused unless [`validate_pipe_name`]
+    /// accepts it.
+    pub fn pipe(name: &str) -> Result<Self, ClientError> {
+        validate_pipe_name(name)
+            .map(|()| Self::Pipe(name.to_owned()))
+            .map_err(|why| ClientError::Connect(format!("refusing pipe endpoint {name:?}: {why}")))
+    }
+}
+
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -403,5 +460,65 @@ impl Client {
         let body = self.call::<()>("GET", path, None).await?;
         serde_json::from_slice(&body)
             .map_err(|e| ClientError::InvalidResponse(format!("view reply: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn the_daemons_own_pipe_names_are_accepted() {
+        for name in [
+            r"\\.\pipe\thegn-v2-416b942e44eb25df62f1699da9543710",
+            r"\\.\pipe\thegn-gui-fixture",
+            r"\\.\pipe\thegn-0011223344556677",
+            r"\\.\pipe\thegn-test-12345",
+            r"\\.\pipe\thegn-a.b_c",
+        ] {
+            assert_eq!(validate_pipe_name(name), Ok(()), "{name}");
+            assert_eq!(Endpoint::pipe(name), Ok(Endpoint::Pipe(name.to_owned())));
+        }
+    }
+
+    #[test]
+    fn names_that_leave_the_local_pipe_namespace_are_refused() {
+        for name in [
+            // Remote or other hosts, other devices, other namespaces.
+            r"\\server\pipe\thegn-x",
+            r"\\?\pipe\thegn-x",
+            r"\\.\mailslot\thegn-x",
+            r"\\.\PIPE\thegn-x",
+            r"\\.\pipe",
+            r"\\.\pipe\",
+            r"pipe\thegn-x",
+            "thegn-x",
+            "/tmp/thegn.sock",
+            "",
+            // Traversal and separators (the SMB reach-through).
+            r"\\.\pipe\..\UNC\host\pipe\thegn-x",
+            r"\\.\pipe\thegn-..\x",
+            r"\\.\pipe\thegn-a..b",
+            r"\\.\pipe\thegn-x\y",
+            r"\\.\pipe\thegn-x/y",
+            r"\\.\pipe\../thegn-x",
+            r"\\.\pipe\thegn-x.",
+            // Other characters.
+            r"\\.\pipe\thegn-x y",
+            "\\\\.\\pipe\\thegn-x\0",
+            r"\\.\pipe\thegn-x:stream",
+            // Not the daemon's prefix.
+            r"\\.\pipe\other-x",
+            r"\\.\pipe\Thegn-x",
+            r"\\.\pipe\thegn",
+        ] {
+            assert!(validate_pipe_name(name).is_err(), "accepted {name:?}");
+            assert!(
+                matches!(Endpoint::pipe(name), Err(ClientError::Connect(_))),
+                "{name:?}"
+            );
+        }
+        let long = format!(r"\\.\pipe\thegn-{}", "a".repeat(256));
+        assert!(validate_pipe_name(&long).is_err());
     }
 }

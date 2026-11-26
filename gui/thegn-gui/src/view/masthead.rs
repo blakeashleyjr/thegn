@@ -100,8 +100,12 @@ impl Zone for Masthead {
             .rect(l.mast_panel)
             .rect(l.mast_tui);
         hash_conn(h, &a.conn);
+        // What is on screen, not the stored preference: a narrow window shows
+        // one zone at a time, so the toggle states follow the layout.
         h.put(&a.sidebar_visible)
             .put(&a.panel_visible)
+            .put(&l.sidebar.is_some())
+            .put(&l.panel.is_some())
             .put(&a.live_sessions())
             .put(&a.worktrees.len());
         h.put(&a.banner)
@@ -243,18 +247,18 @@ impl Zone for Masthead {
                 l.mast_sidebar,
                 "sidebar",
                 Hit::MastSidebar,
-                app.sidebar_visible,
+                l.sidebar.is_some(),
                 Icon::SidebarToggle {
-                    on: app.sidebar_visible,
+                    on: l.sidebar.is_some(),
                 },
             ),
             (
                 l.mast_panel,
                 "panel",
                 Hit::MastPanel,
-                app.panel_visible,
+                l.panel.is_some(),
                 Icon::PanelToggle {
-                    on: app.panel_visible,
+                    on: l.panel.is_some(),
                 },
             ),
         ] {
