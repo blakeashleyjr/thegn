@@ -46,12 +46,12 @@ readlink -f ~/thegn-gui-result                               # the store path
 
 On your machine, pull it from the box. The box's store paths are unsigned, so
 the copy needs `--no-check-sigs`, which Nix honours for `trusted-users` (you are
-one on ws-3):
+one on a NixOS workstation):
 
 ```sh
-BOX=<box-ip>                                                 # blake@$BOX must accept your ssh key
-OUT=$(ssh blake@$BOX readlink -f thegn-gui-result)           # or paste the store path
-nix copy --no-check-sigs --from "ssh-ng://blake@$BOX?remote-program=/data/home/blake/.nix-profile/bin/nix-daemon" "$OUT"
+BOX=<box-ip>                                                 # user@$BOX must accept your ssh key
+OUT=$(ssh user@$BOX readlink -f thegn-gui-result)           # or paste the store path
+nix copy --no-check-sigs --from "ssh-ng://user@$BOX?remote-program=/data/home/user/.nix-profile/bin/nix-daemon" "$OUT"
 "$OUT/bin/thegn-gui" --demo                                  # opens a window
 nix profile install "$OUT"                                   # puts thegn-gui on PATH + a launcher entry
 ```
@@ -60,7 +60,7 @@ nix profile install "$OUT"                                   # puts thegn-gui on
 from your system's nixpkgs revision, Wayland/xkbcommon/vulkan-loader/glibc are
 already there; what moves is the binary and a few small libraries. The
 `remote-program=` part is required: the box's Nix is single-user and not on the
-PATH of a non-login ssh command, so a bare `ssh-ng://blake@$BOX` fails with
+PATH of a non-login ssh command, so a bare `ssh-ng://user@$BOX` fails with
 "nix-daemon: command not found" (checked). The closure is about 85 MiB
 (`nix path-info -Sh`), less after the copy skips what you already have.
 

@@ -1977,7 +1977,7 @@ mod tests {
                 worktree: "wt_0123456789abcdef".into(),
                 section: PanelSection::Review,
             },
-            TopicId::Panel("/home/blake/code/a b/ü".into()),
+            TopicId::Panel("/home/user/code/a b/ü".into()),
             TopicId::Panel("/w:with%odd chars".into()),
             TopicId::Unknown("pins".into()),
             TopicId::Unknown("panel:".into()),
