@@ -263,7 +263,6 @@ mod tests {
         assert!(!odd.admin);
     }
     use serde_json::json;
-    use thegn_core::control::Verb;
 
     #[test]
     fn lead_target_prefers_worktree_then_automation_name() {

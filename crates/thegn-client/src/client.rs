@@ -39,6 +39,14 @@ const READ_ONLY_POSTS: &[&str] = &[
     "/v1/automations/test",
     "/v1/preview/fetch",
     "/v1/auth/ws-ticket",
+    // The Lead tool surface's read-scoped POSTs (overview, notification and
+    // approval listings, run history, producer status, a profile's env).
+    "/v1/overview",
+    "/v1/producers/status",
+    "/v1/notifications/list",
+    "/v1/automations/runs",
+    "/v1/approvals/list",
+    "/v1/mcp_proxy/profile_env",
 ];
 
 /// Whether `method` + `path` is a request that may change daemon state, so a

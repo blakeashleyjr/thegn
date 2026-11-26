@@ -1107,10 +1107,11 @@ mod tests {
                 EventFrame::ViewDelta { .. } => 11,
                 EventFrame::ViewGone { .. } => 12,
                 EventFrame::InputAck { .. } => 9,
-                EventFrame::Unknown { .. } => 13,
+                EventFrame::Notice { .. } => 13,
+                EventFrame::Unknown { .. } => 14,
             }
         }
-        const VARIANTS: usize = 13;
+        const VARIANTS: usize = 14;
 
         fn frames() -> Vec<(&'static str, EventFrame)> {
             vec![
@@ -1118,7 +1119,7 @@ mod tests {
                     "hello.bin",
                     EventFrame::Hello(Hello {
                         proto: PROTO_VERSION,
-            proto_min: 0,
+                        proto_min: 0,
                         proto_max: 0,
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read, Scope::Write],
@@ -1129,7 +1130,7 @@ mod tests {
                     "hello-features.bin",
                     EventFrame::Hello(Hello {
                         proto: PROTO_VERSION,
-            proto_min: 0,
+                        proto_min: 0,
                         proto_max: 0,
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read],
@@ -1248,6 +1249,13 @@ mod tests {
                 // Appended last so every previously published fixture index
                 // remains stable.
                 ("input-ack.bin", EventFrame::InputAck { seq: 42 }),
+                (
+                    "notice.bin",
+                    EventFrame::Notice {
+                        kind: crate::control_wire::NoticeKind::Dispatch,
+                        json: r#"{"id":"d1"}"#.into(),
+                    },
+                ),
             ]
         }
 

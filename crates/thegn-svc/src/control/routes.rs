@@ -1129,6 +1129,17 @@ mod tests {
             let capability = thegn_core::capability::lookup(row.0)
                 .unwrap_or_else(|| panic!("{} has no capability row", row.0));
             let verb = format!("{:?}", capability.verb);
+            // The TSV holds one row per verb behind a non-GET route (the
+            // proto contract test pins that); a GET or WS read has none and
+            // is never replayed by key.
+            if matches!(row.1, "GET" | "WS") {
+                assert!(
+                    !idempotent_by_key(row.0),
+                    "{} ({verb}) is a read but flagged by-key",
+                    row.0
+                );
+                continue;
+            }
             let classification = classifications
                 .get(verb.as_str())
                 .unwrap_or_else(|| panic!("{verb} has no mutating-verbs.tsv row"));

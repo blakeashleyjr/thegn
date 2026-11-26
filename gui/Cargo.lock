@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-client"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.138"
 dependencies = [
  "base64",
  "futures",
@@ -3079,7 +3079,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-proto"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.138"
 dependencies = [
  "schemars",
  "serde",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-term"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.138"
 dependencies = [
  "alacritty_terminal",
  "web-time",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-ui-core"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.138"
 dependencies = [
  "serde",
  "serde_json",
