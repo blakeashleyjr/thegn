@@ -4705,18 +4705,80 @@ mod shell_path_probe_tests {
         let token = executable.to_string_lossy().into_owned();
         assert_eq!(path_for_shell_token(&token), Some(token));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_wrappers_are_exclusive_private_and_ignore_the_legacy_fixed_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().expect("temporary key directory");
+        let key = parent.path().join("id_ed25519");
+        let planted = parent.path().join("nix-copy-proxy.sh");
+        let sentinel = parent.path().join("sentinel");
+        std::fs::write(&sentinel, "untouched").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &planted).unwrap();
+
+        let (first_dir, first) = write_proxy_wrapper(&key, "exec safe-proxy").unwrap();
+        let (second_dir, second) = write_proxy_wrapper(&key, "exec other-proxy").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "#!/bin/sh\nexec safe-proxy\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "#!/bin/sh\nexec other-proxy\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(first_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        drop(first_dir);
+        assert!(!first.exists());
+        assert!(second.exists());
+        drop(second_dir);
+    }
 }
 
-/// Write a tiny no-arg wrapper script for ssh's `ProxyCommand` next to the managed
-/// key. `NIX_SSHOPTS` is whitespace-split by `nix`, so a space-bearing
-/// ProxyCommand (`<thegn> sprite-proxy <wt>`) can't go inline — the wrapper is a
-/// single token. Returns its path.
-fn write_proxy_wrapper(key: &Path, proxy_cmd: &str) -> anyhow::Result<PathBuf> {
+/// Write a tiny no-arg wrapper script for ssh's `ProxyCommand` in a private
+/// attempt directory under the managed key directory. `NIX_SSHOPTS` is
+/// whitespace-split by `nix`, so a space-bearing ProxyCommand (`<thegn>
+/// sprite-proxy <wt>`) can't go inline — the wrapper is a single token. Returns
+/// its owning directory and path.
+fn write_proxy_wrapper(
+    key: &Path,
+    proxy_cmd: &str,
+) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     let dir = key.parent().unwrap_or_else(|| Path::new("."));
-    let script = dir.join("nix-copy-proxy.sh");
-    std::fs::write(&script, format!("#!/bin/sh\nexec {proxy_cmd}\n"))?;
+    // Each copy attempt owns a private directory and an exclusive wrapper. The
+    // old fixed path followed planted symlinks and let concurrent attempts
+    // replace each other's ProxyCommand; TempDir also scopes cleanup to this
+    // attempt alone.
+    let wrapper_dir = tempfile::Builder::new()
+        .prefix("nix-copy-proxy-")
+        .tempdir_in(dir)?;
+    let script = wrapper_dir.path().join("proxy.sh");
+    thegn_core::fsperm::write_owner_only_new(
+        &script,
+        format!("#!/bin/sh\nexec {proxy_cmd}\n").as_bytes(),
+    )?;
     crate::managed_tool::make_executable(&script)?;
-    Ok(script)
+    Ok((wrapper_dir, script))
 }
 
 /// Host-side host-parity **p2p** push: copy the closure of `roots` straight into
@@ -4739,7 +4801,7 @@ fn push_home_closure_p2p(
         thegn_core::util::sh_quote(thegn_exe),
         thegn_core::util::sh_quote(worktree),
     );
-    let proxy_script = write_proxy_wrapper(ssh_key, &proxy)?;
+    let (_proxy_dir, proxy_script) = write_proxy_wrapper(ssh_key, &proxy)?;
     // Host-key policy from the one chokepoint (LoopbackTunneled over the
     // authenticated sprite WSS transport). See `thegn_core::hostkey`.
     let hostkey_opts = thegn_core::hostkey::host_key_opts_str(
