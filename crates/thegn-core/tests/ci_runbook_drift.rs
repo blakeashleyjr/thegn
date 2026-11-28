@@ -3,7 +3,25 @@
 
 use serde_json::Value;
 
-const RUNNER_EXPRESSION: &str = "${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '[\"ubuntu-latest\"]') }}";
+const RUNNER_GATE: &str = concat!(
+    "github.event_name == 'workflow_dispatch' && ",
+    "github.repository == 'blakeashleyjr/thegn' && ",
+    "github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && ",
+    "github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && ",
+    "vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && ",
+    "github.actor == vars.CI_RUNNER_APPROVED_ACTOR && ",
+    "github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR"
+);
+const RUNNER_EXPRESSION: &str = concat!(
+    "${{ fromJSON((",
+    RUNNER_GATE,
+    " && vars.CI_RUNS_ON) || '[\"ubuntu-latest\"]') }}"
+);
+const ENVIRONMENT_EXPRESSION: &str = concat!(
+    "${{ ",
+    RUNNER_GATE,
+    " && 'self-hosted-ci' || 'github-hosted-ci' }}"
+);
 
 fn mapping_value<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object()?.get(key)
@@ -93,6 +111,11 @@ fn self_hosted_ci_runbook_matches_workflow_policy() {
                 runs_on, RUNNER_EXPRESSION,
                 "job `{job_name}` must use the exact documented fromJSON fallback"
             );
+            assert_eq!(
+                mapping_value(job, "environment").and_then(Value::as_str),
+                Some(ENVIRONMENT_EXPRESSION),
+                "job `{job_name}` must use the same gate for protected environment admission"
+            );
         }
         if mapping_value(job, "if")
             .and_then(Value::as_str)
@@ -108,6 +131,18 @@ fn self_hosted_ci_runbook_matches_workflow_policy() {
     assert!(
         runbook.contains(RUNNER_EXPRESSION),
         "runbook runner selector must exactly match the workflow fallback"
+    );
+    assert!(
+        runbook.contains(ENVIRONMENT_EXPRESSION),
+        "runbook protected environment gate must match the workflow"
+    );
+    assert!(
+        !workflow_text.contains("secrets.NIX_GITHUB_TOKEN"),
+        "CI workflow must not expose the optional Nix token to job code"
+    );
+    assert!(
+        runbook.contains("CI does not pass `NIX_GITHUB_TOKEN` to workflow code"),
+        "runbook must document that no CI job receives the optional Nix token"
     );
     for job in &optional_jobs {
         assert!(

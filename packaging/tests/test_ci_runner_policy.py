@@ -94,52 +94,106 @@ class CiRunnerPolicyTests(unittest.TestCase):
         self.assertIsNotNone(match, "ci.yml runner must use the supported gated fromJSON form")
         assert match is not None
         conjuncts = [part.strip() for part in match.group("condition").split("&&")]
-        for required in (
+        gate = (
             "github.event_name == 'workflow_dispatch'",
             "github.repository == 'blakeashleyjr/thegn'",
+            "github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main'",
+            "github.ref == 'refs/heads/main'",
+            "github.workflow_sha == github.sha",
+            "vars.CI_RUNNER_ISOLATION_READY == 'true'",
+            "vars.CI_RUNNER_APPROVED_ACTOR != ''",
+            "github.actor == vars.CI_RUNNER_APPROVED_ACTOR",
+            "github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR",
             "vars.CI_RUNS_ON",
-        ):
-            with self.subTest(conjunct=required):
-                self.assertIn(required, conjuncts)
+        )
+        self.assertEqual(gate, tuple(conjuncts), "runner selection gate must be exact and ordered")
+        environment_expression = "${{ " + " && ".join(gate[:-1])
+        environment_expression += " && 'self-hosted-ci' || 'github-hosted-ci' }}"
         fallback = json.loads(match.group("fallback"))
 
-        def values_for(event: str, repository: str, configured_runners: str) -> dict[str, bool | str]:
-            return {
-                "github.event_name == 'workflow_dispatch'": event == "workflow_dispatch",
-                "github.repository == 'blakeashleyjr/thegn'": repository == "blakeashleyjr/thegn",
-                "vars.CI_RUNS_ON": configured_runners,
+        def select(context: dict[str, str]) -> list[str]:
+            values: dict[str, bool | str] = {
+                "github.event_name == 'workflow_dispatch'": (
+                    context["event"] == "workflow_dispatch"
+                ),
+                "github.repository == 'blakeashleyjr/thegn'": (
+                    context["repository"] == "blakeashleyjr/thegn"
+                ),
+                "github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main'": (
+                    context["workflow_ref"] == "main_workflow"
+                ),
+                "github.ref == 'refs/heads/main'": context["ref"] == "main",
+                "github.workflow_sha == github.sha": context["sha_match"] == "yes",
+                "vars.CI_RUNNER_ISOLATION_READY == 'true'": context["ready"] == "true",
+                "vars.CI_RUNNER_APPROVED_ACTOR != ''": bool(context["approved_actor"]),
+                "github.actor == vars.CI_RUNNER_APPROVED_ACTOR": (
+                    context["actor"] == context["approved_actor"]
+                ),
+                "github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR": (
+                    context["triggering_actor"] == context["approved_actor"]
+                ),
+                "vars.CI_RUNS_ON": context["runners"],
             }
-
-        values = values_for("workflow_dispatch", "blakeashleyjr/thegn", "configured")
-        self.assertEqual(set(values), set(conjuncts), "condition operands must match the modeled operands")
-
-        def select(event: str, repository: str, configured_runners: str) -> list[str]:
-            values = values_for(event, repository, configured_runners)
             operands = [values[conjunct] for conjunct in conjuncts]
-            selected = operands[0]
+            selected: bool | str = operands[0]
             for operand in operands[1:]:
                 if not selected:
                     break
                 selected = operand
             return json.loads(selected) if selected else fallback
 
+        common = {
+            "event": "workflow_dispatch",
+            "repository": "blakeashleyjr/thegn",
+            "workflow_ref": "main_workflow",
+            "ref": "main",
+            "sha_match": "yes",
+            "ready": "true",
+            "approved_actor": "release-owner",
+            "actor": "release-owner",
+            "triggering_actor": "release-owner",
+            "runners": '["self-hosted","ageless"]',
+        }
         cases = (
-            ("push", "blakeashleyjr/thegn", '["self-hosted","ageless"]', ["ubuntu-latest"]),
-            ("pull_request", "blakeashleyjr/thegn", '["self-hosted","ageless"]', ["ubuntu-latest"]),
-            ("pull_request_target", "blakeashleyjr/thegn", '["self-hosted","ageless"]', ["ubuntu-latest"]),
-            ("schedule", "blakeashleyjr/thegn", '["self-hosted","ageless"]', ["ubuntu-latest"]),
-            ("workflow_dispatch", "someone/thegn", '["self-hosted","ageless"]', ["ubuntu-latest"]),
-            ("workflow_dispatch", "blakeashleyjr/thegn", "", ["ubuntu-latest"]),
+            ("approved main dispatch", {}, ["self-hosted", "ageless"]),
+            ("pull request", {"event": "pull_request"}, ["ubuntu-latest"]),
+            ("pull request target", {"event": "pull_request_target"}, ["ubuntu-latest"]),
+            ("push", {"event": "push"}, ["ubuntu-latest"]),
+            ("schedule", {"event": "schedule"}, ["ubuntu-latest"]),
+            ("reusable workflow", {"event": "workflow_call"}, ["ubuntu-latest"]),
+            ("fork repository", {"repository": "contributor/thegn"}, ["ubuntu-latest"]),
             (
-                "workflow_dispatch",
-                "blakeashleyjr/thegn",
-                '["self-hosted","ageless"]',
-                ["self-hosted", "ageless"],
+                "selected feature ref",
+                {"ref": "refs/heads/feature", "workflow_ref": "feature_workflow"},
+                ["ubuntu-latest"],
             ),
+            ("mismatched SHA", {"sha_match": "no"}, ["ubuntu-latest"]),
+            ("readiness unset", {"ready": "false"}, ["ubuntu-latest"]),
+            ("unapproved actor", {"actor": "contributor"}, ["ubuntu-latest"]),
+            ("rerun by another actor", {"triggering_actor": "contributor"}, ["ubuntu-latest"]),
+            (
+                "approved actor unset",
+                {"approved_actor": "", "actor": "", "triggering_actor": ""},
+                ["ubuntu-latest"],
+            ),
+            ("self-hosted runners unset", {"runners": ""}, ["ubuntu-latest"]),
         )
-        for event, repository, configured_runners, expected in cases:
-            with self.subTest(event=event, repository=repository, runners=configured_runners):
-                self.assertEqual(expected, select(event, repository, configured_runners))
+        for name, overrides, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(expected, select({**common, **overrides}))
+
+        for name, job in read_workflow()["jobs"].items():
+            runner = job.get("runs-on", "")
+            if isinstance(runner, str) and "CI_RUNS_ON" in runner:
+                with self.subTest(job=name):
+                    self.assertEqual(environment_expression, job["environment"])
+
+    def test_ci_jobs_never_receive_the_optional_nix_token(self) -> None:
+        workflow_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("secrets.NIX_GITHUB_TOKEN", workflow_text)
+        self.assertNotIn("nix-token:", workflow_text)
 
     def test_pull_request_trigger_is_lean_and_unprivileged(self) -> None:
         workflow = read_workflow()
