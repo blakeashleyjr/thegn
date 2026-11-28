@@ -176,8 +176,10 @@ effective Compose config and refuses a service that binds thegn state, its
 runtime/control socket dir, credential dirs under `$HOME` (`.ssh`, `.aws`,
 `.gnupg`, `.config/gh`, `.kube`, `.docker`, `.netrc`, `.git-credentials`) or a
 container-engine socket. This includes binds of a parent directory,
-bind-backed named volumes, and file secrets/configs; there is no per-repo
-opt-out. The inspected service model and mount paths are what thegn launches;
+bind-backed named volumes, and file secrets/configs; it also refuses an
+effective service environment that restores a key blocked by the sandbox
+policy. There is no per-repo opt-out. The inspected service model and mount
+paths are what thegn launches;
 Compose files and interpolation inputs are inspected again on the next launch.
 If the config cannot be inspected, launch proceeds with a warning and is
 reported as host-process isolation. Remote placements are not checked.
