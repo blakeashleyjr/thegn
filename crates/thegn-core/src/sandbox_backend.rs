@@ -492,6 +492,7 @@ pub fn clear_probe_cache() {
             map.clear();
         }
     });
+    crate::sandbox_userns::clear_status_cache();
 }
 
 fn pass_memo_get(key: &(String, Backend)) -> Option<RuntimeProbe> {
@@ -778,6 +779,10 @@ mod tests {
         );
         assert_eq!(
             bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::Available),
+            RuntimeProbe::Present
+        );
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::SetuidBwrap),
             RuntimeProbe::Present
         );
     }

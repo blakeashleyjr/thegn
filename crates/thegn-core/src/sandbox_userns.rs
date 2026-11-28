@@ -54,8 +54,15 @@ impl Default for ProfileState {
 
 /// Classify host facts and one attempted bwrap run. This has no filesystem or process effects.
 pub fn classify(facts: &HostFacts, run: Option<(bool, String)>) -> UsernsStatus {
-    if facts.setuid_bwrap {
-        return UsernsStatus::SetuidBwrap;
+    let Some((success, stderr)) = run else {
+        return UsernsStatus::Unknown("bwrap probe could not be started or timed out".into());
+    };
+    if success {
+        return if facts.setuid_bwrap {
+            UsernsStatus::SetuidBwrap
+        } else {
+            UsernsStatus::Available
+        };
     }
     if facts
         .max_user_namespaces
@@ -71,12 +78,6 @@ pub fn classify(facts: &HostFacts, run: Option<(bool, String)>) -> UsernsStatus 
         .is_some_and(|v| v.trim() == "0")
     {
         return UsernsStatus::DisabledSysctl("kernel.unprivileged_userns_clone");
-    }
-    let Some((success, stderr)) = run else {
-        return UsernsStatus::Unknown("bwrap probe could not be started or timed out".into());
-    };
-    if success {
-        return UsernsStatus::Available;
     }
     let lower = stderr.to_ascii_lowercase();
     if facts
@@ -144,6 +145,13 @@ pub fn status() -> UsernsStatus {
         at: Instant::now(),
     });
     result
+}
+
+/// Forget the process memo after an explicit caller-requested availability recheck.
+pub(crate) fn clear_status_cache() {
+    *cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Return the selected bwrap path only when the same live proof succeeds.
@@ -287,6 +295,18 @@ mod tests {
             classify(&HostFacts::default(), Some((false, "bad flag".into()))),
             UsernsStatus::Denied(_)
         ));
+    }
+
+    #[test]
+    fn successful_setuid_bwrap_probe_is_usable() {
+        let facts = HostFacts {
+            setuid_bwrap: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(&facts, Some((true, String::new()))),
+            UsernsStatus::SetuidBwrap
+        );
     }
 
     #[test]
