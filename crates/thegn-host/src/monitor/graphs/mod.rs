@@ -174,12 +174,27 @@ impl Resolved {
         let (surface_cols, surface_rows) = surface.dimensions();
         let cols = rect.cols.min(cells.width()).min(surface_cols.saturating_sub(rect.x));
         let rows = rect.rows.min(cells.height()).min(surface_rows.saturating_sub(rect.y));
+        // Attribute sets are built once per distinct style and reused across
+        // every cell and row: termwiz boxes colour state, so rebuilding or
+        // mutating one per style change allocated on every row and broke the
+        // steady-state allocation budget.
+        const KNOWN: usize = 12;
+        let build = |style: Style| {
+            let mut attrs = termwiz::cell::CellAttributes::default();
+            attrs
+                .set_foreground(style.fg)
+                .set_background(style.bg.unwrap_or(pad_bg))
+                .set_intensity(if style.bold {
+                    Intensity::Bold
+                } else {
+                    Intensity::Normal
+                })
+                .set_italic(false)
+                .set_underline(Underline::None);
+            attrs
+        };
+        let mut known: [Option<(Style, termwiz::cell::CellAttributes)>; KNOWN] = Default::default();
         let mut lines = surface.screen_cells();
-        // One attribute set for the whole paint: building a fresh one per row
-        // allocates termwiz's boxed colour state on every row, which broke the
-        // steady-state allocation budget. Changing a style mutates it in place.
-        let mut previous = None;
-        let mut attrs = termwiz::cell::CellAttributes::default();
         for row in 0..rows {
             let Some(dest_row) = lines.get_mut(rect.y + row) else {
                 break;
@@ -189,24 +204,21 @@ impl Resolved {
                     break;
                 };
                 let style = self.cell(*cell);
-                if previous != Some(style) {
-                    attrs
-                        .set_foreground(style.fg)
-                        .set_background(style.bg.unwrap_or(pad_bg))
-                        .set_intensity(if style.bold {
-                            Intensity::Bold
-                        } else {
-                            Intensity::Normal
-                        })
-                        .set_italic(false)
-                        .set_underline(Underline::None);
-                    previous = Some(style);
+                let index = known
+                    .iter()
+                    .position(|entry| entry.as_ref().is_none_or(|(known, _)| *known == style))
+                    .unwrap_or(KNOWN - 1);
+                if known[index].as_ref().is_none_or(|(known, _)| *known != style) {
+                    known[index] = Some((style, build(style)));
                 }
+                let Some((_, attrs)) = &known[index] else {
+                    continue;
+                };
                 let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
                 let mut encoded = [0; 4];
                 let text = ch.encode_utf8(&mut encoded);
                 let dest = &mut dest_row[rect.x + col];
-                if dest.attrs() != &attrs || dest.str() != text {
+                if dest.attrs() != attrs || dest.str() != text {
                     *dest = Cell::new(ch, attrs.clone());
                 }
             }

@@ -10,6 +10,9 @@
 # crates/thegn-host/src/platform_ratchet_tests.rs; regenerate with
 # `just ratchet-update` (THEGN_RATCHET_UPDATE=1).
 
+# agent.rs: one TEST-ONLY `#[cfg(unix)]` test (proxy wrapper permissions via
+# PermissionsExt); the production wrapper uses thegn_core::fsperm::make_owner_executable.
+agent.rs
 agent_configs.rs
 agent_run.rs
 # TEST-ONLY cfg, not per-OS production code (THE-418): three launch-safety
