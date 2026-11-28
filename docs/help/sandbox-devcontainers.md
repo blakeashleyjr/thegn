@@ -36,6 +36,10 @@ The selector only picks a file. It does not approve anything in that file.
 Review pending category requests and their ids with `thegn repo trust .`, then
 approve one explicitly with `thegn repo trust . --approve <id>`.
 
+Dockerfile, build-context, Compose, and Compose-relative file paths must stay
+below the worktree. Absolute paths, `..` traversal, and symlinked path
+components are refused.
+
 ### Security boundary
 
 A repo JSON file is untrusted, just like any other cloned executable content.
