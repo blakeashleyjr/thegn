@@ -11,10 +11,10 @@
 //! 3. [`KeepReason::ProviderSandbox`] — a provider sandbox must be landed or
 //!    taken down explicitly.
 //! 4. [`KeepReason::DetachedHead`] — no branch to prove merged.
-//! 5. [`KeepReason::NotMerged`] — the branch is not an ancestor of the target
-//!    (or Git could not say; unknown is never "merged").
-//! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip (freshly
-//!    cut, never worked), so "merged" proves nothing.
+//! 5. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
+//!    enabled patch-equivalent or empty branch (or Git could not say).
+//! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
+//!    cherry-aware mode is disabled.
 //! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
 //! 8. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
 //! 9. [`KeepReason::LiveSession`] — held by a live session or a queue row.
@@ -31,6 +31,12 @@ pub struct PruneFacts {
     pub is_target_branch: bool,
     /// The branch is an ancestor of the target (unknown counts as `false`).
     pub ancestor_of_target: bool,
+    /// Every unique commit has an equivalent patch in the target.
+    pub patch_equivalent: bool,
+    /// The branch has no commits beyond the target.
+    pub empty: bool,
+    /// Allow patch-equivalent and empty branches in addition to ancestors.
+    pub cherry_enabled: bool,
     /// The branch tip is the very commit the target points at.
     pub tip_equals_target: bool,
     /// `git status --porcelain` is empty (unknown counts as `false`).
@@ -94,7 +100,7 @@ impl KeepReason {
 /// The verdict for one worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
-    /// Remove the worktree; `delete_branch` also deletes its (merged) branch.
+    /// Remove the worktree; `delete_branch` also deletes its eligible branch.
     Remove {
         delete_branch: bool,
     },
@@ -116,10 +122,10 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
     if f.branch.as_deref().is_none_or(str::is_empty) {
         return PruneDecision::Keep(DetachedHead);
     }
-    if !f.ancestor_of_target {
+    if !f.ancestor_of_target && !(f.cherry_enabled && (f.patch_equivalent || f.empty)) {
         return PruneDecision::Keep(NotMerged);
     }
-    if f.tip_equals_target {
+    if f.tip_equals_target && !(f.cherry_enabled && f.empty) {
         return PruneDecision::Keep(NoWork);
     }
     if !f.tree_clean {
@@ -179,6 +185,9 @@ mod tests {
             is_primary: false,
             is_target_branch: false,
             ancestor_of_target: true,
+            patch_equivalent: false,
+            empty: false,
+            cherry_enabled: false,
             tip_equals_target: false,
             tree_clean: true,
             live_cwd_pids: vec![],

@@ -173,6 +173,21 @@ ways out; see the environments help page), then
 `git worktree remove`, then cleans every DB row (including tab groups, so a
 removed worktree is never resurrected at the next launch).
 
+### `wt prune`
+
+```sh
+thegn wt prune --merged [--cherry] [--target BRANCH] [--apply] [--json]
+```
+
+The command classifies each candidate branch as `ancestor`,
+`patch-equivalent`, `empty`, `unique`, or `unknown`. By default, `--apply`
+removes clean, idle ancestor worktrees and their branches. `--cherry` also
+allows patch-equivalent branches and branches whose tip equals the target.
+Patch classification is limited to 256 branch-only commits; a branch without
+a merge base or above the limit is `unknown`. Without `--apply`, the command
+only reports what it would remove. Each removal rechecks the classification,
+branch tip, and safety guards.
+
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides
 the shared `--base`. The complete file is validated before the first checkout.

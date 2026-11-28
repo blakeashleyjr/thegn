@@ -277,3 +277,34 @@ directory is missing and report that worktree in `skipped` with reason
   directory no longer exists
 - **THEN** the worktree is skipped with reason `missing`, remaining worktrees
   are processed, and the command does not fail for the missing directory
+
+### Requirement: Worktree pruning classifies cherry-aware branch state
+
+`thegn wt prune --merged` SHALL classify each existing candidate branch as
+`ancestor`, `patch-equivalent`, `empty`, `unique`, or `unknown`, and report the
+class in human and JSON inventory output. `--cherry` SHALL allow removal of
+patch-equivalent and empty branches in addition to ancestors. Without
+`--cherry`, only ancestors are eligible. Patch classification SHALL be bounded
+to 256 branch-only commits; branches without a merge base or above that limit
+SHALL be `unknown`. Before removal, the command SHALL recheck the classification
+and existing safety guards, including clean state, live processes, provider
+sandbox binding, and branch-tip stability.
+
+#### Scenario: Cherry-picked branch is classified and optionally removed
+
+- **WHEN** every commit unique to a branch has a patch-equivalent commit in
+  the target
+- **THEN** the worktree is classified `patch-equivalent` and is eligible for
+  removal only when `--cherry` is set
+
+#### Scenario: Squash merge is not reported as merged
+
+- **WHEN** a multi-commit branch is squash-merged into the target
+- **THEN** the branch is classified `unique` or `unknown`, never
+  `patch-equivalent` based only on the combined squash commit
+
+#### Scenario: Empty and unbounded branches are reported honestly
+
+- **WHEN** a branch tip equals the target, has no merge base, or exceeds the
+  bounded unique-commit limit
+- **THEN** it is classified `empty`, `unknown`, or `unknown`, respectively
