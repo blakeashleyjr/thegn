@@ -971,10 +971,7 @@ pub fn materialize_dotfiles(
     Ok(published)
 }
 
-fn write_dotfiles_signature(
-    path: &std::path::Path,
-    signature: &str,
-) -> Result<(), DotfilesError> {
+fn write_dotfiles_signature(path: &std::path::Path, signature: &str) -> Result<(), DotfilesError> {
     std::fs::write(path, signature).map_err(|error| DotfilesError::SignatureWrite {
         path: path.to_path_buf(),
         error,
