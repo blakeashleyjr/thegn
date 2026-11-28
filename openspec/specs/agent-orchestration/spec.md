@@ -476,6 +476,21 @@ to `done` or `abandoned`, and `unknown` to `failed` or `abandoned`. With
 `message`, where `error` is `illegal_transition`, `stale`, `missing_evidence`
 or `missing_row`.
 
+Run-fenced status CAS and transport-retry park, publish, and settle writes MUST
+apply the same source-to-destination transition table before writing. A refused
+edge returns the typed `DispatchTransitionConflict::Illegal` and MUST leave the
+status, run identity, retry ledger, and notes unchanged. A permitted run-fenced
+write still compares the expected status and the observed session/run generation
+atomically; retry publication advances the generation only when its reservation
+is still current.
+
+| Operation | Legal status edge | Generation change | Required evidence |
+| --- | --- | --- | --- |
+| Run-fenced status CAS | Any edge allowed by the table above | No | Observed row, session and run generation |
+| Retry park | Active source → `waiting_human` | No | Expected status; exact run when run-fenced |
+| Retry publish | Active source → `running` | Yes, on successful CAS | Current retry reservation and new session/artifact |
+| Retry settle | Active source → `waiting_human` | No | Expected status and exact run |
+
 #### Scenario: Running cannot move directly to merged
 
 - **WHEN** `dispatch set-status` requests `running` → `merged`

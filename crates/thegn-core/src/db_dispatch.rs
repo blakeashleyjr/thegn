@@ -1212,6 +1212,13 @@ impl Db {
         status: AgentDispatchStatus,
         note: Option<&str>,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, status) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: status,
+            }));
+        }
         self.cas_dispatch_status(run.id, Some(run), expected, status, note)
     }
 
@@ -1287,6 +1294,13 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4",
@@ -1309,6 +1323,13 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
@@ -1334,6 +1355,13 @@ impl Db {
         session_id: &str,
         artifact_path: &str,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::Running) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id,
+                from: expected,
+                to: AgentDispatchStatus::Running,
+            }));
+        }
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, session_id=?2, artifact_path=?3, \
              exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
@@ -1386,6 +1414,13 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2, retry_attempt=0, retry_counted_gen=?6, retry_last_class=NULL \
@@ -5506,6 +5541,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn run_fenced_and_retry_writers_refuse_terminal_resurrection() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-242-FENCED", "/wt/fenced");
+        db.update_dispatch_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+
+        let results = [
+            db.compare_and_set_dispatch_status_run(
+                &run,
+                AgentDispatchStatus::Done,
+                AgentDispatchStatus::Running,
+                None,
+            ),
+            db.compare_and_set_dispatch_retry_park(
+                id,
+                AgentDispatchStatus::Done,
+                "late retry park",
+            ),
+            db.compare_and_set_dispatch_retry_park_run(
+                &run,
+                AgentDispatchStatus::Done,
+                "late retry park",
+            ),
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::Done,
+                "new-session",
+                "artifact.md",
+            ),
+            db.compare_and_set_dispatch_retry_settle_run(
+                &run,
+                AgentDispatchStatus::Done,
+                "late retry settle",
+            ),
+        ];
+
+        for result in results {
+            let error = result.expect_err("terminal rows cannot be reopened by retry writers");
+            assert!(matches!(
+                error.downcast_ref::<DispatchTransitionConflict>(),
+                Some(DispatchTransitionConflict::Illegal {
+                    id: conflict_id,
+                    from: AgentDispatchStatus::Done,
+                    ..
+                }) if *conflict_id == id
+            ));
+        }
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Done);
+        assert_eq!(row.session_id, None);
+        assert!(db.dispatch_notes(id, None, 0).unwrap().is_empty());
     }
 
     #[test]
