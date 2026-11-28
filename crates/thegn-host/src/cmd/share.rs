@@ -137,8 +137,8 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
             if let Err(error) = db.upsert_share(&wt, port, generation, &kind, Some(&url), "up") {
                 let teardown = running.stop_verified();
                 let error = error.context("share: could not record the started provider");
-                return match teardown.outcome {
-                    thegn_svc::share::StopOutcome::Failed(teardown_error) => {
+                return match process_teardown_failure(&teardown) {
+                    Some(teardown_error) => {
                         let record_error = mark_unverified_process_teardown(
                             &db, &wt, port, generation, &kind,
                         )
@@ -155,10 +155,9 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                         }
                         Err(anyhow::anyhow!(message))
                     }
-                    thegn_svc::share::StopOutcome::Terminated
-                    | thegn_svc::share::StopOutcome::AlreadyExited => Err(
-                        abandon_pending_with_error(&db, &wt, port, generation, error),
-                    ),
+                    None => Err(abandon_pending_with_error(
+                        &db, &wt, port, generation, error,
+                    )),
                 };
             }
             let endpoint = display_endpoint(&running.public_url, &kind);
@@ -391,6 +390,23 @@ fn mark_unverified_process_teardown(
     store
         .upsert_share(wt, port, generation, kind, None, "failed")
         .context("share: could not record the unverified process teardown")
+}
+
+fn process_teardown_failure(teardown: &thegn_svc::share::ShareTeardown) -> Option<String> {
+    match &teardown.outcome {
+        thegn_svc::share::StopOutcome::Failed(error) => Some(error.clone()),
+        thegn_svc::share::StopOutcome::Terminated
+        | thegn_svc::share::StopOutcome::AlreadyExited
+            if teardown.leaked_readers > 0 =>
+        {
+            Some(format!(
+                "{} provider output reader(s) did not stop",
+                teardown.leaked_readers
+            ))
+        }
+        thegn_svc::share::StopOutcome::Terminated
+        | thegn_svc::share::StopOutcome::AlreadyExited => None,
+    }
 }
 
 fn display_endpoint(endpoint: &thegn_svc::share::PublicEndpoint, provider: &str) -> String {
@@ -797,6 +813,22 @@ mod tests {
         assert_eq!(rows[0].provider, "bore");
         assert_eq!(rows[0].state, "failed");
         assert_eq!(rows[0].public_url, None);
+    }
+
+    #[test]
+    fn process_teardown_with_leaked_readers_is_unverified() {
+        let teardown = thegn_svc::share::ShareTeardown {
+            outcome: thegn_svc::share::StopOutcome::Terminated,
+            leaked_readers: 1,
+            truncated_lines: 0,
+            dropped_lines: 0,
+            budget_dropped_bytes: 0,
+        };
+
+        assert_eq!(
+            process_teardown_failure(&teardown).as_deref(),
+            Some("1 provider output reader(s) did not stop")
+        );
     }
 
     #[test]
