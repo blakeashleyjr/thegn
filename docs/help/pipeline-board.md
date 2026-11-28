@@ -195,7 +195,12 @@ Further `thegn dispatch note` requests are refused with a pointer to
 controls and invisible format characters become U+FFFD (`�`) instead of being
 removed; reports keep line breaks, while notes replace line breaks with spaces.
 
-A pipeline row uses its own handoff file,
+A pipeline row receives its own handoff path when its row is inserted, including
+through daemon/API creation paths that do not go through `dispatch claim`. The
+path is committed with the reservation and stays fixed for that row. The worker
+publishes the session against that identity; until a real handoff, report and
+gate evidence exist, the done gate refuses completion. A pipeline row uses its
+own handoff file,
 `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`. Provider identity is
 part of the directory so two trackers with the same issue key cannot share a
 handoff. Prefixed and unprefixed issue aliases still resolve to one admitted

@@ -4556,6 +4556,10 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(db.dispatch_kind(stage).unwrap().as_deref(), Some("stage"));
+        assert_eq!(
+            db.get_dispatch(stage).unwrap().unwrap().artifact_path.as_deref(),
+            Some(crate::pipeline_run::artifact_path("linear:KIND-S", "code", stage).as_str())
+        );
         assert_eq!(db.dispatch_kind(plain).unwrap().as_deref(), Some("plain"));
         assert_eq!(db.dispatch_kind(i64::MAX).unwrap(), None);
     }
