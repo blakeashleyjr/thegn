@@ -161,11 +161,16 @@ mod tests {
     }
 
     #[test]
-    fn every_requeue_path_clears_the_columns() {
+    fn requeue_paths_clear_provenance_only_after_valid_transition() {
         let db = seeded(Some(SRC));
         seed_landed_columns(&db, "landed");
-        assert!(db.retry_merge_entry(WT).unwrap());
-        assert_eq!(columns(&db), (None, None));
+        assert_eq!(
+            db.retry_held_merge_entry(WT).unwrap(),
+            crate::store::MergeRetryOutcome::NotRetryable {
+                status: "landed".into()
+            }
+        );
+        assert_eq!(columns(&db), (Some(SRC.into()), Some(BASE.into())));
 
         let db = seeded(Some(SRC));
         seed_landed_columns(&db, "landed");
@@ -180,7 +185,10 @@ mod tests {
 
         let db = seeded(Some(SRC));
         seed_landed_columns(&db, "deferred");
-        db.retry_held_merge_entry(WT).unwrap();
+        assert_eq!(
+            db.retry_held_merge_entry(WT).unwrap(),
+            crate::store::MergeRetryOutcome::Rearmed
+        );
         assert_eq!(columns(&db), (None, None));
 
         let db = seeded(Some(SRC));

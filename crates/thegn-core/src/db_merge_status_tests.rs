@@ -215,7 +215,10 @@ fn conflict_retry_then_gate_error_has_only_current_error_detail() {
         },
     )
     .unwrap();
-    assert!(db.retry_merge_entry(WORKTREE).unwrap());
+    assert_eq!(
+        db.retry_held_merge_entry(WORKTREE).unwrap(),
+        crate::store::MergeRetryOutcome::Rearmed
+    );
     let retry = row(&db);
     assert_eq!(retry.status, "queued");
     assert_eq!(retry.agent_attempts, 0);

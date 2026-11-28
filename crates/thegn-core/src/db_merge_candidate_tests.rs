@@ -375,7 +375,10 @@ fn outcome_retry_and_claim_preserve_the_pair() {
         crate::store::MergeOutcomeWrite::Written
     );
     assert_eq!(db.list_merge_queue().unwrap()[0].status, "deferred");
-    assert!(db.retry_merge_entry(WORKTREE).unwrap());
+    assert_eq!(
+        db.retry_held_merge_entry(WORKTREE).unwrap(),
+        crate::store::MergeRetryOutcome::Rearmed
+    );
     assert_eq!(
         db.merge_candidate(WORKTREE).unwrap(),
         Some(candidate(OID_A))
