@@ -1221,9 +1221,12 @@ thegn SHALL support NixOS on machine0: an env MAY set
 `template = "nixos-25-11-loaded"` (or any machine0 NixOS image) and a
 `provision_flake` ref. After the VM is RUNNING and reachable, thegn SHALL apply
 the flake with `nixos-rebuild switch --flake <ref>` over ssh (there is no
-provider tool for provisioning). A local `path#attr` ref SHALL be uploaded to the
-VM first and rebuilt from the uploaded directory; a flake URL SHALL be applied
-verbatim. A failed apply SHALL fail create loudly and leave the VM for debugging.
+provider tool for provisioning). A local flake SHALL use an absolute path, be
+resolved to its canonical root, and be uploaded to the VM before rebuilding.
+Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
+with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
+unrecognized ref forms SHALL be rejected before deployment. A failed apply
+SHALL fail create loudly and leave the VM for debugging.
 
 #### Scenario: A NixOS env applies its flake on create
 
@@ -1237,6 +1240,12 @@ verbatim. A failed apply SHALL fail create loudly and leave the VM for debugging
 
 - **WHEN** `provision_flake` is empty
 - **THEN** create performs no `nixos-rebuild` step and returns the running VM
+
+#### Scenario: Mutable or ambiguous flake refs are refused
+
+- **WHEN** a machine0 `provision_flake` uses a relative local path, an unpinned
+  remote branch or tag, or an unsupported remote URL
+- **THEN** provisioning fails before upload or `nixos-rebuild`
 
 ### Requirement: machine0 supports snapshots and scale-to-zero
 

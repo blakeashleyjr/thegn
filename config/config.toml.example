@@ -4254,11 +4254,12 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # nvme = false                          # require NVMe-backed local disk
 # #                                       #   e.g. size="auto", min_vcpu=4, min_ram_gb=8,
 # #                                       #   nvme=true ⇒ picks the cheapest xl-nvme-class box.
-# # provision_flake = "./flake.nix#host"  # NixOS ONLY: applied post-create via
+# # provision_flake = "/absolute/path/to/flake.nix#host"  # NixOS ONLY: applied post-create via
 # #                                       #   `nixos-rebuild switch --flake <ref>` over
 # #                                       #   ssh. A local path#attr is uploaded to the
-# #                                       #   VM first; a flake URL (github:owner/repo#host)
-# #                                       #   is used verbatim. Empty ⇒ no NixOS apply.
+# #                                       #   VM first; remote refs must pin a 40- or
+# #                                       #   64-digit revision, e.g. github:owner/repo/<rev>#host.
+# #                                       #   Empty ⇒ no NixOS apply.
 # # transport = "mosh"                    # interactive-pane transport: mosh (default —
 # #                                       #   roaming/latency-resilient; auto-falls-back to
 # #                                       #   ssh when the VM lacks mosh-server or its network
@@ -4266,7 +4267,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # auto_provision = false                # create the VM on first open if missing
 # # auto_checkpoint = false               # snapshot (machine0 images) on worktree close
 # # max_instances = 5                     # hard cap on concurrently-managed VMs
-# # max_lifetime_secs = 0                 # NOT enforced for machine0 (no lifetime reaper; `config validate` warns)
+# # max_lifetime_secs = 0                 # NOT enforced for machine0 (no lifetime reaper;
+# #                                       #   `config validate` warns)
 # # Wired axes: FILE-SYNC (`data = "sync"` over ssh), SNAPSHOT (`thegn env snapshot`
 # # → machine0 images; restore recreates from the image), SCALE-TO-ZERO (idle
 # # suspend). NOT available: native WSS exec / egress translation (the pane is ssh).

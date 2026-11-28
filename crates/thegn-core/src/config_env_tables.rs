@@ -196,8 +196,9 @@ pub struct EnvProviderConfig {
     pub template: String,
     /// machine0 + NixOS only: a Nix flake ref applied to the VM after create via
     /// `nixos-rebuild switch --flake <ref>` (over ssh — there is no provider
-    /// tool for it). A local `path#attr` is uploaded to the VM first; a flake URL
-    /// (`github:owner/repo#host`) is applied verbatim. Empty ⇒ no NixOS apply.
+    /// tool for it). Local flakes use an absolute path and are uploaded to the VM
+    /// first. Remote refs must use `github:`, `gitlab:`, or `sourcehut:` with a
+    /// 40- or 64-digit hexadecimal revision. Empty ⇒ no NixOS apply.
     pub provision_flake: String,
     /// Working directory inside the sandbox that a `data = "sync"` projection
     /// pushes the local worktree into (and pulls back from). Empty ⇒ `/workspace`.
@@ -1262,7 +1263,7 @@ mod tests {
         assert_eq!(tpl.last().map(String::as_str), Some("--"));
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
         let e = EnvProviderConfig {
-            provision_flake: "github:me/nix#host".into(),
+            provision_flake: format!("github:me/nix/{}#host", "0".repeat(40)),
             ..Default::default()
         };
         assert!(!e.is_default());
