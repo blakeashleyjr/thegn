@@ -1620,7 +1620,9 @@ mod tests {
             "scrollback sentinel",
         )
         .unwrap();
-        let repo = fx.root.join("repo");
+        // A registered repo can live beneath the dev instance's masked
+        // THEGN_DIR; the allowlisted read-only bind must come after the mask.
+        let repo = dev_home.join("worktrees/repo");
         std::fs::create_dir_all(&repo).unwrap();
 
         let spec = run(&fx, true, vec![repo.clone()], vec![]).unwrap();
@@ -1632,6 +1634,12 @@ mod tests {
             .join("state/thegn/lead-harness/claude")
             .display()
             .to_string();
+        let pos = |needle: &[&str]| {
+            spec.argv
+                .windows(needle.len())
+                .position(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+                .unwrap_or_else(|| panic!("{needle:?} not in {:?}", spec.argv))
+        };
         assert!(has(&spec.argv, &["--tmpfs", &dev_state_s]));
         let dev_home_s = dev_home.display().to_string();
         assert!(has(&spec.argv, &["--tmpfs", &dev_home_s]));
@@ -1646,7 +1654,19 @@ mod tests {
                 "masked state file was re-exposed: {secret}"
             );
         }
-        assert!(has(&spec.argv, &["--ro-bind", &repo_s, &repo_s]));
+        let dev_home_mask = pos(&["--tmpfs", &dev_home_s]);
+        let repo_rebind = pos(&["--ro-bind", &repo_s, &repo_s]);
+        assert!(
+            dev_home_mask < repo_rebind,
+            "approved repo is rebound after its home mask"
+        );
+        assert!(
+            !spec
+                .argv
+                .windows(2)
+                .any(|w| w[0] == "--bind" && w[1] == repo_s),
+            "an approved repo remains read-only"
+        );
         assert!(has(&spec.argv, &["--bind", &notes_s, &notes_s]));
         assert!(has(
             &spec.argv,
