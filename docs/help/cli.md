@@ -506,6 +506,8 @@ details are not used to ingest job logs, so their logs are not cached and CI
 autofix does not start from them. `thegn ci trigger -i KEY=VALUE` inputs are
 validated before any provider request; malformed or duplicate keys, control
 characters, and oversized keys or values are refused.
+GitLab pipeline creation is currently unavailable because the trigger contract
+does not carry the required explicit ref and structured inputs.
 
 On Unix, Ctrl-C or SIGTERM during `thegn ci rerun`, `ci trigger` or `ci cancel`
 stops the provider command and exits non-zero; the action may or may not have

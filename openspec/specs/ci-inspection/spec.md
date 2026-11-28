@@ -25,6 +25,13 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
   the capability
 - **THEN** the mutation is refused rather than attempted
 
+#### Scenario: GitLab pipeline creation lacks an explicit ref contract
+
+- **WHEN** a GitLab trigger is requested
+- **THEN** the provider refuses it before any request until the API accepts an
+  explicit validated ref and correctly structured inputs
+- **AND** GitLab does not advertise trigger support to callers
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.

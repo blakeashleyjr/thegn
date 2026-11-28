@@ -395,8 +395,8 @@ fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
 
 // --- dispatchable workflows (trigger, Phase B) ----------------------------
 
-/// A dispatchable workflow definition (GitHub `workflow_dispatch`, GitLab
-/// pipeline schedule/trigger). Drives the trigger prompt.
+/// A dispatchable workflow definition. Drives the trigger prompt when a
+/// provider can establish that the workflow supports manual dispatch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiWorkflow {
     pub id: String,

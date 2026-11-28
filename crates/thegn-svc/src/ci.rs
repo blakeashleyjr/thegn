@@ -2312,27 +2312,13 @@ impl CiProvider for GitlabCi {
 
     fn trigger(
         &self,
-        loc: &GitLoc,
-        workflow: &str,
-        inputs: &[(String, String)],
+        _loc: &GitLoc,
+        _workflow: &str,
+        _inputs: &[(String, String)],
     ) -> Result<(), CiError> {
-        validate_workflow_selector(workflow)?;
-        validate_trigger_inputs(inputs)?;
-        let remote = self.remote(loc)?;
-        let proj = Self::project_seg(&remote);
-        let mut args = vec!["api".to_string(), "-X".into(), "POST".into()];
-        args.push(format!("projects/{proj}/pipeline"));
-        for (k, v) in inputs {
-            args.push("-f".into());
-            args.push(format!("{k}={v}"));
-        }
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_cli(
-            self.command(loc, &remote, &argv)?,
-            &self.cancel,
-            self.deadline,
-        )
-        .map(|_| ())
+        Err(CiError::Unsupported(
+            "GitLab pipeline creation requires an explicit ref and structured inputs".into(),
+        ))
     }
 
     fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError> {
@@ -2375,7 +2361,7 @@ impl CiProvider for GitlabCi {
         CiCaps {
             logs: true,
             steps: false,
-            trigger: true,
+            trigger: false,
             rerun: true,
             rerun_all: false,
             rerun_failed: false,
@@ -5852,6 +5838,14 @@ esac
             .rerun_failed_or_canceled
         );
         assert!(GitlabCi::default().caps().rerun_failed_or_canceled);
+        assert!(!GitlabCi::default().caps().trigger);
+    }
+
+    #[test]
+    fn gitlab_trigger_is_unsupported_before_provider_lookup() {
+        let loc = GitLoc::for_worktree(std::path::Path::new("/does/not/exist"));
+        let result = GitlabCi::default().trigger(&loc, "ignored-workflow", &[]);
+        assert!(matches!(result, Err(CiError::Unsupported(_))));
     }
 
     #[test]
