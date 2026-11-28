@@ -569,6 +569,48 @@ pub enum EventStatus {
     Cancelled,
 }
 
+/// The shared presentation and participation policy for an event status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventStatusPolicy {
+    /// Whether the event contributes to a month marker.
+    pub marker: bool,
+    /// Whether it remains visible in the agenda.
+    pub agenda: bool,
+    /// A short terminal-safe label for statuses that need explanation.
+    pub agenda_label: Option<&'static str>,
+    /// Whether the event may produce reminders or be selected as next event.
+    pub reminders_and_next_event: bool,
+    /// Whether the event counts as occupied/busy time.
+    pub occupies_time: bool,
+}
+
+/// Return the one calendar status policy used by views and event consumers.
+pub const fn event_status_policy(status: EventStatus) -> EventStatusPolicy {
+    match status {
+        EventStatus::Confirmed => EventStatusPolicy {
+            marker: true,
+            agenda: true,
+            agenda_label: None,
+            reminders_and_next_event: true,
+            occupies_time: true,
+        },
+        EventStatus::Tentative => EventStatusPolicy {
+            marker: true,
+            agenda: true,
+            agenda_label: Some("tentative"),
+            reminders_and_next_event: true,
+            occupies_time: true,
+        },
+        EventStatus::Cancelled => EventStatusPolicy {
+            marker: false,
+            agenda: true,
+            agenda_label: Some("cancelled"),
+            reminders_and_next_event: false,
+            occupies_time: false,
+        },
+    }
+}
+
 /// Free/busy transparency.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
@@ -746,6 +788,7 @@ impl CalEvent {
     /// than bleeding a marker onto a day it does not occupy. A zero-length
     /// event is a point on its start date. An end before the start is
     /// [`ExpansionError::InvalidSpan`], never a fabricated one-day event.
+    /// Cancelled events have no occupied dates.
     pub fn occupied_dates_in(
         &self,
         from: NaiveDate,
@@ -754,6 +797,12 @@ impl CalEvent {
     ) -> Result<OccupiedDates, ExpansionError> {
         if from > to {
             return Err(ExpansionError::InvalidWindow);
+        }
+        if !event_status_policy(self.status).occupies_time {
+            return Ok(OccupiedDates {
+                next: None,
+                last: from,
+            });
         }
         let (first, last) = span_dates(&self.start, &self.end, home)?;
         Ok(OccupiedDates::new(first.max(from), last.min(to)))

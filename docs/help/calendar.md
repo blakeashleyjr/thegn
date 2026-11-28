@@ -254,12 +254,21 @@ A cancellation-only update with no new start time is applied too: with a
 When a calendar carries two versions of the same event, the higher `SEQUENCE`
 wins, so an older cancellation cannot remove a newer confirmed event.
 
+Event status is applied consistently across calendar views. Confirmed and
+tentative events count toward month dots, reminders, next-event, and busy time;
+tentative agenda rows are dimmed and labeled `tentative`. A full event marked
+cancelled remains visible in the agenda, dimmed and labeled `cancelled`, but
+does not count toward month dots, reminders, next-event, or busy time. A
+cancellation-only update is a tombstone: it removes the matching occurrence or
+series from the cache.
+
 When an upgrade changes how cached events are keyed, cached events stay visible
 and every calendar account downloads a full snapshot once.
 
 An event marked free (`TRANSP:TRANSPARENT` in iCalendar, `"busy": "free"` from
 a command plugin) is shown dimmed in the agenda. It is still listed and its
-reminders still fire; only its busy status differs.
+reminders still fire; only its busy status differs. Tentative status also
+counts as busy unless the event is independently marked free.
 
 Across local calendar files, subscribed links, and CalDAV, `TRANSPARENT` means
 free, while `OPAQUE` or an absent `TRANSP` means busy; an unrecognised value is

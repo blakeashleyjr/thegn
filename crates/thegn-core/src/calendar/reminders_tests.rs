@@ -283,6 +283,34 @@ fn next_event_skips_the_past_and_the_cancelled() {
 }
 
 #[test]
+fn tentative_events_keep_reminders_next_event_and_busy_time() {
+    let mut tentative = ev("tentative", 10, 0, &[10]);
+    tentative.status = EventStatus::Tentative;
+    let policy = event_status_policy(tentative.status);
+    assert!(policy.marker);
+    assert!(policy.agenda);
+    assert_eq!(policy.agenda_label, Some("tentative"));
+    assert!(policy.reminders_and_next_event);
+    assert!(policy.occupies_time);
+
+    let events = [tentative];
+    assert_eq!(
+        next_event(
+            &events,
+            UTC,
+            Utc.with_ymd_and_hms(2026, 8, 21, 9, 0, 0).unwrap()
+        )
+        .unwrap()
+        .uid,
+        "tentative"
+    );
+    assert_eq!(
+        due(&events, UTC, &[], at(2026, 8, 21, 9, 49), at(2026, 8, 21, 9, 51)).len(),
+        1
+    );
+}
+
+#[test]
 fn a_week_long_lead_fires_when_its_trigger_is_in_the_window() {
     let week = 7 * 24 * 60;
     let events = [ev("trip", 9, 30, &[week])];
