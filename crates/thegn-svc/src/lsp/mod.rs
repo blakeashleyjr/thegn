@@ -94,6 +94,8 @@ pub struct ExecutableIdentity {
     pub mode: Option<u32>,
     pub size: u64,
     pub mtime_unix_s: Option<i64>,
+    /// SHA-256 digest of the executable bytes observed during attestation.
+    pub sha256: String,
 }
 
 /// Number of reader threads detached because their transport did not settle
@@ -102,7 +104,12 @@ pub fn leaked_reader_count() -> usize {
     LEAKED_LSP_READERS.load(Ordering::SeqCst)
 }
 
-fn executable_identity(canonical: PathBuf, metadata: &std::fs::Metadata) -> ExecutableIdentity {
+fn executable_identity(
+    canonical: PathBuf,
+    metadata: &std::fs::Metadata,
+) -> Result<ExecutableIdentity, LspError> {
+    use sha2::Digest as _;
+
     let (uid, mode) = crate::plugin::platform::executable_identity_metadata(metadata);
     let mtime_unix_s =
         metadata
@@ -112,13 +119,29 @@ fn executable_identity(canonical: PathBuf, metadata: &std::fs::Metadata) -> Exec
                 Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
                 Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
             });
-    ExecutableIdentity {
+    let mut file = std::fs::File::open(&canonical)
+        .map_err(|_| LspError::Spawn("language server executable could not be attested".into()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| {
+                LspError::Spawn("language server executable could not be attested".into())
+            })?;
+        if read == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, &buffer[..read]);
+    }
+    Ok(ExecutableIdentity {
         canonical,
         uid,
         mode,
         size: metadata.len(),
         mtime_unix_s,
-    }
+        sha256: format!("{:x}", sha2::Digest::finalize(hasher)),
+    })
 }
 
 /// Resolve and attest a language-server executable before it is spawned.
@@ -137,7 +160,7 @@ pub fn server_executable_identity(path: &Path) -> Result<ExecutableIdentity, Lsp
     }
     crate::plugin::platform::executable_trust(&metadata)
         .map_err(|reason| LspError::Spawn(format!("{} {reason}", path.display())))?;
-    Ok(executable_identity(canonical, &metadata))
+    executable_identity(canonical, &metadata)
 }
 
 fn server_env<I>(vars: I) -> Vec<(OsString, OsString)>
@@ -216,7 +239,7 @@ pub fn resolve_server_executable(
         if metadata.is_file() && crate::plugin::platform::is_executable_file(&metadata) {
             crate::plugin::platform::executable_trust(&metadata)
                 .map_err(|reason| LspError::Spawn(format!("{cmd} {reason}")))?;
-            let identity = executable_identity(canonical, &metadata);
+            let identity = executable_identity(canonical, &metadata)?;
             tracing::debug!(
                 target: "thegn::lsp",
                 command = %candidate.display(),
@@ -237,8 +260,8 @@ pub fn resolve_server_executable(
     )))
 }
 
-/// Re-check, immediately before spawn, that `path` still resolves to the executable recorded at resolve time.
-/// A replaced, retargeted or re-moded binary is refused rather than started.
+/// Re-check, immediately before spawn, that `path` still resolves to the executable recorded at
+/// resolve time. A replaced, retargeted or re-moded binary is refused rather than started.
 pub fn reattest_server_executable(
     path: &Path,
     expected: &ExecutableIdentity,
@@ -3425,6 +3448,8 @@ mod tests {
 
     #[test]
     fn lifecycle_identity_records_canonical_path_and_mode() {
+        use sha2::Digest;
+
         let dir = thegn_core::testenv::symlinked_tempdir();
         let executable = dir.path().join("srv");
         let contents = "#!/bin/sh\nexit 0\n";
@@ -3437,6 +3462,10 @@ mod tests {
             assert_ne!(identity.canonical, executable);
         }
         assert_eq!(identity.size, contents.len() as u64);
+        assert_eq!(
+            identity.sha256,
+            format!("{:x}", sha2::Sha256::digest(contents.as_bytes()))
+        );
         if cfg!(unix) {
             assert_eq!(identity.mode, Some(0o750));
         }
@@ -3485,7 +3514,9 @@ mod tests {
         crate::plugin::platform::set_mode_for_test(&executable, 0o755).unwrap();
         let (path, identity) =
             resolve_server_executable(executable.to_str().unwrap(), None).unwrap();
-        std::fs::write(&executable, "#!/bin/sh\necho replaced; exit 0\n").unwrap();
+        // Keep the byte length constant so the digest catches replacement even when
+        // filesystem timestamp granularity leaves the metadata unchanged.
+        std::fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
 
         assert!(matches!(
             reattest_server_executable(&path, &identity),
