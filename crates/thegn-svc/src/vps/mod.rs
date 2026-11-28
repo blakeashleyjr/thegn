@@ -377,6 +377,9 @@ pub(crate) trait VpsShaper: Sync {
     /// The endpoint + body for a graceful power-off (pre-snapshot quiesce).
     fn shutdown_url(&self, base: &str, id: &str) -> String;
     fn shutdown_body(&self) -> serde_json::Value;
+    /// `Some(false)` means the provider explicitly reports stopped; malformed,
+    /// missing, and transitional states remain unknown.
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool>;
 
     #[allow(clippy::too_many_arguments)]
     fn create_body(
@@ -439,6 +442,9 @@ impl VpsShaper for HetznerShaper {
     }
     fn shutdown_body(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool> {
+        hetzner::parse_power_state(v)
     }
     fn create_body(
         &self,
@@ -513,6 +519,9 @@ impl VpsShaper for DigitalOceanShaper {
     }
     fn shutdown_body(&self) -> serde_json::Value {
         digitalocean::shutdown_body()
+    }
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool> {
+        digitalocean::parse_power_state(v)
     }
     fn create_body(
         &self,
@@ -1224,7 +1233,7 @@ impl VpsProvider {
                     remaining.min(crate::provider::CONTROL_TIMEOUT),
                 )
                 .await?;
-            let running = shaper.parse_get(&body).map(|s| s.running);
+            let running = shaper.parse_power_state(&body);
             if poll_stopped(running) {
                 return Ok(());
             }
@@ -2390,9 +2399,27 @@ mod tests {
     }
 
     #[test]
-    fn malformed_shutdown_poll_is_not_treated_as_stopped() {
-        let parsed_running = hetzner::parse_get(&serde_json::json!({}));
-        assert!(!poll_stopped(parsed_running.map(|server| server.running)));
+    fn shutdown_poll_requires_an_explicit_stopped_state() {
+        assert!(!poll_stopped(hetzner::parse_power_state(&serde_json::json!({}))));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "running"}})
+        )));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "stopping"}})
+        )));
+        assert!(poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "off"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "active"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "new"}})
+        )));
+        assert!(poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "off"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(&serde_json::json!({}))));
     }
 
     #[tokio::test]
