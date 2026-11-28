@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn never_polled_is_unknown_then_up_after_first_ok() {
-        let mut t = BuilderTrack::new("ssh", "ws-mac-1");
+        let mut t = BuilderTrack::new("ssh", "builder-1");
         assert_eq!(t.state(1_000), BuilderState::Unknown);
         t.record_ok(1_000, headroom(), jobs());
         assert_eq!(t.state(1_000), BuilderState::Up);
