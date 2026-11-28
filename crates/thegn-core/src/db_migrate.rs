@@ -2761,6 +2761,69 @@ pub(crate) fn migrate_v118(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v119: normalize legacy pipeline roster issue ids and resolve unprefixed
+/// aliases only when exactly one provider identity exists for that key.
+pub(crate) fn migrate_v119(conn: &Connection) -> Result<Vec<String>> {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut stmt = conn.prepare("SELECT id, issue_id FROM agent_dispatches ORDER BY id")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (_, issue_id) in &rows {
+        if let Some((Some(provider), key)) = normalized_issue_parts(issue_id) {
+            providers
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .insert(provider);
+        }
+    }
+
+    let mut collisions = BTreeSet::new();
+    let tx = conn.unchecked_transaction()?;
+    for (id, issue_id) in rows {
+        let Some((provider, key)) = normalized_issue_parts(&issue_id) else {
+            continue;
+        };
+        let canonical = match provider {
+            Some(provider) => format!("{provider}:{key}"),
+            None => match providers.get(&key.to_ascii_lowercase()) {
+                Some(candidates) if candidates.len() == 1 => {
+                    format!("{}:{key}", candidates.first().expect("one provider"))
+                }
+                Some(candidates) if candidates.len() > 1 => {
+                    collisions.insert(format!(
+                        "{} (providers: {})",
+                        key,
+                        candidates.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                    issue_id.clone()
+                }
+                _ => key,
+            },
+        };
+        if canonical != issue_id {
+            tx.execute(
+                "UPDATE agent_dispatches SET issue_id=?1 WHERE id=?2",
+                params![canonical, id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(collisions.into_iter().collect())
+}
+
+fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
+    let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
+    let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
+    Some((provider.map(str::to_string), key.to_string()))
+}
+
 pub(crate) fn verify_v118_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT sandbox_key, sampled_at_ms, sample, prev_sample, provider_state \
@@ -3251,6 +3314,47 @@ mod tests {
         assert_eq!(status, "running");
         assert_eq!(run_gen, 0);
         assert_eq!(exited, None, "no exit fact is manufactured");
+    }
+
+    #[test]
+    fn v119_resolves_only_unambiguous_legacy_issue_aliases() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL);
+             INSERT INTO agent_dispatches (id, issue_id) VALUES
+                 (1, ' LINEAR:THE-74 '),
+                 (2, 'THE-74'),
+                 (3, 'linear:THE-75'),
+                 (4, 'jira:THE-75'),
+                 (5, 'THE-75');",
+        )
+        .unwrap();
+
+        let collisions = super::migrate_v119(&conn).unwrap();
+        assert_eq!(
+            collisions,
+            vec!["THE-75 (providers: jira, linear)".to_string()]
+        );
+        let mut stmt = conn
+            .prepare("SELECT id, issue_id FROM agent_dispatches ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (1, "linear:THE-74".to_string()),
+                (2, "linear:THE-74".to_string()),
+                (3, "linear:THE-75".to_string()),
+                (4, "jira:THE-75".to_string()),
+                (5, "THE-75".to_string()),
+            ]
+        );
     }
 
     #[test]

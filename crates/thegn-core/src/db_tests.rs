@@ -3771,6 +3771,38 @@ fn dispatch_for_exit_prefers_the_session_id_over_the_worktree() {
     );
 }
 
+#[test]
+fn stage_exit_with_an_issue_alias_attributes_the_exact_roster_row() {
+    use crate::issue::{AgentDispatchStatus as S, ExitAttribution, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let architect = db
+        .put_agent_dispatch(NewDispatch {
+            stage: Some("architect"),
+            session_id: Some("sess-architect"),
+            ..NewDispatch::new("THE-74", "/wt/alias", "architect")
+        })
+        .unwrap();
+    let coder = db
+        .put_agent_dispatch(NewDispatch {
+            stage: Some("code"),
+            parent_id: Some(architect),
+            session_id: Some("sess-code"),
+            ..NewDispatch::new("linear:THE-74", "/wt/alias", "coder")
+        })
+        .unwrap();
+    db.update_dispatch_status(architect, S::Running).unwrap();
+    db.update_dispatch_status(coder, S::Running).unwrap();
+
+    let ExitAttribution::Exact(run) = db
+        .dispatch_for_exit("/wt/alias", Some("sess-code"))
+        .unwrap()
+    else {
+        panic!("stage exit must resolve to its exact row")
+    };
+    assert_eq!(run.id, coder);
+    assert_eq!(run.issue_id, "linear:THE-74");
+}
+
 /// The matched run of an exit attribution as `(row id, issue id)`; `None` for
 /// every non-matching outcome.
 fn exit_row(attribution: crate::issue::ExitAttribution) -> Option<(i64, String)> {
@@ -4717,6 +4749,79 @@ fn claim_refuses_a_second_row_for_work_already_open() {
     }
     // Refusing must not have written a row.
     assert_eq!(db.list_dispatches().unwrap().len(), 1);
+}
+
+#[test]
+fn prefixed_and_unprefixed_claims_share_the_admitted_row_and_artifact() {
+    let db = Db::open_memory().unwrap();
+    let mut first = crate::issue::NewDispatch::new("linear:THE-74", "/wt/a", "coder");
+    first.stage = Some("architect");
+    let id = db.claim_dispatch(first, 3, None).unwrap().unwrap();
+
+    let mut alias = crate::issue::NewDispatch::new("THE-74", "/wt/a", "coder");
+    alias.stage = Some("architect");
+    assert!(matches!(
+        db.claim_dispatch(alias, 3, None).unwrap(),
+        Err(crate::pipeline_claim::ClaimDecision::DuplicateOf { id: duplicate, .. })
+            if duplicate == id
+    ));
+
+    let rows = db.list_dispatch_roster().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].artifact_path.as_deref(),
+        Some(crate::pipeline_run::artifact_path("linear:THE-74", "architect", id).as_str())
+    );
+
+    let mut alias_stage = crate::issue::NewDispatch::new("THE-74", "/wt/a", "reviewer");
+    alias_stage.stage = Some("code");
+    alias_stage.parent_id = Some(id);
+    let review_id = db.claim_dispatch(alias_stage, 3, None).unwrap().unwrap();
+    let review = db.get_dispatch(review_id).unwrap().unwrap();
+    let review_artifact = review.artifact_path.unwrap();
+    assert_eq!(
+        review_artifact,
+        crate::pipeline_run::artifact_path("linear:THE-74", "code", review_id)
+    );
+}
+
+#[test]
+fn unprefixed_admission_uses_provider_identity_from_a_prior_terminal_row() {
+    use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let mut first = NewDispatch::new("linear:THE-74", "/wt/old", "coder");
+    first.stage = Some("code");
+    let first_id = db.claim_dispatch(first, 3, None).unwrap().unwrap();
+    db.update_dispatch_status(first_id, S::Done).unwrap();
+
+    let mut alias = NewDispatch::new("THE-74", "/wt/new", "reviewer");
+    alias.stage = Some("review");
+    let alias_id = db.claim_dispatch(alias, 3, None).unwrap().unwrap();
+    let alias_row = db.get_dispatch(alias_id).unwrap().unwrap();
+    assert_eq!(alias_row.issue_id, "linear:THE-74");
+    assert_eq!(
+        alias_row.artifact_path.as_deref(),
+        Some(crate::pipeline_run::artifact_path("linear:THE-74", "review", alias_id).as_str())
+    );
+}
+
+#[test]
+fn separate_providers_remain_distinct_roster_identities() {
+    let db = Db::open_memory().unwrap();
+    let mut linear = crate::issue::NewDispatch::new("linear:THE-74", "/wt/a", "coder");
+    linear.stage = Some("code");
+    let linear_id = db.claim_dispatch(linear, 3, None).unwrap().unwrap();
+
+    let mut jira = crate::issue::NewDispatch::new("jira:THE-74", "/wt/a", "coder");
+    jira.stage = Some("code");
+    let jira_id = db.claim_dispatch(jira, 3, None).unwrap().unwrap();
+    let rows = db.list_dispatch_roster().unwrap();
+
+    assert_eq!(rows.len(), 2);
+    assert_ne!(
+        db.get_dispatch(linear_id).unwrap().unwrap().artifact_path,
+        db.get_dispatch(jira_id).unwrap().unwrap().artifact_path
+    );
 }
 
 #[test]

@@ -196,7 +196,11 @@ controls and invisible format characters become U+FFFD (`�`) instead of being
 removed; reports keep line breaks, while notes replace line breaks with spaces.
 
 A pipeline row uses its own handoff file,
-`.thegn/pipeline/<issue>/<stage>/<row>.md`. `thegn dispatch verify`,
+`.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`. Provider identity is
+part of the directory so two trackers with the same issue key cannot share a
+handoff. Prefixed and unprefixed issue aliases still resolve to one admitted
+row. Existing rows keep their recorded handoff paths through migration.
+`thegn dispatch verify`,
 `set-status done` and the wake handoff refuse a different artifact or an
 empty committed handoff. `dispatch put` and `dispatch claim` refuse
 `--artifact` on a staged row; the path is always assigned for you.

@@ -16,39 +16,68 @@
 //! thegn-core substrate-free and its 95% line-coverage gate satisfiable, and it
 //! makes every rule below a table-testable function.
 
-/// The tracker key with its `<provider>:` prefix stripped
-/// (`linear:THE-76` → `THE-76`).
+/// The tracker key with its `<provider>:` prefix stripped.
 ///
-/// Everything after the **first** `:`; if that is empty (or there is no colon),
-/// the whole string is used. The result is whitelist-sanitized — see
-/// [`artifact_path`] for why — and an empty result falls back to `issue` so a
-/// path component never disappears.
+/// This is used for user-facing tracker-number displays. Artifact paths use
+/// `artifact_issue_key` so provider identity is retained there.
 pub fn issue_key(issue_id: &str) -> String {
     let raw = crate::pipeline_identity::split_issue_id(issue_id).1;
     sanitize(raw, "issue")
 }
 
+fn artifact_issue_key(issue_id: &str) -> String {
+    let identity = crate::pipeline_identity::canonical_issue_id(issue_id)
+        .unwrap_or_else(|_| issue_id.trim().to_string());
+    let mut key = String::with_capacity(identity.len());
+    for byte in identity.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            key.push(char::from(byte));
+        } else {
+            key.push_str(&format!("~{byte:02X}"));
+        }
+    }
+    if key.is_empty() {
+        "issue".to_string()
+    } else {
+        key
+    }
+}
+
 /// `.thegn/pipeline/<ISSUE>/<stage>/<row>.md` — the per-issue handoff path.
 ///
-/// `<ISSUE>` is [`issue_key`]; `<stage>` and the key are both
-/// whitelist-sanitized to `[A-Za-z0-9._-]` (everything else maps to `-`, runs
-/// of `-` collapse, leading/trailing `-`/`.` are trimmed, empty becomes
-/// `issue`/`stage`). The row id disambiguates the parallel workers of one
-/// stage.
+/// `<ISSUE>` encodes every non-alphanumeric byte of the canonical issue id so
+/// distinct identities remain distinct path components. `<stage>` is
+/// whitelist-sanitized to `[A-Za-z0-9._-]` (everything else maps to `-`,
+/// runs of `-` collapse, leading/trailing `-`/`.` are trimmed, and an empty
+/// result becomes `stage`). The row id disambiguates parallel workers.
 ///
 /// **This is a security boundary, not cosmetics.** The result is joined under
 /// a worktree path and written to, and a tracker id is attacker-adjacent data
 /// (an id from a misconfigured provider is cheap to defend). No `/`, `\`,
-/// control character or non-ASCII byte survives, so the path stays inside
-/// `.thegn/pipeline/`; a bare `..` cannot survive because leading/trailing
-/// `.` are trimmed — the component is either a plain filename or the fallback.
+/// control character or non-ASCII byte survives the issue encoding, so the path
+/// stays inside `.thegn/pipeline/`; a bare `..` becomes `~2E~2E` and cannot be
+/// interpreted as a traversal component.
 pub fn artifact_path(issue_id: &str, stage: &str, row_id: i64) -> String {
     format!(
         ".thegn/pipeline/{}/{}/{}.md",
-        issue_key(issue_id),
+        artifact_issue_key(issue_id),
         sanitize(stage, "stage"),
         row_id
     )
+}
+
+/// Whether a recorded handoff path is the new canonical path or the historical
+/// provider-stripped path kept by pre-v119 roster rows.
+pub fn artifact_path_matches(issue_id: &str, stage: &str, row_id: i64, path: &str) -> bool {
+    let legacy_issue = crate::pipeline_identity::split_issue_id(issue_id).1;
+    path == artifact_path(issue_id, stage, row_id)
+        || path
+            == format!(
+                ".thegn/pipeline/{}/{}/{}.md",
+                sanitize(legacy_issue, "issue"),
+                sanitize(stage, "stage"),
+                row_id
+            )
 }
 
 /// Whitelist-sanitize one path component: keep `[A-Za-z0-9._-]`, map every
@@ -769,13 +798,22 @@ mod tests {
     // --- artifact paths ------------------------------------------------------
 
     #[test]
-    fn a_provider_prefixed_id_becomes_a_bare_key() {
+    fn artifact_directory_preserves_provider_identity() {
         assert_eq!(issue_key("linear:THE-76"), "THE-76");
-        // The key is what the path is built from, so the prefix must not leak.
         let p = artifact_path("linear:THE-76", "code", 5);
-        assert_eq!(p, ".thegn/pipeline/THE-76/code/5.md");
-        // A colon-free id is used whole.
+        assert_eq!(p, ".thegn/pipeline/linear~3ATHE~2D76/code/5.md");
         assert_eq!(issue_key("THE-76"), "THE-76");
+        assert_ne!(
+            artifact_path("linear:THE-76", "code", 5),
+            artifact_path("jira:THE-76", "code", 5)
+        );
+        assert_ne!(artifact_issue_key("a-b:c"), artifact_issue_key("a:b-c"));
+        assert!(artifact_path_matches(
+            "linear:THE-76",
+            "code",
+            5,
+            ".thegn/pipeline/THE-76/code/5.md"
+        ));
     }
 
     /// The boundary property: whatever goes in, the joined path stays under
@@ -811,6 +849,10 @@ mod tests {
         // Empty/malformed keys fall back rather than disappearing…
         assert_eq!(issue_key(""), "issue");
         assert_eq!(issue_key("linear:"), "linear");
+        assert_eq!(
+            artifact_path("linear:", "code", 1),
+            ".thegn/pipeline/linear~3A/code/1.md"
+        );
         // …and a stage that sanitizes to nothing falls back too.
         assert_eq!(artifact_path("x", "..", 1), ".thegn/pipeline/x/stage/1.md");
     }

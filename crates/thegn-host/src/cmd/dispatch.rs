@@ -84,7 +84,7 @@ pub enum Action {
         #[arg(long)]
         session: Option<String>,
         /// Path to the handoff artifact. A pipeline row's handoff is
-        /// `.thegn/pipeline/<ISSUE>/<stage>/<row>.md`; it is assigned
+        /// `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`; it is assigned
         /// automatically; `--artifact` is refused together with `--stage`.
         #[arg(long)]
         artifact: Option<String>,
@@ -165,7 +165,7 @@ pub enum Action {
         #[arg(long)]
         stage: String,
         /// Path to the handoff artifact this row will produce. A pipeline
-        /// row's handoff is `.thegn/pipeline/<ISSUE>/<stage>/<row>.md`; it is
+        /// row's handoff is `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`; it is
         /// assigned automatically; `--artifact` is always refused here (a
         /// claim is a pipeline row).
         #[arg(long, hide = true)]
@@ -1069,7 +1069,8 @@ fn lead_proof<'a>(
     }
 }
 
-/// A staged row's handoff is always `.thegn/pipeline/<issue>/<stage>/<row>.md`;
+/// A staged row's handoff is always
+/// `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`;
 /// a caller-chosen `--artifact` there is refused up front.
 pub(crate) fn refuse_stage_artifact_override(
     stage: Option<&str>,
@@ -1077,7 +1078,7 @@ pub(crate) fn refuse_stage_artifact_override(
 ) -> Result<()> {
     if let (Some(stage), Some(_)) = (stage, artifact) {
         anyhow::bail!(
-            "--artifact is not accepted on a pipeline row (--stage {stage}): its handoff is assigned as .thegn/pipeline/<issue>/<stage>/<row>.md; drop --artifact"
+            "--artifact is not accepted on a pipeline row (--stage {stage}): its handoff is assigned as .thegn/pipeline/<provider-and-issue>/<stage>/<row>.md; drop --artifact"
         );
     }
     Ok(())
@@ -2234,7 +2235,7 @@ fn verify_facts_observed(
         None => pipeline_run::ArtifactIdentity::NotPipeline,
         Some(stage) => {
             let expected = pipeline_run::artifact_path(&row.issue_id, stage, row.id);
-            if artifact == expected {
+            if pipeline_run::artifact_path_matches(&row.issue_id, stage, row.id, &artifact) {
                 pipeline_run::ArtifactIdentity::Canonical
             } else {
                 pipeline_run::ArtifactIdentity::Mismatch { expected }

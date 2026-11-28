@@ -653,6 +653,12 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare("SELECT issue_id FROM agent_dispatches")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Apply the set-status transition table using expected-status CAS.
     pub fn set_dispatch_status_checked(
         &self,
@@ -993,12 +999,30 @@ impl Db {
     /// one write lock.
     pub fn put_dispatch_with_parent_check_led(
         &self,
-        new: crate::issue::NewDispatch<'_>,
+        mut new: crate::issue::NewDispatch<'_>,
         proof: LeadProof<'_>,
     ) -> Result<i64> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
+            let issue_id = if new.stage.is_some() {
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                if let Some(parent_id) = new.parent_id
+                    && let Some(parent_issue) = conn
+                        .query_row(
+                            "SELECT issue_id FROM agent_dispatches WHERE id=?1",
+                            [parent_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                {
+                    existing_issue_ids.push(parent_issue);
+                }
+                crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)?
+            } else {
+                new.issue_id.to_string()
+            };
+            new.issue_id = &issue_id;
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             if let Some(parent_id) = new.parent_id {
@@ -1807,7 +1831,7 @@ impl Db {
 
     pub fn claim_dispatch_admitted_led(
         &self,
-        new: crate::issue::NewDispatch<'_>,
+        mut new: crate::issue::NewDispatch<'_>,
         limit: u32,
         allow_duplicate: Option<&str>,
         prepared: Option<&crate::pipeline_chunk::PreparedChunkAdmission>,
@@ -1826,13 +1850,6 @@ impl Db {
         if allow_scope.is_some() && new.chunk_path.is_none() {
             anyhow::bail!("a scope override requires --chunk");
         }
-        let req = ClaimRequest {
-            issue_id: new.issue_id.to_string(),
-            stage: new.stage.unwrap_or_default().to_string(),
-            worktree_path: new.worktree_path.to_string(),
-            artifact_path: new.artifact_path.map(str::to_string),
-            chunk_path: new.chunk_path.map(str::to_string),
-        };
         // IMMEDIATE: take the write lock up front so the read below cannot be
         // interleaved with another claimant's insert.
         let conn = self.conn();
@@ -1841,6 +1858,31 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
+            let mut existing_issue_ids = self.dispatch_issue_ids()?;
+            if let Some(parent_id) = new.parent_id
+                && let Some(parent_issue) = conn
+                    .query_row(
+                        "SELECT issue_id FROM agent_dispatches WHERE id=?1",
+                        [parent_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                existing_issue_ids.push(parent_issue);
+            }
+            let issue_id = crate::pipeline_identity::admission_issue_id(
+                new.issue_id,
+                &existing_issue_ids,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            new.issue_id = &issue_id;
+            let req = ClaimRequest {
+                issue_id: issue_id.clone(),
+                stage: new.stage.unwrap_or_default().to_string(),
+                worktree_path: new.worktree_path.to_string(),
+                artifact_path: new.artifact_path.map(str::to_string),
+                chunk_path: new.chunk_path.map(str::to_string),
+            };
             if let Some(parent_id) = new.parent_id {
                 self.validate_parent_edge(parent_id, new.issue_id)?;
             }
@@ -2062,18 +2104,11 @@ impl Db {
         &self,
         source_id: i64,
         expected_source_status: AgentDispatchStatus,
-        new: crate::issue::NewDispatch<'_>,
+        mut new: crate::issue::NewDispatch<'_>,
         limit: u32,
         proof: LeadProof<'_>,
     ) -> Result<std::result::Result<i64, crate::pipeline_claim::ClaimDecision>> {
         use crate::pipeline_claim::{ClaimRequest, decide};
-        let req = ClaimRequest {
-            issue_id: new.issue_id.to_string(),
-            stage: new.stage.unwrap_or_default().to_string(),
-            worktree_path: new.worktree_path.to_string(),
-            artifact_path: new.artifact_path.map(str::to_string),
-            chunk_path: new.chunk_path.map(str::to_string),
-        };
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result =
@@ -2093,11 +2128,17 @@ impl Db {
                     bound.push(lease);
                 }
                 let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
-                let (stored, source_scope) = conn
+                let (stored, source_scope, source_issue) = conn
                     .query_row(
-                        "SELECT status, chunk_scope FROM agent_dispatches WHERE id=?1",
+                        "SELECT status, chunk_scope, issue_id FROM agent_dispatches WHERE id=?1",
                         [source_id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
                     )
                     .optional()?
                     .ok_or_else(|| anyhow::anyhow!("dispatch {source_id} disappeared"))?;
@@ -2139,6 +2180,21 @@ impl Db {
                 }
 
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                existing_issue_ids.push(source_issue);
+                let issue_id = crate::pipeline_identity::admission_issue_id(
+                    new.issue_id,
+                    &existing_issue_ids,
+                )
+                .map_err(|error| anyhow::anyhow!(error))?;
+                new.issue_id = &issue_id;
+                let req = ClaimRequest {
+                    issue_id: issue_id.clone(),
+                    stage: new.stage.unwrap_or_default().to_string(),
+                    worktree_path: new.worktree_path.to_string(),
+                    artifact_path: new.artifact_path.map(str::to_string),
+                    chunk_path: new.chunk_path.map(str::to_string),
+                };
                 let decision = decide(&rows, &req, limit);
                 if !decision.granted() {
                     return Ok(Err(decision));
