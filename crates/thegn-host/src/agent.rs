@@ -4737,7 +4737,7 @@ mod shell_path_probe_tests {
         );
         assert_eq!(
             std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
-            0o755
+            0o700
         );
         assert_eq!(
             std::fs::metadata(first_dir.path())
@@ -4777,7 +4777,13 @@ fn write_proxy_wrapper(
         &script,
         format!("#!/bin/sh\nexec {proxy_cmd}\n").as_bytes(),
     )?;
-    crate::managed_tool::make_executable(&script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&script, permissions)?;
+    }
     Ok((wrapper_dir, script))
 }
 
