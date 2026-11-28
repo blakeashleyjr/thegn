@@ -3,7 +3,9 @@
 ## Purpose
 
 TBD - created by archiving change add-macos-app-launcher. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Platform-appropriate launcher registration
 
 The installer SHALL register thegn with whatever launcher registry the host platform has, detected
