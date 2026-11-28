@@ -3702,7 +3702,11 @@ pub(crate) fn foreign_owner_refusal(
             "sandbox container '{}' exists but its owning worktree could not be read; it was left running and this launch was refused",
             spec.name
         ),
-        OwnerVerdict::Ours | OwnerVerdict::Legacy => return None,
+        OwnerVerdict::Legacy => format!(
+            "sandbox container '{}' has no verified worktree owner; it was left running and this launch was refused",
+            spec.name
+        ),
+        OwnerVerdict::Ours => return None,
     };
     Some(refusal(spec, RefusalClass::ContainerOwner, None, message))
 }
@@ -3954,13 +3958,19 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // Single inspect call: are we running, and do policy and mounts match?
     let (running, mounts_ok) = container_status(spec);
     if running {
+        // A matching mount/policy probe does not establish which worktree owns
+        // this name. Require the exact path label before either reusing or
+        // replacing a live container; legacy and unreadable containers are
+        // retained for explicit migration. Apple's runtime cannot emit or
+        // inspect these labels, so its existing mount-only path remains a
+        // known THE-513 gap.
+        if spec.backend != Backend::Apple {
+            if let Some(error) = foreign_owner_refusal(spec, &container_owner(spec)) {
+                return Err(anyhow::Error::new(error));
+            }
+        }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
-        }
-        // The container can exit or be removed between container_status and this label probe.
-        // Keep that race fail-closed: an unreadable owner is not safe to remove by name.
-        if let Some(error) = foreign_owner_refusal(spec, &container_owner(spec)) {
-            return Err(anyhow::Error::new(error));
         }
         // Stale policy or mounts — force-remove and fall through to recreate.
         msg::warn(&format!(
