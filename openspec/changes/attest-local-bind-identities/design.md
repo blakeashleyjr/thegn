@@ -2,9 +2,11 @@
 
 `admitted_identities` returns an error naming the first local writable,
 non-cache bind whose identity cannot be read. `ensure_noncompose` turns that
-into `MountAttestationUnsupported` before container creation. The existing
-post-create path still checks source identity and removes the new container on
-drift before the caller can run pane or agent code.
+into `MountAttestationUnsupported` before container creation. After creation,
+the existing path checks source identity, attempts bounded container removal
+on drift, and refuses the launch before the caller can run pane or agent code.
+Removal is best effort and is not verified; a failed removal can leave the
+container running. Verifying cleanup is still required work.
 
 The check is path based. A source can still change after admission and before
 the runtime opens it; an attacker that restores the original path before
