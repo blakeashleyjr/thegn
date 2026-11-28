@@ -188,16 +188,12 @@ class CiRunnerPolicyTests(unittest.TestCase):
                 with self.subTest(job=name):
                     self.assertEqual(environment_expression, job["environment"])
 
-    def test_optional_nix_token_is_not_passed_to_self_hosted_jobs(self) -> None:
-        for name, job in read_workflow()["jobs"].items():
-            for step in job.get("steps", []):
-                token = step.get("with", {}).get("nix-token")
-                if token:
-                    with self.subTest(job=name):
-                        self.assertEqual(
-                            "${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}",
-                            token,
-                        )
+    def test_ci_jobs_never_receive_the_optional_nix_token(self) -> None:
+        workflow_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("secrets.NIX_GITHUB_TOKEN", workflow_text)
+        self.assertNotIn("nix-token:", workflow_text)
 
     def test_pull_request_trigger_is_lean_and_unprivileged(self) -> None:
         workflow = read_workflow()

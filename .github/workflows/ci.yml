@@ -54,12 +54,9 @@ name: ci
 #    no nix). Now opt-in per run: dispatch with `extras: true`.
 #  - e2e: opt-in the same way (`extras: true`), and still red — stale baselines.
 #
-# nix `access-tokens` comes from the optional NIX_GITHUB_TOKEN secret. Every
-# flake input is PUBLIC now (the private termite-chat input was dropped in
-# ce1aa41d and `muse` is public), so the token only raises GitHub's anonymous
-# API rate limit for flake fetches — it is not required to build. Fork PRs
-# receive no secrets and the expression evaluates to an empty string, which nix
-# accepts; if a fork's run trips the anonymous rate limit, that is the cause.
+# Every flake input is public, so CI does not need NIX_GITHUB_TOKEN. Do not
+# expose that optional repository secret to workflow code; anonymous fetches
+# may hit GitHub's rate limit, which is preferable to giving job code a PAT.
 #
 # NOTE: this repo has no submodules, and the checkout steps deliberately do not
 # set `submodules: recursive`. It used to carry private `apps/*` submodules that
@@ -107,8 +104,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just fmt-check
   lint:
     # `just lint` also carries the git_cmd guard (no raw Command::new("git")).
@@ -118,8 +113,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just lint
   deps-audit:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -134,8 +127,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       # deny.toml keeps the advisory clone at target/advisory-dbs (CARGO_HOME is
       # read-only in the dev sandboxes). That path is inside the restored rust
       # cache, which prunes it — cargo-deny then finds the directory present but
@@ -153,8 +144,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       # The svc git tests create temp repos; their bare "remote" is made with
       # `git init --bare` (no -b), so a fresh runner's default `master` breaks
       # origin/main tracking. Give the runner the `main` default + an identity.
@@ -175,8 +164,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just doc-check
       # Doctests live with the docs gate, not the test gate: they are a whole
       # extra workspace compile and the repo currently has no runnable ones, so
@@ -196,8 +183,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just check-features
   check-msrv:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -211,8 +196,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just check-msrv
   term-check:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -227,8 +210,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just term-check
   check-cross:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -244,8 +225,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just check-cross
   openspec:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -258,8 +237,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just openspec-validate
   coverage:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -272,8 +249,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just coverage
   smoke:
     # Hermetic end-to-end CLI tests against the debug binary (isolated
@@ -284,8 +259,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just smoke
   sandbox-e2e:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -299,8 +272,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just sandbox-e2e-db
   security-e2e:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -323,8 +294,6 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just security-e2e
       - run: nix develop --command env THEGN_REQUIRE_SECURITY_TESTS=1 just sandbox-userns-e2e
   nix-build:
@@ -355,7 +324,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
           # Its own lane, and a bigger one: this is the only job whose store
           # holds a built thegn, and it is the one worth not losing.
           cache-lane: nix-build
@@ -427,8 +395,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
       - run: nix develop --command just e2e
       - name: Upload e2e failure artifacts
         if: failure()
@@ -466,7 +432,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
           gc-max-store-size: 8G
       - name: git defaults for the svc git tests
         run: |

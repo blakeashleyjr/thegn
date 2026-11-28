@@ -137,8 +137,12 @@ fn self_hosted_ci_runbook_matches_workflow_policy() {
         "runbook protected environment gate must match the workflow"
     );
     assert!(
-        runbook.contains("runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || ''"),
-        "runbook must document that self-hosted jobs receive no Nix token"
+        !workflow_text.contains("secrets.NIX_GITHUB_TOKEN"),
+        "CI workflow must not expose the optional Nix token to job code"
+    );
+    assert!(
+        runbook.contains("CI does not pass `NIX_GITHUB_TOKEN` to workflow code"),
+        "runbook must document that no CI job receives the optional Nix token"
     );
     for job in &optional_jobs {
         assert!(

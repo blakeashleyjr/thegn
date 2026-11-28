@@ -46,7 +46,9 @@ root-only token file and removes it from its environment. The operator's `gh`
 login is not used, and the token is never stored in the runner account or
 passed to a job. `NIX_GITHUB_TOKEN` is optional: all flake inputs are public, so
 no token is needed. Keep it unset because setup refuses it and it is not written
-to a runner `nix.conf`.
+to a runner `nix.conf`. CI does not pass `NIX_GITHUB_TOKEN` to workflow code on
+hosted or self-hosted runners; handle a rate-limit failure without exposing a
+PAT to repository-controlled jobs.
 
 To enter the token without putting it in shell history, run:
 
@@ -182,13 +184,8 @@ it with required trusted reviewers and a deployment branch rule limited to
 `main`. Pull requests, `pull_request_target`, `workflow_call`, forks, schedules,
 non-main refs, SHA mismatches, unapproved actors, and reruns by another actor
 select GitHub-hosted `ubuntu-latest`. Regression tests model these cases in
-`packaging/tests/test_ci_runner_policy.py`. `NIX_GITHUB_TOKEN` is passed to the
-setup action only on GitHub-hosted runners; self-hosted runs receive an empty
-token input via:
-
-```yaml
-nix-token: ${{ runner.environment == 'github-hosted' && secrets.NIX_GITHUB_TOKEN || '' }}
-```
+`packaging/tests/test_ci_runner_policy.py`. CI jobs do not pass
+`NIX_GITHUB_TOKEN` to the setup action on any runner.
 
 ### Roll back to the GitHub-hosted default
 

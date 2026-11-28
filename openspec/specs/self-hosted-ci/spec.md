@@ -28,9 +28,9 @@ started the current run or rerun. Every other context SHALL use GitHub-hosted
 
 Every job admitted to self-hosted runners SHALL use the protected
 `self-hosted-ci` environment. Operators SHALL configure required trusted
-reviewers and a deployment branch rule limited to `main`. Self-hosted jobs SHALL
-receive an empty `NIX_GITHUB_TOKEN` input; workflow token permissions SHALL
-remain read-only.
+reviewers and a deployment branch rule limited to `main`. CI jobs SHALL NOT
+receive the optional `NIX_GITHUB_TOKEN` secret; workflow token permissions
+SHALL remain read-only.
 
 #### Scenario: Approved dispatch requires protected environment review
 
@@ -40,7 +40,7 @@ remain read-only.
 - **THEN** the job MAY select the configured self-hosted runner labels
 - **AND** it SHALL enter the `self-hosted-ci` protected environment before
   executing repository code
-- **AND** its setup action SHALL receive an empty Nix token input
+- **AND** CI workflow code SHALL NOT receive the optional Nix token
 
 This scheduling policy does not establish that repository code is safe or that
 the host runtime, caches, or credentials are isolated. Those remain separate
