@@ -486,7 +486,8 @@ wall-clock targets are informational and are not enforced by CI. Rendering
 allocation tests SHALL keep their pinned allocation ceilings, and rasters SHALL
 be computed only during repaint. Steady-state history graph paint SHALL reuse
 its raster cell buffer and write raster cells directly to the surface instead
-of constructing temporary per-row segment lines.
+of constructing temporary per-row segment lines, staying below 100 allocations
+per warmed paint.
 
 #### Scenario: The perf workload reports a frame
 
