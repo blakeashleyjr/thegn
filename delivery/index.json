@@ -880,6 +880,18 @@
       "summary": "Identity signing schema exists, but pane injection, enable semantics, precedence evidence, and dedicated help remain."
     },
     {
+      "change": "bound-bridge-proc-list-inputs",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-312",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
+    },
+    {
       "change": "bound-duration-and-refresh-policy",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
