@@ -57,6 +57,24 @@ user.email` resolves to the profile's identity
   while `GH_CONFIG_DIR` and `GNUPGHOME` fall back to the profile-root paths, and
   the sandbox credential mounts point at the resolved directories
 
+### Requirement: Profile switches rebind from the shared profile base
+
+The profile switcher SHALL launch the selected profile from the shared,
+unrerooted thegn directory and pre-profile state home, regardless of the source
+profile.
+The terminal launch SHALL clear source-profile credential paths, SSH agent
+sockets, and ambient credential variables before starting the target process.
+The target process SHALL resolve its own profile configuration, named identity,
+workspace admission, and credentials; switching profiles SHALL NOT copy
+workspace files or source-profile identity bindings.
+
+#### Scenario: Switching between named profiles selects the target roots
+
+- **WHEN** a user switches from one named profile to another
+- **THEN** the new process resolves its state and configuration from the shared
+  base, applies the target profile's identity and workspace policy, and receives
+  no source-profile credential paths or ambient credential variables
+
 ### Requirement: A subprofile scopes one subsystem in-process
 
 A subprofile switch SHALL re-scope a single subsystem (its storage handle, credential scope, and pane set) without touching other subsystems, and MUST NOT introduce any polling.
@@ -187,6 +205,9 @@ status.
 - **WHEN** the target daemon is discoverable through the target DB registry
 - **THEN** it receives a non-secret session-migrated notification; an
   unreachable or absent daemon is reported as a warning after the move
+
+Remaining profile registry and broader design coverage is tracked by
+[THE-1985](https://linear.app/blakeashley/issue/THE-1985/named-profiles-firewall-remaining-design-items-after-option-b-the-444).
 
 ### Requirement: Profiles have a stable, user-editable switcher order
 

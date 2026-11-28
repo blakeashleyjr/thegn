@@ -345,6 +345,28 @@ pub fn base_for(paths: &ProfilePaths) -> PathBuf {
     }
 }
 
+/// Environment names that must not be inherited by a terminal used to switch
+/// profiles. The new process will install its own profile identity during
+/// reroot; passing the source profile's paths or ambient credentials through
+/// the terminal would expose them before that boundary is established.
+pub fn switch_env_vars_to_clear<I: IntoIterator<Item = String>>(names: I) -> Vec<String> {
+    let mut clear = scrubbed_credential_vars(names, false);
+    clear.extend(
+        [
+            "GIT_CONFIG_GLOBAL",
+            "GH_CONFIG_DIR",
+            "GNUPGHOME",
+            "GIT_SSH_COMMAND",
+            "SSH_AUTH_SOCK",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    clear.sort();
+    clear.dedup();
+    clear
+}
+
 /// Resolve a target relative to the active profile without rerooting it.
 pub fn resolve_active_target(raw_target: &str) -> anyhow::Result<ProfilePaths> {
     let source = active();
@@ -1256,6 +1278,37 @@ mod tests {
             root: base.join("profiles/work"),
         };
         assert_eq!(base_for(&named), base);
+    }
+
+    #[test]
+    fn profile_switch_clears_source_credentials_and_identity_paths() {
+        let clear = switch_env_vars_to_clear(
+            [
+                "PATH",
+                "GH_TOKEN",
+                "AWS_ACCESS_KEY_ID",
+                "GIT_CONFIG_GLOBAL",
+                "GH_CONFIG_DIR",
+                "GNUPGHOME",
+                "GIT_SSH_COMMAND",
+                "SSH_AUTH_SOCK",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+
+        for name in [
+            "GH_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "GIT_CONFIG_GLOBAL",
+            "GH_CONFIG_DIR",
+            "GNUPGHOME",
+            "GIT_SSH_COMMAND",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(clear.iter().any(|removed| removed == name), "{name}");
+        }
+        assert!(!clear.iter().any(|removed| removed == "PATH"));
     }
 
     #[test]
