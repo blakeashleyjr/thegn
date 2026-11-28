@@ -375,6 +375,15 @@ fn run_bounded_with(
     if argv.is_empty() {
         bail!("empty projection argv");
     }
+    if !crate::plugin::proc::bounded_group_termination_supported() {
+        bail!(
+            concat!(
+                "{} failed: this platform cannot bound the projection transport's ",
+                "process tree; refusing to start it"
+            ),
+            argv[0]
+        );
+    }
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     let limits = thegn_proc::Limits {
@@ -430,137 +439,45 @@ fn run_mount_bounded_with(
             argv[0]
         );
     }
-
-    let stderr_file = tempfile::tempfile().map_err(|error| {
-        anyhow::anyhow!("{} failed: could not capture stderr: {error}", argv[0])
-    })?;
-    let stderr_reader = stderr_file.try_clone().map_err(|error| {
-        anyhow::anyhow!("{} failed: could not capture stderr: {error}", argv[0])
-    })?;
-    let started = std::time::Instant::now();
     let mut command = std::process::Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::from(stderr_file));
-    crate::plugin::proc::set_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| anyhow::anyhow!("{} failed: could not run: {error}", argv[0]))?;
-    let deadline = started + timeout;
-    let mut interval = thegn_proc::POLL_INTERVAL;
-    let mut cancelled = false;
-
-    loop {
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            cancelled = true;
-            break;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let message = nonzero_exit_message(&argv[0], status, stderr_tail(stderr_reader));
-                bail!("{message}");
-            }
-            Ok(None) => {}
-            Err(error) => {
-                crate::plugin::proc::kill_group(child.id());
-                let kill_error = match child.kill() {
-                    Ok(()) => None,
-                    Err(kill_error) if kill_error.kind() == std::io::ErrorKind::InvalidInput => {
-                        None
-                    }
-                    Err(kill_error) => Some(kill_error),
-                };
-                let wait_error = child.wait().err();
-                let cleanup = kill_error
-                    .map(|kill_error| format!("; could not kill child: {kill_error}"))
-                    .unwrap_or_default();
-                let cleanup = wait_error
-                    .map(|wait_error| format!("{cleanup}; could not reap child: {wait_error}"))
-                    .unwrap_or(cleanup);
-                bail!("{} failed: could not wait: {error}{cleanup}", argv[0]);
-            }
-        }
-
-        let now = std::time::Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        std::thread::sleep(interval.min(remaining));
-        interval = thegn_proc::next_backoff(interval, remaining);
-    }
-
-    crate::plugin::proc::kill_group(child.id());
-    let kill_error = match child.kill() {
-        Ok(()) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => None,
-        Err(error) => Some(error),
+    command.args(&argv[1..]);
+    let limits = thegn_proc::Limits {
+        leader_exit: thegn_proc::LeaderExit::Detach,
+        stderr: thegn_proc::Stream::Tail { cap: 4096 },
+        ..thegn_proc::Limits::silent(timeout)
     };
-    let wait_result = child.wait();
-    if cancelled {
+    let run = thegn_proc::run(&mut command, &limits, cancel);
+    let stderr_tail = String::from_utf8_lossy(&run.stderr.bytes)
+        .trim()
+        .to_string();
+    let Some(error) = run.error() else {
+        return Ok(());
+    };
+    if matches!(
+        &error,
+        thegn_proc::ProcError::TimedOut | thegn_proc::ProcError::Cancelled
+    ) {
         // Roll back (never-cancel unmount) so a half-made mount does not linger.
-        let rollback_note = rollback()
-            .err()
-            .filter(|e| !rollback_means_not_mounted(e))
-            .map(|e| format!("rollback unmount also failed: {e}"));
-        let mut tail = stderr_tail(stderr_reader).unwrap_or_default();
-        if let Some(note) = rollback_note {
-            tail.push_str("; ");
-            tail.push_str(&note);
+        let mut stderr_tail = stderr_tail;
+        if let Err(rollback_error) = rollback()
+            && !rollback_means_not_mounted(&rollback_error)
+        {
+            write!(stderr_tail, "; rollback unmount also failed: {rollback_error}")
+                .expect("writing to String cannot fail");
         }
         return Err(anyhow::Error::new(TransportError {
             program: argv[0].clone(),
-            error: thegn_proc::ProcError::Cancelled,
+            error,
             timeout,
-            stderr_tail: tail,
+            stderr_tail,
         }));
     }
-    let mut message = format!(
-        "{} failed: timed out after {}s",
-        argv[0],
-        timeout.as_secs_f64()
-    );
-    append_stderr_tail(&mut message, stderr_tail(stderr_reader));
-    if let Some(error) = kill_error {
-        write!(message, "; could not kill child: {error}").expect("writing to String cannot fail");
-    }
-    if let Err(error) = wait_result {
-        write!(message, "; could not reap child: {error}").expect("writing to String cannot fail");
-    }
-    if let Err(error) = rollback()
-        && !rollback_means_not_mounted(&error)
-    {
-        write!(message, "; rollback unmount also failed: {error}")
-            .expect("writing to String cannot fail");
-    }
-    Err(anyhow::anyhow!(message))
-}
-
-fn append_stderr_tail(message: &mut String, tail: Result<String>) {
-    match tail {
-        Ok(tail) if !tail.is_empty() => {
-            message.push_str(": ");
-            message.push_str(&tail);
-        }
-        Ok(_) => {}
-        Err(error) => write!(message, "; could not read stderr tail: {error}")
-            .expect("writing to String cannot fail"),
-    }
-}
-
-fn nonzero_exit_message(
-    argv0: &str,
-    status: impl std::fmt::Display,
-    tail: Result<String>,
-) -> String {
-    let mut message = format!("{argv0} failed: exited with {status}");
-    append_stderr_tail(&mut message, tail);
-    message
+    Err(anyhow::Error::new(TransportError {
+        program: argv[0].clone(),
+        error,
+        timeout,
+        stderr_tail,
+    }))
 }
 
 fn rollback_means_not_mounted(error: &anyhow::Error) -> bool {
@@ -574,16 +491,6 @@ fn rollback_means_not_mounted(error: &anyhow::Error) -> bool {
 fn not_mounted_text(text: &str) -> bool {
     let message = text.to_ascii_lowercase();
     message.contains("not mounted") || message.contains("not found in /etc/mtab")
-}
-
-fn stderr_tail(mut file: std::fs::File) -> Result<String> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let len = file.metadata()?.len().min(4096);
-    file.seek(SeekFrom::End(-i64::try_from(len)?))?;
-    let mut bytes = Vec::with_capacity(usize::try_from(len)?);
-    file.read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 /// Planner value for large pulls over slow links, not a measured ceiling.
@@ -1493,6 +1400,20 @@ mod tests {
         assert!(run_bounded(&["true".into()], std::time::Duration::from_secs(2)).is_ok());
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn bounded_transport_refuses_without_process_tree_termination() {
+        let error = run_bounded(
+            &["thegn-no-such-binary-xyz".into()],
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("cannot bound the projection transport's process tree"));
+        assert!(!error.contains("could not run"));
+    }
+
     #[test]
     fn sshfs_mount_runner_times_out_reaps_and_rolls_back() {
         let rolled = std::cell::Cell::new(false);
@@ -1539,18 +1460,6 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("timed out"));
         assert!(!error.contains("rollback unmount also failed"));
-    }
-
-    #[test]
-    fn sshfs_mount_runner_preserves_exit_status_when_stderr_tail_read_fails() {
-        let message = nonzero_exit_message(
-            "sshfs",
-            "exit status: 3",
-            Err(std::io::Error::other("tail unavailable").into()),
-        );
-
-        assert!(message.contains("exited with exit status: 3"));
-        assert!(message.contains("could not read stderr tail: tail unavailable"));
     }
 
     #[test]
