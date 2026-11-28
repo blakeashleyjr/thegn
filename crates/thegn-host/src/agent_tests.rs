@@ -1659,6 +1659,31 @@ fn final_composed_volume_gate_blocks_launch_effect_sentinel() {
 }
 
 #[test]
+fn final_systemd_mount_gate_blocks_launch_effect_sentinel() {
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Systemd,
+        read_only_root: true,
+        seal_home: Some("/home/test".into()),
+        mounts: vec![thegn_core::sandbox::Mount {
+            host: "/repo/source%t".into(),
+            dest: "/home/test/source".into(),
+            ro: true,
+            cache: false,
+        }],
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let mut effects = 0;
+
+    let result = admit_final_sandbox_spec_then(&mut spec, |_| {
+        effects += 1;
+        Ok(())
+    });
+
+    assert!(result.is_err(), "systemd specifier paths must be refused");
+    assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
 fn configured_volume_refusal_precedes_agent_host_fallback() {
     with_temp_state("configured-volume-refusal", || {
         let mut cfg = Config::default();

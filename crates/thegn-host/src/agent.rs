@@ -1087,6 +1087,10 @@ pub fn prepare_sandbox_env_with_selection(
                     home_miss = Some(m);
                     continue;
                 }
+                // Revalidate the rewritten mounts before provider upload or
+                // projection/VPN/container effects. In particular, systemd
+                // property syntax must be checked on the exact entered plan.
+                admit_final_sandbox_spec(&spec)?;
             }
             upload_provider_sync_once(
                 cfg,
@@ -1463,6 +1467,9 @@ fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;
+    thegn_core::sandbox::validate_systemd_mount_plan(spec)
+        .map_err(anyhow::Error::msg)
+        .context("sandbox mount plan admission failed")?;
     thegn_core::sandbox::tunnel_admission(spec).map_err(anyhow::Error::new)?;
     Ok(())
 }

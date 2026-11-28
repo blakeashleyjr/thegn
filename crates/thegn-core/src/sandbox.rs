@@ -4515,6 +4515,16 @@ fn systemd_mount_props(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     systemd_mount_props_with_carveouts(spec, &carveouts)
 }
 
+/// Validate the mount properties for a resolved systemd sandbox without
+/// starting a unit. Launch preparation uses this before projection or provider
+/// data effects, so an unrepresentable path cannot be discovered after sync.
+pub fn validate_systemd_mount_plan(spec: &SandboxSpec) -> Result<(), String> {
+    if spec.backend.profile().family != BackendFamily::Systemd {
+        return Ok(());
+    }
+    systemd_mount_props(spec).map(|_| ())
+}
+
 fn systemd_unsafe_mount_path(spec: &SandboxSpec) -> Option<String> {
     spec.mounts.iter().find_map(|mount| {
         [mount.host.as_str(), mount.dest.as_str()]

@@ -214,6 +214,12 @@ false` (the user's explicit choice) the profile is not enforced and `thegn
 doctor` SHALL say so. The read-write automatic caches remain an integrity (not
 confidentiality) exposure.
 
+Before provider sync or projection effects, launch admission SHALL validate the
+fully composed systemd mount plan, including paths contributed after initial
+candidate resolution. A path systemd cannot encode safely (including `%`
+specifiers, whitespace, quotes, backslashes, or `:`) SHALL refuse the candidate
+before those data effects.
+
 #### Scenario: Credentials are unreadable in a sealed bwrap sandbox
 
 - **WHEN** a sealed bwrap sandbox runs with canary files under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and thegn state
