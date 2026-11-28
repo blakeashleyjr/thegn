@@ -21490,6 +21490,19 @@ async fn event_loop<T: Terminal>(
                                 model.status = "Retrying environment bring-up…".into();
                             }
                             active_menu = None;
+                            if let Some(v) = pr_view.as_mut() {
+                                v.pending_handoff = None;
+                            }
+                            pending_confirm_op = None;
+                            pending_undo = None;
+                            pending_delete_workspace = None;
+                        }
+                        menu::MenuOutcome::Pick(choice) => {
+                            // Capture the tag before clearing: the `[n] dismiss`
+                            // choice is shared across menus, so recording a halt
+                            // dismissal below must be gated on this being one.
+                            let was_halt = m.tag == menu::MenuKindTag::SandboxHalt;
+                            active_menu = None;
                             if let menu::MenuChoice::Confirm {
                                 tag: "usage-network",
                                 ..
@@ -21538,19 +21551,6 @@ async fn event_loop<T: Terminal>(
                                 dirty = true;
                                 continue;
                             }
-                            if let Some(v) = pr_view.as_mut() {
-                                v.pending_handoff = None;
-                            }
-                            pending_confirm_op = None;
-                            pending_undo = None;
-                            pending_delete_workspace = None;
-                        }
-                        menu::MenuOutcome::Pick(choice) => {
-                            // Capture the tag before clearing: the `[n] dismiss`
-                            // choice is shared across menus, so recording a halt
-                            // dismissal below must be gated on this being one.
-                            let was_halt = m.tag == menu::MenuKindTag::SandboxHalt;
-                            active_menu = None;
                             if let menu::MenuChoice::Confirm {
                                 tag: crate::handlers::quit_confirm::TAG,
                                 arg,

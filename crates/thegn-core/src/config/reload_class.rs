@@ -274,6 +274,10 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // re-applies `show_art`.
     ("media.*", Live, H::Media),
     ("voice.*", Live, H::Voice),
+    // Hidden account visibility is read when the Usage overlay/badge is built;
+    // keep it restart-only until the loop can rebuild an open overlay with its
+    // session-only reveal state intact.
+    ("usage.hidden", Restart, H::None),
     ("usage.*", Live, H::Bars),
     // The model-proxy supervisor re-reads its section on every reload.
     ("model_proxy.*", Live, H::None),
@@ -638,7 +642,7 @@ mod tests {
         assert_eq!(class_for("pr_queue.watch"), Some((NextUse, H::None)));
         assert_eq!(class_for("calendar.week_start"), Some((Live, H::Calendar)));
         assert_eq!(class_for("usage.enabled"), Some((Live, H::Bars)));
-        assert_eq!(class_for("usage.hidden"), Some((Live, H::Bars)));
+        assert_eq!(class_for("usage.hidden"), Some((Restart, H::None)));
         assert_eq!(
             class_for("notifications.active_mode"),
             Some((Live, H::Notifications))

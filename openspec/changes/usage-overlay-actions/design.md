@@ -10,7 +10,7 @@ Live-fetch consent uses the existing yes/no menu. The affirmative result writes
 resulting config, then starts a gather with network access enabled. Cancellation
 does not invoke the writer.
 
-The usage configuration remains Live-reloadable and refreshes the existing
-usage view through the current bars reload hook. Home Manager intentionally
+`usage.hidden` takes effect after restart so an open overlay cannot lose its
+session-only reveal state during config reload. Home Manager intentionally
 omits `usage.hidden`, since it is a presentation preference rather than a
 machine-wide setting.

@@ -494,8 +494,12 @@ mod tests {
             hidden: vec!["Test".into()],
             ..UsageConfig::default()
         };
-        let labels = |cfg: &UsageConfig| {
-            usage_sections(&p, None, cfg)
+        let labels = |show_hidden: bool| {
+            let overlay = usage_overlay(&p.accounts, &p.history, None, &cfg, show_hidden);
+            let DetailContent::Sections(detail) = overlay.content else {
+                panic!("usage overlay should contain sections");
+            };
+            detail.sections
                 .iter()
                 .filter_map(|section| match section {
                     Section::HeadingToned { label, .. } => Some(label.clone()),
@@ -503,10 +507,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(!labels(&cfg).contains(&"Test".to_string()));
-        let mut revealed = cfg.clone();
-        revealed.hidden.clear();
-        assert!(labels(&revealed).contains(&"Test".to_string()));
+        assert!(!labels(false).contains(&"Test".to_string()));
+        assert!(labels(true).contains(&"Test".to_string()));
     }
 
     fn payload() -> UsagePayload {
