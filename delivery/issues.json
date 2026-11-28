@@ -891,6 +891,13 @@
       "changes": [
         "preserve-last-good-usage"
       ]
+    },
+    {
+      "issue": "THE-2782",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "truthful-usage-account-states"
+      ]
     }
   ]
 }

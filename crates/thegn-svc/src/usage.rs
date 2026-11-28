@@ -83,7 +83,8 @@ pub fn gather_with(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accou
         return Vec::new();
     }
     let now = thegn_core::util::now();
-    let homes = usage::discover_homes(&candidate_homes(cfg, registered));
+    let mut homes = usage::discover_homes(&candidate_homes(cfg, registered));
+    homes.retain(|home| home.provider != "antigravity" || home.dir.is_dir());
 
     let mut rows: Vec<AccountUsage> = Vec::new();
     // Codex is a local file read, so it costs nothing to do inline and keeps the
@@ -143,7 +144,11 @@ pub fn gather_with(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accou
             row.stale = false;
         }
     }
-    usage::dedupe_by_identity(rows)
+    let rows = usage::dedupe_by_identity(rows);
+    for row in &rows {
+        tracing::debug!(target: "thegn::usage", account = %row.account_label, reason = ?row.reason, "usage account gathered");
+    }
+    rows
 }
 
 /// [`gather_with`] with no caller-supplied homes.
@@ -480,13 +485,19 @@ fn newest_rollout(root: &Path) -> Option<PathBuf> {
 
 fn codex_usage(home: &UsageHome, now: i64) -> AccountUsage {
     let label = home.fallback_label(".codex");
-    let unavailable =
-        |note: &str| AccountUsage::unavailable("codex", &label, note).with_home(&home.dir);
+    let unavailable = |reason: thegn_core::usage::UsageReason, note: &str| {
+        AccountUsage::unavailable("codex", &label, note)
+            .with_home(&home.dir)
+            .with_reason(reason, note)
+    };
     let Some(dir) = codex_sessions_dir(&home.dir) else {
-        return unavailable("not installed");
+        return unavailable(
+            thegn_core::usage::UsageReason::NotInstalled,
+            "not installed",
+        );
     };
     let Some(file) = newest_rollout(&dir) else {
-        return unavailable("no sessions");
+        return unavailable(thegn_core::usage::UsageReason::NoSessions, "no sessions");
     };
     match std::fs::read(&file) {
         // The per-vendor usage parser now lives behind the harness seam (one
@@ -499,9 +510,15 @@ fn codex_usage(home: &UsageHome, now: i64) -> AccountUsage {
                 u.account_label = label;
                 u.with_home(&home.dir)
             }
-            None => unavailable("no rate-limit data"),
+            None => unavailable(
+                thegn_core::usage::UsageReason::Other("no rate-limit data".into()),
+                "no rate-limit data",
+            ),
         },
-        Err(_) => unavailable("unreadable session"),
+        Err(_) => unavailable(
+            thegn_core::usage::UsageReason::Other("unreadable session".into()),
+            "unreadable session",
+        ),
     }
 }
 
@@ -515,9 +532,39 @@ fn claude_credentials(home: &Path) -> Option<thegn_core::usage::ClaudeCreds> {
 
 /// Read `<home>/.claude.json` for the account's identity (email / org / tiers).
 /// Absent on a home that has only ever been used headlessly, hence optional.
-fn claude_identity(home: &Path) -> Option<thegn_core::usage::ClaudeIdentity> {
-    let bytes = std::fs::read(home.join(".claude.json")).ok()?;
-    usage::parse_claude_identity(&bytes)
+fn claude_identity(home: &UsageHome) -> Option<thegn_core::usage::ClaudeIdentity> {
+    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    let (local, fallback) = claude_identity_paths(home, home_env.as_deref());
+    claude_identity_at(&local, fallback.as_deref())
+}
+
+fn claude_identity_paths(home: &UsageHome, home_env: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let local = home.dir.join(".claude.json");
+    let fallback = home_env
+        .map(|root| root.join(".claude"))
+        .filter(|default_home| {
+            home.origin == HomeOrigin::Default && default_home.as_path() == home.dir.as_path()
+        })
+        .map(|default_home| {
+            default_home
+                .parent()
+                .unwrap_or(&default_home)
+                .join(".claude.json")
+        });
+    (local, fallback)
+}
+
+fn claude_identity_at(
+    local: &Path,
+    fallback: Option<&Path>,
+) -> Option<thegn_core::usage::ClaudeIdentity> {
+    std::fs::read(local)
+        .ok()
+        .and_then(|bytes| usage::parse_claude_identity(&bytes))
+        .or_else(|| {
+            let bytes = std::fs::read(fallback?).ok()?;
+            usage::parse_claude_identity(&bytes)
+        })
 }
 
 fn claude_usage(
@@ -525,9 +572,18 @@ fn claude_usage(
     client: Option<&reqwest::blocking::Client>,
     home: &UsageHome,
 ) -> AccountUsage {
+    claude_usage_at(cfg, client, home, CLAUDE_USAGE_URL)
+}
+
+fn claude_usage_at(
+    cfg: &UsageConfig,
+    client: Option<&reqwest::blocking::Client>,
+    home: &UsageHome,
+    endpoint: &str,
+) -> AccountUsage {
     let identity_cache = CLAUDE_IDENTITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let identity = {
-        let parsed = claude_identity(&home.dir);
+        let parsed = claude_identity(home);
         let mut cache = identity_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -551,19 +607,36 @@ fn claude_usage(
         }
         u
     };
-    let unavailable = |note: &str| finish(AccountUsage::unavailable("claude", &label, note));
+    let unavailable = |reason: thegn_core::usage::UsageReason, note: &str| {
+        finish(AccountUsage::unavailable("claude", &label, note).with_reason(reason, note))
+    };
 
     let Some(creds) = claude_credentials(&home.dir) else {
-        return unavailable("not logged in");
+        return unavailable(thegn_core::usage::UsageReason::SignedOut, "signed out");
     };
+    if creds.token.trim().is_empty() {
+        return unavailable(thegn_core::usage::UsageReason::SignedOut, "signed out");
+    }
+    if creds
+        .expires_at
+        .is_some_and(|expires| expires <= thegn_core::util::now())
+    {
+        return unavailable(
+            thegn_core::usage::UsageReason::SessionExpired,
+            "session expired",
+        );
+    }
     if !cfg.allow_network {
-        return unavailable("network off");
+        return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
     let Some(client) = client else {
-        return unavailable("no http client");
+        return unavailable(
+            thegn_core::usage::UsageReason::Other("no http client".into()),
+            "no http client",
+        );
     };
     let resp = client
-        .get(CLAUDE_USAGE_URL)
+        .get(endpoint)
         .header("Authorization", format!("Bearer {}", creds.token))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("anthropic-version", "2023-06-01")
@@ -582,15 +655,45 @@ fn claude_usage(
                     u.rate_limit_tier = creds.rate_limit_tier.clone();
                     finish(u)
                 }
-                None => unavailable("no windows"),
+                None => unavailable(
+                    thegn_core::usage::UsageReason::Other("no windows".into()),
+                    "no windows",
+                ),
             },
-            Err(_) => unavailable("read failed"),
+            Err(_) => unavailable(
+                thegn_core::usage::UsageReason::Other("read failed".into()),
+                "read failed",
+            ),
         },
-        // 401 here means the on-disk token expired — worth saying plainly,
-        // since the fix (re-run the harness once) is not obvious from "HTTP 401".
-        Ok(r) if r.status().as_u16() == 401 => unavailable("token expired"),
-        Ok(r) => unavailable(&format!("HTTP {}", r.status().as_u16())),
-        Err(_) => unavailable("fetch failed"),
+        Ok(r) if r.status().as_u16() == 401 => unavailable(
+            thegn_core::usage::UsageReason::SessionExpired,
+            "session expired",
+        ),
+        Ok(r) if r.status().as_u16() == 429 => {
+            let retry_after = r
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string);
+            unavailable(
+                thegn_core::usage::UsageReason::RateLimited { retry_after },
+                "rate limited",
+            )
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            unavailable(
+                thegn_core::usage::UsageReason::Http(status),
+                &format!("HTTP {status}"),
+            )
+        }
+        Err(error) if error.is_timeout() || error.is_connect() => {
+            unavailable(thegn_core::usage::UsageReason::Unreachable, "unreachable")
+        }
+        Err(_) => unavailable(
+            thegn_core::usage::UsageReason::Other("fetch failed".into()),
+            "fetch failed",
+        ),
     }
 }
 
@@ -637,10 +740,12 @@ fn antigravity_usage(
     now: i64,
 ) -> AccountUsage {
     let Some(token) = antigravity_token() else {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "no local token");
+        return AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
+            .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out");
     };
     if !cfg.allow_network {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "network off");
+        return AccountUsage::unavailable("antigravity", "Antigravity", "live fetch off")
+            .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
     let Some(client) = client else {
         return AccountUsage::unavailable("antigravity", "Antigravity", "no http client");
@@ -658,11 +763,35 @@ fn antigravity_usage(
             }),
             Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "read failed"),
         },
-        Ok(r) => AccountUsage::unavailable(
-            "antigravity",
-            "Antigravity",
-            format!("HTTP {}", r.status().as_u16()),
-        ),
+        Ok(r) if r.status().as_u16() == 429 => {
+            let retry_after = r
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string);
+            AccountUsage::unavailable("antigravity", "Antigravity", "rate limited").with_reason(
+                thegn_core::usage::UsageReason::RateLimited { retry_after },
+                "rate limited",
+            )
+        }
+        Ok(r) if r.status().as_u16() == 401 => {
+            AccountUsage::unavailable("antigravity", "Antigravity", "session expired").with_reason(
+                thegn_core::usage::UsageReason::SessionExpired,
+                "session expired",
+            )
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            AccountUsage::unavailable("antigravity", "Antigravity", format!("HTTP {status}"))
+                .with_reason(
+                    thegn_core::usage::UsageReason::Http(status),
+                    format!("HTTP {status}"),
+                )
+        }
+        Err(error) if error.is_timeout() || error.is_connect() => {
+            AccountUsage::unavailable("antigravity", "Antigravity", "unreachable")
+                .with_reason(thegn_core::usage::UsageReason::Unreachable, "unreachable")
+        }
         Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "fetch failed"),
     }
 }
@@ -688,12 +817,215 @@ mod tests {
     }
 
     #[test]
+    fn default_home_identity_reads_home_level_fallback_file() {
+        let root = tempfile::tempdir().unwrap();
+        let default_home = root.path().join(".claude");
+        std::fs::create_dir(&default_home).unwrap();
+        let fallback = root.path().join(".claude.json");
+        std::fs::write(
+            &fallback,
+            br#"{"oauthAccount":{"emailAddress":"person@example.com","organizationName":"Acme"}}"#,
+        )
+        .unwrap();
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: default_home,
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        let (local, fallback_path) = claude_identity_paths(&home, Some(root.path()));
+        assert_eq!(fallback_path.as_deref(), Some(fallback.as_path()));
+        let identity = claude_identity_at(&local, fallback_path.as_deref())
+            .expect("home-level identity fallback");
+        assert_eq!(identity.email.as_deref(), Some("person@example.com"));
+    }
+
+    #[test]
     fn gather_disabled_is_empty() {
         let cfg = UsageConfig {
             enabled: false,
             ..Default::default()
         };
         assert!(gather(&cfg).is_empty());
+    }
+
+    #[test]
+    fn claude_local_credentials_classify_signed_out_expired_and_consent_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("fixture".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_usage(&cfg, None, &home).reason,
+            thegn_core::usage::UsageReason::SignedOut
+        );
+
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"x","expiresAt":"2000-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        // No client is supplied. SessionExpired proves the expired path returns
+        // before constructing or sending an HTTP request.
+        assert_eq!(
+            claude_usage(&cfg, None, &home).reason,
+            thegn_core::usage::UsageReason::SessionExpired
+        );
+
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_usage(&cfg, None, &home).reason,
+            thegn_core::usage::UsageReason::Other("no http client".into())
+        );
+        let consent_cfg = UsageConfig {
+            allow_network: false,
+            ..cfg
+        };
+        assert_eq!(
+            claude_usage(&consent_cfg, None, &home).reason,
+            thegn_core::usage::UsageReason::ConsentOff
+        );
+    }
+
+    #[test]
+    fn absent_antigravity_home_produces_no_row() {
+        let missing = std::env::temp_dir().join(format!(
+            "tg-antigravity-missing-{}",
+            thegn_core::util::now()
+        ));
+        let cfg = UsageConfig {
+            accounts: vec![thegn_core::usage::UsageAccount {
+                name: "missing".into(),
+                provider: "antigravity".into(),
+                dir: missing.display().to_string(),
+                ..Default::default()
+            }],
+            ..hermetic(&["antigravity"])
+        };
+        assert!(gather(&cfg).is_empty());
+    }
+
+    #[test]
+    fn codex_missing_sessions_has_structured_no_sessions_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sessions")).unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        assert_eq!(
+            codex_usage(&home, 0).reason,
+            thegn_core::usage::UsageReason::NoSessions
+        );
+    }
+
+    #[test]
+    fn codex_missing_install_has_structured_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        assert_eq!(
+            codex_usage(&home, 0).reason,
+            thegn_core::usage::UsageReason::NotInstalled
+        );
+    }
+
+    #[test]
+    fn claude_http_states_preserve_retry_after_status_and_connect_failure() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"x"}}"#,
+        )
+        .unwrap();
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let url = format!("http://{addr}/usage");
+        let limited = claude_usage_at(&cfg, Some(&client), &home, &url);
+        server.join().unwrap();
+        assert_eq!(
+            limited.reason,
+            thegn_core::usage::UsageReason::RateLimited {
+                retry_after: Some("37".into())
+            }
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let unavailable =
+            claude_usage_at(&cfg, Some(&client), &home, &format!("http://{addr}/usage"));
+        server.join().unwrap();
+        assert_eq!(
+            unavailable.reason,
+            thegn_core::usage::UsageReason::Http(503)
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let unreachable =
+            claude_usage_at(&cfg, Some(&client), &home, &format!("http://{addr}/usage"));
+        assert_eq!(
+            unreachable.reason,
+            thegn_core::usage::UsageReason::Unreachable
+        );
     }
 
     /// A config that touches nothing outside what the test sets up: no profile
