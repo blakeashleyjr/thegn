@@ -1520,10 +1520,13 @@ test-apply-backend:
     python3 -B test/apply_backend_test.py
 
 # Supply-chain policy: every external GitHub Action is pinned to an immutable
-# commit SHA, recursively through local composite actions. Pure YAML scan; no
-# Cargo, no network. Also self-test the local act credential and cleanup guard.
+# commit SHA, recursively through local composite actions. Also check sandbox
+# publication authority, input handling, generation binding, and receipt rules.
+# Pure local checks; no Cargo or network. Also self-test the local act guard.
 test-action-pins:
     python3 -B test/action_pin_test.py
+    python3 -B .github/scripts/sandbox-image-receipt.py self-test
+    python3 -B .github/scripts/sandbox-image-receipt.py check-workflow
     python3 -B test/act_guard.py --self-test
 
 # THE-789: the nextest isolate-state setup script tolerates /tmp churn.

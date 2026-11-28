@@ -38,6 +38,9 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      workflow_sha: ${{ steps.source.outputs.workflow_sha }}
     steps:
       - name: Require main for manual dispatch
         env:
@@ -52,13 +55,17 @@ jobs:
       - name: Validate image tag
         id: tag
         env:
+          EVENT: ${{ github.event_name }}
           REQUESTED_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           t="$REQUESTED_TAG"
-          [ -n "$t" ] || t="${REF_NAME#sandbox-image-}"
-          [[ "$t" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+          if [[ -z "$t" && "$EVENT" == push ]]; then
+            t="${REF_NAME#sandbox-image-}"
+          fi
+          [[ ${#t} -le 64 && "$t" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
             echo "::error::invalid image tag"
             exit 1
           }
@@ -82,9 +89,20 @@ jobs:
             }
             git fetch --no-tags origin main "refs/tags/$REF_NAME:refs/tags/$REF_NAME"
             sha="$(git rev-parse --verify "refs/tags/$REF_NAME^{commit}")"
+            tag_object="$(git rev-parse --verify "refs/tags/$REF_NAME")"
+            [[ "$(git cat-file -t "$tag_object")" == tag ]] || {
+              echo "::error::sandbox image publication tag must be annotated"
+              exit 1
+            }
+            tag_header="$(git cat-file tag "$tag_object" | sed -n '/^$/q; s/^tag //p')"
+            [[ "$tag_header" == "$REF_NAME" ]] || {
+              echo "::error::tag object name does not match the requested publication ref"
+              exit 1
+            }
           elif [[ "$EVENT" == workflow_dispatch ]]; then
             sha="$DISPATCH_SHA"
             git cat-file -e "$sha^{commit}"
+            tag_object=""
           else
             echo "::error::unsupported sandbox image event"
             exit 1
@@ -93,7 +111,11 @@ jobs:
             echo "::error::sandbox image source is not on main's lineage"
             exit 1
           }
+          tree="$(git rev-parse --verify "$sha^{tree}")"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
+          echo "workflow_sha=$GITHUB_WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
   build:
     needs: admit
     permissions:
@@ -127,6 +149,7 @@ jobs:
   manifest:
     needs: [admit, build]
     runs-on: ubuntu-24.04
+    environment: sandbox-image-publication
     permissions:
       contents: read
       packages: write
@@ -141,47 +164,24 @@ jobs:
         with:
           name: image-arm64
           path: images/arm64
-      - name: record the destination tag before publishing
-        id: prior
+      - name: recheck admitted publication tag identity
+        if: github.event_name == 'push'
         env:
-          TAG: ${{ needs.admit.outputs.tag }}
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
+          REF_NAME: ${{ github.ref_name }}
+          ADMITTED_TAG_OBJECT: ${{ needs.admit.outputs.tag_object }}
+          ADMITTED_SHA: ${{ needs.admit.outputs.sha }}
         run: |
           set -euo pipefail
-          printf '%s' "$REGISTRY_TOKEN" | podman login ghcr.io -u "$ACTOR" \
-            --authfile "$HOME/.docker/config.json" --password-stdin
-          tag_digest() {
-            local raw err status=0
-            raw="$(mktemp)"; err="$(mktemp)"
-            skopeo inspect --raw --authfile "$HOME/.docker/config.json" \
-              "docker://$IMAGE:$TAG" >"$raw" 2>"$err" || status=$?
-            if [[ $status == 0 ]]; then
-              digest="sha256:$(sha256sum "$raw" | cut -d ' ' -f1)" || {
-                rm -f "$raw" "$err"
-                return 1
-              }
-              rm -f "$raw" "$err"
-              echo "$digest"
-            elif grep -qiE 'manifest unknown|name unknown' "$err"; then
-              rm -f "$raw" "$err"
-              echo absent
-            else
-              cat "$err" >&2
-              rm -f "$raw" "$err"
-              return 1
-            fi
-          }
-          prior="$(tag_digest)" || {
-            echo "::error::could not read $IMAGE:$TAG before publishing"
+          remote="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" \
+            "refs/tags/$REF_NAME" "refs/tags/$REF_NAME^{}")"
+          object="$(awk -v ref="refs/tags/$REF_NAME" '$2 == ref {print $1}' <<< "$remote")"
+          peeled="$(awk -v ref="refs/tags/$REF_NAME^{}" '$2 == ref {print $1}' <<< "$remote")"
+          [[ -n "$object" && -n "$peeled" \
+            && "$object" == "$ADMITTED_TAG_OBJECT" \
+            && "$peeled" == "$ADMITTED_SHA" ]] || {
+            echo "::error::publication tag moved or was recreated after admission"
             exit 1
           }
-          [[ "$prior" == absent || "$prior" =~ ^sha256:[a-f0-9]{64}$ ]] || {
-            echo "::error::registry returned an invalid destination tag digest"
-            exit 1
-          }
-          echo "destination tag $IMAGE:$TAG was $prior before this run"
-          echo "digest=$prior" >> "$GITHUB_OUTPUT"
       - name: push per-arch archives by digest
         id: arch
         env:
@@ -226,7 +226,8 @@ jobs:
               exit 1
             }
           done
-          podman manifest create --authfile "$HOME/.docker/config.json" "$IMAGE:$TAG" \
+          manifest_ref="$TAG-manifest-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          podman manifest create --authfile "$HOME/.docker/config.json" "$IMAGE:$manifest_ref" \
             "docker://$IMAGE@$amd64_digest" \
             "docker://$IMAGE@$arm64_digest"
           tag_digest() {
@@ -251,22 +252,27 @@ jobs:
             fi
           }
           now="$(tag_digest)" || {
-            echo "::error::could not re-read $IMAGE:$TAG before pushing"
+            echo "::error::could not re-read $IMAGE:$TAG before promotion"
             exit 1
           }
-          if [[ "$now" != "$PRIOR_DIGEST" ]]; then
-            echo "::error::destination tag $IMAGE:$TAG moved during this run" \
-              "(expected $PRIOR_DIGEST, found $now); not published"
-            exit 1
-          fi
           list_digest_file=manifest-digest.txt
           podman manifest push --all --digestfile "$list_digest_file" \
-            --authfile "$HOME/.docker/config.json" "$IMAGE:$TAG" "docker://$IMAGE:$TAG"
+            --authfile "$HOME/.docker/config.json" "$IMAGE:$manifest_ref" \
+            "docker://$IMAGE:$manifest_ref"
           list_digest="$(cat "$list_digest_file")"
           [[ "$list_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
             echo "::error::registry returned an invalid manifest digest"
             exit 1
           }
+          if [[ "$now" != absent && "$now" != "$list_digest" ]]; then
+            echo "::error::destination $IMAGE:$TAG already names another generation" \
+              "($now); this generation is retained at $IMAGE:$manifest_ref"
+            exit 1
+          fi
+          if [[ "$now" == absent ]]; then
+            podman manifest push --all --authfile "$HOME/.docker/config.json" \
+              "$IMAGE:$manifest_ref" "docker://$IMAGE:$TAG"
+          fi
           echo "amd64_digest=$amd64_digest" >> "$GITHUB_OUTPUT"
           echo "arm64_digest=$arm64_digest" >> "$GITHUB_OUTPUT"
           echo "digest=$list_digest" >> "$GITHUB_OUTPUT"
@@ -357,6 +363,45 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.arm64_digest }}
           push-to-registry: true
+      - name: write verified publication receipt
+        env:
+          TAG: ${{ needs.admit.outputs.tag }}
+          SOURCE_SHA: ${{ needs.admit.outputs.sha }}
+          SOURCE_TREE: ${{ needs.admit.outputs.tree }}
+          WORKFLOW_SHA: ${{ needs.admit.outputs.workflow_sha }}
+          AMD64_DIGEST: ${{ steps.push.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.push.outputs.arm64_digest }}
+          MANIFEST_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg workflow ".github/workflows/sandbox-image.yml" \
+            --arg tag "$TAG" \
+            --arg source_commit "$SOURCE_SHA" \
+            --arg source_tree "$SOURCE_TREE" \
+            --arg workflow_sha "$WORKFLOW_SHA" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg amd64 "$AMD64_DIGEST" \
+            --arg arm64 "$ARM64_DIGEST" \
+            --arg manifest "$MANIFEST_DIGEST" \
+            '{schema: 1, repository: $repository, workflow: $workflow,
+              tag: $tag, source: {commit: $source_commit, tree: $source_tree},
+              workflow_sha: $workflow_sha, generation: {run_id: $run_id,
+              run_attempt: $run_attempt}, subjects: {amd64: $amd64,
+              arm64: $arm64, manifest: $manifest}}' > sandbox-image-receipt.json
+      - name: attest verified publication receipt
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sandbox-image-receipt.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sandbox-image-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sandbox-image-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
       - name: print the list digest (pin as DEFAULT_BASE_DIGEST)
         env:
           LIST_DIGEST: ${{ steps.push.outputs.digest }}
