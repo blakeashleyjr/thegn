@@ -475,8 +475,9 @@ of the same run id fetches the new attempt's log. A pre-v103 cached log has no
 attempt and is not reused when the provider reports one.
 When the current provider context is known, `ci logs` and the control API's
 `ci.logs` fetch again instead of reusing a cached log from another context.
-If the current context is unknown, the cached row is still used. The PR queue
-quotes a cached log only when its recorded context matches the current one.
+If the current context is unknown, cached logs are not treated as current and
+the CLI/API fetches from the provider. The PR queue quotes a cached log only
+when its recorded context matches the current one.
 If run detail is unavailable or the job is not listed, `ci logs` still prints
 the log without a job name or head, warns, and does not cache it. With `--json`,
 the warnings are in a `warnings` array (empty for a cached log); the control

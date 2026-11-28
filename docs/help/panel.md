@@ -362,15 +362,15 @@ and a message starting `no-provider:`. `ci.runs` never serves a cached list
 for a worktree with no provider.
 
 Cached run lists are shown when their recorded provider context matches the
-worktree's current context. A different or unknown cached context shows
-"refresh pending (g)" until refresh; when local origin context is unavailable,
-including for remote worktrees, the cached display is kept. CI autofix gives
+worktree's current context. A different cached context shows "refresh pending
+(g)" until refresh; when current provider context is unavailable, cached rows
+are withheld from current-state summaries. CI autofix gives
 the PR-queue agent a redacted log excerpt starting 20 lines before the first
 recognised failure, or the newest lines if none is found; omitted lines are
 marked.
 Sidebar attention follows the same provider-context rule: a cached CI
 failure from another context does not mark a worktree for attention, while an
-unknown current context keeps the cached failure.
+unknown current context does not count a cached failure as current.
 It also skips runs cached for another branch, or with no recorded branch, in
 the sidebar and **attention**; when the current branch is unknown, cached runs
 still count.
