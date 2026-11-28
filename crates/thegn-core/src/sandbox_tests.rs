@@ -1885,7 +1885,7 @@ fn ensure_preserves_typed_refusal_before_oci_side_effects() {
 }
 
 #[test]
-fn compose_refusal_tracks_only_unenforced_restrictions() {
+fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
     let mut base = spec(Backend::Docker);
     base.compose = Some("compose.yml".into());
     base.ports.clear();
@@ -1905,6 +1905,10 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
         (
             "drop_capabilities",
             Box::new(|s| s.drop_capabilities.push("ALL".into())),
+        ),
+        (
+            "add_capabilities",
+            Box::new(|s| s.add_capabilities.push("NET_ADMIN".into())),
         ),
         (
             "seal_home",
@@ -1946,6 +1950,12 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
         ),
         ("cpu", Box::new(|s| s.limits.cpu = Some("1".into()))),
         ("memory", Box::new(|s| s.limits.memory = Some("1g".into()))),
+        ("ports", Box::new(|s| s.ports.push("8080:80".into()))),
+        ("gpu", Box::new(|s| s.gpu = Some("all".into()))),
+        (
+            "volumes",
+            Box::new(|s| s.volumes.push(("data".into(), "/data".into()))),
+        ),
     ] {
         let mut candidate = base.clone();
         set(&mut candidate);
@@ -1965,20 +1975,6 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
         "VPN must refuse Compose"
     );
     for (field, set) in [
-        (
-            "ports",
-            Box::new(|s: &mut SandboxSpec| s.ports.push("8080:80".into()))
-                as Box<dyn Fn(&mut SandboxSpec)>,
-        ),
-        ("gpu", Box::new(|s| s.gpu = Some("all".into()))),
-        (
-            "volumes",
-            Box::new(|s| s.volumes.push(("data".into(), "/data".into()))),
-        ),
-        (
-            "add_capabilities",
-            Box::new(|s| s.add_capabilities.push("NET_ADMIN".into())),
-        ),
         (
             "cpu_total_off",
             Box::new(|s| s.limits.cpu_total = Some("off".into())),
