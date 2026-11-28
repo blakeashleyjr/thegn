@@ -15376,25 +15376,48 @@ async fn event_loop<T: Terminal>(
                 ),
                 RefreshKind::Usage(p) => {
                     let p = *p;
+                    let accounts = thegn_core::usage::merge_last_good(
+                        &model.usage,
+                        p.accounts,
+                        thegn_core::util::now(),
+                    );
                     // A poll that returns identical numbers must leave the frame
                     // alone, or a five-minute cadence becomes a five-minute
                     // repaint source on an idle machine. `tokens: None` means
                     // this poll skipped the (hourly) transcript scan — keep the
                     // last rollup rather than blanking the block.
-                    let accounts_moved =
-                        model.usage != p.accounts || model.usage_history != p.history;
+                    let accounts_moved = model.usage.len() != accounts.len()
+                        || accounts.iter().any(|account| account.stale)
+                        || model.usage.iter().zip(&accounts).any(|(old, new)| {
+                            old.provider != new.provider
+                                || old.account_label != new.account_label
+                                || old.plan != new.plan
+                                || old.windows != new.windows
+                                || old.state != new.state
+                                || old.stale != new.stale
+                                || old.note != new.note
+                                || old.key != new.key
+                                || old.email != new.email
+                                || old.org != new.org
+                                || old.seat_tier != new.seat_tier
+                                || old.rate_limit_tier != new.rate_limit_tier
+                                || old.home != new.home
+                                || old.tokens != new.tokens
+                        });
+                    let history_moved = model.usage_history != p.history;
                     // Every poll, not only ones whose numbers moved: a standing
                     // alert's periodic reminder is driven by elapsed time.
                     let alerted = crate::handlers::usage_alert::observe_and_route(
                         &mut usage_alert_state,
-                        &p.accounts,
+                        &accounts,
                         &current_config.usage.effective_alerts(),
                         &mut toasts,
                         &notify_state,
                     );
-                    if accounts_moved {
-                        model.usage = p.accounts;
-                        model.usage_history = p.history;
+                    model.usage = accounts;
+                    model.usage_history = p.history;
+                    if accounts_moved || history_moved {
+                        dirty = true;
                     }
                     // Proxy spend moves independently of account quota; apply it
                     // whenever it changed so the spend block repaints on its own.
@@ -15420,7 +15443,7 @@ async fn event_loop<T: Terminal>(
                         model.usage_tokens.as_ref(),
                         &model.usage_cfg,
                     );
-                    if accounts_moved || alerted {
+                    if alerted {
                         dirty = true;
                     }
                 }

@@ -136,6 +136,13 @@ pub fn gather_with(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accou
             .position(|p| *p == r.provider)
             .unwrap_or(usize::MAX)
     });
+    let now = thegn_core::util::now();
+    for row in &mut rows {
+        if row.state == thegn_core::usage::UsageState::Ok {
+            row.fetched_at = Some(now);
+            row.stale = false;
+        }
+    }
     usage::dedupe_by_identity(rows)
 }
 

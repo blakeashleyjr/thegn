@@ -108,9 +108,13 @@ pub struct AccountUsage {
     pub account_label: String,
     /// Plan tier when known (`"max"`, `"pro"`, Codex `plan_type`…).
     pub plan: Option<String>,
-    /// Windows to render (empty when `state != Ok`).
+    /// Windows to render (may be retained from a prior success when stale).
     pub windows: Vec<UsageWindow>,
     pub state: UsageState,
+    /// Unix seconds when these windows were last fetched successfully.
+    pub fetched_at: Option<i64>,
+    /// The current poll failed after a successful snapshot; windows are retained.
+    pub stale: bool,
     /// A short reason shown when `Unavailable` (`"not logged in"`, `"no session"`…).
     pub note: Option<String>,
     /// Stable identity of the account this row is about, used to dedupe rows
@@ -224,6 +228,8 @@ impl AccountUsage {
             plan: None,
             windows: Vec::new(),
             state,
+            fetched_at: None,
+            stale: false,
             note: None,
             // Falls back to the provider id so a row always has *some* key; a
             // real identity replaces it via `with_identity`.
@@ -343,6 +349,44 @@ impl AccountUsage {
                 Some(best) if best.used_percent >= w.used_percent => Some(best),
                 _ => Some(w),
             })
+    }
+}
+
+/// Keep the last successful windows when the corresponding account fails to
+/// refresh. Rows are matched by provider and credential home, never by their
+/// display label. The returned list follows `new`: removed accounts disappear.
+pub fn merge_last_good(prev: &[AccountUsage], mut new: Vec<AccountUsage>, now: i64) -> Vec<AccountUsage> {
+    for account in &mut new {
+        if account.state == UsageState::Ok {
+            account.fetched_at.get_or_insert(now);
+            account.stale = false;
+            continue;
+        }
+        let previous = prev.iter().find(|old| {
+            old.provider == account.provider && old.home == account.home
+        });
+        if let Some(previous) = previous.filter(|old| {
+            (old.state == UsageState::Ok || old.stale) && !old.windows.is_empty()
+        }) {
+            account.windows.clone_from(&previous.windows);
+            account.fetched_at = previous.fetched_at;
+            account.stale = true;
+        }
+    }
+    new
+}
+
+/// Format the age of a successful usage snapshot for a stale-row annotation.
+pub fn fmt_age_ago(fetched_at: i64, now: i64) -> String {
+    let seconds = now.saturating_sub(fetched_at).max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
     }
 }
 
@@ -1359,6 +1403,82 @@ pub fn parse_antigravity_quota(bytes: &[u8], now: i64) -> Option<AccountUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn last_good(label: &str, home: &str, pct: f32) -> AccountUsage {
+        let mut account = AccountUsage::ok(
+            "claude",
+            label,
+            Some("max".into()),
+            vec![UsageWindow::new("5h", pct, None)],
+        )
+        .with_home(home);
+        account.fetched_at = Some(100);
+        account
+    }
+
+    #[test]
+    fn merge_last_good_replaces_success_and_stamps_missing_timestamp() {
+        let prev = [last_good("work", "/profiles/work", 40.0)];
+        let new = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 55.0, None)],
+        )
+        .with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![new], 200);
+        assert_eq!(merged[0].windows[0].used_percent, 55.0);
+        assert_eq!(merged[0].fetched_at, Some(200));
+        assert!(!merged[0].stale);
+    }
+
+    #[test]
+    fn merge_last_good_keeps_windows_and_marks_failed_row_stale() {
+        let prev = [last_good("work", "/profiles/work", 40.0)];
+        let failed = AccountUsage::unavailable("claude", "work", "fetch failed")
+            .with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![failed], 200);
+        assert_eq!(merged[0].state, UsageState::Unavailable);
+        assert_eq!(merged[0].note.as_deref(), Some("fetch failed"));
+        assert_eq!(merged[0].windows[0].used_percent, 40.0);
+        assert_eq!(merged[0].fetched_at, Some(100));
+        assert!(merged[0].stale);
+        let retried = merge_last_good(
+            &merged,
+            vec![AccountUsage::unavailable("claude", "work", "still offline")
+                .with_home("/profiles/work")],
+            300,
+        );
+        assert_eq!(retried[0].windows[0].used_percent, 40.0);
+        assert_eq!(retried[0].fetched_at, Some(100));
+        assert!(retried[0].stale);
+    }
+
+    #[test]
+    fn merge_last_good_keeps_new_accounts_and_drops_removed_accounts() {
+        let prev = [last_good("removed", "/profiles/removed", 40.0)];
+        let new = AccountUsage::ok(
+            "codex",
+            "new",
+            None,
+            vec![UsageWindow::new("weekly", 20.0, None)],
+        )
+        .with_home("/profiles/new");
+        let merged = merge_last_good(&prev, vec![new], 200);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].account_label, "new");
+    }
+
+    #[test]
+    fn merge_last_good_matches_provider_and_home_not_display_label() {
+        let prev = [last_good("old label", "/profiles/work", 40.0)];
+        let failed = AccountUsage::unavailable("claude", "renamed", "offline")
+            .with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![failed], 200);
+        assert_eq!(merged[0].account_label, "renamed");
+        assert_eq!(merged[0].windows[0].used_percent, 40.0);
+        assert!(merged[0].stale);
+    }
 
     fn cand(provider: &str, dir: &str, origin: HomeOrigin) -> HomeCandidate {
         HomeCandidate {
