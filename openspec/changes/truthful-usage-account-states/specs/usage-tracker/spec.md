@@ -33,3 +33,15 @@ whitespace in names, and identify the default Claude account from either its
 home identity file or `$HOME/.claude.json`. An organization named
 `<email>'s Organization` SHALL be presented as personal. Raw identity values
 remain available on the account snapshot.
+
+### Requirement: Usage overlay groups provider accounts
+
+The usage overlay SHALL group accounts in `[usage] providers` order and sort
+each provider's reporting accounts by peak usage descending. Each available
+window SHALL show a 24-cell bar, a percentage, and its reset information. Stale
+snapshots SHALL be dimmed and labelled with the age of their last successful
+fetch. Empty discovery and disabled usage SHALL have distinct explanatory
+states. When all discovered Claude accounts have `ConsentOff`, the overlay
+SHALL replace their individual rows with one consent banner that explains that
+Claude usage is not stored locally and names the network endpoint receiving the
+saved token when consent is enabled.

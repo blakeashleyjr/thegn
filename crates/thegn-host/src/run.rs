@@ -15472,6 +15472,8 @@ async fn event_loop<T: Terminal>(
                         &model.usage_history,
                         model.usage_tokens.as_ref(),
                         &model.usage_cfg,
+                        cols,
+                        rows,
                     );
                     if alerted {
                         dirty = true;
@@ -15591,6 +15593,8 @@ async fn event_loop<T: Terminal>(
                             &model.usage_history,
                             model.usage_tokens.as_ref(),
                             &model.usage_cfg,
+                            cols,
+                            rows,
                         );
                     }
                 }
@@ -24812,6 +24816,8 @@ async fn event_loop<T: Terminal>(
                                                     &model.usage_history,
                                                     model.usage_tokens.as_ref(),
                                                     &model.usage_cfg,
+                                                    cols,
+                                                    rows,
                                                 )
                                             });
                                         }
@@ -27948,6 +27954,8 @@ async fn event_loop<T: Terminal>(
                                         &model.usage_history,
                                         model.usage_tokens.as_ref(),
                                         &model.usage_cfg,
+                                        cols,
+                                        rows,
                                     )
                                 });
                                 crate::actions::spawn_usage(
