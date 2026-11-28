@@ -660,6 +660,10 @@ warning; thegn does not use the agent's default account instead. A split
 preset adds its tab only after at least one pane starts; failed panes appear on
 the status line, in a toast and in the notification inbox, as above.
 
+Configured bundle dotfiles are prepared before a pane starts. If their staging,
+publication, or materialization-signature write fails, the configured launch is
+refused so no pane can use a HOME whose prepared state was not recorded.
+
 Env overrides exist for the knobs a CI job or launcher would flip —
 `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,
 `THEGN_LOG_LEVEL`, … (`thegn config explain <key>` shows whether an env var

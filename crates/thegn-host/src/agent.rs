@@ -7396,22 +7396,18 @@ pub(crate) fn dotfiles_launch_gate(
 }
 
 pub(crate) fn dotfiles_launch_gate_with_notice(
-    cfg: &Config,
+    _cfg: &Config,
     worktree: &str,
     choice: &str,
     failure: anyhow::Error,
     notify: impl FnOnce(&str, &str),
 ) -> anyhow::Result<()> {
-    if is_configured_entry(cfg, choice) {
-        let detail = format!("{failure:#}");
-        return Err(failure.context(format!(
-            "refusing to launch `{choice}`: its bundle HOME could not be prepared: {detail}"
-        )));
-    }
-    let text = format!("{failure:#}; the shell launches without it");
+    let text = format!(
+        "refusing to launch `{choice}`: its bundle HOME could not be prepared: {failure:#}"
+    );
     thegn_core::msg::warn(&text);
     notify(worktree, &text);
-    Ok(())
+    Err(failure.context(text))
 }
 
 fn is_configured_entry(cfg: &Config, choice: &str) -> bool {
