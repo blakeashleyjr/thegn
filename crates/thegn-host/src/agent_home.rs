@@ -57,6 +57,7 @@ pub(crate) fn resolve_personal_dotfiles(
     };
     let mut dotfiles = Vec::new();
     let mut roots: Vec<String> = Vec::new();
+    let canonical_home = home_dir.canonicalize().ok();
     for name in candidates {
         if !is_safe_dotfile_name(&name) {
             thegn_core::msg::warn(&format!(
@@ -67,13 +68,19 @@ pub(crate) fn resolve_personal_dotfiles(
         let source = home_dir.join(&name);
         // Dotfiles may intentionally link into a package store (for example
         // home-manager); follow the link explicitly and select only files.
-        match std::fs::canonicalize(&source) {
-            Ok(resolved) if std::fs::metadata(&resolved).is_ok_and(|md| md.is_file()) => {}
+        let source_allowed = match std::fs::canonicalize(&source) {
+            Ok(resolved) if std::fs::metadata(&resolved).is_ok_and(|md| md.is_file()) => {
+                dotfile_source_allowed(&resolved, canonical_home.as_deref())
+            }
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {} // Keep it selected; the staging read will report the real failure.
-        }
-        let contents = std::fs::read_to_string(&source).ok(); // best-effort: scan failure leaves upload selected; staging reports read errors
+            Err(_) => false, // Keep selected; staging reports the read failure.
+        };
+        // Do not read through a symlink outside HOME or the Nix store while
+        // scanning for portability pitfalls. Staging reports the unsafe source.
+        let contents = source_allowed
+            .then(|| std::fs::read_to_string(&source).ok())
+            .flatten();
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
@@ -112,6 +119,11 @@ pub(crate) fn resolve_personal_dotfiles(
         }
     }
     (dotfiles, roots)
+}
+
+fn dotfile_source_allowed(resolved: &Path, canonical_home: Option<&Path>) -> bool {
+    canonical_home.is_some_and(|home| resolved.starts_with(home))
+        || resolved.starts_with("/nix/store")
 }
 
 /// Dotfile configuration names represent one item directly under HOME, never
@@ -187,5 +199,23 @@ mod tests {
         } else {
             assert!(roots.is_empty());
         }
+    }
+
+    #[test]
+    fn dotfile_source_policy_allows_home_and_nix_store_but_rejects_other_roots() {
+        let home = Path::new("/home/test");
+        assert!(dotfile_source_allowed(
+            Path::new("/home/test/.zshrc"),
+            Some(home)
+        ));
+        assert!(dotfile_source_allowed(
+            Path::new("/nix/store/hash-package/share/zshrc"),
+            Some(home)
+        ));
+        assert!(!dotfile_source_allowed(
+            Path::new("/etc/passwd"),
+            Some(home)
+        ));
+        assert!(!dotfile_source_allowed(Path::new("/tmp/outside"), None));
     }
 }
