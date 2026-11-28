@@ -7459,6 +7459,18 @@ impl Config {
         let Some(path) = crate::workspace_overlay::registered_path(slug, &rows) else {
             return WorkspaceOverlay::Unconfigured;
         };
+        // Registry paths are UTF-8 strings and some producers have historically
+        // stored `Path::to_string_lossy()` output. U+FFFD may therefore stand in
+        // for distinct non-UTF-8 paths; don't let that spelling select a trusted
+        // overlay (including an explicit path binding).
+        if path.contains('\u{fffd}') {
+            let key = crate::workspace_overlay::legacy_key_for_root(Path::new(path))
+                .unwrap_or_default();
+            return WorkspaceOverlay::Refused(OverlayRefusal::LossyRepositoryPath {
+                key,
+                repo_path: path.to_string(),
+            });
+        }
         let same = |bound: &Path, root: &Path| {
             crate::workspace_overlay::lexical_same_path(bound, root)
                 || matches!(

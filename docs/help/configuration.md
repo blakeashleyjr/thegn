@@ -54,7 +54,9 @@ bound block.
 Repositories with a non-UTF-8 directory name do not select a legacy slug
 overlay; lossy path conversion could alias an unrelated trusted block. Canonical
 repository identity binding is still pending, so `repo_path` cannot represent
-every non-UTF-8 path.
+every non-UTF-8 path. A registered repository path containing the Unicode
+replacement character is also refused because it may be a lossy rendering of
+different filesystem bytes.
 
 `[env.<n>.provider] model_credentials` applies to Vercel and Sprites
 (`none` or `upload`; `proxy` and `inject` are refused). On Vercel it defaults
