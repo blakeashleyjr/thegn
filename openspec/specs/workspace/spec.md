@@ -232,6 +232,20 @@ removal hostage.
   user-invoked delete
 - **THEN** the removal proceeds and the failure is surfaced as a warning
 
+### Requirement: Trusted workspace overlays refuse lossy repository names
+
+When selecting a trusted `[workspace.<slug>]` overlay by repository root,
+thegn SHALL use only a valid UTF-8 basename for the legacy slug. A root whose
+basename is not valid UTF-8 SHALL select no legacy overlay, so lossy path
+conversion cannot alias a trusted block. An explicit path binding remains
+subject to the configured path matching rules.
+
+#### Scenario: Non-UTF-8 basename cannot select an ASCII overlay
+
+- **WHEN** a repository root has a basename containing invalid UTF-8 bytes and
+  a trusted overlay exists for its lossy ASCII spelling
+- **THEN** no trusted legacy overlay is selected for that repository
+
 ### Requirement: One-repository workspace presentation uses project vocabulary
 
 Sidebar chrome, palette/action labels, prompts, menus, help, configuration

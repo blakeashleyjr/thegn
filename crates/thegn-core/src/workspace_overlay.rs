@@ -10,10 +10,11 @@
 //! Every production consumer goes through [`resolve`] or [`resolve_for_root`] (via
 //! [`crate::config::Config::workspace_overlay`] /
 //! [`crate::config::Config::workspace_overlay_for_key`]); nothing reads
-//! `Config::workspace` directly. Today the key is still the legacy lossy
-//! basename slug. An optional `repo_path` is the explicit path mapping asked
-//! for by THE-515; the canonical binding to THE-516's `RepositoryId` (and the
-//! admitted-config revision from THE-505) is still to come. See THE-515.
+//! `Config::workspace` directly. Today the key is still the legacy basename
+//! slug (root-based selection refuses non-UTF-8 names). An optional `repo_path`
+//! is the explicit path mapping asked for by THE-515; the canonical binding to
+//! THE-516's `RepositoryId` and the admitted-config revision from THE-505 are
+//! still to come. See THE-515.
 //!
 //! What this module refuses now, independent of repository identity:
 //!
@@ -161,9 +162,12 @@ pub fn legacy_key_for_name(name: &str) -> Option<String> {
 /// Legacy overlay key for a known repository ROOT, derived purely from the
 /// path (no Git, no filesystem, safe on the UI loop). Linked-worktree paths
 /// must not be passed here: their basename is the worktree directory, not the
-/// repository.
+/// repository. Non-UTF-8 basenames have no legacy key; a lossy conversion
+/// could alias a trusted block belonging to another repository.
 pub fn legacy_key_for_root(root: &Path) -> Option<String> {
-    legacy_key_for_name(&crate::repo::repo_name_from_path(root))
+    let basename = root.file_name()?.to_str()?;
+    let name = basename.strip_suffix(".git").unwrap_or(basename);
+    legacy_key_for_name(name)
 }
 
 /// Whether a table key is a normalization fixed point.
@@ -618,6 +622,22 @@ mod tests {
         // Mixed names normalize their ASCII part only; that is the legacy key
         // and remains ambiguous across repositories until THE-516 binding.
         assert!(resolve(&t, Some("café")).overlay().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_repository_basename_never_selects_a_lossy_legacy_key() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new(&OsString::from_vec(b"/repos/foo\xff".to_vec())).to_path_buf();
+        let t = table(&["foo"]);
+
+        assert_eq!(legacy_key_for_root(&root), None);
+        assert!(matches!(
+            resolve_for_root(&t, &root, lexical_same_path),
+            WorkspaceOverlay::Unconfigured
+        ));
     }
 
     #[test]
