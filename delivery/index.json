@@ -1020,6 +1020,18 @@
       "summary": "Panel blank rows teach the focused zone's live keys (slice 1 shipped); finer contexts, fading learned chords and a which-key overlay remain."
     },
     {
+      "change": "event-driven-worktree-measurements",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2379",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "LOC and disk measurement lanes sleep while unchanged, using watcher events and a ten-minute disk backoff."
+    },
+    {
       "change": "expand-media-surfaces",
       "lifecycle": "proposed",
       "disposition": "superseded-retire",

@@ -395,7 +395,7 @@ fn order_and_cap(mut due: Vec<(ScanPriority, i64, &str)>, cap: usize) -> (Vec<St
 ///   tolerated and early ones are pulled forward, so rows re-converge into one
 ///   sweep instead of trickling one due row per pump forever. Ordered by
 ///   [`ScanPriority`], truncated to the examine cap.
-/// - **Watch:** the active row only, if cold or stale.
+/// - **Watch:** the active row only, regardless of age; the event is a change signal.
 /// - **Kick:** the active row (if cold or stale) plus cold rows, by priority,
 ///   truncated.
 ///
@@ -421,7 +421,8 @@ pub fn plan_round(
                 (ttl, Vec::new())
             }
         }
-        RoundTrigger::Watch => (ttl, targets.iter().filter(|t| t.active).collect()),
+        // A watcher callback is itself the freshness signal for the active row.
+        RoundTrigger::Watch => (0, targets.iter().filter(|t| t.active).collect()),
         RoundTrigger::Kick => (
             ttl,
             targets
@@ -1016,11 +1017,11 @@ mod tests {
         let plan = plan_round(&targets, NOW, &shape, RoundTrigger::Watch);
         assert_eq!(plan.due, vec!["/wt/active".to_string()]);
 
-        // A fresh active row: nothing.
+        // A fresh active row is due because the watcher itself signals a change.
         let last = targets.len() - 1;
         targets[last].measured_at = Some(NOW - 1);
         let plan = plan_round(&targets, NOW, &shape, RoundTrigger::Watch);
-        assert!(plan.due.is_empty(), "{:?}", plan.due);
+        assert_eq!(plan.due, vec!["/wt/active".to_string()]);
         // …but the stale background rows keep the next pump due.
         assert_eq!(plan.next_due_at, Some(NOW - 5_000 + 900));
     }
