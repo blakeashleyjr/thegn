@@ -57,7 +57,18 @@ pub(crate) fn resolve_personal_dotfiles(
     };
     let mut dotfiles = Vec::new();
     let mut roots: Vec<String> = Vec::new();
-    let canonical_home = home_dir.canonicalize().ok();
+    let canonical_home = match home_dir.canonicalize() {
+        Ok(home) => Some(home),
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::host",
+                home = %home_dir.display(),
+                %error,
+                "cannot canonicalize host home while resolving dotfiles"
+            );
+            None
+        }
+    };
     for name in candidates {
         if !is_safe_dotfile_name(&name) {
             thegn_core::msg::warn(&format!(
