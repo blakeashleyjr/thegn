@@ -188,7 +188,9 @@ The working diff, hunk by hunk, for the focused worktree. Binary and
 mode-only changes say so instead of showing hunks. If git cannot produce a
 file's diff, the preview says `diff unavailable (git failed)`. `↵` on a file
 opens line-level **staging** at every width; at Normal width it widens to Half,
-and Esc retracts that drill. At Half, the inline preview follows the cursor.
+and Esc retracts that drill. At Half, the inline preview follows the cursor;
+rapid selection follows the latest row, and results from a previous worktree
+are discarded.
 `space` stages, and `e` cycles panel width. Untracked files preview as all
 additions and are intent-added (`add -N`) only on the first stage. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an

@@ -5,14 +5,20 @@ fn submodule_scan_coalesces_refreshes_and_ignores_completion_after_reset() {
     let mut scans = ScanCoalescer::default();
     let first = scans.request().unwrap();
     assert_eq!(scans.request(), None);
-    assert_eq!(scans.request(), None);
+    for _ in 0..16 {
+        assert_eq!(scans.request(), None);
+    }
     assert!(scans.complete(first));
     let successor = scans.request().unwrap();
 
-    assert_eq!(scans.request(), None);
+    for _ in 0..16 {
+        assert_eq!(scans.request(), None);
+    }
+    assert!(scans.complete(successor));
+    let latest = scans.request().unwrap();
     scans.reset();
     let current = scans.request().unwrap();
-    assert!(!scans.complete(successor));
+    assert!(!scans.complete(latest));
     assert_eq!(scans.request(), None);
     assert!(scans.complete(current));
 }
