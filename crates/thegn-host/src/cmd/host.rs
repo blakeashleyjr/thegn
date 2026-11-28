@@ -691,6 +691,12 @@ fn promote_candidate(
              (run `thegn host discover` to list; offline peers need `--all`)"
         )
     })?;
+    if cand.node_id.trim().is_empty() {
+        anyhow::bail!(
+            "cannot promote {:?}: tailnet did not report a stable node id",
+            cand.fqdn
+        );
+    }
     let (derived, mut hc) = cand.to_host_config();
     hc.install_runtime =
         InstallConsent::from_str_validated(install).map_err(|e| anyhow::anyhow!(e))?;
@@ -699,6 +705,7 @@ fn promote_candidate(
     }
     let db = Db::open()?;
     let db_defs = db.host_defs()?;
+    check_tailnet_node_identity(cfg, &cand.fqdn, &cand.node_id, &db_defs)?;
     let name = resolve_add_name(
         name_override,
         &derived,
@@ -728,6 +735,39 @@ fn promote_candidate(
         cand.fqdn
     );
     Ok(())
+}
+
+fn check_tailnet_node_identity(
+    cfg: &Config,
+    fqdn: &str,
+    node_id: &str,
+    db_defs: &[(String, thegn_core::host_config::HostConfig)],
+) -> Result<()> {
+    let normalized_fqdn = normalize_tailnet_fqdn(fqdn);
+    let config_has_conflict = cfg.host.values().any(|existing| {
+        existing.reach == thegn_core::host_config::HostReach::Ssh
+            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
+            && existing.tailnet_node_id.as_deref() != Some(node_id)
+    });
+    let db_has_conflict = db_defs.iter().any(|(_, existing)| {
+        existing.reach == thegn_core::host_config::HostReach::Ssh
+            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
+            && existing.tailnet_node_id.as_deref() != Some(node_id)
+    });
+    if config_has_conflict || db_has_conflict {
+        anyhow::bail!(
+            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority "
+                "after reviewing the machine identity"
+        );
+    }
+    Ok(())
+}
+
+fn normalize_tailnet_fqdn(host: &str) -> String {
+    host.rsplit_once('@')
+        .map_or(host, |(_, hostname)| hostname)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// Parse-only smoke used by unit tests (the interactive paths need a live DB).
@@ -761,6 +801,38 @@ mod tests {
             resolve_add_name(None, "box", &hc, true, &occupied, &|_| false).unwrap(),
             "box"
         );
+    }
+
+    #[test]
+    fn tailnet_promotion_rejects_changed_node_identity() {
+        let (_, mut existing) = thegn_core::host_config::parse_host_target("box.example", None)
+            .unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        let definitions = vec![("box-example".into(), existing.clone())];
+        let cfg = Config::default();
+        assert!(check_tailnet_node_identity(
+            &cfg,
+            "box.example",
+            "node:replacement",
+            &definitions
+        )
+        .is_err());
+        assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &definitions)
+            .is_ok());
+        assert_eq!(definitions[0].1.tailnet_node_id, existing.tailnet_node_id);
+    }
+
+    #[test]
+    fn tailnet_promotion_rejects_changed_identity_in_config_with_dns_normalization() {
+        let (_, mut existing) = thegn_core::host_config::parse_host_target("box.example", None)
+            .unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        existing.ssh.host = "user@BOX.EXAMPLE.".into();
+        let mut cfg = Config::default();
+        cfg.host.insert("other-alias".into(), existing);
+
+        assert!(check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &[]).is_err());
+        assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &[]).is_ok());
     }
 
     #[test]

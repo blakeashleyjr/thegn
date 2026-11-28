@@ -77,6 +77,10 @@ pub struct HostConfig {
     /// `[host.<n>.ssh]` (reach = ssh) — same knobs as `[env.<n>.ssh]`.
     #[serde(skip_serializing_if = "EnvSshConfig::is_default")]
     pub ssh: EnvSshConfig,
+    /// Stable Tailscale node identity pinned during explicit tailnet promotion.
+    /// Ordinary SSH hosts leave this unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailnet_node_id: Option<String>,
     /// `[host.<n>.iroh]` (reach = iroh).
     #[serde(skip_serializing_if = "HostIrohConfig::is_default")]
     pub iroh: HostIrohConfig,
@@ -103,6 +107,7 @@ pub fn same_host_authority(a: &HostConfig, b: &HostConfig) -> bool {
                 && a.ssh.jump_host == b.ssh.jump_host
                 && a.ssh.identity == b.ssh.identity
                 && a.ssh.extra_args == b.ssh.extra_args
+                && a.tailnet_node_id == b.tailnet_node_id
         }
         HostReach::Iroh => {
             a.iroh.ticket == b.iroh.ticket
@@ -155,6 +160,7 @@ pub fn host_authority_digest(hc: &HostConfig) -> String {
             &hc.ssh.jump_host,
             &hc.ssh.identity,
             &hc.ssh.extra_args,
+            &hc.tailnet_node_id,
         )),
         HostReach::Iroh => serde_json::to_vec(&(
             hc.reach.as_str(),
@@ -1207,6 +1213,14 @@ mod tests {
         assert_eq!(
             host_authority_digest(&ssh),
             host_authority_digest(&ssh_same_authority)
+        );
+
+        let mut changed_node = ssh.clone();
+        changed_node.tailnet_node_id = Some("node:replacement".into());
+        assert!(!same_host_authority(&ssh, &changed_node));
+        assert_ne!(
+            host_authority_digest(&ssh),
+            host_authority_digest(&changed_node)
         );
     }
 
