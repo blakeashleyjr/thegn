@@ -4779,7 +4779,49 @@ fn prefixed_and_unprefixed_claims_share_the_admitted_row_and_artifact() {
     let review_id = db.claim_dispatch(alias_stage, 3, None).unwrap().unwrap();
     let review = db.get_dispatch(review_id).unwrap().unwrap();
     let review_artifact = review.artifact_path.unwrap();
-    assert!(review_artifact.starts_with(".thegn/pipeline/linear-THE-74/"));
+    assert_eq!(
+        review_artifact,
+        crate::pipeline_run::artifact_path("linear:THE-74", "code", review_id)
+    );
+}
+
+#[test]
+fn unprefixed_admission_uses_provider_identity_from_a_prior_terminal_row() {
+    use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let mut first = NewDispatch::new("linear:THE-74", "/wt/old", "coder");
+    first.stage = Some("code");
+    let first_id = db.claim_dispatch(first, 3, None).unwrap().unwrap();
+    db.update_dispatch_status(first_id, S::Done).unwrap();
+
+    let mut alias = NewDispatch::new("THE-74", "/wt/new", "reviewer");
+    alias.stage = Some("review");
+    let alias_id = db.claim_dispatch(alias, 3, None).unwrap().unwrap();
+    let alias_row = db.get_dispatch(alias_id).unwrap().unwrap();
+    assert_eq!(alias_row.issue_id, "linear:THE-74");
+    assert_eq!(
+        alias_row.artifact_path.as_deref(),
+        Some(crate::pipeline_run::artifact_path("linear:THE-74", "review", alias_id).as_str())
+    );
+}
+
+#[test]
+fn separate_providers_remain_distinct_roster_identities() {
+    let db = Db::open_memory().unwrap();
+    let mut linear = crate::issue::NewDispatch::new("linear:THE-74", "/wt/a", "coder");
+    linear.stage = Some("code");
+    let linear_id = db.claim_dispatch(linear, 3, None).unwrap().unwrap();
+
+    let mut jira = crate::issue::NewDispatch::new("jira:THE-74", "/wt/a", "coder");
+    jira.stage = Some("code");
+    let jira_id = db.claim_dispatch(jira, 3, None).unwrap().unwrap();
+    let rows = db.list_dispatch_roster().unwrap();
+
+    assert_eq!(rows.len(), 2);
+    assert_ne!(
+        db.get_dispatch(linear_id).unwrap().unwrap().artifact_path,
+        db.get_dispatch(jira_id).unwrap().unwrap().artifact_path
+    );
 }
 
 #[test]

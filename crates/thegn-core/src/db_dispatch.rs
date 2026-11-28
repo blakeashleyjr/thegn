@@ -653,6 +653,12 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare("SELECT issue_id FROM agent_dispatches")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Apply the set-status transition table using expected-status CAS.
     pub fn set_dispatch_status_checked(
         &self,
@@ -1000,11 +1006,7 @@ impl Db {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
             let issue_id = if new.stage.is_some() {
-                let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-                let mut existing_issue_ids = rows
-                    .iter()
-                    .map(|row| row.issue_id.clone())
-                    .collect::<Vec<_>>();
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
                 if let Some(parent_id) = new.parent_id
                     && let Some(parent_issue) = conn
                         .query_row(
@@ -1856,10 +1858,7 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-            let mut existing_issue_ids = rows
-                .iter()
-                .map(|row| row.issue_id.clone())
-                .collect::<Vec<_>>();
+            let mut existing_issue_ids = self.dispatch_issue_ids()?;
             if let Some(parent_id) = new.parent_id
                 && let Some(parent_issue) = conn
                     .query_row(
@@ -2181,10 +2180,7 @@ impl Db {
                 }
 
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-                let mut existing_issue_ids = rows
-                    .iter()
-                    .map(|row| row.issue_id.clone())
-                    .collect::<Vec<_>>();
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
                 existing_issue_ids.push(source_issue);
                 let issue_id = crate::pipeline_identity::admission_issue_id(
                     new.issue_id,
