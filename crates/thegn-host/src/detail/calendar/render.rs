@@ -387,19 +387,30 @@ fn agenda_table(st: &CalState) -> super::super::Section {
         .enumerate()
         .skip(window.start)
         .take(window.len())
+        .filter(|(_, event)| {
+            thegn_core::calendar::event_status_policy(event.status).agenda
+        })
         .map(|(i, e)| {
             let focused = st.pane == CalPane::Agenda && i == st.agenda_sel;
+            let status = thegn_core::calendar::event_status_policy(e.status);
             let title_tone = if focused {
                 Tok::SelAccent
-            } else if e.busy == thegn_core::calendar::Busy::Free {
+            } else if status.agenda_label.is_some()
+                || e.busy == thegn_core::calendar::Busy::Free
+            {
                 Tok::Slot(S::Dim)
             } else {
                 Tok::Slot(S::Text)
             };
+            let title = DisplayText::new(&e.title, Field::Title).into_string();
+            let title = status
+                .agenda_label
+                .map(|label| format!("{title} ({label})"))
+                .unwrap_or(title);
             vec![
                 Cell::Text(event_when(e, st), Tok::Slot(S::Dim)),
                 Cell::Text(
-                    DisplayText::new(&e.title, Field::Title).into_string(),
+                    title,
                     title_tone,
                 ),
                 Cell::Text(

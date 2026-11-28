@@ -338,6 +338,30 @@ occurrence list so a multi-day event cannot duplicate notifications.
 - **WHEN** `show_agenda` is off and a month is unavailable, stale or incomplete
 - **THEN** the month grid's own header reports that state
 
+### Requirement: Event status is consistent across calendar views
+
+The calendar SHALL use one status policy for markers, agenda rows, reminders,
+next-event selection, and busy-time views. Confirmed and tentative events SHALL
+count toward markers, reminders, next-event, and busy time. Tentative agenda
+rows MUST be visibly distinct using a terminal-safe label or dim treatment.
+Cancelled events SHALL remain visible in the agenda with a terminal-safe
+cancelled label or strike-through, but MUST NOT count toward markers, reminders,
+next-event, or busy time. A cancellation-only iCalendar component without
+`DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
+ordering.
+
+#### Scenario: A tentative event is displayed
+
+- **WHEN** a tentative event appears in the selected day
+- **THEN** it counts toward the month's event marker and is labeled or dimmed
+  in the agenda, while reminders and next-event still include it
+
+#### Scenario: A cancelled event is displayed
+
+- **WHEN** a full cancelled event appears in the selected day
+- **THEN** it remains labeled or struck through in the agenda, but is excluded
+  from the marker, reminders, next-event, and busy-time views
+
 ### Requirement: Reminders are raised through the notification system
 
 When reminders are enabled, thegn SHALL raise a notification ahead of an event

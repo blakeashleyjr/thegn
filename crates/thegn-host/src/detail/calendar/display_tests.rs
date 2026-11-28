@@ -47,6 +47,64 @@ fn transp_free_event_title_renders_dim_in_agenda() {
 }
 
 #[test]
+fn event_status_controls_markers_and_agenda_labels() {
+    use crate::chrome::S;
+    use crate::detail::{Cell, Section};
+    use crate::seg::Tok;
+    use thegn_core::calendar::{EventStatus, event_status_policy};
+
+    let date = NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
+    let mut cancelled = CalEvent::new(
+        "cancelled",
+        "Cancelled meeting",
+        EventTime::Date { date },
+        EventTime::Date {
+            date: date.succ_opt().unwrap(),
+        },
+    );
+    cancelled.status = EventStatus::Cancelled;
+    let cancelled_only = status_state(
+        BTreeMap::from([(date, vec![Arc::new(cancelled.clone())])]),
+        true,
+        None,
+    );
+    assert!(!cancelled_only.has_events(date));
+
+    let mut tentative = CalEvent::new(
+        "tentative",
+        "Maybe meeting",
+        EventTime::Date { date },
+        EventTime::Date {
+            date: date.succ_opt().unwrap(),
+        },
+    );
+    tentative.status = EventStatus::Tentative;
+    let events = vec![Arc::new(cancelled), Arc::new(tentative)];
+    let st = status_state(BTreeMap::from([(date, events)]), true, None);
+    assert!(st.has_events(date));
+    assert!(!event_status_policy(EventStatus::Cancelled).marker);
+    assert!(event_status_policy(EventStatus::Tentative).marker);
+
+    let sections = render::sections_of(&st);
+    let Some(Section::Table(table)) = sections.get(3) else {
+        panic!("agenda table missing")
+    };
+    let titles: Vec<_> = table
+        .rows
+        .iter()
+        .filter_map(|row| match row.get(1) {
+            Some(Cell::Text(label, tone)) => Some((label.as_str(), *tone)),
+            _ => None,
+        })
+        .collect();
+    assert!(titles.contains(&(
+        "Cancelled meeting (cancelled)",
+        Tok::Slot(S::Dim)
+    )));
+    assert!(titles.contains(&("Maybe meeting (tentative)", Tok::Slot(S::Dim))));
+}
+
+#[test]
 fn hostile_calendar_provider_values_stay_inside_popup_and_raw_values_survive() {
     let date = NaiveDate::from_ymd_opt(2026, 9, 13).unwrap();
     let raw = format!(
