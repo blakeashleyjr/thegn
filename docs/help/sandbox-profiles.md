@@ -38,6 +38,11 @@ personal layers. The `[sandbox.home]` atuin key and session and the dotfiles are
 not copied into the container, and thegn logs one warning per provisioning run
 when it drops them.
 
+Compose-backed sandboxes refuse launch when the selected profile or sandbox
+settings require controls Compose does not apply, including capability changes,
+port mappings, GPU access, or `[sandbox] volumes`. Compose remains an explicit
+lower-trust option only when the resolved spec requests none of those controls.
+
 A sealed container provisioned by an older thegn is scrubbed once on its next
 open: the stale atuin key, session and config, and any carried dotfile that
 still matches the host file, are removed. A mount point or a symlink target is

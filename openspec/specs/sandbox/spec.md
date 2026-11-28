@@ -169,8 +169,12 @@ launch side effects whenever the resolved spec requests restrictions Compose
 does not apply: read-only root, no-new-privileges, PID or per-pane resource
 limits, dropped capabilities, sealed home, host or disabled networking,
 hostname filters, egress policy, a custom OCI runtime, or a VPN. A Compose
-recipe with none of those unsupported requests remains launchable. A kept OCI
-container SHALL be reused for a sealed spec only when it
+recipe that requests capability additions, port mappings, GPU access, or
+`[sandbox] volumes` SHALL also be refused because Compose launch does not apply
+those resolved `SandboxSpec` fields. These refusals apply before Compose
+inspection or launch side effects. A Compose recipe with none of those
+unsupported requests remains launchable as an explicit lower-trust escape
+hatch. A kept OCI container SHALL be reused for a sealed spec only when it
 carries `thegn.seal_home=1` and binds exactly the required mounts, and a
 non-sealed spec SHALL NOT reuse a sealed container. The devenv `/nix` bind SHALL
 be tolerated only when the current spec would itself emit it. Apple containers
