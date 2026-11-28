@@ -347,6 +347,13 @@
       ]
     },
     {
+      "issue": "THE-494",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "mpris-truthful-capabilities"
+      ]
+    },
+    {
       "issue": "THE-511",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -903,13 +910,7 @@
       "issue": "THE-2782",
       "project": "Workspace Product & Observability",
       "changes": [
-        "preserve-last-good-usage"
-      ]
-    },
-    {
-      "issue": "THE-2782",
-      "project": "Workspace Product & Observability",
-      "changes": [
+        "preserve-last-good-usage",
         "truthful-usage-account-states"
       ]
     }
