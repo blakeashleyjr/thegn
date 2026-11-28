@@ -3170,6 +3170,14 @@ impl GitBackend for GixGit {
             .transpose()
             .context("resolve upstream tracking ref")?
         else {
+            // No resolvable tracking ref. A branch with no upstream
+            // configuration at all is the genuine "no upstream" state; one
+            // that names a merge ref (but whose remote cannot map it, e.g. the
+            // remote is not configured) is a failed read.
+            let key = format!("branch.{}.merge", head_ref.name().shorten());
+            if repo.config_snapshot().string(key.as_str()).is_some() {
+                anyhow::bail!("configured upstream cannot be resolved to a tracking ref");
+            }
             return Ok(None);
         };
         let Some(mut upstream) = repo

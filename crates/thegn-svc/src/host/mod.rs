@@ -1595,7 +1595,8 @@ mod tests {
         // The job-queue half of the builder poll: the script must read the
         // state dir and emit both keys the core parser requires.
         assert!(
-            HEADROOM_SCRIPT.contains(".thegn/jobs/queue"),
+            HEADROOM_SCRIPT.contains(".thegn/jobs\"")
+                && HEADROOM_SCRIPT.contains("\"$jobs\"/queue/"),
             "headroom script must read the builder runner's queue"
         );
         let out = exec_argv(

@@ -1384,7 +1384,14 @@ fn oci_control_socket_refusal(
 /// cannot apply. Reused by the candidate walk so a miss cannot fall through to
 /// a host shell.
 pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
-    (spec.backend.is_oci() && spec.compose_spec().is_some() && compose_cannot_enforce(spec)).then(
+    // Backends that cannot run Compose at all get the more specific
+    // `ComposeTarget` refusal from `ComposeTarget::for_spec`, not a policy one.
+    (matches!(
+        spec.backend,
+        Backend::Docker | Backend::Podman | Backend::PodmanRootful
+    ) && spec.compose_spec().is_some()
+        && compose_cannot_enforce(spec))
+    .then(
         || {
             "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \

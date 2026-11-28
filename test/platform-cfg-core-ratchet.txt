@@ -10,6 +10,7 @@
 # both slugs resolve to the same repository. std::os::unix::fs::symlink has no
 # portable equivalent, and the production path is platform-free
 # (util::file_identity owns the per-OS split).
+workspace_overlay.rs
 account.rs
 activity.rs
 bundle.rs

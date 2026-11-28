@@ -2311,9 +2311,14 @@ impl CiProvider for GitlabCi {
     fn trigger(
         &self,
         _loc: &GitLoc,
-        _workflow: &str,
-        _inputs: &[(String, String)],
+        workflow: &str,
+        inputs: &[(String, String)],
     ) -> Result<(), CiError> {
+        // Refuse malformed identifiers and inputs before reporting the
+        // provider limitation, so callers get the same validation errors on
+        // every provider.
+        validate_workflow_selector(workflow)?;
+        validate_trigger_inputs(inputs)?;
         Err(CiError::Unsupported(
             "GitLab pipeline creation requires an explicit ref and structured inputs".into(),
         ))

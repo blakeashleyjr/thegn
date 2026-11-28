@@ -48,6 +48,9 @@ inbox/command_tests.rs
 issue/gh_run.rs
 issue/github.rs
 plugin/proc.rs
+# projection/mod.rs: one TEST-ONLY `#[cfg(not(unix))]` test (THE-251) asserting the
+# non-Unix refusal to run an unbounded projection transport; no production cfg.
+projection/mod.rs
 share/tests.rs
 voice.rs
 vpn/tests.rs

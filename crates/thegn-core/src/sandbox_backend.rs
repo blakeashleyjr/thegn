@@ -728,7 +728,13 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
 }
 
 fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimeProbe {
-    if status == crate::sandbox_userns::UsernsStatus::Available {
+    // A setuid bwrap works without unprivileged user namespaces, so a
+    // successful probe through it is as usable as the plain one.
+    if matches!(
+        status,
+        crate::sandbox_userns::UsernsStatus::Available
+            | crate::sandbox_userns::UsernsStatus::SetuidBwrap
+    ) {
         RuntimeProbe::Present
     } else {
         RuntimeProbe::Absent

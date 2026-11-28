@@ -265,7 +265,12 @@ pub fn build(
 fn note_for(a: &AccountUsage) -> String {
     match a.state {
         UsageState::Loading => "…".to_string(),
-        UsageState::Unavailable => format!("unavailable: {}", reason_text(a)),
+        UsageState::Unavailable => match reason_text(a) {
+            // No reason and no note: say "unavailable" once, not
+            // "unavailable: unavailable".
+            reason if reason == "unavailable" => reason,
+            reason => format!("unavailable: {reason}"),
+        },
         UsageState::Ok if a.windows.is_empty() => "no windows reported".to_string(),
         UsageState::Ok => a.plan.as_deref().map(plan_label).unwrap_or_default(),
     }

@@ -6852,6 +6852,9 @@ fn control_socket_compose_spec_mount_covering_a_control_dir_is_refused() {
     let control_dir = temp.path().join("run/thegn");
     std::fs::create_dir_all(&control_dir).unwrap();
     let mut sandbox = spec(Backend::Docker);
+    // Compose cannot enforce port mappings (THE-250), which would be refused as
+    // a policy gap before the control-socket guard this test targets.
+    sandbox.ports.clear();
     sandbox.mounts.push(Mount {
         host: temp.path().display().to_string(),
         dest: temp.path().display().to_string(),
