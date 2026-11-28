@@ -644,6 +644,26 @@ row, so no mutable stage field exists on the wire for the system to advance.
 - **WHEN** a client posts a payload including the pipeline fields
 - **THEN** the created row is returned carrying every one of them
 
+### Requirement: Stage launch replay is bound to the original open request
+
+The daemon SHALL bind a stage launch id to the complete serialized `sessions.open`
+request and authenticated caller identity for the lifetime of its in-memory launch
+registry. A repeated id with an identical request and caller MAY replay the original
+session; reuse with any changed request field or caller SHALL be refused. The
+registry SHALL retain only a digest of the request, not its prompt or environment
+contents.
+
+#### Scenario: A retry repeats the same stage open
+
+- **WHEN** a stage open is retried with the same launch id, request, and caller
+- **THEN** the daemon replays the original session without opening a second one
+
+#### Scenario: A launch id is reused for a changed stage open
+
+- **WHEN** a request reuses a launch id but changes its caller, row, worktree,
+  config, prompt, or other open field
+- **THEN** the daemon refuses the request as a launch identity mismatch
+
 ### Requirement: A guarded push command inbox maps signed messages to catalog capabilities
 
 thegn SHALL optionally accept phone-initiated commands through a push command
