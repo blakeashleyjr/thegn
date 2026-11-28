@@ -195,6 +195,29 @@ wrapped by the host.
 - **WHEN** the slice policy is unpublished or `systemd-run` is unusable
 - **THEN** the server is spawned unwrapped, exactly as today
 
+### Requirement: Local server launches isolate credentials and attest executables
+
+thegn SHALL start local language servers from an empty inherited environment,
+passing only the typed process and toolchain allowlist. Credential, Git-targeting,
+loader-injection, runtime-injection, and thegn-control variables MUST be absent
+unless a future explicit broker grant authorizes a narrowly scoped value. Before
+spawn, the host SHALL resolve the configured command from absolute paths and
+record its canonical path, owner/mode, size, modification time, and SHA-256
+digest together with the supervisor generation. Immediately before spawn, the
+host SHALL refuse to launch if the executable identity changed. Secrets MUST
+NOT appear in argv, diagnostics, process metadata, or initialization options.
+
+#### Scenario: Credentials are removed from a local server environment
+
+- **WHEN** a local language server starts while credential, Git-targeting, or
+  loader-injection variables are present in the host environment
+- **THEN** the server receives only allowlisted process and toolchain variables
+
+#### Scenario: Replaced executable is refused
+
+- **WHEN** the executable bytes change after resolution but before spawn
+- **THEN** the server does not start and the launch reports an attestation failure
+
 ### Requirement: Registry commands resolve only from trusted config layers
 
 Because a registry entry is subprocess argv that runs on first use, thegn

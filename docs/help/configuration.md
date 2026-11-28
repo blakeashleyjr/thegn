@@ -151,6 +151,10 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
   A config reload restarts only servers whose registry entry changed; turning
   LSP off retires every server, while unchanged servers stay running. A changed
   server is not held back by an earlier unavailable or backoff result.
+  Local servers start with a filtered environment that omits credentials and
+  Git or loader injection settings. thegn resolves and rechecks each executable's
+  canonical path, ownership, mode, size, modification time, and SHA-256 digest
+  immediately before launch.
   If `[sandbox.limits]` sets a CPU or memory cap (`cpu_total` / `memory_total`)
   but the systemd scope is unavailable, language servers still start outside
   the thegn slice. thegn logs one warning per run that the cap could not be
