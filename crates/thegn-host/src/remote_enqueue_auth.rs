@@ -317,6 +317,7 @@ fn select_control_origin(
     for row in rows {
         if scopes.contains(&row.scope)
             && row.hostname == local_hostname
+            && row.heartbeat_at <= at_ms
             && at_ms.saturating_sub(row.heartbeat_at)
                 <= thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS
             && pid_alive(row.pid)
@@ -1041,6 +1042,15 @@ mod tests {
                 pid == live
             })
             .unwrap(),
+            Err(OriginMiss::NoLiveEndpoint)
+        );
+    }
+
+    #[test]
+    fn future_heartbeat_is_not_treated_as_a_live_endpoint() {
+        let rows = [daemon_row("/state", 41, "https://future.example", 10_001)];
+        assert_eq!(
+            select_control_origin(&rows, &scopes(), "https", 10_000, |_| true).unwrap(),
             Err(OriginMiss::NoLiveEndpoint)
         );
     }
