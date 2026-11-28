@@ -108,15 +108,20 @@ uses, or a name that maps to the same file as the old one.
 User themes live under `$XDG_CONFIG_HOME/thegn/themes` (normally
 `~/.config/thegn/themes`). Files with invalid content are ignored by the
 catalog and reported by the popup's store status. Each file must be named after
-the theme's slug; duplicate theme names are reported and ignored. A local file
-whose name matches a built-in cannot shadow that built-in.
+the theme's canonical slug (case and punctuation variants share one identity).
+Duplicate exact or normalized names are reported with their file paths and
+ignored, and a filename that does not match its embedded name is reported and
+ignored. A local file whose name normalizes to a built-in cannot shadow that
+built-in. The selected theme remains visible even when the catalog reaches its
+file limit.
 Saving or importing never replaces a theme file that already exists unless
 the builder loaded that exact file: `thegn theme import` refuses a name that
 is already taken, and **Save as** over an existing theme is refused when the
 file changed on disk after the catalog loaded it (reopen the builder to reload it).
 Saving or importing is also refused when another `.toml` theme file claims the
-same exact name or slug, even if that file's filename does not match. Rename or
-remove the claiming file before saving again.
+same normalized identity (including case, punctuation, or Unicode composition
+variants), even if that file's filename does not match. Rename or remove the
+claiming file before saving again. Built-in preset identities are reserved.
 
 The shipped Gogh importer accepts `name`, optional `variant`,
 `background`, `foreground`, `cursor`, and `color_01` through `color_16`.

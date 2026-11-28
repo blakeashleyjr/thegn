@@ -45,6 +45,33 @@ Colors SHALL be resolved into a `Palette` carried in the frame model and chrome 
 - **WHEN** a color override is not valid hex
 - **THEN** the default color is used rather than failing to render
 
+### Requirement: User theme names have one collision-safe identity
+
+Theme storage, scanning, CLI selection, the builder catalog, and palette
+resolution SHALL use one shared identity derived by NFC-normalizing the name
+and applying thegn's lowercase ASCII slug rules. Saves MUST refuse a slug
+collision with a different theme and MUST reserve identities belonging to
+built-in presets. A save may replace only the exact named theme whose loaded
+file version it is updating. Scans MUST report duplicate exact names,
+normalized identities, built-in collisions, and filename-to-name mismatches
+with the source file paths; ambiguous themes MUST be excluded from selectable
+catalogs. Palette resolution MUST fail closed for ambiguous user identities
+instead of selecting the first file. The bounded catalog MUST retain the
+configured active user theme even when it falls beyond the ordinary file cap.
+
+#### Scenario: A normalized identity collision is visible
+
+- **WHEN** multiple source files claim the same exact or normalized theme
+  identity, or a filename does not match the embedded name
+- **THEN** a deterministic warning names the affected files and the ambiguous
+  theme is not selectable
+
+#### Scenario: The active theme falls beyond the catalog limit
+
+- **WHEN** the configured user theme sorts after the bounded catalog limit
+- **THEN** scanning still loads the selected theme and reports that the
+  catalog was bounded
+
 ### Requirement: Theme reloads live via the config watch
 
 A theme change SHALL apply through the existing configuration fs-watch without a restart.

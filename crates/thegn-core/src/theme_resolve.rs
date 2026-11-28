@@ -29,13 +29,16 @@ pub fn palette_with_catalog(
     accent: &str,
     focus: &str,
 ) -> Palette {
-    let mut palette = preset(preset_name)
+    let mut palette = crate::theme::PRESETS
+        .iter()
+        .find(|name| crate::theme_identity::matches(**name, preset_name))
+        .and_then(|name| preset(*name))
         .or_else(|| {
-            let mut matches = user_themes
+            let mut candidates = user_themes
                 .iter()
-                .filter(|theme| theme.meta.name == preset_name);
-            let theme = matches.next()?;
-            if matches.next().is_some() {
+                .filter(|theme| crate::theme_identity::matches(&theme.meta.name, preset_name));
+            let theme = candidates.next()?;
+            if candidates.next().is_some() {
                 return None;
             }
             palette_from_user_theme(theme).ok()
@@ -313,6 +316,79 @@ mod tests {
             "#6ee7d8",
         );
         assert_eq!(resolved, fallback);
+    }
+
+    #[test]
+    fn user_theme_aliases_use_the_shared_identity_and_collisions_fail_closed() {
+        let first = UserTheme::from_palette(
+            "Night/Sky",
+            &Palette {
+                bg0: "1;2;3".into(),
+                ..Palette::default()
+            },
+        );
+        let aliases = palette_with_catalog(
+            "night_sky",
+            std::slice::from_ref(&first),
+            &ThemeColors::default(),
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(aliases.bg0, "1;2;3");
+
+        let second = UserTheme::from_palette(
+            "night-sky",
+            &Palette {
+                bg0: "9;8;7".into(),
+                ..Palette::default()
+            },
+        );
+        let ambiguous = palette_with_catalog(
+            "Night/Sky",
+            &[first, second],
+            &ThemeColors::default(),
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        let fallback = palette_with_config(
+            "unknown",
+            &ThemeColors::default(),
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(ambiguous, fallback);
+    }
+
+    #[test]
+    fn builtin_aliases_take_precedence_over_user_themes() {
+        let builtin = PRESETS[0];
+        let colliding = UserTheme::from_palette(
+            &builtin.to_ascii_uppercase(),
+            &Palette {
+                bg0: "1;2;3".into(),
+                ..Palette::default()
+            },
+        );
+        assert_eq!(
+            palette_with_catalog(
+                &builtin.to_ascii_uppercase(),
+                &[colliding],
+                &ThemeColors::default(),
+                &ThemeHues::default(),
+                "#6ee7d8",
+                "#6ee7d8",
+            ),
+            palette_with_config(
+                builtin,
+                &ThemeColors::default(),
+                &ThemeHues::default(),
+                "#6ee7d8",
+                "#6ee7d8",
+            )
+        );
     }
 
     #[test]

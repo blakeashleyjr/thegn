@@ -2066,6 +2066,18 @@
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
     },
     {
+      "change": "theme-identity-collision-safety",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-511",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Use one Unicode-normalized theme identity across storage, catalog, CLI, builder, and palette resolution; surface collisions with their source files."
+    },
+    {
       "change": "update-available-notice",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
