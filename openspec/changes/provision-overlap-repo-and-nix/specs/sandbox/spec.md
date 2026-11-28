@@ -29,8 +29,9 @@ foreground and deferred steps.
 
 Before publishing local parity artifacts, thegn SHALL compare the source
 worktree before and after capture using its HEAD, tracked diff bytes, untracked
-file names and bytes, and Git status. If those values change during capture,
-thegn SHALL retry once and then fail without uploading artifacts.
+file names, bytes and archive-relevant file modes, and Git status. If those
+values change during capture, thegn SHALL retry once and then fail without
+uploading artifacts.
 
 #### Scenario: Tracked or untracked bytes change without a status change
 

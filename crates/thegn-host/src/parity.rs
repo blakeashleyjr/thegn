@@ -227,13 +227,31 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
         })?;
         untracked_hasher.update((path_bytes.len() as u64).to_le_bytes());
         untracked_hasher.update(path_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // tar preserves these mode bits, so they are part of the captured
+            // untracked generation even though porcelain status does not show
+            // mode changes for untracked files.
+            untracked_hasher.update((metadata.permissions().mode() & 0o7777).to_le_bytes());
+        }
         if metadata.file_type().is_symlink() {
             untracked_hasher.update(b"symlink\0");
             let target = std::fs::read_link(&full_path)
                 .with_context(|| format!("could not read untracked symlink {:?}", relative))?;
-            let target = target.to_string_lossy();
-            untracked_hasher.update((target.len() as u64).to_le_bytes());
-            untracked_hasher.update(target.as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let target_bytes = target.as_os_str().as_bytes();
+                untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
+                untracked_hasher.update(target_bytes);
+            }
+            #[cfg(not(unix))]
+            {
+                let target_bytes = target.to_string_lossy();
+                untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
+                untracked_hasher.update(target_bytes.as_bytes());
+            }
         } else if metadata.is_file() {
             untracked_hasher.update(b"file\0");
             let bytes = std::fs::read(&full_path)
@@ -768,6 +786,42 @@ mod tests {
         let untracked_after = fingerprint(repo.path()).unwrap();
         assert_eq!(untracked_before.status_sha256, untracked_after.status_sha256);
         assert_ne!(untracked_before.untracked_sha256, untracked_after.untracked_sha256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture invokes git to exercise worktree fingerprinting"
+    )]
+    fn fingerprint_changes_when_untracked_file_mode_changes_without_a_status_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            thegn_core::util::git_cmd(repo.path())
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(run_git(&["config", "user.name", "Parity Test"]).status.success());
+        assert!(run_git(&["config", "user.email", "parity@example.invalid"]).status.success());
+        std::fs::write(repo.path().join("tracked.txt"), "tracked\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-m", "initial"]).status.success());
+
+        let untracked = repo.path().join("untracked.sh");
+        std::fs::write(&untracked, "#!/bin/sh\n").unwrap();
+        let before = fingerprint(repo.path()).unwrap();
+        std::fs::set_permissions(&untracked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let after = fingerprint(repo.path()).unwrap();
+
+        assert_eq!(before.status_sha256, after.status_sha256);
+        assert_ne!(before.untracked_sha256, after.untracked_sha256);
     }
 
     #[test]
