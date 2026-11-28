@@ -883,7 +883,8 @@ impl ControlClient {
         if let Some(worktree) = worktree {
             params.insert("worktree".into(), Value::String(worktree.to_string()));
         }
-        let (method, path, body) = super::routes::build_call("sessions.search", params)?;
+        let (method, path, body) = super::routes::build_call("sessions.search", params)
+            .map_err(|error| anyhow::anyhow!(error))?;
         Ok(serde_json::from_value(self.request(&method, &path, body).await?)?)
     }
 

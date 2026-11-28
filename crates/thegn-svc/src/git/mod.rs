@@ -3167,6 +3167,7 @@ impl GitBackend for GixGit {
         // no upstream configured => no counts.
         let Some(upstream_name) = head_ref
             .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+            .transpose()
             .context("resolve upstream tracking ref")?
         else {
             return Ok(None);
