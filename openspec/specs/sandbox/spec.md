@@ -1579,3 +1579,22 @@ pairs whose values are absent from the host environment (for example
 
 - **WHEN** `thegn env up` runs without a terminal or with `--wait`
 - **THEN** it returns only after every step finished
+
+### Requirement: Warm-pool claims publish only after setup succeeds
+
+Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require
+the requested branch checkout and local parity transfer to succeed. A failed or
+nonzero checkout, or a failed parity transfer, SHALL quarantine the spare and
+leave the worktree unbound so the caller can provision a fresh sandbox.
+
+#### Scenario: Branch checkout fails during claim
+
+- **WHEN** the provider cannot check out the worktree branch in a claimed spare
+- **THEN** the spare is quarantined, the claim is not published, and the caller
+  falls back to fresh provisioning
+
+#### Scenario: Local parity fails during claim
+
+- **WHEN** local parity cannot be applied to a claimed spare
+- **THEN** the spare is quarantined, the claim is not published, and the caller
+  falls back to fresh provisioning

@@ -848,8 +848,8 @@ pub fn claim_spare(
     );
     let workdir = crate::provider_workdir::resolve(&env.provider, &name);
     // Per-worktree work: settle the branch in the spare's existing clone (the
-    // sandbox auto-resumes when the exec opens). Best-effort — the bind already
-    // succeeded, so the pane opens against the spare regardless.
+    // sandbox auto-resumes when the exec opens). Setup errors quarantine the
+    // claiming row before any worktree binding is published.
     if let Some(provider) = crate::agent::provider_for_named(&env.provider, &name) {
         if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
             let wd = thegn_core::util::sh_quote(&workdir);
@@ -858,23 +858,29 @@ pub fn claim_spare(
                 "cd {wd} 2>/dev/null && (git checkout {bq} 2>/dev/null || git checkout -b {bq}) 2>&1"
             );
             let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
-            let _ = crate::agent::block_on_provider(|| async {
-                // best-effort: warm-up checkout: the parity step below reconciles the branch
+            let checkout = crate::agent::block_on_provider(|| async {
                 provider.run_exec(&name, &argv, None, &[]).await
             });
+            if let Err(reason) = claim_command_result(checkout, "branch checkout") {
+                quarantine_claim_failure(&db, &name, worktree, &reason);
+                return None;
+            }
         }
         // Bring the claimed spare to full parity with the local worktree, same as
         // a fresh provision (only for an `in_env` provider — a projected data mode
-        // mirrors the tree by other means). Best-effort.
+        // mirrors the tree by other means). A failed transfer must not be
+        // published as a usable worktree.
         if env.data == thegn_core::config::DataMode::InEnv {
             let result =
                 crate::parity::apply_local_parity(&provider, &name, worktree, &workdir, &[]);
             crate::parity::record_outcome(worktree, &result);
             if let Err(e) = &result {
-                thegn_core::msg::warn(&format!(
-                    "local parity on claimed spare {name}: {e}; {}; autonomous agents are held on this worktree until parity succeeds.",
+                let reason = format!(
+                    "local parity failed: {e:#}; {}",
                     crate::parity::failure_note(e)
-                ));
+                );
+                quarantine_claim_failure(&db, &name, worktree, &reason);
+                return None;
             }
         }
         // The worktree's DERIVED sandbox may exist as a bare husk (auto-created
@@ -1025,6 +1031,20 @@ fn finish_claim_rebinds(
 enum ClaimPublish {
     Publish,
     Quarantine(String),
+}
+
+fn claim_command_result(
+    result: anyhow::Result<(i32, String)>,
+    action: &str,
+) -> Result<(), String> {
+    match result {
+        Ok((0, _)) => Ok(()),
+        Ok((code, output)) => Err(format!(
+            "{action} exited with status {code}: {}",
+            output.trim()
+        )),
+        Err(error) => Err(format!("{action} failed: {error:#}")),
+    }
 }
 
 fn claim_publish_decision(
@@ -1439,6 +1459,17 @@ mod tests {
             claim_publish_decision(&Ok(()), &Err(tenancy_error)),
             ClaimPublish::Quarantine(_)
         ));
+    }
+
+    #[test]
+    fn claim_setup_commands_must_exit_successfully() {
+        assert!(claim_command_result(Ok((0, String::new())), "checkout").is_ok());
+        assert!(claim_command_result(Ok((1, "branch missing".into())), "checkout")
+            .unwrap_err()
+            .contains("status 1: branch missing"));
+        assert!(claim_command_result(Err(anyhow::anyhow!("provider unavailable")), "checkout")
+            .unwrap_err()
+            .contains("provider unavailable"));
     }
 
     #[test]
