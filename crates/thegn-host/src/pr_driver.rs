@@ -2093,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_ci_log_evidence_keeps_legacy_logs_only_for_an_unknown_context() {
+    fn pr_ci_log_evidence_withholds_legacy_logs_with_unknown_context() {
         let db = Db::open_memory().unwrap();
         db.put_ci_log(&thegn_core::ci_log::CiLogEntry {
             worktree: "/w/feat".into(),
@@ -2105,7 +2105,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(pr_ci_log_evidence(&db, "/w/feat", "abc", None).is_some());
+        assert!(pr_ci_log_evidence(&db, "/w/feat", "abc", None).is_none());
         assert!(pr_ci_log_evidence(&db, "/w/feat", "abc", Some("github:github.com/o/a")).is_none());
     }
 

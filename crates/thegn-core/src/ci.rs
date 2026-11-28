@@ -177,16 +177,15 @@ pub fn foreign_cache_note(cached_branch: &str, current_branch: &str) -> Option<S
     })
 }
 
-/// A panel note when cached CI rows belong to a different known provider
-/// context. Unknown current contexts remain unverifiable and keep today's
-/// display behavior.
+/// A panel note when cached CI rows do not belong to a known current provider
+/// context. Unknown contexts are not treated as a match.
 pub fn foreign_context_note(cached_context: &str, current_context: Option<&str>) -> Option<String> {
-    if current_context.is_none_or(str::is_empty)
-        || cache_context_matches(cached_context, current_context)
-    {
+    if cache_context_matches(cached_context, current_context) {
         return None;
     }
-    Some(if cached_context.is_empty() {
+    Some(if current_context.is_none_or(str::is_empty) {
+        "CI provider context is unavailable; cached state is not current".into()
+    } else if cached_context.is_empty() {
         "CI cache provider is unknown; refresh pending (g)".into()
     } else {
         format!("CI cache is for {cached_context}; refresh pending (g)")
@@ -769,8 +768,14 @@ mod tests {
             foreign_context_note("github:github.com/o/a", Some("github:github.com/o/a")),
             None
         );
-        assert_eq!(foreign_context_note("anything", None), None);
-        assert_eq!(foreign_context_note("anything", Some("")), None);
+        assert_eq!(
+            foreign_context_note("anything", None).as_deref(),
+            Some("CI provider context is unavailable; cached state is not current")
+        );
+        assert_eq!(
+            foreign_context_note("anything", Some("")).as_deref(),
+            Some("CI provider context is unavailable; cached state is not current")
+        );
     }
 
     #[test]

@@ -452,10 +452,9 @@ pub fn cached_log_is_evidence_for(
     true
 }
 
-/// Cached logs match only the exact provider context; unknown context matches
-/// only another unknown (empty) context.
+/// Cached logs match only an exact, known provider context.
 pub fn cached_log_context_matches(entry: &CiLogEntry, current: Option<&str>) -> bool {
-    entry.context == current.unwrap_or("")
+    current.is_some_and(|context| !context.is_empty() && entry.context == context)
 }
 
 /// A log is evidence only for the attempt it was captured for. A provider
@@ -1541,8 +1540,8 @@ mod tests {
         ));
         assert!(!cached_log_context_matches(&entry, None));
         let unknown = CiLogEntry::default();
-        assert!(cached_log_context_matches(&unknown, None));
-        assert!(cached_log_context_matches(&unknown, Some("")));
+        assert!(!cached_log_context_matches(&unknown, None));
+        assert!(!cached_log_context_matches(&unknown, Some("")));
         assert!(!cached_log_context_matches(
             &unknown,
             Some("github:github.com/o/a")

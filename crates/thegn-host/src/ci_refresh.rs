@@ -417,14 +417,10 @@ pub(crate) fn cache_row_current(
 }
 
 pub(crate) fn context_row_current(cached_context: &str, current_context: Option<&str>) -> bool {
-    match current_context {
-        None => true,
-        Some(context) => thegn_core::ci::cache_context_matches(cached_context, Some(context)),
-    }
+    thegn_core::ci::cache_context_matches(cached_context, current_context)
 }
 
-/// A cached CI log is served only for its own run/job, with a known head, and never across a
-/// known provider-context change (an unknown current context keeps the row, like the run cache).
+/// A cached CI log is served only for its own run/job, with a known head and provider context.
 pub(crate) fn served_log_cache_hit(
     entry: &thegn_core::ci_log::CiLogEntry,
     run_id: &str,
@@ -452,8 +448,8 @@ pub(crate) fn reader_cache_context(
     }
 }
 
-/// Decode cached runs and withhold them when a known current provider context
-/// differs from the one that produced the cache row.
+/// Decode cached runs and withhold them unless the current provider context is
+/// known and matches the one that produced the cache row.
 pub(crate) fn cached_runs_for_reader(
     json: &str,
     current_context: Option<&str>,
@@ -2278,7 +2274,7 @@ mod tests {
         let equal = cached_runs_for_reader(&json, Some("github:github.com/o/a"));
         assert!(matches!(equal, Ok(Some(cache)) if cache.runs.len() == 1));
         let unknown = cached_runs_for_reader(&json, None);
-        assert!(matches!(unknown, Ok(Some(cache)) if cache.runs.len() == 1));
+        assert!(matches!(unknown, Err(ref note) if note.contains("context")));
         assert!(matches!(cached_runs_for_reader("not json", None), Ok(None)));
     }
 
@@ -2477,8 +2473,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_current_context_keeps_branch_and_age_rule() {
-        assert!(context_row_current("anything", None));
+    fn unknown_current_context_cannot_make_a_cache_row_current() {
+        assert!(!context_row_current("github:github.com/o/a", None));
+        assert!(!context_row_current("", None));
     }
 
     fn served_log(context: &str) -> thegn_core::ci_log::CiLogEntry {
@@ -2511,9 +2508,9 @@ mod tests {
     }
 
     #[test]
-    fn served_log_cache_hit_keeps_a_row_when_the_context_is_unknown() {
-        assert!(served_log_cache_hit(&served_log(""), "11", "22", None));
-        assert!(served_log_cache_hit(
+    fn served_log_cache_hit_rejects_unknown_contexts() {
+        assert!(!served_log_cache_hit(&served_log(""), "11", "22", None));
+        assert!(!served_log_cache_hit(
             &served_log("github:github.com/o/a"),
             "11",
             "22",

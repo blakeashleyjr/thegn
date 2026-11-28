@@ -114,6 +114,20 @@ logs per worktree so the table stays bounded.
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
 
+### Requirement: CI cache reads require known matching provider context
+
+Run and log cache reads SHALL be treated as current only when the cached
+provider context and the current provider context are both known and equal.
+When current context cannot be resolved, cached CI data MAY be exposed only as
+explicitly stale data with provenance; it SHALL NOT suppress refreshes, satisfy
+cache-first API reads, or count as current failure evidence.
+
+#### Scenario: Current provider context is unavailable
+
+- **WHEN** a run or log cache read cannot resolve the current provider context
+- **THEN** the cached row is not accepted as current and any stale presentation
+  identifies its provenance
+
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
 CI log text SHALL pass through a single pure redaction chokepoint
