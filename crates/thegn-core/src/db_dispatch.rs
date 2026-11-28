@@ -999,7 +999,7 @@ impl Db {
     /// one write lock.
     pub fn put_dispatch_with_parent_check_led(
         &self,
-        mut new: crate::issue::NewDispatch<'_>,
+        new: crate::issue::NewDispatch<'_>,
         proof: LeadProof<'_>,
     ) -> Result<i64> {
         let conn = self.conn();
@@ -1022,7 +1022,7 @@ impl Db {
             } else {
                 new.issue_id.to_string()
             };
-            new.issue_id = &issue_id;
+            let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             if let Some(parent_id) = new.parent_id {
@@ -1831,7 +1831,7 @@ impl Db {
 
     pub fn claim_dispatch_admitted_led(
         &self,
-        mut new: crate::issue::NewDispatch<'_>,
+        new: crate::issue::NewDispatch<'_>,
         limit: u32,
         allow_duplicate: Option<&str>,
         prepared: Option<&crate::pipeline_chunk::PreparedChunkAdmission>,
@@ -1875,7 +1875,7 @@ impl Db {
                 &existing_issue_ids,
             )
             .map_err(|error| anyhow::anyhow!(error))?;
-            new.issue_id = &issue_id;
+            let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
             let req = ClaimRequest {
                 issue_id: issue_id.clone(),
                 stage: new.stage.unwrap_or_default().to_string(),
@@ -2104,7 +2104,7 @@ impl Db {
         &self,
         source_id: i64,
         expected_source_status: AgentDispatchStatus,
-        mut new: crate::issue::NewDispatch<'_>,
+        new: crate::issue::NewDispatch<'_>,
         limit: u32,
         proof: LeadProof<'_>,
     ) -> Result<std::result::Result<i64, crate::pipeline_claim::ClaimDecision>> {
@@ -2187,7 +2187,7 @@ impl Db {
                     &existing_issue_ids,
                 )
                 .map_err(|error| anyhow::anyhow!(error))?;
-                new.issue_id = &issue_id;
+                let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
                 let req = ClaimRequest {
                     issue_id: issue_id.clone(),
                     stage: new.stage.unwrap_or_default().to_string(),

@@ -325,7 +325,7 @@ fn facts_for(a: &AccountUsage) -> String {
             org
         }
     });
-    push("org", org.as_deref().map(String::as_str));
+    push("org", org.as_deref());
     push("seat", a.seat_tier.as_deref().map(seat_label).as_deref());
     push("tier", a.rate_limit_tier.as_deref().map(tier_label).as_deref());
     if let Some(home) = a.home.as_deref() {
