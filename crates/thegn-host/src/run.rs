@@ -3164,7 +3164,7 @@ pub(crate) fn spawn_hunk_fetch(
     session: &crate::session::Session,
     panel_ui: &crate::panel::PanelUi,
     hunk_inflight: &mut crate::handlers::panel_changes::PreviewOwners,
-    hunk_tx: &tokio_mpsc::UnboundedSender<HunkMsg>,
+    hunk_tx: &tokio_mpsc::Sender<HunkMsg>,
     waker: &TerminalWaker,
     generation: u64,
 ) {
@@ -3172,7 +3172,9 @@ pub(crate) fn spawn_hunk_fetch(
         return;
     }
     let wt = active_tab_path(session);
-    let Some(token) = hunk_inflight.begin(&crate::handlers::panel_changes::preview_key(&wt, path))
+    let Some(token) = hunk_inflight.begin(&crate::handlers::panel_changes::preview_job_key(
+        &wt, generation, "hunk", path,
+    ))
     else {
         return;
     };
@@ -3189,7 +3191,8 @@ pub(crate) fn spawn_hunk_fetch(
                 Err(())
             }
         };
-        if tx.send((generation, token, wt, path, hunks)).is_ok() {
+        // best-effort: a closed receiver means the terminal event loop is exiting.
+        if tx.blocking_send((generation, token, wt, path, hunks)).is_ok() {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
@@ -3304,7 +3307,7 @@ fn spawn_submodule_scan(
     token: u64,
     session: &crate::session::Session,
     print: Option<crate::diff_watch::WatchPrint>,
-    tx: &tokio_mpsc::UnboundedSender<SubmoduleScanMsg>,
+    tx: &tokio_mpsc::Sender<SubmoduleScanMsg>,
     waker: &TerminalWaker,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -3323,10 +3326,8 @@ fn spawn_submodule_scan(
             tracing::debug!(target: "thegn::git", "submodule scan cancelled by a worktree switch");
             return;
         };
-        if tx
-            .send((generation, token, wt, print, diffs, states))
-            .is_ok()
-        {
+        // best-effort: a closed receiver means the terminal event loop is exiting.
+        if tx.blocking_send((generation, token, wt, print, diffs, states)).is_ok() {
             let _ = waker.wake(); // best-effort: a closed terminal is already exiting
         }
     });
@@ -7213,12 +7214,18 @@ async fn event_loop<T: Terminal>(
     // Inline hunk previews arrive from background `git diff` fetches tagged
     // with the hydration generation at request time; `hunk_inflight` dedupes
     // re-selects while a fetch is still out.
-    let (hunk_tx, mut hunk_rx) = tokio_mpsc::unbounded_channel::<HunkMsg>();
-    let (submodule_scan_tx, mut submodule_scan_rx) =
-        tokio_mpsc::unbounded_channel::<SubmoduleScanMsg>();
-    let (submodule_preview_tx, mut submodule_preview_rx) =
-        tokio_mpsc::unbounded_channel::<crate::handlers::panel_changes::SubmodulePreviewMsg>();
-    let mut submodule_preview_inflight = crate::handlers::panel_changes::PreviewOwners::default();
+    let (hunk_tx, mut hunk_rx) = tokio_mpsc::channel::<HunkMsg>(
+        crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS,
+    );
+    let (submodule_scan_tx, mut submodule_scan_rx) = tokio_mpsc::channel::<SubmoduleScanMsg>(1);
+    let (submodule_preview_tx, mut submodule_preview_rx) = tokio_mpsc::channel::<
+        crate::handlers::panel_changes::SubmodulePreviewMsg,
+    >(crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS);
+    let preview_permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut submodule_preview_inflight =
+        crate::handlers::panel_changes::PreviewOwners::with_permits(std::sync::Arc::clone(
+            &preview_permits,
+        ));
     let mut submodule_scans = ScanCoalescer::default();
     let mut submodule_merged_for: Option<PathBuf> = None;
     // Stale-while-revalidate switch cache: the last-known per-worktree slice
@@ -7549,7 +7556,8 @@ async fn event_loop<T: Terminal>(
         keymap.config().limits.test_max_parallel.max(1),
     ));
     // Paths whose hunk fetch is still in flight (dedupes select storms).
-    let mut hunk_inflight = crate::handlers::panel_changes::PreviewOwners::default();
+    let mut hunk_inflight =
+        crate::handlers::panel_changes::PreviewOwners::with_permits(preview_permits);
     // Sidebar interaction + persisted view state (collapse/sort/pins/width),
     // and the right panel's persisted accordion state (open section + wide
     // mode survive restarts; row mode is intentionally transient).
@@ -12180,12 +12188,21 @@ async fn event_loop<T: Terminal>(
             preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
             let owns_path = hunk_inflight.finish(
-                &crate::handlers::panel_changes::preview_key(&worktree, &path),
+                &crate::handlers::panel_changes::preview_job_key(
+                    &worktree,
+                    generation,
+                    "hunk",
+                    &path,
+                ),
                 token,
             );
-            if owns_path
-                && generation >= panel_ui.hunks_gen
-                && worktree == active_tab_path(&session)
+            if crate::handlers::panel_changes::preview_completion_is_current(
+                owns_path,
+                generation,
+                hydration_gen,
+                &worktree,
+                &active_tab_path(&session),
+            )
             {
                 panel_ui.bank_hunks(path, hunks);
                 dirty = true;
@@ -12249,12 +12266,21 @@ async fn event_loop<T: Terminal>(
             preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
             let owns_path = submodule_preview_inflight.finish(
-                &crate::handlers::panel_changes::preview_key(&worktree, &path),
+                &crate::handlers::panel_changes::preview_job_key(
+                    &worktree,
+                    generation,
+                    "submodule",
+                    &path,
+                ),
                 token,
             );
-            if owns_path
-                && generation >= panel_ui.hunks_gen
-                && worktree == active_tab_path(&session)
+            if crate::handlers::panel_changes::preview_completion_is_current(
+                owns_path,
+                generation,
+                hydration_gen,
+                &worktree,
+                &active_tab_path(&session),
+            )
                 && let Some(submodule) = model
                     .panel
                     .changes

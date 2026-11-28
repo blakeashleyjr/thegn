@@ -76,9 +76,9 @@ pub(crate) struct ChangesActivateCtx<'a> {
     pub center: Rect,
     pub cfg: &'a thegn_core::config::Config,
     pub hunk_inflight: &'a mut PreviewOwners,
-    pub hunk_tx: &'a tokio::sync::mpsc::UnboundedSender<crate::run::HunkMsg>,
+    pub hunk_tx: &'a tokio::sync::mpsc::Sender<crate::run::HunkMsg>,
     pub submodule_inflight: &'a mut PreviewOwners,
-    pub submodule_tx: &'a tokio::sync::mpsc::UnboundedSender<SubmodulePreviewMsg>,
+    pub submodule_tx: &'a tokio::sync::mpsc::Sender<SubmodulePreviewMsg>,
     pub waker: &'a termwiz::terminal::TerminalWaker,
     pub hydration_gen: u64,
 }
@@ -260,9 +260,9 @@ pub(crate) fn follow_change_cursor(
     model: &FrameModel,
     session: &Session,
     hunk_inflight: &mut PreviewOwners,
-    hunk_tx: &tokio::sync::mpsc::UnboundedSender<crate::run::HunkMsg>,
+    hunk_tx: &tokio::sync::mpsc::Sender<crate::run::HunkMsg>,
     submodule_inflight: &mut PreviewOwners,
-    submodule_tx: &tokio::sync::mpsc::UnboundedSender<SubmodulePreviewMsg>,
+    submodule_tx: &tokio::sync::mpsc::Sender<SubmodulePreviewMsg>,
     waker: &termwiz::terminal::TerminalWaker,
     generation: u64,
 ) {
@@ -334,9 +334,9 @@ pub(crate) fn toggle_change_selection(
     model: &FrameModel,
     session: &crate::session::Session,
     hunk_inflight: &mut PreviewOwners,
-    hunk_tx: &tokio::sync::mpsc::UnboundedSender<crate::run::HunkMsg>,
+    hunk_tx: &tokio::sync::mpsc::Sender<crate::run::HunkMsg>,
     submodule_inflight: &mut PreviewOwners,
-    submodule_tx: &tokio::sync::mpsc::UnboundedSender<SubmodulePreviewMsg>,
+    submodule_tx: &tokio::sync::mpsc::Sender<SubmodulePreviewMsg>,
     waker: &termwiz::terminal::TerminalWaker,
     generation: u64,
 ) {
@@ -400,9 +400,9 @@ pub(crate) fn start_selected_preview(
     model: &FrameModel,
     session: &Session,
     hunk_inflight: &mut PreviewOwners,
-    hunk_tx: &tokio::sync::mpsc::UnboundedSender<crate::run::HunkMsg>,
+    hunk_tx: &tokio::sync::mpsc::Sender<crate::run::HunkMsg>,
     submodule_inflight: &mut PreviewOwners,
-    submodule_tx: &tokio::sync::mpsc::UnboundedSender<SubmodulePreviewMsg>,
+    submodule_tx: &tokio::sync::mpsc::Sender<SubmodulePreviewMsg>,
     waker: &termwiz::terminal::TerminalWaker,
     generation: u64,
 ) {
@@ -452,12 +452,22 @@ pub(crate) struct PreviewOwners {
     owners: std::collections::HashMap<String, u64>,
     running: usize,
     stats: PreviewStats,
+    permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Maximum blocking Git preview jobs allowed per kind at once.
+/// Maximum blocking Git preview jobs across hunks and submodule previews.
 pub(crate) const MAX_ACTIVE_PREVIEW_JOBS: usize = 4;
 
 impl PreviewOwners {
+    pub(crate) fn with_permits(
+        permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            permits,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn begin(&mut self, key: &str) -> Option<u64> {
         if self.owners.contains_key(key) {
             self.stats.refused_duplicate = self.stats.refused_duplicate.saturating_add(1);
@@ -468,16 +478,32 @@ impl PreviewOwners {
             );
             return None;
         }
-        if self.running >= MAX_ACTIVE_PREVIEW_JOBS {
-            self.stats.refused_cap = self.stats.refused_cap.saturating_add(1);
-            tracing::debug!(
-                target: "thegn::preview",
-                running = self.running,
-                "preview job refused at the active job cap"
-            );
+        let mut active = self.permits.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if active >= MAX_ACTIVE_PREVIEW_JOBS {
+                self.stats.refused_cap = self.stats.refused_cap.saturating_add(1);
+                tracing::debug!(
+                    target: "thegn::preview",
+                    running = active,
+                    "preview job refused at the global active job cap"
+                );
+                return None;
+            }
+            match self.permits.compare_exchange_weak(
+                active,
+                active + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
+        }
+        if self.next == u64::MAX {
+            self.permits.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             return None;
         }
-        self.next = self.next.checked_add(1)?;
+        self.next = self.next.saturating_add(1);
         self.owners.insert(key.to_owned(), self.next);
         self.running = self.running.saturating_add(1);
         self.stats.started = self.stats.started.saturating_add(1);
@@ -487,6 +513,8 @@ impl PreviewOwners {
 
     pub(crate) fn finish(&mut self, key: &str, token: u64) -> bool {
         self.running = self.running.saturating_sub(1);
+        self.permits
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         if self.owners.get(key) != Some(&token) {
             self.stats.stale_drops = self.stats.stale_drops.saturating_add(1);
             tracing::debug!(
@@ -525,6 +553,25 @@ pub(crate) fn preview_key(worktree: &std::path::Path, path: &str) -> String {
     format!("{}\0{}", worktree.to_string_lossy(), path)
 }
 
+pub(crate) fn preview_job_key(
+    worktree: &std::path::Path,
+    generation: u64,
+    kind: &str,
+    path: &str,
+) -> String {
+    format!("{}\0{generation}\0{kind}\0{path}", worktree.to_string_lossy())
+}
+
+pub(crate) fn preview_completion_is_current(
+    owns_token: bool,
+    generation: u64,
+    active_generation: u64,
+    worktree: &std::path::Path,
+    active_worktree: &std::path::Path,
+) -> bool {
+    owns_token && generation == active_generation && worktree == active_worktree
+}
+
 pub(crate) type SubmodulePreviewMsg = (
     u64,
     u64,
@@ -540,7 +587,7 @@ fn spawn_submodule_preview(
     row: &crate::panel::ChangeRow,
     session: &crate::session::Session,
     inflight: &mut PreviewOwners,
-    tx: &tokio::sync::mpsc::UnboundedSender<SubmodulePreviewMsg>,
+    tx: &tokio::sync::mpsc::Sender<SubmodulePreviewMsg>,
     waker: &termwiz::terminal::TerminalWaker,
     generation: u64,
 ) {
@@ -553,7 +600,7 @@ fn spawn_submodule_preview(
         return;
     };
     let wt = crate::hydrate::active_tab_path(session);
-    let Some(token) = inflight.begin(&preview_key(&wt, &row.path)) else {
+    let Some(token) = inflight.begin(&preview_job_key(&wt, generation, "submodule", &row.path)) else {
         return;
     };
     let path = row.path.clone();
@@ -574,7 +621,10 @@ fn spawn_submodule_preview(
                     true,
                 )
             });
-        if tx.send((generation, token, wt, path, summary)).is_ok() && waker.wake().is_err() {
+        // best-effort: a closed receiver means the terminal event loop is exiting.
+        if tx.blocking_send((generation, token, wt, path, summary)).is_ok()
+            && waker.wake().is_err()
+        {
             tracing::debug!("submodule preview wake dropped during shutdown");
         }
     });
@@ -608,7 +658,8 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        conflict_path_at, files_filter_live, follow_change_cursor_target, preview_key,
+        conflict_path_at, files_filter_live, follow_change_cursor_target, preview_completion_is_current,
+        preview_job_key, preview_key,
         selected_preview_target, source_index,
     };
 
@@ -622,6 +673,25 @@ mod tests {
         assert_eq!(owners.begin("fifth-path"), None);
         assert!(owners.finish("path-0", tokens[0]));
         assert!(owners.begin("fifth-path").is_some());
+    }
+
+    #[test]
+    fn hunk_and_submodule_preview_jobs_share_the_global_cap() {
+        let permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hunks = PreviewOwners::with_permits(std::sync::Arc::clone(&permits));
+        let mut submodules = PreviewOwners::with_permits(permits);
+        let hunk_tokens: Vec<_> = (0..3)
+            .map(|index| hunks.begin(&format!("hunk-{index}")).unwrap())
+            .collect();
+
+        assert!(submodules.begin("submodule-0").is_some());
+        assert_eq!(hunks.begin("latest-selected"), None);
+        assert_eq!(
+            permits.load(std::sync::atomic::Ordering::Acquire),
+            MAX_ACTIVE_PREVIEW_JOBS
+        );
+        assert!(hunks.finish("hunk-0", hunk_tokens[0]));
+        assert!(hunks.begin("latest-selected").is_some());
     }
 
     #[test]
@@ -821,14 +891,33 @@ mod tests {
         use std::path::Path;
 
         let mut owners = PreviewOwners::default();
-        let key_a = preview_key(Path::new("/w/a"), "x.rs");
+        let key_a = preview_job_key(Path::new("/w/a"), 1, "hunk", "x.rs");
         let token_a = owners.begin(&key_a).unwrap();
         owners.clear();
-        let key_b = preview_key(Path::new("/w/b"), "x.rs");
+        let key_b = preview_job_key(Path::new("/w/b"), 2, "hunk", "x.rs");
         let token_b = owners.begin(&key_b).unwrap();
         assert!(!owners.finish(&key_a, token_a));
+        assert!(!preview_completion_is_current(
+            false,
+            1,
+            2,
+            Path::new("/w/a"),
+            Path::new("/w/b")
+        ));
         assert_eq!(owners.begin(&key_b), None);
         assert!(owners.finish(&key_b, token_b));
+    }
+
+    #[test]
+    fn preview_owner_identity_includes_generation_and_operation() {
+        use std::path::Path;
+
+        let wt = Path::new("/w/repo");
+        let hunk = preview_job_key(wt, 7, "hunk", "same.rs");
+        assert_ne!(hunk, preview_job_key(wt, 8, "hunk", "same.rs"));
+        assert_ne!(hunk, preview_job_key(wt, 7, "submodule", "same.rs"));
+        assert!(preview_completion_is_current(true, 7, 7, wt, wt));
+        assert!(!preview_completion_is_current(true, 7, 8, wt, wt));
     }
 
     #[test]

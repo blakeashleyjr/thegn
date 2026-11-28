@@ -80,7 +80,12 @@ The panel SHALL provide a cross-repo `Mine` section listing actionable work (ass
 
 ### Requirement: Panel data hydrates off the event loop
 
-Panel data refresh SHALL run off the loop (background worker → channel → `TerminalWaker` pulse) with no polling timeout, preserving the ~0% idle invariant.
+Panel data refresh SHALL run off the loop (background worker → channel →
+`TerminalWaker` pulse) with no polling timeout, preserving the ~0% idle
+invariant. Git hunk and submodule preview jobs SHALL share a small global
+concurrency bound, coalesce repeated submodule scans to one active and one
+pending request per worktree generation, and discard results whose worktree,
+generation, operation, or path ownership is no longer current.
 
 #### Scenario: Background refresh
 
