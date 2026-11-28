@@ -177,10 +177,11 @@ fn facts_for_classified(
     let ancestor_of_target = branch_opt
         .as_deref()
         .is_some_and(|b| util::git_is_ancestor(dir, b, target) == Some(true));
-    let tree_clean = GitLoc::Local(dir.to_path_buf())
-        .git_text(&["status", "--porcelain"])
-        .map(|status| status.is_empty())
+    let status = GitLoc::Local(dir.to_path_buf())
+        .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
         .map_err(|error| anyhow!("git status --porcelain: {error}"))?;
+    let dirty_path = wt_prune::status_dirty_path(&status);
+    let tree_clean = dirty_path.is_none();
     let target_tip = GitLoc::Local(dir.to_path_buf())
         .git_text(&["rev-parse", "--verify", "-q", target])
         .map_err(|error| anyhow!("git rev-parse --verify -q {target}: {error}"))
@@ -200,6 +201,7 @@ fn facts_for_classified(
         cherry_enabled,
         tip_equals_target,
         tree_clean,
+        dirty_path,
         live_cwd_pids: crate::platform::proc::pids_with_cwd_under(dir),
         held_by_session: false,
         provider_sandbox,
@@ -263,6 +265,14 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             Err(error) => return Err(error),
         }
     }
+    let dirty_paths: HashMap<String, String> = facts
+        .iter()
+        .filter_map(|fact| {
+            fact.dirty_path
+                .as_ref()
+                .map(|path| (fact.path.clone(), path.clone()))
+        })
+        .collect();
     let plan = wt_prune::plan(facts);
     let (removable, kept) = wt_prune::counts(&plan);
 
@@ -303,6 +313,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 }),
                 PruneDecision::Keep(r) => serde_json::json!({
                     "path": path, "action": "keep", "reason": r.code(),
+                    "dirty_path": dirty_paths.get(path),
                     "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
                 }),
             })
@@ -320,7 +331,16 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     } else {
         for (path, d) in &plan {
             let class = classes.get(path).copied().unwrap_or(MergeClass::Unknown);
-            outln!("{} [{}]", wt_prune::render(path, d), class.code());
+            let dirty_path = dirty_paths
+                .get(path)
+                .map(|dirty| format!(" ({dirty})"))
+                .unwrap_or_default();
+            outln!(
+                "{}{} [{}]",
+                wt_prune::render(path, d),
+                dirty_path,
+                class.code()
+            );
         }
         for (path, why) in &skipped {
             thegn_core::msg::warn(&format!("kept {path}: {why}"));
@@ -399,8 +419,13 @@ fn apply_plan(
         };
         let PruneDecision::Remove { delete_branch } = wt_prune::decide(&fresh) else {
             let why = match wt_prune::decide(&fresh) {
-                PruneDecision::Keep(r) => r.describe(),
-                PruneDecision::Remove { .. } => "changed",
+                PruneDecision::Keep(wt_prune::KeepReason::Dirty) => fresh
+                    .dirty_path
+                    .as_deref()
+                    .map(|path| format!("{} ({path})", wt_prune::KeepReason::Dirty.describe()))
+                    .unwrap_or_else(|| wt_prune::KeepReason::Dirty.describe().to_string()),
+                PruneDecision::Keep(reason) => reason.describe().to_string(),
+                PruneDecision::Remove { .. } => "changed".to_string(),
             };
             out.skipped
                 .push((path.clone(), format!("changed since planning: {why}")));
