@@ -22,48 +22,95 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
     success(output);
     let text = &output.stdout;
     match (args[0], args[1]) {
-        ("config", "path") => assert_eq!(text, &format!("{}\n", config.display())),
+        ("config", "path") => assert_eq!(
+            text,
+            &format!("{}\n", config.display()),
+            "config path output must name the selected config file"
+        ),
         ("config", "schema") => {
             let schema: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert_eq!(schema["title"], "Config");
-            assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+            assert_eq!(
+                schema["title"], "Config",
+                "config schema title must be Config"
+            );
+            assert_eq!(
+                schema["$schema"], "http://json-schema.org/draft-07/schema#",
+                "config schema must use the draft-07 JSON Schema dialect"
+            );
             for key in ["sandbox", "merge_queue", "theme", "host"] {
                 assert!(
                     schema["properties"].get(key).is_some(),
                     "missing schema field {key}"
                 );
             }
-            assert!(text.ends_with('\n'));
+            assert!(
+                text.ends_with('\n'),
+                "config schema output must end with a newline"
+            );
         }
         ("api", "schema") => assert_eq!(
             text,
             &format!(
                 "{}\n",
                 include_str!("../../../docs/api/control-v1.json").trim_end()
-            )
+            ),
+            "API schema output must match the checked-in control schema"
         ),
         ("api", "list") if args.contains(&"--json") => {
             let rows: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
-            assert_eq!(rows.len(), CATALOG.len());
+            assert_eq!(
+                rows.len(),
+                CATALOG.len(),
+                "API JSON list must include every capability"
+            );
             for (row, cap) in rows.iter().zip(CATALOG) {
-                assert_eq!(row["id"], cap.id.as_str());
-                assert_eq!(row["summary"], cap.summary);
-                assert_eq!(row["scope"], format!("{:?}", scope_of(cap)).to_lowercase());
+                assert_eq!(
+                    row["id"],
+                    cap.id.as_str(),
+                    "API JSON row id must match its catalog entry"
+                );
+                assert_eq!(
+                    row["summary"], cap.summary,
+                    "API JSON row summary must match its catalog entry"
+                );
+                assert_eq!(
+                    row["scope"],
+                    format!("{:?}", scope_of(cap)).to_lowercase(),
+                    "API JSON row scope must match its catalog entry"
+                );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
                     .filter(|s| cap.surfaces.contains(**s))
                     .map(|s| s.as_str())
                     .collect();
-                assert_eq!(row["surfaces"], serde_json::json!(surfaces));
-                assert!(row.get("callable").is_some());
+                assert_eq!(
+                    row["surfaces"],
+                    serde_json::json!(surfaces),
+                    "API JSON row surfaces must match its catalog entry"
+                );
+                assert!(
+                    row.get("callable").is_some(),
+                    "API JSON row must expose callable status"
+                );
             }
         }
         ("api", "list") => {
             let rows: Vec<_> = text.lines().collect();
-            assert_eq!(rows.len(), CATALOG.len());
+            assert_eq!(
+                rows.len(),
+                CATALOG.len(),
+                "API text list must include every capability"
+            );
             for (line, cap) in rows.iter().zip(CATALOG) {
-                assert_eq!(line.split_whitespace().next(), Some(cap.id.as_str()));
-                assert!(line.contains(cap.summary));
+                assert_eq!(
+                    line.split_whitespace().next(),
+                    Some(cap.id.as_str()),
+                    "API text row id must match its catalog entry"
+                );
+                assert!(
+                    line.contains(cap.summary),
+                    "API text row must include its catalog summary"
+                );
             }
         }
         ("api", "coverage") if args.contains(&"--json") => {
@@ -71,11 +118,19 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
             assert!(
                 value["revision"]
                     .as_str()
-                    .is_some_and(|revision| !revision.is_empty())
+                    .is_some_and(|revision| !revision.is_empty()),
+                "API coverage JSON must include a non-empty revision"
             );
-            assert!(value["schema_version"].is_number());
+            assert!(
+                value["schema_version"].is_number(),
+                "API coverage JSON schema_version must be numeric"
+            );
             let rows = value["surfaces"].as_array().unwrap();
-            assert_eq!(rows.len(), 5);
+            assert_eq!(
+                rows.len(),
+                5,
+                "API coverage JSON must report all five surfaces"
+            );
             for (row, surface) in rows.iter().zip([
                 Surface::Http,
                 Surface::Grpc,
@@ -83,31 +138,50 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 Surface::Mcp,
                 Surface::Plugin,
             ]) {
-                assert_eq!(row["surface"], surface.as_str());
+                assert_eq!(
+                    row["surface"],
+                    surface.as_str(),
+                    "API coverage row must identify its surface"
+                );
                 assert_eq!(
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
                         .filter(|c| c.surfaces.contains(surface))
-                        .count() as u64
+                        .count() as u64,
+                    "API coverage declared count must match the catalog for its surface"
                 );
                 for key in ["implemented", "stub", "excused"] {
-                    assert!(row[key].as_u64().is_some());
+                    assert!(
+                        row[key].as_u64().is_some(),
+                        "API coverage {key} count must be numeric"
+                    );
                 }
                 assert_eq!(
                     row["excused"].as_u64().unwrap(),
-                    row["gaps"].as_array().unwrap().len() as u64
+                    row["gaps"].as_array().unwrap().len() as u64,
+                    "API coverage excused count must match its gap list"
                 );
             }
         }
         ("api", "coverage") => {
-            assert!(text.lines().next().unwrap().starts_with("revision: "));
-            assert!(text.lines().nth(1).unwrap().starts_with("schema_version: "));
-            assert!(text.lines().any(|line| line.contains("implemented")));
+            assert!(
+                text.lines().next().unwrap().starts_with("revision: "),
+                "API coverage text must start with its revision"
+            );
+            assert!(
+                text.lines().nth(1).unwrap().starts_with("schema_version: "),
+                "API coverage text must report schema_version second"
+            );
+            assert!(
+                text.lines().any(|line| line.contains("implemented")),
+                "API coverage text must include implemented counts"
+            );
             for name in ["http", "grpc", "cli", "mcp", "plugin"] {
                 assert!(
                     text.lines()
-                        .any(|line| line.split_whitespace().next() == Some(name))
+                        .any(|line| line.split_whitespace().next() == Some(name)),
+                    "API coverage text must include the {name} surface"
                 );
             }
         }
@@ -120,7 +194,10 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 .lines()
                 .filter(|line| line.trim_start().starts_with("complete "))
                 .collect::<Vec<_>>();
-            assert!(!registration.is_empty());
+            assert!(
+                !registration.is_empty(),
+                "bash completion output must register at least one command"
+            );
             assert!(
                 registration
                     .iter()
@@ -131,11 +208,18 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 assert!(
                     text.contains("automations")
                         && text.contains("config")
-                        && text.contains("sandbox")
+                        && text.contains("sandbox"),
+                    "static bash completions must include core command families"
                 );
-                assert!(!text.contains("COMPLETE=\"bash\""));
+                assert!(
+                    !text.contains("COMPLETE=\"bash\""),
+                    "static bash completions must not invoke dynamic completion"
+                );
             } else {
-                assert!(text.contains("COMPLETE=\"bash\""));
+                assert!(
+                    text.contains("COMPLETE=\"bash\""),
+                    "dynamic bash completions must invoke the completion protocol"
+                );
             }
         }
         _ => panic!("unclassified output fixture {args:?}"),

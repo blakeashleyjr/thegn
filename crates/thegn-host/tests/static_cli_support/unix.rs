@@ -20,7 +20,11 @@ fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path) {
 fn fifo(path: &Path) {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: NUL-terminated private TempDir path, valid mode, no borrowed fd.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        unsafe { libc::mkfifo(path.as_ptr(), 0o600) },
+        0,
+        "fixture FIFO creation must succeed"
+    );
 }
 
 #[test]
@@ -32,7 +36,11 @@ fn static_commands_skip_config_but_configured_commands_refuse_fifo_sources() {
     for args in STATIC {
         let output = fixture.run(args, Some(&config), false);
         check_output(args, &output, &config, "thegn");
-        assert_eq!(fixture.snapshot(), before);
+        assert_eq!(
+            fixture.snapshot(),
+            before,
+            "static commands must leave private state unchanged when config is a FIFO"
+        );
     }
     // No FIFO writer is opened. All configured commands refuse the same source
     // kind with a concrete reason, while static commands above never inspect it.
@@ -132,7 +140,11 @@ fn closed_reader() -> Stdio {
     let mut fds = [-1; 2];
     // SAFETY: writable two-element fd output array. Success transfers two new
     // owned descriptors; each is converted exactly once and the reader closes.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    assert_eq!(
+        unsafe { libc::pipe(fds.as_mut_ptr()) },
+        0,
+        "fixture pipe creation must succeed"
+    );
     let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     drop(reader);
