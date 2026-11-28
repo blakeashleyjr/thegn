@@ -183,7 +183,6 @@ crates/thegn-host/src/daemon/service.rs
 crates/thegn-host/src/daemon/session.rs
 crates/thegn-host/src/db_task.rs
 crates/thegn-host/src/desktop_notify.rs
-crates/thegn-host/src/detail/usage_dash.rs
 # diff fs-watcher event closure + registration, MOVED VERBATIM from hydrate.rs
 # (THE-718): channel sends to a possibly-gone consumer and optional-watch
 # registration, each annotated `// best-effort:` in-file.
