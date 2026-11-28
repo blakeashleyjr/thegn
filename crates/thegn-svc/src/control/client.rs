@@ -885,7 +885,7 @@ impl ControlClient {
         }
         let (method, path, body) = super::routes::build_call("sessions.search", params)
             .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(serde_json::from_value(self.request(&method, &path, body).await?)?)
+        Ok(serde_json::from_value(self.request(method, &path, body).await?)?)
     }
 
     /// `GET /v1/worktrees` — the worktrees registered with the instance.
