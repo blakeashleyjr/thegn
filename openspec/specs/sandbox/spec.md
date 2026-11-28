@@ -368,21 +368,22 @@ provisioning env rides the ssh transport's stdin.
 
 thegn SHALL write an intent record to the local instance ledger **before**
 the create API call and finalize it (instance id, IP) after; every destroy
-SHALL retry transient vendor errors and clear the record. A label-scoped reaper
-(instances labeled as thegn-managed **and** carrying this controller's
-persistent controller id) SHALL destroy unledgered instances past a grace age,
-drop ledger records with no live instance, and enforce the env's
-`max_lifetime_secs` ceiling. Legacy instances carrying only `tg-host` SHALL be
-quarantined even when a ledger record exists; the legacy label and row do not
-prove a controller generation. Creates MUST be refused beyond the env's
+SHALL retry transient vendor errors and clear the record. A provider-list
+reaper SHALL treat labels as candidate locators only. It SHALL destroy a
+resource only when a readable local ledger record exists and its provider kind
+and immutable object id match the listed resource.
+Missing or unreadable records, and legacy instances carrying only `tg-host`,
+SHALL be quarantined regardless of age. The reaper drops ledger records with
+no live instance only after a complete provider inventory, and enforces the
+env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 
-#### Scenario: A crash between create and record cannot leak
+#### Scenario: Missing ledger state cannot authorize deletion
 
-- **WHEN** the process dies after the create POST but before the ledger record
-  is finalized
-- **THEN** a later reaper pass finds the labeled instance without a ledger
-  record and destroys it once it exceeds the grace age
+- **WHEN** a provider instance has this controller's label but no readable
+  ledger record, regardless of its age
+- **THEN** a reaper pass quarantines it for reconciliation and does not delete
+  it
 
 #### Scenario: Legacy host labels are quarantined
 
