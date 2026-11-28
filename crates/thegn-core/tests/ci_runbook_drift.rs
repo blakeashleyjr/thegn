@@ -3,23 +3,28 @@
 
 use serde_json::Value;
 
-const RUNNER_GATE: &str = concat!(
-    "github.event_name == 'workflow_dispatch' && ",
-    "github.repository == 'blakeashleyjr/thegn' && ",
-    "github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && ",
-    "github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && ",
-    "vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && ",
-    "github.actor == vars.CI_RUNNER_APPROVED_ACTOR && ",
-    "github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR"
-);
+// A macro, not a const: `concat!` below only accepts literals.
+macro_rules! runner_gate {
+    () => {
+        concat!(
+            "github.event_name == 'workflow_dispatch' && ",
+            "github.repository == 'blakeashleyjr/thegn' && ",
+            "github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && ",
+            "github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && ",
+            "vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && ",
+            "github.actor == vars.CI_RUNNER_APPROVED_ACTOR && ",
+            "github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR"
+        )
+    };
+}
 const RUNNER_EXPRESSION: &str = concat!(
     "${{ fromJSON((",
-    RUNNER_GATE,
+    runner_gate!(),
     " && vars.CI_RUNS_ON) || '[\"ubuntu-latest\"]') }}"
 );
 const ENVIRONMENT_EXPRESSION: &str = concat!(
     "${{ ",
-    RUNNER_GATE,
+    runner_gate!(),
     " && 'self-hosted-ci' || 'github-hosted-ci' }}"
 );
 

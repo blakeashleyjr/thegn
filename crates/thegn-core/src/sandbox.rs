@@ -3964,10 +3964,10 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         // retained for explicit migration. Apple's runtime cannot emit or
         // inspect these labels, so its existing mount-only path remains a
         // known THE-513 gap.
-        if spec.backend != Backend::Apple {
-            if let Some(error) = foreign_owner_refusal(spec, &container_owner(spec)) {
-                return Err(anyhow::Error::new(error));
-            }
+        if spec.backend != Backend::Apple
+            && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
+        {
+            return Err(anyhow::Error::new(error));
         }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
