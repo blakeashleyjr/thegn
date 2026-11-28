@@ -2270,6 +2270,9 @@ mod tests {
         ));
         let disabled = thegn_core::config::SandboxConfig {
             enabled: false,
+            // A disabled sandbox is only a deliberate host choice under the
+            // compatibility profile; `sealed` (the default) refuses the host.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(

@@ -555,6 +555,8 @@ mod tests {
         c.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
         // ...and the built-in `sealed` default (THE-419) refuses any host landing.
         c.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+        // ...and the built-in `fail` policy refuses a host landing on a runner with no backend.
+        c.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         c
     }
 

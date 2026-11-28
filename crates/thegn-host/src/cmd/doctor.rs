@@ -9108,6 +9108,7 @@ args = ["--verbose"]
     #[test]
     fn network_rules_line_says_advisory_and_offline() {
         let blocked = thegn_core::config::SandboxConfig {
+            network: thegn_core::config::Network::Nat,
             network_block: vec!["*".into()],
             ..Default::default()
         };

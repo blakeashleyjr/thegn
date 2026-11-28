@@ -2149,7 +2149,8 @@ mod tests {
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.build.is_none());
-        assert!(warns.iter().any(|warning| warning.contains("escapes")));
+        // Parent traversal is refused outright (THE-520), before any containment check.
+        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
     }
 
     #[test]
