@@ -12,6 +12,22 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Expired daemon registry rows are swept in bounded batches
+
+Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
+is older than the discovery TTL, oldest first, before evaluating the bounded
+newest-first registry window. The purge MUST use the scope and heartbeat index,
+clear the rows' session leases, and leave fresh rows and other scopes untouched.
+Repeated starts drain larger stale registries without materializing the full
+table or probing expired endpoints.
+
+#### Scenario: Startup drains expired registry rows incrementally
+
+- **WHEN** more than 256 expired rows are registered for the current or legacy
+  scope
+- **THEN** startup removes at most 256 expired rows for each scope alias,
+  clears their leases, and leaves newer rows available for liveness checks
+
 ### Requirement: Headless daemon owns PTYs
 
 A long-lived daemon SHALL own the `portable-pty` panes and their emulator state, registering itself in the `daemons` table so that panes survive a UI client detaching, and this MUST NOT alter the event loop's ~0%-idle contract: the loop still blocks on `poll_input(None)` with no polling timeout, and all daemon I/O reaches it off-loop via the tokio mpsc channel plus a `TerminalWaker` pulse.

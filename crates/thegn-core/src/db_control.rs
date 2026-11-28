@@ -181,6 +181,24 @@ impl ControlStore for Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn expired_daemons_in_scope(
+        &self,
+        scope: &str,
+        heartbeat_before: i64,
+        limit: usize,
+    ) -> Result<Vec<DaemonRow>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {DAEMON_COLS} FROM daemons INDEXED BY idx_daemons_scope_heartbeat \
+             WHERE scope = ?1 AND heartbeat_at < ?2 \
+             ORDER BY heartbeat_at ASC, rowid ASC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![scope, heartbeat_before, i64::try_from(limit).unwrap_or(i64::MAX)],
+            daemon_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn del_daemon(&self, daemon_id: &str) -> Result<()> {
         self.conn().execute(
             "DELETE FROM daemons WHERE daemon_id = ?1",
@@ -731,6 +749,53 @@ mod tests {
             .unwrap();
         let details = stmt
             .query_map(params!["/mine", 5_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(details.contains("idx_daemons_scope_heartbeat"), "{details}");
+        assert!(!details.contains("TEMP B-TREE"), "{details}");
+    }
+
+    #[test]
+    fn expired_daemons_in_scope_is_indexed_scoped_and_bounded() {
+        let db = Db::open_memory().unwrap();
+        db.conn().execute_batch("BEGIN").unwrap();
+        for n in 0..2_000 {
+            db.put_daemon(&daemon(&format!("expired{n:04}"), "/mine", n))
+                .unwrap();
+        }
+        db.put_daemon(&daemon("boundary", "/mine", 2_000)).unwrap();
+        db.put_daemon(&daemon("other", "/other", 0)).unwrap();
+        db.conn().execute_batch("COMMIT").unwrap();
+
+        let rows = db.expired_daemons_in_scope("/mine", 2_000, 3).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.daemon_id.as_str()).collect::<Vec<_>>(),
+            vec!["expired0000", "expired0001", "expired0002"]
+        );
+        assert!(db
+            .expired_daemons_in_scope("/mine", 2_000, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.expired_daemons_in_scope("/other", 2_000, 3).unwrap()[0].daemon_id,
+            "other"
+        );
+
+        let sql = format!(
+            "SELECT {DAEMON_COLS} FROM daemons INDEXED BY idx_daemons_scope_heartbeat \
+             WHERE scope = ?1 AND heartbeat_at < ?2 \
+             ORDER BY heartbeat_at ASC, rowid ASC LIMIT ?3"
+        );
+        let mut stmt = db
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let details = stmt
+            .query_map(params!["/mine", 2_000_i64, 3_i64], |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()

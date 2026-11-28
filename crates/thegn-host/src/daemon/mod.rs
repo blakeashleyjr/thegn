@@ -60,7 +60,7 @@ pub(crate) const SESSION_MIGRATION_FENCE_VERSION_SUFFIX: &str = "+session-migrat
 /// [`thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS`] as live.
 const HEARTBEAT_SECS: u64 = 15;
 
-/// Most registry rows a starting daemon reads per scope, newest heartbeat first (THE-295 slice f). The boot sweep deletes dead rows, so a healthy registry holds a handful per scope.
+/// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
 /// Local-only endpoint used to confirm that a Unix socket belongs to this
@@ -1951,6 +1951,7 @@ fn startup_registry_block_after_sweep(
     legacy_scope: Option<&str>,
     pid_alive: impl Fn(i64) -> bool,
 ) -> anyhow::Result<Option<&'static str>> {
+    purge_expired_scope_rows(store, scope, legacy_scope)?;
     let registry = scoped_registry_rows(store, scope, legacy_scope)?;
     if registry.legacy_truncated {
         for stale in boot_sweep_targets(&registry.rows, scope, legacy_scope, &pid_alive) {
@@ -1965,6 +1966,29 @@ fn startup_registry_block_after_sweep(
         return Ok(startup_registry_block(&registry, legacy_scope, pid_alive));
     }
     Ok(startup_registry_block(&registry, legacy_scope, pid_alive))
+}
+
+/// Expired heartbeat rows are outside the registry's liveness window. Remove a
+/// bounded oldest-first batch per scope so stale history cannot permanently
+/// consume the newest-first startup window.
+fn purge_expired_scope_rows(
+    store: &dyn ControlStore,
+    scope: &str,
+    legacy_scope: Option<&str>,
+) -> anyhow::Result<()> {
+    let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
+    for candidate_scope in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
+        .into_iter()
+        .flatten()
+    {
+        let expired =
+            store.expired_daemons_in_scope(candidate_scope, cutoff, MAX_SCOPE_REGISTRY_ROWS)?;
+        for row in expired {
+            store.clear_daemon_leases(&row.daemon_id)?;
+            store.del_daemon(&row.daemon_id)?;
+        }
+    }
+    Ok(())
 }
 
 fn live_legacy_scope_daemon(
@@ -2960,6 +2984,77 @@ mod tests {
                 .iter()
                 .all(|row| row.daemon_id.starts_with("legacy-0"))
         );
+    }
+
+    #[test]
+    fn expired_scope_registry_purge_is_bounded_and_clears_only_expired_scope_leases() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..MAX_SCOPE_REGISTRY_ROWS + 3 {
+            let id = format!("expired-{n:03}");
+            db.put_daemon(&DaemonRow {
+                heartbeat_at: 0,
+                ..row(&id, "/state/a", 11)
+            })
+            .unwrap();
+            db.put_lease(&id, &id, None, "relay", Some(i64::MAX), 0)
+                .unwrap();
+        }
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: now_ms(),
+            ..row("fresh", "v1-scope-a", 12)
+        })
+        .unwrap();
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: 0,
+            ..row("other-scope", "/state/b", 13)
+        })
+        .unwrap();
+        db.put_lease("other-scope", "other-scope", None, "relay", Some(i64::MAX), 0)
+            .unwrap();
+
+        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a")).unwrap();
+
+        let legacy_rows = db.daemons_in_scope("/state/a").unwrap();
+        assert_eq!(legacy_rows.len(), 3);
+        assert!(legacy_rows
+            .iter()
+            .all(|row| row.daemon_id.starts_with("expired-")));
+        assert!(db
+            .daemons_in_scope("v1-scope-a")
+            .unwrap()
+            .iter()
+            .any(|row| row.daemon_id == "fresh"));
+        assert_eq!(db.daemons_in_scope("/state/b").unwrap().len(), 1);
+        assert_eq!(db.leases("expired-000").unwrap().len(), 0);
+        assert_eq!(db.leases("other-scope").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn startup_registry_check_purges_expired_rows_before_liveness_decisions() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..2 {
+            let id = format!("expired-{n}");
+            db.put_daemon(&DaemonRow {
+                heartbeat_at: 0,
+                ..row(&id, "/state/a", 11)
+            })
+            .unwrap();
+            db.put_lease(&id, &id, None, "relay", Some(i64::MAX), 0)
+                .unwrap();
+        }
+
+        let block = startup_registry_block_after_sweep(
+            &db,
+            "v1-state-a",
+            Some("/state/a"),
+            |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(block, None);
+        assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());
+        assert_eq!(db.leases("expired-0").unwrap().len(), 0);
+        assert_eq!(db.leases("expired-1").unwrap().len(), 0);
     }
 
     #[test]
