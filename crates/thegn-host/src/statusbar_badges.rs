@@ -257,10 +257,26 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     if !cfg.enabled || !cfg.statusbar {
         return;
     }
-    let Some((idx, w)) = thegn_core::usage::peak_across(&model.usage) else {
+    let visible: Vec<_> = model
+        .usage
+        .iter()
+        .filter(|account| {
+            !cfg.hidden.iter().any(|hidden| {
+                hidden == &account.account_label
+                    || account
+                        .home
+                        .as_ref()
+                        .is_some_and(|home| {
+                            thegn_core::util::expand_tilde(hidden) == home.display().to_string()
+                        })
+            })
+        })
+        .cloned()
+        .collect();
+    let Some((idx, w)) = thegn_core::usage::peak_across(&visible) else {
         return;
     };
-    let account = model.usage.get(idx);
+    let account = visible.get(idx);
     let stale = account.is_some_and(|a| a.stale);
     let tone = if stale {
         Tok::Slot(crate::chrome::S::Dim)
@@ -288,13 +304,18 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         .and_then(|a| a.fetched_at)
         .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
         .unwrap_or_default();
+    let single_provider = visible
+        .first()
+        .filter(|first| visible.iter().all(|a| a.provider == first.provider))
+        .map(|a| a.provider.as_str());
+    let provider_label = single_provider.map(|p| format!("{p} ")).unwrap_or_default();
     let mut segs = vec![Seg::chip(
         tone,
-        format!(" {} {:.0}%{resets}{age} ", g.gauge, w.used_percent),
+        format!(" {provider_label}{} {:.0}%{resets}{age} ", g.gauge, w.used_percent),
     )];
     // Which account is peaking only matters when there is more than one; with a
     // single account the label is noise on every frame.
-    if model.usage.len() > 1
+    if visible.len() > 1
         && let Some(a) = account
     {
         let short = a.short_label();
@@ -685,6 +706,19 @@ mod tests {
         assert_eq!(seg.bg, Some(Tok::Hue(Hue::Amber)));
         let (_, seg) = usage_chip(&usage_model(&[("work", 95.0)])).unwrap();
         assert_eq!(seg.bg, Some(Tok::Hue(Hue::Red)));
+    }
+
+    #[test]
+    fn usage_badge_names_a_single_provider_and_ignores_hidden_accounts() {
+        let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
+        assert!(text.contains("claude"), "{text}");
+
+        let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
+        model.usage[1].account_label = "Test".into();
+        model.usage_cfg.hidden = vec!["Test".into()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
     }
 
     #[test]

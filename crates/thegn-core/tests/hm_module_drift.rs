@@ -122,6 +122,10 @@ const OMITTED: &[(&str, &str)] = &[
         "network opt-in awaits an owner decision",
     ),
     (
+        "usage.hidden",
+        "session-facing account visibility preference is not exposed",
+    ),
+    (
         "usage.accounts",
         "usage account credentials and paths are not exposed",
     ),

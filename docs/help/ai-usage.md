@@ -20,8 +20,9 @@ gauge is amber in the overlay and the panel too:
 
 - **The statusbar gauge** — `◔ 87% 2h14m`: the single most-consumed window
   across every tracked account, green under 75%, amber past it, red past 90%.
-  With more than one account it also names the one that is peaking. Click it, or
-  select it and press Enter, to open the overlay.
+  It names the provider when all visible accounts use one provider, and names
+  the peaking account when several accounts are visible. Click it, or select it
+  and press Enter, to open the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
   the overlay: accounts listed **worst first** — the account nearest a limit at
   the top — with one aligned line per limit carrying its bar, the used percent
@@ -36,6 +37,12 @@ gauge is amber in the overlay and the panel too:
 
 The ordering is by how close each account is to a limit, so the list is a
 ranking, not a fixed roster: an account that heats up moves to the top.
+Press `t` in the overlay to show or hide accounts listed in `[usage] hidden`
+for this session. Entries can be account labels or credential-home paths; the
+list is not changed by the toggle. When live fetch is off, press `n` in the
+overlay to review and confirm the one-time consent. Choosing `y` saves
+`usage.allow_network = true` and starts a refresh; `n` leaves configuration
+unchanged.
 
 ## Several accounts on one machine
 
@@ -103,6 +110,13 @@ already sitting in the credential home. `[usage] allow_network` defaults to
 `api.anthropic.com` for Claude usage (and to Google's quota endpoint for
 Antigravity); it does not describe whether the network is connected. No request
 is made while this consent is off.
+When consent is off, `n` in the overlay opens a `[y/N]` confirmation; `y`
+stores `usage.allow_network = true` and immediately refreshes usage.
+
+`[usage] hidden` is a list of account labels or credential-home paths excluded
+from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
+overlay to reveal or hide those accounts for the current session without
+changing the saved list.
 
 Unavailable rows distinguish the cause: **live fetch off** means consent is
 off; **signed out** means no saved token; **session expired** means the local

@@ -66,6 +66,32 @@ pub fn history_key(account_key: &str, window: &str) -> String {
 /// `Section::Grid` also only earns its two columns past ~88.
 const BOX_COLS: usize = 88;
 
+/// Persist the one-way live-fetch consent only after an explicit yes. The
+/// caller runs this on the blocking pool because config writes touch the disk.
+pub(crate) fn enable_live_fetch_then(
+    config_path: &std::path::Path,
+    confirmed: bool,
+    request_refresh: impl FnOnce(),
+) -> anyhow::Result<()> {
+    if !confirmed {
+        return Ok(());
+    }
+    thegn_core::config_write::set_key_checked(
+        config_path,
+        "usage.allow_network",
+        "true",
+        |_, written| {
+            let normalized = thegn_core::config_compat::normalize(written)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            toml::from_str::<thegn_core::config::Config>(&normalized.body)
+                .map(|_| ())
+                .map_err(|error| anyhow::anyhow!(error))
+        },
+    )?;
+    request_refresh();
+    Ok(())
+}
+
 /// The overlay shell, with whatever content the caller has. Shared by the cold
 /// "gathering…" open and the warm open that renders the last poll's data.
 fn shell(content: DetailContent) -> DetailOverlay {
@@ -113,7 +139,12 @@ pub fn usage_overlay(
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
+    show_hidden: bool,
 ) -> DetailOverlay {
+    let mut visible_cfg = cfg.clone();
+    if show_hidden {
+        visible_cfg.hidden.clear();
+    }
     shell(DetailContent::Sections(SectionsDetail {
         cursor: None,
         sections: usage_sections(
@@ -126,7 +157,7 @@ pub fn usage_overlay(
                 proxy_spend: None,
             },
             tokens,
-            cfg,
+            &visible_cfg,
         ),
     }))
 }
@@ -142,11 +173,12 @@ pub fn apply_usage(
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
+    show_hidden: bool,
 ) -> bool {
     if let Some(ov) = slot.as_mut()
         && ov.title == TITLE
     {
-        let refreshed = usage_overlay(accounts, history, tokens, cfg);
+        let refreshed = usage_overlay(accounts, history, tokens, cfg, show_hidden);
         ov.content = refreshed.content;
         ov.rows = refreshed.rows;
         ov.scroll = 0;
@@ -278,7 +310,26 @@ fn usage_sections(
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
 ) -> Vec<Section> {
-    if p.accounts.is_empty() {
+    let accounts: Vec<_> = p
+        .accounts
+        .iter()
+        .filter(|account| {
+            !cfg.hidden.iter().any(|hidden| {
+                hidden == &account.account_label
+                    || account.home.as_ref().is_some_and(|home| {
+                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
+                    })
+            })
+        })
+        .cloned()
+        .collect();
+    if accounts.is_empty() {
+        if !p.accounts.is_empty() {
+            return vec![Section::Heading {
+                label: "all accounts hidden — press t to show".into(),
+                note: None,
+            }];
+        }
         return vec![Section::Heading {
             label: "no usage data \u{2014} set [usage] enabled = true".into(),
             note: None,
@@ -288,7 +339,7 @@ fn usage_sections(
     // Toned against the **caller's** configured thresholds, never the module
     // defaults — the panel and the badge read the same config.
     let view = usage_view::build(
-        &p.accounts,
+        &accounts,
         &p.history,
         &usage_view::ViewOpts {
             now,
@@ -401,6 +452,63 @@ mod tests {
         UsageConfig::default()
     }
 
+    #[test]
+    fn network_consent_writes_only_after_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[usage]\nallow_network = false\n").unwrap();
+
+        let mut refreshes = 0;
+        enable_live_fetch_then(&path, false, || refreshes += 1).unwrap();
+        assert_eq!(refreshes, 0);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("allow_network = false"));
+        enable_live_fetch_then(&path, true, || refreshes += 1).unwrap();
+        assert_eq!(refreshes, 1);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("allow_network = true"));
+    }
+
+    #[test]
+    fn hidden_accounts_are_filtered_until_the_session_override() {
+        let p = UsagePayload {
+            accounts: vec![
+                AccountUsage::ok(
+                    "codex",
+                    "Work",
+                    None,
+                    vec![UsageWindow::new("5h", 12.0, None)],
+                ),
+                AccountUsage::ok(
+                    "claude",
+                    "Test",
+                    None,
+                    vec![UsageWindow::new("5h", 90.0, None)],
+                ),
+            ],
+            ..Default::default()
+        };
+        let cfg = UsageConfig {
+            hidden: vec!["Test".into()],
+            ..UsageConfig::default()
+        };
+        let labels = |cfg: &UsageConfig| {
+            usage_sections(&p, None, cfg)
+                .iter()
+                .filter_map(|section| match section {
+                    Section::HeadingToned { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!labels(&cfg).contains(&"Test".to_string()));
+        let mut revealed = cfg.clone();
+        revealed.hidden.clear();
+        assert!(labels(&revealed).contains(&"Test".to_string()));
+    }
+
     fn payload() -> UsagePayload {
         UsagePayload {
             accounts: vec![
@@ -421,7 +529,7 @@ mod tests {
 
     /// Re-render an open overlay from a payload, as the loop does.
     fn apply(slot: &mut Option<DetailOverlay>, p: &UsagePayload) -> bool {
-        apply_usage(slot, &p.accounts, &p.history, None, &cfg())
+        apply_usage(slot, &p.accounts, &p.history, None, &cfg(), false)
     }
 
     #[test]

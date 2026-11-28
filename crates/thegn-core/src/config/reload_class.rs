@@ -638,6 +638,7 @@ mod tests {
         assert_eq!(class_for("pr_queue.watch"), Some((NextUse, H::None)));
         assert_eq!(class_for("calendar.week_start"), Some((Live, H::Calendar)));
         assert_eq!(class_for("usage.enabled"), Some((Live, H::Bars)));
+        assert_eq!(class_for("usage.hidden"), Some((Live, H::Bars)));
         assert_eq!(
             class_for("notifications.active_mode"),
             Some((Live, H::Notifications))

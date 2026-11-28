@@ -2155,6 +2155,18 @@
       "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
     },
     {
+      "change": "usage-overlay-actions",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2782",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-2782 adds confirmed live-fetch opt-in, session-only hidden-account reveal, hidden account filtering, and clear single-provider usage badges; remote Mac gates remain unchecked."
+    },
+    {
       "change": "validate-sandbox-volume-sources",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

@@ -1826,6 +1826,9 @@ pub struct UsageConfig {
     /// rollup files are still read offline. The shell itself stays offline
     /// either way.
     pub allow_network: bool,
+    /// Account labels or credential-home paths omitted from the Usage overlay
+    /// and statusbar badge. The overlay's `t` key can reveal them temporarily.
+    pub hidden: Vec<String>,
     /// Show the statusbar badge. The badge is the always-on affordance; turn it
     /// off to keep the overlay and panel section without spending bar width.
     pub statusbar: bool,
@@ -1872,6 +1875,7 @@ impl Default for UsageConfig {
         UsageConfig {
             enabled: true,
             allow_network: false,
+            hidden: Vec::new(),
             statusbar: true,
             warn_percent: crate::usage::DEFAULT_WARN_PERCENT,
             crit_percent: crate::usage::DEFAULT_CRIT_PERCENT,
@@ -8070,6 +8074,18 @@ mod usage_default_tests {
         );
         // Offline sources (Codex rollups) and the feature itself stay on.
         assert!(cfg.enabled);
+    }
+
+    #[test]
+    fn usage_hidden_config_round_trips() {
+        let parsed: Config = toml::from_str("[usage]\nhidden = [\"Test\", \"/tmp/claude\"]\n")
+            .expect("hidden accounts parse");
+        let encoded = toml::to_string(&parsed).expect("config serializes");
+        let round_trip: Config = toml::from_str(&encoded).expect("serialized config parses");
+        assert_eq!(
+            round_trip.usage.hidden,
+            vec!["Test".to_string(), "/tmp/claude".to_string()]
+        );
     }
 }
 
