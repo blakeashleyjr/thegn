@@ -700,23 +700,24 @@ mod tests {
     fn usage_badge_selects_the_tightest_window_across_accounts() {
         use thegn_core::usage::{AccountUsage, UsageWindow};
         let mut model = usage_model(&[("calm", 10.0), ("hot", 91.0)]);
-        model.usage[0].provider = "codex".into();
+        model.usage[0].provider = "claude".into();
         model.usage[0].windows = vec![UsageWindow::new("5h", 10.0, None)];
+        model.usage[1].provider = "codex".into();
         model.usage[1].windows = vec![
             UsageWindow::new("5h", 40.0, None),
             UsageWindow::new("7d", 91.0, None),
         ];
         let (text, _) = usage_chip(&model).unwrap();
-        assert_eq!(text.trim(), "claude 91% · 7d");
+        assert_eq!(text.trim(), "codex 91% · 7d");
 
         model.usage[1] = AccountUsage::ok(
-            "claude",
+            "codex",
             "hot",
             None,
             vec![UsageWindow::new("5h", 91.0, None)],
         );
         let (text, _) = usage_chip(&model).unwrap();
-        assert_eq!(text.trim(), "claude 91% · 5h");
+        assert_eq!(text.trim(), "codex 91% · 5h");
     }
 
     #[test]
