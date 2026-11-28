@@ -1064,11 +1064,12 @@ VM also clears a stale pin left by an earlier VM with the same name.
 
 If local parity fails during provider provisioning, autonomous launches on
 that worktree are refused until a later provision applies parity cleanly;
-interactive panes can still open. Host-parity closure pushes use a
-per-installation signing key and are skipped with a warning rather than sent
-unsigned when signing is unavailable. The iroh call-home reach is available
-only in builds with the `iroh` feature; `thegn doctor` reports whether it is
-built in.
+interactive panes can still open. Parity capture checks HEAD, tracked diff
+bytes, untracked paths and bytes, and Git status before publishing; a changing
+worktree is retried once, then reported as a failure. Host-parity closure pushes use a
+per-installation signing key and are skipped with a warning rather than sent unsigned
+when signing is unavailable. The iroh call-home reach is available only in builds with
+the `iroh` feature; `thegn doctor` reports whether it is built in.
 
 For remote and provider worktrees, thegn reads `.gitmodules` from the remote
 commit and rechecks approved submodules before initializing them. It validates
