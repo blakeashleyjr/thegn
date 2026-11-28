@@ -175,12 +175,15 @@ impl Resolved {
         let cols = rect.cols.min(cells.width()).min(surface_cols.saturating_sub(rect.x));
         let rows = rect.rows.min(cells.height()).min(surface_rows.saturating_sub(rect.y));
         let mut lines = surface.screen_cells();
+        // One attribute set for the whole paint: building a fresh one per row
+        // allocates termwiz's boxed colour state on every row, which broke the
+        // steady-state allocation budget. Changing a style mutates it in place.
+        let mut previous = None;
+        let mut attrs = termwiz::cell::CellAttributes::default();
         for row in 0..rows {
             let Some(dest_row) = lines.get_mut(rect.y + row) else {
                 break;
             };
-            let mut previous = None;
-            let mut attrs = termwiz::cell::CellAttributes::default();
             for col in 0..cols {
                 let Some(cell) = cells.get(col, row) else {
                     break;
