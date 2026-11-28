@@ -3174,8 +3174,7 @@ pub(crate) fn spawn_hunk_fetch(
     let wt = active_tab_path(session);
     let Some(token) = hunk_inflight.begin(&crate::handlers::panel_changes::preview_job_key(
         &wt, generation, "hunk", path,
-    ))
-    else {
+    )) else {
         return;
     };
     let tx = hunk_tx.clone();
@@ -3192,7 +3191,10 @@ pub(crate) fn spawn_hunk_fetch(
             }
         };
         // best-effort: a closed receiver means the terminal event loop is exiting.
-        if tx.blocking_send((generation, token, wt, path, hunks)).is_ok() {
+        if tx
+            .blocking_send((generation, token, wt, path, hunks))
+            .is_ok()
+        {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
@@ -3327,7 +3329,10 @@ fn spawn_submodule_scan(
             return;
         };
         // best-effort: a closed receiver means the terminal event loop is exiting.
-        if tx.blocking_send((generation, token, wt, print, diffs, states)).is_ok() {
+        if tx
+            .blocking_send((generation, token, wt, print, diffs, states))
+            .is_ok()
+        {
             let _ = waker.wake(); // best-effort: a closed terminal is already exiting
         }
     });
@@ -7214,13 +7219,13 @@ async fn event_loop<T: Terminal>(
     // Inline hunk previews arrive from background `git diff` fetches tagged
     // with the hydration generation at request time; `hunk_inflight` dedupes
     // re-selects while a fetch is still out.
-    let (hunk_tx, mut hunk_rx) = tokio_mpsc::channel::<HunkMsg>(
-        crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS,
-    );
+    let (hunk_tx, mut hunk_rx) =
+        tokio_mpsc::channel::<HunkMsg>(crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS);
     let (submodule_scan_tx, mut submodule_scan_rx) = tokio_mpsc::channel::<SubmoduleScanMsg>(1);
-    let (submodule_preview_tx, mut submodule_preview_rx) = tokio_mpsc::channel::<
-        crate::handlers::panel_changes::SubmodulePreviewMsg,
-    >(crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS);
+    let (submodule_preview_tx, mut submodule_preview_rx) =
+        tokio_mpsc::channel::<crate::handlers::panel_changes::SubmodulePreviewMsg>(
+            crate::handlers::panel_changes::MAX_ACTIVE_PREVIEW_JOBS,
+        );
     let preview_permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut submodule_preview_inflight =
         crate::handlers::panel_changes::PreviewOwners::with_permits(std::sync::Arc::clone(
@@ -12190,10 +12195,7 @@ async fn event_loop<T: Terminal>(
             loop_perf.tick(crate::perf::WakeSource::Hunk);
             let owns_path = hunk_inflight.finish(
                 &crate::handlers::panel_changes::preview_job_key(
-                    &worktree,
-                    generation,
-                    "hunk",
-                    &path,
+                    &worktree, generation, "hunk", &path,
                 ),
                 token,
             );
@@ -12203,8 +12205,7 @@ async fn event_loop<T: Terminal>(
                 hydration_gen,
                 &worktree,
                 &active_tab_path(&session),
-            )
-            {
+            ) {
                 panel_ui.bank_hunks(path, hunks);
                 dirty = true;
             }
@@ -12281,13 +12282,12 @@ async fn event_loop<T: Terminal>(
                 hydration_gen,
                 &worktree,
                 &active_tab_path(&session),
-            )
-                && let Some(submodule) = model
-                    .panel
-                    .changes
-                    .iter_mut()
-                    .find(|row| row.path == path)
-                    .and_then(|row| row.submodule.as_mut())
+            ) && let Some(submodule) = model
+                .panel
+                .changes
+                .iter_mut()
+                .find(|row| row.path == path)
+                .and_then(|row| row.submodule.as_mut())
             {
                 submodule.summary = Some(summary);
                 dirty = true;
@@ -14817,15 +14817,12 @@ async fn event_loop<T: Terminal>(
                     );
                     if new_cfg.theme.preset != current_config.theme.preset {
                         theme_store.set_active(&new_cfg.theme.preset);
-                        if !theme_users
-                            .iter()
-                            .any(|theme| {
-                                thegn_core::theme_identity::matches(
-                                    &theme.meta.name,
-                                    &new_cfg.theme.preset,
-                                )
-                            })
-                            && let Err(error) = theme_store.scan()
+                        if !theme_users.iter().any(|theme| {
+                            thegn_core::theme_identity::matches(
+                                &theme.meta.name,
+                                &new_cfg.theme.preset,
+                            )
+                        }) && let Err(error) = theme_store.scan()
                         {
                             tracing::debug!(
                                 target: "thegn::theme",
@@ -20247,7 +20244,9 @@ async fn event_loop<T: Terminal>(
                 // every key while open (Esc/Enter/q close it; arrows scroll a
                 // list), so the bar-nav zone never sees them.
                 if let Some(d) = bar_detail.as_mut() {
-                    if d.title() == "Usage" && let KeyCode::Char(key) = &k.key {
+                    if d.title() == "Usage"
+                        && let KeyCode::Char(key) = &k.key
+                    {
                         if *key == 't' {
                             show_hidden_usage = !show_hidden_usage;
                             *d = crate::detail::usage_overlay(

@@ -1107,9 +1107,11 @@ mod tests {
             || Err(anyhow::anyhow!("simulated database read failure")),
         );
 
-        assert!(matches!(result, GitOpResult::UndoHistoryUnavailable(message)
+        assert!(
+            matches!(result, GitOpResult::UndoHistoryUnavailable(message)
             if message.starts_with("undo history unavailable")
-                && message.contains("simulated database read failure")));
+                && message.contains("simulated database read failure"))
+        );
     }
 
     #[test]

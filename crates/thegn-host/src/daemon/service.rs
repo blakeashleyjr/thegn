@@ -23,7 +23,8 @@ use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionInfo,
-    SessionSearchHit, SessionSearchReply, ToolRunRequest, WaitCondition, WaitOutcome, check_pty_size,
+    SessionSearchHit, SessionSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
+    check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
 
@@ -36,9 +37,8 @@ const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
 
 fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
     worktree.is_none_or(|path| {
-        session_worktree.is_some_and(|session_path| {
-            std::path::Path::new(session_path).starts_with(path)
-        })
+        session_worktree
+            .is_some_and(|session_path| std::path::Path::new(session_path).starts_with(path))
     })
 }
 
@@ -1998,8 +1998,16 @@ impl ControlApi for DaemonService {
             let sessions = self.sessions.lock().await;
             let targets: Vec<(String, Option<String>, mpsc::Sender<SessionMsg>)> = sessions
                 .values()
-                .filter(|entry| session_search_scope_matches(worktree, entry.meta.worktree.as_deref()))
-                .map(|entry| (entry.meta.id.clone(), entry.meta.worktree.clone(), entry.msg_tx.clone()))
+                .filter(|entry| {
+                    session_search_scope_matches(worktree, entry.meta.worktree.as_deref())
+                })
+                .map(|entry| {
+                    (
+                        entry.meta.id.clone(),
+                        entry.meta.worktree.clone(),
+                        entry.msg_tx.clone(),
+                    )
+                })
                 .collect();
             drop(sessions);
 
@@ -2007,7 +2015,11 @@ impl ControlApi for DaemonService {
             let mut histories = Vec::new();
             for (session_id, worktree, tx) in targets {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                if tx.send(SessionMsg::SearchHistory { reply: reply_tx }).await.is_err() {
+                if tx
+                    .send(SessionMsg::SearchHistory { reply: reply_tx })
+                    .await
+                    .is_err()
+                {
                     continue;
                 }
                 let history = match reply_rx.await {
@@ -2052,7 +2064,8 @@ impl ControlApi for DaemonService {
                 }
                 let mut truncated = engine.truncated();
                 for matched in engine.matches() {
-                    let Some((session_id, worktree)) = metadata.get(matched.pane_id as usize) else {
+                    let Some((session_id, worktree)) = metadata.get(matched.pane_id as usize)
+                    else {
                         continue;
                     };
                     let captured_at_ms = matched
@@ -4436,9 +4449,15 @@ mod tests {
     fn session_search_scope_filters_worktree() {
         assert!(session_search_scope_matches(None, Some("/one")));
         assert!(session_search_scope_matches(Some("/one"), Some("/one")));
-        assert!(session_search_scope_matches(Some("/one"), Some("/one/subdir")));
+        assert!(session_search_scope_matches(
+            Some("/one"),
+            Some("/one/subdir")
+        ));
         assert!(!session_search_scope_matches(Some("/two"), Some("/one")));
-        assert!(!session_search_scope_matches(Some("/one"), Some("/one-other")));
+        assert!(!session_search_scope_matches(
+            Some("/one"),
+            Some("/one-other")
+        ));
         assert!(!session_search_scope_matches(Some("/one"), None));
     }
 
@@ -4476,17 +4495,20 @@ mod tests {
         assert!(json["hits"][0].get("line").is_some());
         assert!(json["hits"][0].get("captured_at_ms").is_some());
 
-        assert!(!admit_session_search_hit(
-            &mut hits,
-            &mut bytes,
-            SessionSearchHit {
-                session_id: "s".into(),
-                worktree: None,
-                pane: "s".into(),
-                line: "overflow".into(),
-                captured_at_ms: None,
-            },
-        ).unwrap());
+        assert!(
+            !admit_session_search_hit(
+                &mut hits,
+                &mut bytes,
+                SessionSearchHit {
+                    session_id: "s".into(),
+                    worktree: None,
+                    pane: "s".into(),
+                    line: "overflow".into(),
+                    captured_at_ms: None,
+                },
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -4503,7 +4525,8 @@ mod tests {
                 line: "x".repeat(SESSION_SEARCH_MAX_BYTES),
                 captured_at_ms: None,
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert!(!admitted);
         assert!(hits.is_empty());
         assert_eq!(bytes, 0);

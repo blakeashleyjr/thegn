@@ -3558,7 +3558,12 @@ fn across_keeps_ci_cached_for_the_current_branch() {
         &["init", "-q", "-b", "topic"][..],
         &["remote", "add", "origin", "https://github.com/o/b.git"][..],
     ] {
-        assert!(ls_files_run_git(repo.path(), args).unwrap().status.success());
+        assert!(
+            ls_files_run_git(repo.path(), args)
+                .unwrap()
+                .status
+                .success()
+        );
     }
     let wt = repo.path().to_str().unwrap();
     let db = thegn_core::db::Db::open_memory().unwrap();

@@ -673,13 +673,20 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 }
             }
         }
-        SessionAction::Search { query, scope, regex, json } => {
+        SessionAction::Search {
+            query,
+            scope,
+            regex,
+            json,
+        } => {
             let worktree = if scope == "worktree" {
                 Some(std::env::current_dir()?.to_string_lossy().into_owned())
             } else {
                 None
             };
-            let reply = client.search_sessions(&query, &scope, worktree.as_deref(), regex).await?;
+            let reply = client
+                .search_sessions(&query, &scope, worktree.as_deref(), regex)
+                .await?;
             if json {
                 super::emit_json(&reply)?;
             } else {

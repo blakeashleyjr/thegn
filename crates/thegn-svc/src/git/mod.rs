@@ -454,8 +454,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             classify_presence_exit(exit, what)
         };
         let name_of = |what: &str| -> Result<String> {
-            let (exit, out) =
-                run_status(loc, &["name-rev", "--name-only", "--always", what])?;
+            let (exit, out) = run_status(loc, &["name-rev", "--name-only", "--always", what])?;
             anyhow::ensure!(exit == 0, "git name-rev {what} exited with status {exit}");
             let name = out.trim();
             anyhow::ensure!(!name.is_empty(), "git name-rev {what} returned no name");
@@ -2912,14 +2911,21 @@ impl GitBackend for CliGit {
                 &branch_ref,
             ],
         )?;
-        anyhow::ensure!(exit == 0, "git for-each-ref upstream lookup exited with status {exit}");
+        anyhow::ensure!(
+            exit == 0,
+            "git for-each-ref upstream lookup exited with status {exit}"
+        );
         let upstream = upstream.trim();
         if upstream.is_empty() {
             // A configured merge ref the remote cannot map to a tracking ref is
             // a failed read, not the genuine no-upstream state.
             let (code, _) = run_status(
                 loc,
-                &["config", "--get", &format!("branch.{}.merge", branch.trim())],
+                &[
+                    "config",
+                    "--get",
+                    &format!("branch.{}.merge", branch.trim()),
+                ],
             )?;
             anyhow::ensure!(
                 code != 0,
@@ -2929,9 +2935,17 @@ impl GitBackend for CliGit {
         }
         let (exit, out) = run_status(
             loc,
-            &["rev-list", "--left-right", "--count", &format!("{upstream}...HEAD")],
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{upstream}...HEAD"),
+            ],
         )?;
-        anyhow::ensure!(exit == 0, "git rev-list upstream count exited with status {exit}");
+        anyhow::ensure!(
+            exit == 0,
+            "git rev-list upstream count exited with status {exit}"
+        );
         // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
         // right side is HEAD (commits ahead).
         parse_ahead_behind(&out)

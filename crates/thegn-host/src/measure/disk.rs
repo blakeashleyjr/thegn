@@ -108,10 +108,7 @@ fn remember_generation_noop(
 const FORCE_WALK_AFTER_SECS: i64 = 600;
 
 fn should_walk(cached_at: i64, last_walk: i64, now: i64, quiet: bool, changed: bool) -> bool {
-    cached_at <= 0
-        || changed
-        || !quiet
-        || now.saturating_sub(last_walk) >= FORCE_WALK_AFTER_SECS
+    cached_at <= 0 || changed || !quiet || now.saturating_sub(last_walk) >= FORCE_WALK_AFTER_SECS
 }
 
 fn last_walk_at(path: &std::path::Path, cached_at: i64) -> i64 {
@@ -355,8 +352,13 @@ pub(crate) fn spawn_scan(
             let last_walk = last_walk_at(path, cached_at);
             let quiet = thegn_core::disk::likely_unchanged_since(path, cached_at)
                 && cached_all.contains_key(path_s.as_str());
-            if !should_walk(cached_at, last_walk, now, quiet, trigger == RoundTrigger::Watch)
-                && let Some(&(total, target)) = cached_all.get(path_s.as_str())
+            if !should_walk(
+                cached_at,
+                last_walk,
+                now,
+                quiet,
+                trigger == RoundTrigger::Watch,
+            ) && let Some(&(total, target)) = cached_all.get(path_s.as_str())
             {
                 // Re-stamp so the scheduler treats the row as fresh; without
                 // this it stays due forever and the round never idles.

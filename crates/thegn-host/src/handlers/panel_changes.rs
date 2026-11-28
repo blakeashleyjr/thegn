@@ -460,9 +460,7 @@ pub(crate) struct PreviewOwners {
 pub(crate) const MAX_ACTIVE_PREVIEW_JOBS: usize = 4;
 
 impl PreviewOwners {
-    pub(crate) fn with_permits(
-        permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
+    pub(crate) fn with_permits(permits: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             permits,
             ..Self::default()
@@ -501,7 +499,8 @@ impl PreviewOwners {
             }
         }
         if self.next == u64::MAX {
-            self.permits.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.permits
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             return None;
         }
         self.next = self.next.saturating_add(1);
@@ -564,7 +563,10 @@ pub(crate) fn preview_job_key(
     kind: &str,
     path: &str,
 ) -> String {
-    format!("{}\0{generation}\0{kind}\0{path}", worktree.to_string_lossy())
+    format!(
+        "{}\0{generation}\0{kind}\0{path}",
+        worktree.to_string_lossy()
+    )
 }
 
 pub(crate) fn preview_completion_is_current(
@@ -605,7 +607,8 @@ fn spawn_submodule_preview(
         return;
     };
     let wt = crate::hydrate::active_tab_path(session);
-    let Some(token) = inflight.begin(&preview_job_key(&wt, generation, "submodule", &row.path)) else {
+    let Some(token) = inflight.begin(&preview_job_key(&wt, generation, "submodule", &row.path))
+    else {
         return;
     };
     let path = row.path.clone();
@@ -627,7 +630,9 @@ fn spawn_submodule_preview(
                 )
             });
         // best-effort: a closed receiver means the terminal event loop is exiting.
-        if tx.blocking_send((generation, token, wt, path, summary)).is_ok()
+        if tx
+            .blocking_send((generation, token, wt, path, summary))
+            .is_ok()
             && waker.wake().is_err()
         {
             tracing::debug!("submodule preview wake dropped during shutdown");
@@ -664,8 +669,8 @@ mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
         conflict_path_at, files_filter_live, follow_change_cursor_target,
-        preview_completion_is_current, preview_job_key, preview_key,
-        selected_preview_target, source_index,
+        preview_completion_is_current, preview_job_key, preview_key, selected_preview_target,
+        source_index,
     };
 
     #[test]

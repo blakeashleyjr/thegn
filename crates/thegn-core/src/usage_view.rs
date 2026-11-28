@@ -283,16 +283,24 @@ fn reason_text(a: &AccountUsage) -> String {
             if a.provider != "claude" {
                 return "signed out".into();
             }
-            let home = a.home.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "<home>".into());
+            let home = a
+                .home
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<home>".into());
             format!("signed out — run `claude /login` in {home}")
         }
-        UsageReason::SessionExpired if a.provider == "claude" => "session expired — open Claude in this profile to renew".into(),
+        UsageReason::SessionExpired if a.provider == "claude" => {
+            "session expired — open Claude in this profile to renew".into()
+        }
         UsageReason::SessionExpired => "session expired".into(),
         UsageReason::RateLimited { retry_after } => format!(
             "rate-limited, retrying at {}",
             retry_after.as_deref().unwrap_or("an unknown time")
         ),
-        UsageReason::Unreachable if a.provider == "claude" => "can't reach api.anthropic.com".into(),
+        UsageReason::Unreachable if a.provider == "claude" => {
+            "can't reach api.anthropic.com".into()
+        }
         UsageReason::Unreachable => "can't reach provider".into(),
         UsageReason::Http(status) => format!("HTTP {status} — r to retry"),
         UsageReason::NotInstalled => "not installed".into(),
@@ -324,7 +332,10 @@ fn facts_for(a: &AccountUsage) -> String {
         }
     };
     let org = a.org.as_deref().map(collapse_whitespace).map(|org| {
-        if a.email.as_deref().is_some_and(|email| org == format!("{email}'s Organization")) {
+        if a.email
+            .as_deref()
+            .is_some_and(|email| org == format!("{email}'s Organization"))
+        {
             "personal".to_string()
         } else {
             org
@@ -332,7 +343,10 @@ fn facts_for(a: &AccountUsage) -> String {
     });
     push("org", org.as_deref());
     push("seat", a.seat_tier.as_deref().map(seat_label).as_deref());
-    push("tier", a.rate_limit_tier.as_deref().map(tier_label).as_deref());
+    push(
+        "tier",
+        a.rate_limit_tier.as_deref().map(tier_label).as_deref(),
+    );
     if let Some(home) = a.home.as_deref() {
         let tail = home_tail(home);
         if !tail.is_empty() {
@@ -343,24 +357,38 @@ fn facts_for(a: &AccountUsage) -> String {
 }
 
 fn plan_label(value: &str) -> String {
-    mapped_label(value, &[("max", "Max"), ("pro", "Pro"), ("team", "Team"), ("enterprise", "Enterprise")])
+    mapped_label(
+        value,
+        &[
+            ("max", "Max"),
+            ("pro", "Pro"),
+            ("team", "Team"),
+            ("enterprise", "Enterprise"),
+        ],
+    )
 }
 
 fn tier_label(value: &str) -> String {
-    mapped_label(value, &[
-        ("default_claude_max_20x", "Max 20x"),
-        ("default_claude_max_5x", "Max 5x"),
-        ("default_raven", "Team"),
-        ("default_raven_enterprise", "Enterprise"),
-    ])
+    mapped_label(
+        value,
+        &[
+            ("default_claude_max_20x", "Max 20x"),
+            ("default_claude_max_5x", "Max 5x"),
+            ("default_raven", "Team"),
+            ("default_raven_enterprise", "Enterprise"),
+        ],
+    )
 }
 
 fn seat_label(value: &str) -> String {
-    mapped_label(value, &[
-        ("team_standard", "Standard seat"),
-        ("team_premium", "Premium seat"),
-        ("enterprise_bendep_premium", "Premium seat"),
-    ])
+    mapped_label(
+        value,
+        &[
+            ("team_standard", "Standard seat"),
+            ("team_premium", "Premium seat"),
+            ("enterprise_bendep_premium", "Premium seat"),
+        ],
+    )
 }
 
 fn mapped_label(value: &str, mappings: &[(&str, &str)]) -> String {
@@ -368,11 +396,19 @@ fn mapped_label(value: &str, mappings: &[(&str, &str)]) -> String {
         return (*label).to_string();
     }
     let value = value.strip_prefix("default_").unwrap_or(value);
-    value.split('_').filter(|part| !part.is_empty()).map(|part| {
-        let lower = part.to_lowercase();
-        let mut chars = lower.chars();
-        chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
-    }).collect::<Vec<_>>().join(" ")
+    value
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let lower = part.to_lowercase();
+            let mut chars = lower.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn collapse_whitespace(value: &str) -> String {
@@ -786,12 +822,26 @@ mod tests {
             .with_home("/profiles/work/.claude")
             .with_reason(UsageReason::ConsentOff, "live fetch off");
         let view = build(&[account], &BTreeMap::new(), &opts(0));
-        assert_eq!(view.accounts[0].note, "unavailable: live fetch off — set [usage] allow_network = true");
+        assert_eq!(
+            view.accounts[0].note,
+            "unavailable: live fetch off — set [usage] allow_network = true"
+        );
 
         let cases = [
-            (UsageReason::SignedOut, "signed out — run `claude /login` in /profiles/work/.claude"),
-            (UsageReason::SessionExpired, "session expired — open Claude in this profile to renew"),
-            (UsageReason::RateLimited { retry_after: Some("30 seconds".into()) }, "rate-limited, retrying at 30 seconds"),
+            (
+                UsageReason::SignedOut,
+                "signed out — run `claude /login` in /profiles/work/.claude",
+            ),
+            (
+                UsageReason::SessionExpired,
+                "session expired — open Claude in this profile to renew",
+            ),
+            (
+                UsageReason::RateLimited {
+                    retry_after: Some("30 seconds".into()),
+                },
+                "rate-limited, retrying at 30 seconds",
+            ),
             (UsageReason::Unreachable, "can't reach api.anthropic.com"),
             (UsageReason::Http(503), "HTTP 503 — r to retry"),
             (UsageReason::NotInstalled, "not installed"),

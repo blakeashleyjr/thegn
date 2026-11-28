@@ -926,7 +926,8 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b")).unwrap();
+        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b"))
+            .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(

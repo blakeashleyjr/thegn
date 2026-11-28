@@ -296,13 +296,13 @@ still sets the per-row planner TTL, but no longer sets a periodic pump cadence.
 `max_scan_per_round` still means walks per round (defaults 2 and 4). Neither
 default changed.
 
-| key                                | applies to  | meaning                                                                                                                             |
-| ---------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC recounts only on first sight or an active worktree change signal.                                          |
-| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).              |
-| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                                       |
-| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL. Disk walks use change signals and a ten-minute quiet backoff; active `du` runs at most once per 120 s.        |
-| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                               |
+| key                                | applies to  | meaning                                                                                                                     |
+| ---------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC recounts only on first sight or an active worktree change signal.                                  |
+| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).      |
+| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                               |
+| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL. Disk walks use change signals and a ten-minute quiet backoff; active `du` runs at most once per 120 s. |
+| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                       |
 
 How many rows a round may _examine_ (a few `stat`s each, no walk) adapts to the
 registry size, so the lanes reach an idle state. A file-watch event refreshes

@@ -61,7 +61,10 @@ pub struct DiskMount {
 impl DiskMount {
     /// Used share of the filesystem, whole percent.
     pub fn percent(&self) -> u64 {
-        self.used_kib.saturating_mul(100).checked_div(self.total_kib).unwrap_or(0)
+        self.used_kib
+            .saturating_mul(100)
+            .checked_div(self.total_kib)
+            .unwrap_or(0)
     }
 }
 

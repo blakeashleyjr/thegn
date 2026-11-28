@@ -39,7 +39,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/sessions", &["sessions.list", "sessions.open"], || {
         get(http::list_sessions).post(http::open_session)
     }),
-    route("/v1/sessions/search", &["sessions.search"], || get(http::search_sessions)),
+    route("/v1/sessions/search", &["sessions.search"], || {
+        get(http::search_sessions)
+    }),
     route("/v1/sessions/fork", &["sessions.fork"], || {
         post(http::fork_session)
     }),

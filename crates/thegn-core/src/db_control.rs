@@ -193,7 +193,11 @@ impl ControlStore for Db {
              ORDER BY heartbeat_at ASC, rowid ASC LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
-            params![scope, heartbeat_before, i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![
+                scope,
+                heartbeat_before,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
             daemon_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -771,13 +775,16 @@ mod tests {
 
         let rows = db.expired_daemons_in_scope("/mine", 2_000, 3).unwrap();
         assert_eq!(
-            rows.iter().map(|row| row.daemon_id.as_str()).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.daemon_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["expired0000", "expired0001", "expired0002"]
         );
-        assert!(db
-            .expired_daemons_in_scope("/mine", 2_000, 0)
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.expired_daemons_in_scope("/mine", 2_000, 0)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             db.expired_daemons_in_scope("/other", 2_000, 3).unwrap()[0].daemon_id,
             "other"

@@ -263,12 +263,9 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         .filter(|account| {
             !cfg.hidden.iter().any(|hidden| {
                 hidden == &account.account_label
-                    || account
-                        .home
-                        .as_ref()
-                        .is_some_and(|home| {
-                            thegn_core::util::expand_tilde(hidden) == home.display().to_string()
-                        })
+                    || account.home.as_ref().is_some_and(|home| {
+                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
+                    })
             })
         })
         .cloned()
@@ -281,15 +278,13 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let tone = if stale {
         Tok::Slot(crate::chrome::S::Dim)
     } else {
-        Tok::Hue(match thegn_core::usage::tone_at(
-            w.used_percent,
-            cfg.warn_percent,
-            cfg.crit_percent,
-        ) {
-            thegn_core::usage::UsageTone::Ok => Hue::Green,
-            thegn_core::usage::UsageTone::Warn => Hue::Amber,
-            thegn_core::usage::UsageTone::Crit => Hue::Red,
-        })
+        Tok::Hue(
+            match thegn_core::usage::tone_at(w.used_percent, cfg.warn_percent, cfg.crit_percent) {
+                thegn_core::usage::UsageTone::Ok => Hue::Green,
+                thegn_core::usage::UsageTone::Warn => Hue::Amber,
+                thegn_core::usage::UsageTone::Crit => Hue::Red,
+            },
+        )
     };
     let g = crate::caps::active_glyphs();
     // The countdown is the actionable half — "91%" tells you to stop, "91%,
@@ -311,7 +306,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let provider_label = single_provider.map(|p| format!("{p} ")).unwrap_or_default();
     let mut segs = vec![Seg::chip(
         tone,
-        format!(" {provider_label}{} {:.0}%{resets}{age} ", g.gauge, w.used_percent),
+        format!(
+            " {provider_label}{} {:.0}%{resets}{age} ",
+            g.gauge, w.used_percent
+        ),
     )];
     // Which account is peaking only matters when there is more than one; with a
     // single account the label is noise on every frame.

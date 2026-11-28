@@ -1391,17 +1391,15 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
         Backend::Docker | Backend::Podman | Backend::PodmanRootful
     ) && spec.compose_spec().is_some()
         && compose_cannot_enforce(spec))
-    .then(
-        || {
-            "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
+    .then(|| {
+        "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \
          host or disabled networking, network filters, egress policy, oci_runtime, \
          per-pane CPU/memory limits, capability additions, port mappings, GPU access, \
          sandbox volumes, and VPN. \
          Remove the conflicting restriction or Compose config."
-                .to_string()
-        },
-    )
+            .to_string()
+    })
 }
 
 fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {

@@ -504,9 +504,7 @@ pub(crate) fn merge_outcome_text(
         MergeOutcome::AutoMergeArmed => {
             Ok("auto-merge armed; the forge merges when its rules allow".into())
         }
-        MergeOutcome::Queued => {
-            Ok("queued in the forge's merge queue; not merged yet".into())
-        }
+        MergeOutcome::Queued => Ok("queued in the forge's merge queue; not merged yet".into()),
         MergeOutcome::StaleHead { observed } => Err(format!(
             "PR head moved to {} after it was reviewed; nothing was merged. Refresh and confirm again",
             observed.chars().take(12).collect::<String>()

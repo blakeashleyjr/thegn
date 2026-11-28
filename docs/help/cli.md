@@ -26,7 +26,7 @@ programs grouping repos):
 | Forge         | `pr` · `issue` · `ci` · `kaneo`                                                                                                               |
 | Automation    | `autopilot status [--repo PATH] [--json]`                                                                                                     |
 | Environments  | `env` · `zone` · `host` · `placement` · `fleet` · `job run` · `job route` · `job match` · `debug` · `mcp` · `plugin`                          |
-| Session       | `session list\|open\|snapshot\|attach\|wait\|search` · `notify` · `logs` · `share` · `forward`                                              |
+| Session       | `session list\|open\|snapshot\|attach\|wait\|search` · `notify` · `logs` · `share` · `forward`                                                |
 | Control plane | `serve` · `session` · `events` · `attach` · `pair` · `api`                                                                                    |
 | Meta          | `config` · `keys` · `theme` · `doctor` · `usage [--json] [--tokens]` · `db` · `setup` · `completions`                                         |
 

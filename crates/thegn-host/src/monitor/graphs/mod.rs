@@ -177,8 +177,14 @@ impl Resolved {
         pad_bg: ColorAttribute,
     ) {
         let (surface_cols, surface_rows) = surface.dimensions();
-        let cols = rect.cols.min(cells.width()).min(surface_cols.saturating_sub(rect.x));
-        let rows = rect.rows.min(cells.height()).min(surface_rows.saturating_sub(rect.y));
+        let cols = rect
+            .cols
+            .min(cells.width())
+            .min(surface_cols.saturating_sub(rect.x));
+        let rows = rect
+            .rows
+            .min(cells.height())
+            .min(surface_rows.saturating_sub(rect.y));
         // Attribute sets are built once per distinct style and reused across
         // every cell and row: termwiz boxes colour state, so rebuilding or
         // mutating one per style change allocated on every row and broke the
@@ -213,7 +219,10 @@ impl Resolved {
                     .iter()
                     .position(|entry| entry.as_ref().is_none_or(|(known, _)| *known == style))
                     .unwrap_or(KNOWN - 1);
-                if known[index].as_ref().is_none_or(|(known, _)| *known != style) {
+                if known[index]
+                    .as_ref()
+                    .is_none_or(|(known, _)| *known != style)
+                {
                     known[index] = Some((style, build(style)));
                 }
                 let Some((_, attrs)) = &known[index] else {
@@ -327,9 +336,9 @@ pub(crate) fn paint_history_graph(
             let depth = crate::caps::color_depth();
             HISTORY_RESOLVED.with(|cached| {
                 let mut cached = cached.borrow_mut();
-                let fresh = cached.as_ref().is_some_and(|(g, r, d, _)| {
-                    *g == generation && *r == ramp && *d == depth
-                });
+                let fresh = cached
+                    .as_ref()
+                    .is_some_and(|(g, r, d, _)| *g == generation && *r == ramp && *d == depth);
                 if !fresh {
                     *cached = Some((
                         generation,

@@ -15,7 +15,11 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}",
     ),
     ("sessions.list", "—", "{sessions:[SessionInfo]}"),
-    ("sessions.search", "SessionSearchQuery", "SessionSearchReply"),
+    (
+        "sessions.search",
+        "SessionSearchQuery",
+        "SessionSearchReply",
+    ),
     ("sessions.open", "OpenSpec", "SessionInfo"),
     ("sessions.fork", "ForkSpec", "SessionInfo"),
     (

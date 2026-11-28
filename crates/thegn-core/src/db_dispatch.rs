@@ -654,7 +654,9 @@ impl Db {
     }
 
     fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn().prepare("SELECT issue_id FROM agent_dispatches")?;
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT issue_id FROM agent_dispatches")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -1022,7 +1024,10 @@ impl Db {
             } else {
                 new.issue_id.to_string()
             };
-            let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
+            let new = crate::issue::NewDispatch {
+                issue_id: &issue_id,
+                ..new
+            };
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             if let Some(parent_id) = new.parent_id {
@@ -1870,12 +1875,13 @@ impl Db {
             {
                 existing_issue_ids.push(parent_issue);
             }
-            let issue_id = crate::pipeline_identity::admission_issue_id(
-                new.issue_id,
-                &existing_issue_ids,
-            )
-            .map_err(|error| anyhow::anyhow!(error))?;
-            let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
+            let issue_id =
+                crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            let new = crate::issue::NewDispatch {
+                issue_id: &issue_id,
+                ..new
+            };
             let req = ClaimRequest {
                 issue_id: issue_id.clone(),
                 stage: new.stage.unwrap_or_default().to_string(),
@@ -2182,12 +2188,13 @@ impl Db {
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
                 let mut existing_issue_ids = self.dispatch_issue_ids()?;
                 existing_issue_ids.push(source_issue);
-                let issue_id = crate::pipeline_identity::admission_issue_id(
-                    new.issue_id,
-                    &existing_issue_ids,
-                )
-                .map_err(|error| anyhow::anyhow!(error))?;
-                let new = crate::issue::NewDispatch { issue_id: &issue_id, ..new };
+                let issue_id =
+                    crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                let new = crate::issue::NewDispatch {
+                    issue_id: &issue_id,
+                    ..new
+                };
                 let req = ClaimRequest {
                     issue_id: issue_id.clone(),
                     stage: new.stage.unwrap_or_default().to_string(),

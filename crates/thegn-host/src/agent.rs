@@ -4760,10 +4760,12 @@ mod shell_path_probe_tests {
 
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
-        assert!(std::fs::symlink_metadata(&planted)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
             std::fs::read_to_string(&first).unwrap(),
             "#!/bin/sh\nexec safe-proxy\n"

@@ -152,7 +152,15 @@ fn facts_for(
     cherry_enabled: bool,
 ) -> Result<PruneFacts> {
     let class = classify_branch(Path::new(path), branch, target);
-    facts_for_classified(path, branch, target, root, provider_sandbox, cherry_enabled, class)
+    facts_for_classified(
+        path,
+        branch,
+        target,
+        root,
+        provider_sandbox,
+        cherry_enabled,
+        class,
+    )
 }
 
 fn facts_for_classified(
@@ -468,7 +476,10 @@ mod tests {
         git(main.path(), &["switch", "main"]);
         // Diverge main first: cherry-picking onto the branch's own parent in the same
         // second would recreate the identical commit and classify as Empty.
-        git(main.path(), &["commit", "--allow-empty", "-q", "-m", "main moves on"]);
+        git(
+            main.path(),
+            &["commit", "--allow-empty", "-q", "-m", "main moves on"],
+        );
         git(main.path(), &["cherry-pick", "tg/cherry"]);
 
         assert_eq!(
@@ -540,7 +551,10 @@ mod tests {
     fn branch_without_merge_base_is_unknown() {
         let main = repo();
         git(main.path(), &["checkout", "--orphan", "tg/disconnected"]);
-        git(main.path(), &["commit", "--allow-empty", "-q", "-m", "root"]);
+        git(
+            main.path(),
+            &["commit", "--allow-empty", "-q", "-m", "root"],
+        );
         git(main.path(), &["checkout", "-q", "main"]);
         assert_eq!(
             classify_branch(main.path(), "tg/disconnected", "main"),

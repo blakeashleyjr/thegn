@@ -252,10 +252,7 @@ fn source_digest(
             for name in SYNTHESIZED_INPUTS {
                 if worktree.join(name).exists() {
                     hash_field(&mut hasher, name.as_bytes());
-                    hash_field(
-                        &mut hasher,
-                        file_digest(&worktree.join(name)).as_bytes(),
-                    );
+                    hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
             }
             format!("{:x}", hasher.finalize())

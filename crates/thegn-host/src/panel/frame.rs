@@ -1754,9 +1754,11 @@ mod tests {
     fn stale_upstream_keeps_counts_and_names_the_staleness() {
         let (text, segments) = branch_row(ab_panel(crate::panel::UpstreamRead::Stale), 80);
         assert!(text.contains("⇡2") && text.contains("⇣1") && text.contains("stale"));
-        assert!(segments.iter().any(|s| {
-            s.text == " stale" && s.fg == Tok::Slot(S::Faint)
-        }));
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " stale" && s.fg == Tok::Slot(S::Faint) })
+        );
     }
 
     #[test]
@@ -1768,9 +1770,11 @@ mod tests {
         let (text, _) = branch_row(panel.clone(), 80);
         let segments = branch_row_all_segments(panel.clone(), 80);
         assert!(text.contains("merge unavailable"), "{text}");
-        assert!(segments.iter().any(|s| {
-            s.text == " merge unavailable" && s.fg == Tok::Slot(S::Faint)
-        }));
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " merge unavailable" && s.fg == Tok::Slot(S::Faint) })
+        );
 
         panel.merge = Some(crate::panel::MergeBanner {
             label: "MERGING".into(),
@@ -1781,9 +1785,11 @@ mod tests {
         let (text, _) = branch_row(panel.clone(), 80);
         let segments = branch_row_all_segments(panel, 80);
         assert!(text.contains("MERGING") && text.contains("stale"), "{text}");
-        assert!(segments.iter().any(|s| {
-            s.text == " stale" && s.fg == Tok::Slot(S::Faint)
-        }));
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " stale" && s.fg == Tok::Slot(S::Faint) })
+        );
     }
 
     #[test]

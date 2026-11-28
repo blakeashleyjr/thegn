@@ -47,7 +47,6 @@ pub struct HostFacts {
     pub setuid_bwrap: bool,
 }
 
-
 /// Classify host facts and one attempted bwrap run. This has no filesystem or process effects.
 pub fn classify(facts: &HostFacts, run: Option<(bool, String)>) -> UsernsStatus {
     let Some((success, stderr)) = run else {

@@ -254,11 +254,7 @@ fn apply_examined(targets: &mut [scan_sched::ScanTarget], memo: &HashMap<String,
 
 /// Whether a planned row costs a tokei walk. First sight and a watcher change
 /// count; otherwise Git state is checked lazily and unchanged rows stay idle.
-fn needs_walk(
-    db_stamp: Option<i64>,
-    changed: bool,
-    unchanged: impl FnOnce() -> bool,
-) -> bool {
+fn needs_walk(db_stamp: Option<i64>, changed: bool, unchanged: impl FnOnce() -> bool) -> bool {
     changed || db_stamp.is_none() || !unchanged()
 }
 
