@@ -15,6 +15,10 @@ fn info(id: &str) -> SessionInfo {
     }
 }
 
+fn fingerprint(byte: u8) -> [u8; 32] {
+    [byte; 32]
+}
+
 #[test]
 fn stage_launch_id_is_32_lower_hex_and_unique() {
     let first = super::mint_launch_id().expect("entropy available");
@@ -47,24 +51,44 @@ fn stage_launch_id_rejects_malformed_values() {
 }
 
 #[test]
+fn stage_launch_fingerprint_covers_the_entire_open_request() {
+    let first = OpenSpec {
+        worktree: Some("/w".into()),
+        env: vec![("THEGN_STAGE_LAUNCH".into(), "a".repeat(32))],
+        ..Default::default()
+    };
+    let changed = OpenSpec {
+        env: vec![
+            ("THEGN_STAGE_LAUNCH".into(), "a".repeat(32)),
+            ("THEGN_STAGE_CONFIG_DIGEST".into(), "revision-b".into()),
+        ],
+        ..first.clone()
+    };
+    assert_ne!(
+        super::request_fingerprint(&first).unwrap(),
+        super::request_fingerprint(&changed).unwrap()
+    );
+}
+
+#[test]
 fn stage_launch_registry_replays_opened_and_refused_entries() {
     let mut registry = LaunchRegistry::default();
     assert!(matches!(
-        registry.begin("a", Some(1), Some("/w"), 10),
+        registry.begin("a", Some(1), Some("/w"), fingerprint(1), 10),
         LaunchAdmit::Fresh
     ));
     registry.commit("a", &info("session-a"));
     assert!(
-        matches!(registry.begin("a", Some(1), Some("/w"), 11), LaunchAdmit::Replay(ref replay) if replay.id == "session-a")
+        matches!(registry.begin("a", Some(1), Some("/w"), fingerprint(1), 11), LaunchAdmit::Replay(ref replay) if replay.id == "session-a")
     );
 
     assert!(matches!(
-        registry.begin("b", Some(2), None, 10),
+        registry.begin("b", Some(2), None, fingerprint(2), 10),
         LaunchAdmit::Fresh
     ));
     registry.refuse("b");
     assert!(
-        matches!(registry.begin("b", Some(2), None, 11), LaunchAdmit::Refused(message) if message.contains("first open"))
+        matches!(registry.begin("b", Some(2), None, fingerprint(2), 11), LaunchAdmit::Refused(message) if message.contains("first open"))
     );
 }
 
@@ -72,15 +96,28 @@ fn stage_launch_registry_replays_opened_and_refused_entries() {
 fn stage_launch_registry_refuses_reuse_for_another_row_or_worktree() {
     let mut registry = LaunchRegistry::default();
     assert!(matches!(
-        registry.begin("a", Some(1), Some("/w"), 10),
+        registry.begin("a", Some(1), Some("/w"), fingerprint(1), 10),
         LaunchAdmit::Fresh
     ));
     assert!(matches!(
-        registry.begin("a", Some(2), Some("/w"), 11),
+        registry.begin("a", Some(2), Some("/w"), fingerprint(1), 11),
         LaunchAdmit::Mismatch
     ));
     assert!(matches!(
-        registry.begin("a", Some(1), Some("/other"), 11),
+        registry.begin("a", Some(1), Some("/other"), fingerprint(1), 11),
+        LaunchAdmit::Mismatch
+    ));
+}
+
+#[test]
+fn stage_launch_registry_refuses_reuse_for_a_changed_open_request() {
+    let mut registry = LaunchRegistry::default();
+    assert!(matches!(
+        registry.begin("a", Some(1), Some("/w"), fingerprint(1), 10),
+        LaunchAdmit::Fresh
+    ));
+    assert!(matches!(
+        registry.begin("a", Some(1), Some("/w"), fingerprint(2), 11),
         LaunchAdmit::Mismatch
     ));
 }
@@ -89,11 +126,11 @@ fn stage_launch_registry_refuses_reuse_for_another_row_or_worktree() {
 fn stage_launch_registry_reports_still_opening() {
     let mut registry = LaunchRegistry::default();
     assert!(matches!(
-        registry.begin("a", Some(1), None, 10),
+        registry.begin("a", Some(1), None, fingerprint(1), 10),
         LaunchAdmit::Fresh
     ));
     assert!(matches!(
-        registry.begin("a", Some(1), None, 11),
+        registry.begin("a", Some(1), None, fingerprint(1), 11),
         LaunchAdmit::StillOpening
     ));
 }
@@ -103,18 +140,18 @@ fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
     let mut registry = LaunchRegistry::default();
     for index in 0..super::MAX_TOMBSTONES {
         assert!(matches!(
-            registry.begin(&format!("{index}"), None, None, index as i64),
+            registry.begin(&format!("{index}"), None, None, fingerprint(0), index as i64),
             LaunchAdmit::Fresh
         ));
     }
     assert!(matches!(
-        registry.begin("overflow", None, None, 100),
+        registry.begin("overflow", None, None, fingerprint(0), 100),
         LaunchAdmit::Refused(_)
     ));
 
     registry.refuse("0");
     assert!(matches!(
-        registry.begin("replacement", None, None, 101),
+        registry.begin("replacement", None, None, fingerprint(0), 101),
         LaunchAdmit::Fresh
     ));
     assert!(!registry.entries.contains_key("0"));
@@ -126,12 +163,15 @@ fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
 fn stage_launch_dropped_guard_records_a_refusal() {
     let registry = Mutex::new(LaunchRegistry::default());
     assert!(matches!(
-        registry.lock().unwrap().begin("a", None, None, 10),
+        registry.lock().unwrap().begin("a", None, None, fingerprint(0), 10),
         LaunchAdmit::Fresh
     ));
     drop(LaunchGuard::new(&registry, "a"));
     assert!(matches!(
-        registry.lock().unwrap().begin("a", None, None, 11),
+        registry
+            .lock()
+            .unwrap()
+            .begin("a", None, None, fingerprint(0), 11),
         LaunchAdmit::Refused(_)
     ));
 }

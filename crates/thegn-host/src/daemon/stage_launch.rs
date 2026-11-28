@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
 use thegn_svc::control::client::ControlRequestError;
 use thegn_svc::control::{OpenSpec, SessionInfo};
 
@@ -40,6 +41,13 @@ pub(crate) fn launch_id_of(spec: &OpenSpec) -> Option<Result<String, String>> {
     }
 }
 
+/// Fingerprint the complete authenticated open request without retaining its
+/// prompt, environment, or other potentially sensitive contents in the replay
+/// registry.
+pub(crate) fn request_fingerprint(spec: &OpenSpec) -> Result<[u8; 32], serde_json::Error> {
+    Ok(Sha256::digest(serde_json::to_vec(spec)?).into())
+}
+
 #[derive(Default)]
 pub(crate) struct LaunchRegistry {
     entries: HashMap<String, LaunchEntry>,
@@ -48,6 +56,7 @@ pub(crate) struct LaunchRegistry {
 struct LaunchEntry {
     row: Option<i64>,
     worktree: Option<String>,
+    request_fingerprint: [u8; 32],
     at_ms: i64,
     state: LaunchState,
 }
@@ -80,6 +89,7 @@ impl LaunchRegistry {
         id: &str,
         row: Option<i64>,
         worktree: Option<&str>,
+        request_fingerprint: [u8; 32],
         now_ms: i64,
     ) -> LaunchAdmit {
         self.entries.retain(|_, entry| {
@@ -87,7 +97,10 @@ impl LaunchRegistry {
                 || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
         });
         if let Some(entry) = self.entries.get(id) {
-            if entry.row != row || entry.worktree.as_deref() != worktree {
+            if entry.row != row
+                || entry.worktree.as_deref() != worktree
+                || entry.request_fingerprint != request_fingerprint
+            {
                 return LaunchAdmit::Mismatch;
             }
             return match &entry.state {
@@ -114,6 +127,7 @@ impl LaunchRegistry {
             LaunchEntry {
                 row,
                 worktree: worktree.map(str::to_string),
+                request_fingerprint,
                 at_ms: now_ms,
                 state: LaunchState::Opening,
             },

@@ -1527,6 +1527,8 @@ impl DaemonService {
                     )));
                 }
                 Some(Ok(id)) => {
+                    let request_fingerprint = super::stage_launch::request_fingerprint(&spec)
+                        .map_err(|error| ControlError::Internal(error.into()))?;
                     let admit = self
                         .launches
                         .lock()
@@ -1535,6 +1537,7 @@ impl DaemonService {
                             &id,
                             dispatch_row_of(&spec).and_then(Result::ok),
                             spec.worktree.as_deref(),
+                            request_fingerprint,
                             thegn_core::util::now_ms(),
                         );
                     match admit {

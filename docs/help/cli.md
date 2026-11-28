@@ -849,6 +849,11 @@ policy. The daemon resolves that policy at launch from its own configuration,
 because the CLI and daemon read `THEGN_SANDBOX_*` overlays from different
 environments.
 
+For an ambiguous stage-open response, the CLI retries once with the same
+launch id. The daemon replays the original session only when the full open
+request matches; reusing that id with a changed request is refused. This replay
+registry is in memory and does not reconcile launches across daemon restarts.
+
 Finished rows (not review tasks) older than 90 days are pruned during
 background maintenance unless their worktree is still registered, an active
 autopilot run uses them, or a retained child points to them. `thegn db vacuum`
