@@ -112,9 +112,7 @@ termwiz.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 ignore.workspace = true
-# fff file-search engine (src/fff_backend.rs) + its pure-Rust SIMD matcher for
-# in-memory list fuzzing (palette/gitui/workspace picker).
-fff-search.workspace = true
+# Pure-Rust SIMD matcher for in-memory list fuzzing (palette/gitui/workspace picker).
 neo_frizbee.workspace = true
 notify = "=9.0.0-rc.4"
 reqwest = { version = "0.12", default-features = false, features = [

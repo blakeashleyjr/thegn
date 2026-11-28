@@ -5,7 +5,7 @@ Linear: THE-5
 ## Why
 
 thegn can find but not change. The palette's Content mode (`/`) streams
-grep hits off-thread through the embedded fff-search engine, but it shows at
+grep hits off-thread through the host's `ignore` walker and `regex` matcher, but it shows at
 most 8 rows, is ephemeral (results die with the palette), and has no replace
 anywhere — the one VSCode surface a worktree IDE cannot ship without. The
 comparable-tool audit (scooter, television, skim, ast-grep, StringZilla,
@@ -14,8 +14,8 @@ interactive search+replace surface with per-match toggling, before/after
 preview, and a changed-since-scan safety check (scooter); structural
 search/rewrite by AST pattern as a distinct tier (ast-grep); document
 previews for non-text formats (doxx). thegn already owns the hard parts —
-a warm SIMD grep index (fff-search, plain-text + regex modes), the
-`ignore` walker, tree-sitter grammars, streamed off-thread search with
+a bounded in-process grep path (plain-text + regex modes), the `ignore`
+walker, tree-sitter grammars, streamed off-thread search with
 generation-token staleness, and a preview pane with text/graphics routes.
 
 The roadmap's Kyde note excludes _in-buffer_ find/replace (thegn stays a
@@ -32,8 +32,8 @@ editor seam.
   capture-group expansion; case/word/glob include-exclude/hidden+ignored
   options; results streamed in batches, grouped by file, with per-match and
   per-file toggles and a before/after preview line; apply with a summary.
-- **Embed, not integrate, for the text engine**: search runs on the already
-  embedded fff-search grep (plain + regex) and `ignore` walker — no scooter
+- **In-process text search**: search runs on the existing host `ignore` walker
+  and `regex` matchers — no scooter
   subprocess, matching the command-palette rule that content search never
   shells out. Scooter is the UX reference, not a dependency.
 - **Structural tier as a provider seam**: a `StructuralSearch` seam (kind
@@ -66,16 +66,15 @@ editor seam.
 - **In-buffer editing / editable diff** — stays excluded per the roadmap's
   Kyde note; per-file editing is an editor-seam handoff (open at match line).
 - **Embedding a full-text index server** (SeekStorm) or trigram index daemon
-  (reflex) — fff-search's warm index already serves interactive latency at
-  worktree scale; an index server is a different product tier.
+  (reflex) — an index server is a different product tier.
 - **Embedding/LLM semantic code search** (octocode) — AI-adjacent, excised
   territory; must never be a shell dependency. Reference-finding and
   blast-radius stay with the LSP-backed `semantic-graph` capability; this
   change is strictly textual/structural.
 - **File renaming engines** (nomino) — rename lives in the drawer
   (file-explorer 606).
-- **A new matcher** (skim/television/StringZilla) — fff-search/neo_frizbee
-  already cover SIMD fuzzy + grep; television's channel model is palette
+- **A new matcher** (skim/television/StringZilla) — `neo_frizbee` covers fuzzy
+  ranking; television's channel model is palette
   territory (M 168), not this change.
 
 ## Impact

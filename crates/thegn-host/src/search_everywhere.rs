@@ -126,10 +126,9 @@ impl PaletteMode {
 
 // ── File index ───────────────────────────────────────────────────────────────
 
-/// A readiness marker: the fff picker for `root` has been warmed (built +
-/// scanned) and is ready to serve fuzzy file searches. The path list itself
-/// lives inside the picker (keyed by `root` in `fff_backend`'s registry), so
-/// the fields here are vestigial signalling state, not the index.
+/// A readiness marker: the cached path snapshot for `root` has been built and
+/// is ready to serve fuzzy file searches. The fields here are vestigial
+/// signalling state; the host backend owns the actual path cache.
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct FileIndex {
@@ -1057,12 +1056,10 @@ pub fn spawn_file_index_build(
     waker: termwiz::terminal::TerminalWaker,
     include_hidden: bool,
 ) {
-    // fff applies its own gitignore/hidden policy during the scan.
+    // The in-tree walker includes dotfiles and applies gitignore rules.
     let _ = include_hidden;
     tokio::task::spawn_blocking(move || {
-        // Warm (build + synchronously scan) the fff picker for this worktree.
-        // `FileIndexReady` is now a pure readiness signal — the path list lives
-        // inside the picker, so the payload carries an empty vec.
+        // Build the synchronous path snapshot for this worktree.
         crate::fff_backend::rebuild(&root);
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = tx.send(AsyncSearchResult::FileIndexReady {
@@ -1104,14 +1101,13 @@ pub fn spawn_content_search(
     tx: UnboundedSender<AsyncSearchResult>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    // fff greps its own (gitignore-respecting) index; `hidden` no longer applies.
+    // The content walker applies gitignore rules and includes dotfiles.
     let _ = include_hidden;
     tokio::task::spawn_blocking(move || {
         if gen_stale(sg) {
             return;
         }
-        // fff's SIMD grep returns the whole (paginated) result set in one fast
-        // call — no need for the old mid-walk batching.
+        // The bounded grep worker returns its result set in one call.
         let matches = crate::fff_backend::content_search(&root, &query, max_results)
             .into_iter()
             .map(|hit| ContentMatch {
@@ -1298,7 +1294,7 @@ fn regex_symbol_sweep(
         "php", "cs", "zig", "ex", "exs",
     ];
 
-    // Embed the (escaped) query directly into the declaration regex so fff's
+    // Embed the (escaped) query directly into the declaration regex so the
     // grep returns only definitions whose name contains the query — far fewer
     // matches to sift than grepping every definition. Case-insensitive; group 3
     // is the identifier.
@@ -1316,7 +1312,7 @@ fn regex_symbol_sweep(
 
     let mut all: Vec<SymbolMatch> = Vec::new();
     let mut keys = std::collections::HashSet::new();
-    // Overscan a little (fff caps by match count, not by relevance) then trim.
+    // Overscan a little (grep caps by match count, not by relevance) then trim.
     for (rel, line_no, line) in crate::fff_backend::regex_grep(root, &sym_pat, max_results * 4) {
         if all.len() >= max_results {
             break;
@@ -1548,8 +1544,8 @@ pub fn kick_palette_search(
             }
             match file_index {
                 Some(_idx) => {
-                    // Picker already warmed; search the current worktree root
-                    // (`file_search` self-heals if the warm root differs).
+                    // The path snapshot is ready; file_search rebuilds if its
+                    // cache does not contain the current root.
                     spawn_file_search(worktree_root, query, sg, max_file, tx, waker.clone());
                 }
                 None if session.index_building => {
@@ -1558,8 +1554,8 @@ pub fn kick_palette_search(
                     // second full worktree scan for this keystroke.
                 }
                 None => {
-                    // Picker not warmed yet; build + scan it first. Guard against
-                    // spawning another scan per keystroke until this one lands.
+                    // Build the snapshot first. Guard against spawning another
+                    // scan per keystroke until this one lands.
                     session.index_building = true;
                     spawn_file_index_build(worktree_root, sg, tx, waker.clone(), hidden);
                 }
