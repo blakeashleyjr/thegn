@@ -1377,6 +1377,18 @@
       "summary": "Inventory-proven sandbox teardown, fail-closed wt rm, doctor remote readiness and quit confirmation."
     },
     {
+      "change": "harden-sandbox-image-publication",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-502",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Admit one sandbox image source and publish digest-verified generations; attestation verification, SBOMs, atomic recovery and THE-156 integration remain open."
+    },
+    {
       "change": "harden-sprites-credentials-and-git-fence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
