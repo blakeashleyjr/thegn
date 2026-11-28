@@ -1433,6 +1433,18 @@
       "summary": "Overview tab shipped as the first monitor tab; per-tab view wiring continues in later batches."
     },
     {
+      "change": "optimize-pane-damage",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2000",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Damage-aware pane composition is implemented; targeted regression execution remains a remote Mac gate."
+    },
+    {
       "change": "package-shell-completions",
       "lifecycle": "archived",
       "disposition": "superseded-retire",

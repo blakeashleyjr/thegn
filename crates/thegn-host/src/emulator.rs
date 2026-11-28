@@ -98,6 +98,9 @@ pub struct GridSnapshot {
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<SnapCell>,
+    /// Visible rows copied by a damage snapshot, stored as `(row, left, right)`.
+    /// `cells` stores these rows densely, in this order.
+    pub damaged_rows: Vec<(usize, usize, usize)>,
 }
 
 impl GridSnapshot {
@@ -162,6 +165,11 @@ pub trait PaneEmulator: Send {
     /// implementation must also latch [`Self::snapshot_cursor`] under that
     /// lock.
     fn grid_snapshot_into(&self, _out: &mut GridSnapshot) -> bool {
+        false
+    }
+    /// Copy only damaged visible rows into `out`, returning false when the
+    /// emulator has no damage-aware snapshot implementation.
+    fn grid_damage_snapshot_into(&self, _out: &mut GridSnapshot) -> bool {
         false
     }
     /// The OSC window title (OSC 0/2) the app last set, if any. `None` when the
@@ -526,9 +534,12 @@ impl PaneEmulator for AlacrittyEmulator {
     }
 
     fn grid_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
-        let term = self.term.lock();
+        let mut term = self.term.lock();
         let (rows, cols) = (term.screen_lines(), term.columns());
         let display_offset = term.grid().display_offset() as i32;
+        // A complete compose supersedes all pending incremental damage.
+        let _ = term.damage();
+        term.reset_damage();
         let grid = term.grid();
         // Same lock, same instant as the cells: the caret this frame paints
         // must belong to the grid this frame paints. See `snapshot_cursor`.
@@ -540,9 +551,60 @@ impl PaneEmulator for AlacrittyEmulator {
         out.rows = rows;
         out.cols = cols;
         out.cells.clear();
+        out.damaged_rows.clear();
         out.cells.reserve(rows * cols);
         for row in 0..rows {
             for col in 0..cols {
+                use alacritty_terminal::term::cell::Flags;
+                let point = alacritty_terminal::index::Point::new(
+                    alacritty_terminal::index::Line(row as i32 - display_offset),
+                    alacritty_terminal::index::Column(col),
+                );
+                let cell = &grid[point];
+                out.cells.push(SnapCell {
+                    ch: cell.c,
+                    fg: conv_color(cell.fg),
+                    bg: conv_color(cell.bg),
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.contains(Flags::UNDERLINE),
+                    inverse: cell.flags.contains(Flags::INVERSE),
+                });
+            }
+        }
+        true
+    }
+
+    fn grid_damage_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
+        let mut term = self.term.lock();
+        let (rows, cols) = (term.screen_lines(), term.columns());
+        let display_offset = term.grid().display_offset() as i32;
+        out.rows = rows;
+        out.cols = cols;
+        out.cells.clear();
+        out.damaged_rows.clear();
+        match term.damage() {
+            alacritty_terminal::term::TermDamage::Full => {
+                out.damaged_rows
+                    .extend((0..rows).map(|row| (row, 0, cols.saturating_sub(1))));
+            }
+            alacritty_terminal::term::TermDamage::Partial(lines) => {
+                out.damaged_rows
+                    .extend(lines.map(|line| (line.line, line.left, line.right)));
+            }
+        }
+        term.reset_damage();
+        let grid = term.grid();
+        let cursor = grid.cursor.point;
+        self.snap_cursor.store(
+            pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
+            Ordering::Relaxed,
+        );
+        for &(row, left, right) in &out.damaged_rows {
+            if row >= rows || left >= cols || right < left {
+                continue;
+            }
+            for col in left..=right {
                 use alacritty_terminal::term::cell::Flags;
                 let point = alacritty_terminal::index::Point::new(
                     alacritty_terminal::index::Line(row as i32 - display_offset),
@@ -944,6 +1006,45 @@ mod tests {
         assert!(e.grid_snapshot_into(&mut snap));
         assert_eq!((snap.rows, snap.cols), (2, 10));
         assert_eq!(snap.cells.len(), 20);
+    }
+
+    #[test]
+    fn one_cell_damage_copies_only_a_few_rows_on_a_large_pane() {
+        let mut e = AlacrittyEmulator::new(60, 200, 0);
+        let mut snap = GridSnapshot::default();
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        assert_eq!(
+            snap.cells.len(),
+            60 * 200,
+            "the initial frame is full damage"
+        );
+
+        e.advance(b"x");
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        assert!(
+            snap.damaged_rows.len() <= 2,
+            "cursor movement damages at most its old and new rows"
+        );
+        assert!(snap.cells.len() <= 2 * 200);
+        assert!(snap.cells.len() < 60 * 200);
+    }
+
+    #[test]
+    fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
+        let mut e = AlacrittyEmulator::new(60, 200, 0);
+        let mut surface = termwiz::surface::Surface::new(202, 62);
+        let rect = crate::compositor::Rect {
+            x: 1,
+            y: 1,
+            cols: 200,
+            rows: 60,
+        };
+        crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
+
+        e.advance(b"x");
+        let composed_rows = crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
+        assert!(!composed_rows.is_empty(), "the update damages at least one row");
+        assert!(composed_rows.len() <= 2);
     }
 
     #[test]

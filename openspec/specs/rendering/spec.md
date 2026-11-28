@@ -46,6 +46,19 @@ The render decision SHALL be computed by a pure function (`render_plan::plan`) f
 
 The Skip/Panes/Full work-shape SHALL be covered by exhaustive unit tests that run in `just ci`, and a change that reintroduces a full recompose on pane-only output MUST fail those tests.
 
+### Requirement: Pane output composition follows emulator damage
+
+An incremental pane-output frame SHALL snapshot and compose only the damaged
+visible emulator rows, and MUST restrict the surface diff to those rows. Full
+frames SHALL continue to compose the complete pane and preserve the snapshot
+cursor with the cells it represents.
+
+#### Scenario: A single-cell update arrives on a large pane
+
+- **WHEN** one cell changes in a 200×60 pane
+- **THEN** the incremental path copies, composes, and diffs only the damaged
+  row or rows, rather than scanning all 12,000 cells
+
 #### Scenario: Regression gate
 
 - **WHEN** `cargo test` runs as part of `just ci`

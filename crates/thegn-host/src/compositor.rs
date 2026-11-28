@@ -177,6 +177,76 @@ pub fn compose_pane(surface: &mut Surface, emu: &dyn PaneEmulator, rect: Rect) {
     }
 }
 
+/// Compose only the emulator rows damaged since the previous compose. Returns
+/// the visible pane row indices painted, so callers can restrict the surface
+/// diff to the same rows. Emulators without damage tracking use the full path.
+pub fn compose_damaged_pane(
+    surface: &mut Surface,
+    emu: &dyn PaneEmulator,
+    rect: Rect,
+) -> Vec<usize> {
+    use unicode_width::UnicodeWidthChar;
+    thread_local! {
+        static SNAP_BUF: std::cell::RefCell<crate::emulator::GridSnapshot> =
+            std::cell::RefCell::new(crate::emulator::GridSnapshot::default());
+    }
+    SNAP_BUF.with(|buf| {
+        let mut snap = buf.borrow_mut();
+        if !emu.grid_damage_snapshot_into(&mut snap) {
+            compose_pane(surface, emu, rect);
+            return (0..rect.rows).collect();
+        }
+        let mut rows = Vec::with_capacity(snap.damaged_rows.len());
+        let (def_fg, def_bg) = default_pair();
+        let mut current_style: Option<CellStyle> = None;
+        let mut run = String::new();
+        let mut offset = 0;
+        for &(row, left, right) in &snap.damaged_rows {
+            if row >= rect.rows || left >= rect.cols || right < left {
+                offset += right.saturating_sub(left).saturating_add(1);
+                continue;
+            }
+            flush_run(surface, &mut run);
+            current_style = None;
+            surface.add_change(Change::CursorPosition {
+                x: Position::Absolute(rect.x + left),
+                y: Position::Absolute(rect.y + row),
+            });
+            let end = right.min(rect.cols.saturating_sub(1));
+            let mut col = left;
+            while col <= end {
+                let Some(c) = snap.cells.get(offset + col - left).copied() else {
+                    break;
+                };
+                let style = CellStyle {
+                    fg: c.fg,
+                    bg: c.bg,
+                    bold: c.bold,
+                    italic: c.italic,
+                    underline: c.underline,
+                }
+                .resolved(def_fg, def_bg, c.inverse);
+                if current_style != Some(style) {
+                    flush_run(surface, &mut run);
+                    emit_style(surface, style);
+                    current_style = Some(style);
+                }
+                let width = c.ch.width().unwrap_or(0);
+                if width > 1 && col == rect.cols.saturating_sub(1) {
+                    run.push(' ');
+                } else {
+                    run.push(c.ch);
+                }
+                col += width.max(1);
+            }
+            flush_run(surface, &mut run);
+            rows.push(row);
+            offset += right.saturating_sub(left).saturating_add(1);
+        }
+        rows
+    })
+}
+
 /// The buffered-snapshot compose: identical run-coalescing + wide-glyph spacer
 /// logic to [`compose_pane_fallback`], with `char` glyphs (no per-cell string).
 fn compose_pane_from_snapshot(
