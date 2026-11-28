@@ -366,7 +366,7 @@ mod tests {
     fn builtin_aliases_take_precedence_over_user_themes() {
         let builtin = PRESETS[0];
         let colliding = UserTheme::from_palette(
-            &builtin.to_ascii_uppercase(),
+            builtin.to_ascii_uppercase(),
             &Palette {
                 bg0: "1;2;3".into(),
                 ..Palette::default()
