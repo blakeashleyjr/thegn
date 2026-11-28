@@ -1802,7 +1802,9 @@ fn proc_response(req: &Request) -> Response {
             ),
             Err(error) => resp_err(req.id, format!("bad proc.list params: {error}")),
         },
-        Err(e) => resp_err(req.id, format!("bad proc.list params: {e}")),
+        // Deserializer diagnostics can contain the offending string value.
+        // Keep caller paths and other parameter contents out of bridge errors.
+        Err(_) => resp_err(req.id, "bad proc.list params".into()),
     }
 }
 
@@ -2910,6 +2912,19 @@ mod tests {
         assert_eq!(
             proc_response(&too_many_bytes).err.as_deref(),
             Some("bad proc.list params: paths exceed bridge limits")
+        );
+    }
+
+    #[test]
+    fn proc_list_parameter_errors_do_not_echo_supplied_values() {
+        let req = Request {
+            id: 1,
+            method: "proc.list".into(),
+            params: serde_json::json!({"paths": "sensitive-path"}),
+        };
+        assert_eq!(
+            proc_response(&req).err.as_deref(),
+            Some("bad proc.list params")
         );
     }
 
