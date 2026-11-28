@@ -26,10 +26,14 @@ while the process is contained.
 
 ## Hardening profiles
 
-`standard` (the default) is an **accident guard**: it is **not a boundary against
-a hostile agent** (the rest of home readable, network direct by default, shared
-kernel).
-`sealed` is the hardened tier. See [[sandbox-security-model]].
+`sealed` is the default for untrusted work: it hides the host home and denies
+network access. The required isolation floor is `shared-kernel`; if no backend
+can meet it, the launch is refused before a process starts. See
+[[sandbox-security-model]].
+
+`standard` is a compatibility/developer profile with host-home visibility and
+network access. Choose it explicitly only for trusted work. `hardened` remains
+an alias for `standard` in existing configuration.
 
 **Interactive panes are sandboxed. Headless `thegn agent run`, queue, merge-gate
 and test launches run on the host in this alpha.** The ⚠ table in
@@ -64,11 +68,17 @@ per repo via a `.thegn.toml` overlay, or per run with
 | Profile         | What it does                                                                                                                                                                                                |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `open`          | no hardening — the escape hatch                                                                                                                                                                             |
-| `standard`      | **default.** read-only root, no-new-privileges, a process cap on podman, docker and systemd only; network and capabilities intact                                                                           |
-| `sealed`        | full lockdown: `network=none`, drop ALL caps, tighter pids cap. For untrusted work                                                                                                                          |
+| `standard`      | compatibility/developer profile: read-only root, no-new-privileges and a process cap on supported backends; network and capabilities remain available |
+| `sealed`        | **default.** private host home, `network=none`, drop ALL caps, tighter pids cap. For untrusted work |
 | `sealed-tunnel` | `sealed` plus a `[sandbox.vpn]` tunnel as the only route. **Refuses to launch while a VPN is configured**: thegn cannot yet enforce that the tunnel is the only route. With no VPN it behaves like `sealed` |
 
 `hardened` is accepted as an alias for `standard` in existing configuration.
+The default sandbox forwards only terminal labels, adds no personal mounts,
+and refuses when its minimum isolation floor is unavailable. The sealed HOME
+allowlist still includes reviewed shell and prompt files; Git authentication
+configuration is excluded. Network access, host credentials, extra personal
+mounts, and host execution require explicit trusted configuration or a one-shot
+host choice.
 
 When a session prompt names an absolute path under `/tmp`, thegn warns before
 launching if the effective bwrap or read-only container sandbox gives that
@@ -85,14 +95,12 @@ For a local bwrap/OCI/systemd sandbox, bind a writable host directory into
 [env.pipeline.sandbox]
 mounts = [
   "/tmp/reports",
-  "~/.gitconfig:ro",
 ]
 ```
 
 Create the host directory first with `mkdir -p /tmp/reports`. A mount whose
 host source does not exist is skipped silently. The env-level `mounts` list
-replaces the base `[sandbox] mounts` list rather than extending it, so the
-example repeats the default `~/.gitconfig:ro` entry; use
+replaces the base `[sandbox] mounts` list rather than extending it; use
 `[workspace.<slug>] sandbox_mounts` when you want an additive workspace mount.
 A `:ro` mount does not silence the private-`/tmp` warning because it cannot
 receive newly written reports. This host-directory behavior applies to local
@@ -127,8 +135,8 @@ agent's own login. `open` leaves `$HOME` readable and writable.
 `sealed` / `sealed-tunnel` add _confidentiality_: the host `$HOME` is
 **hidden**. The pane sees a private, empty `$HOME` (tmpfs; systemd uses
 `ProtectHome=tmpfs`, containers never mount it) with only a reviewed
-read-only allowlist of **single files** bound in — `~/.gitconfig`,
-`~/.config/git/{config,ignore,attributes,allowed_signers}`, the zsh and
+read-only allowlist of **single files** bound in —
+`~/.config/git/{ignore,attributes,allowed_signers}`, the zsh and
 bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 `~/.inputrc`, `~/.config/starship.toml` — plus the worktree and build
 caches. No directory is bound from the allowlist (`~/.config/git` and

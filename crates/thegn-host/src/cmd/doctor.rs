@@ -8412,7 +8412,7 @@ agent = "plain-agent"
         let p = profile_policy(SandboxProfile::Sealed);
         assert!(p.contains("network=none"), "{p}");
         assert!(p.contains("drop ALL"), "{p}");
-        // The default hardened preset leaves caps at runtime defaults.
+        // The standard compatibility preset leaves caps at runtime defaults.
         let h = profile_policy(SandboxProfile::Hardened);
         assert!(h.contains("runtime default"), "{h}");
     }

@@ -354,6 +354,13 @@
       ]
     },
     {
+      "issue": "THE-419",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "default-sandbox-security"
+      ]
+    },
+    {
       "issue": "THE-427",
       "project": "Runtime Security & Host Architecture",
       "changes": [

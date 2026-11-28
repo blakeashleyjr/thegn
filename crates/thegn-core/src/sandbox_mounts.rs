@@ -5,7 +5,7 @@
 //! functions turn "reuse the host toolchain" into a concrete list of
 //! path-preserving [`Mount`]s: the read-only substrate ($HOME dotfiles,
 //! `/nix/store`, FHS dirs, identity files), the read-write build caches, and —
-//! under a read-only `$HOME` (the default hardened profile) — a narrow set of
+//! under a read-only `$HOME` (the default sealed profile) — a narrow set of
 //! read-write carve-outs so shell/tool state keeps working.
 
 use crate::config::SandboxProfile;
@@ -133,8 +133,8 @@ fn host_toolchain_mounts_at_home(home: &str, home_ro: Option<bool>) -> Vec<Mount
     }
 
     // ── User home directory (dotfiles) ───────────────────────────────────────
-    // Mount $HOME so ~/.zshrc, ~/.config/starship.toml, ~/.gitconfig and similar
-    // dotfiles are visible. On NixOS these are symlinks into /nix/store, so this
+    // Mount $HOME so ~/.zshrc, ~/.config/starship.toml and similar dotfiles are
+    // visible. On NixOS these are symlinks into /nix/store, so this
     // mount is complementary: symlink + /nix/store (target).
     //
     // ro_home controls read-only vs read-write:
@@ -209,7 +209,7 @@ pub fn auto_cache_mounts() -> Vec<Mount> {
 }
 
 /// Narrow read-write paths carved back into an otherwise read-only `$HOME` so
-/// shell/tool state keeps persisting under the default hardened profile. Only
+/// shell/tool state keeps persisting under a read-only-home profile. Only
 /// paths that **exist** on the host are returned — directories *and* files
 /// (bwrap needs the mountpoint to exist so it overmounts the ro `$HOME` inode
 /// rather than trying to create it).
@@ -1024,8 +1024,9 @@ const SEALED_ABS_DENY: &[&str] = &["/run/agenix", "/run/secrets", "/run/user", "
 /// itself (home-manager and similar link dotfiles into the Nix store).
 const SEALED_ABS_APPROVED: &[&str] = &["/nix/store", "/usr", "/etc"];
 
-/// Dotfiles/config a sealed pane keeps read-only so the user's real shell, git
-/// identity and prompt work. Reviewed list — adding a credential-bearing path
+/// Dotfiles/config a sealed pane keeps read-only so the user's shell and prompt
+/// work. Git configuration is excluded because it can name credential helpers
+/// and other ambient authentication sources. Reviewed list — adding a credential-bearing path
 /// here is a security change. Extend per-user via `[sandbox] mounts`.
 ///
 /// Single **files** only for `git` and `zsh` config dirs: those directories hold
@@ -1033,8 +1034,6 @@ const SEALED_ABS_APPROVED: &[&str] = &["/nix/store", "/usr", "/etc"];
 /// so they are never bound wholesale. The allowlist binds **files only**
 /// (`is_file()` after canonicalization); there is no directory entry.
 const SEALED_HOME_ALLOW: &[&str] = &[
-    ".gitconfig",
-    ".config/git/config",
     ".config/git/ignore",
     ".config/git/attributes",
     ".config/git/allowed_signers",

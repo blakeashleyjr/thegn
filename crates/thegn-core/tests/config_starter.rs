@@ -41,7 +41,7 @@ fn starter_config_enables_no_experimental_keys() {
 }
 
 #[test]
-fn starter_config_documents_the_standard_sandbox_default() {
+fn starter_config_inherits_the_safe_sandbox_default() {
     let body = starter_body();
     let parsed = toml::from_str::<toml::Table>(&body).expect("parse starter config as TOML table");
     let sandbox = parsed
@@ -52,9 +52,22 @@ fn starter_config_documents_the_standard_sandbox_default() {
         !sandbox.contains_key("profile"),
         "starter config must inherit the shipped sandbox profile"
     );
-    assert!(body.contains(
-        "# Default: standard (read-only $HOME, network on). Set profile = \"sealed\" to hide $HOME and cut the network."
-    ));
+    assert!(body.contains("# Default: sealed (private $HOME, network denied)."));
+    let sandbox = thegn_core::config::SandboxConfig::default();
+    assert_eq!(sandbox.profile, thegn_core::config::SandboxProfile::Sealed);
+    assert_eq!(sandbox.network, thegn_core::config::Network::None);
+    assert_eq!(sandbox.on_floor_miss, thegn_core::config::OnFloorMiss::Fail);
+    assert_eq!(sandbox.on_missing, thegn_core::config::OnMissing::Fail);
+    assert!(sandbox.backend_chain.iter().all(|backend| backend != "host"));
+    assert!(sandbox.mounts.is_empty());
+    assert_eq!(
+        sandbox.env_passthrough,
+        vec![String::from("TERM"), String::from("COLORTERM")]
+    );
+    assert_eq!(
+        thegn_core::sandbox_floor::floor_in_force(&sandbox, false),
+        thegn_core::config::IsolationFloor::SharedKernel
+    );
 }
 
 #[test]

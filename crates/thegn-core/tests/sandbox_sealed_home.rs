@@ -86,7 +86,7 @@ fn allowlist_binds_benign_dotfiles_and_nothing_secret() {
     let td = fixture();
     let al = sealed_home_allowlist(td.path());
     let d = dests(&al);
-    assert!(d.contains(&td.path().join(".gitconfig").to_str().unwrap()));
+    assert!(!d.contains(&td.path().join(".gitconfig").to_str().unwrap()));
     assert!(d.contains(&td.path().join(".zshrc").to_str().unwrap()));
     assert!(al.iter().all(|m| m.ro), "allowlist is read-only");
     for secret in [
@@ -350,13 +350,14 @@ fn real_bwrap_sealed_cannot_read_canaries_but_worktree_and_git_work() {
     let td = fixture();
     let h: PathBuf = td.path().to_path_buf();
     std::fs::create_dir_all(h.join("wt")).unwrap();
-    // Attempt every canary, copy attempts into the writable worktree, and prove
-    // the curated substrate (allowlisted gitconfig, writable worktree, git) works.
+    // Attempt every canary and prove hidden host git configuration, a writable
+    // worktree, and repository-local git configuration still work.
     let script = format!(
         "for f in .ssh/id_test .aws/credentials .gnupg/key .secrets/token \
          .config/gh/hosts.yml .local/state/thegn/state.db; do \
            cat {h}/$f 2>/dev/null; cp {h}/$f {h}/wt/stolen 2>/dev/null; \
-         done; ls -A {h} 2>/dev/null; echo ---; cat {h}/.gitconfig; \
+         done; ls -A {h} 2>/dev/null; echo ---; \
+         test ! -e {h}/.gitconfig && echo gitconfighidden; \
          echo ok > {h}/wt/out && cat {h}/wt/out; \
          git -C {h}/wt init -q && git -C {h}/wt -c user.name=t -c user.email=t@t \
            -c commit.gpgsign=false commit -q --allow-empty -m t && echo gitok",
@@ -380,10 +381,7 @@ fn real_bwrap_sealed_cannot_read_canaries_but_worktree_and_git_work() {
             "{hidden} visible: {listing}"
         );
     }
-    assert!(
-        rest.contains("Synthetic"),
-        "allowlisted .gitconfig readable: {rest}"
-    );
+    assert!(rest.contains("gitconfighidden"), "host .gitconfig visible: {rest}");
     assert!(
         rest.contains("ok") && rest.contains("gitok"),
         "worktree+git: {rest}"
@@ -488,7 +486,7 @@ fn allowlist_never_binds_git_or_zsh_dirs_wholesale() {
     std::fs::write(h.join(".config/zsh/.zsh_history"), CANARY).unwrap();
     let al = sealed_home_allowlist(h);
     let d = dests(&al);
-    assert!(d.contains(&h.join(".config/git/config").to_str().unwrap()));
+    assert!(!d.contains(&h.join(".config/git/config").to_str().unwrap()));
     assert!(d.contains(&h.join(".config/zsh/.zshrc").to_str().unwrap()));
     for m in &al {
         for bad in [".config/git", ".config/zsh"] {

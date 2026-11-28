@@ -1546,8 +1546,8 @@ fn tier_row(tier: &str) -> (&'static str, &'static str, &'static str) {
 fn tier_note(tier: &str) -> &'static str {
     match tier {
         "open" => "No sandbox at all: a pane has your whole user session.",
-        "standard" => "The default. ~/.ssh, cloud tokens and agent logins stay readable.",
-        "sealed" => "Hardened: no network, so API agents and git fetch/push don't work.",
+        "standard" => "Compatibility profile. Host home and network access are available.",
+        "sealed" => "The default. Private home and no network; API agents and git fetch/push don't work.",
         "sealed-tunnel" => "Like sealed, and refuses to launch while a VPN is configured.",
         _ => "",
     }

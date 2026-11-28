@@ -389,7 +389,7 @@ pub(crate) fn terminal_launch_spec(
             anyhow::bail!(
                 "profile `{}` requires a sandbox that hides $HOME, but the launch degraded to \
                  the host; refusing. Standalone terminal tabs follow the global [sandbox] \
-                 profile: set `profile = \"standard\"` in your config.",
+                 profile: set `profile = \"standard\"` in trusted config for compatibility.",
                 cfg.sandbox.profile.as_str()
             );
         }
@@ -534,7 +534,7 @@ fn sandbox_wrap_shell(
     let sealed = cfg.sandbox.profile.hides_home();
     let refuse = |why: &str| -> anyhow::Result<Option<WrappedShell>> {
         anyhow::bail!(
-            "profile `{}` requires a sandbox that hides $HOME, but {why}; refusing a host shell. Standalone terminal tabs follow the global [sandbox] profile: set `profile = \"standard\"` in your config.",
+            "profile `{}` requires a sandbox that hides $HOME, but {why}; refusing a host shell. Standalone terminal tabs follow the global [sandbox] profile: set `profile = \"standard\"` in trusted config for compatibility.",
             cfg.sandbox.profile.as_str()
         )
     };

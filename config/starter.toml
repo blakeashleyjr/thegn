@@ -29,7 +29,7 @@ glyphs = "auto"
 auto_fetch = true
 
 [sandbox]
-# Default: standard (read-only $HOME, network on). Set profile = "sealed" to hide $HOME and cut the network.
+# Default: sealed (private $HOME, network denied). Use an explicit trusted sandbox override when needed.
 # Select an available containment backend automatically. Default: auto.
 backend = "auto"
 
