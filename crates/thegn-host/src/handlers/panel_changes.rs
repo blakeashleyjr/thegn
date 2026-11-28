@@ -450,6 +450,7 @@ pub(crate) struct PreviewStats {
 pub(crate) struct PreviewOwners {
     next: u64,
     owners: std::collections::HashMap<String, u64>,
+    active_tokens: std::collections::HashSet<(String, u64)>,
     running: usize,
     stats: PreviewStats,
     permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -505,6 +506,7 @@ impl PreviewOwners {
         }
         self.next = self.next.saturating_add(1);
         self.owners.insert(key.to_owned(), self.next);
+        self.active_tokens.insert((key.to_owned(), self.next));
         self.running = self.running.saturating_add(1);
         self.stats.started = self.stats.started.saturating_add(1);
         self.stats.high_water = self.stats.high_water.max(self.running);
@@ -512,9 +514,11 @@ impl PreviewOwners {
     }
 
     pub(crate) fn finish(&mut self, key: &str, token: u64) -> bool {
-        self.running = self.running.saturating_sub(1);
-        self.permits
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.active_tokens.remove(&(key.to_owned(), token)) {
+            self.running = self.running.saturating_sub(1);
+            self.permits
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if self.owners.get(key) != Some(&token) {
             self.stats.stale_drops = self.stats.stale_drops.saturating_add(1);
             tracing::debug!(
@@ -658,8 +662,8 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        conflict_path_at, files_filter_live, follow_change_cursor_target, preview_completion_is_current,
-        preview_job_key, preview_key,
+        conflict_path_at, files_filter_live, follow_change_cursor_target,
+        preview_completion_is_current, preview_job_key, preview_key,
         selected_preview_target, source_index,
     };
 
@@ -676,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn hunk_and_submodule_preview_jobs_share_the_global_cap() {
+    fn selection_storm_stays_bounded_and_retries_the_latest_selection() {
         let permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut hunks = PreviewOwners::with_permits(std::sync::Arc::clone(&permits));
         let mut submodules = PreviewOwners::with_permits(permits);
@@ -685,13 +689,19 @@ mod tests {
             .collect();
 
         assert!(submodules.begin("submodule-0").is_some());
-        assert_eq!(hunks.begin("latest-selected"), None);
+        for index in 0..128 {
+            assert_eq!(hunks.begin(&format!("selected-{index}")), None);
+        }
         assert_eq!(
             permits.load(std::sync::atomic::Ordering::Acquire),
             MAX_ACTIVE_PREVIEW_JOBS
         );
         assert!(hunks.finish("hunk-0", hunk_tokens[0]));
         assert!(hunks.begin("latest-selected").is_some());
+        assert_eq!(
+            permits.load(std::sync::atomic::Ordering::Acquire),
+            MAX_ACTIVE_PREVIEW_JOBS
+        );
     }
 
     #[test]
@@ -932,6 +942,25 @@ mod tests {
         assert_eq!(owners.stats().stale_drops, 1);
         assert_eq!(owners.begin(&key_a), None);
         assert!(owners.finish(&key_a, token_a));
+    }
+
+    #[test]
+    fn mismatched_completion_does_not_release_a_preview_permit() {
+        use std::path::Path;
+
+        let permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut owners = PreviewOwners::with_permits(std::sync::Arc::clone(&permits));
+        let key = preview_job_key(Path::new("/w/repo"), 1, "hunk", "x.rs");
+        let token = owners.begin(&key).unwrap();
+
+        assert!(!owners.finish("wrong-key", token));
+        assert_eq!(permits.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(owners.begin(&key), None);
+
+        assert!(owners.finish(&key, token));
+        assert_eq!(permits.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(!owners.finish(&key, token));
+        assert_eq!(permits.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     #[test]
