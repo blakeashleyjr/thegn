@@ -369,7 +369,12 @@ pub(crate) fn provision_worktree_on_host(
                         for name in names {
                             let rel = safe_relative_path(name)?;
                             let source = host_home.join(&rel);
-                            let resolved = std::fs::canonicalize(&source)
+                            let mut roots = vec![host_home];
+                            let nix_store = std::path::Path::new("/nix/store");
+                            if nix_store.is_dir() {
+                                roots.push(nix_store);
+                            }
+                            let resolved = resolve_source_beneath(&source, &roots)
                                 .map_err(|e| format!("resolve {}: {e}", source.display()))?;
                             stage_file(staging, &resolved, &staging.join(rel), false)?;
                         }
@@ -847,7 +852,7 @@ fn fill_atuin_staging(
     // Atuin runs on defaults without config.toml; its encryption key is required.
     let config = safe_relative_path(".config/atuin/config.toml")?;
     let config_source = host_home.join(&config);
-    match std::fs::canonicalize(&config_source) {
+    match resolve_source_beneath(&config_source, &[host_home]) {
         Ok(resolved) => stage_file(staging, &resolved, &staging.join(config), false)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
@@ -855,18 +860,35 @@ fn fill_atuin_staging(
 
     let key = safe_relative_path(".local/share/atuin/key")?;
     let key_source = host_home.join(&key);
-    let resolved_key = std::fs::canonicalize(&key_source)
+    let resolved_key = resolve_source_beneath(&key_source, &[host_home])
         .map_err(|error| format!("resolve {}: {error}", key_source.display()))?;
     stage_file(staging, &resolved_key, &staging.join(key), false)?;
 
     // Session exists only while logged in.
     let session = safe_relative_path(".local/share/atuin/session")?;
     let session_source = host_home.join(&session);
-    match std::fs::canonicalize(&session_source) {
+    match resolve_source_beneath(&session_source, &[host_home]) {
         Ok(resolved) => stage_file(staging, &resolved, &staging.join(session), false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("resolve {}: {error}", session_source.display())),
     }
+}
+
+fn resolve_source_beneath(
+    source: &std::path::Path,
+    roots: &[&std::path::Path],
+) -> std::io::Result<std::path::PathBuf> {
+    let resolved = std::fs::canonicalize(source)?;
+    let contained = roots.iter().any(|root| {
+        std::fs::canonicalize(root).is_ok_and(|canonical_root| resolved.starts_with(canonical_root))
+    });
+    if !contained {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resolved source escapes its allowed roots",
+        ));
+    }
+    Ok(resolved)
 }
 
 fn with_private_staging(
@@ -958,7 +980,6 @@ fn stage_file(
     use std::io::{Read, Write};
     let mut source = match thegn_core::fsperm::open_regular_file_nofollow(src) {
         Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("read {}: {error}", src.display())),
     };
     let mut bytes = Vec::new();
@@ -2032,6 +2053,41 @@ mod tests {
                 .is_err()
             );
             assert!(!external.join("escaped").exists());
+        }
+    }
+
+    #[test]
+    fn selected_source_disappearance_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let error = stage_file(
+            &staging,
+            &dir.path().join("selected-dotfile"),
+            &staging.join("selected-dotfile"),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("read"));
+    }
+
+    #[test]
+    fn resolved_sources_must_remain_under_an_allowed_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = root.path().join(".config/atuin/key");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "secret").unwrap();
+
+        assert_eq!(
+            resolve_source_beneath(&source, &[root.path()]).unwrap(),
+            source.canonicalize().unwrap()
+        );
+        if crate::platform::test_symlink_supported() {
+            let link = root.path().join(".config/atuin/linked-key");
+            crate::platform::test_symlink(&outside.path().join("outside-key"), &link).unwrap();
+            std::fs::write(outside.path().join("outside-key"), "outside secret").unwrap();
+            assert!(resolve_source_beneath(&link, &[root.path()]).is_err());
         }
     }
 
