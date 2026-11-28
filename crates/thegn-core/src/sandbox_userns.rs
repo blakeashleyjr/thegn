@@ -208,7 +208,7 @@ fn probe_uncached() -> (UsernsStatus, Option<PathBuf>) {
 }
 
 fn read_facts(path: &Path) -> HostFacts {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let read = |p: &str| -> Option<String> { std::fs::read_to_string(p).ok() };
     let loaded = PathBuf::from("/etc/apparmor.d/bwrap-userns-restrict");
     let extra = PathBuf::from("/usr/share/apparmor/extra-profiles/bwrap-userns-restrict");
     let bwrap_profile = if loaded.is_file() {
