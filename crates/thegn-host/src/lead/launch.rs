@@ -1602,6 +1602,59 @@ mod tests {
     }
 
     #[test]
+    fn dev_instance_state_is_masked_while_repo_and_lead_home_remain_exposed() {
+        let mut fx = fixture();
+        set_agent(
+            &mut fx,
+            "name = \"lead-agent\"\ncommand = \"claude\"\nharness = \"claude\"",
+        );
+        let dev_state = fx.root.join("home/.thegn-devel/state/thegn");
+        let dev_home = fx.root.join("home/.thegn-devel/home");
+        std::fs::create_dir_all(dev_state.join("logs")).unwrap();
+        std::fs::create_dir_all(&dev_home).unwrap();
+        std::fs::write(dev_state.join("thegn.db"), "database sentinel").unwrap();
+        std::fs::write(dev_state.join("logs/thegn.log"), "log sentinel").unwrap();
+        std::fs::create_dir_all(dev_state.join("sessions/scrollback")).unwrap();
+        std::fs::write(
+            dev_state.join("sessions/scrollback/worker.txt"),
+            "scrollback sentinel",
+        )
+        .unwrap();
+        let repo = fx.root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let spec = run(&fx, true, vec![repo.clone()], vec![]).unwrap();
+        let dev_state_s = dev_state.display().to_string();
+        let repo_s = repo.display().to_string();
+        let notes_s = fx.root.join("notes").display().to_string();
+        let private_home_s = fx
+            .root
+            .join("state/thegn/lead-harness/claude")
+            .display()
+            .to_string();
+        assert!(has(&spec.argv, &["--tmpfs", &dev_state_s]));
+        let dev_home_s = dev_home.display().to_string();
+        assert!(has(&spec.argv, &["--tmpfs", &dev_home_s]));
+        for secret in [
+            dev_state.join("thegn.db"),
+            dev_state.join("logs/thegn.log"),
+            dev_state.join("sessions/scrollback/worker.txt"),
+        ] {
+            let secret = secret.display().to_string();
+            assert!(
+                !has(&spec.argv, &["--ro-bind", &secret, &secret]),
+                "masked state file was re-exposed: {secret}"
+            );
+        }
+        assert!(has(&spec.argv, &["--ro-bind", &repo_s, &repo_s]));
+        assert!(has(&spec.argv, &["--bind", &notes_s, &notes_s]));
+        assert!(has(
+            &spec.argv,
+            &["--bind", &private_home_s, &private_home_s]
+        ));
+    }
+
+    #[test]
     fn the_thegn_home_is_masked_and_repos_beneath_it_come_back_read_only() {
         let fx = fixture();
         let thegn_home = fx.root.join("thegn-home");

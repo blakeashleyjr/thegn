@@ -82,7 +82,8 @@ pub const HARNESS_HOME_DIR: &str = "lead-harness";
 /// `~/.codex`, `~/.pi`: shared credentials, hooks and settings). Directories
 /// only: `~/.claude.json` is a file and goes to `masked_files`. Also
 /// thegn's own home (`thegn_dir`: provider ssh keys, other workers' sandbox
-/// homes) and the legacy pre-rename locations
+/// homes), the separate dev instance state/home (`~/.thegn-devel/state/thegn`
+/// and `~/.thegn-devel/home`), and the legacy pre-rename locations
 /// ([`crate::migrate_brand::LEGACY_DIR_NAME`]). The host masks
 /// `$XDG_CONFIG_HOME/thegn` separately and re-exposes only `config.toml`.
 pub fn state_masks(
@@ -96,6 +97,8 @@ pub fn state_masks(
     out.extend([".claude", ".codex", ".pi"].map(|d| home.join(d)));
     out.extend([
         thegn_dir.to_path_buf(),
+        home.join(".thegn-devel/state/thegn"),
+        home.join(".thegn-devel/home"),
         home.join(LEGACY_HOME_DIR_NAME),
         state.join(LEGACY_DIR_NAME),
         data.join(LEGACY_DIR_NAME),
@@ -748,6 +751,8 @@ mod tests {
                 p("/home/u/.codex"),
                 p("/home/u/.pi"),
                 p("/x/thegn-home"),
+                p("/home/u/.thegn-devel/state/thegn"),
+                p("/home/u/.thegn-devel/home"),
                 p(HOME).join(LEGACY_HOME_DIR_NAME),
                 p("/x/state").join(LEGACY_DIR_NAME),
                 p("/x/data").join(LEGACY_DIR_NAME),

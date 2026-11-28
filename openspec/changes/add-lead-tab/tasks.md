@@ -12,3 +12,4 @@
 ## 2. Live verification
 
 - [ ] 2.1 Launch the Lead under pasta and bwrap on a real machine and confirm the masks, the isolated network and the tool surface
+- [x] 2.2 Mask the separate dev instance state and home from the Lead
