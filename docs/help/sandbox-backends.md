@@ -81,6 +81,11 @@ placements only; an ssh, connector or provider placement can still use them.
 
 `thegn doctor` reports which backends this machine actually has.
 
+Systemd mount paths are checked when the final sandbox plan is admitted. Paths
+with whitespace, quotes, backslashes, `:`, or `%` cannot be represented safely
+as systemd properties, so the launch is refused before provider sync or a
+projection mount is acquired.
+
 ### Ubuntu and AppArmor
 
 On Ubuntu 24.04, AppArmor can block unprivileged user namespaces even when

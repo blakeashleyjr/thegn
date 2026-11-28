@@ -1659,6 +1659,59 @@ fn final_composed_volume_gate_blocks_launch_effect_sentinel() {
 }
 
 #[test]
+fn final_systemd_mount_gate_blocks_provider_upload_callback() {
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Systemd,
+        read_only_root: true,
+        seal_home: Some("/home/test".into()),
+        mounts: vec![thegn_core::sandbox::Mount {
+            host: "/repo/source%t".into(),
+            dest: "/home/test/source".into(),
+            ro: true,
+            cache: false,
+        }],
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let mut effects = 0;
+
+    let result = admit_final_sandbox_spec_then(&mut spec, |_| {
+        // This callback models provider sync, which is now inside the same
+        // production gate as projection acquisition and runtime effects.
+        effects += 1;
+        Ok(())
+    });
+
+    assert!(result.is_err(), "systemd specifier paths must be refused");
+    assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
+fn unsupported_fail_vpn_plan_is_refused_before_data_effects() {
+    let vpn_config = thegn_core::config::VpnConfig {
+        provider: thegn_core::config::VpnProviderKind::Tailscale,
+        mode: thegn_core::config::VpnMode::Sidecar,
+        on_error: thegn_core::config::VpnOnError::Fail,
+        ..Default::default()
+    };
+    let vpn = thegn_core::sandbox::build_vpn_spec(
+        &vpn_config,
+        "tg-test-wt",
+        thegn_core::config::SandboxProfile::Hardened,
+    )
+    .expect("enabled VPN config resolves");
+    let spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Systemd,
+        vpn: Some(vpn),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+
+    assert!(
+        static_vpn_refusal(&spec).is_some(),
+        "a fail-closed VPN plan unsupported by this backend must be rejected before sync"
+    );
+}
+
+#[test]
 fn configured_volume_refusal_precedes_agent_host_fallback() {
     with_temp_state("configured-volume-refusal", || {
         let mut cfg = Config::default();

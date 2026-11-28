@@ -1076,6 +1076,15 @@ pub fn prepare_sandbox_env_with_selection(
                 ));
                 continue;
             }
+            if let Some(reason) = static_vpn_refusal(&spec) {
+                if explicit_choice {
+                    anyhow::bail!("{reason} for {worktree}");
+                }
+                let message = format!("{reason} for {worktree}");
+                thegn_core::msg::warn(&format!("{message}; trying next backend"));
+                warnings.push(message);
+                continue;
+            }
             if let Some(plan) = remote_plan.as_ref() {
                 crate::remote_sync::apply_remote_sync(&mut spec, plan, worktree, &mut warnings);
                 // The retarget replaced the mounts: re-run the sealed-$HOME gate on what will be entered.
@@ -1087,20 +1096,24 @@ pub fn prepare_sandbox_env_with_selection(
                     home_miss = Some(m);
                     continue;
                 }
+                // Revalidate the rewritten mounts before provider upload or
+                // projection/VPN/container effects. In particular, systemd
+                // property syntax must be checked on the exact entered plan.
+                admit_final_sandbox_spec(&spec)?;
             }
-            upload_provider_sync_once(
-                cfg,
-                env_data,
-                &placement,
-                &env_name,
-                worktree,
-                &mut provider_sync_done,
-                &mut warnings,
-            );
-            // Keep the final validation adjacent to the effects it protects:
-            // VPN attachment and container ensure/exec are reached only after
-            // the fully composed spec has passed the admission gate.
+            // Keep final admission adjacent to every launch effect. Provider
+            // sync transmits the worktree, so it must stay behind the same gate
+            // as projection acquisition, VPN attachment and container entry.
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
+                upload_provider_sync_once(
+                    cfg,
+                    env_data,
+                    &placement,
+                    &env_name,
+                    worktree,
+                    &mut provider_sync_done,
+                    &mut warnings,
+                );
                 if projection_lease.is_none()
                     && let Some(pspec) = &projection
                 {
@@ -1463,8 +1476,32 @@ fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;
+    thegn_core::sandbox::validate_systemd_mount_plan(spec)
+        .map_err(anyhow::Error::msg)
+        .context("sandbox mount plan admission failed")?;
     thegn_core::sandbox::tunnel_admission(spec).map_err(anyhow::Error::new)?;
     Ok(())
+}
+
+/// Refuse statically unsupported `on_error = fail` VPN plans before any data
+/// transfer. The effectful attach path reports the same failures, but reaching
+/// it would be too late for provider sync or remote worktree materialization.
+fn static_vpn_refusal(spec: &thegn_core::sandbox::SandboxSpec) -> Option<String> {
+    let vpn = spec.vpn.as_ref()?;
+    if vpn.on_error != thegn_core::config::VpnOnError::Fail {
+        return None;
+    }
+    if !sidecar_capable(spec, vpn.mode) {
+        return Some(format!(
+            "vpn: provider '{}' in mode '{}' needs a local OCI backend (got '{}')",
+            vpn.provider,
+            vpn.mode,
+            spec.backend.label()
+        ));
+    }
+    thegn_core::sandbox::oci_runtime_prefix(spec.backend)
+        .is_none()
+        .then(|| "vpn: no OCI runtime for backend".to_string())
 }
 
 /// Run the effectful launch phase only after the final spec passes admission.
