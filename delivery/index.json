@@ -1696,6 +1696,18 @@
       "summary": "Prove local bwrap user namespace support with a bounded probe, classify failures, and explain Ubuntu AppArmor remediation."
     },
     {
+      "change": "provider-native-pane-admission",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-801",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Conservatively refuse native panes with active hostname rules; provider capability attestation and explicit credential grants remain open."
+    },
+    {
       "change": "provision-overlap-repo-and-nix",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

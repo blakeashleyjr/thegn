@@ -24,6 +24,12 @@ closed and launches offline, as `network = "none"`. thegn warns when lists are s
 launch (standalone sandboxed terminals included), at `thegn env provision`, and
 in `thegn doctor`.
 
+Provider-native exec panes do not carry a launch-time attestation for the
+selected sandbox's egress policy. They refuse `network = "none"` and active
+hostname allow/block lists before opening the exec session or forwarding
+credentials. Use the provider CLI pane or a local sandbox when those controls
+are required.
+
 ### Vercel sandboxes: deny by default
 
 Unlike the advisory `[sandbox]` lists, a Vercel sandbox's network is enforced

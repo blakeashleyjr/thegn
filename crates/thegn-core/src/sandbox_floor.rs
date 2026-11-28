@@ -344,6 +344,7 @@ pub fn isolation_report(
 pub enum ExplicitIsolation {
     SealedProfile(SandboxProfile),
     NetworkNone,
+    HostnameRules,
     FailClosedFloor(IsolationFloor),
 }
 
@@ -353,6 +354,7 @@ impl ExplicitIsolation {
         match self {
             Self::SealedProfile(profile) => format!("profile `{}`", profile.as_str()),
             Self::NetworkNone => "`network = \"none\"`".to_string(),
+            Self::HostnameRules => "`network_allow`/`network_block` hostname rules".to_string(),
             Self::FailClosedFloor(floor) => format!(
                 "`isolation_floor = \"{}\"` with `on_floor_miss = \"fail\"`",
                 floor.as_str()
@@ -369,6 +371,12 @@ pub fn provider_explicit_request(sb: &SandboxConfig) -> Option<ExplicitIsolation
     }
     if crate::sandbox::lower_universal_deny(sb.network, &sb.network_block) == Network::None {
         return Some(ExplicitIsolation::NetworkNone);
+    }
+    // Native exec has no launch-time policy attestation. Even providers with an
+    // egress API may have a stale or absent policy on the selected sandbox, so
+    // do not delegate a hostname-constrained request on this route.
+    if crate::sandbox::hostname_rules_active(sb.network, &sb.network_allow, &sb.network_block) {
+        return Some(ExplicitIsolation::HostnameRules);
     }
     if let Some(floor) = sb.isolation_floor
         && floor.required_rank().is_some()
@@ -1507,6 +1515,25 @@ mod tests {
             provider_explicit_request(&sb),
             Some(ExplicitIsolation::NetworkNone)
         );
+    }
+
+    #[test]
+    fn provider_hostname_rules_refuse_native_execution() {
+        for (network_allow, network_block) in [
+            (vec!["github.com".into()], vec![]),
+            (vec![], vec!["example.com".into()]),
+        ] {
+            let sb = SandboxConfig {
+                network: Network::Nat,
+                network_allow,
+                network_block,
+                ..SandboxConfig::default()
+            };
+            assert_eq!(
+                provider_explicit_request(&sb),
+                Some(ExplicitIsolation::HostnameRules)
+            );
+        }
     }
 
     #[test]

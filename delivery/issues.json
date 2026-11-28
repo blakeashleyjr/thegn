@@ -449,7 +449,8 @@
       "issue": "THE-801",
       "project": "Client API & Remote Access",
       "changes": [
-        "harden-sprites-credentials-and-git-fence"
+        "harden-sprites-credentials-and-git-fence",
+        "provider-native-pane-admission"
       ]
     },
     {
