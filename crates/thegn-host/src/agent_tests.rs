@@ -254,7 +254,29 @@ fn auto_chain_without_host_halts_instead_of_opening_a_host_shell() {
 
 #[test]
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test launcher: re-exec the PATH-mutating test in an isolated process"
+)]
 fn compose_policy_miss_halts_before_auto_chain_host_entry() {
+    const TEST_PATH: &str = "agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry";
+    if std::env::var_os("THEGN_COMPOSE_POLICY_CHILD").is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("agent test executable is available"),
+        )
+        .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
+        .env("THEGN_COMPOSE_POLICY_CHILD", "1")
+        .output()
+        .expect("re-exec the isolated Compose policy test");
+        assert!(
+            output.status.success(),
+            "isolated Compose policy child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let fake_root = tempfile::tempdir().unwrap();
     let fake_bin = fake_root.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
