@@ -174,7 +174,7 @@ fn tone_tok(t: UsageTone) -> Tok {
 /// `current_run` — the samples since the window's last reset — so a freshly
 /// reset window doesn't plot its predecessor's climb. An empty sparkline is
 /// worse than no sparkline.
-fn trend_row(p: &UsagePayload, r: &MetricRow) -> Option<Section> {
+fn trend_row(p: &UsagePayload, r: &MetricRow, stale: bool) -> Option<Section> {
     if r.forecast.is_empty() {
         return None;
     }
@@ -195,7 +195,11 @@ fn trend_row(p: &UsagePayload, r: &MetricRow) -> Option<Section> {
         label: r.name.clone(),
         spark,
         cur: r.forecast.clone(),
-        tone: tone_tok(r.tone),
+        tone: if stale {
+            Tok::Slot(S::Dim)
+        } else {
+            tone_tok(r.tone)
+        },
     })
 }
 
@@ -308,11 +312,24 @@ fn usage_sections(
         // The account's peak tone on both the label (bold) and the note, so
         // the leading — worst — account is the loudest thing on screen.
         // `None` (loading / unavailable / bare) stays dim.
-        let tone = a.tone.map(tone_tok).unwrap_or(Tok::Slot(S::Dim));
+        let tone = if a.stale {
+            Tok::Slot(S::Dim)
+        } else {
+            a.tone.map(tone_tok).unwrap_or(Tok::Slot(S::Dim))
+        };
+        let note = if a.stale {
+            let age = a
+                .fetched_at
+                .map(|at| thegn_core::usage::fmt_age_ago(at, now))
+                .unwrap_or_else(|| "unknown".into());
+            format!("{} · as of {age} ago", a.note)
+        } else {
+            a.note.clone()
+        };
         secs.push(Section::HeadingToned {
             label: a.label.clone(),
             label_tone: tone,
-            note: a.note.clone(),
+            note,
             tone,
         });
         if !a.rows.is_empty() {
@@ -321,11 +338,11 @@ fn usage_sections(
             // the whole overlay without touching the drawing code.
             secs.push(Section::Table(TableSection {
                 header: Vec::new(),
-                rows: a.rows.iter().map(metric_cells).collect(),
+                rows: a.rows.iter().map(|r| metric_cells(r, a.stale)).collect(),
                 sel: None,
             }));
             for r in &a.rows {
-                if let Some(row) = trend_row(p, r) {
+                if let Some(row) = trend_row(p, r, a.stale) {
                     secs.push(row);
                 }
             }
@@ -356,11 +373,20 @@ fn usage_sections(
 /// reset countdown, and — when the burn rate has an ETA — the forecast in
 /// ghost. The name column width comes from the view, so every account's bar
 /// and % land in the same column.
-fn metric_cells(r: &MetricRow) -> Vec<Cell> {
+fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
+    let value_tone = if stale {
+        Tok::Slot(S::Dim)
+    } else {
+        Tok::Slot(S::Text)
+    };
     vec![
         Cell::Text(r.name.clone(), Tok::Slot(S::Dim)),
-        Cell::Bar(r.frac, BAR_W, tone_tok(r.tone)),
-        Cell::Text(r.pct.clone(), Tok::Slot(S::Text)),
+        Cell::Bar(
+            r.frac,
+            BAR_W,
+            if stale { Tok::Slot(S::Dim) } else { tone_tok(r.tone) },
+        ),
+        Cell::Text(r.pct.clone(), value_tone),
         Cell::Text(r.resets.clone(), Tok::Slot(S::Dim)),
         Cell::Text(r.forecast.clone(), Tok::Slot(S::Ghost)),
     ]
@@ -446,6 +472,35 @@ mod tests {
         let secs = usage_sections(&UsagePayload::default(), None, &cfg());
         assert_eq!(secs.len(), 1);
         assert!(matches!(secs[0], Section::Heading { .. }));
+    }
+
+    #[test]
+    fn stale_windows_are_dim_and_show_their_last_good_age() {
+        let now = thegn_core::util::now();
+        let mut stale = AccountUsage::unavailable("claude", "Work", "fetch failed");
+        stale.windows = vec![UsageWindow::new("5h", 95.0, None)];
+        stale.fetched_at = Some(now - 7_200);
+        stale.stale = true;
+        let sections = usage_sections(
+            &UsagePayload {
+                accounts: vec![stale],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
+        assert!(sections.iter().any(|section| matches!(
+            section,
+            Section::HeadingToned { label, note, label_tone: Tok::Slot(S::Dim), .. }
+                if label == "Work" && note.contains("as of 2h ago")
+        )));
+        let Some(Section::Table(table)) = sections
+            .iter()
+            .find(|section| matches!(section, Section::Table(_)))
+        else {
+            panic!("stale account should retain its window table");
+        };
+        assert!(matches!(table.rows[0][1], Cell::Bar(_, _, Tok::Slot(S::Dim))));
     }
 
     #[test]
@@ -765,14 +820,14 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none());
+        assert!(trend_row(&p, &r, false).is_none());
 
         // One point is not a trend.
         p.history.insert(key.clone(), vec![(now - 600, 10.0)]);
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none());
+        assert!(trend_row(&p, &r, false).is_none());
 
         // Rising samples ten minutes apart: a forecast ⇒ exactly one row, and
         // the spark carries the current run.
@@ -781,7 +836,7 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        let Some(Section::Sparkrow { spark, cur, .. }) = trend_row(&p, &r) else {
+        let Some(Section::Sparkrow { spark, cur, .. }) = trend_row(&p, &r, false) else {
             panic!("expected a sparkrow");
         };
         assert_eq!(spark, vec![10.0, 30.0]);
@@ -794,7 +849,7 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none(), "no forecast, no sparkline");
+        assert!(trend_row(&p, &r, false).is_none(), "no forecast, no sparkline");
     }
 
     #[test]

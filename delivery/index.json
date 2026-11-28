@@ -1576,6 +1576,19 @@
       "summary": "THE-569 runtime severity repair landed; THE-586 reconciles its missing reciprocal delivery inventory."
     },
     {
+      "change": "preserve-last-good-usage",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2782",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Successful usage windows and fetch times survive failed polls and render as dim, aged last-good snapshots.",
+      "delivered_at": "2026-11-27"
+    },
+    {
       "change": "preserve-merge-drain-diagnostics",
       "archive_path": "openspec/changes/archive/2026-10-19-preserve-merge-drain-diagnostics/",
       "lifecycle": "archived",

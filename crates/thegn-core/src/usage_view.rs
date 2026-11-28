@@ -71,6 +71,8 @@ pub struct AccountView {
     /// loading, or `"no windows reported"`. Never empty for a non-Ok account.
     pub note: String,
     pub state: UsageState,
+    pub stale: bool,
+    pub fetched_at: Option<i64>,
     /// Peak window's tone; `None` when there is nothing to tone (the caller
     /// draws those dim). Core states severity, the host picks the colour.
     pub tone: Option<UsageTone>,
@@ -240,6 +242,8 @@ pub fn build(
             label: a.account_label.clone(),
             note: note_for(a),
             state: a.state,
+            stale: a.stale,
+            fetched_at: a.fetched_at,
             tone: a
                 .peak_window()
                 .map(|w| usage::tone_at(w.used_percent, opts.warn_percent, opts.crit_percent)),

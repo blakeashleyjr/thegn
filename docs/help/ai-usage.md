@@ -109,7 +109,9 @@ rest.
 
 Polling runs off the event loop on `[usage] poll_interval_secs` (default 300,
 floored at 60), on the blocking pool, so it never touches the event loop. A poll
-that returns unchanged numbers repaints nothing.
+that returns unchanged numbers repaints nothing. If a poll fails for an account
+that has a successful snapshot, its last windows stay visible, dimmed, with the
+failure reason and `as of <age> ago`; the next successful poll replaces them.
 
 ## Warnings
 

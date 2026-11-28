@@ -884,6 +884,13 @@
       "changes": [
         "update-available-notice"
       ]
+    },
+    {
+      "issue": "THE-2782",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "preserve-last-good-usage"
+      ]
     }
   ]
 }

@@ -260,26 +260,42 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let Some((idx, w)) = thegn_core::usage::peak_across(&model.usage) else {
         return;
     };
-    let hue = match thegn_core::usage::tone_at(w.used_percent, cfg.warn_percent, cfg.crit_percent) {
-        thegn_core::usage::UsageTone::Ok => Hue::Green,
-        thegn_core::usage::UsageTone::Warn => Hue::Amber,
-        thegn_core::usage::UsageTone::Crit => Hue::Red,
+    let account = model.usage.get(idx);
+    let stale = account.is_some_and(|a| a.stale);
+    let tone = if stale {
+        Tok::Slot(crate::chrome::S::Dim)
+    } else {
+        Tok::Hue(match thegn_core::usage::tone_at(
+            w.used_percent,
+            cfg.warn_percent,
+            cfg.crit_percent,
+        ) {
+            thegn_core::usage::UsageTone::Ok => Hue::Green,
+            thegn_core::usage::UsageTone::Warn => Hue::Amber,
+            thegn_core::usage::UsageTone::Crit => Hue::Red,
+        })
     };
     let g = crate::caps::active_glyphs();
     // The countdown is the actionable half — "91%" tells you to stop, "91%,
     // resets in 12m" tells you to get a coffee. Omitted when unknown rather
     // than padded, so the chip shrinks instead of showing an empty slot.
-    let resets = thegn_core::usage::fmt_resets_in(w.resets_at, thegn_core::util::now())
+    let now = thegn_core::util::now();
+    let resets = thegn_core::usage::fmt_resets_in(w.resets_at, now)
         .map(|r| format!(" {r}"))
         .unwrap_or_default();
+    let age = account
+        .filter(|_| stale)
+        .and_then(|a| a.fetched_at)
+        .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
+        .unwrap_or_default();
     let mut segs = vec![Seg::chip(
-        Tok::Hue(hue),
-        format!(" {} {:.0}%{resets} ", g.gauge, w.used_percent),
+        tone,
+        format!(" {} {:.0}%{resets}{age} ", g.gauge, w.used_percent),
     )];
     // Which account is peaking only matters when there is more than one; with a
     // single account the label is noise on every frame.
     if model.usage.len() > 1
-        && let Some(a) = model.usage.get(idx)
+        && let Some(a) = account
     {
         let short = a.short_label();
         let label = crate::seg::take_cols(&short, 14);
@@ -680,6 +696,17 @@ mod tests {
         let (text, _) = usage_chip(&usage_model(&[("calm", 10.0), ("hot", 91.0)])).unwrap();
         assert!(text.contains("91%"), "{text}");
         assert!(text.contains("hot"), "{text}");
+    }
+
+    #[test]
+    fn stale_usage_badge_is_dim_and_reports_snapshot_age() {
+        let now = thegn_core::util::now();
+        let mut model = usage_model(&[("work", 95.0)]);
+        model.usage[0].stale = true;
+        model.usage[0].fetched_at = Some(now - 7_200);
+        let (text, seg) = usage_chip(&model).expect("a stale snapshot still has a gauge");
+        assert!(text.contains("as of 2h ago"), "{text}");
+        assert_eq!(seg.bg, Some(Tok::Slot(crate::chrome::S::Dim)));
     }
 
     #[test]
