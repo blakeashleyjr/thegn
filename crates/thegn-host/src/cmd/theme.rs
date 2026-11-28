@@ -53,7 +53,7 @@ fn list(active: &str) -> Result<()> {
     }
     for user in users {
         // Built-ins are authoritative when a local file has the same name.
-        if PRESETS.contains(&user.meta.name.as_str()) {
+        if thegn_core::theme_identity::is_builtin(&user.meta.name) {
             continue;
         }
         if let Ok(pal) = user.palette() {
@@ -72,10 +72,10 @@ fn print_preview(name: &str, pal: &theme::Palette) {
 }
 
 fn set(name: &str, config_path: &Path) -> Result<()> {
-    let known = PRESETS.contains(&name)
+    let known = thegn_core::theme_identity::is_builtin(name)
         || read_user_themes(Some(name))
             .iter()
-            .any(|theme| theme.meta.name == name);
+            .any(|theme| thegn_core::theme_identity::matches(&theme.meta.name, name));
     if known {
         write_selection(config_path, name)?;
     } else {

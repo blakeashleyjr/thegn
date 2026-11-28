@@ -444,6 +444,7 @@ pub mod testenv;
 pub mod theme;
 pub mod theme_contrast;
 pub mod theme_import;
+pub mod theme_identity;
 pub mod theme_resolve;
 pub mod theme_user;
 pub mod thread_name;

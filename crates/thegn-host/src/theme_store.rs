@@ -12,8 +12,6 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
-use unicode_normalization::UnicodeNormalization;
-
 use thegn_core::theme_user::UserTheme;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -582,14 +580,12 @@ pub(crate) fn scan_dir_hashed(
         let slug = identity_slug(name);
         (!slug.is_empty()
             && slug.len() <= 80
-            && !thegn_core::theme::PRESETS
-                .iter()
-                .any(|preset| identity_slug(preset) == slug))
+            && !thegn_core::theme_identity::is_builtin(name))
         .then(|| format!("{slug}.toml"))
     });
     let paths = bounded_theme_paths(dir, pinned.as_deref(), &mut warnings);
-    let mut exact = HashMap::<String, usize>::new();
-    let mut normalized = HashMap::<String, usize>::new();
+    let mut exact = HashMap::<String, Vec<PathBuf>>::new();
+    let mut normalized = HashMap::<String, Vec<PathBuf>>::new();
     for path in paths {
         match read_bounded(&path) {
             Ok(bytes) => match std::str::from_utf8(&bytes)
@@ -598,9 +594,15 @@ pub(crate) fn scan_dir_hashed(
             {
                 Ok(theme) => {
                     let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
-                    *exact.entry(theme.meta.name.clone()).or_default() += 1;
+                    exact
+                        .entry(theme.meta.name.clone())
+                        .or_default()
+                        .push(path.clone());
                     let identity = identity_slug(&theme.meta.name);
-                    *normalized.entry(identity.clone()).or_default() += 1;
+                    normalized
+                        .entry(identity.clone())
+                        .or_default()
+                        .push(path.clone());
                     if identity.is_empty() || identity.len() > 80 {
                         warnings.push(format!(
                             "{}: theme name has an empty or overlong storage identity",
@@ -608,10 +610,7 @@ pub(crate) fn scan_dir_hashed(
                         ));
                         continue;
                     }
-                    if thegn_core::theme::PRESETS
-                        .iter()
-                        .any(|preset| identity_slug(preset) == identity)
-                    {
+                    if thegn_core::theme_identity::is_builtin(&theme.meta.name) {
                         warnings.push(format!(
                             "{}: user theme `{}` conflicts with a built-in preset identity",
                             path.display(),
@@ -636,23 +635,27 @@ pub(crate) fn scan_dir_hashed(
             Err(e) => warnings.push(format!("{}: {e}", path.display())),
         }
     }
-    for (name, count) in &exact {
-        if *count > 1 {
+    for (name, paths) in &exact {
+        if paths.len() > 1 {
             warnings.push(format!(
-                "ambiguous user theme identity `{name}`; duplicate exact name"
+                "ambiguous user theme identity `{name}`; duplicate exact name in {}",
+                display_paths(paths)
             ));
         }
     }
-    for (name, count) in &normalized {
-        if *count > 1 {
-            warnings.push(format!("ambiguous normalized user theme identity `{name}`"));
+    for (name, paths) in &normalized {
+        if paths.len() > 1 {
+            warnings.push(format!(
+                "ambiguous normalized user theme identity `{name}` in {}",
+                display_paths(paths)
+            ));
         }
     }
     themes.retain(|theme| {
-        let exact_count = exact.get(&theme.meta.name).copied().unwrap_or(0);
+        let exact_count = exact.get(&theme.meta.name).map_or(0, Vec::len);
         let normalized_count = normalized
             .get(&identity_slug(&theme.meta.name))
-            .copied()
+            .map(Vec::len)
             .unwrap_or(0);
         exact_count <= 1 && normalized_count <= 1
     });
@@ -664,6 +667,15 @@ pub(crate) fn scan_dir_hashed(
     themes.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     warnings.sort();
     (themes, warnings, hashes)
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    let mut paths = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.join(", ")
 }
 
 fn bounded_theme_paths(
@@ -763,13 +775,8 @@ pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn normalize_name(name: &str) -> String {
-    name.nfc().collect()
-}
-
 pub(crate) fn identity_slug(name: &str) -> String {
-    let normalized = normalize_name(name);
-    thegn_core::util::slugify(&normalized)
+    thegn_core::theme_identity::identity(name)
 }
 
 fn valid_slug(name: &str) -> Result<String, String> {
@@ -816,7 +823,7 @@ fn ensure_identity_unclaimed(
         let Ok(other) = UserTheme::from_toml(text) else {
             continue;
         };
-        if normalize_name(&other.meta.name) == normalize_name(name)
+        if thegn_core::theme_identity::matches(&other.meta.name, name)
             || identity_slug(&other.meta.name) == slug
         {
             return Err(format!(
@@ -838,10 +845,7 @@ pub(crate) fn write_theme_expect(
     expect: SaveExpect,
 ) -> Result<[u8; 32], String> {
     theme.validate().map_err(|e| e.to_string())?;
-    if thegn_core::theme::PRESETS
-        .iter()
-        .any(|preset| identity_slug(preset) == identity_slug(&theme.meta.name))
-    {
+    if thegn_core::theme_identity::is_builtin(&theme.meta.name) {
         return Err(format!(
             "theme name `{}` is reserved by a built-in preset",
             theme.meta.name
@@ -857,7 +861,7 @@ pub(crate) fn write_theme_expect(
                 std::str::from_utf8(&bytes).map_err(|_| "existing theme is not UTF-8")?,
             )
             .map_err(|error| format!("existing theme identity is ambiguous: {error}"))?;
-            if normalize_name(&existing.meta.name) != normalize_name(&theme.meta.name) {
+            if existing.meta.name != theme.meta.name {
                 return Err(format!(
                     "theme filename collision: `{}` already belongs to `{}`",
                     destination.display(),
@@ -1319,6 +1323,12 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("ambiguous user theme identity"))
         );
+        let duplicate_warning = warnings
+            .iter()
+            .find(|warning| warning.contains("ambiguous user theme identity"))
+            .unwrap();
+        assert!(duplicate_warning.contains("shared.toml"), "{duplicate_warning}");
+        assert!(duplicate_warning.contains("other.toml"), "{duplicate_warning}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1337,6 +1347,12 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("ambiguous normalized user theme identity"))
         );
+        let collision_warning = warnings
+            .iter()
+            .find(|warning| warning.contains("ambiguous normalized user theme identity"))
+            .unwrap();
+        assert!(collision_warning.contains("one.toml"), "{collision_warning}");
+        assert!(collision_warning.contains("two.toml"), "{collision_warning}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1846,6 +1862,27 @@ mod tests {
             std::fs::read(dir.join("mutable.toml")).unwrap(),
             bytes.as_bytes()
         );
+    }
+
+    #[test]
+    fn theme_cas_cannot_rename_into_an_existing_slug() {
+        let temp = private_temp_dir();
+        let dir = temp.path().join("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_theme(&dir, &theme("mutable")).unwrap();
+        let path = dir.join("mutable.toml");
+        let before = std::fs::read(&path).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&before).into();
+
+        let error = write_theme_expect(
+            &dir,
+            &theme("MUTABLE"),
+            SaveExpect::Replace(expected),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("filename collision"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]

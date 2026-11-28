@@ -327,7 +327,10 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         .iter()
         .map(|p| Candidate::new(*p))
         .collect();
-    let builtins: std::collections::HashSet<&str> = crate::theme::PRESETS.iter().copied().collect();
+    let mut identities: std::collections::HashSet<String> = crate::theme::PRESETS
+        .iter()
+        .map(|name| crate::theme_identity::identity(name))
+        .collect();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
@@ -382,7 +385,12 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         let Ok(theme) = crate::theme_user::UserTheme::from_toml(text) else {
             continue;
         };
-        if !builtins.contains(theme.meta.name.as_str()) {
+        let identity = crate::theme_identity::identity(&theme.meta.name);
+        let expected = format!("{identity}.toml");
+        if !identity.is_empty()
+            && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
+            && identities.insert(identity)
+        {
             users.push(theme.meta.name);
         }
     }
@@ -670,7 +678,7 @@ mod tests {
             let name = format!("user-{index:03}");
             let theme = crate::theme_user::UserTheme::from_palette(&name, &cfg.palette());
             std::fs::write(
-                dir.path().join(format!("{index:03}.toml")),
+                dir.path().join(format!("{name}.toml")),
                 theme.to_toml().unwrap(),
             )
             .unwrap();
