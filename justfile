@@ -125,7 +125,7 @@ quick pkg="":
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
 # (there isn't one here): the leaf crates plus the gtui/tg-kit family. It stops
 # at `thegn-core`/`-svc`/`-host`/`gtui-query`, whose build scripts (`ring`,
-# bundled sqlite, libgit2) compile C for the target. Those are covered by the
+# bundled sqlite) compile C for the target. Those are covered by the
 # opt-in `macos` CI job and the on-device checklist in CONTRIBUTING.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
@@ -143,8 +143,8 @@ check-cross:
     # The C-dep-free leaves: no build script compiles C for the target, so these
     # typecheck against any target with rust-std, no cross cc required. They also
     # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host + gtui-query are NOT here — ring, bundled
-    # sqlite and libgit2 make them need a real cross cc.
+    # media). thegn-core/-svc/-host + gtui-query are NOT here — ring and bundled
+    # sqlite make them need a real cross cc.
     leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit gtui-core gtui-render gtui-app"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do

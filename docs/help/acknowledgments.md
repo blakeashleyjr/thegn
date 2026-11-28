@@ -31,14 +31,12 @@ Each of these is a real dependency of the workspace, not a wish list.
   network clients.
 - **ratatui.** The widget buffer that the panel, sidebar and plugin UIs render
   into before termwiz puts it on screen.
-- **gix (gitoxide) and libgit2.** Fast in-process git reads, so the sidebar can
-  show dozens of worktrees without spawning a `git` process each time. libgit2
-  (through the `git2` crate) backs the file-search engine.
-- **fff-search and neo_frizbee.** The file and grep engine, and the SIMD fuzzy
-  matcher behind the command palette and list filtering.
+- **gix (gitoxide).** Fast in-process git reads, so the sidebar can show dozens
+  of worktrees without spawning a `git` process each time.
+- **ignore, regex and neo_frizbee.** The gitignore-aware file walker, content
+  matcher and SIMD fuzzy matcher behind the command palette and list filtering.
 - **rusqlite and SQLite.** Where thegn keeps its state. SQLite's public-domain
-  gift is that this is boring.
-- **LMDB (heed).** The index store used by file search.
+  gift is that this is boring; file-search frecency shares this store.
 - **tree-sitter.** Parses source files so thegn can talk about functions and
   types instead of lines.
 - **syntect.** Syntax highlighting in diffs.

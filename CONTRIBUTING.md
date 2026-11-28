@@ -257,7 +257,7 @@ fails the run.
   (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`, `gtui-core`, `gtui-render`,
   `gtui-app`) against `aarch64-apple-darwin`. It stops at `thegn-core`,
   `thegn-svc`, `thegn-host` and `gtui-query`, whose build scripts (`ring`,
-  bundled sqlite, libgit2) compile C for the target — those **cannot** be
+  bundled sqlite) compile C for the target — those **cannot** be
   checked from Linux, so a darwin break in the host crate is invisible to the
   routine gate. Cover it with the on-device checklist below, or the full macOS
   build+test job (`macos-15`), which is opt-in because GitHub bills those
@@ -359,7 +359,7 @@ don't apply:
 
 - **Toolchain:** [rustup](https://rustup.rs) with the default
   `x86_64-pc-windows-msvc` toolchain + the Visual Studio Build Tools
-  ("Desktop development with C++" — the C deps: bundled sqlite, libgit2).
+  ("Desktop development with C++" — the C deps: ring and bundled sqlite).
   Then plain cargo: `cargo build`, `cargo run`, `cargo test`.
 - **Terminal:** run thegn inside [Windows Terminal](https://aka.ms/terminal)
   (or another modern VT emulator — WezTerm, Alacritty). Legacy conhost.exe is
