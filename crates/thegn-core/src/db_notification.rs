@@ -1344,6 +1344,37 @@ mod tests {
     use crate::store::NotificationStore;
 
     #[test]
+    fn direct_notification_store_put_assigns_stage_artifact_identity() {
+        let db = Db::open_memory().unwrap();
+        let stage = db
+            .put_agent_dispatch(crate::issue::NewDispatch {
+                stage: Some("code"),
+                ..crate::issue::NewDispatch::new("linear:LOW-LEVEL", "/wt/stage", "coder")
+            })
+            .unwrap();
+        let plain = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:LOW-LEVEL-PLAIN",
+                "/wt/plain",
+                "coder",
+            ))
+            .unwrap();
+        let expected = crate::pipeline_run::artifact_path("linear:LOW-LEVEL", "code", stage);
+
+        assert_eq!(
+            db.get_dispatch(stage)
+                .unwrap()
+                .unwrap()
+                .artifact_path
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(db.dispatch_kind(stage).unwrap().as_deref(), Some("stage"));
+        assert_eq!(db.get_dispatch(plain).unwrap().unwrap().artifact_path, None);
+        assert_eq!(db.dispatch_kind(plain).unwrap().as_deref(), Some("plain"));
+    }
+
+    #[test]
     fn repeated_identical_notification_collapses_with_count() {
         let db = Db::open_memory().unwrap();
         assert_eq!(
