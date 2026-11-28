@@ -36,6 +36,8 @@ const OWNER_MANIFEST_TEMP_PREFIX: &str = ".secret.tmp-";
 /// A managed credential home could not be safely established or verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountHomeError {
+    /// The exact account name is empty or consists only of whitespace.
+    InvalidName,
     /// A managed path component or manifest could not be safely opened or written.
     UnsafePath { path: PathBuf, error: String },
     /// The existing manifest belongs to another exact provider/account pair.
@@ -56,6 +58,9 @@ pub enum AccountHomeError {
 impl std::fmt::Display for AccountHomeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidName => {
+                write!(f, "coding-agent account name must not be empty or whitespace-only")
+            }
             Self::UnsafePath { path, error } => {
                 write!(f, "unsafe managed account path {}: {error}", path.display())
             }
@@ -104,6 +109,14 @@ fn owner_manifest(provider_id: &str, name: &str) -> Vec<u8> {
         encode_hex(name.as_bytes())
     )
     .into_bytes()
+}
+
+fn validate_account_name(name: &str) -> Result<(), AccountHomeError> {
+    if name.trim().is_empty() {
+        Err(AccountHomeError::InvalidName)
+    } else {
+        Ok(())
+    }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -157,6 +170,7 @@ fn parse_owner_manifest(bytes: &[u8]) -> Option<(&str, String)> {
 /// Establish or verify the private, owner-bound credential home for an account.
 /// Legacy managed homes without a manifest are claimed on first use.
 pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    validate_account_name(name)?;
     ensure_managed_home_claiming(provider_id, name, &[])
 }
 
@@ -166,6 +180,7 @@ pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
 /// exclusive mkdir, so exactly one of any number of concurrent creators of a
 /// name succeeds; the rest get [`AccountHomeError::HomeExists`].
 pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    validate_account_name(name)?;
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
             provider: provider_id.to_owned(),
@@ -513,6 +528,9 @@ fn marked_authed(provider_id: &str, dir: &std::path::Path) -> bool {
 /// The credential-home dir for a named account: config entries first
 /// (adopted `dir`, or its managed dir), then the DB-managed table.
 pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Option<PathBuf> {
+    if validate_account_name(name).is_err() {
+        return None;
+    }
     let entries = resolved_entries(cfg, db, provider_id);
     let aliases = legacy_aliases(&entries, name);
     let shared = shared_dirs(
@@ -681,7 +699,7 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
     }
     entries
         .into_iter()
-        .filter(|(name, _, _)| !shared.contains(name))
+        .filter(|(name, _, _)| !shared.contains(name) && validate_account_name(name).is_ok())
         .map(|(name, dir, managed)| AccountInfo {
             authed: marked_authed(provider_id, &dir),
             managed,
@@ -780,6 +798,7 @@ pub fn set_active(
     provider_id: &str,
     name: &str,
 ) -> anyhow::Result<()> {
+    validate_account_name(name)?;
     let scope = match bind {
         Bind::Global => scope_global(provider_id),
         Bind::Workspace => scope_ws(provider_id, slug.unwrap_or_default()),
@@ -1070,6 +1089,38 @@ mod tests {
         assert!(!empty.is_empty());
         assert_ne!(punctuation, empty);
         assert_eq!(home_component("acct1"), "acct1");
+    }
+
+    #[test]
+    fn empty_account_names_are_rejected_before_managed_home_creation() {
+        let _state = crate::testenv::IsolatedState::new();
+
+        for name in ["", " \t\n"] {
+            assert!(matches!(
+                ensure_managed_home("codex", name),
+                Err(AccountHomeError::InvalidName)
+            ));
+            assert!(matches!(
+                create_managed_home("codex", name),
+                Err(AccountHomeError::InvalidName)
+            ));
+            assert!(!managed_dir("codex", name).exists());
+        }
+    }
+
+    #[test]
+    fn empty_configured_account_names_cannot_be_selected_or_listed() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "".into(),
+            provider: "codex".into(),
+            dir: Some("/shared/creds".into()),
+        });
+
+        assert_eq!(account_dir(&cfg, &db, "codex", ""), None);
+        assert!(list(&cfg, &db, "codex").is_empty());
     }
 
     #[test]
