@@ -20,6 +20,11 @@ mod stacked;
 thread_local! {
     static GRAPH_OUT: RefCell<GraphOut> = RefCell::new(GraphOut::default());
     static PALETTE: RefCell<(u64, Option<Palette>)> = const { RefCell::new((u64::MAX, None)) };
+    /// The history graph's resolved colours, keyed by palette generation, ramp
+    /// and colour depth. Resolving a ramp builds contrast-blended colour
+    /// strings, which dominated the steady-state allocation cost of a repaint.
+    static HISTORY_RESOLVED: RefCell<Option<(u64, RampId, ColorDepth, Resolved)>> =
+        const { RefCell::new(None) };
 }
 
 /// Use one cloned palette per thread and palette generation for graph paints.
@@ -318,21 +323,38 @@ pub(crate) fn paint_history_graph(
         with_palette(|palette| {
             out.cells.reset(rect.cols, rect.rows);
             thegn_core::viz_raster::area(values, table(), &mut out.cells);
-            let resolved = Resolved::new(
-                palette,
-                Paint::Ramp {
-                    id: ramp,
-                    warn: 0.7,
-                    crit: 0.9,
-                },
-                crate::caps::color_depth(),
-            );
-            resolved.emit_surface(
-                &out.cells,
-                rect,
-                surface,
-                chrome::theme_color(chrome::slot_rgb(palette, crate::chrome::S::Panel)),
-            );
+            let generation = chrome::palette_generation();
+            let depth = crate::caps::color_depth();
+            HISTORY_RESOLVED.with(|cached| {
+                let mut cached = cached.borrow_mut();
+                let fresh = cached.as_ref().is_some_and(|(g, r, d, _)| {
+                    *g == generation && *r == ramp && *d == depth
+                });
+                if !fresh {
+                    *cached = Some((
+                        generation,
+                        ramp,
+                        depth,
+                        Resolved::new(
+                            palette,
+                            Paint::Ramp {
+                                id: ramp,
+                                warn: 0.7,
+                                crit: 0.9,
+                            },
+                            depth,
+                        ),
+                    ));
+                }
+                if let Some((_, _, _, resolved)) = cached.as_ref() {
+                    resolved.emit_surface(
+                        &out.cells,
+                        rect,
+                        surface,
+                        chrome::theme_color(chrome::slot_rgb(palette, crate::chrome::S::Panel)),
+                    );
+                }
+            });
         });
     });
 }
@@ -458,6 +480,7 @@ fn palette_resolution_count() -> usize {
 #[cfg(test)]
 fn reset_palette_cache() {
     PALETTE.with(|cached| *cached.borrow_mut() = (u64::MAX, None));
+    HISTORY_RESOLVED.with(|cached| *cached.borrow_mut() = None);
     PALETTE_RESOLUTIONS.with(|count| count.set(0));
 }
 
