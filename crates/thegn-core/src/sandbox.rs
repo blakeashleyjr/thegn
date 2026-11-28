@@ -756,6 +756,8 @@ pub enum RefusalClass {
     TunnelUnenforced,
     /// A mounted bind source no longer matches the identity admitted before create.
     MountDrift,
+    /// This host cannot attest the identity of a local writable bind source.
+    MountAttestationUnsupported,
     /// A sandbox bind would expose the daemon's privileged control socket.
     ControlSocketReachable,
     /// A sealed profile requested a control this backend cannot enforce.
@@ -782,6 +784,7 @@ impl RefusalClass {
             Self::VolumeOwner => "volume-owner",
             Self::TunnelUnenforced => "tunnel-unenforced",
             Self::MountDrift => "mount-drift",
+            Self::MountAttestationUnsupported => "mount-attestation-unsupported",
             Self::ControlSocketReachable => "control-socket-reachable",
             Self::StrictUnsupported => "strict-unsupported",
             Self::ContainerOwner => "container-owner",
@@ -825,6 +828,9 @@ impl RefusalClass {
             }
             Self::MountDrift => {
                 "a mount source changed during launch (check for a symlink swap), then relaunch"
+            }
+            Self::MountAttestationUnsupported => {
+                "use a Unix host with filesystem identity metadata support, or make the bind read-only"
             }
             Self::ControlSocketReachable => {
                 "move [daemon] socket and $XDG_RUNTIME_DIR out of $HOME, the worktree and every sandbox mount (the default /run/user/<uid> is never mounted)"
@@ -3995,7 +4001,14 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         crate::sandbox_volume_owner::claim_volumes(spec, &util::xdg_state_home(), &mut runner)
             .map_err(anyhow::Error::new)?;
     }
-    let admitted = crate::sandbox_mountcheck::admitted_identities(spec);
+    let admitted = crate::sandbox_mountcheck::admitted_identities(spec).map_err(|path| {
+        anyhow::Error::new(refusal(
+            spec,
+            RefusalClass::MountAttestationUnsupported,
+            Some(path),
+            "the host cannot attest a writable local bind source before container creation".into(),
+        ))
+    })?;
     use crate::progress::{SandboxPhase, emit};
     emit(SandboxPhase::ContainerCreate {
         backend: spec.backend.label(),

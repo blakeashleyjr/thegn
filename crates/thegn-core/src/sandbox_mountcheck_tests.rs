@@ -8,6 +8,51 @@ use crate::placement::Placement;
 use crate::sandbox::{Backend, Mount, SandboxSpec};
 use std::path::PathBuf;
 
+#[test]
+fn local_mount_attestation_fails_closed_when_identity_unavailable() {
+    let root = tempfile::tempdir().expect("create fixture directory");
+    let missing = root.path().join("missing");
+    let missing_text = missing.to_string_lossy().into_owned();
+    let mut s = spec(Backend::Docker);
+    s.mounts = vec![Mount {
+        host: missing_text.clone(),
+        dest: "/mnt/source".into(),
+        ro: false,
+        cache: false,
+    }];
+    assert_eq!(admitted_identities(&s), Err(missing_text));
+}
+
+#[cfg(unix)]
+#[test]
+fn post_create_mount_attestation_detects_source_swap_after_admission() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().expect("create fixture directory");
+    let root = root.path();
+    let source = root.join("source");
+    let protected = root.join("protected");
+    std::fs::create_dir(&source).expect("create admitted directory");
+    std::fs::create_dir(&protected).expect("create replacement directory");
+    let source_text = source.to_string_lossy().into_owned();
+    let admitted = vec![(
+        source_text.clone(),
+        mount_identity(&source).expect("read admitted identity"),
+    )];
+
+    std::fs::remove_dir(&source).expect("remove admitted directory");
+    symlink(&protected, &source).expect("replace source with symlink");
+
+    let verdict = post_create_verdict(
+        true,
+        true,
+        identity_drift(&admitted, &|path| {
+            mount_identity(std::path::Path::new(path))
+        }),
+    );
+    assert!(matches!(verdict, PostCreate::Drift { .. }));
+}
+
 /// A spec with a worktree at `/wt/feat` and its repo's git-common dir bound —
 /// the same shape `sandbox_tests::spec` uses, kept local because that fixture is
 /// private to its own test module.
@@ -225,11 +270,11 @@ fn reattest_mount_spec(source: PathBuf) -> SandboxSpec {
 }
 
 #[test]
+#[cfg(unix)]
 fn reattest_identity_unchanged_is_ready() {
     let (_root, source) = reattest_source();
     let s = reattest_mount_spec(source);
-    let admitted = admitted_identities(&s);
-    #[cfg(unix)]
+    let admitted = admitted_identities(&s).expect("Unix source identity is available");
     assert_eq!(admitted.len(), 1);
     assert_eq!(
         identity_drift(&admitted, &|p| mount_identity(std::path::Path::new(p))),
@@ -244,7 +289,7 @@ fn reattest_dir_swapped_for_symlink_is_drift() {
     let (root, source) = reattest_source();
     let (_target_root, target) = reattest_source();
     let s = reattest_mount_spec(source.clone());
-    let admitted = admitted_identities(&s);
+    let admitted = admitted_identities(&s).expect("Unix source identity is available");
     let held = root.path().join("source-held");
     std::fs::rename(&source, &held).unwrap();
     std::os::unix::fs::symlink(&target, &source).unwrap();
@@ -267,7 +312,7 @@ fn reattest_dir_swapped_for_symlink_is_drift() {
 fn reattest_replaced_dir_is_drift() {
     let (root, source) = reattest_source();
     let s = reattest_mount_spec(source.clone());
-    let admitted = admitted_identities(&s);
+    let admitted = admitted_identities(&s).expect("Unix source identity is available");
     let held = root.path().join("source-held");
     std::fs::rename(&source, &held).unwrap();
     std::fs::create_dir(&source).unwrap();
@@ -276,16 +321,14 @@ fn reattest_replaced_dir_is_drift() {
 }
 
 #[test]
+#[cfg(unix)]
 fn reattest_missing_source_is_drift() {
     let (_root, source) = reattest_source();
     let s = reattest_mount_spec(source.clone());
-    let admitted = admitted_identities(&s);
+    let admitted = admitted_identities(&s).expect("Unix source identity is available");
     std::fs::remove_dir(&source).unwrap();
 
-    #[cfg(unix)]
     assert!(identity_drift(&admitted, &|p| mount_identity(std::path::Path::new(p))).is_some());
-    #[cfg(not(unix))]
-    assert!(admitted.is_empty());
 }
 
 #[test]
@@ -305,6 +348,7 @@ fn reattest_inspect_mismatch_is_drift_and_not_running_falls_through() {
 }
 
 #[test]
+#[cfg(unix)]
 fn reattest_ro_and_cache_mounts_are_not_tracked() {
     let root = tempfile::tempdir().unwrap();
     let writable = root.path().join("rw");
@@ -339,8 +383,7 @@ fn reattest_ro_and_cache_mounts_are_not_tracked() {
             cache: true,
         },
     ];
-    let admitted = admitted_identities(&s);
-    #[cfg(unix)]
+    let admitted = admitted_identities(&s).expect("Unix source identity is available");
     assert_eq!(
         admitted
             .iter()
@@ -348,8 +391,6 @@ fn reattest_ro_and_cache_mounts_are_not_tracked() {
             .collect::<Vec<_>>(),
         vec![writable_path.as_str()]
     );
-    #[cfg(not(unix))]
-    assert!(admitted.is_empty());
 
     s.placement = Placement::Ssh(crate::placement::SshPlacement::plain(
         "box".into(),
@@ -357,7 +398,7 @@ fn reattest_ro_and_cache_mounts_are_not_tracked() {
         false,
         crate::placement::TransportKind::Ssh,
     ));
-    assert!(admitted_identities(&s).is_empty());
+    assert!(admitted_identities(&s).unwrap().is_empty());
 }
 
 #[test]
