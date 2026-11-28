@@ -1048,7 +1048,7 @@ pub fn spawn_supervisor(cfg: &Config) {
                                     ),
                                 }
                             }
-                            *applied = Some(applied_after_restart(
+                            applied = Some(applied_after_restart(
                                 &old,
                                 &desired,
                                 replacement_ready,
