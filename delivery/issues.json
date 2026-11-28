@@ -354,13 +354,6 @@
       ]
     },
     {
-      "issue": "THE-416",
-      "project": "Distribution & Release Readiness",
-      "changes": [
-        "secure-macos-app-generation"
-      ]
-    },
-    {
       "issue": "THE-419",
       "project": "Runtime Security & Host Architecture",
       "changes": [
