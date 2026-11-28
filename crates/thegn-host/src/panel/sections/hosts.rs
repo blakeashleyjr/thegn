@@ -199,6 +199,17 @@ fn detail_rows(h: &HostSnapshot, ctx: &SectionCtx, width: usize) -> Vec<PanelRow
         }
         None => "not probed yet".into(),
     };
+    let since = |stamp: Option<i64>| match stamp {
+        Some(t) => {
+            let ago = thegn_core::util::now().saturating_sub(t);
+            if ago <= 0 {
+                "just now".to_string()
+            } else {
+                format!("{} ago", fmt_secs(ago))
+            }
+        }
+        None => "never".into(),
+    };
     let address = if h.jump.is_empty() {
         h.target.clone()
     } else {
@@ -228,7 +239,14 @@ fn detail_rows(h: &HostSnapshot, ctx: &SectionCtx, width: usize) -> Vec<PanelRow
     kv("state", format!("{} — {}", h.short_status(), h.reason()));
     kv("next", h.next_action().to_string());
     kv("used by", uses);
-    kv("image", h.image.clone());
+    kv("image", format!("{} · {}", h.image, h.short_status()));
+    if !h.headroom.is_empty() {
+        kv("sample", h.headroom.clone());
+        kv("sampled", since(h.last_headroom));
+    }
+    if h.heartbeat.is_some() {
+        kv("beat", since(h.heartbeat));
+    }
     kv("consent", h.consent_plain());
     for inv in &h.inventory {
         kv("have", inv.clone());
@@ -333,6 +351,28 @@ mod tests {
         assert!(text.contains("x86_64 linux · podman 5.0"), "{text}");
         assert!(text.contains("none needed"), "{text}");
         assert!(text.contains("nothing yet"), "{text}");
+    }
+
+    #[test]
+    fn host_detail_shows_headroom_sample_and_heartbeat_age() {
+        let now = thegn_core::util::now();
+        let text = render(vec![HostSnapshot {
+            name: "builder".into(),
+            reach: "ssh".into(),
+            target: "builder".into(),
+            state: "ready".into(),
+            image: "thegn/base:v1".into(),
+            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running"
+                .into(),
+            last_headroom: Some(now - 90),
+            heartbeat: Some(now - 5),
+            ..Default::default()
+        }])
+        .join("\n");
+        assert!(text.contains("thegn/base:v1 · ready"), "{text}");
+        assert!(text.contains("8 cpu · load 2.5 · mem 16.0/32.0 GiB"), "{text}");
+        assert!(text.contains("sampled"), "{text}");
+        assert!(text.contains("beat"), "{text}");
     }
 
     #[test]

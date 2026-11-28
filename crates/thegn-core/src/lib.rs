@@ -40,6 +40,8 @@ pub mod backoff;
 pub mod blame;
 pub mod brief_render;
 pub mod budget_alert;
+pub mod builder_image;
+pub mod builder_status;
 pub mod bundle;
 pub mod calendar;
 pub mod capabilities;

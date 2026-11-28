@@ -12,6 +12,7 @@ use thegn_core::db::Db;
 use thegn_core::host::HostId;
 use thegn_core::host_config::{HostReach, InstallConsent};
 use thegn_core::host_machine::HostState;
+use thegn_core::host_probe::Headroom;
 use thegn_core::store::HostStore;
 
 use crate::handlers::host::HostRuntime;
@@ -43,6 +44,12 @@ pub struct HostSnapshot {
     pub consent: String,
     /// Unix seconds of the last successful probe.
     pub last_probe: Option<i64>,
+    /// Latest measured headroom, formatted for the panel.
+    pub headroom: String,
+    /// Unix seconds when the latest headroom sample was recorded.
+    pub last_headroom: Option<i64>,
+    /// Unix seconds of the latest host-driver heartbeat.
+    pub heartbeat: Option<i64>,
     /// Mid-drive step persisted by the (possibly external) leader.
     pub active_step: Option<String>,
     /// `failure_reason` when the durable state is failed; `""` otherwise.
@@ -68,6 +75,20 @@ pub struct HostSnapshot {
     pub envs: Vec<String>,
     /// This host backs the `[jobs] runner` env.
     pub job_runner: bool,
+}
+
+/// Format a measured host sample for the Hosts panel.
+pub fn headroom_line(h: &Headroom) -> String {
+    const GIB: f64 = (1024 * 1024 * 1024) as f64;
+    format!(
+        "{} cpu · load {:.1} · mem {:.1}/{:.1} GiB · disk {:.0} GiB free · {} running",
+        h.cpus,
+        f64::from(h.load1_milli) / 1000.0,
+        h.mem_available_kb as f64 * 1024.0 / GIB,
+        h.mem_total_kb as f64 * 1024.0 / GIB,
+        h.disk_free_bytes as f64 / GIB,
+        h.containers_running,
+    )
 }
 
 impl HostSnapshot {
@@ -229,6 +250,12 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                 image,
                 consent,
                 last_probe: row.and_then(|r| r.last_probe),
+                headroom: row
+                    .and_then(|r| r.headroom.as_ref())
+                    .map(headroom_line)
+                    .unwrap_or_default(),
+                last_headroom: row.and_then(|r| r.last_headroom),
+                heartbeat: row.and_then(|r| r.heartbeat),
                 active_step: row.and_then(|r| r.active_step.clone()),
                 is_db_def: db_defs.contains(name),
                 jump: hc.ssh.jump_host.trim().to_string(),
@@ -777,6 +804,22 @@ mod tests {
         assert!(
             !plain.contains("c grants"),
             "c cannot override config never: {plain}"
+        );
+    }
+
+    #[test]
+    fn headroom_line_formats_capacity_and_load() {
+        let sample = Headroom {
+            cpus: 8,
+            mem_total_kb: 32 * 1024 * 1024,
+            mem_available_kb: 16 * 1024 * 1024,
+            load1_milli: 2500,
+            disk_free_bytes: 40 * 1024 * 1024 * 1024,
+            containers_running: 3,
+        };
+        assert_eq!(
+            headroom_line(&sample),
+            "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running"
         );
     }
 }

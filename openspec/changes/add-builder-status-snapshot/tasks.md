@@ -1,0 +1,33 @@
+# Tasks — builder status snapshot (first slice)
+
+## 1. Probe
+
+- [ ] 1.1 `HEADROOM_SCRIPT` emits `RUNNING=` and `QUEUED=` from the job
+      runner's queue files and run markers.
+- [x] 1.2 `host_probe::parse_job_counts` requires both keys.
+- [ ] 1.3 Contract test: the script reads the runner's state dir and its
+      output parses. The current worktree has no SSH job runner to bind this
+      probe to.
+
+## 2. State machine and snapshot
+
+- [x] 2.1 `builder_status::state_at`: unknown, up, stale (> 15 s), down (> 60 s).
+- [x] 2.2 `BuilderTrack`: record a successful poll; heartbeat age on the
+      observer's monotonic clock.
+- [x] 2.3 `BuilderSnapshot` JSON, schema version 1.
+
+## 3. Verification
+
+- [x] 3.1 Threshold boundaries, unknown-to-up, recovery from down, and
+      clock-backwards saturation.
+- [x] 3.2 Exact JSON for a never-polled builder; down row keeps the last sample.
+- [x] 3.3 Job-count parser cases and the script contract test.
+
+## 4. Follow-ups
+
+- [ ] 4.1 Poll each ssh builder on a background task through its ControlMaster;
+      keep one `BuilderTrack` per ssh env in the daemon.
+- [ ] 4.2 Expose the snapshot: `thegn` CLI verb and a doctor line per builder.
+- [ ] 4.3 Surface stale and down in the UI.
+- [ ] 4.4 Decide whether to add the builder's own timestamp as a cross-check
+      on the heartbeat (the current design uses the observer's clock only).

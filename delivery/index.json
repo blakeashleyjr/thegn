@@ -81,6 +81,30 @@
       "summary": "One pure, bounded argv-element tokenizer is in thegn-core as the WS00-P1-07 stub; structural constructs and consumers remain with WS02-P4-02, so the change stays open until the first consumer lands."
     },
     {
+      "change": "add-builder-status-panels",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2758",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show stored host headroom, heartbeat age and image state in the Hosts panel."
+    },
+    {
+      "change": "add-builder-status-snapshot",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2755",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Pure builder heartbeat state and schema-1 status snapshot, with queue-count probe integration still pending the SSH runner."
+    },
+    {
       "change": "add-ci-logs-and-autofix",
       "archive_path": "openspec/changes/archive/2026-10-22-add-ci-logs-and-autofix/",
       "lifecycle": "archived",
@@ -997,6 +1021,18 @@
         }
       ],
       "summary": "Outbound-only IDE handoff boundary published (help + extending guide + contract tests); inbound integration deferred by the 2026-10-20 owner decision; archived in batch 81."
+    },
+    {
+      "change": "derive-builder-image",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2760",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Derive a stable builder image key from repository artefacts; SSH builder lifecycle integration remains open."
     },
     {
       "change": "detect-active-network-kind",

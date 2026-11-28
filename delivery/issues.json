@@ -879,6 +879,27 @@
       ]
     },
     {
+      "issue": "THE-2755",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-snapshot"
+      ]
+    },
+    {
+      "issue": "THE-2758",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-panels"
+      ]
+    },
+    {
+      "issue": "THE-2760",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "derive-builder-image"
+      ]
+    },
+    {
       "issue": "THE-2769",
       "project": "Agent & Workflow Platform",
       "changes": [
