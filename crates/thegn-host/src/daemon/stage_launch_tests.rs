@@ -148,14 +148,16 @@ fn durable_stage_launch_identity_matches_only_its_published_session() {
     let durable = DurableLaunchIdentity {
         row: 42,
         run_gen: 9,
+        stage: "review".into(),
         issuer: "claude".into(),
         worktree: "/work/42".into(),
         session_id: "session-42".into(),
     };
     assert_eq!(durable.request_key(), "dispatch:42:run:9");
-    assert!(durable.matches_request(42, "claude", "/work/42"));
-    assert!(!durable.matches_request(42, "codex", "/work/42"));
-    assert!(!durable.matches_request(42, "claude", "/work/other"));
+    assert!(durable.matches_request(42, "review", "claude", "/work/42"));
+    assert!(!durable.matches_request(42, "code", "claude", "/work/42"));
+    assert!(!durable.matches_request(42, "review", "codex", "/work/42"));
+    assert!(!durable.matches_request(42, "review", "claude", "/work/other"));
     assert!(durable.matches_session(&SessionInfo {
         id: "session-42".into(),
         worktree: Some("/work/42".into()),

@@ -26,6 +26,7 @@ pub(crate) fn should_reconcile_existing_run(
 pub(crate) struct DurableLaunchIdentity {
     pub(crate) row: i64,
     pub(crate) run_gen: i64,
+    pub(crate) stage: String,
     pub(crate) issuer: String,
     pub(crate) worktree: String,
     pub(crate) session_id: String,
@@ -36,8 +37,14 @@ impl DurableLaunchIdentity {
         format!("dispatch:{}:run:{}", self.row, self.run_gen)
     }
 
-    pub(crate) fn matches_request(&self, row: i64, issuer: &str, worktree: &str) -> bool {
-        self.row == row && self.issuer == issuer && self.worktree == worktree
+    pub(crate) fn matches_request(
+        &self,
+        row: i64,
+        stage: &str,
+        issuer: &str,
+        worktree: &str,
+    ) -> bool {
+        self.row == row && self.stage == stage && self.issuer == issuer && self.worktree == worktree
     }
 
     pub(crate) fn matches_session(&self, session: &SessionInfo) -> bool {

@@ -1544,12 +1544,18 @@ impl DaemonService {
                     }
                 };
                 let requested_worktree = spec.worktree.clone().unwrap_or_default();
+                let requested_stage = spec
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.stage.clone())
+                    .unwrap_or_default();
                 let requested_issuer = spec
                     .agent
                     .as_ref()
                     .map(|agent| agent.agent.clone())
                     .unwrap_or_default();
                 let lookup_row = row;
+                let row_stage = requested_stage.clone();
                 let row_issuer = requested_issuer.clone();
                 let row_worktree = requested_worktree.clone();
                 let identity = self
@@ -1560,7 +1566,7 @@ impl DaemonService {
                         let Some(run) = db.dispatch_run_ref(lookup_row)? else {
                             anyhow::bail!("dispatch run {lookup_row} is missing");
                         };
-                        if dispatch.stage.is_none()
+                        if dispatch.stage.as_deref() != Some(row_stage.as_str())
                             || dispatch.agent_name != row_issuer
                             || dispatch.worktree_path != row_worktree
                         {
@@ -1593,11 +1599,17 @@ impl DaemonService {
                     let durable = super::stage_launch::DurableLaunchIdentity {
                         row,
                         run_gen: identity.0.run_gen,
+                        stage: requested_stage.clone(),
                         issuer: identity.1,
                         worktree: identity.2,
                         session_id: identity.0.session_id,
                     };
-                    if !durable.matches_request(row, &requested_issuer, &requested_worktree) {
+                    if !durable.matches_request(
+                        row,
+                        &requested_stage,
+                        &requested_issuer,
+                        &requested_worktree,
+                    ) {
                         return Err(ControlError::Conflict(format!(
                             "stage launch {} does not match durable request {}",
                             durable.session_id,
