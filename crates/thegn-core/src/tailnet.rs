@@ -161,6 +161,7 @@ impl HostCandidate {
         let name = crate::util::slugify(base);
         let hc = HostConfig {
             reach: HostReach::Ssh,
+            tailnet_node_id: Some(self.node_id.clone()),
             ssh: crate::config::EnvSshConfig {
                 host: self.fqdn.clone(),
                 port: TAILNET_SSH_PORT,
@@ -834,6 +835,7 @@ mod tests {
         assert_eq!(hc.reach, HostReach::Ssh);
         assert_eq!(hc.ssh.host, "nuc.tail9a1b2.ts.net");
         assert_eq!(hc.ssh.port, 22);
+        assert_eq!(hc.tailnet_node_id.as_deref(), Some(nuc.node_id.as_str()));
         assert!(hc.ssh.identity.is_empty(), "no stored identity");
         assert!(hc.ssh.jump_host.is_empty());
         assert!(hc.ssh.ssh_config.is_empty());

@@ -536,7 +536,9 @@ ACLs) or the target's own sshd authorizes at connect time. It reads nothing
 but the local client and runs only when you invoke it; `thegn doctor` shows
 the `host_discovery`/`tailnet` probe with the tailnet name and control URL
 redacted (`thegn doctor --full`, alias `--unredacted`, prints them). This is
-unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel).
+unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel). Promotion pins
+the reported node ID with the MagicDNS target and refuses to reuse that target
+if it is later reported with a different node ID.
 
 `thegn host add <target> --name <alias> --replace` takes over an alias with
 stale recorded state from a host no longer defined in configuration and clears

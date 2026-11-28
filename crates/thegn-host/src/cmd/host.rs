@@ -691,6 +691,12 @@ fn promote_candidate(
              (run `thegn host discover` to list; offline peers need `--all`)"
         )
     })?;
+    if cand.node_id.trim().is_empty() {
+        anyhow::bail!(
+            "cannot promote {:?}: tailnet did not report a stable node id",
+            cand.fqdn
+        );
+    }
     let (derived, mut hc) = cand.to_host_config();
     hc.install_runtime =
         InstallConsent::from_str_validated(install).map_err(|e| anyhow::anyhow!(e))?;
@@ -699,6 +705,7 @@ fn promote_candidate(
     }
     let db = Db::open()?;
     let db_defs = db.host_defs()?;
+    check_tailnet_node_identity(&cand.fqdn, &cand.node_id, &db_defs)?;
     let name = resolve_add_name(
         name_override,
         &derived,
@@ -727,6 +734,23 @@ fn promote_candidate(
          Provision with `thegn host provision {name}`, or just open a worktree on it.",
         cand.fqdn
     );
+    Ok(())
+}
+
+fn check_tailnet_node_identity(
+    fqdn: &str,
+    node_id: &str,
+    db_defs: &[(String, thegn_core::host_config::HostConfig)],
+) -> Result<()> {
+    if db_defs.iter().any(|(_, existing)| {
+        existing.ssh.host.eq_ignore_ascii_case(fqdn)
+            && existing.tailnet_node_id.as_deref() != Some(node_id)
+    }) {
+        anyhow::bail!(
+            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority "
+                "after reviewing the machine identity"
+        );
+    }
     Ok(())
 }
 
@@ -761,6 +785,22 @@ mod tests {
             resolve_add_name(None, "box", &hc, true, &occupied, &|_| false).unwrap(),
             "box"
         );
+    }
+
+    #[test]
+    fn tailnet_promotion_rejects_changed_node_identity() {
+        let (_, mut existing) = thegn_core::host_config::parse_host_target("box.example", None)
+            .unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        let definitions = vec![("box-example".into(), existing.clone())];
+        assert!(check_tailnet_node_identity(
+            "box.example",
+            "node:replacement",
+            &definitions
+        )
+        .is_err());
+        assert!(check_tailnet_node_identity("box.example", "node:original", &definitions).is_ok());
+        assert_eq!(definitions[0].1.tailnet_node_id, existing.tailnet_node_id);
     }
 
     #[test]
