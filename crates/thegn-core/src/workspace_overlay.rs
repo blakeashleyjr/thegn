@@ -10,10 +10,11 @@
 //! Every production consumer goes through [`resolve`] or [`resolve_for_root`] (via
 //! [`crate::config::Config::workspace_overlay`] /
 //! [`crate::config::Config::workspace_overlay_for_key`]); nothing reads
-//! `Config::workspace` directly. Today the key is still the legacy lossy
-//! basename slug. An optional `repo_path` is the explicit path mapping asked
-//! for by THE-515; the canonical binding to THE-516's `RepositoryId` (and the
-//! admitted-config revision from THE-505) is still to come. See THE-515.
+//! `Config::workspace` directly. Today the key is still the legacy basename
+//! slug (root-based selection refuses non-UTF-8 names). An optional `repo_path`
+//! is the explicit path mapping asked for by THE-515; the canonical binding to
+//! THE-516's `RepositoryId` and the admitted-config revision from THE-505 are
+//! still to come. See THE-515.
 //!
 //! What this module refuses now, independent of repository identity:
 //!
@@ -56,6 +57,9 @@ pub enum OverlayRefusal {
         key: String,
         repositories: Vec<String>,
     },
+    /// The registry path contains the replacement character, so it may be a
+    /// lossy rendering of a non-UTF-8 path and cannot safely select authority.
+    LossyRepositoryPath { key: String, repo_path: String },
     /// A key-matched block is explicitly bound to another checkout.
     BoundToOtherCheckout { key: String, repo_path: String },
     /// Several blocks explicitly claim the same checkout path.
@@ -89,6 +93,12 @@ impl fmt::Display for OverlayRefusal {
                  `{key}`, and the block cannot tell them apart yet. Rename or delete the checkout \
                  the block is NOT for (it stops counting as soon as it is gone)",
                 repositories.join(" and ")
+            ),
+            Self::LossyRepositoryPath { key, repo_path } => write!(
+                f,
+                "trusted [project.{key}] overlay refused: registered repository path `{repo_path}` \
+                 contains the Unicode replacement character and may be a lossy rendering of a \
+                 non-UTF-8 path"
             ),
             Self::BoundToOtherCheckout { key, repo_path } => write!(
                 f,
@@ -161,9 +171,12 @@ pub fn legacy_key_for_name(name: &str) -> Option<String> {
 /// Legacy overlay key for a known repository ROOT, derived purely from the
 /// path (no Git, no filesystem, safe on the UI loop). Linked-worktree paths
 /// must not be passed here: their basename is the worktree directory, not the
-/// repository.
+/// repository. Non-UTF-8 basenames have no legacy key; a lossy conversion
+/// could alias a trusted block belonging to another repository.
 pub fn legacy_key_for_root(root: &Path) -> Option<String> {
-    legacy_key_for_name(&crate::repo::repo_name_from_path(root))
+    let basename = root.file_name()?.to_str()?;
+    let name = basename.strip_suffix(".git").unwrap_or(basename);
+    legacy_key_for_name(name)
 }
 
 /// Whether a table key is a normalization fixed point.
@@ -297,6 +310,7 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
         OverlayRefusal::AliasCollision { key, .. }
         | OverlayRefusal::NonCanonicalKey { canonical: key, .. }
         | OverlayRefusal::AmbiguousRepositories { key, .. }
+        | OverlayRefusal::LossyRepositoryPath { key, .. }
         | OverlayRefusal::BoundToOtherCheckout { key, .. } => {
             candidates_carry_credentials(table, key)
         }
@@ -620,6 +634,48 @@ mod tests {
         assert!(resolve(&t, Some("café")).overlay().is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_repository_basename_never_selects_a_lossy_legacy_key() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = Path::new(&OsString::from_vec(b"/repos/foo\xff".to_vec())).to_path_buf();
+        let t = table(&["foo"]);
+
+        assert_eq!(legacy_key_for_root(&root), None);
+        assert!(matches!(
+            resolve_for_root(&t, &root, lexical_same_path),
+            WorkspaceOverlay::Unconfigured
+        ));
+    }
+
+    #[test]
+    fn tab_slug_refuses_a_registry_path_that_may_be_lossy() {
+        use crate::store::WorkspaceStore;
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.slug_for_repo("/repos/foo\u{fffd}", "foo").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.workspace
+            .entry("foo".into())
+            .or_default()
+            .accounts
+            .insert("codex".into(), "work".into());
+        cfg.workspace.get_mut("foo").unwrap().repo_path = Some("/repos/foo�".into());
+
+        let refusal = cfg
+            .workspace_overlay_for_tab_slug(&db, "foo")
+            .refusal()
+            .cloned()
+            .expect("lossy registry path must be refused");
+        assert!(matches!(
+            refusal,
+            OverlayRefusal::LossyRepositoryPath { ref key, .. } if key == "foo"
+        ));
+        assert!(refusal_carries_credentials(&cfg.workspace, &refusal));
+    }
+
     #[test]
     fn repo_path_binding_selects_each_same_basename_checkout_its_own_block() {
         let mut t = table(&["foo", "foo-oss"]);
@@ -748,6 +804,10 @@ mod tests {
                 key: "foo".into(),
                 repositories: vec![],
             },
+            OverlayRefusal::LossyRepositoryPath {
+                key: "foo".into(),
+                repo_path: "/a/foo�".into(),
+            },
             OverlayRefusal::BoundToOtherCheckout {
                 key: "foo".into(),
                 repo_path: "/a/foo".into(),
@@ -772,6 +832,10 @@ mod tests {
             OverlayRefusal::AmbiguousRepositories {
                 key: "foo".into(),
                 repositories: vec![],
+            },
+            OverlayRefusal::LossyRepositoryPath {
+                key: "foo".into(),
+                repo_path: "/a/foo�".into(),
             },
             OverlayRefusal::BoundToOtherCheckout {
                 key: "foo".into(),
