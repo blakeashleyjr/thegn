@@ -566,9 +566,13 @@ fn clone_remote_name_with(mut command: Command) -> Result<String> {
 }
 
 fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
-    dest.join(".git").is_dir()
-        && std::fs::symlink_metadata(dest.join(".git/HEAD"))
-            .is_ok_and(|metadata| metadata.file_type().is_file())
+    let git_dir = dest.join(".git");
+    let config = git_dir.join("config");
+    let head = git_dir.join("HEAD");
+    std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && std::fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && std::fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.file_type().is_file())
+        && std::fs::symlink_metadata(&head).is_ok_and(|metadata| metadata.file_type().is_file())
         && configured_origin(dest, "origin")
             .ok()
             .flatten()
@@ -576,11 +580,16 @@ fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
 }
 
 fn has_expected_origin_without_head(dest: &std::path::Path, expected: &str) -> bool {
-    configured_origin(dest, "origin")
-        .ok()
-        .flatten()
-        .is_some_and(|origin| origin == expected)
-        && !std::fs::symlink_metadata(dest.join(".git/HEAD"))
+    let git_dir = dest.join(".git");
+    let config = git_dir.join("config");
+    std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && std::fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && std::fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.file_type().is_file())
+        && configured_origin(dest, "origin")
+            .ok()
+            .flatten()
+            .is_some_and(|origin| origin == expected)
+        && !std::fs::symlink_metadata(git_dir.join("HEAD"))
             .is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
@@ -1701,6 +1710,11 @@ pub(crate) fn resolve_workspace_input(
         anyhow::ensure!(
             dest.exists(),
             "clone of {input} not materialized at {} (the clone runs off-loop first)",
+            dest.display()
+        );
+        anyhow::ensure!(
+            existing_origin_matches(&dest, &parsed.canonical_origin),
+            "clone of {input} is incomplete or its canonical origin does not match at {}",
             dest.display()
         );
         std::fs::canonicalize(&dest).unwrap_or(dest)
@@ -2953,6 +2967,41 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             SubmitPlan::Local(ref path) if path == url
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_url_destination_symlink_is_not_reused() {
+        use std::os::unix::fs::symlink;
+
+        let mut cfg = thegn_core::config::Config::default();
+        let root = tmp("symlinked-url-dest");
+        let outside = tmp("symlinked-url-repo");
+        std::fs::remove_dir_all(&root).unwrap_or(());
+        std::fs::remove_dir_all(&outside).unwrap_or(());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join(".git")).unwrap();
+        std::fs::write(
+            outside.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/repo.git\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        cfg.workspaces_dir = root.to_string_lossy().into_owned();
+
+        let url = "https://github.com/acme/repo.git";
+        let dest = workspace_clone_dest(url, &cfg).unwrap();
+        symlink(&outside, &dest).unwrap();
+
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Invalid(_)
+        ));
+        assert!(resolve_workspace_input(url, &cfg).is_err());
+        assert!(outside.join(".git/HEAD").is_file());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[expect(

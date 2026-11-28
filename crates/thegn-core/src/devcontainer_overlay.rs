@@ -1475,7 +1475,7 @@ fn check_compose_containment(
             return Err(format!("Compose reference `{reference}` escapes the repository"));
         }
     };
-    let mut current = canonical_root;
+    let mut current = canonical_root.clone();
     for component in relative.components() {
         if let std::path::Component::Normal(part) = component {
             current.push(part);
