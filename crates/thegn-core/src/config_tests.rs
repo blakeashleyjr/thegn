@@ -2251,10 +2251,13 @@ fn path_is_under_xdg_config() {
 
 #[test]
 fn repo_sandbox_expands_mount_tildes() {
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    // The built-in default carries no mounts (THE-419); a configured tilde
+    // mount is still expanded with its mode preserved.
+    cfg.sandbox.mounts = vec!["~/.gitconfig:ro".into()];
     let dir = tmpdir("mounts");
     let sb = cfg.repo_sandbox(&dir);
-    // default mount "~/.gitconfig:ro" → tilde expanded, :ro preserved.
+    // configured mount "~/.gitconfig:ro" → tilde expanded, :ro preserved.
     assert!(
         sb.mounts
             .iter()
@@ -4654,7 +4657,10 @@ fn sandbox_default_is_fail_closed_and_offline() {
     );
     assert_eq!(defaults.sandbox.on_floor_miss, OnFloorMiss::Fail);
     assert_eq!(defaults.sandbox.network, Network::None);
-    assert_eq!(defaults.sandbox.profile, crate::config::SandboxProfile::Sealed);
+    assert_eq!(
+        defaults.sandbox.profile,
+        crate::config::SandboxProfile::Sealed
+    );
     assert_eq!(defaults.sandbox.on_missing, crate::config::OnMissing::Fail);
     assert_eq!(
         defaults.sandbox.env_passthrough,

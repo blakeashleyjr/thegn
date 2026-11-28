@@ -993,6 +993,9 @@ mod tests {
         let mut cfg = SandboxConfig {
             enabled: true,
             backend_chain: chain,
+            // The chain walk degrading to the host is the `warn` policy; the
+            // built-in default (`fail`, THE-419) would halt the process instead.
+            on_missing: crate::config::OnMissing::Warn,
             ..SandboxConfig::default()
         };
 

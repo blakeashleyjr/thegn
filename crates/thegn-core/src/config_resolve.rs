@@ -3261,7 +3261,9 @@ mod tests {
         let env = crate::config::MapEnv(
             [
                 ("THEGN_PROFILE".to_string(), "work".to_string()),
-                ("THEGN_SANDBOX_NETWORK".to_string(), "none".to_string()),
+                // `none` is the built-in default, so the env pin must differ to be
+                // attributed to the runtime layer.
+                ("THEGN_SANDBOX_NETWORK".to_string(), "nat".to_string()),
             ]
             .into_iter()
             .collect(),
@@ -3286,7 +3288,7 @@ mod tests {
         assert_eq!(backend.trace[2].1, serde_json::json!("podman"));
         let network = layers.origin("sandbox.network");
         assert_eq!(network.origin, TrustLevel::Runtime);
-        assert_eq!(network.value, serde_json::json!("none"));
+        assert_eq!(network.value, serde_json::json!("nat"));
         assert_eq!(
             layers.origin("sandbox.default_env").trace[1].1,
             serde_json::json!("local")

@@ -59,7 +59,12 @@ fn source<'a>(fields: &'a [Field], key: &str) -> &'a Source {
 #[test]
 fn repo_network_is_reported_as_repo_source() {
     let _state = crate::testenv::IsolatedState::new();
-    let fixture = fixture("", Some("[sandbox]\nnetwork = \"none\"\n"));
+    // `none` is the built-in default, so the global layer opens networking and
+    // the repo tightens it back: only then is the repo layer the winning source.
+    let fixture = fixture(
+        "[sandbox]\nnetwork = \"nat\"\n",
+        Some("[sandbox]\nnetwork = \"none\"\n"),
+    );
     let source_env = MapEnv::default();
     let cfg = loaded(&fixture, &source_env);
     let db = crate::db::Db::open_memory().unwrap();

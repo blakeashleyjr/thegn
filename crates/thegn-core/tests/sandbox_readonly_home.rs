@@ -152,6 +152,9 @@ fn resolve_bwrap(profile: SandboxProfile) -> Option<SandboxSpec> {
         file_access: FileAccess::WorktreePlusCaches,
         auto_caches: true,
         profile,
+        // This asserts the $HOME bind mode; the built-in `fail` policy would halt
+        // on a host without bwrap instead of letting the test skip.
+        on_missing: thegn_core::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = GitLoc::from_db("/home/tester/wt", None);

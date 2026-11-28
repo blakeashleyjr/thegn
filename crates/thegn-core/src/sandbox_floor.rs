@@ -1509,6 +1509,7 @@ mod tests {
         let sb = SandboxConfig {
             network: Network::Nat,
             network_block: vec!["*".into()],
+            profile: SandboxProfile::Hardened,
             ..SandboxConfig::default()
         };
         assert_eq!(
@@ -1527,6 +1528,7 @@ mod tests {
                 network: Network::Nat,
                 network_allow,
                 network_block,
+                profile: SandboxProfile::Hardened,
                 ..SandboxConfig::default()
             };
             assert_eq!(
@@ -1552,8 +1554,25 @@ mod tests {
     }
 
     #[test]
-    fn provider_default_config_is_not_refused() {
-        assert_eq!(provider_refusal(true, &SandboxConfig::default(), "e"), None);
+    fn provider_standard_compatibility_config_is_not_refused() {
+        // The built-in default is `sealed` (THE-419) and is refused on a provider
+        // placement; the `standard` compatibility profile with NAT is not.
+        let standard = SandboxConfig {
+            profile: SandboxProfile::Hardened,
+            network: Network::Nat,
+            ..SandboxConfig::default()
+        };
+        assert_eq!(provider_refusal(true, &standard, "e"), None);
+    }
+
+    #[test]
+    fn provider_builtin_default_is_refused_as_sealed() {
+        let refusal = provider_refusal(true, &SandboxConfig::default(), "e")
+            .expect("the sealed built-in default cannot be enforced on a provider");
+        assert_eq!(
+            refusal.request,
+            ExplicitIsolation::SealedProfile(SandboxProfile::Sealed)
+        );
     }
 
     #[test]
@@ -1676,6 +1695,7 @@ mod tests {
     fn sealed_hint_provider_refusal_other_requests_unchanged() {
         let network_none = SandboxConfig {
             network: Network::None,
+            profile: SandboxProfile::Hardened,
             ..SandboxConfig::default()
         };
         let network_message = provider_refusal(true, &network_none, "e")
@@ -1693,6 +1713,7 @@ mod tests {
         let floor = SandboxConfig {
             isolation_floor: Some(IsolationFloor::SharedKernel),
             on_floor_miss: OnFloorMiss::Fail,
+            profile: SandboxProfile::Hardened,
             ..SandboxConfig::default()
         };
         let floor_message = provider_refusal(true, &floor, "e")

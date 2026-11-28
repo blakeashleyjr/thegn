@@ -148,7 +148,7 @@ fn sandbox_pin_explanations_cover_profile_capability_and_network_facts() {
 #[test]
 fn sandbox_pin_absent_is_equivalent_across_precedence_inputs() {
     let cases = [
-        ("", "", "", "", SandboxProfile::Hardened),
+        ("", "", "", "", SandboxProfile::Sealed),
         (
             "[sandbox]\nprofile='sealed'",
             "",

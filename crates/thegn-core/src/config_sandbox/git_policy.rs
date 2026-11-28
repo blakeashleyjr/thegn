@@ -1205,8 +1205,15 @@ mod tests {
                 .collect()
         };
         // Default `[sandbox.git] credential = "none"`: no GitHub token, even
-        // though the default env_passthrough lists both names.
-        let default = SandboxConfig::default();
+        // though env_passthrough lists both names.
+        // The built-in allowlist lists terminal labels only (THE-419), so the
+        // credential names are listed explicitly to exercise the git gate.
+        let listed = |mut sb: SandboxConfig| {
+            sb.env_passthrough
+                .extend(["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"].map(String::from));
+            sb
+        };
+        let default = listed(SandboxConfig::default());
         assert!(default.env_passthrough.iter().any(|k| k == "GH_TOKEN"));
         let got = keys(&default);
         assert!(
@@ -1215,7 +1222,7 @@ mod tests {
         );
         assert!(got.iter().any(|k| k == "ANTHROPIC_API_KEY"), "{got:?}");
         // `full` + `repo-token` re-enables them.
-        let mut granted = SandboxConfig::default();
+        let mut granted = listed(SandboxConfig::default());
         granted.git.mode = SandboxGitMode::Full;
         granted.git.credential = GitCredential::RepoToken;
         let got = keys(&granted);

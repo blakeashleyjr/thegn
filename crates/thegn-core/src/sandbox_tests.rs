@@ -3076,6 +3076,9 @@ fn cfg_mounts_covered_by_parent_are_skipped() {
         // Use a file inside $HOME — it may or may not exist, the coverage check
         // must fire regardless (covered by the parent home bind).
         mounts: vec![format!("{}/.gitconfig:ro", home)],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
@@ -3109,6 +3112,9 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         backend: crate::config::SandboxBackend::Bwrap,
         backend_chain: vec!["bwrap".into()],
         mounts: vec![existing.clone()],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let Some(resolved) = resolve(&cfg, &loc, "test") else {
@@ -3148,6 +3154,9 @@ fn host_toolchain_mounts_injected_for_oci_not_bwrap() {
         // are present; avoids depending on whether $HOME/.gitconfig exists in the
         // test environment.
         mounts: vec![],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
@@ -5714,6 +5723,9 @@ fn universal_block_lowers_to_network_none() {
         network_block: vec!["*".into()],
         isolation_floor: Some(crate::config::IsolationFloor::Off),
         on_floor_miss: crate::config::OnFloorMiss::Degrade,
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
