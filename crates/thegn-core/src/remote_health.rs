@@ -35,6 +35,8 @@ echo "cg_mem_current $(cat /sys/fs/cgroup/memory.current 2>/dev/null)"
 echo "cg_oom_kill $(sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2>/dev/null)"
 echo "psi_mem $(sed -n 's/^some avg10=\([0-9.]*\).*/\1/p' /proc/pressure/memory 2>/dev/null)"
 echo "df $(df -Pk / 2>/dev/null | tail -n 1)"
+df -Pk 2>/dev/null | awk 'NR>1 && $1 ~ /^(\/|overlay)/ {print "mount " $0}' | head -n 8
+echo "net $(sed 's/:/ /' /proc/net/dev 2>/dev/null | awk 'NR>2 && $1!="lo" {r+=$2; t+=$10} END {print r+0, t+0}')"
 dmesg 2>/dev/null | grep -E 'Killed process [0-9]+ ' | tail -n 5 | sed 's/^/oom /'
 "#;
 
@@ -46,6 +48,29 @@ pub struct OomKill {
     /// `anon-rss` at kill time, KiB, when the line carried it.
     pub rss_kib: Option<u64>,
 }
+
+/// One mounted filesystem from `df -Pk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskMount {
+    pub mount: String,
+    pub total_kib: u64,
+    pub used_kib: u64,
+    pub avail_kib: u64,
+}
+
+impl DiskMount {
+    /// Used share of the filesystem, whole percent.
+    pub fn percent(&self) -> u64 {
+        if self.total_kib == 0 {
+            0
+        } else {
+            self.used_kib.saturating_mul(100) / self.total_kib
+        }
+    }
+}
+
+/// Most mounts kept from one probe.
+pub const MAX_MOUNTS: usize = 8;
 
 /// One probe sample. `None` = the sandbox could not report that fact.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -70,6 +95,14 @@ pub struct HealthSample {
     /// Kernel OOM kills in the current boot (newest last, at most
     /// [`MAX_OOM_LINES`]).
     pub oom_kills: Vec<OomKill>,
+    /// Real (device or overlay) filesystems, at most [`MAX_MOUNTS`].
+    #[serde(default)]
+    pub mounts: Vec<DiskMount>,
+    /// Cumulative bytes received / sent on non-loopback interfaces.
+    #[serde(default)]
+    pub net_rx_bytes: Option<u64>,
+    #[serde(default)]
+    pub net_tx_bytes: Option<u64>,
 }
 
 impl HealthSample {
@@ -150,6 +183,31 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                     s.disk_total_kib = parse_kib(cols[1]);
                     s.disk_used_kib = parse_kib(cols[2]);
                     s.disk_avail_kib = parse_kib(cols[3]);
+                }
+            }
+            "mount" => {
+                let cols: Vec<&str> = rest.split_whitespace().collect();
+                if cols.len() >= 6 && s.mounts.len() < MAX_MOUNTS {
+                    if let (Some(total), Some(used), Some(avail)) =
+                        (parse_kib(cols[1]), parse_kib(cols[2]), parse_kib(cols[3]))
+                    {
+                        s.mounts.push(DiskMount {
+                            mount: cols[5..].join(" "),
+                            total_kib: total,
+                            used_kib: used,
+                            avail_kib: avail,
+                        });
+                    }
+                }
+            }
+            "net" => {
+                let v: Vec<u64> = rest
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                if v.len() == 2 {
+                    s.net_rx_bytes = Some(v[0]);
+                    s.net_tx_bytes = Some(v[1]);
                 }
             }
             "oom" => {
@@ -459,6 +517,8 @@ pub struct HealthReading {
     pub lifetime_left_secs: Option<u64>,
     /// Why the last probe failed (shown verbatim; the level is `Unknown`).
     pub error: Option<String>,
+    /// Network `(rx, tx)` bytes per second between the last two samples.
+    pub net_rate: Option<(u64, u64)>,
 }
 
 impl HealthReading {
@@ -551,6 +611,7 @@ impl HealthCache {
     ) {
         let mut map = self.lock();
         let entry = map.entry(key.to_string()).or_default();
+        entry.net_rate = net_rate(entry.sample.as_ref(), entry.taken_ms, &sample, taken_ms);
         entry.history.push(sample.clone());
         if entry.history.len() > HISTORY_LEN {
             let drop = entry.history.len() - HISTORY_LEN;
@@ -597,6 +658,24 @@ impl HealthSource for HealthCache {
 pub fn global() -> &'static HealthCache {
     static CACHE: std::sync::OnceLock<HealthCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(HealthCache::default)
+}
+
+/// Bytes per second `(rx, tx)` between two samples; `None` when a counter is
+/// missing, went backwards (reboot) or the samples are under a second apart.
+pub fn net_rate(
+    prev: Option<&HealthSample>,
+    prev_ms: i64,
+    cur: &HealthSample,
+    cur_ms: i64,
+) -> Option<(u64, u64)> {
+    let p = prev?;
+    let secs = u64::try_from(cur_ms.checked_sub(prev_ms)? / 1000).ok()?;
+    if secs == 0 {
+        return None;
+    }
+    let rx = cur.net_rx_bytes?.checked_sub(p.net_rx_bytes?)?;
+    let tx = cur.net_tx_bytes?.checked_sub(p.net_tx_bytes?)?;
+    Some((rx / secs, tx / secs))
 }
 
 /// A `df -k` size column; `None` for a non-numeric cell.
@@ -677,6 +756,45 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         let s = parse_probe(&text).unwrap();
         assert_eq!(s.oom_kills.len(), MAX_OOM_LINES);
         assert_eq!(s.oom_kills.last().unwrap().process, "p7");
+    }
+
+    #[test]
+    fn parses_mounts_and_network_counters() {
+        let s = parse_probe(
+            "thegn-health v1\nmount overlay 1000 400 600 40% /\nmount /dev/vdb 2000 1900 100 95% /mnt/my data\nnet 5000 700\n",
+        )
+        .unwrap();
+        assert_eq!(s.mounts.len(), 2);
+        assert_eq!(s.mounts[1].mount, "/mnt/my data");
+        assert_eq!(s.mounts[1].percent(), 95);
+        assert_eq!((s.net_rx_bytes, s.net_tx_bytes), (Some(5000), Some(700)));
+        let bad = parse_probe("thegn-health v1\nmount overlay x\nnet 1\n").unwrap();
+        assert!(bad.mounts.is_empty() && bad.net_rx_bytes.is_none());
+        assert!(PROBE_SCRIPT.contains("/proc/net/dev"));
+    }
+
+    #[test]
+    fn net_rate_needs_forward_counters_and_elapsed_time() {
+        let at = |rx, tx| HealthSample {
+            net_rx_bytes: Some(rx),
+            net_tx_bytes: Some(tx),
+            ..Default::default()
+        };
+        assert_eq!(
+            net_rate(Some(&at(0, 0)), 0, &at(1000, 500), 10_000),
+            Some((100, 50))
+        );
+        assert_eq!(
+            net_rate(Some(&at(5000, 0)), 0, &at(1000, 500), 10_000),
+            None,
+            "reset"
+        );
+        assert_eq!(
+            net_rate(Some(&at(0, 0)), 0, &at(1, 1), 500),
+            None,
+            "under a second"
+        );
+        assert_eq!(net_rate(None, 0, &at(1, 1), 5000), None);
     }
 
     #[test]

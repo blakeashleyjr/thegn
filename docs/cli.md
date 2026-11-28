@@ -329,6 +329,14 @@ one sprite's status, `created_at` and URL auth without waking it. `--policy`
 also reads the memory policy, which may wake a cold sprite; errors never print
 the request URL.
 
+## Listing remote health (`fleet remotes`)
+
+`thegn fleet remotes [--sort n|s|l|m|d|t|c|v] [--filter <text>] [--width <cols>]`
+prints a table of every remote sandbox with state, load, memory, disk, lifetime
+and spend, plus a summary strip. It reads stored health samples without probing
+and keeps a sleeping sandbox's last sample greyed. Sorting defaults to worst
+severity first; columns drop from the right to fit the requested width.
+
 ## Warming the devShell cache (`sandbox warm-devshell`)
 
 `thegn sandbox warm-devshell [--json]` runs `nix print-dev-env --json` in the

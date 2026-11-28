@@ -76,6 +76,9 @@ pub enum Action {
     /// from the Sprites API without exec (`--policy` may wake a cold sprite;
     /// `--probe` runs one health exec inside it).
     Inspect(super::fleet_inspect::InspectArgs),
+    /// One table of every remote sandbox: state, load, memory, disk, lifetime
+    /// and spend, from the last stored health samples (never probes).
+    Remotes(super::fleet_remotes::RemotesArgs),
 }
 
 #[derive(serde::Serialize)]
@@ -695,10 +698,13 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     if let Action::Inspect(args) = &action {
         return super::fleet_inspect::run(cfg, args.clone());
     }
+    if let Action::Remotes(args) = &action {
+        return super::fleet_remotes::run(cfg, args.clone());
+    }
     let (only_env, json, list) = match action {
         Action::List { env, json } => (env, json, true),
         Action::Cost { json } => (None, json, false),
-        Action::Inspect(_) => unreachable!(),
+        Action::Inspect(_) | Action::Remotes(_) => unreachable!(),
     };
     if let Some(name) = &only_env {
         anyhow::ensure!(
