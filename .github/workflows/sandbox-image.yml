@@ -42,16 +42,6 @@ jobs:
       tag_object: ${{ steps.source.outputs.tag_object }}
       workflow_sha: ${{ steps.source.outputs.workflow_sha }}
     steps:
-      - name: Require main for manual dispatch
-        env:
-          EVENT: ${{ github.event_name }}
-          DISPATCH_REF: ${{ github.ref }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT" == workflow_dispatch && "$DISPATCH_REF" != refs/heads/main ]]; then
-            echo "::error::sandbox image dispatch must run from main"
-            exit 1
-          fi
       - name: Validate image tag
         id: tag
         env:
@@ -70,6 +60,16 @@ jobs:
             exit 1
           }
           echo "tag=$t" >> "$GITHUB_OUTPUT"
+      - name: Require main for manual dispatch
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == workflow_dispatch && "$DISPATCH_REF" != refs/heads/main ]]; then
+            echo "::error::sandbox image dispatch must run from main"
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/heads/main
@@ -80,6 +80,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           DISPATCH_SHA: ${{ github.sha }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [[ "$EVENT" == push ]]; then
@@ -105,6 +106,10 @@ jobs:
             tag_object=""
           else
             echo "::error::unsupported sandbox image event"
+            exit 1
+          fi
+          if [[ "$sha" != "$EVENT_SHA" ]]; then
+            echo "::error::source ref moved after the publication event"
             exit 1
           fi
           git merge-base --is-ancestor "$sha" origin/main || {
@@ -192,13 +197,30 @@ jobs:
           set -euo pipefail
           printf '%s' "$REGISTRY_TOKEN" | podman login ghcr.io -u "$ACTOR" \
             --authfile "$HOME/.docker/config.json" --password-stdin
+          raw="$(mktemp)"; err="$(mktemp)"
+          if skopeo inspect --raw --authfile "$HOME/.docker/config.json" \
+            "docker://$IMAGE:$TAG" >"$raw" 2>"$err"; then
+            prior="sha256:$(sha256sum "$raw" | cut -d ' ' -f1)"
+          elif grep -qiE 'manifest unknown|name unknown' "$err"; then
+            prior=absent
+          else
+            cat "$err" >&2
+            rm -f "$raw" "$err"
+            exit 1
+          fi
+          rm -f "$raw" "$err"
+          [[ "$prior" == absent || "$prior" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::registry returned an invalid destination tag digest"
+            exit 1
+          }
+          echo "prior_digest=$prior" >> "$GITHUB_OUTPUT"
           for oci_arch in amd64 arm64; do
             archive="images/$oci_arch/image.tar"
             [[ -f "$archive" && ! -L "$archive" ]] || {
               echo "::error::downloaded OCI archive is missing or unsafe"
               exit 1
             }
-            ref="$IMAGE:$TAG-$oci_arch-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            ref="$IMAGE:arch-$oci_arch-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             digest_file="arch-$oci_arch.digest"
             skopeo copy --dest-authfile "$HOME/.docker/config.json" \
               --digestfile "$digest_file" "docker-archive:$archive" "docker://$ref"
@@ -213,7 +235,7 @@ jobs:
         id: push
         env:
           TAG: ${{ needs.admit.outputs.tag }}
-          PRIOR_DIGEST: ${{ steps.prior.outputs.digest }}
+          PRIOR_DIGEST: ${{ steps.arch.outputs.prior_digest }}
           AMD64_DIGEST: ${{ steps.arch.outputs.amd64_digest }}
           ARM64_DIGEST: ${{ steps.arch.outputs.arm64_digest }}
         run: |
@@ -226,7 +248,7 @@ jobs:
               exit 1
             }
           done
-          manifest_ref="$TAG-manifest-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          manifest_ref="manifest-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           podman manifest create --authfile "$HOME/.docker/config.json" "$IMAGE:$manifest_ref" \
             "docker://$IMAGE@$amd64_digest" \
             "docker://$IMAGE@$arm64_digest"
@@ -264,12 +286,12 @@ jobs:
             echo "::error::registry returned an invalid manifest digest"
             exit 1
           }
-          if [[ "$now" != absent && "$now" != "$list_digest" ]]; then
-            echo "::error::destination $IMAGE:$TAG already names another generation" \
-              "($now); this generation is retained at $IMAGE:$manifest_ref"
+          if [[ "$now" != "$PRIOR_DIGEST" ]]; then
+            echo "::error::destination $IMAGE:$TAG moved during this run" \
+              "(expected $PRIOR_DIGEST, found $now); this generation is retained at $IMAGE:$manifest_ref"
             exit 1
           fi
-          if [[ "$now" == absent ]]; then
+          if [[ "$now" != "$list_digest" ]]; then
             podman manifest push --all --authfile "$HOME/.docker/config.json" \
               "$IMAGE:$manifest_ref" "docker://$IMAGE:$TAG"
           fi
@@ -286,7 +308,8 @@ jobs:
         run: |
           set -euo pipefail
           # Re-read the registry object by its immutable digest and verify its bytes.
-          skopeo inspect --raw "docker://$IMAGE@$LIST_DIGEST" > manifest.json
+          skopeo inspect --raw --authfile "$HOME/.docker/config.json" \
+            "docker://$IMAGE@$LIST_DIGEST" > manifest.json
           actual_digest="sha256:$(sha256sum manifest.json | cut -d ' ' -f1)"
           [[ "$actual_digest" == "$LIST_DIGEST" ]] || {
             echo "::error::pushed manifest bytes do not match the reported digest"
@@ -339,12 +362,27 @@ jobs:
           } != set(expected):
               print("::error::pushed manifest platforms do not match amd64 and arm64", file=sys.stderr)
               sys.exit(1)
+          if any(item.get("platform", {}).get("os") != "linux" for item in descriptors):
+              print("::error::pushed manifest contains a non-linux platform", file=sys.stderr)
+              sys.exit(1)
           if any(
               expected.get(item.get("platform", {}).get("architecture")) != item.get("digest")
               for item in descriptors
           ):
               print("::error::pushed manifest children do not match the frozen architecture digests", file=sys.stderr)
               sys.exit(1)'
+          for platform in amd64 arm64; do
+            case "$platform" in
+              amd64) child_digest="$AMD64_DIGEST" ;;
+              arm64) child_digest="$ARM64_DIGEST" ;;
+            esac
+            actual_platform="$(skopeo inspect --authfile "$HOME/.docker/config.json" \
+              "docker://$IMAGE@$child_digest" | python3 -c 'import json,sys; image=json.load(sys.stdin); print(image.get("Os", "") + " / " + image.get("Architecture", ""))')"
+            [[ "$actual_platform" == "linux / $platform" ]] || {
+              echo "::error::child digest $child_digest resolved to $actual_platform, expected linux / $platform"
+              exit 1
+            }
+          done
       - name: Attest manifest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

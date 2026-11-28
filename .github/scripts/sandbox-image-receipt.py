@@ -20,6 +20,8 @@ WORKFLOW = ".github/workflows/sandbox-image.yml"
 
 def validate_tag(value: str) -> str:
     """Apply the workflow's byte-bounded canonical tag grammar."""
+    if not isinstance(value, str):
+        raise ValueError("tag must be a string")
     try:
         encoded = value.encode("ascii")
     except UnicodeEncodeError as exc:
@@ -92,9 +94,18 @@ def validate_manifest(receipt: dict, path: Path) -> None:
     found: dict[str, str] = {}
     for item in descriptors:
         platform = item.get("platform", {}) if isinstance(item, dict) else {}
+        if not isinstance(platform, dict) or platform.get("os") != "linux":
+            raise ValueError("manifest descriptors must identify linux platforms")
         arch = platform.get("architecture")
         digest = item.get("digest") if isinstance(item, dict) else None
-        if arch not in expected or arch in found or digest != expected[arch]:
+        if (
+            not isinstance(arch, str)
+            or arch not in expected
+            or arch in found
+            or not isinstance(digest, str)
+            or not DIGEST.fullmatch(digest)
+            or digest != expected[arch]
+        ):
             raise ValueError("manifest descriptors do not match receipt subjects")
         found[arch] = digest
     if set(found) != set(expected):
@@ -168,9 +179,14 @@ def check_workflow(path: Path) -> None:
         "GITHUB_RUN_ATTEMPT",
         "ref: refs/heads/main",
         "ref: ${{ needs.admit.outputs.sha }}",
-        'manifest_ref="$TAG-manifest-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"',
+        'manifest_ref="manifest-g$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"',
+        'if [[ "$sha" != "$EVENT_SHA" ]]',
+        'echo "prior_digest=$prior" >> "$GITHUB_OUTPUT"',
+        'if [[ "$now" != "$PRIOR_DIGEST" ]]',
         "docker://$IMAGE@$amd64_digest",
         "docker://$IMAGE@$arm64_digest",
+        '"$IMAGE@$child_digest"',
+        'get("os") != "linux"',
         "recheck admitted publication tag identity",
         "sandbox-image-receipt.json",
         "verify pushed manifest by digest",
@@ -221,8 +237,14 @@ def self_test() -> None:
     manifest = {
         "schemaVersion": 2,
         "manifests": [
-            {"digest": valid["subjects"]["amd64"], "platform": {"architecture": "amd64"}},
-            {"digest": valid["subjects"]["arm64"], "platform": {"architecture": "arm64"}},
+            {
+                "digest": valid["subjects"]["amd64"],
+                "platform": {"os": "linux", "architecture": "amd64"},
+            },
+            {
+                "digest": valid["subjects"]["arm64"],
+                "platform": {"os": "linux", "architecture": "arm64"},
+            },
         ],
     }
     raw = json.dumps(manifest, separators=(",", ":")).encode()
@@ -239,6 +261,27 @@ def self_test() -> None:
             pass
         else:
             raise AssertionError("accepted manifest bytes with a mismatched digest")
+        malformed = {
+            "schemaVersion": 2,
+            "manifests": [
+                {
+                    "digest": valid["subjects"]["amd64"],
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+                {
+                    "digest": valid["subjects"]["arm64"],
+                    "platform": {"os": "windows", "architecture": "arm64"},
+                },
+            ],
+        }
+        path.write_text(json.dumps(malformed), encoding="utf-8")
+        valid["subjects"]["manifest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        try:
+            validate_manifest(valid, path)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a non-linux manifest descriptor")
 
 
 def main() -> int:
