@@ -753,6 +753,10 @@ pub enum DotfilesError {
     SignatureNotRegular {
         path: std::path::PathBuf,
     },
+    SignatureWrite {
+        path: std::path::PathBuf,
+        error: std::io::Error,
+    },
     Sweep(std::io::Error),
     ReadSource(std::io::Error),
     Stage(String),
@@ -777,6 +781,11 @@ impl std::fmt::Display for DotfilesError {
             Self::SignatureNotRegular { path } => write!(
                 f,
                 "bundle: dotfiles signature {} is not a regular file",
+                path.display()
+            ),
+            Self::SignatureWrite { path, error } => write!(
+                f,
+                "bundle: cannot write dotfiles signature {}: {error}",
                 path.display()
             ),
             Self::Sweep(error) => {
@@ -958,10 +967,18 @@ pub fn materialize_dotfiles(
         remove_dotfile_stages(&staged);
         return Err(DotfilesError::Publish(error));
     }
-    if let Err(error) = std::fs::write(&meta, sig) {
-        tracing::debug!(target: "thegn::bundle", %error, "could not write dotfiles signature");
-    }
+    write_dotfiles_signature(&meta, &sig)?;
     Ok(published)
+}
+
+fn write_dotfiles_signature(
+    path: &std::path::Path,
+    signature: &str,
+) -> Result<(), DotfilesError> {
+    std::fs::write(path, signature).map_err(|error| DotfilesError::SignatureWrite {
+        path: path.to_path_buf(),
+        error,
+    })
 }
 
 fn dotfile_generation() -> String {
@@ -1810,6 +1827,18 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         assert!(!home.join(".bashrc").exists());
+    }
+
+    #[test]
+    fn dotfiles_signature_write_failure_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let signature = root.path().join("signature");
+        std::fs::create_dir(&signature).unwrap();
+
+        assert!(matches!(
+            write_dotfiles_signature(&signature, "signature"),
+            Err(DotfilesError::SignatureWrite { .. })
+        ));
     }
 
     #[test]
@@ -2762,8 +2791,15 @@ mod tests {
                 "bundle: cannot create managed HOME",
             ),
             (
-                DotfilesError::SignatureNotRegular { path },
+                DotfilesError::SignatureNotRegular { path: path.clone() },
                 "bundle: dotfiles signature",
+            ),
+            (
+                DotfilesError::SignatureWrite {
+                    path: path.clone(),
+                    error: std::io::Error::other("denied"),
+                },
+                "bundle: cannot write dotfiles signature",
             ),
             (
                 DotfilesError::Sweep(std::io::Error::other("denied")),
