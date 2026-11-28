@@ -294,10 +294,11 @@ mod tests {
 
     #[test]
     fn generation_makes_same_second_same_head_ids_distinct() {
-        let first = m(42, "abcdef1234567890").with_generation("0123456789abcdef");
-        let second = m(42, "abcdef1234567890").with_generation("fedcba9876543210");
+        let first = m(42, "abcdef1234567890").with_generation("0123456789abcdef0123456789abcdef");
+        let second = m(42, "abcdef1234567890").with_generation("fedcba9876543210fedcba9876543210");
         assert_ne!(first.id, second.id);
         assert!(first.id.starts_with("00000000000000000042-abcdef12-"));
+        assert_eq!(first.id.len(), "00000000000000000042-abcdef12-".len() + 32);
     }
 
     #[test]

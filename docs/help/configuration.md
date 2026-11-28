@@ -177,7 +177,8 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
   an S3-compatible bucket. S3 uploads use server-side AES256 encryption and
   conditional creation by default; set `server_side_encryption = false` or
   `conditional_create = false` only for a compatible store that rejects that
-  request header.
+  request header. Each hibernation capture uses its own immutable id with a
+  128-bit random generation suffix, even when captures share a HEAD and second.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the

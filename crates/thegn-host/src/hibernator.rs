@@ -949,7 +949,7 @@ fn capture_to_store(
         let created_at = thegn_core::util::now();
         let head = report.head.as_deref();
         // Artifacts land under one random generation before its manifest publishes.
-        let mut generation = [0_u8; 8];
+        let mut generation = [0_u8; 16];
         getrandom::fill(&mut generation)
             .map_err(|error| anyhow::anyhow!("generate snapshot generation: {error}"))?;
         let generation = generation_hex(generation);
@@ -1046,9 +1046,9 @@ fn hex_sha256(data: &[u8]) -> String {
     s
 }
 
-fn generation_hex(bytes: [u8; 8]) -> String {
+fn generation_hex(bytes: [u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(16);
+    let mut out = String::with_capacity(32);
     for byte in bytes {
         out.push(char::from(HEX[usize::from(byte >> 4)]));
         out.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -1197,10 +1197,13 @@ mod tests {
     }
 
     #[test]
-    fn generation_hex_is_sixteen_lowercase_hex_digits() {
-        let generation = generation_hex([0x00, 0x01, 0x0a, 0x10, 0x7f, 0x80, 0xfe, 0xff]);
-        assert_eq!(generation, "00010a107f80feff");
-        assert_eq!(generation.len(), 16);
+    fn generation_hex_is_thirty_two_lowercase_hex_digits() {
+        let generation = generation_hex([
+            0x00, 0x01, 0x0a, 0x10, 0x7f, 0x80, 0xfe, 0xff, 0x11, 0x22, 0x33, 0x44,
+            0x55, 0x66, 0x77, 0x88,
+        ]);
+        assert_eq!(generation, "00010a107f80feff1122334455667788");
+        assert_eq!(generation.len(), 32);
         assert!(
             generation
                 .bytes()
@@ -1494,6 +1497,15 @@ mod tests {
     fn published_snapshot_readback_accepts_an_intact_generation() {
         let (store, key, manifest) = readback_fixture(Tamper::None);
         assert!(verify_published(&store, &key, &manifest).is_ok());
+    }
+
+    #[test]
+    fn snapshot_generation_encodes_128_random_bits() {
+        let first = generation_hex([0x01; 16]);
+        let second = generation_hex([0x02; 16]);
+
+        assert_eq!(first.len(), 32);
+        assert_ne!(first, second);
     }
 
     #[test]
