@@ -4718,8 +4718,8 @@ mod shell_path_probe_tests {
         std::fs::write(&sentinel, "untouched").unwrap();
         std::os::unix::fs::symlink(&sentinel, &planted).unwrap();
 
-        let (first_dir, first) = write_proxy_wrapper(&key, "exec safe-proxy").unwrap();
-        let (second_dir, second) = write_proxy_wrapper(&key, "exec other-proxy").unwrap();
+        let (first_dir, first) = write_proxy_wrapper(&key, "safe-proxy").unwrap();
+        let (second_dir, second) = write_proxy_wrapper(&key, "other-proxy").unwrap();
 
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");

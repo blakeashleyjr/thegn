@@ -466,6 +466,9 @@ mod tests {
         git(main.path(), &["add", "change"]);
         git(main.path(), &["commit", "-q", "-m", "change"]);
         git(main.path(), &["switch", "main"]);
+        // Diverge main first: cherry-picking onto the branch's own parent in the same
+        // second would recreate the identical commit and classify as Empty.
+        git(main.path(), &["commit", "--allow-empty", "-q", "-m", "main moves on"]);
         git(main.path(), &["cherry-pick", "tg/cherry"]);
 
         assert_eq!(
