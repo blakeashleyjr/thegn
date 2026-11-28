@@ -11,8 +11,8 @@ use std::time::Duration;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use termwiz::terminal::TerminalWaker;
-use tokio::sync::mpsc as tokio_mpsc;
 use thegn_core::theme_user::UserTheme;
+use tokio::sync::mpsc as tokio_mpsc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ThemeOverrides {
@@ -578,10 +578,8 @@ pub(crate) fn scan_dir_hashed(
     }
     let pinned = active.and_then(|name| {
         let slug = identity_slug(name);
-        (!slug.is_empty()
-            && slug.len() <= 80
-            && !thegn_core::theme_identity::is_builtin(name))
-        .then(|| format!("{slug}.toml"))
+        (!slug.is_empty() && slug.len() <= 80 && !thegn_core::theme_identity::is_builtin(name))
+            .then(|| format!("{slug}.toml"))
     });
     let paths = bounded_theme_paths(dir, pinned.as_deref(), &mut warnings);
     let mut exact = HashMap::<String, Vec<PathBuf>>::new();
@@ -1327,8 +1325,14 @@ mod tests {
             .iter()
             .find(|warning| warning.contains("ambiguous user theme identity"))
             .unwrap();
-        assert!(duplicate_warning.contains("shared.toml"), "{duplicate_warning}");
-        assert!(duplicate_warning.contains("other.toml"), "{duplicate_warning}");
+        assert!(
+            duplicate_warning.contains("shared.toml"),
+            "{duplicate_warning}"
+        );
+        assert!(
+            duplicate_warning.contains("other.toml"),
+            "{duplicate_warning}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1351,8 +1355,14 @@ mod tests {
             .iter()
             .find(|warning| warning.contains("ambiguous normalized user theme identity"))
             .unwrap();
-        assert!(collision_warning.contains("one.toml"), "{collision_warning}");
-        assert!(collision_warning.contains("two.toml"), "{collision_warning}");
+        assert!(
+            collision_warning.contains("one.toml"),
+            "{collision_warning}"
+        );
+        assert!(
+            collision_warning.contains("two.toml"),
+            "{collision_warning}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1874,12 +1884,8 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let expected: [u8; 32] = Sha256::digest(&before).into();
 
-        let error = write_theme_expect(
-            &dir,
-            &theme("MUTABLE"),
-            SaveExpect::Replace(expected),
-        )
-        .unwrap_err();
+        let error =
+            write_theme_expect(&dir, &theme("MUTABLE"), SaveExpect::Replace(expected)).unwrap_err();
 
         assert!(error.contains("filename collision"), "{error}");
         assert_eq!(std::fs::read(path).unwrap(), before);

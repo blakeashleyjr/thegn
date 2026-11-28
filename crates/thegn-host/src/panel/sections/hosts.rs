@@ -362,15 +362,17 @@ mod tests {
             target: "builder".into(),
             state: "ready".into(),
             image: "thegn/base:v1".into(),
-            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running"
-                .into(),
+            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running".into(),
             last_headroom: Some(now - 90),
             heartbeat: Some(now - 5),
             ..Default::default()
         }])
         .join("\n");
         assert!(text.contains("thegn/base:v1 · ready"), "{text}");
-        assert!(text.contains("8 cpu · load 2.5 · mem 16.0/32.0 GiB"), "{text}");
+        assert!(
+            text.contains("8 cpu · load 2.5 · mem 16.0/32.0 GiB"),
+            "{text}"
+        );
         assert!(text.contains("sampled"), "{text}");
         assert!(text.contains("beat"), "{text}");
     }

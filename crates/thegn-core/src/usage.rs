@@ -388,19 +388,23 @@ impl AccountUsage {
 /// Keep the last successful windows when the corresponding account fails to
 /// refresh. Rows are matched by provider and credential home, never by their
 /// display label. The returned list follows `new`: removed accounts disappear.
-pub fn merge_last_good(prev: &[AccountUsage], mut new: Vec<AccountUsage>, now: i64) -> Vec<AccountUsage> {
+pub fn merge_last_good(
+    prev: &[AccountUsage],
+    mut new: Vec<AccountUsage>,
+    now: i64,
+) -> Vec<AccountUsage> {
     for account in &mut new {
         if account.state == UsageState::Ok {
             account.fetched_at.get_or_insert(now);
             account.stale = false;
             continue;
         }
-        let previous = prev.iter().find(|old| {
-            old.provider == account.provider && old.home == account.home
-        });
-        if let Some(previous) = previous.filter(|old| {
-            (old.state == UsageState::Ok || old.stale) && !old.windows.is_empty()
-        }) {
+        let previous = prev
+            .iter()
+            .find(|old| old.provider == account.provider && old.home == account.home);
+        if let Some(previous) = previous
+            .filter(|old| (old.state == UsageState::Ok || old.stale) && !old.windows.is_empty())
+        {
             account.windows.clone_from(&previous.windows);
             account.fetched_at = previous.fetched_at;
             account.stale = true;
@@ -1491,8 +1495,8 @@ mod tests {
     #[test]
     fn merge_last_good_keeps_windows_and_marks_failed_row_stale() {
         let prev = [last_good("work", "/profiles/work", 40.0)];
-        let failed = AccountUsage::unavailable("claude", "work", "fetch failed")
-            .with_home("/profiles/work");
+        let failed =
+            AccountUsage::unavailable("claude", "work", "fetch failed").with_home("/profiles/work");
         let merged = merge_last_good(&prev, vec![failed], 200);
         assert_eq!(merged[0].state, UsageState::Unavailable);
         assert_eq!(merged[0].note.as_deref(), Some("fetch failed"));
@@ -1501,8 +1505,10 @@ mod tests {
         assert!(merged[0].stale);
         let retried = merge_last_good(
             &merged,
-            vec![AccountUsage::unavailable("claude", "work", "still offline")
-                .with_home("/profiles/work")],
+            vec![
+                AccountUsage::unavailable("claude", "work", "still offline")
+                    .with_home("/profiles/work"),
+            ],
             300,
         );
         assert_eq!(retried[0].windows[0].used_percent, 40.0);
@@ -1528,8 +1534,8 @@ mod tests {
     #[test]
     fn merge_last_good_matches_provider_and_home_not_display_label() {
         let prev = [last_good("old label", "/profiles/work", 40.0)];
-        let failed = AccountUsage::unavailable("claude", "renamed", "offline")
-            .with_home("/profiles/work");
+        let failed =
+            AccountUsage::unavailable("claude", "renamed", "offline").with_home("/profiles/work");
         let merged = merge_last_good(&prev, vec![failed], 200);
         assert_eq!(merged[0].account_label, "renamed");
         assert_eq!(merged[0].windows[0].used_percent, 40.0);
@@ -2187,7 +2193,8 @@ mod tests {
 
     #[test]
     fn claude_credentials_extracts_token_and_plan() {
-        let blob = br#"{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","subscriptionType":"max"}}"#;
+        let blob =
+            br#"{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","subscriptionType":"max"}}"#;
         let c = parse_claude_credentials(blob).expect("creds");
         assert_eq!(c.token, "x");
         assert_eq!(c.plan.as_deref(), Some("max"));

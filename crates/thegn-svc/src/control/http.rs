@@ -864,17 +864,35 @@ pub(super) async fn search_sessions(
     }
     let worktree = match query.scope.as_str() {
         "workspace" if query.worktree.is_none() => None,
-        "worktree" if query.worktree.as_deref().is_some_and(|path| !path.is_empty()) => {
+        "worktree"
+            if query
+                .worktree
+                .as_deref()
+                .is_some_and(|path| !path.is_empty()) =>
+        {
             query.worktree.as_deref()
         }
-        "workspace" => return ControlError::InvalidArgument("workspace scope does not take worktree".into()).into_response(),
-        "worktree" => return ControlError::InvalidArgument("worktree scope requires worktree".into()).into_response(),
-        _ => return ControlError::InvalidArgument("scope must be worktree or workspace".into()).into_response(),
+        "workspace" => {
+            return ControlError::InvalidArgument("workspace scope does not take worktree".into())
+                .into_response();
+        }
+        "worktree" => {
+            return ControlError::InvalidArgument("worktree scope requires worktree".into())
+                .into_response();
+        }
+        _ => {
+            return ControlError::InvalidArgument("scope must be worktree or workspace".into())
+                .into_response();
+        }
     };
     if query.query.trim().is_empty() {
         return ControlError::InvalidArgument("query must not be empty".into()).into_response();
     }
-    match state.api.search_sessions(&query.query, worktree, query.regex).await {
+    match state
+        .api
+        .search_sessions(&query.query, worktree, query.regex)
+        .await
+    {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),
     }

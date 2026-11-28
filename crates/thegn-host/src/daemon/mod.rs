@@ -3012,21 +3012,31 @@ mod tests {
             ..row("other-scope", "/state/b", 13)
         })
         .unwrap();
-        db.put_lease("other-scope", "other-scope", None, "relay", Some(i64::MAX), 0)
-            .unwrap();
+        db.put_lease(
+            "other-scope",
+            "other-scope",
+            None,
+            "relay",
+            Some(i64::MAX),
+            0,
+        )
+        .unwrap();
 
         purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a")).unwrap();
 
         let legacy_rows = db.daemons_in_scope("/state/a").unwrap();
         assert_eq!(legacy_rows.len(), 3);
-        assert!(legacy_rows
-            .iter()
-            .all(|row| row.daemon_id.starts_with("expired-")));
-        assert!(db
-            .daemons_in_scope("v1-scope-a")
-            .unwrap()
-            .iter()
-            .any(|row| row.daemon_id == "fresh"));
+        assert!(
+            legacy_rows
+                .iter()
+                .all(|row| row.daemon_id.starts_with("expired-"))
+        );
+        assert!(
+            db.daemons_in_scope("v1-scope-a")
+                .unwrap()
+                .iter()
+                .any(|row| row.daemon_id == "fresh")
+        );
         assert_eq!(db.daemons_in_scope("/state/b").unwrap().len(), 1);
         assert_eq!(db.leases("expired-000").unwrap().len(), 0);
         assert_eq!(db.leases("other-scope").unwrap().len(), 1);
@@ -3046,13 +3056,9 @@ mod tests {
                 .unwrap();
         }
 
-        let block = startup_registry_block_after_sweep(
-            &db,
-            "v1-state-a",
-            Some("/state/a"),
-            |_| true,
-        )
-        .unwrap();
+        let block =
+            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| true)
+                .unwrap();
 
         assert_eq!(block, None);
         assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());

@@ -1155,7 +1155,11 @@ pub trait ControlApi: Send + Sync + 'static {
         _worktree: Option<&'a str>,
         _regex: bool,
     ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
-        Box::pin(async { Err(ControlError::Unimplemented("session search is not available")) })
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "session search is not available",
+            ))
+        })
     }
 
     /// Read-only provider fleet report (`fleet.list`). The payload is the

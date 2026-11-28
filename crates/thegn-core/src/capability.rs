@@ -2061,7 +2061,10 @@ mod tests {
     fn ledger_counts_stub_apart_from_working() {
         let http_impl = ["sessions.list", "sessions.search"];
         let l = ledger(Surface::Http, &http_impl);
-        assert_eq!(l.implemented, 2, "sessions.list and sessions.search are working");
+        assert_eq!(
+            l.implemented, 2,
+            "sessions.list and sessions.search are working"
+        );
         assert_eq!(l.stub, 0, "no universally inert row is advertised");
         // HTTP is no longer excuse-free: the CLI-first operator families
         // (`secret.*`, `project.*`) declare an HTTP surface

@@ -541,7 +541,10 @@ mod tests {
         let colliding = "abcdef0123456789abcdef0123456789abcdef02";
         let m = marks(&[full]);
         assert!(m.contains(full), "exact full oid");
-        assert!(!m.contains("abcdef012345"), "legacy short marks do not match");
+        assert!(
+            !m.contains("abcdef012345"),
+            "legacy short marks do not match"
+        );
         assert!(!m.contains(colliding), "a shared prefix is not equality");
         assert!(!marks(&["abcdef012345"]).contains(full));
         assert!(!m.contains(""), "empty needle never matches");

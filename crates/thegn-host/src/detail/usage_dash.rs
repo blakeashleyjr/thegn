@@ -111,19 +111,25 @@ fn shell(content: DetailContent, cols: usize, rows: usize) -> DetailOverlay {
         ci_autofix: None,
         notif: None,
     };
-    ov.rows = ov.content_rows().clamp(1, rows.saturating_sub(3).clamp(1, 30));
+    ov.rows = ov
+        .content_rows()
+        .clamp(1, rows.saturating_sub(3).clamp(1, 30));
     ov
 }
 
 /// The instant loading shell, opened only when there is nothing cached yet.
 pub fn usage_loading(cols: usize, rows: usize) -> DetailOverlay {
-    shell(DetailContent::Sections(SectionsDetail {
-        cursor: None,
-        sections: vec![Section::Heading {
-            label: "⠋ gathering usage\u{2026}".into(),
-            note: None,
-        }],
-    }), cols.saturating_sub(4).min(BOX_COLS), rows)
+    shell(
+        DetailContent::Sections(SectionsDetail {
+            cursor: None,
+            sections: vec![Section::Heading {
+                label: "⠋ gathering usage\u{2026}".into(),
+                note: None,
+            }],
+        }),
+        cols.saturating_sub(4).min(BOX_COLS),
+        rows,
+    )
 }
 
 /// The overlay rendered straight from cached model state — a warm open shows
@@ -146,21 +152,26 @@ pub fn usage_overlay(
     if show_hidden {
         visible_cfg.hidden.clear();
     }
-    shell(DetailContent::Sections(SectionsDetail {
-        cursor: None,
-        sections: usage_sections(
-            &UsagePayload {
-                accounts: accounts.to_vec(),
-                history: history.clone(),
-                // Transport-only on this path: the spend rollup reaches the UI
-                // as `model.model_proxy_spend` (the panel's usage section), and
-                // `usage_sections` never reads it, so the re-render carries none.
-                proxy_spend: None,
-            },
-            tokens,
-            &visible_cfg,
-        ).0,
-    }), cols.saturating_sub(4).min(BOX_COLS), rows)
+    shell(
+        DetailContent::Sections(SectionsDetail {
+            cursor: None,
+            sections: usage_sections(
+                &UsagePayload {
+                    accounts: accounts.to_vec(),
+                    history: history.clone(),
+                    // Transport-only on this path: the spend rollup reaches the UI
+                    // as `model.model_proxy_spend` (the panel's usage section), and
+                    // `usage_sections` never reads it, so the re-render carries none.
+                    proxy_spend: None,
+                },
+                tokens,
+                &visible_cfg,
+            )
+            .0,
+        }),
+        cols.saturating_sub(4).min(BOX_COLS),
+        rows,
+    )
 }
 
 /// Re-render the live usage overlay from current state, iff the user still has
@@ -309,31 +320,51 @@ fn usage_sections(
     cfg: &UsageConfig,
 ) -> (Vec<Section>, Vec<RowActs>) {
     if !cfg.enabled {
-        return (vec![Section::Heading {
-            label: "Usage is off ([usage] enabled)".into(),
-            note: None,
-        }], Vec::new());
+        return (
+            vec![Section::Heading {
+                label: "Usage is off ([usage] enabled)".into(),
+                note: None,
+            }],
+            Vec::new(),
+        );
     }
-    let accounts: Vec<_> = p.accounts.iter().filter(|account| {
-        !cfg.hidden.iter().any(|hidden| {
-            hidden == &account.account_label
-                || account.home.as_ref().is_some_and(|home| {
-                    thegn_core::util::expand_tilde(hidden) == home.display().to_string()
-                })
+    let accounts: Vec<_> = p
+        .accounts
+        .iter()
+        .filter(|account| {
+            !cfg.hidden.iter().any(|hidden| {
+                hidden == &account.account_label
+                    || account.home.as_ref().is_some_and(|home| {
+                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
+                    })
+            })
         })
-    }).cloned().collect();
+        .cloned()
+        .collect();
     if accounts.is_empty() {
         if !p.accounts.is_empty() {
-            return (vec![Section::Heading {
-                label: "all accounts hidden — press t to show".into(),
-                note: None,
-            }], Vec::new());
+            return (
+                vec![Section::Heading {
+                    label: "all accounts hidden — press t to show".into(),
+                    note: None,
+                }],
+                Vec::new(),
+            );
         }
-        return (vec![Section::Heading {
-            label: if cfg.enabled { format!("No AI accounts found. Searched: {}", cfg.profile_roots.join(", ")) }
-                else { "Usage is off ([usage] enabled)".into() },
-            note: None,
-        }], Vec::new());
+        return (
+            vec![Section::Heading {
+                label: if cfg.enabled {
+                    format!(
+                        "No AI accounts found. Searched: {}",
+                        cfg.profile_roots.join(", ")
+                    )
+                } else {
+                    "Usage is off ([usage] enabled)".into()
+                },
+                note: None,
+            }],
+            Vec::new(),
+        );
     }
     let now = thegn_core::util::now();
     // Toned against the **caller's** configured thresholds, never the module
@@ -349,33 +380,61 @@ fn usage_sections(
             peak_only: false,
         },
     );
-    let updated = p.accounts.iter().filter_map(|a| a.fetched_at).max()
+    let updated = p
+        .accounts
+        .iter()
+        .filter_map(|a| a.fetched_at)
+        .max()
         .map(|at| format!("updated {} ago", thegn_core::usage::fmt_age_ago(at, now)))
         .unwrap_or_else(|| "waiting for first fetch".into());
-    let reporting = p.accounts.iter().filter(|a| a.state == thegn_core::usage::UsageState::Ok).count();
+    let reporting = p
+        .accounts
+        .iter()
+        .filter(|a| a.state == thegn_core::usage::UsageState::Ok)
+        .count();
     let mut secs = vec![Section::Heading {
         label: "Usage".into(),
-        note: Some(format!("{reporting} of {} reporting · {updated}", p.accounts.len())),
+        note: Some(format!(
+            "{reporting} of {} reporting · {updated}",
+            p.accounts.len()
+        )),
     }];
     let mut providers: Vec<String> = cfg.providers.clone();
     for a in &view.accounts {
         if !providers.iter().any(|provider| provider == &a.key) {
-            let provider = p.accounts.iter().find(|raw| raw.key == a.key).map(|raw| raw.provider.clone()).unwrap_or_default();
-            if !providers.contains(&provider) { providers.push(provider); }
+            let provider = p
+                .accounts
+                .iter()
+                .find(|raw| raw.key == a.key)
+                .map(|raw| raw.provider.clone())
+                .unwrap_or_default();
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
         }
     }
     let mut first = true;
     for provider in providers {
-        let claude_accounts: Vec<_> = p.accounts.iter().filter(|a| a.provider == "claude").collect();
+        let claude_accounts: Vec<_> = p
+            .accounts
+            .iter()
+            .filter(|a| a.provider == "claude")
+            .collect();
         let all_claude_consent_off = provider == "claude"
             && !claude_accounts.is_empty()
-            && claude_accounts.iter().all(|a| a.reason == UsageReason::ConsentOff);
+            && claude_accounts
+                .iter()
+                .all(|a| a.reason == UsageReason::ConsentOff);
         if all_claude_consent_off {
-            if !first { secs.push(spacer()); }
+            if !first {
+                secs.push(spacer());
+            }
             first = false;
             secs.push(Section::HeadingToned {
-                label: "CLAUDE".into(), label_tone: Tok::Slot(S::Dim),
-                note: String::new(), tone: Tok::Slot(S::Dim),
+                label: "CLAUDE".into(),
+                label_tone: Tok::Slot(S::Dim),
+                note: String::new(),
+                tone: Tok::Slot(S::Dim),
             });
             secs.push(Section::Heading {
                 label: "Live fetch is off. Claude keeps no usage on disk. Press n to allow (sends your saved token to api.anthropic.com)".into(),
@@ -383,10 +442,19 @@ fn usage_sections(
             });
             continue;
         }
-        let mut members: Vec<_> = view.accounts.iter().filter(|a| {
-            p.accounts.iter().find(|raw| raw.key == a.key).is_some_and(|raw| raw.provider == provider)
-        }).collect();
-        if members.is_empty() { continue; }
+        let mut members: Vec<_> = view
+            .accounts
+            .iter()
+            .filter(|a| {
+                p.accounts
+                    .iter()
+                    .find(|raw| raw.key == a.key)
+                    .is_some_and(|raw| raw.provider == provider)
+            })
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
         members.sort_by(|a, b| {
             let rank = |account: &&usage_view::AccountView| match (account.state, account.stale) {
                 (thegn_core::usage::UsageState::Ok, false) => 0,
@@ -395,68 +463,80 @@ fn usage_sections(
                 _ => 3,
             };
             rank(a).cmp(&rank(b)).then_with(|| {
-                b.peak_percent.unwrap_or(-1.0).total_cmp(&a.peak_percent.unwrap_or(-1.0))
+                b.peak_percent
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.peak_percent.unwrap_or(-1.0))
             })
         });
-        if !first { secs.push(spacer()); }
+        if !first {
+            secs.push(spacer());
+        }
         first = false;
         secs.push(Section::HeadingToned {
-            label: provider.to_uppercase(), label_tone: Tok::Slot(S::Text),
-            note: format!("{} account{}", members.len(), if members.len() == 1 { "" } else { "s" }),
+            label: provider.to_uppercase(),
+            label_tone: Tok::Slot(S::Text),
+            note: format!(
+                "{} account{}",
+                members.len(),
+                if members.len() == 1 { "" } else { "s" }
+            ),
             tone: Tok::Slot(S::Dim),
         });
         for a in members {
-        // A blank BETWEEN accounts — never before the first, never after the
-        // last. Without it the blocks run together and nothing is greppable.
-        // The account's peak tone on both the label (bold) and the note, so
-        // the leading — worst — account is the loudest thing on screen.
-        // `None` (loading / unavailable / bare) stays dim.
-        let tone = if a.stale {
-            Tok::Slot(S::Dim)
-        } else {
-            a.tone.map(tone_tok).unwrap_or(Tok::Slot(S::Dim))
-        };
-        let note = if a.stale {
-            let age = a
-                .fetched_at
-                .map(|at| thegn_core::usage::fmt_age_ago(at, now))
-                .unwrap_or_else(|| "unknown".into());
-            format!("{} · as of {age} ago", a.note)
-        } else {
-            a.note.clone()
-        };
-        let raw = p.accounts.iter().find(|raw| raw.key == a.key);
-        let label = raw.and_then(|raw| raw.email.as_deref()).unwrap_or(&a.label).to_string();
-        secs.push(Section::HeadingToned {
-            label: format!("› {label}"),
-            label_tone: tone,
-            note,
-            tone,
-        });
-        if !a.rows.is_empty() {
-            // One table per account, but every name arrives pre-padded to the
-            // view's shared `name_w` — so the bar and % columns line up down
-            // the whole overlay without touching the drawing code.
-            secs.push(Section::Table(TableSection {
-                header: Vec::new(),
-                rows: a.rows.iter().map(|r| metric_cells(r, a.stale)).collect(),
-                sel: None,
-            }));
-            for r in &a.rows {
-                if let Some(row) = trend_row(p, r, a.stale) {
-                    secs.push(row);
+            // A blank BETWEEN accounts — never before the first, never after the
+            // last. Without it the blocks run together and nothing is greppable.
+            // The account's peak tone on both the label (bold) and the note, so
+            // the leading — worst — account is the loudest thing on screen.
+            // `None` (loading / unavailable / bare) stays dim.
+            let tone = if a.stale {
+                Tok::Slot(S::Dim)
+            } else {
+                a.tone.map(tone_tok).unwrap_or(Tok::Slot(S::Dim))
+            };
+            let note = if a.stale {
+                let age = a
+                    .fetched_at
+                    .map(|at| thegn_core::usage::fmt_age_ago(at, now))
+                    .unwrap_or_else(|| "unknown".into());
+                format!("{} · as of {age} ago", a.note)
+            } else {
+                a.note.clone()
+            };
+            let raw = p.accounts.iter().find(|raw| raw.key == a.key);
+            let label = raw
+                .and_then(|raw| raw.email.as_deref())
+                .unwrap_or(&a.label)
+                .to_string();
+            secs.push(Section::HeadingToned {
+                label: format!("› {label}"),
+                label_tone: tone,
+                note,
+                tone,
+            });
+            if !a.rows.is_empty() {
+                // One table per account, but every name arrives pre-padded to the
+                // view's shared `name_w` — so the bar and % columns line up down
+                // the whole overlay without touching the drawing code.
+                secs.push(Section::Table(TableSection {
+                    header: Vec::new(),
+                    rows: a.rows.iter().map(|r| metric_cells(r, a.stale)).collect(),
+                    sel: None,
+                }));
+                for r in &a.rows {
+                    if let Some(row) = trend_row(p, r, a.stale) {
+                        secs.push(row);
+                    }
                 }
             }
-        }
-        // The identity facts close the block, below the numbers: what tells
-        // two same-plan accounts apart, not what the reader opened the overlay
-        // for. One dim row, gone entirely when nothing is known.
-        if !a.facts.is_empty() {
-            secs.push(Section::Heading {
-                label: a.facts.clone(),
-                note: None,
-            });
-        }
+            // The identity facts close the block, below the numbers: what tells
+            // two same-plan accounts apart, not what the reader opened the overlay
+            // for. One dim row, gone entirely when nothing is known.
+            if !a.facts.is_empty() {
+                secs.push(Section::Heading {
+                    label: a.facts.clone(),
+                    note: None,
+                });
+            }
         }
     }
     if let Some(v) = tokens {
@@ -469,10 +549,7 @@ fn usage_sections(
 /// view's shared name width so every account's bar and % still line up.
 fn window_name_cell(name: &str) -> String {
     let width = crate::seg::cells(name);
-    let mut out = name
-        .trim_end()
-        .trim_end_matches(" window")
-        .to_string();
+    let mut out = name.trim_end().trim_end_matches(" window").to_string();
     for _ in crate::seg::cells(&out)..width {
         out.push(' ');
     }
@@ -494,7 +571,11 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
         Cell::Bar(
             r.frac,
             BAR_W,
-            if stale { Tok::Slot(S::Dim) } else { tone_tok(r.tone) },
+            if stale {
+                Tok::Slot(S::Dim)
+            } else {
+                tone_tok(r.tone)
+            },
         ),
         Cell::Text(r.pct.clone(), value_tone),
         Cell::Text(r.resets.clone(), Tok::Slot(S::Dim)),
@@ -519,14 +600,18 @@ mod tests {
         let mut refreshes = 0;
         enable_live_fetch_then(&path, false, || refreshes += 1).unwrap();
         assert_eq!(refreshes, 0);
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("allow_network = false"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("allow_network = false")
+        );
         enable_live_fetch_then(&path, true, || refreshes += 1).unwrap();
         assert_eq!(refreshes, 1);
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("allow_network = true"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("allow_network = true")
+        );
     }
 
     #[test]
@@ -534,22 +619,46 @@ mod tests {
         use thegn_core::usage::UsageWindow;
 
         let accounts = vec![
-            AccountUsage::ok("codex", "Work", None, vec![UsageWindow::new("5h", 12.0, None)]),
-            AccountUsage::ok("claude", "Test", None, vec![UsageWindow::new("5h", 90.0, None)]),
+            AccountUsage::ok(
+                "codex",
+                "Work",
+                None,
+                vec![UsageWindow::new("5h", 12.0, None)],
+            ),
+            AccountUsage::ok(
+                "claude",
+                "Test",
+                None,
+                vec![UsageWindow::new("5h", 90.0, None)],
+            ),
         ];
         let cfg = UsageConfig {
             hidden: vec!["Test".into()],
             ..UsageConfig::default()
         };
         let labels = |show_hidden| {
-            let overlay = usage_overlay(&accounts, &Default::default(), None, &cfg, show_hidden, 120, 40);
+            let overlay = usage_overlay(
+                &accounts,
+                &Default::default(),
+                None,
+                &cfg,
+                show_hidden,
+                120,
+                40,
+            );
             let DetailContent::Sections(detail) = overlay.content else {
                 panic!("usage overlay should contain sections");
             };
-            detail.sections.iter().filter_map(|section| match section {
-                Section::HeadingToned { label, .. } if label.starts_with("› ") => Some(label.clone()),
-                _ => None,
-            }).collect::<Vec<_>>()
+            detail
+                .sections
+                .iter()
+                .filter_map(|section| match section {
+                    Section::HeadingToned { label, .. } if label.starts_with("› ") => {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
         assert!(!labels(false).contains(&"› Test".to_string()));
         assert!(labels(true).contains(&"› Test".to_string()));
@@ -558,31 +667,73 @@ mod tests {
     #[test]
     fn empty_and_disabled_states_are_explicit() {
         let (empty, _) = usage_sections(&UsagePayload::default(), None, &cfg());
-        assert!(matches!(&empty[0], Section::Heading { label, .. } if label.starts_with("No AI accounts found")));
+        assert!(
+            matches!(&empty[0], Section::Heading { label, .. } if label.starts_with("No AI accounts found"))
+        );
         let mut disabled = cfg();
         disabled.enabled = false;
         let (off, _) = usage_sections(&UsagePayload::default(), None, &disabled);
-        assert!(matches!(&off[0], Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)"));
+        assert!(
+            matches!(&off[0], Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)")
+        );
     }
 
     #[test]
     fn claude_consent_off_collapses_to_one_banner() {
         let account = AccountUsage::unavailable("claude", "work", "live fetch off")
             .with_reason(UsageReason::ConsentOff, "live fetch off");
-        let (sections, _) = usage_sections(&UsagePayload { accounts: vec![account], ..Default::default() }, None, &cfg());
+        let (sections, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![account],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
         assert_eq!(sections.iter().filter(|s| matches!(s, Section::Heading { label, .. } if label.starts_with("Live fetch is off."))).count(), 1);
-        assert_eq!(sections.iter().filter(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› work")).count(), 0);
+        assert_eq!(
+            sections
+                .iter()
+                .filter(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› work"))
+                .count(),
+            0
+        );
     }
 
     #[test]
     fn windows_use_full_bar_width_and_account_data() {
-        let account = AccountUsage::ok("codex", "blake", Some("Pro".into()), vec![
-            thegn_core::usage::UsageWindow::with_len("weekly", 31.0, None, Some(10_080)),
-        ]);
-        let (sections, _) = usage_sections(&UsagePayload { accounts: vec![account], ..Default::default() }, None, &cfg());
-        let table = sections.iter().find_map(|s| match s { Section::Table(t) => Some(t), _ => None }).expect("window table");
+        let account = AccountUsage::ok(
+            "codex",
+            "blake",
+            Some("Pro".into()),
+            vec![thegn_core::usage::UsageWindow::with_len(
+                "weekly",
+                31.0,
+                None,
+                Some(10_080),
+            )],
+        );
+        let (sections, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![account],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
+        let table = sections
+            .iter()
+            .find_map(|s| match s {
+                Section::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("window table");
         assert!(matches!(table.rows[0][1], Cell::Bar(_, 24, _)));
-        assert!(sections.iter().any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› blake")));
+        assert!(
+            sections
+                .iter()
+                .any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› blake"))
+        );
     }
 
     #[test]
@@ -591,8 +742,18 @@ mod tests {
 
         let accounts = vec![
             AccountUsage::unavailable("claude", "failed", "signed out"),
-            AccountUsage::ok("claude", "healthy low", None, vec![UsageWindow::new("5h", 20.0, None)]),
-            AccountUsage::ok("claude", "healthy high", None, vec![UsageWindow::new("5h", 80.0, None)]),
+            AccountUsage::ok(
+                "claude",
+                "healthy low",
+                None,
+                vec![UsageWindow::new("5h", 20.0, None)],
+            ),
+            AccountUsage::ok(
+                "claude",
+                "healthy high",
+                None,
+                vec![UsageWindow::new("5h", 80.0, None)],
+            ),
             {
                 let mut a = AccountUsage::unavailable("claude", "stale", "fetch failed");
                 a.windows = vec![UsageWindow::new("5h", 99.0, None)];
@@ -600,12 +761,27 @@ mod tests {
                 a
             },
         ];
-        let (sections, _) = usage_sections(&UsagePayload { accounts, ..Default::default() }, None, &cfg());
-        let names: Vec<_> = sections.iter().filter_map(|s| match s {
-            Section::HeadingToned { label, .. } if label.starts_with("› ") => Some(label.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(names, ["› healthy high", "› healthy low", "› stale", "› failed"]);
+        let (sections, _) = usage_sections(
+            &UsagePayload {
+                accounts,
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
+        let names: Vec<_> = sections
+            .iter()
+            .filter_map(|s| match s {
+                Section::HeadingToned { label, .. } if label.starts_with("› ") => {
+                    Some(label.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["› healthy high", "› healthy low", "› stale", "› failed"]
+        );
     }
 
     #[test]
@@ -615,15 +791,20 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod usage_actions_regressions {
     use super::*;
     use thegn_core::usage::UsageWindow;
 
-    fn cfg() -> UsageConfig { UsageConfig::default() }
+    fn cfg() -> UsageConfig {
+        UsageConfig::default()
+    }
 
-    fn sections(p: &UsagePayload, tokens: Option<&TokenRollupView>, cfg: &UsageConfig) -> Vec<Section> {
+    fn sections(
+        p: &UsagePayload,
+        tokens: Option<&TokenRollupView>,
+        cfg: &UsageConfig,
+    ) -> Vec<Section> {
         usage_sections(p, tokens, cfg).0
     }
 
@@ -660,12 +841,21 @@ mod usage_actions_regressions {
             panic!("expected sections");
         };
         assert!(matches!(&d.sections[0], Section::Heading { label, .. } if label == "Usage"));
-        let Section::Table(t) = d.sections.iter().find(|s| matches!(s, Section::Table(_))).unwrap() else {
+        let Section::Table(t) = d
+            .sections
+            .iter()
+            .find(|s| matches!(s, Section::Table(_)))
+            .unwrap()
+        else {
             panic!("expected a window table");
         };
         assert_eq!(t.rows.len(), 2);
         assert!(matches!(t.rows[0][1], Cell::Bar(..)));
-        assert!(d.sections.iter().any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› Claude")));
+        assert!(
+            d.sections
+                .iter()
+                .any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› Claude"))
+        );
     }
 
     #[test]
@@ -714,7 +904,10 @@ mod usage_actions_regressions {
         else {
             panic!("stale account should retain its window table");
         };
-        assert!(matches!(table.rows[0][1], Cell::Bar(_, _, Tok::Slot(S::Dim))));
+        assert!(matches!(
+            table.rows[0][1],
+            Cell::Bar(_, _, Tok::Slot(S::Dim))
+        ));
     }
 
     #[test]
@@ -743,9 +936,17 @@ mod usage_actions_regressions {
                 _ => None,
             })
             .collect();
-        assert!(toned.iter().any(|(label, tone)| *label == "› Crit" && *tone == Tok::Hue(Hue::Red)));
+        assert!(
+            toned
+                .iter()
+                .any(|(label, tone)| *label == "› Crit" && *tone == Tok::Hue(Hue::Red))
+        );
         assert!(toned.iter().any(|(label, _)| *label == "› Low"));
-        assert!(toned.iter().any(|(label, tone)| *label == "› Dead" && *tone == Tok::Slot(S::Dim)));
+        assert!(
+            toned
+                .iter()
+                .any(|(label, tone)| *label == "› Dead" && *tone == Tok::Slot(S::Dim))
+        );
     }
 
     #[test]
@@ -856,7 +1057,9 @@ mod usage_actions_regressions {
         // The home survives as the discriminator between same-plan accounts.
         assert!(label.contains("org Acme"), "{label}");
         assert!(label.contains("work/.claude"), "{label}");
-        assert!(secs.iter().any(|section| matches!(section, Section::HeadingToned { label, .. } if label == "› B")));
+        assert!(secs.iter().any(
+            |section| matches!(section, Section::HeadingToned { label, .. } if label == "› B")
+        ));
     }
 
     #[test]
@@ -866,7 +1069,10 @@ mod usage_actions_regressions {
             ..Default::default()
         };
         let secs = sections(&p, None, &cfg());
-        assert!(secs.iter().any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› A")));
+        assert!(
+            secs.iter()
+                .any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› A"))
+        );
     }
 
     #[test]
@@ -953,7 +1159,11 @@ mod usage_actions_regressions {
             ..Default::default()
         };
         let secs = sections(&p, None, &cfg());
-        let Section::Table(t) = secs.iter().find(|s| matches!(s, Section::Table(_))).unwrap() else {
+        let Section::Table(t) = secs
+            .iter()
+            .find(|s| matches!(s, Section::Table(_)))
+            .unwrap()
+        else {
             panic!("expected the metric table");
         };
         assert_eq!(t.rows.len(), 1);
@@ -1030,7 +1240,10 @@ mod usage_actions_regressions {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r, false).is_none(), "no forecast, no sparkline");
+        assert!(
+            trend_row(&p, &r, false).is_none(),
+            "no forecast, no sparkline"
+        );
     }
 
     #[test]

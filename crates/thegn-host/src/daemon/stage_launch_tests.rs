@@ -161,7 +161,13 @@ fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
     let mut registry = LaunchRegistry::default();
     for index in 0..super::MAX_TOMBSTONES {
         assert!(matches!(
-            registry.begin(&format!("{index}"), None, None, fingerprint(0), index as i64),
+            registry.begin(
+                &format!("{index}"),
+                None,
+                None,
+                fingerprint(0),
+                index as i64
+            ),
             LaunchAdmit::Fresh
         ));
     }
@@ -184,7 +190,10 @@ fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
 fn stage_launch_dropped_guard_records_a_refusal() {
     let registry = Mutex::new(LaunchRegistry::default());
     assert!(matches!(
-        registry.lock().unwrap().begin("a", None, None, fingerprint(0), 10),
+        registry
+            .lock()
+            .unwrap()
+            .begin("a", None, None, fingerprint(0), 10),
         LaunchAdmit::Fresh
     ));
     drop(LaunchGuard::new(&registry, "a"));

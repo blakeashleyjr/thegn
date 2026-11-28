@@ -540,7 +540,10 @@ impl MediaBackend for MprisZbus {
             let proxy = self.props_proxy(&bus).await?;
             let iface = InterfaceName::try_from(TRACKLIST_IFACE)
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let tracks_val = proxy.get(iface, "Tracks").await.map_err(map_tracklist_error)?;
+            let tracks_val = proxy
+                .get(iface, "Tracks")
+                .await
+                .map_err(map_tracklist_error)?;
             let paths: Vec<OwnedObjectPath> =
                 Vec::try_from(tracks_val).map_err(|e| MediaError::Backend(e.to_string()))?;
             if paths.is_empty() {

@@ -1535,10 +1535,7 @@ mod tests {
             applied_after_restart(&last_good, &desired, false),
             last_good
         );
-        assert_eq!(
-            applied_after_restart(&last_good, &desired, true),
-            desired
-        );
+        assert_eq!(applied_after_restart(&last_good, &desired, true), desired);
     }
 
     #[test]

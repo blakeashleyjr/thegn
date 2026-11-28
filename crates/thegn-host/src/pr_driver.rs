@@ -607,7 +607,8 @@ pub(crate) fn drive_queue(
                         out.auto_merge_armed.push(item.number);
                     }
                     thegn_core::pr_merge_outcome::MergeOutcome::Queued => {
-                        let detail = "accepted into the forge merge queue; waiting for confirmation";
+                        let detail =
+                            "accepted into the forge merge queue; waiting for confirmation";
                         if let Err(error) = db.update_pr_status(
                             &item.key,
                             PrqStatus::Merging.as_str(),

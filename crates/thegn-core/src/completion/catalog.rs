@@ -689,9 +689,21 @@ pub const CATALOG: &[Slot] = &[
     slot("env test", "name", SourceKind::Env),
     slot("fleet list", "env", SourceKind::Env),
     slot("fleet inspect", "env", SourceKind::Env),
-    slot("fleet remotes", "filter", SourceKind::Reserved(Reserved::Freeform)),
-    slot("fleet remotes", "sort", SourceKind::Reserved(Reserved::Freeform)),
-    slot("fleet remotes", "width", SourceKind::Reserved(Reserved::Freeform)),
+    slot(
+        "fleet remotes",
+        "filter",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet remotes",
+        "sort",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet remotes",
+        "width",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot("job run", "runner", SourceKind::Env),
     slot("wt new", "env", SourceKind::Env),
     // --- profile (`[profiles.<name>]`) -------------------------------------

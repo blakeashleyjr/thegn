@@ -1043,7 +1043,10 @@ mod tests {
 
         e.advance(b"x");
         let composed_rows = crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
-        assert!(!composed_rows.is_empty(), "the update damages at least one row");
+        assert!(
+            !composed_rows.is_empty(),
+            "the update damages at least one row"
+        );
         assert!(composed_rows.len() <= 2);
     }
 

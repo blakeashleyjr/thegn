@@ -462,8 +462,11 @@ fn run_mount_bounded_with(
         if let Err(rollback_error) = rollback()
             && !rollback_means_not_mounted(&rollback_error)
         {
-            write!(stderr_tail, "; rollback unmount also failed: {rollback_error}")
-                .expect("writing to String cannot fail");
+            write!(
+                stderr_tail,
+                "; rollback unmount also failed: {rollback_error}"
+            )
+            .expect("writing to String cannot fail");
         }
         return Err(anyhow::Error::new(TransportError {
             program: argv[0].clone(),

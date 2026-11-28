@@ -97,10 +97,7 @@ fn event_status_controls_markers_and_agenda_labels() {
             _ => None,
         })
         .collect();
-    assert!(titles.contains(&(
-        "Cancelled meeting (cancelled)",
-        Tok::Slot(S::Dim)
-    )));
+    assert!(titles.contains(&("Cancelled meeting (cancelled)", Tok::Slot(S::Dim))));
     assert!(titles.contains(&("Maybe meeting (tentative)", Tok::Slot(S::Dim))));
 }
 

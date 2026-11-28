@@ -18,8 +18,8 @@ use thegn_svc::control::*;
 use thegn_svc::control::http::{
     AgentSessionsQuery, AttachQuery, CalendarIngestBody, CalendarQuery, CommentBody, CommitBody,
     DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
-    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody, SplitBody,
-    SessionSearchQuery, StageBody, WaitBody, WorktreeQuery,
+    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody,
+    SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
 
 fn wire_schema() -> serde_json::Value {

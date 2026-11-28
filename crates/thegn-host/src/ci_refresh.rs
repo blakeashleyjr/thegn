@@ -2587,7 +2587,10 @@ mod tests {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status()
             .expect("add origin");
-        assert!(status.success(), "git remote add failed for unborn worktree");
+        assert!(
+            status.success(),
+            "git remote add failed for unborn worktree"
+        );
 
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let branch = local_ci_cache_branch(&loc).expect("gix resolves unborn branch name");

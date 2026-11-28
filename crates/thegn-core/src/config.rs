@@ -7464,8 +7464,8 @@ impl Config {
         // for distinct non-UTF-8 paths; don't let that spelling select a trusted
         // overlay (including an explicit path binding).
         if path.contains('\u{fffd}') {
-            let key = crate::workspace_overlay::legacy_key_for_root(Path::new(path))
-                .unwrap_or_default();
+            let key =
+                crate::workspace_overlay::legacy_key_for_root(Path::new(path)).unwrap_or_default();
             return WorkspaceOverlay::Refused(OverlayRefusal::LossyRepositoryPath {
                 key,
                 repo_path: path.to_string(),

@@ -818,7 +818,10 @@ mod tests {
             avail_kib: 512 * 1024,
         });
         let row = row("a", RowState::Run, Some(sample));
-        assert_eq!(row.worst_disk(&t), Some(("/mnt/data".into(), 50, 512 * 1024)));
+        assert_eq!(
+            row.worst_disk(&t),
+            Some(("/mnt/data".into(), 50, 512 * 1024))
+        );
         assert_eq!(row.severity(&t, NOW), Severity::Crit);
     }
 

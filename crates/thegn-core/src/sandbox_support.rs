@@ -173,17 +173,19 @@ pub fn support_report(
                     && matches!(
                         crate::sandbox_userns::status(),
                         crate::sandbox_userns::UsernsStatus::AppArmorRestricted { .. }
-                    )
-                {
+                    ) {
                     let path = crate::sandbox_userns::resolved_path()
                         .map(|path| path.display().to_string())
                         .unwrap_or_else(|| "bwrap".into());
-                    Some(format!(concat!(
-                        "AppArmor blocks user namespaces for {path}; install the profile with ",
-                        "`sudo install -m644 /usr/share/apparmor/extra-profiles/",
-                        "bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload ",
-                        "apparmor`, use rootless podman, or lower `isolation_floor`"
-                    ), path = path))
+                    Some(format!(
+                        concat!(
+                            "AppArmor blocks user namespaces for {path}; install the profile with ",
+                            "`sudo install -m644 /usr/share/apparmor/extra-profiles/",
+                            "bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload ",
+                            "apparmor`, use rootless podman, or lower `isolation_floor`"
+                        ),
+                        path = path
+                    ))
                 } else {
                     remedy_for(backend, state)
                 },

@@ -525,7 +525,9 @@ mod tests {
         };
 
         assert!(
-            error.to_string().contains("selected fold cancelled while waiting"),
+            error
+                .to_string()
+                .contains("selected fold cancelled while waiting"),
             "unexpected error: {error:#}"
         );
     }

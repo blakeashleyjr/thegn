@@ -305,7 +305,14 @@ fn tentative_events_keep_reminders_next_event_and_busy_time() {
         "tentative"
     );
     assert_eq!(
-        due(&events, UTC, &[], at(2026, 8, 21, 9, 49), at(2026, 8, 21, 9, 51)).len(),
+        due(
+            &events,
+            UTC,
+            &[],
+            at(2026, 8, 21, 9, 49),
+            at(2026, 8, 21, 9, 51)
+        )
+        .len(),
         1
     );
 }
