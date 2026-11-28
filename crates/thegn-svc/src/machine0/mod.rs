@@ -895,13 +895,19 @@ impl Machine0Provider {
         };
         let local_ref = loc.to_string();
         let limits = FLAKE_UPLOAD_LIMITS;
-        let tree = tokio::task::spawn_blocking(move || {
-            local_flake_root(&local_ref)?
-                .map(|root| collect_flake_tree(&root, &limits))
-                .transpose()
-        })
-        .await
-        .context("machine0: flake collection worker failed")??;
+        let tree = if Path::new(&local_ref).is_absolute() {
+            tokio::task::spawn_blocking(move || {
+                let root = local_flake_root(&local_ref)?.ok_or_else(|| {
+                    anyhow!("machine0: local provision flake does not exist")
+                })?;
+                collect_flake_tree(&root, &limits).map(Some)
+            })
+            .await
+            .context("machine0: flake collection worker failed")??
+        } else {
+            validate_immutable_remote_flake_ref(flake)?;
+            None
+        };
         let (identity, remote_ref, gen_dir) = if let Some(tree) = &tree {
             let digest = match attr.as_deref() {
                 Some(attribute) => flake_generation_digest(&tree.files, Some(attribute)),
@@ -918,7 +924,6 @@ impl Machine0Provider {
                 Some(gen_dir),
             )
         } else {
-            validate_immutable_remote_flake_ref(flake)?;
             (flake_identity_for(None, flake), flake.to_string(), None)
         };
         Ok(Some(FlakePlan {
