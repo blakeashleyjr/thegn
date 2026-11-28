@@ -491,6 +491,13 @@
       "no_spec_rationale": "Not started: its proposal follows the add-plugin-app-tabs landing (THE-1673)."
     },
     {
+      "issue": "THE-2000",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "optimize-pane-damage"
+      ]
+    },
+    {
       "issue": "THE-2020",
       "project": "Workspace Product & Observability",
       "changes": [

@@ -17253,7 +17253,11 @@ async fn event_loop<T: Terminal>(
                         if splash && has_card {
                             continue;
                         }
-                        crate::compositor::compose_pane(&mut scratch, p.emulator(), content);
+                        let composed_rows = crate::compositor::compose_damaged_pane(
+                            &mut scratch,
+                            p.emulator(),
+                            content,
+                        );
                         if has_card {
                             // Repaint the card so an edge wide-glyph can't nibble the
                             // border `│`; the frame rect (below) makes the diff cover it.
@@ -17266,7 +17270,16 @@ async fn event_loop<T: Terminal>(
                                 &title_of,
                             );
                         }
-                        pane_diff_rects.push(diff_rect);
+                        for row in composed_rows {
+                            if row < content.rows {
+                                pane_diff_rects.push(Rect {
+                                    x: diff_rect.x,
+                                    y: content.y + row,
+                                    cols: diff_rect.cols,
+                                    rows: 1,
+                                });
+                            }
+                        }
                     }
                 }
                 if bars {
