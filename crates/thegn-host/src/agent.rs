@@ -4777,13 +4777,7 @@ fn write_proxy_wrapper(
         &script,
         format!("#!/bin/sh\nexec {proxy_cmd}\n").as_bytes(),
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&script)?.permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&script, permissions)?;
-    }
+    thegn_core::fsperm::make_owner_executable(&script)?;
     Ok((wrapper_dir, script))
 }
 

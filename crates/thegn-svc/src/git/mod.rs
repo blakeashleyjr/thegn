@@ -2915,6 +2915,16 @@ impl GitBackend for CliGit {
         anyhow::ensure!(exit == 0, "git for-each-ref upstream lookup exited with status {exit}");
         let upstream = upstream.trim();
         if upstream.is_empty() {
+            // A configured merge ref the remote cannot map to a tracking ref is
+            // a failed read, not the genuine no-upstream state.
+            let (code, _) = run_status(
+                loc,
+                &["config", "--get", &format!("branch.{}.merge", branch.trim())],
+            )?;
+            anyhow::ensure!(
+                code != 0,
+                "configured upstream cannot be resolved to a tracking ref"
+            );
             return Ok(None);
         }
         let (exit, out) = run_status(

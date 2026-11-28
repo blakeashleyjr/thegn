@@ -398,6 +398,24 @@ pub fn restrict_dir_to_owner(path: &Path) -> std::io::Result<()> {
     restrict(path, 0o700)
 }
 
+/// Make an owner-private file executable (`0o700` on Unix; a no-op where
+/// permission bits carry no execute meaning). Keeps platform `#[cfg]` out of
+/// call sites.
+pub fn make_owner_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Make a test-only helper executable without leaking platform-specific
 /// permission code into a provider fixture. Non-Unix test runners skip shell
 /// fixtures because their command format is intentionally Unix-only.
