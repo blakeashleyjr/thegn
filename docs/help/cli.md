@@ -577,7 +577,16 @@ out (20 s), is shown as unavailable instead of failing the command.
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.
 `thegn env status [--watch] [--json]` is the same health for the current
-worktree's sandbox. `thegn fleet cost [--json]` prints the hourly burn per provider, today's and
+worktree's sandbox.
+`thegn fleet remotes [--sort n|s|l|m|d|t|c|v] [--filter <text>] [--width <cols>]` prints one
+table of every remote sandbox: state, CPU and load per core, memory with pressure, the worst
+disk, uptime, OOM kills, lifetime left and the hourly, daily and monthly spend, under a strip of
+up, asleep and warning counts. Rows are coloured against the load, memory, disk and lifetime
+limits and sort worst first by default; columns drop from the right as the width shrinks. It
+reads the last stored health samples and never probes: a sandbox that is not running keeps its
+last sample, greyed, and one never sampled shows dashes. The fleet popup carries the same
+table.
+`thegn fleet cost [--json]` prints the hourly burn per provider, today's and
 the month's spend so far, and 24 h / 30 d projections. Costs are estimates:
 `[placement.price]` rates win over the bundled price table, a size with no
 known price shows `?` and is counted as unpriced, and accrued cost assumes the
