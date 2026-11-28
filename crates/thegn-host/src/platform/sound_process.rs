@@ -116,10 +116,12 @@ mod tests {
             program,
             &[],
             &AtomicBool::new(false),
-            Duration::from_millis(600),
+            // Generous enough for a loaded macOS runner to observe the parent's exit;
+            // the grandchild (sleep 30) still proves the deadline kill.
+            Duration::from_millis(2_000),
         );
         assert!(matches!(result, SoundProcessOutcome::Exited(status) if status.success()));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

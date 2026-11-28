@@ -4772,6 +4772,9 @@ fn write_proxy_wrapper(
     let wrapper_dir = tempfile::Builder::new()
         .prefix("nix-copy-proxy-")
         .tempdir_in(dir)?;
+    // tempfile's directory mode follows the umask on macOS; this one sits next to
+    // the SSH key, so make it owner-only on every platform.
+    thegn_core::fsperm::restrict_dir_to_owner(wrapper_dir.path())?;
     let script = wrapper_dir.path().join("proxy.sh");
     thegn_core::fsperm::write_owner_only_new(
         &script,
