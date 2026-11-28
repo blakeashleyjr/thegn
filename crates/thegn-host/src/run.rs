@@ -6159,7 +6159,7 @@ fn resolve_open_target(
     Some(OpenTarget::Locate(node.id.clone()))
 }
 
-/// Best-effort search for a test definition by name. In-process fff regex grep
+/// Best-effort search for a test definition by name. In-process regex grep
 /// (no `rg`/`grep` subprocess). BLOCKING (a repo-wide grep can take a beat) —
 /// only reached via `spawn_test_locate`'s spawn_blocking; never call from the
 /// loop.
@@ -12796,8 +12796,8 @@ async fn event_loop<T: Terminal>(
                             root: root.clone(),
                             generation: sg,
                         });
-                        // Now that the picker is warm, kick the search for the
-                        // current query (it was pending the index build).
+                        // The path snapshot is ready; kick the search for the current
+                        // query, which was pending the index build.
                         let raw_q = ps.raw_query.clone();
                         let (mode, _) = crate::search_everywhere::PaletteMode::parse(&raw_q);
                         if mode == crate::search_everywhere::PaletteMode::Files {
@@ -22862,7 +22862,7 @@ async fn event_loop<T: Terminal>(
                                     let worktree_root = active_tab_path(&session);
                                     if let Some((rel_path, line_str)) = payload.rsplit_once(':') {
                                         let line_no: u64 = line_str.parse().unwrap_or(1).max(1);
-                                        // Feed fff's frecency + combo-boost store
+                                        // Feed the file-search frecency cache
                                         // when opening from the fuzzy file finder,
                                         // so this file floats up on the next query.
                                         if p.mode == crate::search_everywhere::PaletteMode::Files {
@@ -22870,11 +22870,16 @@ async fn event_loop<T: Terminal>(
                                                 crate::search_everywhere::PaletteMode::parse(
                                                     &p.raw_query,
                                                 );
-                                            crate::fff_backend::record_open(
-                                                &worktree_root,
-                                                q,
-                                                rel_path,
-                                            );
+                                            let query = q.to_string();
+                                            let root_for_record = worktree_root.clone();
+                                            let path_for_record = rel_path.to_string();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                crate::fff_backend::record_open(
+                                                    &root_for_record,
+                                                    &query,
+                                                    &path_for_record,
+                                                );
+                                            });
                                         }
                                         match crate::ide_handoff::dispatch_active(
                                             &session,

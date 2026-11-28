@@ -18,11 +18,8 @@
   # searches. `stdenv` is only read for the cross-compilation guard.
   installShellFiles,
   stdenv,
-  # Native build inputs for fff-search's vendored C deps: `pkg-config` + `zlib`
-  # are needed by libgit2-sys → libz-sys (git2 `vendored-libgit2`); lmdb-master-sys
-  # builds its C via the `cc` crate (stdenv compiler, no extra input).
+  # pkg-config is used by native build scripts, including ALSA on Linux.
   pkg-config,
-  zlib,
   # Native dictation (default feature): whisper.cpp builds with cmake, bindgen
   # needs libclang, and cpal links ALSA on Linux (CoreAudio/Metal on darwin come
   # from the SDK). Must match `cargoCommonArgs` in flake.nix.
@@ -117,11 +114,10 @@ in
       + lib.optionalString isDev " --features dev";
 
     nativeBuildInputs = [makeWrapper pkg-config installShellFiles cmake rustPlatform.bindgenHook];
-    buildInputs = [zlib] ++ lib.optionals stdenv.hostPlatform.isLinux [alsa-lib];
+    buildInputs = lib.optionals stdenv.hostPlatform.isLinux [alsa-lib];
     dontUseCmakeConfigure = true;
 
     # rusqlite is vendored with the `bundled` feature → no system sqlite needed.
-    # fff-search links vendored libgit2 + LMDB (built from source in-sandbox).
 
     # The host's PTY/pane tests spawn a real `/bin/sh` on a pseudo-terminal,
     # which the hermetic Nix sandbox has neither — they pass under `just test`

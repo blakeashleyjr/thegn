@@ -18,9 +18,7 @@ EXTRA_SECTIONS = EXTRA_PATH.read_text(encoding="utf-8")
 # Crates missing from the local registry cache when generating with --from-lock.
 # Each is the licence/repository of the previous version's manifest; the
 # builder run (`just third-party-notices` with cargo metadata) replaces it.
-LOCK_FALLBACKS = {
-    "libz-sys": ("MIT OR Apache-2.0", "https://github.com/rust-lang/libz-sys"),
-}
+LOCK_FALLBACKS = {}
 HEADER_PARAGRAPHS = (
     "thegn is dual licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).",
     "It is built from the Rust crates and the non-Cargo components listed below. The licence of each crate is the SPDX expression its own manifest declares; the full licence text ships with that crate's source.",

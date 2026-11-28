@@ -5,9 +5,9 @@
 | Tool                            | What it offers                                                         | Decision                                                                                                                                                                                                                                                                                         |
 | ------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | scooter                         | TUI find/replace: toggling, preview, changed-line safety, `--no-tui`   | **UX reference only.** Engine + UI are rebuilt on thegn's substrate; an embedded TUI subprocess would break the layer/keymap/help/theming integration and the palette's no-external-process rule. Its safety mechanism (skip a match whose line changed since search) is adopted.                |
-| fff-search (in-tree)            | warm index, SIMD grep, `GrepMode::{PlainText,Regex}`                   | **Embed (already embedded).** The search tiers reuse `fff_backend::content_search`/`regex_grep`; pagination bounds honored.                                                                                                                                                                      |
+| `ignore` + `regex` (in-process) | gitignore-aware walk and bounded line grep                              | **Use in host.** The search tiers reuse `fff_backend::content_search`/`regex_grep`; pagination bounds honored.                                                                                                                                                                                    |
 | ast-grep                        | AST-pattern search + rewrite, tree-sitter based, JSON CLI, Rust crates | **Integrate as an external CLI behind a seam.** Embedding the crates drags a second copy of many grammars into every build; the CLI with `--json` is stable, and the seam keeps the vendor inside one impl file. Rewrites are _computed_ by ast-grep but _applied_ by thegn's single write path. |
-| skim / television / StringZilla | fuzzy matchers / channel UX / SIMD strings                             | Covered by fff/neo_frizbee; television's channel model belongs to palette plugins (M 168). Not used.                                                                                                                                                                                             |
+| skim / television / StringZilla | fuzzy matchers / channel UX / SIMD strings                             | Fuzzy path ranking uses `neo_frizbee`; television's channel model belongs to palette plugins (M 168). Not used.                                                                                                                                                                                  |
 | SeekStorm / reflex              | full-text / trigram index engines                                      | Out of scope (see proposal non-goals); if a persistent index tier is ever wanted it arrives as another `StructuralSearch`-style seam kind, additive.                                                                                                                                             |
 | octocode                        | embedding/LLM code graph                                               | Excised territory; `semantic-graph` (LSP references) owns code intelligence.                                                                                                                                                                                                                     |
 | doxx / hygg                     | terminal docx/document viewers                                         | Shape adopted as preview _routes_ (extraction off-loop), not subprocess viewers; the drawer can still be configured with them as file tools.                                                                                                                                                     |
@@ -35,7 +35,7 @@ the DB. Per-file "open in editor at match" is an editor-seam handoff.
 core (pure, 95% gate)                      host (I/O)
 SearchSpec {query, mode, case, word,       overlay UI (fields/tree/preview)
   globs, hidden, ignored, structural}      spawn_blocking search worker:
-Match {path, line, span, before,             fff grep / ignore walk / sg --json
+Match {path, line, span, before,             ignore walk / regex / sg --json
   content_hash}                            batches → channel → waker
 render_replacement(match, template)        apply worker: read, verify hash,
 ReplacePlan / skip-if-changed decision       write temp + rename, report
@@ -117,8 +117,10 @@ bytes. No new render substrate.
 
 ## Persistence
 
-None. No SQLite schema change, no `user_version` bump; overlay state is
-in-memory for the session.
+Overlay state remains in-memory for the session. The host's file-search
+ranking cache stores file opens and exact-query completions as namespaced
+keys in the existing `palette_usage` table. Cache failures remove ranking
+boosts without affecting search; this adds no database schema or migration.
 
 ## Open questions
 
@@ -128,6 +130,6 @@ in-memory for the session.
 - Should the structural tier surface language auto-detection or require an
   explicit `--lang` in the overlay? Start explicit (ast-grep's own
   extension-map default), revisit with usage.
-- Multiline textual search (scooter's `-U`): the fff grep tier is line-based;
+- Multiline textual search (scooter's `-U`): the host grep tier is line-based;
   multiline could route through the regex tier reading whole files. Deferred
   unless demanded; the structural tier covers most multiline intents.

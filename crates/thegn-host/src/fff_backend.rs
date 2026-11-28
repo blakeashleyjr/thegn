@@ -1,63 +1,32 @@
-//! fff-search backend — file search for the palette, plus in-process content grep.
-//!
-//! Wraps [`fff_search`] (the Fabulous & Fast File Finder core) for file search,
-//! so the rest of the host talks to a small, thegn-shaped surface instead of
-//! fff's stateful `FilePicker`/LMDB API directly. Content grep uses an in-process
-//! `ignore` + `regex` walk. These synchronous operations are intended to run
-//! from `spawn_blocking`; nothing touches the event loop.
+//! Host-side file search and in-process content grep. Synchronous operations
+//! are intended to run from `spawn_blocking`; nothing touches the event loop.
 //!
 //! Design notes tying into thegn's invariants:
 //!
-//! * **Watcher-less file pickers (0%-idle).** Pickers are built with `watch:
-//!   false` and a synchronous scan (`new_with_shared_state` + `wait_for_scan`),
-//!   so no fff filesystem-watcher thread persists after a search returns. The
-//!   only background threads fff owns are its rayon pools, which park at 0% CPU
-//!   when idle — same shape as tokio's blocking pool. Freshness comes from
-//!   [`rebuild`] (the palette re-warms on Files-mode entry, mirroring the old
-//!   `FileIndex::build` lifecycle).
-//! * **git is the source of truth; the LMDB is a cache.** The frecency /
-//!   query-history store lives beside the SQLite DB under
-//!   `$XDG_STATE_HOME/thegn/fff/` and is strictly best-effort: if it fails to
-//!   open (corruption, version skew) we fall back to `noop()` trackers and file
-//!   ranking simply loses combo-boost — never an error on the user's path.
-//! * **Substrate boundary.** fff (LMDB + vendored libgit2) is used here only
-//!   for file search; grep stays in the host on `ignore` and `regex`. The
-//!   substrate-free core uses `neo_frizbee` directly for in-memory list
-//!   fuzzing.
+//! * **Watcher-less (0%-idle).** `rebuild` performs a synchronous walk and
+//!   retains only paths; no filesystem watcher or worker thread survives.
+//! * **Frecency is a cache.** SQLite tracking is best-effort. Store failures
+//!   only remove ranking boosts.
+//! * **Substrate boundary.** Search remains in the host. The substrate-free
+//!   core uses `neo_frizbee` directly for in-memory list fuzzing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use fff_search::file_picker::FilePicker;
-use fff_search::frecency::FrecencyTracker;
-use fff_search::query_tracker::QueryTracker;
-use fff_search::{
-    FFFMode, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser, SharedFilePicker,
-    SharedFrecency, SharedQueryTracker,
-};
+use thegn_core::store::WorkspaceStore;
 
-/// How long a synchronous scan may take before a search proceeds without it.
-/// A cold scan of a very large tree can take a beat; the palette shows partial
-/// (or empty) results and the next keystroke re-queries the now-warm picker.
-const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+// ── Global state: per-root path caches ───────────────────────────────────────
 
-/// Combo-boost: a query that has repeatedly opened a specific file lifts that
-/// file on the next identical query. Mirrors fff's own defaults; 0 disables.
-const COMBO_BOOST_MULTIPLIER: i32 = 1000;
-const MIN_COMBO_COUNT: u32 = 1;
-
-// ── Global state: per-root picker registry + shared LMDB trackers ─────────────
-
-fn registry() -> &'static Mutex<HashMap<PathBuf, SharedFilePicker>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, SharedFilePicker>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Per-root cache of git-ignored relative paths (pass two of [`file_search`]).
-/// The fff picker excludes ignored files, so they are gathered separately (once
-/// per `rebuild`) and fuzzy-ranked in memory per keystroke.
+/// Ignored files are gathered separately (once per `rebuild`) and fuzzy-ranked
+/// in memory per keystroke.
 fn ignored_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
     static IGNORED: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> = OnceLock::new();
     IGNORED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -72,7 +41,7 @@ const MAX_IGNORED: usize = 50_000;
 fn compute_ignored(root: &Path) -> Vec<String> {
     // `--others --ignored --exclude-standard` = files present but git-ignored;
     // `-z` = NUL-separated so paths with odd bytes survive. This is the precise
-    // complement of the fff (non-ignored) set.
+    // complement of the non-ignored set.
     #[expect(clippy::disallowed_methods)] // blocking git; called from spawn_blocking
     let out = thegn_core::util::git_cmd(root)
         .args([
@@ -112,79 +81,31 @@ fn ignored_for(root: &Path) -> Arc<Vec<String>> {
     v
 }
 
-fn fff_dir() -> PathBuf {
-    thegn_core::util::xdg_state_home().join("thegn").join("fff")
+fn walk_paths(root: &Path) -> Vec<String> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .sort_by_file_name(|left, right| left.cmp(right))
+        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"));
+    builder
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            entry
+                .path()
+                .strip_prefix(root)
+                .ok()
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
 }
 
-/// Process-wide file-access frecency store (best-effort; `noop` on failure).
-fn frecency() -> &'static SharedFrecency {
-    static FRECENCY: OnceLock<SharedFrecency> = OnceLock::new();
-    FRECENCY.get_or_init(|| {
-        let shared = SharedFrecency::default();
-        let _ = std::fs::create_dir_all(fff_dir()); // best-effort: dir prep: a later write reports the real failure
-        match FrecencyTracker::open(fff_dir().join("frecency")) {
-            Ok(tracker) => {
-                if shared.init(tracker).is_err() {
-                    return SharedFrecency::noop();
-                }
-                shared
-            }
-            Err(e) => {
-                tracing::debug!("fff frecency open failed, ranking without it: {e}");
-                SharedFrecency::noop()
-            }
-        }
-    })
-}
-
-/// Process-wide query→file combo-boost store (best-effort; `noop` on failure).
-fn query_tracker() -> &'static SharedQueryTracker {
-    static QUERIES: OnceLock<SharedQueryTracker> = OnceLock::new();
-    QUERIES.get_or_init(|| {
-        let shared = SharedQueryTracker::default();
-        let _ = std::fs::create_dir_all(fff_dir()); // best-effort: dir prep: a later write reports the real failure
-        match QueryTracker::open(fff_dir().join("queries")) {
-            Ok(tracker) => {
-                if shared.init(tracker).is_err() {
-                    return SharedQueryTracker::noop();
-                }
-                shared
-            }
-            Err(e) => {
-                tracing::debug!("fff query tracker open failed, no combo-boost: {e}");
-                SharedQueryTracker::noop()
-            }
-        }
-    })
-}
-
-// ── Picker lifecycle ──────────────────────────────────────────────────────────
-
-/// Build a fresh watcher-less picker for `root` and synchronously scan it.
-/// Blocking — call from `spawn_blocking`.
-fn build_picker(root: &Path) -> Option<SharedFilePicker> {
-    let shared = SharedFilePicker::default();
-    let opts = FilePickerOptions {
-        base_path: root.to_string_lossy().into_owned(),
-        mode: FFFMode::Neovim,
-        // No persistent fs-watcher thread — see module docs (0%-idle invariant).
-        watch: false,
-        ..Default::default()
-    };
-    if let Err(e) = FilePicker::new_with_shared_state(shared.clone(), frecency().clone(), opts) {
-        tracing::debug!("fff picker build failed for {}: {e}", root.display());
-        return None;
-    }
-    // Wait for the initial scan so the first search sees a populated index.
-    shared.wait_for_scan(SCAN_TIMEOUT);
-    Some(shared)
-}
-
-/// Force a fresh scan of `root`, replacing any cached picker. Returns the warm
-/// handle. Called when (re)entering Files mode — mirrors the old
-/// `FileIndex::build` "rebuild on mode entry" lifecycle. Blocking.
-pub fn rebuild(root: &Path) -> Option<SharedFilePicker> {
-    let handle = build_picker(root)?;
+/// Force a fresh synchronous, watcher-free scan of `root`. Blocking.
+pub fn rebuild(root: &Path) -> Option<Arc<Vec<String>>> {
+    let handle = Arc::new(walk_paths(root));
     if let Ok(mut reg) = registry().lock() {
         reg.insert(root.to_path_buf(), handle.clone());
     }
@@ -196,9 +117,9 @@ pub fn rebuild(root: &Path) -> Option<SharedFilePicker> {
     Some(handle)
 }
 
-/// Get the cached picker for `root`, building (and caching) one if absent.
+/// Get the cached paths for `root`, building (and caching) them if absent.
 /// Blocking on first use per root.
-fn picker_for(root: &Path) -> Option<SharedFilePicker> {
+fn paths_for(root: &Path) -> Option<Arc<Vec<String>>> {
     if let Ok(reg) = registry().lock()
         && let Some(handle) = reg.get(root)
     {
@@ -216,24 +137,19 @@ pub struct PathHit {
     pub score: u32,
 }
 
-/// Fuzzy file-path search over `root`, in two passes: tracked/non-ignored files
-/// (fff, frecency- and combo-boost-weighted) rank first, then git-ignored files
-/// surface after them (fuzzy-ranked). See [`merge_two_pass`]. Blocking.
+/// Fuzzy file-path search over `root`: non-ignored files rank before ignored
+/// files, with best-effort SQLite frecency and query completion boosts.
 pub fn file_search(root: &Path, query: &str, limit: usize) -> Vec<PathHit> {
-    let pass1 = file_search_tracked(root, query, limit);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let (frecency, combo) = ranking_boosts(root, query);
+    let pass1 = file_search_paths(root, query, false, limit, &frecency, &combo);
     // Empty query shows the tracked list only — ignored files would flood it.
     let pass2 = if query.is_empty() {
         Vec::new()
     } else {
-        let ignored = ignored_for(root);
-        let refs: Vec<&str> = ignored.iter().map(String::as_str).collect();
-        fuzzy_rank(query, &refs)
-            .into_iter()
-            .map(|(i, score)| PathHit {
-                path: ignored[i].clone(),
-                score: u32::from(score),
-            })
-            .collect()
+        file_search_paths(root, query, true, MAX_IGNORED, &frecency, &combo)
     };
     merge_two_pass(pass1, pass2, limit)
 }
@@ -259,48 +175,69 @@ pub fn merge_two_pass(pass1: Vec<PathHit>, pass2: Vec<PathHit>, limit: usize) ->
     out
 }
 
-/// Tracked/non-ignored fuzzy file search (fff picker) — pass one of
-/// [`file_search`]. Frecency- and combo-boost-weighted. Blocking.
-fn file_search_tracked(root: &Path, query: &str, limit: usize) -> Vec<PathHit> {
-    let Some(shared) = picker_for(root) else {
+/// Fuzzy-rank cached paths, optionally restricting to git-ignored paths.
+fn file_search_paths(
+    root: &Path,
+    query: &str,
+    only_ignored: bool,
+    limit: usize,
+    frecency: &HashMap<PathBuf, u32>,
+    combo: &HashMap<String, u32>,
+) -> Vec<PathHit> {
+    let Some(paths) = paths_for(root) else {
         return Vec::new();
     };
-    let Ok(guard) = shared.read() else {
-        return Vec::new();
+    let ignored_paths = ignored_for(root);
+    let ignored: HashSet<&str> = ignored_paths.iter().map(String::as_str).collect();
+    let source = if only_ignored {
+        ignored_paths.as_ref()
+    } else {
+        paths.as_ref()
     };
-    let Some(picker) = guard.as_ref() else {
-        return Vec::new();
-    };
-
-    let parsed = QueryParser::default().parse(query);
-    let qt_guard = query_tracker().read().ok(); // best-effort: advisory tracking: a poisoned lock just skips frecency/query tracking
-    let qt = qt_guard.as_ref().and_then(|g| g.as_ref());
-
-    let result = picker.fuzzy_search(
-        &parsed,
-        qt,
-        FuzzySearchOptions {
-            max_threads: 0,
-            combo_boost_score_multiplier: COMBO_BOOST_MULTIPLIER,
-            min_combo_count: MIN_COMBO_COUNT,
-            pagination: PaginationArgs { offset: 0, limit },
-            ..Default::default()
-        },
-    );
-
-    // Items arrive already ranked best-first; synthesize a strictly decreasing
-    // score so any stable re-sort downstream preserves fff's order without us
-    // coupling to fff's internal `Score` representation.
-    let total = result.items.len();
-    result
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| PathHit {
-            path: item.relative_path(picker),
-            score: (total - i) as u32,
+    let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+    let mut hits: Vec<PathHit> = fuzzy_rank(query, &refs)
+        .into_iter()
+        .filter(|(index, _)| only_ignored || !ignored.contains(source[*index].as_str()))
+        .map(|(index, score)| {
+            let path = source[index].clone();
+            let abs = root.join(&path);
+            let boost = frecency.get(&abs).copied().unwrap_or(0)
+                .saturating_add(combo.get(&path).copied().unwrap_or(0));
+            PathHit {
+                path,
+                score: u32::from(score).saturating_add(boost),
+            }
         })
-        .collect()
+        .collect();
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    hits.truncate(limit);
+    hits
+}
+
+fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<String, u32>) {
+    let Ok(db) = thegn_core::db::Db::open() else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let Ok(usage) = db.palette_usage() else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let root_key = root.to_string_lossy();
+    let path_prefix = format!("file-search:path:{root_key}:");
+    let query_prefix = format!("file-search:query:{root_key}:{query}:");
+    let mut frecency = HashMap::new();
+    let mut combo = HashMap::new();
+    for (key, count, last_used) in usage {
+        let score = thegn_core::frecency::score(count, last_used, now);
+        if let Some(path) = key.strip_prefix(&path_prefix) {
+            frecency.insert(root.join(path), (score * 20.0).min(20_000.0) as u32);
+        } else if let Some(path) = key.strip_prefix(&query_prefix) {
+            combo.insert(path.to_string(), (score * 1000.0).min(100_000.0) as u32);
+        }
+    }
+    (frecency, combo)
 }
 
 /// A content (grep) match, in thegn's shape.
@@ -486,20 +423,15 @@ fn glob_match(glob: &str, path: &str) -> bool {
 
 // ── Frecency recording ────────────────────────────────────────────────────────
 
-/// Record that `rel_path` (relative to `root`) was opened for `query`, feeding
-/// fff's frecency + combo-boost stores. Best-effort; never fails the open.
+/// Record that `rel_path` (relative to `root`) was opened for `query`.
+/// Best-effort; never fails the open.
 pub fn record_open(root: &Path, query: &str, rel_path: &str) {
-    let abs = root.join(rel_path);
-    if let Ok(guard) = frecency().read()
-        && let Some(tracker) = guard.as_ref()
-    {
-        let _ = tracker.track_access(&abs); // best-effort: advisory tracking: a failed record just loses one frecency point
-    }
-    if let Ok(mut guard) = query_tracker().write()
-        && let Some(tracker) = guard.as_mut()
-    {
-        let _ = tracker.track_query_completion(query, root, &abs); // best-effort: advisory tracking: a failed record just loses one query-completion hint
-    }
+    let Ok(db) = thegn_core::db::Db::open() else { return };
+    let root_key = root.to_string_lossy();
+    let path_key = format!("file-search:path:{root_key}:{rel_path}");
+    let query_key = format!("file-search:query:{root_key}:{query}:{rel_path}");
+    let _ = db.bump_palette_usage(&path_key);
+    let _ = db.bump_palette_usage(&query_key);
 }
 
 // ── In-memory list fuzzing (nucleo replacement, via neo_frizbee) ──────────────
@@ -523,6 +455,17 @@ pub fn fuzzy_rank(needle: &str, haystacks: &[&str]) -> Vec<(usize, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_walk_includes_dotfiles_and_skips_git_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".hidden"), "hidden").unwrap();
+        std::fs::write(root.join(".git/config"), "metadata").unwrap();
+
+        assert_eq!(walk_paths(root), vec![".hidden".to_string()]);
+    }
 
     #[test]
     fn plain_text_grep_is_literal_and_smart_case() {

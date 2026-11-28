@@ -5,7 +5,6 @@
   makeWrapper,
   installShellFiles,
   makeDesktopItem,
-  zlib,
   git,
   fzf,
   gum,
@@ -49,7 +48,7 @@ in
     dontAutoPatchelf = true;
 
     nativeBuildInputs = [autoPatchelfHook makeWrapper installShellFiles];
-    buildInputs = [stdenv.cc.cc.lib zlib];
+    buildInputs = [stdenv.cc.cc.lib];
 
     installPhase = ''
       if [ ! -f thegn ] || [ ! -x thegn ]; then

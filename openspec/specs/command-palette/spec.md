@@ -5,8 +5,8 @@
 The command palette is the in-process launcher and search surface: a single
 keybind opens a fuzzy palette that can run any bound action, launch a program,
 jump to any workspace/worktree, open files, and search file contents. It is a
-native TUI with prefix-routed modes backed by a fuzzy matcher and embedded
-ripgrep.
+native TUI with prefix-routed modes backed by an in-process fuzzy matcher and
+ignore-aware content search.
 
 ## Requirements
 
@@ -26,7 +26,7 @@ A keybind SHALL open a fuzzy command palette that searches bound actions, launch
 
 ### Requirement: Prefix-routed search modes
 
-The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols); Content/Files searches MUST use the fuzzy matcher and embedded ripgrep rather than shelling out to an external palette process.
+The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
 
 #### Scenario: Content search mode
 
@@ -40,6 +40,10 @@ in a first pass and gitignored or untracked files surface in a second pass after
 them, ensuring a tracked file outranks a gitignored file at an equal fuzzy score
 while still keeping gitignored files reachable; this ranking uses the existing
 fuzzy matcher and depends on no AI/agent layer.
+
+File ranking MAY apply best-effort frecency and exact-query completion boosts
+from the existing SQLite state database. Failure to read or write those cache
+tables MUST leave file search available without the boosts.
 
 #### Scenario: Tracked files rank before gitignored at equal score
 

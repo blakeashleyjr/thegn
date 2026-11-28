@@ -123,17 +123,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "registry",
 ] }
 ignore = "0.4.26"
-# fff — Fabulous & Fast File Finder. `fff-search` is the stateful engine (warm
-# in-memory index + LMDB frecency/combo-boost + SIMD fuzzy + multi-mode grep);
-# lives only in the host crate (pulls heed/LMDB + vendored libgit2, so never in
-# the substrate-free core). `neo_frizbee` is fff's underlying pure-Rust SIMD
-# matcher — used directly for in-memory list fuzzing (replaces nucleo-matcher),
-# including in core (C-dep-free, cross-compilable). Pinned to the exact nightly:
-# fff publishes only prereleases (no stable line yet).
-fff-search = "=0.10.6-nightly.611dd87"
-# Tracks the `neo_frizbee` minor that `fff-search` pins, so the lock holds ONE
-# copy (THE-680). Bump the two together: a newer line here alone re-adds the
-# duplicate until fff moves.
+# Pure-Rust SIMD fuzzy matcher used for in-memory list fuzzing in core and host.
 neo_frizbee = "0.11"
 futures = "0.3"
 # --- native host substrate (Phase 1+) ---

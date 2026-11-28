@@ -16,8 +16,6 @@
 ## Native libraries compiled into the binary
 
 - SQLite (bundled by `libsqlite3-sys`, via `rusqlite`): public domain. No obligation.
-- libgit2 1.9.7 (vendored by `libgit2-sys`, pulled in by the file-search engine in the host crate): GPL-2.0 with the libgit2 linking exception, which grants unlimited permission to link the compiled library into other programs and distribute the result without restriction. It also bundles xdiff (LGPL-2.1-or-later), PCRE2 (BSD), zlib, llhttp (MIT) and ntlmclient. Obligation: include its copyright and licence text (shipped in the `libgit2-sys` source on crates.io) and do not modify libgit2 files without publishing the changes. The Rust binding crate itself is `MIT OR Apache-2.0`.
-- LMDB (bundled by `lmdb-master-sys`, via `heed`): OpenLDAP Public License 2.8, Copyright 2011-2021 Howard Chu, Symas Corp. The crate metadata says `Apache-2.0`, which describes only the Rust binding. Obligation: binary redistributions must reproduce the copyright notice and licence text below.
 - whisper.cpp and ggml (bundled by `whisper-rs-sys`, only in builds with `voice-native` or `voice-metal`): MIT, Copyright (c) 2023-2024 The ggml authors. The binding crate is `Unlicense` (`whisper-rs` is `Unlicense` too). Obligation: keep the MIT notice when such a build is distributed.
 - `ring`: see above.
 
@@ -73,17 +71,6 @@ Third-party notice carried by `cfg_aliases` 0.1.1 and 0.2.2 (`NOTICES.md`):
 The `cfg_aliases!` macro uses a lot of the code from the
 `tectonic_cfg_support::target_cfg!` macro, which is under the MIT License.
 Copyright (c) the Tectonic Project contributors.
-```
-
-OpenLDAP Public License 2.8 notice for LMDB:
-
-```text
-Copyright 2011-2021 Howard Chu, Symas Corp. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted only as authorized by the OpenLDAP Public License
-(version 2.8, 17 August 2003), a copy of which is distributed with the
-lmdb-master-sys source at lmdb/libraries/liblmdb/LICENSE.
 ```
 
 MIT notice for whisper.cpp and ggml, and for the vendored yazi git plugin:

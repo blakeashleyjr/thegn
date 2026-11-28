@@ -145,7 +145,7 @@
         version = cargoVersion;
         # Must match nix/package.nix: native dictation is a default feature.
         nativeBuildInputs = [pkgs.pkg-config pkgs.cmake pkgs.rustPlatform.bindgenHook];
-        buildInputs = [pkgs.zlib] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
+        buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
         dontUseCmakeConfigure = true;
         cargoExtraArgs = "-p thegn-host --bin thegn --features iroh";
         doCheck = false;
@@ -319,9 +319,8 @@
       };
 
       # mingw-w64 cross C toolchain for `just check-cross`'s whole-workspace
-      # windows-gnu leg. `cargo check` still runs build scripts, and libz-sys /
-      # libgit2-sys compile C, so without a cross cc the check dies with
-      # "implicit declaration of function 'lseek'".
+      # windows-gnu leg. `cargo check` still runs build scripts, and ring plus
+      # bundled SQLite compile C, so without a cross cc those checks fail.
       #
       # This used to live ONLY in devenv.nix, which meant `just check-cross`
       # passed in a devenv shell and failed under a bare `nix develop` — exactly
@@ -532,19 +531,13 @@
         # than the binary is refused outright (THEGN_ALLOW_SCHEMA_DOWNGRADE=1
         # restores the old tolerant read-only behaviour).
         export PATH="$PWD/target/debug:$PATH"
-        # Point pkg-config at the nix zlib/openssl .pc files. Without this,
+        # Point pkg-config at the nix OpenSSL .pc files. Without this,
         # PKG_CONFIG_PATH is empty and pkg-config falls back to its host
-        # default search path (/usr/lib/.../pkgconfig). On hosts whose
-        # /usr/lib/pkgconfig advertises `includedir=/usr/include` (e.g. Sprite
-        # microVMs), libz-sys/openssl-sys then export that path and libgit2-sys
-        # compiles its vendored C with `-I /usr/include`, dragging in the host
-        # glibc headers ahead of nix's — which fails outright when the host
-        # /usr/include is a partial dev tree (missing bits/types/once_flag.h).
-        # Prepending the nix .pc dirs makes the nix libs win; LIBZ_SYS_STATIC
-        # vendors zlib as a belt-and-suspenders. Hermetic on every host.
-        # (nix ships zlib's .pc under share/pkgconfig, openssl's under lib/pkgconfig.)
-        export PKG_CONFIG_PATH="${pkgs.zlib.dev}/lib/pkgconfig:${pkgs.zlib.dev}/share/pkgconfig:${pkgs.openssl.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        export LIBZ_SYS_STATIC=1
+        # default search path (/usr/lib/.../pkgconfig). This keeps any system
+        # native build dependencies hermetic on hosts whose pkg-config points
+        # into a partial host dev tree.
+        # (nix ships OpenSSL's .pc under lib/pkgconfig.)
+        export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         # Link with mold on the linux-gnu host triple — cuts incremental link
         # time for every cargo invocation (build/clippy/test/coverage), so the
         # pre-push gate and all `nix develop --command just …` CI jobs are
@@ -885,9 +878,8 @@
             pkgs.cargo-nextest
             # `just test-packaging` runs the pure release-policy Python suite.
             (pkgs.python3.withPackages (ps: [ps.pyyaml]))
-            # libgit2-sys → libz-sys wants pkg-config + zlib; sqlite is vendored.
+            # Native SQLite/ring build scripts and optional Linux ALSA probing.
             pkgs.pkg-config
-            pkgs.zlib
           ]
           ++ voiceNativeInputs;
       };
