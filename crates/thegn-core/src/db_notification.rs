@@ -528,29 +528,59 @@ impl NotificationStore for Db {
         } else {
             "plain"
         };
-        self.conn().execute(
-            r#"INSERT INTO agent_dispatches
-                 (issue_id,worktree_path,agent_name,dispatched_at_ms,status,
-                  stage,parent_id,session_id,artifact_path,chunk_path,dispatch_kind)
-               VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10)"#,
-            params![
-                new.issue_id,
-                new.worktree_path,
-                new.agent_name,
-                // MILLISECONDS: the column is `dispatched_at_ms` and every
-                // reader treats it as such (the board's age, the sidebar's
-                // blocked-since). `util::now()` here stored seconds, which made
-                // a fresh row read as dispatched in 1970.
-                util::now_ms(),
-                new.stage,
-                new.parent_id,
-                new.session_id,
-                new.artifact_path,
-                new.chunk_path,
-                kind,
-            ],
-        )?;
-        Ok(self.conn().last_insert_rowid())
+        // The default handoff path contains the allocated row id. Keep its
+        // assignment in the same savepoint as insertion so every caller,
+        // including low-level daemon/API paths, creates a publishable stage
+        // identity rather than a permanently artifactless stage row. This
+        // savepoint also composes with callers that already own a transaction.
+        self.conn().execute_batch("SAVEPOINT put_dispatch_artifact")?;
+        let inserted = (|| -> Result<i64> {
+            self.conn().execute(
+                r#"INSERT INTO agent_dispatches
+                     (issue_id,worktree_path,agent_name,dispatched_at_ms,status,
+                      stage,parent_id,session_id,artifact_path,chunk_path,dispatch_kind)
+                   VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10)"#,
+                params![
+                    new.issue_id,
+                    new.worktree_path,
+                    new.agent_name,
+                    // MILLISECONDS: the column is `dispatched_at_ms` and every
+                    // reader treats it as such (the board's age, the sidebar's
+                    // blocked-since). `util::now()` here stored seconds, which made
+                    // a fresh row read as dispatched in 1970.
+                    util::now_ms(),
+                    new.stage,
+                    new.parent_id,
+                    new.session_id,
+                    new.artifact_path,
+                    new.chunk_path,
+                    kind,
+                ],
+            )?;
+            let id = self.conn().last_insert_rowid();
+            if let Some(stage) = new.stage
+                && new.artifact_path.is_none()
+            {
+                let artifact = crate::pipeline_run::artifact_path(new.issue_id, stage, id);
+                self.conn().execute(
+                    "UPDATE agent_dispatches SET artifact_path=?1 WHERE id=?2",
+                    params![artifact, id],
+                )?;
+            }
+            Ok(id)
+        })();
+        match inserted {
+            Ok(id) => {
+                self.conn().execute_batch("RELEASE put_dispatch_artifact")?;
+                Ok(id)
+            }
+            Err(error) => {
+                self.conn().execute_batch(
+                    "ROLLBACK TO put_dispatch_artifact; RELEASE put_dispatch_artifact",
+                )?;
+                Err(error)
+            }
+        }
     }
 
     /// Update the status of a dispatch. Stores the typed status's canonical

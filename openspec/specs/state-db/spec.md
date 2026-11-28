@@ -362,11 +362,14 @@ never-reset-user-data contract applies.
 
 The `agent_dispatches` roster SHALL carry, per row, the pipeline stage it
 belongs to, the row it was chunked out of, the session running it, and the path
-of its handoff artifact. All four are optional: a dispatch made outside a
-pipeline, and every row written before the columns existed, MUST read back as
-absent with no change in behaviour. The artifact field SHALL hold a **pointer**
-to a file committed in the worktree, never the artifact's content — git remains
-the source of truth for what a stage produced.
+of its handoff artifact. A dispatch made outside a pipeline MAY have no stage
+or artifact. A stage row SHALL receive its deterministic row-id-based artifact
+path in the same insertion transaction, including when inserted through a
+low-level database API. Historical stage rows whose artifact cannot be
+established SHALL remain held and MUST NOT be treated as plain dispatches. The
+artifact field SHALL hold a **pointer** to a file committed in the worktree,
+never the artifact's content — git remains the source of truth for what a
+stage produced.
 
 These columns are **structure, not judgment**: the system SHALL store, group and
 render them, and MUST NOT advance a stage, enforce a stage's concurrency, or
@@ -386,6 +389,13 @@ expire a stage on a timeout. Stage transitions belong to the supervising agent.
   and an artifact path
 - **THEN** reading the roster back returns all four alongside the existing
   fields, from both the whole-roster read and the by-id read
+
+#### Scenario: A stage row inserted without an artifact gets its durable identity
+
+- **WHEN** any database insertion path creates a row with a non-blank stage and
+  no explicit artifact path
+- **THEN** the deterministic row-id-based artifact path is stored before the
+  insertion transaction commits, while a plain dispatch keeps no artifact
 
 #### Scenario: The roster is not a scheduler
 
