@@ -7,9 +7,10 @@ one surface row per damaged row. Complete pane snapshots clear accumulated
 damage because the full compose supersedes it. Emulators without damage-aware
 snapshots retain the existing full-compose fallback.
 
-For a 200×60 pane, the previous single-cell path visited 12,000 cells when
-copying the snapshot, composing, and diffing. The new copy and compose visit at
-most 400 cells for two damaged rows. A framed pane's diff scans at most 202
-columns per changed row (content plus its two frame columns), or 404 cells for
-two rows. The combined upper bound is about 1,208 cell visits, down from
-36,000. A one-row update is about 600 visits.
+For a framed 200×60 pane, the previous single-cell path copied 12,000 emulator
+cells, composed 12,000 cells, and diffed a 202×62 frame (12,524 cells): about
+36,524 cell visits. The new copy and compose visit at most 400 cells for two
+full-width damaged rows. The frame diff scans at most 202 columns per changed
+row (content plus its two frame columns), or 404 cells for two rows. The
+combined upper bound is 1,204 cell visits. A one-row update is at most 602
+visits. Narrow damage spans reduce the copy and compose counts further.
