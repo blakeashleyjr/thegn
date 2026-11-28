@@ -517,14 +517,20 @@ fn claude_credentials(home: &Path) -> Option<thegn_core::usage::ClaudeCreds> {
 /// Read `<home>/.claude.json` for the account's identity (email / org / tiers).
 /// Absent on a home that has only ever been used headlessly, hence optional.
 fn claude_identity(home: &UsageHome) -> Option<thegn_core::usage::ClaudeIdentity> {
+    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    let (local, fallback) = claude_identity_paths(home, home_env.as_deref());
+    claude_identity_at(&local, fallback.as_deref())
+}
+
+fn claude_identity_paths(home: &UsageHome, home_env: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     let local = home.dir.join(".claude.json");
-    let fallback = std::env::var_os("HOME")
-        .map(|root| PathBuf::from(root).join(".claude"))
+    let fallback = home_env
+        .map(|root| root.join(".claude"))
         .filter(|default_home| {
             home.origin == HomeOrigin::Default && default_home.as_path() == home.dir.as_path()
         })
         .map(|default_home| default_home.parent().unwrap_or(&default_home).join(".claude.json"));
-    claude_identity_at(&local, fallback.as_deref())
+    (local, fallback)
 }
 
 fn claude_identity_at(
@@ -754,7 +760,15 @@ mod tests {
             &fallback,
             br#"{"oauthAccount":{"emailAddress":"person@example.com","organizationName":"Acme"}}"#,
         ).unwrap();
-        let identity = claude_identity_at(&default_home.join(".claude.json"), Some(&fallback))
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: default_home,
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        let (local, fallback_path) = claude_identity_paths(&home, Some(root.path()));
+        assert_eq!(fallback_path.as_deref(), Some(fallback.as_path()));
+        let identity = claude_identity_at(&local, fallback_path.as_deref())
             .expect("home-level identity fallback");
         assert_eq!(identity.email.as_deref(), Some("person@example.com"));
     }
