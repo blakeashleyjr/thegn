@@ -153,4 +153,3 @@ clear diagnostic if Python or the host atomic rename primitive is unavailable.
 - **THEN** the new complete bundle remains active
 - **AND** the generator reports and preserves the old cleanup residue without
   swapping a partially removed old generation back into the app path
-
