@@ -12469,6 +12469,10 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                 }
+                GitOpResult::UndoHistoryUnavailable(message) => {
+                    rehydrate = false;
+                    model.status = message;
+                }
                 GitOpResult::Output(text) => {
                     if text.trim().is_empty() {
                         model.status = format!("{} ✓ (no output)", done.label);

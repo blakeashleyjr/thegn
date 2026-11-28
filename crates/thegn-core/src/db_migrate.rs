@@ -2818,6 +2818,17 @@ pub(crate) fn migrate_v119(conn: &Connection) -> Result<Vec<String>> {
     Ok(collisions.into_iter().collect())
 }
 
+/// v120: legacy undo marks were keyed by `GitLoc::path()`. Keep only marks
+/// whose key is still a registered host-side worktree key; remote sandbox
+/// paths such as `/workspace` are ambiguous and cannot be safely reassigned.
+pub(crate) fn migrate_v120(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM undo_marks
+         WHERE worktree NOT IN (SELECT worktree FROM worktrees)",
+        [],
+    )?)
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -5401,6 +5412,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM remote_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn v120_keeps_registered_host_marks_and_drops_ambiguous_sandbox_marks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE worktrees (worktree TEXT PRIMARY KEY);
+             CREATE TABLE undo_marks (
+               worktree TEXT NOT NULL, sha TEXT NOT NULL, ts INTEGER NOT NULL,
+               PRIMARY KEY (worktree, sha)
+             );
+             INSERT INTO worktrees(worktree) VALUES('/host/checkout');
+             INSERT INTO undo_marks VALUES('/host/checkout', 'local-oid', 1);
+             INSERT INTO undo_marks VALUES('/workspace', 'ambiguous-oid', 2);",
+        )
+        .unwrap();
+
+        assert_eq!(super::migrate_v120(&conn).unwrap(), 1);
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT worktree, sha FROM undo_marks")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![("/host/checkout".into(), "local-oid".into())]);
+        assert_eq!(super::migrate_v120(&conn).unwrap(), 0);
     }
 
     #[test]
