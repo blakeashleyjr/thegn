@@ -4601,7 +4601,11 @@ mod tests {
             .unwrap();
         assert_eq!(db.dispatch_kind(stage).unwrap().as_deref(), Some("stage"));
         assert_eq!(
-            db.get_dispatch(stage).unwrap().unwrap().artifact_path.as_deref(),
+            db.get_dispatch(stage)
+                .unwrap()
+                .unwrap()
+                .artifact_path
+                .as_deref(),
             Some(crate::pipeline_run::artifact_path("linear:KIND-S", "code", stage).as_str())
         );
         assert_eq!(db.dispatch_kind(plain).unwrap().as_deref(), Some("plain"));
@@ -8069,7 +8073,8 @@ mod tests {
                 &format!("linear:INTERLEAVE-X{round}"),
                 &format!("/wt/interleave-x{round}"),
             );
-            a_db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            // A relaunched row is `spawning` until its replacement is published.
+            a_db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
                 .unwrap();
             a_db.stamp_dispatch_run(id, "park-session", "park.md")
                 .unwrap();
@@ -8084,7 +8089,7 @@ mod tests {
                     a_barrier.wait();
                     a_db.compare_and_set_dispatch_retry_park_run(
                         a_run,
-                        AgentDispatchStatus::Running,
+                        AgentDispatchStatus::Spawning,
                         "transport parked",
                     )
                 });
@@ -8092,7 +8097,7 @@ mod tests {
                     b_barrier.wait();
                     b_db.compare_and_set_dispatch_retry_run(
                         id,
-                        AgentDispatchStatus::Running,
+                        AgentDispatchStatus::Spawning,
                         "relaunch-session",
                         "relaunch.md",
                     )
@@ -8251,6 +8256,30 @@ mod tests {
                     .unwrap();
             }
             let row_after_bump = run_fence_row_snapshot(&db, id);
+            // A transition the status machine forbids is refused up front as a
+            // typed error, for the stale and the fresh run alike, and leaves the
+            // row untouched; the run fence only decides the legal cells.
+            if !set_status_transition_allowed(parsed, AgentDispatchStatus::Failed) {
+                for run in [&stale, &db.dispatch_run_ref(id).unwrap().unwrap()] {
+                    let error = db
+                        .compare_and_set_dispatch_status_run(
+                            run,
+                            parsed,
+                            AgentDispatchStatus::Failed,
+                            None,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<DispatchTransitionConflict>(),
+                            Some(DispatchTransitionConflict::Illegal { .. })
+                        ),
+                        "{stored}: {error:#}"
+                    );
+                }
+                assert_eq!(run_fence_row_snapshot(&db, id), row_after_bump, "{stored}");
+                continue;
+            }
             // The zombie legacy row's stale cell is refused by the status clause,
             // not the run fence.
             assert!(
