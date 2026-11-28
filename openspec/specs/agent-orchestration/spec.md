@@ -201,6 +201,44 @@ output MUST NOT be replayed into the finisher prompt.
 - **THEN** claims against that stage are refused while the rows remain open,
   and the refusal reports how many of the occupants have already exited
 
+### Requirement: Pipeline issue aliases have one safe artifact identity
+
+Pipeline admission SHALL compare prefixed and unprefixed aliases as the same
+issue while keeping different provider identities distinct. A pipeline artifact
+directory SHALL include the canonical provider identity so accepted issues
+from different providers cannot share a directory. Existing roster issue ids
+SHALL be normalized during migration; an unprefixed alias MAY be assigned to a
+provider only when that provider is unambiguous. Ambiguous aliases MUST remain
+unchanged and MUST be reported, never merged silently. Stage exit attribution
+MUST continue to select the exact roster row even when its issue id is an
+alias of another stage's issue id. Existing artifact paths MUST remain valid
+through migration; new rows use the provider-qualified directory.
+
+#### Scenario: Distinct providers receive separate artifact directories
+
+- **WHEN** pipeline rows are admitted for the same key from two providers
+- **THEN** each row's artifact directory includes its provider and the paths do
+  not collide
+
+#### Scenario: An unambiguous legacy alias is migrated
+
+- **WHEN** a roster contains an unprefixed issue key and rows from exactly one
+  provider for that key
+- **THEN** migration assigns the unprefixed rows to that provider identity
+
+#### Scenario: An ambiguous legacy alias is reported and retained
+
+- **WHEN** a roster contains an unprefixed key and rows from multiple
+  providers for that key
+- **THEN** migration reports the collision and leaves the unprefixed identity
+  unchanged
+
+#### Scenario: A stage exit resolves through an issue alias
+
+- **WHEN** stages for one issue use prefixed and unprefixed issue ids and one
+  stage session exits
+- **THEN** attribution selects the row bound to that session
+
 ### Requirement: One monitor owns a pipeline at a time
 
 thegn SHALL provide a durable, expiring lease that a supervising process takes

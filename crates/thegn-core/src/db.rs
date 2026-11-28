@@ -246,7 +246,9 @@ mod db_open_memo;
 /// v118: remote_health (latest + previous sampler reading per remote sandbox)
 /// and remote_events (bounded journal), OpenSpec remote-sandbox-visibility
 /// (THE-2712). Purely additive new tables.
-pub const SCHEMA_VERSION: i64 = 118;
+/// v119: canonicalize pipeline roster issue identities, resolving unprefixed
+/// aliases only when one provider is present and reporting ambiguous aliases.
+pub const SCHEMA_VERSION: i64 = 119;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2678,6 +2680,15 @@ impl Db {
         crate::db_migrate::migrate_v116(&conn)?;
         crate::db_migrate::migrate_v117(&conn)?;
         crate::db_migrate::migrate_v118(&conn)?;
+        if ver < 119 {
+            for collision in crate::db_migrate::migrate_v119(&conn)? {
+                tracing::warn!(
+                    target: "thegn::db",
+                    collision = %collision,
+                    "pipeline roster issue alias is ambiguous; leaving the unprefixed identity unchanged"
+                );
+            }
+        }
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;

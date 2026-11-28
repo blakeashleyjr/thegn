@@ -2234,7 +2234,7 @@ fn verify_facts_observed(
         None => pipeline_run::ArtifactIdentity::NotPipeline,
         Some(stage) => {
             let expected = pipeline_run::artifact_path(&row.issue_id, stage, row.id);
-            if artifact == expected {
+            if pipeline_run::artifact_path_matches(&row.issue_id, stage, row.id, &artifact) {
                 pipeline_run::ArtifactIdentity::Canonical
             } else {
                 pipeline_run::ArtifactIdentity::Mismatch { expected }
