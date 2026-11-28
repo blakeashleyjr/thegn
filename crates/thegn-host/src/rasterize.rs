@@ -180,16 +180,8 @@ where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
     let mut allowed = Vec::new();
-    let mut host_home = None;
-    let mut has_puppeteer_cache = false;
     for (key, value) in host {
         let key_text = key.to_string_lossy().into_owned();
-        if key_text.eq_ignore_ascii_case("HOME") {
-            host_home = Some(value.clone());
-        }
-        if key_text.eq_ignore_ascii_case("PUPPETEER_CACHE_DIR") {
-            has_puppeteer_cache = true;
-        }
         if key_text.eq_ignore_ascii_case("PATH") {
             let absolute: Vec<_> = std::env::split_paths(&value)
                 .filter(|entry| entry.is_absolute())
@@ -201,8 +193,6 @@ where
         } else if key_text.eq_ignore_ascii_case("LANG")
             || key_text.eq_ignore_ascii_case("TZ")
             || key_text.to_ascii_uppercase().starts_with("LC_")
-            || key_text.eq_ignore_ascii_case("PUPPETEER_EXECUTABLE_PATH")
-            || key_text.eq_ignore_ascii_case("PUPPETEER_CACHE_DIR")
         {
             allowed.push((key, value));
         } else if key_text.eq_ignore_ascii_case("SYSTEMROOT") {
@@ -212,13 +202,6 @@ where
         } else if key_text.eq_ignore_ascii_case("COMSPEC") {
             allowed.push((OsString::from("COMSPEC"), value));
         }
-    }
-
-    if !has_puppeteer_cache && let Some(home) = host_home {
-        allowed.push((
-            OsString::from("PUPPETEER_CACHE_DIR"),
-            Path::new(&home).join(".cache/puppeteer").into_os_string(),
-        ));
     }
 
     let home = stage.join("home");
@@ -237,6 +220,10 @@ where
             home.join(".local/share").into_os_string(),
         ),
         (OsString::from("TMPDIR"), stage.join("tmp").into_os_string()),
+        (
+            OsString::from("PUPPETEER_CACHE_DIR"),
+            home.join(".cache/puppeteer").into_os_string(),
+        ),
     ]);
     allowed
 }
@@ -1502,6 +1489,14 @@ mod tests {
                 OsString::from("THEGN_CONTROL_SOCKET"),
                 OsString::from("secret"),
             ),
+            (
+                OsString::from("PUPPETEER_EXECUTABLE_PATH"),
+                OsString::from("/real/home/bin/chromium"),
+            ),
+            (
+                OsString::from("PUPPETEER_CACHE_DIR"),
+                OsString::from("/real/home/.cache/puppeteer"),
+            ),
             (OsString::from("LD_PRELOAD"), OsString::from("evil.so")),
             (OsString::from("Path"), host_path),
             (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
@@ -1552,9 +1547,7 @@ mod tests {
             value("COMSPEC"),
             std::ffi::OsStr::new("C:\\Windows\\System32\\cmd.exe")
         );
-        let puppeteer_cache = Path::new("/real/home")
-            .join(".cache/puppeteer")
-            .into_os_string();
+        let puppeteer_cache = stage.path().join("home/.cache/puppeteer").into_os_string();
         assert_eq!(
             value("PUPPETEER_CACHE_DIR").as_os_str(),
             puppeteer_cache.as_os_str()
