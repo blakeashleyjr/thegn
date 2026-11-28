@@ -756,7 +756,8 @@ fn check_tailnet_node_identity(
     });
     if config_has_conflict || db_has_conflict {
         anyhow::bail!(
-            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority after reviewing the machine identity"
+            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority "
+                "after reviewing the machine identity"
         );
     }
     Ok(())
