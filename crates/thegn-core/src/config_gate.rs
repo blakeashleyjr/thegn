@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(sealed.gate_sandbox, GateSandbox::Sealed);
 
         let mut off = MergeQueueConfig {
-            gate_sandbox: Off,
+            gate_sandbox: GateSandbox::Off,
             ..MergeQueueConfig::default()
         };
         let raise = MergeQueueOverlay {

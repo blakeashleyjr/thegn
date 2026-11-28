@@ -1503,7 +1503,7 @@ impl DaemonService {
             // automation runtime already budgets and audits): THE-2196 counts
             // it against the automation budgets.
             let lead_manual = caller.is_some();
-            let confine = caller.or_else(|| lead_rule_caller(&spec));
+            let confine = caller.clone().or_else(|| lead_rule_caller(&spec));
             if let Some(caller) = &confine {
                 // b155 (6f): while paused the Lead can read but not spawn.
                 self.refuse_while_paused().await?;
