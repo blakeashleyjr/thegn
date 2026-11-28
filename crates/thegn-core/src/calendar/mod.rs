@@ -556,8 +556,9 @@ impl SourceId {
     }
 }
 
-/// RFC 5545 participation status, kept as data even though this pass never
-/// writes it back — dropping it would make the cache lossy.
+/// RFC 5545 participation status. Calendar views and consumers apply
+/// [`event_status_policy`]; keeping the status also preserves the source data
+/// in the cache.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
