@@ -890,9 +890,9 @@ pub struct MergeQueueConfig {
     pub gate_timeout_secs: u64,
     /// Whether to run `gate_command` at all.
     pub gate_on: bool,
-    /// Where the gate's commands run: `"sealed"` (default) inside the repo's
-    /// sealed sandbox (network `none`, no credentials), or `"off"` on the host
-    /// as an explicit opt-out. Honoured only from global or trusted config; the
+    /// Where the gate's commands run: `"off"` (default) on the host, or
+    /// `"sealed"` inside the repo's sealed sandbox (network `none`, no
+    /// credentials). Honoured only from global or trusted config; the
     /// `[workspace.<slug>.merge_queue]` layer may only raise it (THE-2200).
     pub gate_sandbox: GateSandbox,
     /// Reuse a stable per-repo gate worktree + `target/` between folds (warm rebuild); `false` ⇒ throwaway `/tmp` (always cold).
@@ -1100,7 +1100,7 @@ impl Default for MergeQueueConfig {
             gate_setup_timeout_secs: 1800,
             gate_timeout_secs: 3600,
             gate_on: true,
-            gate_sandbox: GateSandbox::Sealed,
+            gate_sandbox: GateSandbox::Off,
             gate_reuse_worktree: true,
             gate_target_dir: String::new(),
             bisect_on_red: true,

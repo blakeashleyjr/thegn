@@ -7,10 +7,6 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
-
-- Merge gates and candidate-derived setup/regeneration commands now run in the sealed sandbox by default when a supported local runtime is available. If it cannot start, the gate is held with guidance to install Podman or Docker, or explicitly set `[merge_queue] gate_sandbox = "off"` to run on the host.
-
 ## [0.1.0-alpha.144] — 2026-11-27
 
 Idle hosts with many worktrees stay quiet, macOS log tailing works, and thegn tells you when a new release is out.

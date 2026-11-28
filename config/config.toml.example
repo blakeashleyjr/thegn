@@ -4701,7 +4701,7 @@ gate_setup_timeout_secs = 1800 # maximum setup duration; defaults to 30 minutes.
 gate_timeout_secs = 3600      # maximum gate duration; defaults to one hour. 0 disables the
                               # deadline. A timeout is an infrastructure hold, never a red build.
 gate_on = true                # run gate_command before advancing main
-gate_sandbox = "sealed"       # sealed = sandboxed (default); off = explicit host opt-out
+gate_sandbox = "off"          # where the gate runs. "off" = on the host (as before). "sealed" =
                               # gate_setup_command, gate_command and regenerate_command run in
                               # the repo's sealed sandbox: network none, no credentials, no
                               # control sockets. A land that needs a download goes red; a

@@ -853,10 +853,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_explicit_off_gate_is_not_isolated_without_resolving() {
-        let mut config = Config::default();
-        config.merge_queue.gate_sandbox = thegn_core::config::GateSandbox::Off;
-        let cfg = Arc::new(config);
+    async fn an_off_gate_is_not_isolated_without_resolving() {
+        let cfg = Arc::new(Config::default());
         assert_eq!(
             merge_gate_isolated(&cfg, Path::new("/nonexistent")).await,
             Err(thegn_core::stage_land::GATE_NOT_ISOLATED.to_owned())

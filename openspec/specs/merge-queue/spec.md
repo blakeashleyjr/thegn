@@ -75,21 +75,8 @@ clobbering uncommitted work.
 
 When a merge gate runs without an isolated runner, user-facing gate results
 SHALL include `untrusted: ran on host, not isolated`. Results from a sealed
-runner SHALL remain unlabelled. The merge queue SHALL run the sealed sandbox
-by default and run host gates only when the user explicitly sets
-`gate_sandbox` to `off`.
-
-#### Scenario: Sealed gate is the default
-
-- **WHEN** a merge gate runs and no `gate_sandbox` value is configured
-- **THEN** the gate, setup and regeneration commands run in the sealed sandbox
-
-#### Scenario: No supported local sandbox is available
-
-- **WHEN** a sealed gate cannot resolve or start because no supported local
-  runtime is available
-- **THEN** it is held as an infrastructure error with guidance to install
-  Podman or Docker, or explicitly set `gate_sandbox = "off"` to opt out
+runner SHALL remain unlabelled. The merge queue SHALL continue to run host
+gates when `gate_sandbox` is off or unset.
 
 #### Scenario: Host-run gate result is labeled
 
