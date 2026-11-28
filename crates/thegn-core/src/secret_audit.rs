@@ -25,6 +25,8 @@ pub enum SecretOutcome {
     Denied,
     /// No usable backend of the ref's kind here (headless, no Secret Service).
     Unavailable,
+    /// A keyring operation exceeded its deadline and may still be running.
+    OutcomeUnknown,
 }
 
 impl SecretOutcome {
@@ -34,6 +36,7 @@ impl SecretOutcome {
             SecretOutcome::Missing => "missing",
             SecretOutcome::Denied => "denied",
             SecretOutcome::Unavailable => "unavailable",
+            SecretOutcome::OutcomeUnknown => "outcome_unknown",
         }
     }
     /// Whether the ref produced a usable value.
@@ -103,6 +106,7 @@ mod tests {
         assert!(SecretOutcome::Resolved.ok());
         assert!(!SecretOutcome::Missing.ok());
         assert_eq!(SecretOutcome::Unavailable.as_str(), "unavailable");
+        assert_eq!(SecretOutcome::OutcomeUnknown.as_str(), "outcome_unknown");
     }
 
     #[test]

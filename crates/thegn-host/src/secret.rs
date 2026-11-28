@@ -113,6 +113,7 @@ pub enum SecretResolveFailure {
     Missing,
     Unavailable,
     Denied,
+    OutcomeUnknown,
 }
 
 impl std::fmt::Display for SecretResolveFailure {
@@ -124,6 +125,9 @@ impl std::fmt::Display for SecretResolveFailure {
                 Self::Missing => "configured secret is missing",
                 Self::Unavailable => "secret backend is unavailable",
                 Self::Denied => "secret backend denied access",
+                Self::OutcomeUnknown => {
+                    "secret backend operation is still in flight; outcome unknown"
+                }
             }
         )
     }
@@ -161,6 +165,14 @@ fn resolve_ref_for_outcome_with(
                 tracing::debug!(target: "thegn::secret", reason = %error, "keyring read failed");
                 (None, SecretOutcome::Unavailable)
             }
+            Err(error @ KeyringReadError::OutcomeUnknown(_)) => {
+                tracing::debug!(
+                    target: "thegn::secret",
+                    reason = %error,
+                    "keyring read outcome unknown"
+                );
+                (None, SecretOutcome::OutcomeUnknown)
+            }
         },
         SecretRef::Env { var } => match std::env::var(var).ok().filter(|s| !s.trim().is_empty()) {
             Some(v) => (Some(v), SecretOutcome::Resolved),
@@ -182,6 +194,7 @@ fn resolve_ref_for_outcome_with(
         SecretOutcome::Missing => Err(SecretResolveFailure::Missing),
         SecretOutcome::Unavailable => Err(SecretResolveFailure::Unavailable),
         SecretOutcome::Denied => Err(SecretResolveFailure::Denied),
+        SecretOutcome::OutcomeUnknown => Err(SecretResolveFailure::OutcomeUnknown),
     }
 }
 
@@ -319,11 +332,25 @@ pub fn resolve_present_cached(secret_ref: &str) -> bool {
         {
             return *v;
         }
-        let v = resolve(secret_ref).is_some();
-        guard.insert(secret_ref.to_string(), (v, now));
-        return v;
+        let parsed = SecretRef::parse(secret_ref, BareAs::EnvName);
+        let resolved = resolve_ref_for_outcome(&parsed, "host");
+        match resolved {
+            Ok(value) => {
+                let present = value.is_some();
+                guard.insert(secret_ref.to_string(), (present, now));
+                return present;
+            }
+            Err(SecretResolveFailure::OutcomeUnknown) => return false,
+            Err(_) => {
+                guard.insert(secret_ref.to_string(), (false, now));
+                return false;
+            }
+        }
     }
-    resolve(secret_ref).is_some()
+    matches!(
+        resolve_ref_for_outcome(&SecretRef::parse(secret_ref, BareAs::EnvName), "host"),
+        Ok(Some(_))
+    )
 }
 
 /// Whether a typed [`SecretRef`] resolves, using the cached presence check —
@@ -696,12 +723,16 @@ enum KeyringReadError {
     Denied(String),
     /// The store could not be used, or the bounded worker could not complete it.
     Unavailable(String),
+    /// The operation started but did not return before its deadline.
+    OutcomeUnknown(String),
 }
 
 impl std::fmt::Display for KeyringReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(reason) | Self::Unavailable(reason) => f.write_str(reason),
+            Self::Denied(reason) | Self::Unavailable(reason) | Self::OutcomeUnknown(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
@@ -957,7 +988,7 @@ fn keyring_get(account: &str) -> Result<Option<String>, KeyringReadError> {
         )
     }) {
         KeyringOutcome::Completed(value) => value,
-        KeyringOutcome::TimedOut => Err(KeyringReadError::Unavailable(format!(
+        KeyringOutcome::TimedOut => Err(KeyringReadError::OutcomeUnknown(format!(
             "keyring get timed out after {}ms",
             KEYRING_PROBE_TIMEOUT.as_millis()
         ))),
@@ -1320,6 +1351,9 @@ impl SecretStore for KeyringStore {
             Ok(None) => Err(SecretError::unavailable("no usable OS credential store")),
             Err(KeyringReadError::Denied(reason)) => Err(SecretError::denied(reason)),
             Err(KeyringReadError::Unavailable(reason)) => Err(SecretError::unavailable(reason)),
+            Err(KeyringReadError::OutcomeUnknown(reason)) => {
+                Err(SecretError::outcome_unknown(reason))
+            }
         }
     }
     // No secrets-lock hold here: the MCP callers already serialize these
@@ -2212,6 +2246,35 @@ mod tests {
         assert_eq!(missing, Err(SecretResolveFailure::Missing));
         assert_eq!(unavailable, Err(SecretResolveFailure::Unavailable));
         assert_ne!(missing, unavailable);
+    }
+
+    #[test]
+    fn keyring_read_timeout_stays_unknown_in_resolution_and_audit() {
+        let reference = SecretRef::Keyring {
+            account: "media-mpd-test-account".into(),
+        };
+        let capture = AuditCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            resolve_ref_for_outcome_with(
+                &reference,
+                "media:mpd",
+                |_| Err(KeyringReadError::OutcomeUnknown("in flight".into())),
+                || false,
+            )
+        });
+
+        assert_eq!(result, Err(SecretResolveFailure::OutcomeUnknown));
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains(r#"outcome="outcome_unknown""#), "{log}");
+        assert!(!log.contains("in flight"), "{log}");
     }
 
     /// Run `f` under a DEBUG fmt subscriber and return its result with everything it logged.
