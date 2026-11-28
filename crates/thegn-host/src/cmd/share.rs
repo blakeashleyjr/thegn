@@ -133,20 +133,38 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 cleanup_interrupted_share(&db, &wt, port, generation, || running.stop())?;
                 return Ok(());
             }
+            let url = running.public_url.canonical();
+            if let Err(error) = db.upsert_share(&wt, port, generation, &kind, Some(&url), "up") {
+                let teardown = running.stop_verified();
+                let error = error.context("share: could not record the started provider");
+                return match teardown.outcome {
+                    thegn_svc::share::StopOutcome::Failed(teardown_error) => {
+                        let record_error = mark_unverified_process_teardown(
+                            &db, &wt, port, generation, &kind,
+                        )
+                        .err();
+                        let mut message = format!(
+                            "{error:#}; child teardown could not be verified ({teardown_error}); \
+                             saved share record retained for recovery"
+                        );
+                        if let Some(record_error) = record_error {
+                            message.push_str(&format!(
+                                "; could not mark the pending record failed ({record_error:#}); \
+                                 pending record retained"
+                            ));
+                        }
+                        Err(anyhow::anyhow!(message))
+                    }
+                    thegn_svc::share::StopOutcome::Terminated
+                    | thegn_svc::share::StopOutcome::AlreadyExited => Err(
+                        abandon_pending_with_error(&db, &wt, port, generation, error),
+                    ),
+                };
+            }
             let endpoint = display_endpoint(&running.public_url, &kind);
             let display_endpoint = thegn_svc::lsp::sanitize_for_terminal(&endpoint);
             outln!("share: 127.0.0.1:{port} → {}", display_endpoint);
             outln!("share: press Ctrl-C to stop");
-            let url = running.public_url.canonical();
-            if let Err(error) = db.upsert_share(&wt, port, generation, &kind, Some(&url), "up") {
-                running.stop();
-                let error = error.context(
-                    "share: could not record the started provider; child teardown requested",
-                );
-                return Err(abandon_pending_with_error(
-                    &db, &wt, port, generation, error,
-                ));
-            }
             // Block until the client exits (Ctrl-C tears down the group).
             // CLI path: `thegn share` runs the tunnel in the foreground by design.
             while !running.has_exited() {
@@ -361,6 +379,18 @@ fn abandon_pending_with_error(
         Ok(()) => error,
         Err(abandon_error) => anyhow::anyhow!("{error:#}; {abandon_error:#}"),
     }
+}
+
+fn mark_unverified_process_teardown(
+    store: &dyn WorktreeAuxStore,
+    wt: &str,
+    port: u16,
+    generation: u64,
+    kind: &str,
+) -> Result<()> {
+    store
+        .upsert_share(wt, port, generation, kind, None, "failed")
+        .context("share: could not record the unverified process teardown")
 }
 
 fn display_endpoint(endpoint: &thegn_svc::share::PublicEndpoint, provider: &str) -> String {
@@ -750,6 +780,23 @@ mod tests {
         assert_eq!(db.list_shares().unwrap()[0].owner, Some(owner));
         record_cli_owner(&db, "/worktree/demo", 3000, 7, None).unwrap();
         assert_eq!(db.list_shares().unwrap()[0].owner, Some(owner));
+    }
+
+    #[test]
+    fn unverified_teardown_after_failed_up_commit_retains_a_failed_row() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        begin_share(&db, "/worktree/demo", 3000, 7, "bore").expect("persist pending share");
+
+        mark_unverified_process_teardown(&db, "/worktree/demo", 3000, 7, "bore")
+            .expect("retain failed share record");
+
+        let rows = db.list_shares().expect("read retained share");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 7);
+        assert_eq!(rows[0].provider, "bore");
+        assert_eq!(rows[0].state, "failed");
+        assert_eq!(rows[0].public_url, None);
     }
 
     #[test]
