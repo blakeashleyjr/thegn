@@ -197,10 +197,10 @@ pub struct Machine0Spec {
     /// Vendor region (empty ⇒ machine0 default).
     pub region: String,
     /// NixOS only: a flake ref applied post-create via `nixos-rebuild switch
-    /// --flake <ref>` over ssh (empty ⇒ skip). A local `path#attr` is resolved
-    /// to a canonical directory containing a regular `flake.nix`, then uploaded
-    /// into a digest-named generation; a flake URL (`github:…#host`) is used
-    /// verbatim.
+    /// --flake <ref>` over ssh (empty ⇒ skip). A local flake uses an absolute
+    /// path, resolves to a canonical directory containing a regular `flake.nix`,
+    /// then uploads into a digest-named generation. Remote refs need a supported
+    /// source and immutable hexadecimal revision.
     pub provision_flake: String,
     /// SSH username (empty ⇒ [`DEFAULT_USER`]).
     pub ssh_user: String,
@@ -918,6 +918,7 @@ impl Machine0Provider {
                 Some(gen_dir),
             )
         } else {
+            validate_immutable_remote_flake_ref(flake)?;
             (flake_identity_for(None, flake), flake.to_string(), None)
         };
         Ok(Some(FlakePlan {
@@ -930,8 +931,8 @@ impl Machine0Provider {
 
     /// NixOS flake apply over ssh (there is no `provision` MCP tool). A local
     /// flake is resolved to its canonical root and uploaded into a digest-named
-    /// generation directory; a flake URL is applied verbatim. Bounded — a
-    /// rebuild takes minutes.
+    /// generation directory; immutable remote refs are applied directly.
+    /// Bounded — a rebuild takes minutes.
     async fn provision_nixos_with(&self, name: &str, plan: &FlakePlan) -> Result<()> {
         if let Some(tree) = &plan.tree {
             let gen_dir = plan
@@ -1863,6 +1864,11 @@ struct FlakeTree {
 
 fn local_flake_root(loc: &str) -> Result<Option<PathBuf>> {
     let path = Path::new(loc);
+    if !path.is_absolute() {
+        return Err(anyhow!(
+            "machine0: provision_flake needs an absolute local path or immutable remote revision"
+        ));
+    }
     if !path
         .try_exists()
         .with_context(|| format!("machine0: inspect local provision flake {loc:?}"))?
@@ -1894,6 +1900,41 @@ fn local_flake_root(loc: &str) -> Result<Option<PathBuf>> {
         ));
     }
     Ok(Some(root))
+}
+
+fn validate_immutable_remote_flake_ref(reference: &str) -> Result<()> {
+    let source = reference
+        .split_once('#')
+        .map_or(reference, |(source, _)| source);
+    if attribute_is_empty(reference) {
+        return Err(anyhow!("machine0: provision_flake has an empty output attribute"));
+    }
+    let (kind, path) = source
+        .split_once(':')
+        .ok_or_else(|| anyhow!("machine0: unrecognised remote provision_flake source"))?;
+    if !matches!(kind, "github" | "gitlab" | "sourcehut") {
+        return Err(anyhow!(
+            "machine0: remote provision_flake needs a pinned revision from github:, gitlab:, or sourcehut:"
+        ));
+    }
+    let mut parts = path.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    let revision = parts.next().unwrap_or_default();
+    let valid_revision = matches!(revision.len(), 40 | 64)
+        && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if owner.is_empty() || repo.is_empty() || !valid_revision || parts.next().is_some() {
+        return Err(anyhow!(
+            "machine0: remote provision_flake must pin a 40- or 64-digit hexadecimal revision"
+        ));
+    }
+    Ok(())
+}
+
+fn attribute_is_empty(reference: &str) -> bool {
+    reference
+        .split_once('#')
+        .is_some_and(|(_, attribute)| attribute.trim().is_empty())
 }
 
 fn admit_walk_item(
@@ -2421,6 +2462,7 @@ mod tests {
             local_flake_root(root.to_str().unwrap()).unwrap(),
             Some(canonical.clone())
         );
+        assert!(local_flake_root("./flake").is_err());
         assert_eq!(
             local_flake_root(root.join("flake.nix").to_str().unwrap()).unwrap(),
             Some(canonical.clone())
@@ -2447,6 +2489,31 @@ mod tests {
             local_flake_root(linked.to_str().unwrap()).unwrap(),
             Some(canonical)
         );
+    }
+
+    #[test]
+    fn remote_flake_refs_require_pinned_immutable_revisions() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        for reference in [
+            format!("github:owner/repo/{revision}#host"),
+            format!("gitlab:owner/repo/{revision}"),
+            format!("sourcehut:owner/repo/{revision}#nixosConfigurations.host"),
+        ] {
+            assert!(validate_immutable_remote_flake_ref(&reference).is_ok());
+        }
+
+        for reference in [
+            "github:owner/repo#host".to_string(),
+            "github:owner/repo/main#host".to_string(),
+            "github:owner/repo/0123#host".to_string(),
+            "https://example.invalid/flake.tar.gz#host".to_string(),
+            "github:owner/repo/0123456789abcdef0123456789abcdef01234567#".to_string(),
+        ] {
+            assert!(
+                validate_immutable_remote_flake_ref(&reference).is_err(),
+                "accepted mutable or ambiguous ref {reference:?}"
+            );
+        }
     }
 
     #[test]
