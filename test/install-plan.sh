@@ -167,7 +167,7 @@ if ((freedesktop)); then
     echo "install did not write the .desktop entry ($desktop)" >&2
     exit 1
   }
-  [[ $(<"$desktop") == *"Exec=$tmp/bin/tg --standalone"* ]] || {
+  [[ $(<"$desktop") == *"Exec=\"$tmp/bin/tg\" --standalone"* ]] || {
     echo ".desktop entry should Exec 'tg --standalone'" >&2
     cat "$desktop" >&2
     exit 1
@@ -283,18 +283,68 @@ fi
 }
 
 if ((freedesktop)); then
-  for unsafe_suffix in 'with space' 'with%field'; do
-    unsafe_bin="$tmp/$unsafe_suffix"
-    if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
-      "$install_repo/install.sh" --dry-run "$unsafe_bin" >"$tmp/unsafe-path.out" 2>&1; then
-      echo "dry-run accepted an unsafe freedesktop bindir: $unsafe_bin" >&2
-      exit 1
-    fi
-    [[ ! -e $unsafe_bin ]] || {
-      echo "unsafe bindir validation created a path: $unsafe_bin" >&2
+  # Desktop Exec uses freedesktop quoting and field-code rules. Paths with
+  # spaces, quotes, backslashes, percent, and a leading-dash component remain
+  # one executable argument; line breaks and '=' are rejected before writes.
+  unusual_bin="$tmp/with space/quote\"/back\\slash/%field/-dash"
+  unusual_out="$(PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$unusual_bin")"
+  [[ $unusual_out == *"preflight passed"* && ! -e $unusual_bin ]] || {
+    echo "dry-run did not accept a safely representable desktop executable path" >&2
+    echo "$unusual_out" >&2
+    exit 1
+  }
+  unusual_desktop_data="$tmp/unusual desktop data"
+  PATH="$fakebin:$PATH" HOME="$tmp/unusual-home" XDG_CONFIG_HOME="$tmp/unusual-config" \
+    XDG_DATA_HOME="$unusual_desktop_data" "$install_repo/install.sh" "$unusual_bin" \
+    >"$tmp/unusual-install.out"
+  sed -n '/^desktop_quote_arg() {/,/^}/p; /^desktop_escape_string() {/,/^}/p' \
+    "$repo/install.sh" >"$tmp/desktop-quote.sh"
+  quoted_unusual_bin="$(bash -c 'source "$1"; desktop_quote_arg "$2"' _ "$tmp/desktop-quote.sh" "$unusual_bin/tg")"
+  escaped_unusual_bin="$(bash -c 'source "$1"; desktop_escape_string "$2"' _ "$tmp/desktop-quote.sh" "$unusual_bin/tg")"
+  expected_exec="\"$tmp/with space/quote\\\"/back\\\\\\\\slash/%%field/-dash/tg\""
+  expected_tryexec="$tmp/with space/quote\"/back\\\\slash/%field/-dash/tg"
+  [[ $quoted_unusual_bin == "$expected_exec" && $escaped_unusual_bin == "$expected_tryexec" ]] || {
+    echo "desktop serializers did not apply the specified Exec and string escaping" >&2
+    printf 'Exec actual: %q\nExec expected: %q\nTryExec actual: %q\nTryExec expected: %q\n' \
+      "$quoted_unusual_bin" "$expected_exec" "$escaped_unusual_bin" "$expected_tryexec" >&2
+    exit 1
+  }
+  grep -Fqx -- "Exec=$quoted_unusual_bin --standalone" "$unusual_desktop_data/applications/thegn.desktop" || {
+    echo "desktop Exec did not encode the unusual path as one argument plus --standalone" >&2
+    cat "$unusual_desktop_data/applications/thegn.desktop" >&2
+    exit 1
+  }
+  grep -Fqx -- "TryExec=$escaped_unusual_bin" "$unusual_desktop_data/applications/thegn.desktop" || {
+    echo "desktop TryExec did not preserve the path as a string value" >&2
+    exit 1
+  }
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$unusual_desktop_data/applications/thegn.desktop" || {
+      echo "desktop-file-validate rejected the unusual-path launcher" >&2
       exit 1
     }
-  done
+  fi
+  newline_bin="$tmp/line"$'\n'"break"
+  if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$newline_bin" >"$tmp/unsafe-path.out" 2>&1; then
+    echo "dry-run accepted a newline in the freedesktop executable path" >&2
+    exit 1
+  fi
+  [[ ! -e $newline_bin ]] || {
+    echo "newline path validation created a directory" >&2
+    exit 1
+  }
+  equals_bin="$tmp/path=bad"
+  if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$equals_bin" >"$tmp/equals-path.out" 2>&1; then
+    echo "dry-run accepted '=' in the freedesktop executable path" >&2
+    exit 1
+  fi
+  [[ ! -e $equals_bin ]] || {
+    echo "equals path validation created a directory" >&2
+    exit 1
+  }
 
   # A foreign launcher or icon is also a collision, even with a clean bindir.
   collision_bin="$tmp/desktop-collision-bin"
@@ -1064,9 +1114,10 @@ if ((freedesktop)); then
     # shellcheck disable=SC1091 # This extracted function file is generated just above.
     source "$tmp/vde.sh"
     vde_file="$tmp/vde-fixture.desktop"
+    vde_launcher="\"$tmp/bin/tg\""
     vde_expect() {
       local fixture="$1" expected_status="$2" actual_status=0
-      if validate_desktop_entry "$vde_file" "$tmp/bin/tg" >/dev/null 2>&1; then
+      if validate_desktop_entry "$vde_file" "$vde_launcher" "$tmp/bin/tg" >/dev/null 2>&1; then
         actual_status=0
       else
         actual_status=$?
@@ -1080,25 +1131,25 @@ if ((freedesktop)); then
     cp "$desktop" "$vde_file"
     vde_expect generated-entry 0 || exit 1
     printf 'Type=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect missing-header 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n[Other]\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect second-group 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nName=duplicate\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect duplicate-name 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=/wrong/tg --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" >"$vde_file"
     vde_expect wrong-exec 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nIcon=thegn\n' \
-      "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" >"$vde_file"
     vde_expect missing-tryexec 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=bad\001name\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect control-character 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nnot a key\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect malformed-key 1 || exit 1
   ) || exit 1
 
