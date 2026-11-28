@@ -1933,6 +1933,7 @@ mod tests {
                 enabled = true
                 backend = "none"
                 network = "nat"
+                profile = "standard"
             "#,
         )
         .unwrap();
@@ -2074,7 +2075,10 @@ mod tests {
         let worktree = fixture.worktree.to_string_lossy().into_owned();
         assert!(matches!(
             uncontained_agent_gate(
-                &thegn_core::config::SandboxConfig::default(),
+                &thegn_core::config::SandboxConfig {
+                    profile: thegn_core::config::SandboxProfile::Hardened,
+                    ..thegn_core::config::SandboxConfig::default()
+                },
                 None,
                 true,
             ),
@@ -2213,6 +2217,7 @@ mod tests {
         let sandbox = thegn_core::config::SandboxConfig {
             isolation_floor: Some(thegn_core::config::IsolationFloor::SharedKernel),
             on_floor_miss: thegn_core::config::OnFloorMiss::Degrade,
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
@@ -2242,6 +2247,7 @@ mod tests {
         let worktree = fixture.worktree.to_string_lossy().into_owned();
         let explicit_off = thegn_core::config::SandboxConfig {
             isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
@@ -3541,6 +3547,7 @@ mod tests {
                 enabled = true
                 backend = "none"
                 isolation_floor = "off"
+                profile = "standard"
             "#,
         )
         .unwrap();
@@ -3558,10 +3565,33 @@ mod tests {
         ));
     }
 
+    /// A sandbox whose `env_passthrough` lists the credential names a user may
+    /// grant explicitly. The built-in default lists terminal labels only
+    /// (THE-419), so the credential-stripping tests supply the names themselves.
+    fn listed_credential_sandbox() -> thegn_core::config::SandboxConfig {
+        thegn_core::config::SandboxConfig {
+            env_passthrough: [
+                "SSH_AUTH_SOCK",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "TERM",
+                "COLORTERM",
+                "GPG_AGENT_INFO",
+                "GNUPGHOME",
+                "GPG_TTY",
+                "GIT_CONFIG_GLOBAL",
+                "GH_CONFIG_DIR",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn credential_free_sandbox_drops_credential_passthrough() {
-        let env =
-            credential_free_sandbox(thegn_core::config::SandboxConfig::default()).env_passthrough;
+        let env = credential_free_sandbox(listed_credential_sandbox()).env_passthrough;
         for name in [
             "SSH_AUTH_SOCK",
             "GH_TOKEN",
@@ -3590,8 +3620,7 @@ mod tests {
 
     #[test]
     fn credential_free_sandbox_drops_credential_locators_from_passthrough() {
-        let env =
-            credential_free_sandbox(thegn_core::config::SandboxConfig::default()).env_passthrough;
+        let env = credential_free_sandbox(listed_credential_sandbox()).env_passthrough;
         for name in ["GNUPGHOME", "GPG_TTY", "GH_CONFIG_DIR", "GIT_SSH_COMMAND"] {
             assert!(
                 !env.iter().any(|candidate| candidate == name),

@@ -1815,7 +1815,10 @@ mod tests {
             }
         }
 
-        let standard = thegn_core::config::SandboxConfig::default();
+        let standard = thegn_core::config::SandboxConfig {
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..Default::default()
+        };
         let local = spec(thegn_core::sandbox::Backend::Bwrap);
         assert!(should_auto_enable_nix_daemon_for_local_terminal(
             &standard, &local, true
@@ -1936,7 +1939,7 @@ mod tests {
         };
         let message = format!("{error:#}");
         let global_route = message
-            .find("set `profile = \"standard\"` in your config")
+            .find("set `profile = \"standard\"` in trusted config for compatibility")
             .expect("terminal refusal gives the global config route");
         assert!(
             message
@@ -2146,6 +2149,9 @@ mod tests {
         // sandbox backends happen to be installed on the host.
         let mut cfg = thegn_core::config::Config::default();
         cfg.sandbox.enabled = true;
+        // This asserts the bwrap wrapping, not the sealed refusal or the missing-backend halt.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
         let spec = terminal_launch_spec(&cfg, "", "bwrap").expect("valid volume names");
         assert!(!spec.argv.is_empty());
@@ -2968,6 +2974,8 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_with_fail_floor_refuses() {
         let mut cfg = thegn_core::config::Config::default();
+        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
 
@@ -2979,6 +2987,8 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_with_degrade_floor_is_labelled_degraded() {
         let mut cfg = thegn_core::config::Config::default();
+        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Degrade;
 
@@ -2992,6 +3002,8 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_without_floor_is_not_silent() {
         let mut cfg = thegn_core::config::Config::default();
+        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
 

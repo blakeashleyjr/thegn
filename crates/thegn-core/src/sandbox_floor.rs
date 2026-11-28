@@ -1714,6 +1714,7 @@ mod tests {
             isolation_floor: Some(IsolationFloor::SharedKernel),
             on_floor_miss: OnFloorMiss::Fail,
             profile: SandboxProfile::Hardened,
+            network: Network::Nat,
             ..SandboxConfig::default()
         };
         let floor_message = provider_refusal(true, &floor, "e")
