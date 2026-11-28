@@ -392,6 +392,13 @@ refused beyond the env's `max_instances` cap (default 5).
 - **THEN** a further create fails with an actionable error instead of minting
   another billing instance
 
+#### Scenario: An ambiguous create cannot be retried as a duplicate
+
+- **WHEN** a VPS or Fly name already has a ledger record, including a
+  `creating` record left by a lost provider response
+- **THEN** a new create with that name is refused until reconciliation or
+  destruction settles the existing record
+
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
 Because a stopped VPS still bills, thegn SHALL NOT expose
