@@ -3,9 +3,9 @@
 //! state), so on a slow cadence we reconcile the provider's live, label-scoped
 //! instance list against the ledger:
 //!
-//! - instance labeled ours (`tg-ctl = <this controller id>`) with NO ledger
-//!   record and older than [`ORPHAN_AGE_SECS`] ⇒ destroy (a crash between POST
-//!   and the ledger finalize, or a record lost out-of-band);
+//! - instances without a readable ledger record are quarantined, even when
+//!   labeled with this controller id; labels locate candidates but do not
+//!   authorize deletion;
 //! - legacy `tg-host`-only orphans are quarantined because their owner is
 //!   ambiguous;
 //! - ledger record stuck `creating` past [`CREATING_STALE_SECS`] with no live
@@ -28,8 +28,6 @@ use thegn_core::store::PoolStore;
 use thegn_svc::vps::{self, registry};
 
 const TICK_INTERVAL: Duration = Duration::from_secs(300);
-/// Mirrors the warm-pool stale-provisioning threshold (`reconcile_pool`).
-const ORPHAN_AGE_SECS: u64 = 20 * 60;
 const CREATING_STALE_SECS: u64 = 10 * 60;
 /// Two 1,800 s bake steps plus 180 s to wait for running, 120 s to power off,
 /// and 600 s to snapshot take about 75 minutes. Three hours is more than twice
@@ -238,7 +236,7 @@ fn reap_unambiguous(
             now,
             inst.created,
             lifetime_for(&inst.name, pc.max_lifetime_secs),
-            orphan_age_for(state),
+            None,
         );
         if !admit_reap(decision, |reason| {
             kept.keep(&inst.name, format!(
@@ -378,11 +376,12 @@ enum OwnerAdmission {
 fn owner_admission(class: vps::controller::Ownership, state: LedgerState<'_>) -> OwnerAdmission {
     use vps::controller::Ownership::{Foreign, LegacyHost, Ours, Unlabelled};
     match (class, state) {
-        (Ours, _) | (LegacyHost, LedgerState::Recorded(_) | LedgerState::Unreadable) => {
-            OwnerAdmission::Proceed
-        }
-        (LegacyHost, LedgerState::Absent) => OwnerAdmission::Quarantine(
-            "legacy tg-host label with no controller id and no ledger record; ownership is ambiguous",
+        (Ours, LedgerState::Recorded(_)) => OwnerAdmission::Proceed,
+        (Ours, LedgerState::Absent | LedgerState::Unreadable) => OwnerAdmission::Quarantine(
+            "controller label has no readable ledger record; ownership is unproven",
+        ),
+        (LegacyHost, _) => OwnerAdmission::Quarantine(
+            "legacy tg-host label has no controller generation; ownership is ambiguous",
         ),
         (Foreign | Unlabelled, LedgerState::Absent) => OwnerAdmission::Skip,
         (Foreign | Unlabelled, LedgerState::Recorded(_) | LedgerState::Unreadable) => {
@@ -419,10 +418,6 @@ fn ledger_state_for<'a>(view: &'a registry::LedgerView, name: &str) -> LedgerSta
     } else {
         LedgerState::Absent
     }
-}
-
-fn orphan_age_for(state: LedgerState<'_>) -> Option<u64> {
-    matches!(state, LedgerState::Absent).then_some(ORPHAN_AGE_SECS)
 }
 
 /// A staged intent is not an observed provider identity. It may participate in
@@ -568,26 +563,28 @@ mod tests {
         let recorded = LedgerState::Recorded(&record);
 
         assert_eq!(owner_admission(Ours, recorded), OwnerAdmission::Proceed);
-        assert_eq!(owner_admission(Ours, unreadable), OwnerAdmission::Proceed);
-        assert_eq!(owner_admission(Ours, absent), OwnerAdmission::Proceed);
+        assert_eq!(
+            owner_admission(Ours, unreadable),
+            OwnerAdmission::Quarantine(
+                "controller label has no readable ledger record; ownership is unproven"
+            )
+        );
+        assert_eq!(
+            owner_admission(Ours, absent),
+            OwnerAdmission::Quarantine(
+                "controller label has no readable ledger record; ownership is unproven"
+            )
+        );
         assert!(counts_as_live(Ours, recorded));
         assert!(counts_as_live(Ours, unreadable));
         assert!(counts_as_live(Ours, absent));
 
-        assert_eq!(
-            owner_admission(LegacyHost, recorded),
-            OwnerAdmission::Proceed
+        let legacy_quarantine = OwnerAdmission::Quarantine(
+            "legacy tg-host label has no controller generation; ownership is ambiguous",
         );
-        assert_eq!(
-            owner_admission(LegacyHost, unreadable),
-            OwnerAdmission::Proceed
-        );
-        assert_eq!(
-            owner_admission(LegacyHost, absent),
-            OwnerAdmission::Quarantine(
-                "legacy tg-host label with no controller id and no ledger record; ownership is ambiguous"
-            )
-        );
+        assert_eq!(owner_admission(LegacyHost, recorded), legacy_quarantine);
+        assert_eq!(owner_admission(LegacyHost, unreadable), legacy_quarantine);
+        assert_eq!(owner_admission(LegacyHost, absent), legacy_quarantine);
         assert!(counts_as_live(LegacyHost, recorded));
         assert!(counts_as_live(LegacyHost, unreadable));
         assert!(counts_as_live(LegacyHost, absent));
@@ -628,11 +625,40 @@ mod tests {
     }
 
     #[test]
-    fn legacy_label_without_ledger_is_never_an_orphan() {
-        match owner_admission(vps::controller::Ownership::LegacyHost, LedgerState::Absent) {
-            OwnerAdmission::Quarantine(reason) => assert!(reason.contains("legacy")),
-            other => panic!("expected legacy ownership quarantine, got {other:?}"),
+    fn legacy_label_is_quarantined_even_with_a_ledger_record() {
+        let record = rec("resource", "ready", 1);
+        for state in [
+            LedgerState::Absent,
+            LedgerState::Unreadable,
+            LedgerState::Recorded(&record),
+        ] {
+            match owner_admission(vps::controller::Ownership::LegacyHost, state) {
+                OwnerAdmission::Quarantine(reason) => {
+                    assert!(reason.contains("controller generation"))
+                }
+                other => panic!("expected legacy ownership quarantine, got {other:?}"),
+            }
         }
+    }
+
+    #[test]
+    fn current_controller_label_without_readable_ledger_is_quarantined() {
+        let record = rec("resource", "ready", 1);
+        for state in [LedgerState::Absent, LedgerState::Unreadable] {
+            match owner_admission(vps::controller::Ownership::Ours, state) {
+                OwnerAdmission::Quarantine(reason) => {
+                    assert!(reason.contains("ledger record"))
+                }
+                other => panic!("expected missing-ledger quarantine, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            owner_admission(
+                vps::controller::Ownership::Ours,
+                LedgerState::Recorded(&record)
+            ),
+            OwnerAdmission::Proceed
+        );
     }
 
     #[test]
@@ -649,7 +675,7 @@ mod tests {
                 now,
                 Some(now - BAKE_MAX_AGE_SECS as i64 - 1),
                 lifetime_for(bake, 0),
-                orphan_age_for(LedgerState::Recorded(&rec(bake, "ready", now - 1))),
+                None,
             ),
             thegn_core::time_policy::ResourceExpiry::Expired
         );
@@ -658,7 +684,7 @@ mod tests {
                 now,
                 Some(now - BAKE_MAX_AGE_SECS as i64 + 60),
                 lifetime_for(bake, 0),
-                orphan_age_for(LedgerState::Recorded(&rec(bake, "ready", now - 1))),
+                None,
             ),
             thegn_core::time_policy::ResourceExpiry::Keep
         );
@@ -759,12 +785,6 @@ mod tests {
             ledger_state_for(&view, "missing"),
             LedgerState::Absent
         ));
-        assert_eq!(orphan_age_for(ledger_state_for(&view, "broken")), None);
-        assert_eq!(orphan_age_for(ledger_state_for(&view, "recorded")), None);
-        assert_eq!(
-            orphan_age_for(ledger_state_for(&view, "missing")),
-            Some(ORPHAN_AGE_SECS)
-        );
     }
 
     #[test]
