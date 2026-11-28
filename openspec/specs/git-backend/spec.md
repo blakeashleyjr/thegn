@@ -86,16 +86,32 @@ thegn SHALL surgically strip a stray `core.worktree` from a main checkout's shar
 
 ### Requirement: Serialize concurrent git mutations with a cross-process lock
 
-Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free.
+Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free. A required mutation SHALL fail closed when lock acquisition or repository identity validation fails. A logical multi-step operation SHALL hold one bounded mutation transaction across its observations, planning, commands, recovery, and cleanup; nested helpers on the same thread and repository SHALL reuse that transaction.
 The push, fetch-all, remote branch delete and tag push operations SHALL run
 outside the lock. A non-current local fast-forward SHALL take the lock only
 for the local ref update. Pull SHALL remain a single locked operation.
+
+Integration candidate selection may happen before confirmation, but after a
+selected fold starts, one common-directory transaction SHALL span pre-fold
+observations, candidate snapshotting, gate worktree preparation and execution,
+source and target validation, compare-and-swap publication, checkout resync,
+and queue projection. Git ref compare-and-swap remains necessary because
+ordinary Git processes do not honor the thegn advisory lock.
 
 #### Scenario: Two writers serialize
 
 - **WHEN** two processes attempt git mutations on the same repo at once
 - **THEN** they acquire the lock in turn rather than clobbering the shared
   index/refs
+
+#### Scenario: Selected integration fold holds one transaction
+
+- **WHEN** a CLI or in-app selected fold begins after confirmation
+- **THEN** lock acquisition and repository identity validation must succeed
+  before pre-fold observations, and the same common-directory transaction is
+  held through gate preparation/execution/cleanup, ref publication, checkout
+  resync, and queue projection
+- **AND** a lock or identity failure refuses the fold before it mutates Git
 
 #### Scenario: Reads are not blocked
 

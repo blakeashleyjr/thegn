@@ -122,6 +122,10 @@ backend and hard CPU caps.
 **Do this:** Re-enqueue the branch with `thegn merge add` so the queue verifies
 the new commits. See [[merge-queue]].
 
+If `thegn integrate` cannot acquire the repository mutation transaction, it
+stops before folding. Let the active repository operation finish, then retry;
+Ctrl-C also cancels while the fold waits for that transaction.
+
 ## thegn is slow or the fans spin
 
 **Why:** The runtime profiler can show wake, rendering, and subsystem activity;
