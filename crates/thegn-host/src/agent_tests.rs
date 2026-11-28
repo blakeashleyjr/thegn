@@ -3325,6 +3325,9 @@ fn default_floor_skips_deliberate_host_choices() {
         let mut cfg = Config::default();
         // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+        // The forced-host stage below prints the no-backend notice; the built-in
+        // `fail` policy would turn it into a process exit.
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         let none_worktree =
             std::env::temp_dir().join(format!("tg-floor-none-{}", std::process::id()));

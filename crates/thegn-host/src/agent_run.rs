@@ -2295,6 +2295,7 @@ mod tests {
         ));
         let host_backend = thegn_core::config::SandboxConfig {
             backend: thegn_core::config::SandboxBackend::None,
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
