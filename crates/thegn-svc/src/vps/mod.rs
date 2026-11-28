@@ -2404,11 +2404,17 @@ mod tests {
         assert!(!poll_stopped(hetzner::parse_power_state(
             &serde_json::json!({"server": {"status": "running"}})
         )));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "stopping"}})
+        )));
         assert!(poll_stopped(hetzner::parse_power_state(
             &serde_json::json!({"server": {"status": "off"}})
         )));
         assert!(!poll_stopped(digitalocean::parse_power_state(
             &serde_json::json!({"droplet": {"status": "active"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "new"}})
         )));
         assert!(poll_stopped(digitalocean::parse_power_state(
             &serde_json::json!({"droplet": {"status": "off"}})
