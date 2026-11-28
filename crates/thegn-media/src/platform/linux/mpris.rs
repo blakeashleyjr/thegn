@@ -1127,8 +1127,9 @@ fn caps_from_props(
         queue: tracklist && root.and_then(|props| bool_of(props, "HasTrackList")) == Some(true),
         abs_volume: volume,
         chapters: false,
-        fullscreen: control
-            && root.and_then(|props| bool_of(props, "CanSetFullscreen")) == Some(true),
+        // CanSetFullscreen lives on the root MediaPlayer2 interface; the
+        // player's CanControl covers Player-interface controls only.
+        fullscreen: root.and_then(|props| bool_of(props, "CanSetFullscreen")) == Some(true),
     }
 }
 
@@ -1362,9 +1363,8 @@ mod tests {
             props(&[("Volume", Value::Str("not a number".into()))]),
         ] {
             let writes = std::cell::Cell::new(0);
-            let result = volume_step_from_props(&props, 0.1).map(|value| {
+            let result = volume_step_from_props(&props, 0.1).inspect(|_| {
                 writes.set(writes.get() + 1);
-                value
             });
             assert!(result.is_err());
             assert_eq!(writes.get(), 0);
@@ -1385,9 +1385,8 @@ mod tests {
             props(&[("Fullscreen", Value::Str("unknown".into()))]),
         ] {
             let writes = std::cell::Cell::new(0);
-            let result = toggled_fullscreen(bool_of(&props, "Fullscreen")).map(|value| {
+            let result = toggled_fullscreen(bool_of(&props, "Fullscreen")).inspect(|_| {
                 writes.set(writes.get() + 1);
-                value
             });
             assert!(result.is_err());
             assert_eq!(writes.get(), 0);
