@@ -7,6 +7,52 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.145] — 2026-11-28
+
+The Usage screen is reworked to explain each account's state, the Remotes and Hosts views show more, and several background jobs and redraws do less work.
+
+### Added
+
+- Remotes overview: one row per remote sandbox with load, memory, disk, health, spend and network rates.
+- Builder images: the Hosts panel shows which repository file each sandbox builder image is built from and whether the image is current.
+- `thegn session search` searches the terminal output the daemon keeps for each session, for the current worktree or the whole workspace. It supports regular expressions and JSON output.
+
+### Changed
+
+- Usage screen rework: providers appear in your configured order, each account has its own row, and every unavailable account says why (live fetch off, signed out, session expired, or rate-limited with a retry time).
+- Usage account labels and credential paths are hidden in the overlay and the statusbar badge. Press `t` to show them for a moment.
+- Live usage fetch asks for consent before it first sends a saved token. The answer is saved in the config.
+- `thegn wt prune` treats a branch whose changes already landed as an equivalent patch, or a branch with no commits beyond the target, as merged.
+- Calendar event status controls whether an event appears in the month markers and the agenda, whether it produces reminders, and whether it can be the next event.
+- The media widget reports only the player controls the player actually supports.
+- Theme names that differ only by case, separators or Unicode composition resolve to the same theme. An ambiguous user theme is reported instead of silently replacing another.
+- Coding-agent accounts with an empty or whitespace-only name are refused.
+- Sandbox backend detection proves that local bubblewrap can create its namespaces before it uses it. A failed proof expires after 30 seconds, and the message names the AppArmor fix when that is the cause.
+- A sandbox spec with a compose file is refused when the sandbox cannot enforce one of its settings, instead of running with that setting ignored.
+- The dev instance's state and home directories are hidden from agent sandboxes, while the repository and the Lead's home stay visible.
+- Pipeline roster issue IDs are normalized. An unprefixed ID resolves only when exactly one tracker is configured, and an ambiguous alias is reported.
+- A stage launch ID reused for a different request is refused.
+- A merge request accepted into the forge's merge queue shows as queued until the provider confirms the merge. A merged request whose head differs from the expected head is reported.
+- Folding a selected worktree waits up to 120 seconds for the repository mutation lock. It refuses to run if the checkout changed or cannot be verified.
+- Diff and submodule previews that hit the global job cap say so instead of failing silently.
+- Workflows are offered for manual dispatch only when the CI provider reports trigger support. Pipeline creation requires an explicit ref and structured inputs, and bad inputs are refused before the request is sent.
+- Background disk and line-count measurements run on a quiet backoff of at least ten minutes and on watcher events, not on a fixed timer.
+
+### Fixed
+
+- A failed model-proxy reload keeps the last good configuration running.
+- The git panel no longer shows stale upstream counts when the upstream tracking ref is missing.
+- Legacy undo marks that point at sandbox paths are dropped instead of being reassigned to the wrong worktree.
+- When a live usage refresh fails, the last successful windows stay on screen with their fetch time instead of blanking.
+- The nix-copy proxy wrapper is written to a new private directory, and a file planted at the old fixed path is ignored. On macOS the directory is owner-only.
+- Cached CI logs and attention status show only for the current provider context. When the context is unknown, the cached state is labeled as not current.
+- Graph drawing is clipped to the screen surface, so a graph partly outside the terminal no longer writes outside its bounds.
+- Line counting no longer starts when it is disabled.
+- The monitor's history graph caches its resolved colours per palette and reuses attribute sets, which cuts allocations on every redraw.
+- Redraws repaint only the terminal rows that changed, not the whole pane.
+- Expired daemon records are found through an index with a row limit, so cleanup stays cheap on large databases.
+- The projection transport refuses to start when it cannot bound its process tree.
+
 ## [0.1.0-alpha.144] — 2026-11-27
 
 Idle hosts with many worktrees stay quiet, macOS log tailing works, and thegn tells you when a new release is out.
