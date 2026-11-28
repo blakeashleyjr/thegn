@@ -466,7 +466,7 @@ mod tests {
         git(main.path(), &["add", "change"]);
         git(main.path(), &["commit", "-q", "-m", "change"]);
         git(main.path(), &["switch", "main"]);
-        git(main.path(), &["cherry-pick", "-q", "tg/cherry"]);
+        git(main.path(), &["cherry-pick", "tg/cherry"]);
 
         assert_eq!(
             classify_branch(main.path(), "tg/cherry", "main"),

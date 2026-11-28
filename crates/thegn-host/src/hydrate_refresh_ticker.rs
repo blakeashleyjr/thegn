@@ -510,8 +510,9 @@ fn spawn_worker_inner(
                 }
                 wake = true;
             }
-            if (loc_after == 0 && ticks == STARTUP_MEASURE_SLOT)
-                || loc_every.is_some_and(|n| due(ticks, n, loc_after))
+            if loc_every.is_some()
+                && ((loc_after == 0 && ticks == STARTUP_MEASURE_SLOT)
+                    || loc_every.is_some_and(|n| due(ticks, n, loc_after)))
             {
                 if send_tick(&tx, active_generation, RefreshKind::Loc { watch: false }).is_err() {
                     break;

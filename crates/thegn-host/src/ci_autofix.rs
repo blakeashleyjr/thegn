@@ -1753,7 +1753,9 @@ mod tests {
     }
 
     #[test]
-    fn authorize_dispatches_when_both_contexts_are_unknown() {
+    fn authorize_refuses_when_both_contexts_are_unknown() {
+        // An unknown current context can no longer vouch for a legacy log
+        // (THE-543): unknown never matches, even another unknown.
         let fixture = Fixture::new();
         let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
 
@@ -1765,8 +1767,15 @@ mod tests {
             Some(&handoff.forge),
         );
 
-        assert!(handoff.sentinel.exists());
-        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 1);
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(
+            notifications[0]
+                .message
+                .contains("another provider context")
+        );
     }
 
     #[test]

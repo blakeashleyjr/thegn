@@ -2043,10 +2043,11 @@ mod tests {
             text: "compile ok\nerror: boom\n".into(),
             head_sha: "abc".into(),
             fetched_at: 5,
+            context: "github:github.com/o/a".into(),
             ..Default::default()
         })
         .unwrap();
-        let evidence = pr_ci_log_evidence(&db, "/w/feat", "abc", None);
+        let evidence = pr_ci_log_evidence(&db, "/w/feat", "abc", Some("github:github.com/o/a"));
         assert!(evidence.is_some());
         let (_, prompt) = compose_with_log(
             &cfg(),
@@ -2073,10 +2074,11 @@ mod tests {
             text: "compile ok\nerror: boom\n".into(),
             head_sha: "abc".into(),
             fetched_at: 5,
+            context: "github:github.com/o/a".into(),
             ..Default::default()
         })
         .unwrap();
-        let evidence = pr_ci_log_evidence(&db, "/w/feat", "zzz", None);
+        let evidence = pr_ci_log_evidence(&db, "/w/feat", "zzz", Some("github:github.com/o/a"));
         assert!(evidence.is_none());
         let (_, prompt) = compose_with_log(
             &cfg(),

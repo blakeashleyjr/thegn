@@ -2960,10 +2960,13 @@ mod tests {
     #[test]
     fn startup_registry_block_sweeps_a_bounded_batch_of_dead_legacy_rows() {
         let db = Db::open_memory().unwrap();
+        // Fresh heartbeats: expired rows are purged oldest-first before the
+        // legacy sweep and would otherwise leave a different remainder.
+        let base = now_ms();
         for n in 1..=MAX_SCOPE_REGISTRY_ROWS + 10 {
             let id = format!("legacy-{n:03}");
             db.put_daemon(&DaemonRow {
-                heartbeat_at: n as i64,
+                heartbeat_at: base + n as i64,
                 ..row(&id, "/state/a", 11)
             })
             .unwrap();

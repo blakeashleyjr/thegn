@@ -465,6 +465,20 @@ fn usage_sections(
     (secs, Vec::new())
 }
 
+/// The metric name without its redundant " window" suffix, re-padded to the
+/// view's shared name width so every account's bar and % still line up.
+fn window_name_cell(name: &str) -> String {
+    let width = crate::seg::cells(name);
+    let mut out = name
+        .trim_end()
+        .trim_end_matches(" window")
+        .to_string();
+    for _ in crate::seg::cells(&out)..width {
+        out.push(' ');
+    }
+    out
+}
+
 /// One metric row's cells: dim pre-padded name, the gauge, the used %, the
 /// reset countdown, and — when the burn rate has an ETA — the forecast in
 /// ghost. The name column width comes from the view, so every account's bar
@@ -476,7 +490,7 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
         Tok::Slot(S::Text)
     };
     vec![
-        Cell::Text(r.name.trim_end_matches(" window").to_string(), Tok::Slot(S::Dim)),
+        Cell::Text(window_name_cell(&r.name), Tok::Slot(S::Dim)),
         Cell::Bar(
             r.frac,
             BAR_W,

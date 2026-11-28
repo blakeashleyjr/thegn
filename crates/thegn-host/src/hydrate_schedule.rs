@@ -158,9 +158,16 @@ impl ScheduleConfig {
                 500,
             )
             .get(),
-            // LOC has no periodic recount; startup and change/lifecycle signals
-            // are its only triggers.
-            loc_every_slots: None,
+            // `Some` only while `[loc]` is enabled (a disabled LOC must stay
+            // silent, including its startup kick). The pump is only a backstop:
+            // the scan itself goes idle until a change signal arrives.
+            loc_every_slots: cfg.loc.enabled.then(|| {
+                thegn_core::scan_sched::pump_slots(
+                    cfg.loc.scan_interval_secs,
+                    crate::hydrate::LOC_PUMP_FLOOR_SECS,
+                    500,
+                )
+            }),
             usage_every_slots: cfg.usage.enabled.then(|| {
                 thegn_core::time_policy::cadence_slots(cfg.usage.effective_poll_secs(), 60, 500)
                     .get()

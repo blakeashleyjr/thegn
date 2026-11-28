@@ -796,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_context_keeps_cached_ci_attention() {
+    fn unknown_context_withholds_cached_ci_attention() {
         order_memo().lock().unwrap().clear();
         let path = "/wt/none";
         let db = thegn_core::db::Db::open_memory().unwrap();
@@ -816,7 +816,8 @@ mod tests {
 
         collect_attention_with_ci(&session, &db, &mut status, &ci);
 
-        assert_eq!(
+        // An unknown current provider context cannot vouch for cached rows.
+        assert_ne!(
             status.attention[path].reason,
             thegn_core::attention::AttentionReason::CiFailed
         );
@@ -825,11 +826,13 @@ mod tests {
     #[test]
     fn unknown_current_branch_keeps_cached_ci_attention() {
         order_memo().lock().unwrap().clear();
-        let path = "/wt/none";
+        let repo = tempfile::tempdir().unwrap();
+        add_github_origin(repo.path());
+        let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "old-topic", &failing_cache("github:github.com/o/a"))
+        db.put_ci_cache(path, "old-topic", &failing_cache("github:github.com/o/b"))
             .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
@@ -917,11 +920,13 @@ mod tests {
     #[test]
     fn matching_branch_ci_failure_still_raises_attention() {
         order_memo().lock().unwrap().clear();
-        let path = "/wt/none";
+        let repo = tempfile::tempdir().unwrap();
+        add_github_origin(repo.path());
+        let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("")).unwrap();
+        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b")).unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(

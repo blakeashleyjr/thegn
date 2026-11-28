@@ -1421,7 +1421,7 @@ mod generation_tests {
         assert!(!should_walk(
             cached_at,
             last_walk,
-            now + FORCE_WALK_AFTER_SECS - 1,
+            last_walk + FORCE_WALK_AFTER_SECS - 1,
             true,
             false,
         ));
@@ -1431,7 +1431,7 @@ mod generation_tests {
         assert!(should_walk(
             cached_at,
             last_walk,
-            now + FORCE_WALK_AFTER_SECS,
+            last_walk + FORCE_WALK_AFTER_SECS,
             true,
             false,
         ));

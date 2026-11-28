@@ -6100,7 +6100,7 @@ mod tests {
 
     #[tokio::test]
     async fn ci_logs_reply_reports_whether_the_redactor_changed_the_cached_text() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -6133,6 +6133,7 @@ mod tests {
             10,
         );
         changed.head_sha = "known-head".into();
+        changed.context = TEST_CI_CONTEXT.into();
         let mut unchanged = thegn_core::ci_log::CiLogEntry::new(
             cache_key.clone(),
             "1",
@@ -6144,6 +6145,7 @@ mod tests {
             10,
         );
         unchanged.head_sha = "known-head".into();
+        unchanged.context = TEST_CI_CONTEXT.into();
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -6180,6 +6182,7 @@ mod tests {
             10,
         );
         legacy.head_sha = "known-head".into();
+        legacy.context = TEST_CI_CONTEXT.into();
         legacy.redaction_changed = None;
         service
             .with_db(move |db| {
@@ -6200,7 +6203,7 @@ mod tests {
 
     #[tokio::test]
     async fn ci_logs_cache_hit_does_not_widen_past_configured_line_policy() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6235,6 +6238,7 @@ mod tests {
         let mut entry =
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
+        entry.context = TEST_CI_CONTEXT.into();
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -6430,7 +6434,7 @@ mod tests {
 
     #[tokio::test]
     async fn ci_logs_waits_for_an_inflight_fetch_then_serves_the_cache() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6472,6 +6476,7 @@ mod tests {
         let mut entry =
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
+        entry.context = TEST_CI_CONTEXT.into();
         let call = service.ci_logs(worktree.path().to_str().unwrap(), "1", "2", Some(20));
         tokio::pin!(call);
         assert!(
@@ -6496,6 +6501,29 @@ mod tests {
             served.lines().count() <= 3,
             "a cache hit after waiting must honor log_tail_lines"
         );
+    }
+
+    /// Provider context of the fixture origin below. Cached CI rows are served
+    /// only when the worktree's current provider context is known and equal.
+    const TEST_CI_CONTEXT: &str = "github:github.com/o/b";
+
+    /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
+    /// resolve a provider context for it.
+    #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
+    fn github_origin_worktree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        dir
     }
 
     /// Build a service with an in-memory DB and no live sessions — enough to

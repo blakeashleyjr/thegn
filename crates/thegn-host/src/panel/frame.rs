@@ -1690,6 +1690,19 @@ mod tests {
         (text_of(&rows[0].line), l.clone())
     }
 
+    /// Every segment of the branch row, left and right halves.
+    fn branch_row_all_segments(panel: crate::panel::PanelData, cols: usize) -> Vec<Seg> {
+        let model = FrameModel {
+            panel,
+            ..Default::default()
+        };
+        let rows = header_rows(&model, true, cols);
+        let (Line::Split { l, r, .. } | Line::SplitMinLeft { l, r, .. }) = &rows[0].line else {
+            panic!("expected split branch row");
+        };
+        l.iter().chain(r.iter()).cloned().collect()
+    }
+
     fn ab_panel(read: crate::panel::UpstreamRead) -> crate::panel::PanelData {
         crate::panel::PanelData {
             branch: "main".into(),
@@ -1752,7 +1765,8 @@ mod tests {
             merge_unknown: true,
             ..Default::default()
         };
-        let (text, segments) = branch_row(panel.clone(), 80);
+        let (text, _) = branch_row(panel.clone(), 80);
+        let segments = branch_row_all_segments(panel.clone(), 80);
         assert!(text.contains("merge unavailable"), "{text}");
         assert!(segments.iter().any(|s| {
             s.text == " merge unavailable" && s.fg == Tok::Slot(S::Faint)
@@ -1764,7 +1778,8 @@ mod tests {
             unresolved: 0,
             total: None,
         });
-        let (text, segments) = branch_row(panel, 80);
+        let (text, _) = branch_row(panel.clone(), 80);
+        let segments = branch_row_all_segments(panel, 80);
         assert!(text.contains("MERGING") && text.contains("stale"), "{text}");
         assert!(segments.iter().any(|s| {
             s.text == " stale" && s.fg == Tok::Slot(S::Faint)

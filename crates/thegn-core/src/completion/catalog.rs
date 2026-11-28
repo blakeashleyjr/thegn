@@ -557,6 +557,9 @@ pub const CATALOG: &[Slot] = &[
     // `agent result`: a dispatch row number and a session id, both free-form.
     slot("agent result", "row", SourceKind::Structural),
     slot("agent result", "session", SourceKind::Structural),
+    // `session search`: a free-form query and a clap `value_parser` scope.
+    slot("session search", "query", SourceKind::Structural),
+    slot("session search", "scope", SourceKind::Structural),
     slot("session fork", "worktree", SourceKind::Worktree),
     slot("session move", "worktree", SourceKind::Worktree),
     slot("share start", "worktree", SourceKind::Worktree),

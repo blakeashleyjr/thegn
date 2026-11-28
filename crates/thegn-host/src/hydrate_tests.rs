@@ -3552,8 +3552,17 @@ fn across_skips_ci_cached_for_another_branch() {
 fn across_keeps_ci_cached_for_the_current_branch() {
     use thegn_core::store::{CacheStore, WorkspaceStore};
 
+    // A known provider context is required for a cached row to count as current.
+    let repo = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "topic"][..],
+        &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+    ] {
+        assert!(ls_files_run_git(repo.path(), args).unwrap().status.success());
+    }
+    let wt = repo.path().to_str().unwrap();
     let db = thegn_core::db::Db::open_memory().unwrap();
-    db.put_worktree("app/c", "/repo", "/wt/none", "topic", None, None)
+    db.put_worktree("app/c", "/repo", wt, "topic", None, None)
         .unwrap();
     let cache = serde_json::to_string(&thegn_core::ci::CiRunCache {
         runs: vec![thegn_core::ci::CiRun {
@@ -3561,14 +3570,14 @@ fn across_keeps_ci_cached_for_the_current_branch() {
             state: thegn_core::ci::CiState::Fail,
             ..Default::default()
         }],
-        context: String::new(),
+        context: "github:github.com/o/b".into(),
         ..Default::default()
     })
     .unwrap();
-    db.put_ci_cache("/wt/none", "topic", &cache).unwrap();
+    db.put_ci_cache(wt, "topic", &cache).unwrap();
     let rows = db.worktrees().unwrap();
     let observed = std::collections::HashMap::from([(
-        "/wt/none".to_string(),
+        wt.to_string(),
         crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
     )]);
 

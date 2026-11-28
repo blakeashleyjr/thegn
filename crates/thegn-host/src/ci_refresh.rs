@@ -1635,6 +1635,9 @@ mod tests {
         detail
     }
 
+    /// Cached CI logs are reused only under a known, equal provider context.
+    const INGEST_TEST_CONTEXT: &str = "github:github.com/o/b";
+
     fn ingest_test(
         temp: &tempfile::TempDir,
         client: &FakeCi,
@@ -1666,7 +1669,7 @@ mod tests {
             host_path: temp.path(),
             loc: &loc,
             client,
-            context: None,
+            context: Some(INGEST_TEST_CONTEXT.into()),
             cfg: &cfg,
             full: &full,
             db: &db,
@@ -1817,6 +1820,7 @@ mod tests {
                 text: "old".into(),
                 fetched_at: 100,
                 head_sha: "sha".into(),
+                context: INGEST_TEST_CONTEXT.into(),
                 ..Default::default()
             })
             .expect("seed cached log");
@@ -2577,6 +2581,13 @@ mod tests {
             .status()
             .expect("initialize unborn worktree");
         assert!(status.success(), "git init failed for unborn worktree");
+        // A known provider context is required for a cached row to be current.
+        let status = thegn_core::util::git_cmd(&worktree)
+            .args(["remote", "add", "origin", "https://github.com/o/b.git"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("add origin");
+        assert!(status.success(), "git remote add failed for unborn worktree");
 
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let branch = local_ci_cache_branch(&loc).expect("gix resolves unborn branch name");
@@ -2584,8 +2595,12 @@ mod tests {
 
         let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
         let key = thegn_core::remote::GitLoc::worktree_cache_key(&worktree);
-        db.put_ci_cache(&key, &branch, r#"{"runs":[],"discarded_rows":0}"#)
-            .expect("seed fresh CI cache row");
+        db.put_ci_cache(
+            &key,
+            &branch,
+            r#"{"runs":[],"discarded_rows":0,"context":"github:github.com/o/b"}"#,
+        )
+        .expect("seed fresh CI cache row");
         let cached = db.get_ci_cache_entry(&key).expect("read cache row");
         assert!(cached_ci_row_is_current(
             &loc,
