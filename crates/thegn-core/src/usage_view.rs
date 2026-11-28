@@ -18,7 +18,7 @@
 //!     `format!("{account_key}#{window_label}")` history-map key — a mismatch
 //!     there silently kills every sparkline and forecast.
 
-use crate::usage::{self, AccountUsage, UsageState, UsageTone, UsageWindow};
+use crate::usage::{self, AccountUsage, UsageReason, UsageState, UsageTone, UsageWindow};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -237,7 +237,7 @@ pub fn build(
             .collect();
         view.push(AccountView {
             key: a.key.clone(),
-            label: a.account_label.clone(),
+            label: collapse_whitespace(&a.account_label),
             note: note_for(a),
             state: a.state,
             tone: a
@@ -261,13 +261,41 @@ pub fn build(
 fn note_for(a: &AccountUsage) -> String {
     match a.state {
         UsageState::Loading => "…".to_string(),
-        UsageState::Unavailable => match a.note.as_deref().map(str::trim).filter(|n| !n.is_empty())
-        {
-            Some(reason) => format!("unavailable: {reason}"),
-            None => "unavailable".to_string(),
-        },
+        UsageState::Unavailable => format!("unavailable: {}", reason_text(a)),
         UsageState::Ok if a.windows.is_empty() => "no windows reported".to_string(),
-        UsageState::Ok => a.plan.clone().unwrap_or_default(),
+        UsageState::Ok => a.plan.as_deref().map(plan_label).unwrap_or_default(),
+    }
+}
+
+fn reason_text(a: &AccountUsage) -> String {
+    match &a.reason {
+        UsageReason::ConsentOff => "live fetch off — set [usage] allow_network = true".into(),
+        UsageReason::SignedOut => {
+            if a.provider != "claude" {
+                return "signed out".into();
+            }
+            let home = a.home.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "<home>".into());
+            format!("signed out — run `claude /login` in {home}")
+        }
+        UsageReason::SessionExpired if a.provider == "claude" => "session expired — open Claude in this profile to renew".into(),
+        UsageReason::SessionExpired => "session expired".into(),
+        UsageReason::RateLimited { retry_after } => format!(
+            "rate-limited, retrying at {}",
+            retry_after.as_deref().unwrap_or("an unknown time")
+        ),
+        UsageReason::Unreachable if a.provider == "claude" => "can't reach api.anthropic.com".into(),
+        UsageReason::Unreachable => "can't reach provider".into(),
+        UsageReason::Http(status) => format!("HTTP {status} — r to retry"),
+        UsageReason::NotInstalled => "not installed".into(),
+        UsageReason::NoSessions => "no Codex sessions yet".into(),
+        UsageReason::Other(value) if !value.trim().is_empty() => value.clone(),
+        UsageReason::Other(_) => a
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .unwrap_or("unavailable")
+            .to_string(),
     }
 }
 
@@ -286,9 +314,16 @@ fn facts_for(a: &AccountUsage) -> String {
             parts.push(format!("{label} {v}"));
         }
     };
-    push("org", a.org.as_deref());
-    push("seat", a.seat_tier.as_deref());
-    push("tier", a.rate_limit_tier.as_deref());
+    let org = a.org.as_deref().map(collapse_whitespace).map(|org| {
+        if a.email.as_deref().is_some_and(|email| org == format!("{email}'s Organization")) {
+            "personal".to_string()
+        } else {
+            org
+        }
+    });
+    push("org", org.as_deref().map(String::as_str));
+    push("seat", a.seat_tier.as_deref().map(seat_label).as_deref());
+    push("tier", a.rate_limit_tier.as_deref().map(tier_label).as_deref());
     if let Some(home) = a.home.as_deref() {
         let tail = home_tail(home);
         if !tail.is_empty() {
@@ -296,6 +331,43 @@ fn facts_for(a: &AccountUsage) -> String {
         }
     }
     parts.join(" · ")
+}
+
+fn plan_label(value: &str) -> String {
+    mapped_label(value, &[("max", "Max"), ("pro", "Pro"), ("team", "Team"), ("enterprise", "Enterprise")])
+}
+
+fn tier_label(value: &str) -> String {
+    mapped_label(value, &[
+        ("default_claude_max_20x", "Max 20x"),
+        ("default_claude_max_5x", "Max 5x"),
+        ("default_raven", "Team"),
+        ("default_raven_enterprise", "Enterprise"),
+    ])
+}
+
+fn seat_label(value: &str) -> String {
+    mapped_label(value, &[
+        ("team_standard", "Standard seat"),
+        ("team_premium", "Premium seat"),
+        ("enterprise_bendep_premium", "Premium seat"),
+    ])
+}
+
+fn mapped_label(value: &str, mappings: &[(&str, &str)]) -> String {
+    if let Some((_, label)) = mappings.iter().find(|(id, _)| *id == value) {
+        return (*label).to_string();
+    }
+    let value = value.strip_prefix("default_").unwrap_or(value);
+    value.split('_').filter(|part| !part.is_empty()).map(|part| {
+        let lower = part.to_lowercase();
+        let mut chars = lower.chars();
+        chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" ")
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The last two components of a path (`…/regclaude2/.claude` →
@@ -606,7 +678,7 @@ mod tests {
         let v = build(std::slice::from_ref(&rich), &BTreeMap::new(), &opts(0));
         assert_eq!(
             v.accounts[0].facts,
-            "org Acme · seat team_standard · tier default_claude_max_20x · regclaude2/.claude"
+            "org Acme · seat Standard seat · tier Max 20x · regclaude2/.claude"
         );
 
         // Whitespace-only is as good as absent; a one-component home renders
@@ -618,7 +690,7 @@ mod tests {
             ..rich.clone()
         };
         let v = build(&[trimmed], &BTreeMap::new(), &opts(0));
-        assert_eq!(v.accounts[0].facts, "tier default_claude_max_20x · claude");
+        assert_eq!(v.accounts[0].facts, "tier Max 20x · claude");
 
         let rooted = AccountUsage {
             home: Some(PathBuf::from("/")),
@@ -627,7 +699,7 @@ mod tests {
         let v = build(&[rooted], &BTreeMap::new(), &opts(0));
         assert_eq!(
             v.accounts[0].facts,
-            "org Acme · seat team_standard · tier default_claude_max_20x"
+            "org Acme · seat Standard seat · tier Max 20x"
         );
     }
 
@@ -649,13 +721,79 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "max",
+                "Max",
                 "no windows reported",
                 "…",
                 "unavailable: token expired",
                 "unavailable"
             ]
         );
+    }
+
+    #[test]
+    fn labels_map_known_ids_and_format_unknown_ids() {
+        let pairs = [
+            (plan_label("max"), "Max"),
+            (plan_label("pro"), "Pro"),
+            (plan_label("team"), "Team"),
+            (plan_label("enterprise"), "Enterprise"),
+            (tier_label("default_claude_max_20x"), "Max 20x"),
+            (tier_label("default_claude_max_5x"), "Max 5x"),
+            (tier_label("default_raven"), "Team"),
+            (tier_label("default_raven_enterprise"), "Enterprise"),
+            (seat_label("team_standard"), "Standard seat"),
+            (seat_label("team_premium"), "Premium seat"),
+            (seat_label("enterprise_bendep_premium"), "Premium seat"),
+            (tier_label("default_new_provider_tier"), "New Provider Tier"),
+        ];
+        for (actual, expected) in pairs {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn facts_suppress_personal_org_and_collapse_whitespace() {
+        let account = AccountUsage {
+            account_label: "Claude  Edu".into(),
+            email: Some("person@example.com".into()),
+            org: Some("person@example.com's Organization".into()),
+            ..acct("a", "ignored", vec![])
+        };
+        let view = build(&[account], &BTreeMap::new(), &opts(0));
+        assert_eq!(view.accounts[0].label, "Claude Edu");
+        assert_eq!(view.accounts[0].facts, "org personal");
+        let identity = crate::usage::ClaudeIdentity {
+            email: Some("person@example.com".into()),
+            org_name: Some("person@example.com's Organization".into()),
+            ..Default::default()
+        };
+        let identified = acct("b", "Claude", vec![]).with_identity(&identity);
+        assert_eq!(identified.account_label, "person@example.com (personal)");
+    }
+
+    #[test]
+    fn structured_unavailable_reasons_have_actionable_copy() {
+        let account = AccountUsage::unavailable("claude", "Claude", "")
+            .with_home("/profiles/work/.claude")
+            .with_reason(UsageReason::ConsentOff, "live fetch off");
+        let view = build(&[account], &BTreeMap::new(), &opts(0));
+        assert_eq!(view.accounts[0].note, "unavailable: live fetch off — set [usage] allow_network = true");
+
+        let cases = [
+            (UsageReason::SignedOut, "signed out — run `claude /login` in /profiles/work/.claude"),
+            (UsageReason::SessionExpired, "session expired — open Claude in this profile to renew"),
+            (UsageReason::RateLimited { retry_after: Some("30 seconds".into()) }, "rate-limited, retrying at 30 seconds"),
+            (UsageReason::Unreachable, "can't reach api.anthropic.com"),
+            (UsageReason::Http(503), "HTTP 503 — r to retry"),
+            (UsageReason::NotInstalled, "not installed"),
+            (UsageReason::NoSessions, "no Codex sessions yet"),
+        ];
+        for (reason, expected) in cases {
+            let account = AccountUsage::unavailable("claude", "Claude", "compatibility note")
+                .with_home("/profiles/work/.claude")
+                .with_reason(reason, "compatibility note");
+            assert_eq!(note_for(&account), format!("unavailable: {expected}"));
+        }
     }
 
     #[test]

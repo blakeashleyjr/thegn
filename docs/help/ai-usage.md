@@ -98,13 +98,20 @@ counters.
 
 **Claude** and **Antigravity** publish no window state to disk. Their windows
 require one lightweight authenticated request per account, using the OAuth token
-already sitting in the credential home. Because that uses your existing login,
-`[usage] allow_network` defaults to `false`: no request is made until you set it
-to `true`, and until then every Claude account reads _unavailable_ because there
-is genuinely nothing local to read.
+already sitting in the credential home. `[usage] allow_network` defaults to
+`false`. Setting it to `true` permits thegn to send that saved token to
+`api.anthropic.com` for Claude usage (and to Google's quota endpoint for
+Antigravity); it does not describe whether the network is connected. No request
+is made while this consent is off.
 
-A row that can't be read says why: _not logged in_, _token expired_, _network
-off_, _no sessions_. Accounts are independent, so one failing never hides the
+Unavailable rows distinguish the cause: **live fetch off** means consent is
+off; **signed out** means no saved token; **session expired** means the local
+credential expiry has passed or the server returned HTTP 401; **rate-limited**
+includes the server's `Retry-After` value when present; and **can't reach
+api.anthropic.com** means a timeout or connection failure. Other HTTP failures
+show their status and can be retried with `r`. Codex reports **no Codex sessions
+yet** when there is no local rollout, and a missing Codex installation is
+reported separately. Accounts are independent, so one failing never hides the
 rest.
 
 Polling runs off the event loop on `[usage] poll_interval_secs` (default 300,

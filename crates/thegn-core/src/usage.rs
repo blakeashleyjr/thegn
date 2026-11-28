@@ -39,6 +39,21 @@ pub enum UsageState {
     Unavailable,
 }
 
+/// Why an account's live usage could not be read. This stays structured so
+/// surfaces can explain consent, credentials, HTTP status, and local state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageReason {
+    ConsentOff,
+    SignedOut,
+    SessionExpired,
+    RateLimited { retry_after: Option<String> },
+    Unreachable,
+    Http(u16),
+    NotInstalled,
+    NoSessions,
+    Other(String),
+}
+
 /// One rate-limit window for an account (e.g. a 5-hour session or a weekly cap).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageWindow {
@@ -113,6 +128,8 @@ pub struct AccountUsage {
     pub state: UsageState,
     /// A short reason shown when `Unavailable` (`"not logged in"`, `"no session"`…).
     pub note: Option<String>,
+    /// Structured counterpart to `note`, retained for older consumers.
+    pub reason: UsageReason,
     /// Stable identity of the account this row is about, used to dedupe rows
     /// that came from two paths to the same login and to key history samples.
     /// See [`AccountUsage::with_identity`].
@@ -225,6 +242,7 @@ impl AccountUsage {
             windows: Vec::new(),
             state,
             note: None,
+            reason: UsageReason::Other(String::new()),
             // Falls back to the provider id so a row always has *some* key; a
             // real identity replaces it via `with_identity`.
             key: provider.to_string(),
@@ -258,10 +276,20 @@ impl AccountUsage {
 
     /// A row that couldn't be read, carrying a short reason.
     pub fn unavailable(provider: &str, label: &str, note: impl Into<String>) -> Self {
+        let note = note.into();
         AccountUsage {
-            note: Some(note.into()),
+            note: Some(note.clone()),
+            reason: UsageReason::Other(note),
             ..AccountUsage::blank(provider, label, UsageState::Unavailable)
         }
+    }
+
+    /// Set the structured reason while preserving the compatibility note.
+    #[must_use]
+    pub fn with_reason(mut self, reason: UsageReason, note: impl Into<String>) -> Self {
+        self.reason = reason;
+        self.note = Some(note.into());
+        self
     }
 
     /// Attach the credential home this row was read from, and derive the row's
@@ -288,7 +316,12 @@ impl AccountUsage {
             self.key = format!("{}:{k}", self.provider);
         }
         if let Some(label) = id.display_label() {
-            self.account_label = label;
+            self.account_label = match (id.email.as_deref(), id.org_name.as_deref()) {
+                (Some(email), Some(org)) if org == format!("{email}'s Organization") => {
+                    format!("{email} (personal)")
+                }
+                _ => label,
+            };
         }
         self.email = id.email.clone();
         self.org = id.org_name.clone();
@@ -1157,6 +1190,8 @@ pub struct ClaudeCreds {
     /// Rate-limit tier as the credentials file records it. A fallback for the
     /// same field in `.claude.json`, which some homes don't have.
     pub rate_limit_tier: Option<String>,
+    /// OAuth expiry as epoch seconds, when present and parseable.
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1173,19 +1208,40 @@ struct RawClaudeOauth {
     subscription_type: Option<String>,
     #[serde(rename = "rateLimitTier")]
     rate_limit_tier: Option<String>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<serde_json::Value>,
 }
 
 /// Extract the OAuth token (+ plan) from a `.credentials.json` blob. Returns
-/// `None` when there's no `claudeAiOauth.accessToken` (not logged in on this box).
+/// `None` when the credentials blob is unreadable or has no `claudeAiOauth`;
+/// a missing or blank access token is retained as an empty token so the svc
+/// seam can report `SignedOut` distinctly.
 pub fn parse_claude_credentials(bytes: &[u8]) -> Option<ClaudeCreds> {
     let raw: RawClaudeCreds = serde_json::from_slice(bytes).ok()?;
     let oauth = raw.oauth?;
-    let token = oauth.access_token.filter(|t| !t.trim().is_empty())?;
+    let token = oauth.access_token.unwrap_or_default();
     Some(ClaudeCreds {
         token,
         plan: safe_field(oauth.subscription_type),
         rate_limit_tier: safe_field(oauth.rate_limit_tier),
+        expires_at: oauth.expires_at.and_then(parse_claude_expiry),
     })
+}
+
+fn parse_claude_expiry(value: serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().map(|timestamp| {
+            if timestamp > 100_000_000_000 {
+                timestamp / 1_000
+            } else {
+                timestamp
+            }
+        }),
+        serde_json::Value::String(value) => chrono::DateTime::parse_from_rfc3339(&value)
+            .ok()
+            .map(|date| date.timestamp()),
+        _ => None,
+    }
 }
 
 // --- Claude: account identity from `.claude.json` --------------------------
@@ -2011,14 +2067,34 @@ mod tests {
 
     #[test]
     fn claude_credentials_extracts_token_and_plan() {
-        let blob = br#"{"claudeAiOauth":{"accessToken":"sk-oauth-abc","refreshToken":"r","subscriptionType":"max"}}"#;
+        let blob = br#"{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","subscriptionType":"max"}}"#;
         let c = parse_claude_credentials(blob).expect("creds");
-        assert_eq!(c.token, "sk-oauth-abc");
+        assert_eq!(c.token, "x");
         assert_eq!(c.plan.as_deref(), Some("max"));
-        // Missing / blank token → None.
-        assert!(parse_claude_credentials(br#"{"claudeAiOauth":{"accessToken":""}}"#).is_none());
+        // A blank token is retained so the service can report SignedOut.
+        assert_eq!(
+            parse_claude_credentials(br#"{"claudeAiOauth":{"accessToken":""}}"#)
+                .expect("empty token is a signed-out credential result")
+                .token,
+            ""
+        );
         assert!(parse_claude_credentials(b"{}").is_none());
         assert!(parse_claude_credentials(b"nonsense").is_none());
+    }
+
+    #[test]
+    fn claude_credentials_parse_expiry() {
+        let creds = parse_claude_credentials(
+            br#"{"claudeAiOauth":{"accessToken":"x","expiresAt":"2000-01-01T00:00:00Z"}}"#,
+        )
+        .expect("credentials");
+        assert_eq!(creds.expires_at, Some(946_684_800));
+
+        let millis = parse_claude_credentials(
+            br#"{"claudeAiOauth":{"accessToken":"x","expiresAt":946684800000}}"#,
+        )
+        .expect("numeric credentials");
+        assert_eq!(millis.expires_at, Some(946_684_800));
     }
 
     #[test]
