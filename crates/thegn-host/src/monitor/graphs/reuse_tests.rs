@@ -190,3 +190,21 @@ fn short_sparkline_paints_keep_exact_runs_and_reuse_graph_storage() {
         "sparkline run count grew across repeated paints"
     );
 }
+
+#[test]
+fn history_graph_paint_stays_under_its_steady_state_allocation_budget() {
+    let values = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let rect = crate::compositor::Rect::full(240, 60);
+    let mut surface = termwiz::surface::Surface::new(240, 60);
+    for _ in 0..3 {
+        super::paint_history_graph(&values, RampId::Util, rect, &mut surface);
+    }
+
+    let (_, counts) = crate::proc_workload_alloc::measure(|| {
+        super::paint_history_graph(&values, RampId::Util, rect, &mut surface);
+    });
+    assert!(
+        counts.allocation_calls < 100 && counts.realloc_calls < 100,
+        "warmed history graph paint exceeded its under-100 allocation target: {counts:?}"
+    );
+}

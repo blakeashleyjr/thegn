@@ -4,6 +4,7 @@
 use crate::chrome;
 use crate::seg::{self, Line, Tok};
 use std::cell::RefCell;
+use termwiz::cell::{Cell, Intensity, Underline};
 use termwiz::color::ColorAttribute;
 use thegn_core::termcaps::ColorDepth;
 use thegn_core::theme::{Band, Palette, RampId, SeriesRole, band_of};
@@ -162,6 +163,52 @@ impl Resolved {
         });
         style
     }
+
+    fn emit_surface(
+        &self,
+        cells: &CellBuf,
+        rect: crate::compositor::Rect,
+        surface: &mut termwiz::surface::Surface,
+        pad_bg: ColorAttribute,
+    ) {
+        let (surface_cols, surface_rows) = surface.dimensions();
+        let cols = rect.cols.min(cells.width()).min(surface_cols.saturating_sub(rect.x));
+        let rows = rect.rows.min(cells.height()).min(surface_rows.saturating_sub(rect.y));
+        let mut lines = surface.screen_cells();
+        for row in 0..rows {
+            let Some(dest_row) = lines.get_mut(rect.y + row) else {
+                break;
+            };
+            let mut previous = None;
+            let mut attrs = termwiz::cell::CellAttributes::default();
+            for col in 0..cols {
+                let Some(cell) = cells.get(col, row) else {
+                    break;
+                };
+                let style = self.cell(*cell);
+                if previous != Some(style) {
+                    attrs
+                        .set_foreground(style.fg)
+                        .set_background(style.bg.unwrap_or(pad_bg))
+                        .set_intensity(if style.bold {
+                            Intensity::Bold
+                        } else {
+                            Intensity::Normal
+                        })
+                        .set_italic(false)
+                        .set_underline(Underline::None);
+                    previous = Some(style);
+                }
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                let mut encoded = [0; 4];
+                let text = ch.encode_utf8(&mut encoded);
+                let dest = &mut dest_row[rect.x + col];
+                if dest.attrs() != &attrs || dest.str() != text {
+                    *dest = Cell::new(ch, attrs.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Reusable raster and emitted rows.
@@ -254,33 +301,24 @@ pub(crate) fn paint_history_graph(
     GRAPH_OUT.with(|scratch| {
         let mut out = scratch.borrow_mut();
         with_palette(|palette| {
-            graph::paint_graph(
-                &mut out,
-                graph::GraphPaint {
-                    kind: graph::GraphKind::Area,
-                    vals: values,
-                    lo: None,
-                    w: rect.cols,
-                    h: rect.rows,
-                    paint: Paint::Ramp {
-                        id: ramp,
-                        warn: 0.7,
-                        crit: 0.9,
-                    },
-                },
+            out.cells.reset(rect.cols, rect.rows);
+            viz_raster::area(values, table(), &mut out.cells);
+            let resolved = Resolved::new(
                 palette,
+                Paint::Ramp {
+                    id: ramp,
+                    warn: 0.7,
+                    crit: 0.9,
+                },
+                crate::caps::color_depth(),
+            );
+            resolved.emit_surface(
+                &out.cells,
+                rect,
+                surface,
+                chrome::theme_color(chrome::slot_rgb(palette, crate::chrome::S::Panel)),
             );
         });
-        for (row, line) in out.lines.iter().enumerate() {
-            crate::seg::draw_line(
-                surface,
-                rect.x,
-                rect.y + row,
-                rect.cols,
-                line,
-                crate::seg::Tok::Slot(crate::chrome::S::Panel),
-            );
-        }
     });
 }
 
