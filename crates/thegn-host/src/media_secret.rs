@@ -159,6 +159,7 @@ mod tests {
             SecretResolveFailure::Missing,
             SecretResolveFailure::Unavailable,
             SecretResolveFailure::Denied,
+            SecretResolveFailure::OutcomeUnknown,
         ] {
             let rendered = format!("media:mpd: {failure}");
             assert!(!rendered.contains(sentinel));
