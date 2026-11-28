@@ -1,6 +1,6 @@
 //! `[merge_queue] gate_sandbox` (THE-2200): whether the merge gate's
-//! commands run on the host (`off`, today's gate) or inside the repo's
-//! sealed sandbox (`sealed`). Kept out of the ratcheted `config.rs`; the
+//! commands run on the host (`off`) or inside the repo's sealed sandbox
+//! (`sealed`, the default). Kept out of the ratcheted `config.rs`; the
 //! field lives on `MergeQueueConfig` and is re-exported from `config`.
 //!
 //! Lowering it is a security change, so it is honoured only from the global
@@ -13,14 +13,14 @@ use crate::config::{config_enum, config_warn};
 config_enum! {
     /// `[merge_queue] gate_sandbox` — where the gate's commands run.
     ///
-    /// - `Off` (default): on the host, as before.
+    /// - `Off`: on the host, an explicit opt-out from gate isolation.
     /// - `Sealed`: `gate_setup_command`, `gate_command` and
     ///   `regenerate_command` run inside the repo's sealed sandbox (network
     ///   `none`, no credentials, no control sockets).
     pub enum GateSandbox: "gate sandbox" {
         Off = "off",
         Sealed = "sealed",
-    } default = Off;
+    } default = Sealed;
 }
 
 /// The gate sandbox after a trusted per-repo overlay: the overlay may raise
@@ -37,10 +37,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_off_and_parses_both_spellings() {
-        assert_eq!(GateSandbox::default(), GateSandbox::Off);
+    fn defaults_to_sealed_and_parses_both_spellings() {
+        assert_eq!(GateSandbox::default(), GateSandbox::Sealed);
         let cfg = crate::config::Config::default();
-        assert_eq!(cfg.merge_queue.gate_sandbox, GateSandbox::Off);
+        assert_eq!(cfg.merge_queue.gate_sandbox, GateSandbox::Sealed);
         let cfg: crate::config::Config =
             toml::from_str("[merge_queue]\ngate_sandbox = \"sealed\"\n").unwrap();
         assert_eq!(cfg.merge_queue.gate_sandbox, GateSandbox::Sealed);
@@ -78,7 +78,10 @@ mod tests {
         .apply(&mut sealed);
         assert_eq!(sealed.gate_sandbox, GateSandbox::Sealed);
 
-        let mut off = MergeQueueConfig::default();
+        let mut off = MergeQueueConfig {
+            gate_sandbox: Off,
+            ..MergeQueueConfig::default()
+        };
         let raise = MergeQueueOverlay {
             gate_sandbox: Some(GateSandbox::Sealed),
             ..MergeQueueOverlay::default()

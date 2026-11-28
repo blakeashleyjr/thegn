@@ -1100,7 +1100,7 @@ impl Default for MergeQueueConfig {
             gate_setup_timeout_secs: 1800,
             gate_timeout_secs: 3600,
             gate_on: true,
-            gate_sandbox: GateSandbox::Off,
+            gate_sandbox: GateSandbox::Sealed,
             gate_reuse_worktree: true,
             gate_target_dir: String::new(),
             bisect_on_red: true,
