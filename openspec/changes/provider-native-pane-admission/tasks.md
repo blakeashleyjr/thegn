@@ -1,0 +1,13 @@
+# Tasks
+
+## 1. Launch admission
+
+- [x] 1.1 Refuse native provider panes with active hostname rules before
+  provider construction and credential forwarding.
+- [x] 1.2 Cover allow-list and block-list refusals with core policy tests.
+- [x] 1.3 Document the native pane limitation in sandbox network help.
+- [ ] 1.4 Add provider capability attestations and immutable effective-policy
+  identity, then test attested acceptance with a mock provider.
+- [ ] 1.5 Replace implicit passthrough credential forwarding with explicit
+  per-provider user-owned grants.
+- [ ] 1.6 Show `provider-managed (unverified)` in the visible native pane label.
