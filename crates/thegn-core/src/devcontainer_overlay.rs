@@ -460,22 +460,23 @@ fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
     } else {
         dir.join(pp)
     };
-    if let Ok(canonical_root) = root.canonicalize() {
-        let relative = resolved
-            .strip_prefix(&root)
-            .map_err(|_| "escapes the repository")?;
-        let mut current = canonical_root;
-        for component in relative.components() {
-            if let std::path::Component::Normal(part) = component {
-                current.push(part);
-                match std::fs::symlink_metadata(&current) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err("uses a symlink path");
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(_) => return Err("cannot verify repository containment"),
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "cannot verify repository containment")?;
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| "escapes the repository")?;
+    let mut current = canonical_root;
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err("uses a symlink path");
                 }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err("cannot verify repository containment"),
             }
         }
     }
@@ -2332,6 +2333,16 @@ mod tests {
         let error = referenced_files(&config, &config_dir).unwrap_err();
         assert!(error.contains("linked/Dockerfile"), "{error}");
         assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn referenced_files_refuses_an_unverifiable_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("missing").join(".devcontainer");
+        let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("Dockerfile"), "{error}");
+        assert!(error.contains("cannot verify repository containment"), "{error}");
     }
 
     #[test]
