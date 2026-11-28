@@ -63,8 +63,11 @@ share thegn could not restart is recorded as `unknown`, which `thegn share list`
 shows as `(needs reconcile)`.
 `thegn share start` refuses a port that already has a saved share; stop it
 first, or use `--forget` for a stale record. It records the share as `starting`
-before the tunnel comes up. `thegn share stop <port>` also tears down a
-Tailscale share left in `starting` or `failed` state.
+before the tunnel comes up. If saving the live provider state fails and child
+teardown cannot be verified, `share start` exits with an error and keeps a
+`failed` row for recovery instead of dropping the pending record.
+`thegn share stop <port>` also tears down a Tailscale share left in `starting`
+or `failed` state.
 A Tailscale share runs `tailscale serve` in the worktree's VPN sidecar through
 the container runtime and container id recorded when that sidecar starts. If a
 running sidecar has no runtime record, share start refuses and stop cannot

@@ -6,6 +6,27 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Retain unverified exposure after a failed state commit
+
+When a foreground share provider starts but committing its `up` state fails,
+the CLI SHALL request verified child teardown. If teardown cannot be verified,
+it SHALL retain the generation's saved row as `failed` (without publishing an
+uncommitted URL) and return a nonzero error that explains the uncertain
+teardown. It SHALL NOT delete the pending row in that case.
+
+#### Scenario: State commit and child teardown both fail
+
+- **WHEN** the provider is running, the `up` row cannot be committed, and child
+  teardown reports failure
+- **THEN** `share start` exits with an error and retains a `failed` row for the
+  same generation with no public URL
+
+#### Scenario: State commit fails but teardown succeeds
+
+- **WHEN** the provider is running, the `up` row cannot be committed, and child
+  teardown is verified
+- **THEN** `share start` exits with an error and removes only its pending row
+
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
 Share startup SHALL bound retained output lines and queues, discard oversized
