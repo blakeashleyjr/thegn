@@ -47,6 +47,9 @@ const MAX_ARGV_ITEMS: usize = 256;
 const MAX_ARGV_BYTES: usize = 256 * 1024;
 const MAX_ENV_PAIRS: usize = 128;
 const MAX_ENV_BYTES: usize = 64 * 1024;
+/// Keep proc.list's worst-case escaped path map below half of the 64 MiB frame cap.
+const MAX_PROC_PATHS: usize = 1024;
+const MAX_PROC_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Per-process client backlog: 256 × 8 KiB output chunks (about 2 MiB).
 const PROC_EVENT_DEPTH: usize = 256;
 /// Stateful notification producers are bounded per connection.
@@ -1790,14 +1793,30 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
 
 fn proc_response(req: &Request) -> Response {
     match serde_json::from_value::<ProcParams>(req.params.clone()) {
-        Ok(p) => resp_ok(
-            req.id,
-            ProcResult {
-                jiffies: thegn_core::activity::cpu_jiffies_by_path(&p.paths),
-            },
-        ),
+        Ok(p) => match check_proc_paths(&p.paths) {
+            Ok(()) => resp_ok(
+                req.id,
+                ProcResult {
+                    jiffies: thegn_core::activity::cpu_jiffies_by_path(&p.paths),
+                },
+            ),
+            Err(error) => resp_err(req.id, format!("bad proc.list params: {error}")),
+        },
         Err(e) => resp_err(req.id, format!("bad proc.list params: {e}")),
     }
+}
+
+/// Bound both the work requested and the largest map `proc.list` can return.
+fn check_proc_paths(paths: &[String]) -> Result<()> {
+    let path_bytes = paths.iter().try_fold(0usize, |total, path| {
+        total.checked_add(path.len().saturating_add(1))
+    });
+    if paths.len() > MAX_PROC_PATHS
+        || path_bytes.is_none_or(|bytes| bytes > MAX_PROC_PATH_BYTES)
+    {
+        bail!("paths exceed bridge limits");
+    }
+    Ok(())
 }
 
 fn watch_response(
@@ -2865,6 +2884,42 @@ mod tests {
             response.err.as_deref(),
             Some("bad exec.batch params: too many commands")
         );
+    }
+
+    #[test]
+    fn proc_list_rejects_path_vectors_that_could_exceed_response_budget() {
+        let too_many = Request {
+            id: 1,
+            method: "proc.list".into(),
+            params: serde_json::json!({
+                "paths": vec!["/worktree".to_string(); MAX_PROC_PATHS + 1],
+            }),
+        };
+        assert_eq!(
+            proc_response(&too_many).err.as_deref(),
+            Some("bad proc.list params: paths exceed bridge limits")
+        );
+
+        let too_many_bytes = Request {
+            id: 2,
+            method: "proc.list".into(),
+            params: serde_json::json!({
+                "paths": vec!["x".repeat(MAX_PROC_PATH_BYTES / 2); 3],
+            }),
+        };
+        assert_eq!(
+            proc_response(&too_many_bytes).err.as_deref(),
+            Some("bad proc.list params: paths exceed bridge limits")
+        );
+    }
+
+    #[test]
+    fn proc_list_path_bounds_accept_exact_limits() {
+        let count_limit = vec![String::new(); MAX_PROC_PATHS];
+        assert!(check_proc_paths(&count_limit).is_ok());
+
+        let byte_limit = vec!["x".repeat(MAX_PROC_PATH_BYTES - 1)];
+        assert!(check_proc_paths(&byte_limit).is_ok());
     }
 
     #[test]
