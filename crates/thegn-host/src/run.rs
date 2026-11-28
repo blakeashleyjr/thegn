@@ -22872,13 +22872,15 @@ async fn event_loop<T: Terminal>(
                                             let query = q.to_string();
                                             let root_for_record = worktree_root.clone();
                                             let path_for_record = rel_path.to_string();
-                                            let _ = tokio::task::spawn_blocking(move || {
+                                            // Fire-and-forget frecency record; the join
+                                            // handle carries no result we act on.
+                                            drop(tokio::task::spawn_blocking(move || {
                                                 crate::fff_backend::record_open(
                                                     &root_for_record,
                                                     &query,
                                                     &path_for_record,
                                                 );
-                                            });
+                                            }));
                                         }
                                         match crate::ide_handoff::dispatch_active(
                                             &session,
