@@ -2560,7 +2560,7 @@ fn resolve_placed_with(
     // Read-only-outside-the-worktree by default: mount $HOME read-only unless the
     // profile explicitly opts out. OCI always mounts home ro (root in a foreign
     // image, must not write). bwrap/systemd honor the hardening profile: the
-    // default `hardened`/`sealed` (read_only_root) → ro $HOME so a sandboxed
+    // default `sealed` (read_only_root) → ro $HOME so a sandboxed
     // agent can't `cd` out of the worktree and modify/delete host files;
     // `profile = "open"` → rw $HOME as the escape hatch. Writes tools genuinely
     // need (zsh history, zoxide, atuin) are carved back narrowly below.
@@ -6434,7 +6434,7 @@ pub(crate) fn liveness_argv(backend: Backend) -> Option<Vec<&'static str>> {
 /// Apple's `container run` accepts `-v`, `--tmpfs`, `--cap-add`/`--cap-drop`,
 /// `--read-only`, `--memory` and `--cpus`, but has **no** `--security-opt` and
 /// **no** `--pids-limit`. Emitting either makes the create exit 64 (EX_USAGE),
-/// so the default `hardened` profile could never start an `apple` container even
+/// so the default `sealed` profile could never start an `apple` container even
 /// once the pull verb was right. The per-container Linux VM already earns
 /// [`crate::capabilities::IsolationClass::GuestKernel`], so dropping the two
 /// in-guest knobs is a narrowing we can afford — but the caller must SAY so (see

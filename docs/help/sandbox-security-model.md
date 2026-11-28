@@ -13,10 +13,10 @@ it is not true yet.
 
 ## Read this first
 
-- `standard` hides `~/.ssh` private keys, cloud credentials, the `gh` token
-  and the repositories beside the worktree. The rest of home, including agent
-  logins, stays readable, and the network is open.
-- `sealed` hides `$HOME` and the network but shares toolchain caches read-only.
+- `sealed` is the default. It hides `$HOME` and denies network access. Toolchain
+  caches are shared; some are read-write.
+- `standard` is a compatibility profile: home and network access remain
+  available.
 - Interactive worktree panes are sandboxed. Headless agent runs, the queue, the
   merge gate, tests and language servers run on the host (see the table below).
 - Network allow and block lists are advisory except on Sprites and Vercel (dev
@@ -25,11 +25,13 @@ it is not true yet.
 ## Posture
 
 - `open` is not a sandbox.
-- `standard` (the default) is an **accident guard**. It stops writes outside the
+- `sealed` (the default) hides the host home, denies network access, and refuses
+  if a shared-kernel boundary cannot be met.
+- `standard` is a compatibility profile. It stops writes outside the
   worktree and approved paths, masks thegn's control plane, hides well-known
   credential files and sibling repositories, and keeps agent settings
   read-only. It is **not a boundary against a hostile agent**: the rest of home
-  is readable, network is direct by default, and the kernel is shared.
+  is readable and network access is available.
 - `sealed` is the hardened tier. `sealed` **with** `workspace.mode =
 "private-copy"` is the boundary tier on a shared kernel.
 - VM tiers add a guest kernel.
@@ -108,7 +110,7 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
 - ⚠ Sibling repositories on the systemd backend when a hidden path would also
   hide the worktree or a mount, and repositories that are not beside the
   worktree or its main checkout.
-- The network. It is direct by default, including `localhost`, the LAN, and
+- The network. It is direct by default in `standard`, including `localhost`, the LAN, and
   metadata endpoints.
 - The network namespace on bwrap. With `network = "nat"` it is the host's, so
   abstract unix sockets and localhost TCP are reachable.
@@ -194,17 +196,17 @@ hooks read-only.
 ## Who runs what where
 
 Your interactive panes (worktree shells, interactive agent panes, terminal tabs,
-tools you start yourself) use `standard` by default. That is an accident guard.
+tools you start yourself) use `sealed` by default.
 Untrusted and headless launches are the untrusted classes of the sandbox security
 programme ([THE-791](https://linear.app/example/issue/THE-791/sandbox-security-programme-private-workspaces-enforceable-policy)).
 
-The target default for every untrusted class is `sealed`, private copy, private
-home, `offline` (or the `agent` preset for agents), and no credentials. A later change
-flips the defaults. Until then each class below runs as the W1 column says.
+Headless agent runs, queue, merge, tests and lifecycle launches have separate
+admission paths; this default change does not claim they all consume the same
+security attestation. The remaining integration work is tracked in THE-419.
 
 | Launch class                                          | W1 state                                                                     | Target after the flip                               |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------- |
-| `InteractiveOwner` (your panes)                       | Sandboxed, default `standard`.                                               | Unchanged: default stays `standard`.                |
+| `InteractiveOwner` (your panes)                       | Sandboxed, default `sealed`.                                                 | Sealed, private copy, private home, offline.        |
 | `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor. | Sealed, private copy, private home, `agent` preset. |
 | `Autopilot`                                           | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |
 | `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |

@@ -998,6 +998,18 @@
       "summary": "Bound sidebar, theme, and key-zone plugin contracts without claiming arbitrary rendering."
     },
     {
+      "change": "default-sandbox-security",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-419",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Sealed, offline sandbox defaults with no ambient credential variables; shared launch attestation and migration remain."
+    },
+    {
       "change": "define-debugger-adapter-surface",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

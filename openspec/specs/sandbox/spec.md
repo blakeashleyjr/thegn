@@ -9,6 +9,30 @@ gracefully across the available container/sandbox runtimes.
 
 ## Requirements
 
+### Requirement: Safe fresh-install sandbox defaults
+
+A default `SandboxConfig` SHALL select the `sealed` profile, deny network
+access, pass only terminal labels (`TERM` and `COLORTERM`), add no personal
+mounts or Git authentication configuration, and resolve the effective isolation floor to
+`shared-kernel` with `on_floor_miss = "fail"`. Its backend chain MUST NOT contain `host`, and
+`on_missing` MUST refuse before launching a host process. A user may choose a
+compatibility profile or explicit host policy in trusted configuration.
+
+#### Scenario: No containment backend is available by default
+
+- **WHEN** a fresh configuration has no usable backend meeting the default
+  shared-kernel floor
+- **THEN** the launch is refused before an agent or repository-influenced
+  process starts
+- **AND** the refusal identifies that the requested floor was not met
+
+#### Scenario: Default launch has no ambient credentials or network
+
+- **WHEN** a fresh configuration launches in a supporting backend
+- **THEN** it denies network access, exposes no host credential environment
+  variables, adds no explicit personal mounts, and keeps host Git authentication
+  configuration hidden; the reviewed shell/prompt allowlist is still present
+
 ### Requirement: Graceful backend selection
 
 The default backend chain SHALL be `podman-rootless` -> `podman-rootful` ->
@@ -226,7 +250,9 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 #### Scenario: Credentials are unreadable in a sealed bwrap sandbox
 
 - **WHEN** a sealed bwrap sandbox runs with canary files under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and thegn state
-- **THEN** none are readable or copyable into the worktree, while the allowlisted `~/.gitconfig`, the worktree and git still work
+- **THEN** none are readable or copyable into the worktree, the host Git
+  configuration remains hidden, and the worktree is usable with repo-local Git
+  configuration
 
 #### Scenario: A backend that cannot hide HOME is refused
 

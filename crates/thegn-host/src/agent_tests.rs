@@ -773,6 +773,7 @@ fn automatic_prewarm_rejects_host_reintroduced_by_remembered_agent_relaunch() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-prewarm-relaunch-host-{}", std::process::id()));
         let wt = worktree.to_string_lossy().into_owned();
@@ -1841,6 +1842,7 @@ fn tool_drawer_launch_is_not_recorded_as_worktree_agent() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-tool-not-agent-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -1891,6 +1893,7 @@ fn shell_materialize_with_suppressed_record_leaves_the_worktrees_agent_alone() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-shell-suppress-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -1952,6 +1955,7 @@ fn prewarm_spec_leaves_the_worktrees_agent_alone() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-prewarm-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -2013,6 +2017,7 @@ fn sandbox_argv_resolution_leaves_the_worktrees_agent_alone() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree = std::env::temp_dir().join(format!("tg-agent-argv-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
 
@@ -2074,6 +2079,7 @@ fn auto_backend_chain_can_fall_back_to_host() {
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-auto-host-{}", std::process::id()));
         let spec = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell").unwrap();
@@ -2097,6 +2103,7 @@ fn auto_backend_fallthrough_carries_visible_warning() {
         cfg.sandbox.backend_chain = vec!["apple".to_string(), "host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-auto-fallthrough-{}", std::process::id()));
         let spec = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell").unwrap();

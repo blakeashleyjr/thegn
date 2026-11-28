@@ -59,11 +59,9 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   stores tokens in the operating system keyring; config can also refer to
   secrets through `keyring:`, `env:` and `file:` references. See
   [[configuration]].
-- **Sandboxed panes:** The default profile is `standard`: sandboxed panes have a
-  read-only root and `$HOME`, can read credentials there, and have network
-  access. `sealed` is opt-in through `profile = "sealed"` in user config or an
-  `[env.<name>.sandbox]` table, or `THEGN_SANDBOX_PROFILE=sealed`; it hides
-  `$HOME`, disables networking, and drops all capabilities. Native plugins run
+- **Sandboxed panes:** The default profile is `sealed`: it hides `$HOME`,
+  disables networking, and drops all capabilities. `standard` is an explicit
+  compatibility profile with host-home visibility and network access. Native plugins run
   as you without sandboxing and may do what your account can do; thegn cannot
   tell you what they send. See [[sandboxing]] and [[plugins]].
 

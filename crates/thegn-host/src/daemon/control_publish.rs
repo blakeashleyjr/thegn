@@ -14,7 +14,7 @@ pub(crate) fn run_dir(state_dir: &Path) -> PathBuf {
 /// The Lead control dir (`$XDG_STATE_HOME/thegn/lead-control`: Lead bearer
 /// tokens, MCP files and the Lead listener address) for `state_dir`
 /// (`$XDG_STATE_HOME/thegn`). Published as a masked CONTROL dir for every
-/// worker sandbox: under the default `standard` sandbox a worker could
+/// worker sandbox: under the `standard` compatibility sandbox a worker could
 /// otherwise read a Lead token and call the Lead listener on loopback. The
 /// Lead's own launch builds its own plan (`lead::launch`) and re-exposes only
 /// its own MCP file and the address file, read-only.

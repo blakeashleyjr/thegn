@@ -510,11 +510,11 @@ config_enum! {
     /// workspace/repo via the `.thegn.toml` overlay, or `THEGN_SANDBOX_PROFILE`.
     ///
     /// - `open`     — no hardening; reproduces pre-preset behavior (back-compat).
-    /// - `standard` — read-only root + no-new-privileges + pids cap; networking
-    ///                and capabilities left intact so interactive dev (fetch,
-    ///                debuggers, ping) keeps working. The default.
+    /// - `standard` — compatibility profile: read-only root + no-new-privileges
+    ///                + pids cap; networking and capabilities left intact so
+    ///                interactive dev (fetch, debuggers, ping) keeps working.
     /// - `sealed`   — full lockdown: `network=none`, read-only root, drop ALL
-    ///                capabilities, no-new-privileges, tighter pids cap.
+    ///                capabilities, no-new-privileges, tighter pids cap. The default.
     /// - `sealed-tunnel` — refuses to launch when a VPN is configured, because
     ///                thegn cannot yet enforce an exclusive tunnel route. With
     ///                no VPN configured it behaves exactly like `sealed`.
@@ -524,7 +524,7 @@ config_enum! {
         Hardened = "standard" | "hardened" | "guarded",
         Sealed = "sealed" | "locked" | "isolated",
         SealedTunnel = "sealed-tunnel" | "tunnel-only" | "vpn-only",
-    } default = Hardened;
+    } default = Sealed;
 }
 config_enum! {
     /// Legacy spelling for the removed host-side `direnv` warm policy.
@@ -660,7 +660,8 @@ impl SandboxProfile {
     /// all, have no route to the session bus / Secret Service). A "sealed" pane
     /// that also carried the user's agent socket would contradict the tier's
     /// promise. Explicit `env_passthrough` re-adds it; `thegn doctor` flags it.
-    /// `standard`/`open` keep whatever `env_passthrough` names.
+    /// `standard`/`open` keep whatever `env_passthrough` names. The built-in
+    /// default allowlist contains terminal labels only.
     pub fn seals_agent_socket(self) -> bool {
         matches!(self, SandboxProfile::Sealed | SandboxProfile::SealedTunnel)
     }
@@ -676,7 +677,7 @@ config_enum! {
     /// What to do when no sandbox backend is available.
     pub enum OnMissing: "on_missing" {
         Warn = "warn", Prompt = "prompt", Fail = "fail",
-    } default = Warn;
+    } default = Fail;
 }
 config_enum! {
     /// `[sandbox] isolation_floor` — the minimum honest isolation class a launch
@@ -4657,8 +4658,8 @@ impl Default for SandboxConfig {
             backend_chain: crate::config_defaults::default_backend_chain(),
             devcontainer: DevcontainerMode::Auto,
             image: String::new(),
-            profile: SandboxProfile::Hardened,
-            network: Network::Nat,
+            profile: SandboxProfile::Sealed,
+            network: Network::None,
             file_access: FileAccess::default(),
             ports: Vec::new(),
             gpu: None,
@@ -4667,29 +4668,12 @@ impl Default for SandboxConfig {
             compose: None,
             build: None,
             volume_owners: std::collections::BTreeMap::new(),
-            env_passthrough: [
-                "SSH_AUTH_SOCK",
-                // Withheld unless `[sandbox.git]` mode = "full" with
-                // credential = "repo-token" | "user-token" (see
-                // `SandboxGitConfig::admits_git_token`).
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "ANTHROPIC_API_KEY",
-                "TERM",
-                "COLORTERM",
-                "GPG_AGENT_INFO",
-                "GNUPGHOME",
-                "GPG_TTY",
-                // Profile git identity into the sandbox (H): the profile reroot
-                // points these at the profile config dirs, path-preservingly
-                // mounted via `profile::sandbox_cred_mounts`. Unset on the
-                // default profile ⇒ no-op there.
-                "GIT_CONFIG_GLOBAL",
-                "GH_CONFIG_DIR",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            // Ambient credentials and host config locators are never a default
+            // capability. A trusted user can grant task-scoped access explicitly.
+            env_passthrough: ["TERM", "COLORTERM"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             auto_caches: true,
             compiler_cache: SandboxCompilerCache::Off,
             // THE-66 tightening: `/run/user` is NO LONGER mounted by default.
@@ -4700,7 +4684,7 @@ impl Default for SandboxConfig {
             // explicitly if a pane genuinely needs the session bus / agent /
             // wayland / audio sockets. `thegn doctor` flags it when you do.
             // THE-807/SD-1: no default GPG grant; add `"~/.gnupg:rw"` yourself if a pane must sign.
-            mounts: vec!["~/.gitconfig:ro".into()],
+            mounts: Vec::new(),
             init_script: String::new(),
             prepare: Vec::new(),
             warm_direnv: WarmDirenv::Off,
@@ -4709,10 +4693,12 @@ impl Default for SandboxConfig {
             devshell: String::new(),
             nix_daemon: None,
             shell: String::new(),
-            on_missing: OnMissing::Warn,
+            on_missing: OnMissing::Fail,
             failover: FailoverMode::Halt,
             oci_host: String::new(),
             oci_runtime: String::new(),
+            // `None` resolves to the fail-closed shared-kernel default; keeping
+            // it implicit lets deliberate host pins retain their one-shot policy.
             isolation_floor: None,
             on_floor_miss: OnFloorMiss::Fail,
             remote: RemoteConfig::default(),

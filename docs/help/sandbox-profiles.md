@@ -7,15 +7,13 @@ actions: [sandbox-profile, zone-assign]
 
 # Worktree isolation profiles
 
-`standard` is an accident guard. It hides well-known credential files and the
-repositories beside the worktree, but it is not a boundary against a hostile
-agent: the rest of home is readable, network is direct by default, and the
-kernel is shared.
-`sealed` is the hardened tier. See [[sandbox-security-model]] for the full
-posture.
+`sealed` is the default for untrusted work. It hides the host home, denies
+network access, and requires at least a shared-kernel sandbox; a launch refuses
+if that boundary is unavailable. `standard` is the compatibility/developer
+profile. See [[sandbox-security-model]] for the full posture.
 
 Each worktree can inherit the configured profile or pin an override. The default
-is **standard**. A pin applies to new panes, agents, and queue or pipeline runs
+is **sealed**. A pin applies to new panes, agents, and queue or pipeline runs
 for that worktree. Open panes keep their current profile until restarted.
 
 | Profile    | What it means                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -50,7 +48,7 @@ never touched, and a failed scrub is retried on the next open.
 
 Profile precedence is worktree pin, `[env.<name>]` sandbox profile, repository
 and workspace configuration, global `[sandbox] profile`, then the built-in
-standard default. A repository `.thegn.toml` can only tighten its profile; a
+sealed default. A repository `.thegn.toml` can only tighten its profile; a
 worktree pin is user-owned and takes precedence. Zone floors can raise the
 effective profile for locally resolved launches.
 

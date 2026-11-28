@@ -390,7 +390,7 @@ pub fn provider_explicit_request(sb: &SandboxConfig) -> Option<ExplicitIsolation
 /// Stable label for provider placement whose isolation is outside thegn's control.
 pub const PROVIDER_UNVERIFIED: &str = "provider-managed (unverified)";
 
-/// A user-facing route back to the default `standard` sandbox profile.
+/// A user-facing route to the `standard` compatibility sandbox profile.
 pub fn standard_switch_hint(worktree: Option<&str>) -> String {
     let target = match worktree {
         Some(path) => {
@@ -400,7 +400,7 @@ pub fn standard_switch_hint(worktree: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "To run this worktree with the `standard` profile instead (network and your credentials available): `thegn sandbox profile set standard{target}`, or the palette action Isolation profile; for every worktree set `profile = \"standard\"` under [sandbox] in your own config."
+        "To run this worktree with the `standard` compatibility profile (network and explicitly configured credentials may be available): `thegn sandbox profile set standard{target}`, or the palette action Isolation profile; for every worktree set `profile = \"standard\"` under [sandbox] in your own config."
     )
 }
 
