@@ -46,11 +46,20 @@ impl Owned {
         // SAFETY: valid output storage, null new action means read-only query.
         assert_eq!(
             unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) },
-            0
+            0,
+            "reading the process SIGCHLD disposition must succeed"
         );
         let action = unsafe { action.assume_init() };
-        assert_ne!(action.sa_sigaction, libc::SIG_IGN);
-        assert_eq!(action.sa_flags & libc::SA_NOCLDWAIT, 0);
+        assert_ne!(
+            action.sa_sigaction,
+            libc::SIG_IGN,
+            "SIGCHLD must not be ignored while child custody is active"
+        );
+        assert_eq!(
+            action.sa_flags & libc::SA_NOCLDWAIT,
+            0,
+            "SIGCHLD must not auto-reap children before custody settles"
+        );
         let slot = {
             let mut slots = slots();
             let slot = slots
@@ -246,7 +255,10 @@ fn text(path: &Path) -> String {
         .take(OUTPUT_LIMIT + 1)
         .read_to_end(&mut bytes)
         .unwrap();
-    assert!(bytes.len() as u64 <= OUTPUT_LIMIT);
+    assert!(
+        bytes.len() as u64 <= OUTPUT_LIMIT,
+        "captured child output must stay within the {OUTPUT_LIMIT}-byte limit"
+    );
     String::from_utf8(bytes).unwrap()
 }
 

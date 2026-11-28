@@ -547,7 +547,11 @@ impl Fixture {
             Placement::Local,
         )
         .expect("production resolver builds bwrap hardened pane spec");
-        assert_eq!(spec.backend, Backend::Bwrap);
+        assert_eq!(
+            spec.backend,
+            Backend::Bwrap,
+            "hardened Linux pane resolution must select bwrap"
+        );
         let argv = pane_argv_for_isolated_runtime(
             sandbox::enter_argv(&spec, inner).expect("production enter_argv builds hardened pane"),
         );
