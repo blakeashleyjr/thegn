@@ -61,11 +61,7 @@ pub struct DiskMount {
 impl DiskMount {
     /// Used share of the filesystem, whole percent.
     pub fn percent(&self) -> u64 {
-        if self.total_kib == 0 {
-            0
-        } else {
-            self.used_kib.saturating_mul(100) / self.total_kib
-        }
+        self.used_kib.saturating_mul(100).checked_div(self.total_kib).unwrap_or(0)
     }
 }
 
@@ -187,17 +183,17 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
             }
             "mount" => {
                 let cols: Vec<&str> = rest.split_whitespace().collect();
-                if cols.len() >= 6 && s.mounts.len() < MAX_MOUNTS {
-                    if let (Some(total), Some(used), Some(avail)) =
+                if cols.len() >= 6
+                    && s.mounts.len() < MAX_MOUNTS
+                    && let (Some(total), Some(used), Some(avail)) =
                         (parse_kib(cols[1]), parse_kib(cols[2]), parse_kib(cols[3]))
-                    {
-                        s.mounts.push(DiskMount {
-                            mount: cols[5..].join(" "),
-                            total_kib: total,
-                            used_kib: used,
-                            avail_kib: avail,
-                        });
-                    }
+                {
+                    s.mounts.push(DiskMount {
+                        mount: cols[5..].join(" "),
+                        total_kib: total,
+                        used_kib: used,
+                        avail_kib: avail,
+                    });
                 }
             }
             "net" => {

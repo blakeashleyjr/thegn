@@ -18,11 +18,12 @@ pub enum UsernsStatus {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ProfileState {
     LoadedForPath(PathBuf),
     ExtraAvailableNotLoaded,
     Absent,
+    #[default]
     Unknown,
 }
 
@@ -46,11 +47,6 @@ pub struct HostFacts {
     pub setuid_bwrap: bool,
 }
 
-impl Default for ProfileState {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
 
 /// Classify host facts and one attempted bwrap run. This has no filesystem or process effects.
 pub fn classify(facts: &HostFacts, run: Option<(bool, String)>) -> UsernsStatus {
@@ -133,10 +129,10 @@ pub fn status() -> UsernsStatus {
     let mut slot = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = slot.as_ref() {
-        if cache_fresh(&cached.status, cached.at.elapsed()) {
-            return cached.status.clone();
-        }
+    if let Some(cached) = slot.as_ref()
+        && cache_fresh(&cached.status, cached.at.elapsed())
+    {
+        return cached.status.clone();
     }
     let (result, path) = probe_uncached();
     *slot = Some(Cached {

@@ -31,8 +31,8 @@ pub fn palette_with_catalog(
 ) -> Palette {
     let mut palette = crate::theme::PRESETS
         .iter()
-        .find(|name| crate::theme_identity::matches(**name, preset_name))
-        .and_then(|name| preset(*name))
+        .find(|name| crate::theme_identity::matches(name, preset_name))
+        .and_then(|name| preset(name))
         .or_else(|| {
             let mut candidates = user_themes
                 .iter()
