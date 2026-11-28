@@ -350,6 +350,7 @@ struct Applied {
 /// before its removal and the removal is skipped unless the decision still
 /// holds and the branch tip is unchanged since planning, so work written in
 /// between is never destroyed. A failing removal does not stop the rest.
+#[allow(clippy::too_many_arguments)] // test seam: every effect is injected
 fn apply_plan(
     plan: &[(String, PruneDecision)],
     tips: &HashMap<String, Option<String>>,

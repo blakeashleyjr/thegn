@@ -111,7 +111,7 @@ fn shell(content: DetailContent, cols: usize, rows: usize) -> DetailOverlay {
         ci_autofix: None,
         notif: None,
     };
-    ov.rows = ov.content_rows().clamp(1, rows.saturating_sub(3).max(1).min(30));
+    ov.rows = ov.content_rows().clamp(1, rows.saturating_sub(3).clamp(1, 30));
     ov
 }
 
@@ -168,6 +168,7 @@ pub fn usage_overlay(
 ///
 /// Called from both producers — the per-account gather and the token rollup —
 /// so whichever lands second does not drop what the first delivered.
+#[allow(clippy::too_many_arguments)] // one caller (run.rs); mirrors the overlay's inputs
 pub fn apply_usage(
     slot: &mut Option<DetailOverlay>,
     accounts: &[AccountUsage],

@@ -553,6 +553,7 @@ impl PreviewOwners {
 /// NUL separates the parts because neither path component may contain it.
 /// Lossy conversion preserves the existing string-key model; invalid UTF-8 paths can
 /// share a key when their worktree spellings collapse to the same replacement text.
+#[cfg(test)]
 pub(crate) fn preview_key(worktree: &std::path::Path, path: &str) -> String {
     format!("{}\0{}", worktree.to_string_lossy(), path)
 }

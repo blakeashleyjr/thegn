@@ -35,7 +35,7 @@ const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
 const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
 
 fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
-    worktree.map_or(true, |path| {
+    worktree.is_none_or(|path| {
         session_worktree.is_some_and(|session_path| {
             std::path::Path::new(session_path).starts_with(path)
         })
