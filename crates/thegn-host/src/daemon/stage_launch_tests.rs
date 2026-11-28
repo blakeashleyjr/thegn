@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use thegn_svc::control::client::{ControlBoundError, ControlRequestError};
-use thegn_svc::control::{OpenSpec, SessionInfo};
+use thegn_svc::control::{LeadCaller, OpenSpec, SessionInfo};
 
 use super::{
     LaunchAdmit, LaunchGuard, LaunchRegistry, STAGE_LAUNCH_ENV, launch_id_of,
@@ -65,8 +65,29 @@ fn stage_launch_fingerprint_covers_the_entire_open_request() {
         ..first.clone()
     };
     assert_ne!(
-        super::request_fingerprint(&first).unwrap(),
-        super::request_fingerprint(&changed).unwrap()
+        super::request_fingerprint(&first, None).unwrap(),
+        super::request_fingerprint(&changed, None).unwrap()
+    );
+}
+
+#[test]
+fn stage_launch_fingerprint_covers_authenticated_authority() {
+    let spec = OpenSpec::default();
+    let first = LeadCaller {
+        pairing_id: "pairing-a".into(),
+        label: "lead:group/tab".into(),
+    };
+    let changed = LeadCaller {
+        pairing_id: "pairing-b".into(),
+        label: "lead:group/tab".into(),
+    };
+    assert_ne!(
+        super::request_fingerprint(&spec, Some(&first)).unwrap(),
+        super::request_fingerprint(&spec, Some(&changed)).unwrap()
+    );
+    assert_ne!(
+        super::request_fingerprint(&spec, None).unwrap(),
+        super::request_fingerprint(&spec, Some(&first)).unwrap()
     );
 }
 

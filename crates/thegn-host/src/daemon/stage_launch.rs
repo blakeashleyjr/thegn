@@ -44,8 +44,12 @@ pub(crate) fn launch_id_of(spec: &OpenSpec) -> Option<Result<String, String>> {
 /// Fingerprint the complete authenticated open request without retaining its
 /// prompt, environment, or other potentially sensitive contents in the replay
 /// registry.
-pub(crate) fn request_fingerprint(spec: &OpenSpec) -> Result<[u8; 32], serde_json::Error> {
-    Ok(Sha256::digest(serde_json::to_vec(spec)?).into())
+pub(crate) fn request_fingerprint(
+    spec: &OpenSpec,
+    caller: Option<&thegn_svc::control::LeadCaller>,
+) -> Result<[u8; 32], serde_json::Error> {
+    let authority = caller.map(|caller| (caller.pairing_id.as_str(), caller.label.as_str()));
+    Ok(Sha256::digest(serde_json::to_vec(&(spec, authority))?).into())
 }
 
 #[derive(Default)]

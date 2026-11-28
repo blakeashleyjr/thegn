@@ -1527,8 +1527,9 @@ impl DaemonService {
                     )));
                 }
                 Some(Ok(id)) => {
-                    let request_fingerprint = super::stage_launch::request_fingerprint(&spec)
-                        .map_err(|error| ControlError::Internal(error.into()))?;
+                    let request_fingerprint =
+                        super::stage_launch::request_fingerprint(&spec, caller.as_ref())
+                            .map_err(|error| ControlError::Internal(error.into()))?;
                     let admit = self
                         .launches
                         .lock()
@@ -1573,7 +1574,7 @@ impl DaemonService {
                         }
                         super::stage_launch::LaunchAdmit::Mismatch => {
                             return Err(ControlError::Conflict(
-                                "stage launch id reused for a different dispatch row or worktree"
+                                "stage launch id reused for a different request or authority"
                                     .into(),
                             ));
                         }
