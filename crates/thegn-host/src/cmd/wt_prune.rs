@@ -308,7 +308,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             "failed": failed.iter().map(|(p, e)| serde_json::json!({"path": p, "error": e})).collect::<Vec<_>>(),
             "worktrees": items,
         });
-        outln!("{out}");
+        super::emit_json(&out)?;
     } else {
         for (path, d) in &plan {
             let class = classes.get(path).copied().unwrap_or(MergeClass::Unknown);
