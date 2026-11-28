@@ -88,6 +88,11 @@ A rewrite verifies its plan against one HEAD commit and checks HEAD again
 immediately before starting Git. If HEAD moved in between, it refuses with
 `HEAD moved from <old> to <new> after the rebase plan was verified — reload
 and retry; nothing was changed`; Git is not started.
+A rebase result is reported only when its sequencer state can be read. If an
+apply-backend rebase or `git am` state is present, thegn reports an error and
+leaves recovery to you; inspect the repository, then use the appropriate
+`git rebase --continue`, `git rebase --abort`, `git am --continue`, or
+`git am --abort` command.
 A rebase, move, retag, reword or amend whose oldest commit is the shallow-clone
 boundary is refused with a hint to fetch more history first; it is not rewritten
 as a root.

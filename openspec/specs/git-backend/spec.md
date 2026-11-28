@@ -118,6 +118,21 @@ ordinary Git processes do not honor the thegn advisory lock.
 - **WHEN** a git read runs concurrently with a mutation
 - **THEN** the read proceeds without taking the lock
 
+### Requirement: Rebase outcomes require readable interactive sequencer state
+
+Interactive rebase outcome classification SHALL fail closed when a required
+sequencer marker is unreadable or when apply-backend rebase or `git am` state
+is present. An absent interactive marker SHALL NOT imply `Done` while another
+sequencer owns repository state. thegn SHALL give recovery guidance without
+automatically continuing or aborting uncertain state.
+
+#### Scenario: Unrelated sequencer state follows a successful command
+
+- **WHEN** interactive rebase classification sees a successful Git result
+  while an apply-backend or `git am` marker is present
+- **THEN** it reports an error with manual recovery guidance instead of
+  reporting `Done`
+
 #### Scenario: A slow push does not block local mutations
 
 - **WHEN** a push is in progress while another local git mutation runs
