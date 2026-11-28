@@ -112,6 +112,8 @@ pub fn usage_overlay(
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
+    cols: usize,
+    rows: usize,
 ) -> DetailOverlay {
     shell(DetailContent::Sections(SectionsDetail {
         cursor: None,
@@ -127,7 +129,7 @@ pub fn usage_overlay(
             tokens,
             cfg,
         ).0,
-    }), BOX_COLS, 33)
+    }), cols.saturating_sub(4).min(BOX_COLS), rows)
 }
 
 /// Re-render the live usage overlay from current state, iff the user still has
@@ -141,11 +143,13 @@ pub fn apply_usage(
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
     cfg: &UsageConfig,
+    cols: usize,
+    rows: usize,
 ) -> bool {
     if let Some(ov) = slot.as_mut()
         && ov.title == TITLE
     {
-        let refreshed = usage_overlay(accounts, history, tokens, cfg);
+        let refreshed = usage_overlay(accounts, history, tokens, cfg, cols, rows);
         ov.content = refreshed.content;
         ov.rows = refreshed.rows;
         ov.scroll = 0;
@@ -332,10 +336,21 @@ fn usage_sections(
             });
             continue;
         }
-        let members: Vec<_> = view.accounts.iter().filter(|a| {
+        let mut members: Vec<_> = view.accounts.iter().filter(|a| {
             p.accounts.iter().find(|raw| raw.key == a.key).is_some_and(|raw| raw.provider == provider)
         }).collect();
         if members.is_empty() { continue; }
+        members.sort_by(|a, b| {
+            let rank = |account: &&usage_view::AccountView| match (account.state, account.stale) {
+                (thegn_core::usage::UsageState::Ok, false) => 0,
+                (thegn_core::usage::UsageState::Ok, true) => 1,
+                (_, true) => 2,
+                _ => 3,
+            };
+            rank(a).cmp(&rank(b)).then_with(|| {
+                b.peak_percent.unwrap_or(-1.0).total_cmp(&a.peak_percent.unwrap_or(-1.0))
+            })
+        });
         if !first { secs.push(spacer()); }
         first = false;
         secs.push(Section::HeadingToned {
@@ -460,6 +475,29 @@ mod tests {
         let table = sections.iter().find_map(|s| match s { Section::Table(t) => Some(t), _ => None }).expect("window table");
         assert!(matches!(table.rows[0][1], Cell::Bar(_, 24, _)));
         assert!(sections.iter().any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› blake")));
+    }
+
+    #[test]
+    fn provider_accounts_sort_reporting_peak_then_stale_then_failure() {
+        use thegn_core::usage::UsageWindow;
+
+        let accounts = vec![
+            AccountUsage::unavailable("claude", "failed", "signed out"),
+            AccountUsage::ok("claude", "healthy low", None, vec![UsageWindow::new("5h", 20.0, None)]),
+            AccountUsage::ok("claude", "healthy high", None, vec![UsageWindow::new("5h", 80.0, None)]),
+            {
+                let mut a = AccountUsage::unavailable("claude", "stale", "fetch failed");
+                a.windows = vec![UsageWindow::new("5h", 99.0, None)];
+                a.stale = true;
+                a
+            },
+        ];
+        let (sections, _) = usage_sections(&UsagePayload { accounts, ..Default::default() }, None, &cfg());
+        let names: Vec<_> = sections.iter().filter_map(|s| match s {
+            Section::HeadingToned { label, .. } if label.starts_with("› ") => Some(label.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(names, ["› healthy high", "› healthy low", "› stale", "› failed"]);
     }
 
     #[test]
