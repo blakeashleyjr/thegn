@@ -183,7 +183,7 @@ pub fn support_report(
                         "`sudo install -m644 /usr/share/apparmor/extra-profiles/",
                         "bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload ",
                         "apparmor`, use rootless podman, or lower `isolation_floor`"
-                    )))
+                    ), path = path))
                 } else {
                     remedy_for(backend, state)
                 },
