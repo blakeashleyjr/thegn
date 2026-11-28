@@ -374,6 +374,7 @@ mod tests {
         fsperm::ensure_private_dir(root.path()).expect("restrict fixture directory");
         let mountpoint = root.path().join("mounts").join("dev-box--projection");
         let spec = ProjectionSpec {
+            environment_name: "default".into(),
             mode,
             placement: Placement::Ssh(SshPlacement::plain(
                 "dev-box".into(),

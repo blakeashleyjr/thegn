@@ -1122,3 +1122,10 @@ deleted in the sandbox are not deleted locally.
 SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
 deadlines and bounded error output. A transport is refused on platforms where
 thegn cannot terminate its whole process tree safely.
+
+SSHFS and sync projections use separate local working copies for differently
+named environments, even when those environments target the same SSH host and
+remote directory. The projection key does not yet include the local worktree,
+so two worktrees using the same environment and SSH target can still share a
+projection; avoid running those launches concurrently until worktree-scoped
+projection ownership is added.
