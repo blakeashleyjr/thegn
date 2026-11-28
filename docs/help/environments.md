@@ -987,6 +987,9 @@ VPS and Fly ledger records carry a credential-free fingerprint of the provider
 kind, API authority, and configured (or default) token variable name, never the
 token itself. A name recorded under another account is refused; the VPS reaper
 quarantines that record and does not delete it.
+VPS resources with only the legacy `tg-host` label are quarantined for manual
+reconciliation, even if a local ledger row exists; that label does not identify
+a controller generation.
 The Fly reaper also quarantines records for another account without revoking or
 destroying them. If it cannot determine the current account, it quarantines
 every record before making provider calls.

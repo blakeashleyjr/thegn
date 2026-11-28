@@ -378,11 +378,9 @@ enum OwnerAdmission {
 fn owner_admission(class: vps::controller::Ownership, state: LedgerState<'_>) -> OwnerAdmission {
     use vps::controller::Ownership::{Foreign, LegacyHost, Ours, Unlabelled};
     match (class, state) {
-        (Ours, _) | (LegacyHost, LedgerState::Recorded(_) | LedgerState::Unreadable) => {
-            OwnerAdmission::Proceed
-        }
-        (LegacyHost, LedgerState::Absent) => OwnerAdmission::Quarantine(
-            "legacy tg-host label with no controller id and no ledger record; ownership is ambiguous",
+        (Ours, _) => OwnerAdmission::Proceed,
+        (LegacyHost, _) => OwnerAdmission::Quarantine(
+            "legacy tg-host label has no controller generation; ownership is ambiguous",
         ),
         (Foreign | Unlabelled, LedgerState::Absent) => OwnerAdmission::Skip,
         (Foreign | Unlabelled, LedgerState::Recorded(_) | LedgerState::Unreadable) => {
@@ -574,20 +572,12 @@ mod tests {
         assert!(counts_as_live(Ours, unreadable));
         assert!(counts_as_live(Ours, absent));
 
-        assert_eq!(
-            owner_admission(LegacyHost, recorded),
-            OwnerAdmission::Proceed
+        let legacy_quarantine = OwnerAdmission::Quarantine(
+            "legacy tg-host label has no controller generation; ownership is ambiguous",
         );
-        assert_eq!(
-            owner_admission(LegacyHost, unreadable),
-            OwnerAdmission::Proceed
-        );
-        assert_eq!(
-            owner_admission(LegacyHost, absent),
-            OwnerAdmission::Quarantine(
-                "legacy tg-host label with no controller id and no ledger record; ownership is ambiguous"
-            )
-        );
+        assert_eq!(owner_admission(LegacyHost, recorded), legacy_quarantine);
+        assert_eq!(owner_admission(LegacyHost, unreadable), legacy_quarantine);
+        assert_eq!(owner_admission(LegacyHost, absent), legacy_quarantine);
         assert!(counts_as_live(LegacyHost, recorded));
         assert!(counts_as_live(LegacyHost, unreadable));
         assert!(counts_as_live(LegacyHost, absent));
@@ -628,10 +618,19 @@ mod tests {
     }
 
     #[test]
-    fn legacy_label_without_ledger_is_never_an_orphan() {
-        match owner_admission(vps::controller::Ownership::LegacyHost, LedgerState::Absent) {
-            OwnerAdmission::Quarantine(reason) => assert!(reason.contains("legacy")),
-            other => panic!("expected legacy ownership quarantine, got {other:?}"),
+    fn legacy_label_is_quarantined_even_with_a_ledger_record() {
+        let record = rec("resource", "ready", 1);
+        for state in [
+            LedgerState::Absent,
+            LedgerState::Unreadable,
+            LedgerState::Recorded(&record),
+        ] {
+            match owner_admission(vps::controller::Ownership::LegacyHost, state) {
+                OwnerAdmission::Quarantine(reason) => {
+                    assert!(reason.contains("controller generation"))
+                }
+                other => panic!("expected legacy ownership quarantine, got {other:?}"),
+            }
         }
     }
 

@@ -369,10 +369,13 @@ provisioning env rides the ssh transport's stdin.
 thegn SHALL write an intent record to the local instance ledger **before**
 the create API call and finalize it (instance id, IP) after; every destroy
 SHALL retry transient vendor errors and clear the record. A label-scoped reaper
-(instances labeled as thegn-managed **and** created by this host) SHALL
-destroy unledgered instances past a grace age, drop ledger records with no live
-instance, and enforce the env's `max_lifetime_secs` ceiling. Creates MUST be
-refused beyond the env's `max_instances` cap (default 5).
+(instances labeled as thegn-managed **and** carrying this controller's
+persistent controller id) SHALL destroy unledgered instances past a grace age,
+drop ledger records with no live instance, and enforce the env's
+`max_lifetime_secs` ceiling. Legacy instances carrying only `tg-host` SHALL be
+quarantined even when a ledger record exists; the legacy label and row do not
+prove a controller generation. Creates MUST be refused beyond the env's
+`max_instances` cap (default 5).
 
 #### Scenario: A crash between create and record cannot leak
 
@@ -380,6 +383,13 @@ refused beyond the env's `max_instances` cap (default 5).
   is finalized
 - **THEN** a later reaper pass finds the labeled instance without a ledger
   record and destroys it once it exceeds the grace age
+
+#### Scenario: Legacy host labels are quarantined
+
+- **WHEN** a provider instance has the legacy `tg-host` label but no controller
+  id, including when a matching local ledger row exists
+- **THEN** the reaper retains it for manual reconciliation and does not delete
+  it
 
 #### Scenario: Another host's instances are never reaped
 
