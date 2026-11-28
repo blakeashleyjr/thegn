@@ -34,3 +34,18 @@ shared-host network setting.
 
 - **WHEN** `[lead] network = "host"` is configured
 - **THEN** the Lead launch is refused before creating sandbox state
+
+### Requirement: The Lead cannot read thegn instance state from disk
+
+The Lead sandbox SHALL mask the active thegn state and the separate dev
+instance state and home. It MAY re-expose only the Lead's notes, private agent
+home and private MCP files beneath those masks. Approved repository roots SHALL
+remain readable read-only, including roots beneath a masked thegn home.
+
+#### Scenario: Stable Lead runs beside the dev instance
+
+- **WHEN** the stable Lead's sandbox is built while the dev instance has state
+  under `$HOME/.thegn-devel/state/thegn`
+- **THEN** the dev instance database, logs and saved pane scrollback are hidden
+- **AND** approved repositories remain read-only and the Lead's own notes and
+  private agent home remain available

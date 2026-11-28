@@ -360,6 +360,10 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
   `~/.git-credentials` and `~/.netrc` are hidden too.
+- **Other instance state:** the dev instance's `$HOME/.thegn-devel/state/thegn`
+  and `$HOME/.thegn-devel/home` are masked even when the Lead belongs to the
+  stable instance. The Lead's notes, private agent home and MCP content below
+  are the only Lead-owned paths re-exposed inside these masks.
 - **thegn's state is hidden:** `$XDG_STATE_HOME/thegn`, `$XDG_DATA_HOME/thegn`,
   `$XDG_CACHE_HOME/thegn`, thegn's home (`~/.thegn` or `$THEGN_DIR`) and the
   legacy pre-rename dirs are replaced with empty dirs. That covers the

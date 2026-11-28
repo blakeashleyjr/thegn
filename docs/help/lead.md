@@ -204,7 +204,9 @@ daemon-driven PR queue work.
 
 ## The sandbox
 
-The Lead runs in a bubblewrap sandbox: repositories read-only, a private agent
-home, thegn state, config and credentials masked, and an isolated network
-through `pasta`. It refuses to open without bwrap, or without pasta when the
-network is `isolated`. See [[sandboxing]] for the full list.
+The Lead runs in a bubblewrap sandbox: approved repositories are read-only;
+the active thegn state and the separate dev instance state and home are masked.
+Only the Lead's own notes, private agent home and MCP files are re-exposed under
+those masks. Config and credentials are masked, and the Lead uses an isolated
+network through `pasta`. It refuses to open without bwrap, or without pasta
+when the network is `isolated`. See [[sandboxing]] for the full list.

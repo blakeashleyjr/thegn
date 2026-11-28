@@ -639,6 +639,13 @@
       ]
     },
     {
+      "issue": "THE-2221",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-lead-tab"
+      ]
+    },
+    {
       "issue": "THE-2223",
       "project": "Client API & Remote Access",
       "changes": [
