@@ -785,7 +785,7 @@
       "type": "object"
     },
     "EventStatus": {
-      "description": "RFC 5545 participation status, kept as data even though this pass never writes it back — dropping it would make the cache lossy.",
+      "description": "RFC 5545 participation status. Calendar views and consumers apply [`event_status_policy`]; keeping the status also preserves the source data in the cache.",
       "enum": [
         "confirmed",
         "tentative",
@@ -1926,6 +1926,7 @@
       "type": "object"
     },
     "SessionSearchHit": {
+      "description": "One bounded terminal-history search hit.",
       "properties": {
         "captured_at_ms": {
           "description": "Unix milliseconds when the history line was captured.",
@@ -1961,6 +1962,7 @@
       "type": "object"
     },
     "SessionSearchQuery": {
+      "additionalProperties": false,
       "properties": {
         "query": {
           "type": "string"
