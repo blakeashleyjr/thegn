@@ -64,6 +64,9 @@ changes rather than treating the pool as empty.
 When a worktree opens and its spare ledger cannot be read, a warning appears on
 the status line and in a toast, and the worktree is provisioned fresh instead
 of claiming a spare.
+Warm-pool claims are published only after the requested branch checks out and
+local parity succeeds. If either step fails, the spare is quarantined and the
+worktree is provisioned fresh; the failed spare remains visible in `thegn doctor`.
 On the dev channel, and for Sprites and Vercel environments on stable, before a spare is handed to a worktree, the worktree's
 network allow/block policy is verified on that spare and re-applied if it
 drifted. An unverifiable spare is quarantined (listed in `thegn doctor`) and
