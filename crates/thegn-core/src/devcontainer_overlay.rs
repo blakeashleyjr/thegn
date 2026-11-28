@@ -436,48 +436,48 @@ fn fold_build(
     warnings
 }
 
-/// Resolve a repo-authored path under its worktree. Parent traversal is
-/// accepted only while it remains within the inferred repository root, and
-/// an existing parent is canonicalized to catch symlink escapes.
+/// Resolve a repo-authored path below the devcontainer directory. Traversal,
+/// absolute paths, and symlink components are refused before the path is
+/// lowered for a provider.
 fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
     let pp = Path::new(p);
     if pp.is_absolute() {
         return Err("is absolute");
     }
-    let root = repository_root(dir);
-    let mut depth = dir
-        .strip_prefix(&root)
-        .expect("repository root is a prefix of config dir")
-        .components()
-        .count();
-    for component in pp.components() {
-        match component {
-            std::path::Component::Normal(_) => depth += 1,
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir if depth > 0 => depth -= 1,
+    if pp.components().any(|component| {
+        matches!(
+            component,
             std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err("escapes the repository");
-            }
-        }
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err("uses parent traversal");
     }
+    let root = repository_root(dir);
     let resolved = if p.is_empty() || p == "." {
         dir.to_path_buf()
     } else {
         dir.join(pp)
     };
-    let check_path = if resolved.exists() {
-        resolved.as_path()
-    } else {
-        resolved.parent().unwrap_or(dir)
-    };
-    if let Ok(canonical_path) = check_path.canonicalize() {
-        let canonical_root = root
-            .canonicalize()
-            .map_err(|_| "cannot verify repository containment")?;
-        if !canonical_path.starts_with(canonical_root) {
-            return Err("escapes the repository through a symlink");
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "cannot verify repository containment")?;
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| "escapes the repository")?;
+    let mut current = canonical_root;
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err("uses a symlink path");
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err("cannot verify repository containment"),
+            }
         }
     }
     Ok(resolved.to_string_lossy().into_owned())
@@ -1432,11 +1432,10 @@ fn resolve_compose_from_base(
         match component {
             std::path::Component::Normal(part) => parts.push(part.to_os_string()),
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir if !parts.is_empty() => {
-                parts.pop();
+            std::path::Component::ParentDir => {
+                return Err(refuse("uses parent traversal (escapes the repository policy)"));
             }
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
+            std::path::Component::RootDir
             | std::path::Component::Prefix(_) => return Err(refuse("escapes the repository")),
         }
     }
@@ -1450,19 +1449,53 @@ fn check_compose_containment(
     reference: &str,
 ) -> Result<PathBuf, String> {
     let root = repository_root(config_dir);
-    let mut existing = resolved;
-    while std::fs::symlink_metadata(existing).is_err() {
-        existing = existing.parent().ok_or_else(|| {
-            format!("Compose reference `{reference}` cannot verify repository containment")
-        })?;
-    }
-    let canonical_existing = existing.canonicalize().map_err(|_| {
-        format!("Compose reference `{reference}` cannot verify repository containment")
-    })?;
     let canonical_root = root.canonicalize().map_err(|_| {
         format!("Compose reference `{reference}` cannot verify repository containment")
     })?;
-    if !canonical_existing.starts_with(canonical_root) {
+    let relative = match resolved.strip_prefix(&canonical_root) {
+        Ok(relative) => relative,
+        Err(_) => {
+            let mut existing = resolved;
+            while std::fs::symlink_metadata(existing).is_err() {
+                let Some(parent) = existing.parent() else {
+                    return Err(format!(
+                        "Compose reference `{reference}` cannot verify repository containment"
+                    ));
+                };
+                existing = parent;
+            }
+            if existing
+                .canonicalize()
+                .is_ok_and(|canonical| !canonical.starts_with(&canonical_root))
+            {
+                return Err(format!(
+                    "Compose reference `{reference}` escapes the repository through a symlink"
+                ));
+            }
+            return Err(format!("Compose reference `{reference}` escapes the repository"));
+        }
+    };
+    let mut current = canonical_root;
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Compose reference `{reference}` uses a symlink path"
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => {
+                    return Err(format!(
+                        "Compose reference `{reference}` cannot verify repository containment"
+                    ));
+                }
+            }
+        }
+    }
+    if !current.starts_with(&canonical_root) {
         return Err(format!(
             "Compose reference `{reference}` escapes the repository through a symlink"
         ));
@@ -2201,6 +2234,30 @@ mod tests {
     }
 
     #[test]
+    fn compose_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let dc = parse_with_dir(
+            r#"{ "dockerComposeFile": "../compose.yml", "service": "app" }"#,
+            "/home/u/proj/.devcontainer/variant",
+        );
+        let mut sb = SandboxConfig::default();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert!(sb.compose.is_none());
+        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
+    }
+
+    #[test]
+    fn build_context_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let dc = parse_with_dir(
+            r#"{ "build": { "dockerfile": "Dockerfile", "context": ".." } }"#,
+            "/home/u/proj/.devcontainer/variant",
+        );
+        let mut sb = SandboxConfig::default();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert!(sb.build.is_none());
+        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
+    }
+
+    #[test]
     fn features_gated_and_stepped() {
         let dc = parse(
             r#"{ "image": "x", "features": { "ghcr.io/devcontainers/features/node:1": {} } }"#,
@@ -2256,7 +2313,36 @@ mod tests {
             parse(r#"{ "build": { "dockerfile": "../../outside/Dockerfile" } }"#).unwrap();
         let error = referenced_files(&escaping, &config_dir).unwrap_err();
         assert!(error.contains("../../outside/Dockerfile"), "{error}");
-        assert!(error.contains("escapes the repository"), "{error}");
+        assert!(error.contains("parent traversal"), "{error}");
+        let in_repo_traversal =
+            parse(r#"{ "build": { "dockerfile": "../Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&in_repo_traversal, &config_dir).unwrap_err();
+        assert!(error.contains("../Dockerfile"), "{error}");
+        assert!(error.contains("parent traversal"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_refuses_symlinked_path_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().canonicalize().unwrap().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let outside = crate::testenv::symlinked_tempdir();
+        std::os::unix::fs::symlink(outside.real_path(), config_dir.join("linked")).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "linked/Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("linked/Dockerfile"), "{error}");
+        assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn referenced_files_refuses_an_unverifiable_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("missing").join(".devcontainer");
+        let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("Dockerfile"), "{error}");
+        assert!(error.contains("cannot verify repository containment"), "{error}");
     }
 
     #[test]
@@ -2274,7 +2360,7 @@ services:
   app:
     <<: *common
     env_file: [".env", {path: "opt.env", required: false}]
-    build: {context: "..", dockerfile: "docker/Dockerfile"}
+    build: {context: "buildctx", dockerfile: "docker/Dockerfile"}
     extends: {file: "base.yml", service: x}
   worker:
     build: "app"
@@ -2319,7 +2405,7 @@ include: ["inc.yml"]
                 },
                 ComposeReference {
                     kind: ComposeReferenceKind::Dockerfile,
-                    path: dir.path().canonicalize().unwrap().join("docker/Dockerfile"),
+                    path: config_dir.join("buildctx/docker/Dockerfile"),
                     required: true,
                 },
             ]
@@ -2431,6 +2517,11 @@ services:
                 "services: {app: {env_file: ../../outside/.env}}",
                 "../../outside/.env",
                 "escapes the repository",
+            ),
+            (
+                "services: {app: {env_file: ../.env}}",
+                "../.env",
+                "parent traversal",
             ),
             (
                 "services: {app: {env_file: '${ENV_FILE}'}}",

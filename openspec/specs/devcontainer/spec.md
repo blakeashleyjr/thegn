@@ -91,6 +91,21 @@ the worktree from opening.
 - **THEN** parsing produces normalized values and performs no process or
   network operation
 
+### Requirement: Devcontainer file references stay below the worktree
+
+thegn SHALL refuse absolute paths, parent traversal, and symlink components in
+repo-authored Dockerfile, build-context, Compose-file, and Compose-relative file
+references before lowering them to provider paths. A reference that would
+remain inside the worktree after resolving `..` is still refused; external
+resource access requires a separate canonical capability.
+
+#### Scenario: A contained parent traversal is refused
+
+- **WHEN** a devcontainer or Compose file references `../Dockerfile` or
+  `../compose.yml`
+- **THEN** the reference is skipped with a bounded path-policy warning and no
+  provider path is produced
+
 #### Scenario: Malformed JSONC is visible and applies nothing
 
 - **WHEN** the selected file is malformed
