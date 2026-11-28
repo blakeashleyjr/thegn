@@ -210,6 +210,16 @@ pub fn parse_droplet_envelope(v: &serde_json::Value) -> Option<VpsInstance> {
     parse_droplet(v.get("droplet")?)
 }
 
+/// Parse the power state from a Droplet get. Unknown or transitional provider
+/// states cannot prove that a source is safe to snapshot.
+pub fn parse_power_state(v: &serde_json::Value) -> Option<bool> {
+    match v.pointer("/droplet/status")?.as_str()? {
+        "active" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse a list response (`{ "droplets": [ … ] }`).
 pub fn parse_droplet_list(v: &serde_json::Value) -> Vec<VpsInstance> {
     v.get("droplets")

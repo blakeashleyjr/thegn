@@ -1018,6 +1018,9 @@ store broken.
 
 The Hetzner provider is experimental: its lifecycle has not been verified on a
 live account, and `thegn doctor` says so.
+For Hetzner and DigitalOcean, `thegn env image-bake` requires a shutdown poll
+that explicitly reports the instance stopped; malformed or transitional
+status keeps waiting and the bake fails closed at its deadline.
 
 On the dev channel, an unreadable or malformed VPS or Fly ledger record is
 refused rather than treated as absent. Destroy, retarget, address lookup,

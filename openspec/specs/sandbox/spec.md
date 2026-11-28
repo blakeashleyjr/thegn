@@ -415,6 +415,13 @@ later provisions boot from the baked image.
 - **THEN** the bake instance is destroyed, and on success the snapshot template
   line is printed for the env config
 
+#### Scenario: image-bake refuses an unverified shutdown
+
+- **WHEN** the provider's shutdown poll is malformed, unknown, transitional, or
+  still reports the source running
+- **THEN** the bake does not start snapshot creation until a poll explicitly
+  reports the source stopped
+
 ### Requirement: DigitalOcean is a commodity-VPS provider kind
 
 thegn SHALL support DigitalOcean as a `VpsKind` sharing the entire VPS core
