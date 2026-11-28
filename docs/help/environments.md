@@ -1095,3 +1095,7 @@ copy and close again. Files and directories excluded by `.gitignore`, `.ignore`,
 `.git/info/exclude` or your global git excludes file are not compared or copied
 back (the upload skips them too), so build output never blocks the sync. Files
 deleted in the sandbox are not deleted locally.
+
+SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
+deadlines and bounded error output. A transport is refused on platforms where
+thegn cannot terminate its whole process tree safely.

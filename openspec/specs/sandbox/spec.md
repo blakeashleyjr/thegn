@@ -119,6 +119,27 @@ A sandboxed worktree SHALL remain on the host filesystem and MUST be bind-mounte
 - **THEN** the worktree is bind-mounted at its real path and git status/diff read
   from the host see the same working tree the sandboxed process edits
 
+### Requirement: Projection transports have bounded process ownership
+
+SSHFS mount and unmount commands and remote sync transports SHALL run through
+the shared bounded subprocess runner, with a finite deadline, concurrently
+drained bounded diagnostics, and process-tree termination on timeout or
+cancellation. Projection transport commands SHALL refuse to start on platforms
+where the runner cannot terminate the whole process tree.
+
+#### Scenario: A descendant holds a projection pipe open
+
+- **WHEN** an SSHFS or rsync command exits while a descendant retains a captured pipe
+- **THEN** the projection operation returns within its configured deadline and does not
+  wait indefinitely for EOF
+
+#### Scenario: The platform cannot terminate a projection process tree
+
+- **WHEN** a projection transport is requested on a platform without whole-tree
+  termination support
+- **THEN** the command is refused before spawn and reports that bounded process-tree
+  termination is unavailable
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.

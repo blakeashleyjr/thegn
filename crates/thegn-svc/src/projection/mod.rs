@@ -375,6 +375,15 @@ fn run_bounded_with(
     if argv.is_empty() {
         bail!("empty projection argv");
     }
+    if !crate::plugin::proc::bounded_group_termination_supported() {
+        bail!(
+            concat!(
+                "{} failed: this platform cannot bound the projection transport's ",
+                "process tree; refusing to start it"
+            ),
+            argv[0]
+        );
+    }
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     let limits = thegn_proc::Limits {
@@ -1389,6 +1398,20 @@ mod tests {
     #[test]
     fn bounded_transport_accepts_success() {
         assert!(run_bounded(&["true".into()], std::time::Duration::from_secs(2)).is_ok());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn bounded_transport_refuses_without_process_tree_termination() {
+        let error = run_bounded(
+            &["thegn-no-such-binary-xyz".into()],
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("cannot bound the projection transport's process tree"));
+        assert!(!error.contains("could not run"));
     }
 
     #[test]
