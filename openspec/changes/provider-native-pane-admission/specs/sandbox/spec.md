@@ -7,7 +7,9 @@ egress policy, the host SHALL refuse to open a native pane when the effective
 sandbox requests `network = "none"` or has active hostname allow/block rules.
 The refusal SHALL happen before the provider exec session is opened and before
 credentials or account uploads are sent. A provider-managed pane SHALL remain
-reported as `provider-managed (unverified)`, never as a passed isolation floor.
+reported by doctor and isolation-floor reporting as
+`provider-managed (unverified)`, never as a passed isolation floor. Adding that
+status to the visible pane label is tracked separately in this change's tasks.
 
 #### Scenario: Native pane requests offline networking
 

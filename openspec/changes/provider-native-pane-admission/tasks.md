@@ -10,3 +10,4 @@
   identity, then test attested acceptance with a mock provider.
 - [ ] 1.5 Replace implicit passthrough credential forwarding with explicit
   per-provider user-owned grants.
+- [ ] 1.6 Show `provider-managed (unverified)` in the visible native pane label.

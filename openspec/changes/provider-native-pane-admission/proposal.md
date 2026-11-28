@@ -13,8 +13,9 @@ configuration without being enforced by the sandbox attached to the pane.
   forwarding.
 - Keep provider-native pane use available when no unsupported explicit network
   or isolation promise is configured.
-- Track provider capability reporting, immutable effective-policy identity,
-  and per-provider grants for credential forwarding as remaining work.
+- Keep doctor and isolation-floor reporting explicit that provider placement is
+  unverified. A visible pane label, provider capability reporting, immutable
+  effective-policy identity, and per-provider credential grants remain open.
 
 ## Scope
 
