@@ -354,6 +354,13 @@
       ]
     },
     {
+      "issue": "THE-427",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-nix-copy-proxy-lifecycle"
+      ]
+    },
+    {
       "issue": "THE-494",
       "project": "Workspace Product & Observability",
       "changes": [
