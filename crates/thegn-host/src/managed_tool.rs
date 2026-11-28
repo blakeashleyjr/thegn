@@ -241,7 +241,6 @@ fn installer_bwrap_argv(
         "--die-with-parent".into(),
         "--new-session".into(),
         "--unshare-all".into(),
-        "--share-net".into(),
         "--ro-bind".into(),
         "/".into(),
         "/".into(),
@@ -374,15 +373,14 @@ fn installer_containment(
     what: String,
     name: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(bwrap) = bwrap {
-        return Ok(Some(bwrap));
-    }
     match host_install {
-        HostInstall::Refuse => Err(InstallerUncontained {
-            what,
-            name: name.to_owned(),
-        }
-        .into()),
+        HostInstall::Refuse => bwrap.map(Some).ok_or_else(|| {
+            InstallerUncontained {
+                what,
+                name: name.to_owned(),
+            }
+            .into()
+        }),
         HostInstall::AllowUnsafe => {
             msg::warn(&format!(
                 "running the {what} installer WITHOUT containment (--unsafe-host-install)"
@@ -862,10 +860,7 @@ where
             || key_text.eq_ignore_ascii_case("TERM")
             || matches!(
                 key_text.to_ascii_lowercase().as_str(),
-                "http_proxy"
-                    | "https_proxy"
-                    | "no_proxy"
-                    | "ssl_cert_file"
+                "ssl_cert_file"
                     | "ssl_cert_dir"
                     | "nix_ssl_cert_file"
                     | "rustup_home"
@@ -2092,7 +2087,6 @@ mod tests {
         let expected = [
             "PATH",
             "LANG",
-            "https_proxy",
             "sYsTeMrOoT",
             "pathext",
             "aPpDaTa",
@@ -2153,7 +2147,6 @@ mod tests {
             "--die-with-parent",
             "--new-session",
             "--unshare-all",
-            "--share-net",
             "--ro-bind",
             "/",
             "/",
@@ -2222,6 +2215,20 @@ mod tests {
                 .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/home")
         );
         assert_eq!(argv.iter().filter(|arg| *arg == "--tmpfs").count(), 1);
+    }
+
+    #[test]
+    fn installer_bwrap_argv_unshares_network() {
+        let argv = installer_bwrap_argv(
+            Path::new("/stage"),
+            Path::new("/install-home"),
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(argv.iter().any(|arg| arg == "--unshare-all"));
+        assert!(!argv.iter().any(|arg| arg == "--share-net"));
     }
 
     #[test]
@@ -2330,7 +2337,7 @@ mod tests {
                 "my-server",
             )
             .unwrap(),
-            Some(path)
+            None
         );
     }
 

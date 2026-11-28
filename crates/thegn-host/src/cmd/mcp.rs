@@ -54,9 +54,8 @@ pub enum Action {
     Install {
         /// The `[mcp_servers.<name>]` to install.
         name: String,
-        /// Run an npm/cargo installer without bubblewrap containment when bwrap
-        /// is unavailable (interactive terminals only; install scripts then run
-        /// with your host files).
+        /// Run an npm/cargo installer without bubblewrap containment
+        /// (interactive terminals only; install scripts then run with your host files).
         #[arg(long)]
         unsafe_host_install: bool,
     },
