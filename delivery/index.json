@@ -16,7 +16,8 @@
     "Sandbox & Remote 01: Truth and fixes",
     "Sandbox & Remote 04",
     "Sandbox & Remote 05: macOS",
-    "Sandbox & Remote 06: Windows"
+    "Sandbox & Remote 06: Windows",
+    "Host Lifecycle & Reliability"
   ],
   "entries": [
     {
@@ -2168,6 +2169,19 @@
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
       "summary": "Stable-channel fleet list/cost/inspect for Sprites and Vercel, and a new-environment wizard that offers only channel-allowed providers.",
       "delivered_at": "2026-11-24"
+    },
+    {
+      "change": "strengthen-hibernation-generation-identity",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-442",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Use 128-bit random immutable hibernation generations; remaining THE-442 storage and restore guarantees stay open.",
+      "delivered_at": "2026-11-28"
     },
     {
       "change": "strict-host-definition-snapshots",
