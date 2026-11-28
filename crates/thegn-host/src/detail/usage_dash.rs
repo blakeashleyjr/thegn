@@ -820,14 +820,14 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none());
+        assert!(trend_row(&p, &r, false).is_none());
 
         // One point is not a trend.
         p.history.insert(key.clone(), vec![(now - 600, 10.0)]);
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none());
+        assert!(trend_row(&p, &r, false).is_none());
 
         // Rising samples ten minutes apart: a forecast ⇒ exactly one row, and
         // the spark carries the current run.
@@ -836,7 +836,7 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        let Some(Section::Sparkrow { spark, cur, .. }) = trend_row(&p, &r) else {
+        let Some(Section::Sparkrow { spark, cur, .. }) = trend_row(&p, &r, false) else {
             panic!("expected a sparkrow");
         };
         assert_eq!(spark, vec![10.0, 30.0]);
@@ -849,7 +849,7 @@ mod tests {
         let r = usage_view::build(std::slice::from_ref(&acct), &p.history, &opts).accounts[0].rows
             [0]
         .clone();
-        assert!(trend_row(&p, &r).is_none(), "no forecast, no sparkline");
+        assert!(trend_row(&p, &r, false).is_none(), "no forecast, no sparkline");
     }
 
     #[test]

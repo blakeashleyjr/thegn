@@ -15387,7 +15387,6 @@ async fn event_loop<T: Terminal>(
                     // this poll skipped the (hourly) transcript scan — keep the
                     // last rollup rather than blanking the block.
                     let accounts_moved = model.usage.len() != accounts.len()
-                        || accounts.iter().any(|account| account.stale)
                         || model.usage.iter().zip(&accounts).any(|(old, new)| {
                             old.provider != new.provider
                                 || old.account_label != new.account_label
