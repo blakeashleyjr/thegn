@@ -24,3 +24,18 @@ foreground and deferred steps.
 - **WHEN** the repository seed fails while the Nix install is running
 - **THEN** the Nix verify and direnv steps never start and the provision fails
   with the seed's error
+
+### Requirement: Local parity capture detects worktree content changes
+
+Before publishing local parity artifacts, thegn SHALL compare the source
+worktree before and after capture using its HEAD, tracked diff bytes, untracked
+file names, bytes and archive-relevant file modes, and Git status. If those
+values change during capture, thegn SHALL retry once and then fail without
+uploading artifacts.
+
+#### Scenario: Tracked or untracked bytes change without a status change
+
+- **WHEN** a tracked or untracked file's contents change while local parity is
+  being captured, while its Git status remains the same
+- **THEN** the capture is recognized as incoherent and is retried or rejected
+  before any artifacts are uploaded
