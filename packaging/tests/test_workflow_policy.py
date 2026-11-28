@@ -311,6 +311,110 @@ class WorkflowPolicyTests(unittest.TestCase):
                             expect_prerelease, "--prerelease" in release_calls[0]
                         )
 
+    def test_break_glass_retirement_is_separate_and_confirmed(self) -> None:
+        workflow = read_workflow("retire-release.yml")
+        job = workflow["jobs"]["retire-release"]
+        triggers = workflow.get("on", workflow.get(True, {}))
+        self.assertEqual({"workflow_dispatch"}, set(triggers))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertTrue(inputs["tag"]["required"])
+        self.assertTrue(inputs["confirmation"]["required"])
+        self.assertEqual("release-retirement", job["environment"])
+        self.assertEqual({"contents": "write"}, job["permissions"])
+        self.assertEqual("github.ref == 'refs/heads/main'", job["if"])
+        self.assertEqual("release-${{ inputs.tag }}", workflow["concurrency"]["group"])
+        self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
+
+        script_path = ROOT / ".github/scripts/retract-release.sh"
+        script = script_path.read_text(encoding="utf-8")
+        self.assertIn(
+            'gh api --method DELETE "repos/$repository/releases/$release_id"', script
+        )
+        self.assertNotIn("--cleanup-tag", script)
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("retract-release.sh", release_workflow)
+        self.assertNotIn("gh release delete", release_workflow)
+        self.assertNotIn("api --method DELETE", release_workflow)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            log_path = root / "gh.log"
+            release_path = root / "release.json"
+            stub = bindir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1 $2" == "release view" ]]; then cat "$RELEASE_PATH"; exit 0; fi\n'
+                'if [[ "$1" == "api" && "$2" == "--method" && "$3" == "DELETE" ]]; then\n'
+                '  printf \'%s\\n\' "$*" >> "$GH_LOG"; exit 0\n'
+                "fi\n"
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "GH_REPO": "example/project",
+                    "TAG": "v1.2.3",
+                    "RELEASE_PATH": str(release_path),
+                    "GH_LOG": str(log_path),
+                }
+            )
+            published = {"databaseId": 123, "tagName": "v1.2.3", "isDraft": False}
+            cases = (
+                ("RETRACT v1.2.4", "v1.2.3", False, 2, 0),
+                ("RETRACT v1.2.3", "v1.2.4", False, 1, 0),
+                ("RETRACT v1.2.3", "v1.2.3", True, 1, 0),
+                ("RETRACT v1.2.3", "v1.2.3", False, 0, 1),
+            )
+            for confirmation, release_tag, is_draft, expected_status, expected_deletes in cases:
+                with self.subTest(
+                    confirmation=confirmation, release_tag=release_tag, is_draft=is_draft
+                ):
+                    release_path.write_text(
+                        json.dumps(
+                            published | {"tagName": release_tag, "isDraft": is_draft}
+                        ),
+                        encoding="utf-8",
+                    )
+                    environment["CONFIRMATION"] = confirmation
+                    log_path.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", str(script_path)],
+                        env=environment,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_status, result.returncode, result.stderr)
+                    operations = log_path.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(expected_deletes, len(operations))
+                    if operations:
+                        self.assertEqual(
+                            "api --method DELETE repos/example/project/releases/123",
+                            operations[0],
+                        )
+
+            with self.subTest(tag="non-ASCII version character"):
+                environment["TAG"] = "v1.2.3-é"
+                environment["CONFIRMATION"] = "RETRACT v1.2.3-é"
+                environment["LC_ALL"] = "en_US.UTF-8"
+                log_path.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", str(script_path)],
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual([], log_path.read_text(encoding="utf-8").splitlines())
+
     def test_package_setup_action_comes_from_admitted_workflow_revision(self) -> None:
         steps = read_workflow("release.yml")["jobs"]["package"]["steps"]
         action_index = next(

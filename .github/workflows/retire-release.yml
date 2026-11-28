@@ -1,0 +1,36 @@
+name: retire-release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to retract (for example v1.2.3)"
+        required: true
+        type: string
+      confirmation:
+        description: 'Type exactly "RETRACT <tag>" to authorize retraction'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  retire-release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-retirement
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Retract the explicitly confirmed published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: bash .github/scripts/retract-release.sh
