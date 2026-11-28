@@ -484,7 +484,9 @@ At 240×60, the monitor perf workload SHALL report Overview and CPU model
 rebuild and paint medians against reference targets of 2 ms and 0.3 ms. Those
 wall-clock targets are informational and are not enforced by CI. Rendering
 allocation tests SHALL keep their pinned allocation ceilings, and rasters SHALL
-be computed only during repaint.
+be computed only during repaint. Steady-state history graph paint SHALL reuse
+its raster cell buffer and write raster cells directly to the surface instead
+of constructing temporary per-row segment lines.
 
 #### Scenario: The perf workload reports a frame
 

@@ -290,6 +290,36 @@ fn host_graph_entry_points_match_hand_written_ascii_rows() {
 }
 
 #[test]
+fn history_graph_writes_to_the_requested_surface_offset() {
+    crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+        crate::caps::test_override::with_color(ColorDepth::None, || {
+            let mut surface = termwiz::surface::Surface::new(7, 4);
+            super::paint_history_graph(
+                &[0.5, 1.0],
+                RampId::Util,
+                crate::compositor::Rect {
+                    x: 2,
+                    y: 1,
+                    cols: 4,
+                    rows: 2,
+                },
+                &mut surface,
+            );
+            let rows: Vec<String> = surface
+                .screen_lines()
+                .iter()
+                .map(|line| {
+                    line.visible_cells()
+                        .map(|cell| cell.str().to_owned())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(rows, ["       ", "     # ", "    ## ", "       "]);
+        });
+    });
+}
+
+#[test]
 fn host_history_graph_paints_braille_golden() {
     crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
         crate::caps::test_override::with_color(ColorDepth::None, || {
