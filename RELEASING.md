@@ -152,8 +152,17 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    > use the original run for retries. Do not publish a draft from the GitHub
    > UI during normal release work. Manual UI publication is break-glass only:
    > stop every queued or running workflow for that tag first, then never
-   > resume or dispatch a producer against that draft. A published release is
-   > never deleted; cut a new tag to rebuild a published version.
+   > resume or dispatch a producer against that draft. Ordinary release work
+   > never deletes or demotes a published release; cut a new tag to rebuild a
+   > published version.
+
+   **Emergency release retraction.** Retraction is a separate audited
+   [`retire-release`](.github/workflows/retire-release.yml) workflow. Dispatch
+   it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
+   The `release-retirement` environment must have required reviewers configured;
+   the workflow refuses drafts and removes only the GitHub Release and its
+   assets, retaining the Git tag. Do not use this path for routine retries or
+   replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
    draft: `releasePackage` fetches the published gnu archive), bump the tag in
@@ -205,6 +214,8 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
      `package-publication-aur`, each with a required reviewer. Store only
      `HOMEBREW_TAP_DEPLOY_KEY` in the Homebrew environment and only
      `AUR_DEPLOY_KEY` in the AUR environment.
+   - Create the `release-retirement` environment with required reviewers. Do
+     not grant its approval role to routine release automation.
    - Set `HOMEBREW_TAP_REPOSITORY` to `<owner>/homebrew-thegn` in the
      `package-publication-homebrew` environment, but leave
      `PACKAGE_PUBLICATION_ENABLED` unset.
