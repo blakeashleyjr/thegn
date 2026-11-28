@@ -81,6 +81,21 @@ placements only; an ssh, connector or provider placement can still use them.
 
 `thegn doctor` reports which backends this machine actually has.
 
+### Ubuntu and AppArmor
+
+On Ubuntu 24.04, AppArmor can block unprivileged user namespaces even when
+`bwrap` is installed. thegn runs a bounded bwrap namespace probe before it
+selects the backend, so a blocked bwrap is reported unavailable instead of
+failing every pane. `thegn doctor` names the probed bwrap executable and, when
+the extra profile is installed but not loaded, recommends:
+
+```sh
+sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload apparmor
+```
+
+Rootless Podman is another option. If neither backend is suitable, lower
+`isolation_floor` only if running with a weaker boundary is acceptable.
+
 ## Enforcement matrix
 
 `thegn doctor` renders one **enforcement matrix** for this host: per backend,

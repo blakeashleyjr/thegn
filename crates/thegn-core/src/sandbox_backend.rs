@@ -527,7 +527,7 @@ pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe
         return v;
     }
     if let Some(&(v, at)) = cache.lock().unwrap().get(&key)
-        && cache_is_fresh(v, at, placement.is_local())
+        && cache_is_fresh(v, at, placement.is_local(), backend)
     {
         pass_memo_put(&key, v);
         return v;
@@ -658,17 +658,21 @@ fn avail_cacheable(v: RuntimeProbe) -> bool {
 /// - **remote** — expires after 30s. That window is load-bearing: caching a
 ///   remote `Absent` forever once stranded a host that was only briefly down, so
 ///   a remote must always get another chance.
-/// - **local** — never expires. Nothing that makes a local backend absent (the
+/// - **local** — normally never expires. Nothing that makes a local backend absent (the
 ///   wrong OS, no binary on PATH, a stopped daemon) resolves itself mid-session
 ///   without the user acting, and re-asking cost a fresh subprocess every 30
 ///   seconds for the life of the process — the "it fails over and over" half of
 ///   the broken-first-run report. A user who *does* start their runtime gets the
 ///   new answer from the explicit re-probe in the support report, not from a
-///   timer.
-fn cache_is_fresh(v: RuntimeProbe, at: std::time::Instant, local: bool) -> bool {
+///   timer. Bwrap is the exception: AppArmor/userns policy can change externally,
+///   so a negative proof expires after 30 seconds.
+fn cache_is_fresh(v: RuntimeProbe, at: std::time::Instant, local: bool, backend: Backend) -> bool {
     match v {
         RuntimeProbe::Present => true,
-        RuntimeProbe::Absent => local || at.elapsed() < std::time::Duration::from_secs(30),
+        RuntimeProbe::Absent => {
+            (local && backend != Backend::Bwrap)
+                || at.elapsed() < std::time::Duration::from_secs(30)
+        }
         RuntimeProbe::Unreachable => false,
     }
 }
@@ -688,6 +692,9 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     if backend.is_reserved() {
         return RuntimeProbe::Absent;
     }
+    if backend == Backend::Bwrap && placement.is_local() {
+        return bwrap_runtime_probe(crate::sandbox_userns::status());
+    }
     // Job Objects are OS APIs, not binaries on PATH — their presence is the OS
     // itself, so answer from the platform (never a PATH probe).
     if backend == Backend::WinJobObject {
@@ -703,8 +710,8 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     // (a stopped dockerd and an unstarted Apple `container` both pass a PATH
     // probe, get selected, and then fail every pane).
     //
-    // Backends with no liveness verb — bwrap/systemd, and the not-yet-verified
-    // smol/wsl — keep the PATH probe, so this narrows nothing that worked before.
+    // Backends with no liveness verb — systemd and the not-yet-verified smol/wsl —
+    // keep the PATH probe. Local bwrap is handled by its namespace proof above.
     //
     // Deliberately NOT applied to remote placements: `probe_runtime` there is a
     // single bounded round-trip over ssh whose three-state answer distinguishes
@@ -717,6 +724,14 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     }
 
     placement.probe_runtime(backend.binary())
+}
+
+fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimeProbe {
+    if status == crate::sandbox_userns::UsernsStatus::Available {
+        RuntimeProbe::Present
+    } else {
+        RuntimeProbe::Absent
+    }
 }
 
 /// Is `backend`'s client binary on PATH, ignoring whether its service is up?
@@ -750,6 +765,20 @@ mod tests {
             } else {
                 RuntimeProbe::Absent
             }
+        );
+    }
+
+    #[test]
+    fn unusable_bwrap_is_absent() {
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::Denied(
+                crate::sandbox_userns::BwrapFailure::NoPermissionNs,
+            )),
+            RuntimeProbe::Absent
+        );
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::Available),
+            RuntimeProbe::Present
         );
     }
 
@@ -1187,28 +1216,32 @@ mod tests {
         let stale = now - std::time::Duration::from_secs(31);
         for local in [true, false] {
             assert!(
-                cache_is_fresh(RuntimeProbe::Present, now, local),
+                cache_is_fresh(RuntimeProbe::Present, now, local, Backend::Docker),
                 "present never expires (local={local})"
             );
             assert!(
-                cache_is_fresh(RuntimeProbe::Absent, now, local),
+                cache_is_fresh(RuntimeProbe::Absent, now, local, Backend::Docker),
                 "fresh absent honored (local={local})"
             );
             assert!(
-                !cache_is_fresh(RuntimeProbe::Unreachable, now, local),
+                !cache_is_fresh(RuntimeProbe::Unreachable, now, local, Backend::Docker),
                 "unreachable is never stored, so never considered fresh (local={local})"
             );
         }
         assert!(
-            !cache_is_fresh(RuntimeProbe::Absent, stale, false),
+            !cache_is_fresh(RuntimeProbe::Absent, stale, false, Backend::Docker),
             "a REMOTE absent still expires after 30s — caching it forever once \
              stranded a host that was only briefly down"
         );
         assert!(
-            cache_is_fresh(RuntimeProbe::Absent, stale, true),
+            cache_is_fresh(RuntimeProbe::Absent, stale, true, Backend::Docker),
             "a LOCAL absent never expires: the wrong OS, a missing binary or a \
              stopped daemon don't fix themselves mid-session, and re-probing \
              every 30s is what made the failure repeat"
+        );
+        assert!(
+            !cache_is_fresh(RuntimeProbe::Absent, stale, true, Backend::Bwrap),
+            "a local bwrap negative proof expires after 30s"
         );
     }
 
