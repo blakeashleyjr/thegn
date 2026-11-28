@@ -1054,6 +1054,13 @@ mod tests {
             "auto-merge enabled — the forge will merge it",
         );
         assert!(db.has_notification("pr_queue_ready", "k-ready").unwrap());
+        let ready = db
+            .get_all_notifications(10)
+            .unwrap()
+            .into_iter()
+            .find(|notification| notification.source_ref == "k-ready")
+            .unwrap();
+        assert_eq!(ready.message, "PR #6 (b) is ready; auto-merge is enabled");
         assert_eq!(
             ready_notification_message(6, "b", "auto-merge enabled — the forge will merge it"),
             "PR #6 (b) is ready; auto-merge is enabled"
