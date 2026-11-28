@@ -1977,7 +1977,8 @@ fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
     for (field, set) in [
         (
             "cpu_total_off",
-            Box::new(|s| s.limits.cpu_total = Some("off".into())),
+            Box::new(|s: &mut SandboxSpec| s.limits.cpu_total = Some("off".into()))
+                as Box<dyn Fn(&mut SandboxSpec)>,
         ),
         (
             "memory_total",

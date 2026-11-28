@@ -683,7 +683,7 @@ mod tests {
     fn selection_storm_stays_bounded_and_retries_the_latest_selection() {
         let permits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut hunks = PreviewOwners::with_permits(std::sync::Arc::clone(&permits));
-        let mut submodules = PreviewOwners::with_permits(permits);
+        let mut submodules = PreviewOwners::with_permits(std::sync::Arc::clone(&permits));
         let hunk_tokens: Vec<_> = (0..3)
             .map(|index| hunks.begin(&format!("hunk-{index}")).unwrap())
             .collect();

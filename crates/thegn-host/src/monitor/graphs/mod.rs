@@ -302,7 +302,7 @@ pub(crate) fn paint_history_graph(
         let mut out = scratch.borrow_mut();
         with_palette(|palette| {
             out.cells.reset(rect.cols, rect.rows);
-            viz_raster::area(values, table(), &mut out.cells);
+            thegn_core::viz_raster::area(values, table(), &mut out.cells);
             let resolved = Resolved::new(
                 palette,
                 Paint::Ramp {

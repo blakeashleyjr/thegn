@@ -198,7 +198,7 @@ pub fn compose_damaged_pane(
         }
         let mut rows = Vec::with_capacity(snap.damaged_rows.len());
         let (def_fg, def_bg) = default_pair();
-        let mut current_style: Option<CellStyle> = None;
+        let mut current_style: Option<CellStyle>;
         let mut run = String::new();
         let mut offset = 0;
         for &(row, left, right) in &snap.damaged_rows {
