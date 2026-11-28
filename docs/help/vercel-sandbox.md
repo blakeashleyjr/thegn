@@ -45,7 +45,9 @@ size = "2"
 
 - Terminal panes (an interactive PTY) and headless agent lanes.
 - The repo is copied in as a git bundle. Nothing is cloned inside the VM.
-- A stopped sandbox keeps its filesystem and resumes when you open a pane.
+- A stopped sandbox resumes when you open a pane. The alpha.144 live proof
+  confirms Vercel reports it running after resume; filesystem persistence
+  across resume has not been verified live.
 
 ## What does not
 
@@ -392,6 +394,7 @@ stop and resume on Linux and macOS. Remaining live questions:
 
 - Whether the interactive PTY WebSocket works as implemented (hence the stream
   fallback), and the real WebSocket host (the default suffix list may narrow).
+- Whether filesystem contents persist across a resume.
 - Sandbox-name and tag charsets, upload and output size limits, and the token
   scopes required.
 - Whether Nix works in the image.
