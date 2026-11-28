@@ -2131,6 +2131,18 @@
       "summary": "Use one Unicode-normalized theme identity across storage, catalog, CLI, builder, and palette resolution; surface collisions with their source files."
     },
     {
+      "change": "truthful-git-panel-hydration",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-375",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Git panel read failures remain distinguishable from empty state; remote Rust verification remains."
+    },
+    {
       "change": "truthful-usage-account-states",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

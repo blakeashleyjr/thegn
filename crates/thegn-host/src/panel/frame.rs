@@ -90,7 +90,7 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
     ];
     let stale = data.upstream_read == super::UpstreamRead::Stale;
     if data.upstream_read == super::UpstreamRead::Unavailable {
-        branch_l.push(seg(Tok::Slot(S::Faint), " ?"));
+        branch_l.push(seg(Tok::Slot(S::Faint), " upstream unavailable"));
     } else if let Some((ahead, behind)) = data.ahead_behind {
         let tok = |h: Hue| if stale { Tok::Slot(S::Faint) } else { hue(h) };
         if ahead > 0 {
@@ -100,13 +100,27 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
             branch_l.push(seg(tok(Hue::Red), format!("⇣{behind}")));
         }
     }
+    if stale {
+        branch_l.push(seg(Tok::Slot(S::Faint), " stale"));
+    }
     let mut branch_r: Vec<Seg> = match &data.merge {
-        Some(m) => vec![Seg::chip(hue(Hue::Amber), format!(" {} ", m.label)), sp(1)],
+        Some(m) => {
+            let mut chips = vec![Seg::chip(hue(Hue::Amber), format!(" {} ", m.label))];
+            if data.merge_unknown {
+                chips.push(seg(Tok::Slot(S::Faint), " stale"));
+            }
+            chips.push(sp(1));
+            chips
+        }
         None => match &data.pr {
             Some(pr) => vec![seg(Tok::Slot(S::Ghost), format!("#{} ", pr.number)), sp(1)],
             None => Vec::new(),
         },
     };
+    if data.merge_unknown && data.merge.is_none() {
+        branch_r.push(seg(Tok::Slot(S::Faint), " merge unavailable"));
+        branch_r.push(sp(1));
+    }
     // Zone chip goes ahead of the PR/merge chip and is the first thing dropped
     // when the row is too narrow for branch + chips.
     let zone_text = match &data.zone {
@@ -1712,15 +1726,49 @@ mod tests {
     }
 
     #[test]
-    fn upstream_unavailable_renders_question_mark() {
+    fn upstream_unavailable_renders_dim_marker() {
         let mut p = ab_panel(crate::panel::UpstreamRead::Unavailable);
         p.ahead_behind = None;
         let (t, l) = branch_row(p, 80);
-        assert!(t.contains("main ?"), "{t}");
+        assert!(t.contains("main upstream unavailable"), "{t}");
         assert!(
             l.iter()
-                .any(|s| s.text == " ?" && s.fg == Tok::Slot(S::Faint))
+                .any(|s| s.text == " upstream unavailable" && s.fg == Tok::Slot(S::Faint))
         );
+    }
+
+    #[test]
+    fn stale_upstream_keeps_counts_and_names_the_staleness() {
+        let (text, segments) = branch_row(ab_panel(crate::panel::UpstreamRead::Stale), 80);
+        assert!(text.contains("⇡2") && text.contains("⇣1") && text.contains("stale"));
+        assert!(segments.iter().any(|s| {
+            s.text == " stale" && s.fg == Tok::Slot(S::Faint)
+        }));
+    }
+
+    #[test]
+    fn unknown_merge_header_marks_cached_state_stale_or_unavailable() {
+        let mut panel = crate::panel::PanelData {
+            merge_unknown: true,
+            ..Default::default()
+        };
+        let (text, segments) = branch_row(panel.clone(), 80);
+        assert!(text.contains("merge unavailable"), "{text}");
+        assert!(segments.iter().any(|s| {
+            s.text == " merge unavailable" && s.fg == Tok::Slot(S::Faint)
+        }));
+
+        panel.merge = Some(crate::panel::MergeBanner {
+            label: "MERGING".into(),
+            onto: "main".into(),
+            unresolved: 0,
+            total: None,
+        });
+        let (text, segments) = branch_row(panel, 80);
+        assert!(text.contains("MERGING") && text.contains("stale"), "{text}");
+        assert!(segments.iter().any(|s| {
+            s.text == " stale" && s.fg == Tok::Slot(S::Faint)
+        }));
     }
 
     #[test]

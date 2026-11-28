@@ -238,7 +238,7 @@ fn status_rows(model: &FrameModel, ui: &PanelUi, _focused: bool) -> Vec<PanelRow
         right.push(sp(1));
     } else {
         let stash_count = if data.stash_unknown {
-            "?".to_string()
+            "unavailable".to_string()
         } else {
             data.stash_count.to_string()
         };
@@ -1980,6 +1980,21 @@ mod tests {
         let all = all_text(&build_git_full(&m, &u, 60, 30, true));
         assert!(all.contains("no stashes"), "{all}");
         assert!(!all.contains("loading stashes"), "{all}");
+    }
+
+    #[test]
+    fn unknown_stash_count_renders_unavailable_instead_of_zero() {
+        let mut m = model();
+        m.panel.stashes.clear();
+        m.panel.stash_count = 0;
+        m.panel.stash_unknown = true;
+        m.panel.stashes_load = crate::panel::gitui::DocLoad::Failed("git failed".into());
+        let mut u = ui(GitView::Stash);
+        u.width = PanelWidth::Half;
+        let all = all_text(&build_git_full(&m, &u, 60, 30, true));
+        assert!(all.contains("unavailable stashed"), "{all}");
+        assert!(all.contains("stashes unavailable"), "{all}");
+        assert!(!all.contains("0 stashed"), "{all}");
     }
 
     // Regression: with both the hydrated header banner and the UI merge flow
