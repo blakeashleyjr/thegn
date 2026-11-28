@@ -241,7 +241,6 @@ fn installer_bwrap_argv(
         "--die-with-parent".into(),
         "--new-session".into(),
         "--unshare-all".into(),
-        "--share-net".into(),
         "--ro-bind".into(),
         "/".into(),
         "/".into(),
@@ -374,21 +373,28 @@ fn installer_containment(
     what: String,
     name: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(bwrap) = bwrap {
-        return Ok(Some(bwrap));
-    }
     match host_install {
-        HostInstall::Refuse => Err(InstallerUncontained {
-            what,
-            name: name.to_owned(),
-        }
-        .into()),
+        HostInstall::Refuse => bwrap.map(Some).ok_or_else(|| {
+            InstallerUncontained {
+                what,
+                name: name.to_owned(),
+            }
+            .into()
+        }),
         HostInstall::AllowUnsafe => {
             msg::warn(&format!(
                 "running the {what} installer WITHOUT containment (--unsafe-host-install)"
             ));
             Ok(None)
         }
+    }
+}
+
+fn apply_offline_installer_policy(inner: &mut Vec<OsString>, host_install: HostInstall) {
+    if matches!(host_install, HostInstall::Refuse)
+        && inner.get(1).is_some_and(|arg| arg == "install")
+    {
+        inner.insert(2, OsString::from("--offline"));
     }
 }
 
@@ -862,10 +868,7 @@ where
             || key_text.eq_ignore_ascii_case("TERM")
             || matches!(
                 key_text.to_ascii_lowercase().as_str(),
-                "http_proxy"
-                    | "https_proxy"
-                    | "no_proxy"
-                    | "ssl_cert_file"
+                "ssl_cert_file"
                     | "ssl_cert_dir"
                     | "nix_ssl_cert_file"
                     | "rustup_home"
@@ -1268,13 +1271,14 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 "npm not found — needed to install {package}@{}. Install Node/npm, or put the tool on PATH.",
                 tool.version
             ))?;
-            let inner = [
+            let mut inner = vec![
                 OsString::from(installer.clone()),
                 OsString::from("install"),
                 OsString::from("--prefix"),
                 staging.path().as_os_str().to_owned(),
                 OsString::from(format!("{package}@{}", tool.version)),
             ];
+            apply_offline_installer_policy(&mut inner, host_install);
             let (cmd, containment) = installer_command(
                 &installer,
                 &inner,
@@ -1337,7 +1341,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 "cargo not found — needed to install {crate_name} {}. Install the Rust toolchain, or put the tool on PATH.",
                 tool.version
             ))?;
-            let inner = [
+            let mut inner = vec![
                 OsString::from(installer.clone()),
                 OsString::from("install"),
                 OsString::from(crate_name),
@@ -1347,6 +1351,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 staging.path().as_os_str().to_owned(),
                 OsString::from("--locked"),
             ];
+            apply_offline_installer_policy(&mut inner, host_install);
             let (cmd, containment) = installer_command(
                 &installer,
                 &inner,
@@ -2092,7 +2097,6 @@ mod tests {
         let expected = [
             "PATH",
             "LANG",
-            "https_proxy",
             "sYsTeMrOoT",
             "pathext",
             "aPpDaTa",
@@ -2153,7 +2157,6 @@ mod tests {
             "--die-with-parent",
             "--new-session",
             "--unshare-all",
-            "--share-net",
             "--ro-bind",
             "/",
             "/",
@@ -2222,6 +2225,62 @@ mod tests {
                 .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/home")
         );
         assert_eq!(argv.iter().filter(|arg| *arg == "--tmpfs").count(), 1);
+    }
+
+    #[test]
+    fn installer_bwrap_argv_unshares_network() {
+        let argv = installer_bwrap_argv(
+            Path::new("/stage"),
+            Path::new("/install-home"),
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(argv.iter().any(|arg| arg == "--unshare-all"));
+        assert!(!argv.iter().any(|arg| arg == "--share-net"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installer_bwrap_cannot_reach_host_loopback() {
+        let bwrap = usable_bwrap();
+        if !thegn_core::testenv::require_or_skip("bwrap with user namespaces", bwrap.is_some()) {
+            return;
+        }
+        let bash = util::which_path("bash");
+        if !thegn_core::testenv::require_or_skip("bash", bash.is_ok()) {
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let staging = root.path().join("staging");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let script =
+            "if echo probe > /dev/tcp/127.0.0.1/$1 2>/dev/null; then exit 42; else exit 0; fi";
+        let inner = [
+            OsString::from(bash.unwrap()),
+            OsString::from("-c"),
+            OsString::from(script),
+            OsString::from("bash"),
+            OsString::from(port.to_string()),
+        ];
+        let argv =
+            installer_bwrap_argv(&staging, &home, None, &installer_hidden_dirs(), &[], &inner);
+        let mut command = Command::new(bwrap.unwrap());
+        command
+            .args(argv)
+            .env_clear()
+            .envs(installer_env(std::env::vars_os(), &home));
+        run_bounded(&mut command, fast(), false).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]
@@ -2330,8 +2389,27 @@ mod tests {
                 "my-server",
             )
             .unwrap(),
-            Some(path)
+            None
         );
+    }
+
+    #[test]
+    fn installer_network_policy_is_offline_only_when_contained() {
+        let mut contained = vec![
+            OsString::from("npm"),
+            OsString::from("install"),
+            OsString::from("--prefix"),
+        ];
+        apply_offline_installer_policy(&mut contained, HostInstall::Refuse);
+        assert_eq!(contained[2], "--offline");
+
+        let mut unsafe_host = vec![
+            OsString::from("cargo"),
+            OsString::from("install"),
+            OsString::from("crate-name"),
+        ];
+        apply_offline_installer_policy(&mut unsafe_host, HostInstall::AllowUnsafe);
+        assert_eq!(unsafe_host[2], "crate-name");
     }
 
     #[test]

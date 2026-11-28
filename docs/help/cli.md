@@ -710,10 +710,13 @@ read-scope MCP tool (`semantic.map`) on `thegn mcp serve`.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
-writable; network access remains available. If bubblewrap with
-user namespaces is unusable, or on a non-Linux platform, installation is
-refused unless `--unsafe-host-install` is given at an interactive terminal;
-that runs the installer uncontained and prints a warning.
+writable. The contained installer has no network access while registry
+authentication and origin restrictions are not brokered. Use
+`--unsafe-host-install` at an interactive terminal to run without containment
+when an install needs network access; this prints a warning and grants the
+installer access to the host environment and files. Without that option,
+installation is refused if bubblewrap with user namespaces is unusable or the
+platform does not support containment.
 
 Before replacing an install, the staged binary must resolve to a regular file
 inside staging or installation is refused and the previous install is kept. An
