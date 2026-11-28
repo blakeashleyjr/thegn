@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 use thegn_core::config::MergeQueueConfig;
 use thegn_core::db::Db;
 use thegn_core::merge_lifecycle::LifecycleEvent;
@@ -56,6 +57,19 @@ pub(crate) fn run_selected_fold(
     override_gpg: bool,
     stop_at_first_conflict: bool,
 ) -> Result<FoldReport> {
+    // The CLI and in-app entrypoints converge here after selecting candidates.
+    // Keep one common-dir transaction across the pre-fold observations,
+    // candidate snapshotting, gate worktree preparation/execution/cleanup,
+    // source and target revalidation, CAS publication, checkout resync, and
+    // queue projection. `begin_git_mutation` is reentrant on this thread, so
+    // nested mutation helpers reuse this guard. Git ref CAS still fences
+    // ordinary Git writers, which do not honor the advisory lock.
+    let _mutation = thegn_core::util::begin_git_mutation(repo_root, Duration::from_secs(120))
+        .context("could not acquire repository mutation transaction for selected fold")?;
+    anyhow::ensure!(
+        super::main_checkout(repo_root).as_deref() == Some(repo_root),
+        "repository checkout identity changed before selected fold began"
+    );
     run_observed_fold(
         Db::open(),
         config,
@@ -454,6 +468,28 @@ mod tests {
                 b"retained"
             );
         }
+    }
+
+    #[test]
+    fn selected_fold_refuses_to_start_when_repository_lock_identity_is_unavailable() {
+        let fixture = Fixture::new();
+        // Fixture::new deliberately makes a plain directory rather than a Git
+        // repository. The selected-fold entrypoint must fail before opening
+        // its pre-fold observations or running any Git/gate operation.
+        let error = match run_selected_fold(
+            &fixture.config,
+            &fixture.repo,
+            &fixture.candidates,
+            false,
+            false,
+        ) {
+            Ok(_) => panic!("selected fold must refuse an unverifiable repository"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("could not acquire repository mutation transaction"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]
