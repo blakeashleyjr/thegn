@@ -32,6 +32,52 @@ pub(crate) fn set_owner_executable(_path: &std::path::Path) -> std::io::Result<(
     }
 }
 
+/// The path named by raw `git -z` output. Unix paths are arbitrary bytes; other
+/// platforms only carry UTF-8 paths through git's output.
+pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        use anyhow::Context as _;
+        Ok(std::path::PathBuf::from(
+            std::str::from_utf8(bytes).context("non-UTF-8 path in git output")?,
+        ))
+    }
+}
+
+/// The bytes of an OS string for stable hashing: the raw bytes on unix, the
+/// lossy UTF-8 form elsewhere.
+pub(crate) fn os_str_hash_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(value.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::borrow::Cow::Owned(value.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+/// The full permission bits (`mode & 0o7777`, including setuid/setgid/sticky)
+/// that an archive of the file would preserve, or `None` where the OS has none.
+pub(crate) fn archived_mode_bits(metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Whether the job shim's wrapper scripts and `exec` hand-off exist on this OS.
 pub(crate) const JOB_SHIM_SUPPORTED: bool = cfg!(unix);
 

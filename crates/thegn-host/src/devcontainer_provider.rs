@@ -1169,6 +1169,9 @@ mod tests {
         assert!(!can_honor_sandbox(&sb));
 
         sb.profile = thegn_core::config::SandboxProfile::Open;
+        // The built-in default is `network = none` (THE-419); the CLI can only
+        // honour NAT networking, so a representable policy must ask for it.
+        sb.network = thegn_core::config::Network::Nat;
         assert!(can_honor_sandbox(&sb));
         sb.isolation_floor = Some(thegn_core::config::IsolationFloor::GuestKernel);
         assert!(!can_honor_sandbox(&sb));
@@ -1350,7 +1353,9 @@ mod tests {
         .unwrap();
         let error = config_digest(&config_path).unwrap_err();
         assert!(error.to_string().contains("../../outside/Dockerfile"));
-        assert!(error.to_string().contains("escapes the repository"));
+        // Parent traversal is refused outright (THE-520), even before asking
+        // whether the target would leave the repository.
+        assert!(error.to_string().contains("parent traversal"));
     }
 
     #[test]
@@ -1410,16 +1415,22 @@ mod tests {
         let config_path = config_dir.join("devcontainer.json");
         std::fs::write(
             &config_path,
-            r#"{ "dockerComposeFile": ["../docker-compose.yml", "docker-compose.yml"], "service": "app" }"#,
+            r#"{ "dockerComposeFile": ["app/docker-compose.yml", "docker-compose.yml"], "service": "app" }"#,
         )
         .unwrap();
-        std::fs::write(dir.path().join("docker-compose.yml"), "services: {}\n").unwrap();
+        // The first file's directory (not the config directory) is the project
+        // directory a later file's relative references resolve against. No
+        // reference may use parent traversal (THE-520), so the first file sits in
+        // a subdirectory instead of above the config directory.
+        let project_dir = config_dir.join("app");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("docker-compose.yml"), "services: {}\n").unwrap();
         std::fs::write(
             config_dir.join("docker-compose.yml"),
             "services:\n  app:\n    env_file: .env\n",
         )
         .unwrap();
-        let root_env = dir.path().join(".env");
+        let root_env = project_dir.join(".env");
         std::fs::write(&root_env, "TOKEN=first\n").unwrap();
         assert!(!config_dir.join(".env").exists());
 
@@ -1524,13 +1535,15 @@ mod tests {
             r#"{ "dockerComposeFile": ["compose.yml"], "service": "app" }"#,
         )
         .unwrap();
-        std::fs::create_dir_all(dir.path().join("docker")).unwrap();
+        // The build context stays inside the config directory: a `..` context is
+        // refused as parent traversal (THE-520).
+        std::fs::create_dir_all(config_dir.join("docker")).unwrap();
         std::fs::write(
             config_dir.join("compose.yml"),
-            "services:\n  app:\n    build:\n      context: ..\n      dockerfile: docker/Dockerfile\n",
+            "services:\n  app:\n    build:\n      context: .\n      dockerfile: docker/Dockerfile\n",
         )
         .unwrap();
-        let dockerfile = dir.path().join("docker/Dockerfile");
+        let dockerfile = config_dir.join("docker/Dockerfile");
         std::fs::write(&dockerfile, "FROM scratch\n").unwrap();
         let digest = config_digest(&config_path).unwrap();
         std::fs::write(&dockerfile, "FROM alpine:3\n").unwrap();
@@ -1582,10 +1595,9 @@ mod tests {
             .unwrap();
         let error = config_digest(&config_path).unwrap_err().to_string();
         assert!(error.contains(".env"), "{error}");
-        assert!(
-            error.contains("escapes the repository through a symlink"),
-            "{error}"
-        );
+        // Any symlink on a compose reference path is refused (THE-520), which
+        // includes one that points outside the repository.
+        assert!(error.contains("uses a symlink path"), "{error}");
     }
 
     #[test]
@@ -1831,6 +1843,9 @@ mod tests {
                 } else {
                     String::new()
                 },
+                // The built-in default is `network = none` (THE-419); the CLI can
+                // only honour NAT, so the `Ready` row must ask for it.
+                network: thegn_core::config::Network::Nat,
                 ..Default::default()
             };
             let calls = Cell::new(0);

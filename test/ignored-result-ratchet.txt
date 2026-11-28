@@ -135,7 +135,6 @@ crates/thegn-core/tests/sandbox_profile.rs
 crates/thegn-host/examples/waker_spike.rs
 crates/thegn-host/src/actions.rs
 crates/thegn-host/src/agent_configs.rs
-crates/thegn-host/src/agent_home.rs
 crates/thegn-host/src/agent.rs
 crates/thegn-host/src/agent_tests.rs
 crates/thegn-host/src/apps/mod.rs

@@ -1845,7 +1845,17 @@ mod tests {
 
     #[test]
     fn sandbox_selection_writes_backend_and_profile() {
-        let mut w = wiz();
+        // Start from the compatibility profile so the row's first step is a
+        // real change; the built-in default (`sealed`, THE-419) would start
+        // elsewhere in the cycle.
+        let mut w = OnboardingWizard::new(&Config {
+            repo_roots: vec!["~/code".into()],
+            sandbox: thegn_core::config::SandboxConfig {
+                profile: thegn_core::config::SandboxProfile::Hardened,
+                ..Default::default()
+            },
+            ..Config::default()
+        });
         goto(&mut w, Step::Sandbox);
         w.apply_probe(ProbeResult::Sandbox(vec![
             thegn_core::sandbox_support::BackendSupport {

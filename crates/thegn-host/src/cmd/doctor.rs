@@ -9072,7 +9072,12 @@ args = ["--verbose"]
     #[test]
     fn network_rules_line_for_provider_env() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode, SandboxOverlay};
-        let base = thegn_core::config::SandboxConfig::default();
+        // Hostname lists only matter with networking on; the built-in default is
+        // `network = none` (THE-419).
+        let base = thegn_core::config::SandboxConfig {
+            network: thegn_core::config::Network::Nat,
+            ..Default::default()
+        };
         let env_for = |provider: &str| EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
@@ -9111,6 +9116,7 @@ args = ["--verbose"]
         assert!(offline.contains("offline (network = none)"));
 
         let allowed = thegn_core::config::SandboxConfig {
+            network: thegn_core::config::Network::Nat,
             network_allow: vec!["example.com".into()],
             ..Default::default()
         };
@@ -9320,6 +9326,7 @@ args = ["--verbose"]
     fn sandbox_json_reports_network_rules_note() {
         let cfg = Config {
             sandbox: thegn_core::config::SandboxConfig {
+                network: thegn_core::config::Network::Nat,
                 network_allow: vec!["example.com".into()],
                 ..Default::default()
             },

@@ -1547,7 +1547,9 @@ fn tier_note(tier: &str) -> &'static str {
     match tier {
         "open" => "No sandbox at all: a pane has your whole user session.",
         "standard" => "Compatibility profile. Host home and network access are available.",
-        "sealed" => "The default. Private home and no network; API agents and git fetch/push don't work.",
+        "sealed" => {
+            "The default. Private home and no network; API agents and git fetch/push don't work."
+        }
         "sealed-tunnel" => "Like sealed, and refuses to launch while a VPN is configured.",
         _ => "",
     }
@@ -1962,7 +1964,7 @@ mod tests {
         press(&mut t, KeyCode::RightArrow); // vscode
         press(&mut t, KeyCode::Enter);
         assert_eq!(t.chapter(), Chapter::Sandbox);
-        press(&mut t, KeyCode::DownArrow); // standard → sealed
+        press(&mut t, KeyCode::UpArrow); // sealed (the default) → standard
         goto(&mut t, Chapter::Finish);
         let w = writes(press(&mut t, KeyCode::Enter));
         assert_eq!(
@@ -1975,7 +1977,7 @@ mod tests {
                 WriteOp::KeymapPreset("vscode".into()),
                 WriteOp::Set {
                     key: "sandbox.profile".into(),
-                    value: "sealed".into()
+                    value: "standard".into()
                 },
             ]
         );

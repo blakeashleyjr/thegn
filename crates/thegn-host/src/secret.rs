@@ -2273,8 +2273,15 @@ mod tests {
 
         assert_eq!(result, Err(SecretResolveFailure::OutcomeUnknown));
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains(r#"outcome="outcome_unknown""#), "{log}");
-        assert!(!log.contains("in flight"), "{log}");
+        // The audit record carries the outcome class only. The separate debug
+        // diagnostic on `thegn::secret` may name the keyring's own reason.
+        let audit: String = log
+            .lines()
+            .filter(|line| line.contains("thegn::secret::audit"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(audit.contains(r#"outcome="outcome_unknown""#), "{log}");
+        assert!(!audit.contains("in flight"), "{log}");
     }
 
     /// Run `f` under a DEBUG fmt subscriber and return its result with everything it logged.

@@ -4109,7 +4109,12 @@ mod tests {
             run_gen: run.run_gen,
         };
         let (outcome, _, artifact) = wake_handoff(Ok(db), &target);
-        assert_eq!(artifact, None);
+        // The reservation records the artifact path it expects (THE-241), but
+        // no artifact was ever written there, so it is still not a verified handoff.
+        assert_eq!(
+            artifact.as_deref(),
+            Some(pipeline_run::artifact_path("linear:THE-241", "code", id).as_str())
+        );
         assert_eq!(outcome, pipeline_run::HandoffOutcome::UnverifiedCandidate);
     }
 

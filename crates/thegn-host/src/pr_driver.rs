@@ -1698,6 +1698,8 @@ mod tests {
         Config {
             sandbox: thegn_core::config::SandboxConfig {
                 isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+                // Uncontained fixture: the built-in `sealed` default (THE-419) refuses a host run.
+                profile: thegn_core::config::SandboxProfile::Hardened,
                 ..thegn_core::config::SandboxConfig::default()
             },
             ..Config::default()

@@ -10610,12 +10610,17 @@ mod tests {
         // A headless pipeline row mid-flight, run by session "s-retry".
         let row_id = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-retry"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-retry"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
+                })
+                .unwrap();
+            // Mid-flight means running: a queued row cannot be parked (THE-242).
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
 
         // The corpse: a transport-failure final screen, nobody attached. (The
@@ -10650,12 +10655,16 @@ mod tests {
         };
         let limit_row = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-limit"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-limit"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
+                })
+                .unwrap();
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
         svc.tombs
             .lock()
@@ -10710,12 +10719,17 @@ mod tests {
         // Retry arm (park → sleep → re-check → relaunch) for real.
         let row_id = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-race"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "claude")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-race"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "claude")
+                })
+                .unwrap();
+            // A queued row cannot be parked (THE-242): the exiting run was running.
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
         let tomb = super::super::tombstone::Tombstone {
             attached: 0,
@@ -10897,15 +10911,18 @@ mod tests {
         let ids: Vec<i64> = ["a", "b"]
             .iter()
             .map(|n| {
-                svc.db
-                    .lock()
-                    .unwrap()
+                let db = svc.db.lock().unwrap();
+                let id = db
                     .put_agent_dispatch(NewDispatch {
                         session_id: Some(&format!("s-{n}")),
                         stage: Some("code"),
                         ..NewDispatch::new("linear:THE-266", &format!("/wt/{n}"), "claude")
                     })
-                    .unwrap()
+                    .unwrap();
+                // A queued row cannot be parked (THE-242): the exiting run was running.
+                db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                    .unwrap();
+                id
             })
             .collect();
         for n in ["a", "b"] {

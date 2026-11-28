@@ -1108,6 +1108,8 @@ mod tests {
         let sentinel = fixture.dir.path().join("agent-ran");
         let mut config = Config::default();
         config.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        // Uncontained fixture: the built-in `sealed` default (THE-419) refuses a host run.
+        config.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         config.ci.autofix.mode = mode;
         config.pr_queue.enabled = true;
         config.pr_queue.agent_command = format!("touch {}", sentinel.display());

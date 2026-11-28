@@ -211,47 +211,31 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        #[cfg(unix)]
-        let relative = {
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(std::ffi::OsStr::from_bytes(path_bytes))
-        };
-        #[cfg(not(unix))]
-        let relative = Path::new(
-            std::str::from_utf8(path_bytes)
-                .context("non-UTF-8 untracked path while fingerprinting worktree")?,
-        );
+        let relative_buf = crate::platform::path_from_git_bytes(path_bytes)
+            .context("non-UTF-8 untracked path while fingerprinting worktree")?;
+        let relative = relative_buf.as_path();
         let full_path = wt.join(relative);
         let metadata = std::fs::symlink_metadata(&full_path).with_context(|| {
-            format!("could not inspect untracked path {:?} while fingerprinting", relative)
+            format!(
+                "could not inspect untracked path {:?} while fingerprinting",
+                relative
+            )
         })?;
         untracked_hasher.update((path_bytes.len() as u64).to_le_bytes());
         untracked_hasher.update(path_bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // tar preserves these mode bits, so they are part of the captured
-            // untracked generation even though porcelain status does not show
-            // mode changes for untracked files.
-            untracked_hasher.update((metadata.permissions().mode() & 0o7777).to_le_bytes());
+        // tar preserves these mode bits, so they are part of the captured
+        // untracked generation even though porcelain status does not show
+        // mode changes for untracked files.
+        if let Some(mode) = crate::platform::archived_mode_bits(&metadata) {
+            untracked_hasher.update(mode.to_le_bytes());
         }
         if metadata.file_type().is_symlink() {
             untracked_hasher.update(b"symlink\0");
             let target = std::fs::read_link(&full_path)
                 .with_context(|| format!("could not read untracked symlink {:?}", relative))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let target_bytes = target.as_os_str().as_bytes();
-                untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
-                untracked_hasher.update(target_bytes);
-            }
-            #[cfg(not(unix))]
-            {
-                let target_bytes = target.to_string_lossy();
-                untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
-                untracked_hasher.update(target_bytes.as_bytes());
-            }
+            let target_bytes = crate::platform::os_str_hash_bytes(target.as_os_str());
+            untracked_hasher.update((target_bytes.len() as u64).to_le_bytes());
+            untracked_hasher.update(&*target_bytes);
         } else if metadata.is_file() {
             untracked_hasher.update(b"file\0");
             let bytes = std::fs::read(&full_path)
@@ -318,8 +302,13 @@ fn capture(wt: &Path, tmp: &Path, mode: ParityMode) -> anyhow::Result<Capture> {
     //    exits non-zero; treat that as "no commits to carry". The bundle-seed
     //    transport skips this: the sandbox already has the branch tip.
     let unpushed = if mode.carries_commits() {
-        let output = git_cmd(wt).args(["rev-list", "HEAD", "--not", "--remotes"]).output()?;
-        anyhow::ensure!(output.status.success(), "git rev-list failed during parity capture");
+        let output = git_cmd(wt)
+            .args(["rev-list", "HEAD", "--not", "--remotes"])
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git rev-list failed during parity capture"
+        );
         !output.stdout.is_empty()
     } else {
         false
@@ -330,15 +319,24 @@ fn capture(wt: &Path, tmp: &Path, mode: ParityMode) -> anyhow::Result<Capture> {
             .arg(bundle_file.path())
             .args(["HEAD", "--not", "--remotes"])
             .output()?;
-        anyhow::ensure!(output.status.success(), "git bundle failed during parity capture");
-        anyhow::ensure!(nonempty(bundle_file.path()), "git bundle produced an empty artifact");
+        anyhow::ensure!(
+            output.status.success(),
+            "git bundle failed during parity capture"
+        );
+        anyhow::ensure!(
+            nonempty(bundle_file.path()),
+            "git bundle produced an empty artifact"
+        );
         true
     } else {
         false
     };
     // 2. Uncommitted tracked changes (staged + unstaged vs HEAD), incl. deletions.
     let patch_output = git_cmd(wt).args(["diff", "HEAD", "--binary"]).output()?;
-    anyhow::ensure!(patch_output.status.success(), "git diff failed during parity capture");
+    anyhow::ensure!(
+        patch_output.status.success(),
+        "git diff failed during parity capture"
+    );
     let patch = (!patch_output.stdout.is_empty()).then_some(patch_output.stdout);
     // 3. Untracked, non-ignored files -> a tar (paths relative to the worktree).
     let untracked_output = git_cmd(wt)
@@ -768,14 +766,25 @@ mod tests {
                 .unwrap()
         };
         assert!(run_git(&["init", "-q"]).status.success());
-        assert!(run_git(&["config", "user.name", "Parity Test"]).status.success());
-        assert!(run_git(&["config", "user.email", "parity@example.invalid"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Parity Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "parity@example.invalid"])
+                .status
+                .success()
+        );
         std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
         assert!(run_git(&["add", "tracked.txt"]).status.success());
         assert!(run_git(&["commit", "-m", "initial"]).status.success());
 
+        // Dirty the file first: the first edit changes the status, so the
+        // second edit is the one that changes bytes while the status stays put.
+        std::fs::write(repo.path().join("tracked.txt"), "dirty one\n").unwrap();
         let tracked_before = fingerprint(repo.path()).unwrap();
-        std::fs::write(repo.path().join("tracked.txt"), "two\n").unwrap();
+        std::fs::write(repo.path().join("tracked.txt"), "dirty two\n").unwrap();
         let tracked_after = fingerprint(repo.path()).unwrap();
         assert_eq!(tracked_before.status_sha256, tracked_after.status_sha256);
         assert_ne!(tracked_before.tracked_sha256, tracked_after.tracked_sha256);
@@ -784,8 +793,14 @@ mod tests {
         let untracked_before = fingerprint(repo.path()).unwrap();
         std::fs::write(repo.path().join("untracked.txt"), "two\n").unwrap();
         let untracked_after = fingerprint(repo.path()).unwrap();
-        assert_eq!(untracked_before.status_sha256, untracked_after.status_sha256);
-        assert_ne!(untracked_before.untracked_sha256, untracked_after.untracked_sha256);
+        assert_eq!(
+            untracked_before.status_sha256,
+            untracked_after.status_sha256
+        );
+        assert_ne!(
+            untracked_before.untracked_sha256,
+            untracked_after.untracked_sha256
+        );
     }
 
     #[cfg(unix)]
@@ -808,8 +823,16 @@ mod tests {
                 .unwrap()
         };
         assert!(run_git(&["init", "-q"]).status.success());
-        assert!(run_git(&["config", "user.name", "Parity Test"]).status.success());
-        assert!(run_git(&["config", "user.email", "parity@example.invalid"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Parity Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "parity@example.invalid"])
+                .status
+                .success()
+        );
         std::fs::write(repo.path().join("tracked.txt"), "tracked\n").unwrap();
         assert!(run_git(&["add", "tracked.txt"]).status.success());
         assert!(run_git(&["commit", "-m", "initial"]).status.success());

@@ -95,6 +95,11 @@ metrics.rs
 # NotifyState behavior under test.
 notify.rs
 panes.rs
+# TEST-ONLY cfg, not per-OS production code (THE-446): the untracked-file mode
+# regression chmods a file to prove a mode-only change moves the fingerprint.
+# The production hashing reads mode bits and path bytes through `platform::`
+# (`archived_mode_bits`, `path_from_git_bytes`, `os_str_hash_bytes`).
+parity.rs
 # profile.rs: the profiling feature's SIGUSR2/pprof path and its no-op stubs
 # intentionally remain co-located in this small profiling seam; the unix
 # predicate gates a feature implementation, not a platform abstraction, so it
@@ -129,3 +134,7 @@ build_cache.rs
 # diagnostics are platform-free; the cfg gates only these fixtures, which need
 # the module's private helpers to exercise the real launch seam.
 handlers/worktree_launch.rs
+# TEST-ONLY cfg, not per-OS production code (THE-366): the symlinked-clone-
+# destination regression creates a Unix symlink to prove an existing destination
+# symlink is never reused. Destination admission itself is platform-free.
+workspace_create.rs
