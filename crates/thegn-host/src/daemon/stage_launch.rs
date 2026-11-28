@@ -12,6 +12,39 @@ use super::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
 
 pub(crate) const STAGE_LAUNCH_ENV: &str = "THEGN_STAGE_LAUNCH";
 
+pub(crate) fn should_reconcile_existing_run(
+    status: thegn_core::issue::AgentDispatchStatus,
+    session_id: &str,
+) -> bool {
+    !session_id.is_empty() || !status.is_active()
+}
+
+/// A stage run that the dispatch ledger has already published. A retry after
+/// daemon restart can recover only this committed identity; prepublication
+/// launches still require a durable intent record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DurableLaunchIdentity {
+    pub(crate) row: i64,
+    pub(crate) run_gen: i64,
+    pub(crate) issuer: String,
+    pub(crate) worktree: String,
+    pub(crate) session_id: String,
+}
+
+impl DurableLaunchIdentity {
+    pub(crate) fn request_key(&self) -> String {
+        format!("dispatch:{}:run:{}", self.row, self.run_gen)
+    }
+
+    pub(crate) fn matches_request(&self, row: i64, issuer: &str, worktree: &str) -> bool {
+        self.row == row && self.issuer == issuer && self.worktree == worktree
+    }
+
+    pub(crate) fn matches_session(&self, session: &SessionInfo) -> bool {
+        session.id == self.session_id && session.worktree.as_deref() == Some(&self.worktree)
+    }
+}
+
 pub(crate) fn mint_launch_id() -> Option<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).ok()?;

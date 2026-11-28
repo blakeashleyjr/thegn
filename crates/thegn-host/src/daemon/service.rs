@@ -1520,6 +1520,105 @@ impl DaemonService {
             )
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
 
+            // The in-memory launch registry handles a lost response only
+            // while this daemon lives. Once the stage row has a published
+            // session, its fenced run identity is durable and can recover a
+            // retry after daemon restart without opening another worker.
+            if spec
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.stage.is_some())
+                && matches!(super::stage_launch::launch_id_of(&spec), Some(Ok(_)))
+            {
+                let row = match dispatch_row_of(&spec) {
+                    Some(Ok(row)) => row,
+                    Some(Err(error)) => {
+                        return Err(ControlError::InvalidArgument(format!(
+                            "invalid stage dispatch row: {error}"
+                        )));
+                    }
+                    None => {
+                        return Err(ControlError::Conflict(
+                            "stage launch has no dispatch row identity".into(),
+                        ));
+                    }
+                };
+                let requested_worktree = spec.worktree.clone().unwrap_or_default();
+                let requested_issuer = spec
+                    .agent
+                    .as_ref()
+                    .map(|agent| agent.agent.clone())
+                    .unwrap_or_default();
+                let lookup_row = row;
+                let row_issuer = requested_issuer.clone();
+                let row_worktree = requested_worktree.clone();
+                let identity = self
+                    .with_db(move |db| {
+                        let Some(dispatch) = db.get_dispatch(lookup_row)? else {
+                            anyhow::bail!("dispatch row {lookup_row} is missing");
+                        };
+                        let Some(run) = db.dispatch_run_ref(lookup_row)? else {
+                            anyhow::bail!("dispatch run {lookup_row} is missing");
+                        };
+                        if dispatch.stage.is_none()
+                            || dispatch.agent_name != row_issuer
+                            || dispatch.worktree_path != row_worktree
+                        {
+                            anyhow::bail!(
+                                "dispatch row {lookup_row} does not match stage issuer or worktree"
+                            );
+                        }
+                        // The daemon binds the server session id to the row
+                        // before returning from open; the client then publishes
+                        // the running status. A crash in that gap still leaves
+                        // a durable session association worth reconciling.
+                        let reconcile = super::stage_launch::should_reconcile_existing_run(
+                            dispatch.status,
+                            &run.session_id,
+                        );
+                        Ok((run, dispatch.agent_name, dispatch.worktree_path, reconcile))
+                    })
+                    .await
+                    .map_err(|error| {
+                        ControlError::Conflict(format!(
+                            "stage launch identity is ambiguous: {error:#}"
+                        ))
+                    })?;
+                if identity.3 {
+                    if identity.0.session_id.is_empty() {
+                        return Err(ControlError::Conflict(format!(
+                            "stage row {row} is no longer launchable without a session id"
+                        )));
+                    }
+                    let durable = super::stage_launch::DurableLaunchIdentity {
+                        row,
+                        run_gen: identity.0.run_gen,
+                        issuer: identity.1,
+                        worktree: identity.2,
+                        session_id: identity.0.session_id,
+                    };
+                    if !durable.matches_request(row, &requested_issuer, &requested_worktree) {
+                        return Err(ControlError::Conflict(format!(
+                            "stage launch {} does not match durable request {}",
+                            durable.session_id,
+                            durable.request_key()
+                        )));
+                    }
+                    let sessions = ControlApi::list_sessions(self).await?;
+                    if let Some(info) = sessions
+                        .into_iter()
+                        .find(|info| durable.matches_session(info))
+                    {
+                        return Ok(info);
+                    }
+                    return Err(ControlError::Conflict(format!(
+                        "stage request {} cannot verify session {}; refusing another spawn",
+                        durable.request_key(),
+                        durable.session_id
+                    )));
+                }
+            }
+
             let launch_guard = match super::stage_launch::launch_id_of(&spec) {
                 Some(Err(reason)) => {
                     return Err(ControlError::InvalidArgument(format!(

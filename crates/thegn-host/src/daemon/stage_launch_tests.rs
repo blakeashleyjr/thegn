@@ -4,8 +4,8 @@ use thegn_svc::control::client::{ControlBoundError, ControlRequestError};
 use thegn_svc::control::{LeadCaller, OpenSpec, SessionInfo};
 
 use super::{
-    LaunchAdmit, LaunchGuard, LaunchRegistry, STAGE_LAUNCH_ENV, launch_id_of,
-    open_error_is_ambiguous, open_with_reconcile,
+    DurableLaunchIdentity, LaunchAdmit, LaunchGuard, LaunchRegistry, STAGE_LAUNCH_ENV,
+    launch_id_of, open_error_is_ambiguous, open_with_reconcile, should_reconcile_existing_run,
 };
 
 fn info(id: &str) -> SessionInfo {
@@ -141,6 +141,54 @@ fn stage_launch_registry_refuses_reuse_for_a_changed_open_request() {
         registry.begin("a", Some(1), Some("/w"), fingerprint(2), 11),
         LaunchAdmit::Mismatch
     ));
+}
+
+#[test]
+fn durable_stage_launch_identity_matches_only_its_published_session() {
+    let durable = DurableLaunchIdentity {
+        row: 42,
+        run_gen: 9,
+        issuer: "claude".into(),
+        worktree: "/work/42".into(),
+        session_id: "session-42".into(),
+    };
+    assert_eq!(durable.request_key(), "dispatch:42:run:9");
+    assert!(durable.matches_request(42, "claude", "/work/42"));
+    assert!(!durable.matches_request(42, "codex", "/work/42"));
+    assert!(!durable.matches_request(42, "claude", "/work/other"));
+    assert!(durable.matches_session(&SessionInfo {
+        id: "session-42".into(),
+        worktree: Some("/work/42".into()),
+        ..Default::default()
+    }));
+    assert!(!durable.matches_session(&SessionInfo {
+        id: "session-42".into(),
+        worktree: Some("/work/replaced".into()),
+        ..Default::default()
+    }));
+    assert!(!durable.matches_session(&SessionInfo {
+        id: "replacement-session".into(),
+        worktree: Some("/work/42".into()),
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn bound_unpublished_stage_run_is_reconciled_without_a_second_spawn() {
+    use thegn_core::issue::AgentDispatchStatus as Status;
+
+    assert!(should_reconcile_existing_run(
+        Status::Queued,
+        "bound-session"
+    ));
+    assert!(should_reconcile_existing_run(
+        Status::Spawning,
+        "bound-session"
+    ));
+    assert!(!should_reconcile_existing_run(Status::Queued, ""));
+    assert!(!should_reconcile_existing_run(Status::Spawning, ""));
+    assert!(should_reconcile_existing_run(Status::Failed, ""));
+    assert!(should_reconcile_existing_run(Status::Done, ""));
 }
 
 #[test]
