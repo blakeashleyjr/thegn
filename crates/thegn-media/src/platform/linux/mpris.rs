@@ -165,6 +165,19 @@ impl MprisZbus {
             .map_err(|e| MediaError::Backend(e.to_string()))
     }
 
+    async fn has_tracklist(&self, bus: &str) -> Result<bool, MediaError> {
+        let proxy = self.props_proxy(bus).await?;
+        let iface = InterfaceName::try_from(TRACKLIST_IFACE)
+            .map_err(|e| MediaError::Backend(e.to_string()))?;
+        proxy.get_all(iface).await.map(|_| true).map_err(|error| {
+            if is_missing_tracklist_error(&error) {
+                MediaError::Unsupported("TrackList interface is unavailable".into())
+            } else {
+                MediaError::Backend(error.to_string())
+            }
+        })
+    }
+
     /// Resolve which player to control. Reads each present player's state once,
     /// then delegates the choice to the pure [`choose_player`] (priority →
     /// sticky-if-active → first-playing → sticky-if-present → first-present) and
@@ -290,7 +303,11 @@ impl MediaBackend for MprisZbus {
             let Some((bus, player)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
-            let (root, playlists) = futures::join!(self.root_props(&bus), self.has_playlists(&bus));
+            let (root, playlists, tracklist) = futures::join!(
+                self.root_props(&bus),
+                self.has_playlists(&bus),
+                self.has_tracklist(&bus)
+            );
             let root = match root {
                 Ok(props) => Some(props),
                 Err(error) => {
@@ -308,7 +325,12 @@ impl MediaBackend for MprisZbus {
                 }
             };
             let state = parse_state(tail(&bus), &player);
-            let caps = caps_from_props(&player, root.as_ref(), playlists);
+            let caps = caps_from_props(
+                &player,
+                root.as_ref(),
+                playlists.unwrap_or(false),
+                tracklist.unwrap_or(false),
+            );
             tracing::debug!(
                 target: "thegn::media",
                 bus = %bus, state = ?state.state, title = %state.title, artist = %state.artist,
@@ -354,7 +376,7 @@ impl MediaBackend for MprisZbus {
             let (bus, owner) = self.selected_owner().await?;
             let props = self.player_props_for_mutation(&owner).await?;
             // A missing Volume must not be replaced by a guess and written back.
-            let next = stepped_volume(f64_of(&props, "Volume"), delta)?;
+            let next = volume_step_from_props(&props, delta)?;
             write_if_same_owner(&owner, self.owner_of(&bus).await, || async {
                 self.player_set(&owner, "Volume", Value::F64(next)).await
             })
@@ -513,18 +535,14 @@ impl MediaBackend for MprisZbus {
             let Some(bus) = self.active_player().await? else {
                 return Ok(QueuePage::default());
             };
-            // TrackList.Tracks is `ao`; read it via Properties.Get. Players without
-            // the TrackList interface error here → treat as an empty queue.
+            // TrackList.Tracks is `ao`; distinguish unsupported from a real
+            // rejection or malformed response so callers can report failures.
             let proxy = self.props_proxy(&bus).await?;
             let iface = InterfaceName::try_from(TRACKLIST_IFACE)
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let Ok(tracks_val) = proxy.get(iface, "Tracks").await else {
-                return Ok(QueuePage::default());
-            };
-            let paths: Vec<OwnedObjectPath> = match Vec::try_from(tracks_val) {
-                Ok(p) => p,
-                Err(_) => return Ok(QueuePage::default()),
-            };
+            let tracks_val = proxy.get(iface, "Tracks").await.map_err(map_tracklist_error)?;
+            let paths: Vec<OwnedObjectPath> =
+                Vec::try_from(tracks_val).map_err(|e| MediaError::Backend(e.to_string()))?;
             if paths.is_empty() {
                 return Ok(QueuePage::default());
             }
@@ -542,11 +560,11 @@ impl MediaBackend for MprisZbus {
                 .await
             {
                 Ok(r) => r,
-                Err(_) => return Ok(QueuePage::default()),
+                Err(error) => return Err(MediaError::Backend(error.to_string())),
             };
             let metas: Vec<HashMap<String, OwnedValue>> = match reply.body().deserialize() {
                 Ok(m) => m,
-                Err(_) => return Ok(QueuePage::default()),
+                Err(error) => return Err(MediaError::Backend(error.to_string())),
             };
             // The current track, so we can mark it in the list.
             let current = self
@@ -720,7 +738,20 @@ fn stepped_volume(current: Option<f64>, delta: f64) -> Result<f64, MediaError> {
     let cur = current.filter(|value| value.is_finite()).ok_or_else(|| {
         MediaError::Unsupported("player did not report a finite Volume".to_string())
     })?;
-    Ok((cur + delta).clamp(0.0, 1.0))
+    let next = cur + delta;
+    if !next.is_finite() {
+        return Err(MediaError::Unsupported(
+            "volume step produced a non-finite value".into(),
+        ));
+    }
+    Ok(next.clamp(0.0, 1.0))
+}
+
+fn volume_step_from_props(
+    props: &HashMap<String, OwnedValue>,
+    delta: f64,
+) -> Result<f64, MediaError> {
+    stepped_volume(f64_of(props, "Volume"), delta)
 }
 
 /// Inverse of the current fullscreen state; an unreadable state is an error
@@ -813,6 +844,26 @@ fn is_missing_property_error(error: &zbus::fdo::Error) -> bool {
             "org.freedesktop.DBus.Error.UnknownProperty" | "org.freedesktop.DBus.Error.InvalidArgs"
         ),
         _ => false,
+    }
+}
+
+fn is_missing_tracklist_error(error: &zbus::fdo::Error) -> bool {
+    match error {
+        zbus::fdo::Error::UnknownInterface(_) | zbus::fdo::Error::UnknownProperty(_) => true,
+        zbus::fdo::Error::ZBus(zbus::Error::MethodError(name, _, _)) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownProperty"
+        ),
+        _ => false,
+    }
+}
+
+fn map_tracklist_error(error: zbus::fdo::Error) -> MediaError {
+    if is_missing_tracklist_error(&error) {
+        MediaError::Unsupported("TrackList interface is unavailable".into())
+    } else {
+        MediaError::Backend(error.to_string())
     }
 }
 
@@ -1051,7 +1102,9 @@ fn parse_state(player: &str, props: &HashMap<String, OwnedValue>) -> MediaState 
         length,
         shuffle: bool_of(props, "Shuffle"),
         loop_mode: str_of(props, "LoopStatus").and_then(|s| LoopMode::parse_mpris(&s)),
-        volume: f64_of(props, "Volume").map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8),
+        volume: f64_of(props, "Volume")
+            .filter(|value| value.is_finite())
+            .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8),
         can_go_next: bool_of(props, "CanGoNext").unwrap_or(false),
         can_go_previous: bool_of(props, "CanGoPrevious").unwrap_or(false),
         art_url: str_of(&meta, "mpris:artUrl").filter(|s| !s.is_empty()),
@@ -1065,6 +1118,7 @@ fn caps_from_props(
     player: &HashMap<String, OwnedValue>,
     root: Option<&HashMap<String, OwnedValue>>,
     playlists: bool,
+    tracklist: bool,
 ) -> MediaCaps {
     let control = bool_of(player, "CanControl") == Some(true);
     let volume = control && f64_of(player, "Volume").is_some_and(f64::is_finite);
@@ -1079,7 +1133,7 @@ fn caps_from_props(
         signals: true,
         seek: control && bool_of(player, "CanSeek") == Some(true),
         art: true,
-        queue: root.and_then(|props| bool_of(props, "HasTrackList")) == Some(true),
+        queue: tracklist && root.and_then(|props| bool_of(props, "HasTrackList")) == Some(true),
         abs_volume: volume,
         chapters: false,
         fullscreen: root.and_then(|props| bool_of(props, "CanSetFullscreen")) == Some(true),
@@ -1303,9 +1357,26 @@ mod tests {
         assert!(stepped_volume(None, 0.1).is_err());
         assert!(stepped_volume(Some(f64::NAN), 0.1).is_err());
         assert!(stepped_volume(Some(f64::INFINITY), 0.1).is_err());
+        assert!(stepped_volume(Some(0.5), f64::NAN).is_err());
         assert_eq!(stepped_volume(Some(0.5), 0.1).unwrap(), 0.6);
         assert_eq!(stepped_volume(Some(0.95), 0.1).unwrap(), 1.0);
         assert_eq!(stepped_volume(Some(0.05), -0.1).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn missing_or_malformed_volume_never_reaches_the_write() {
+        for props in [
+            HashMap::new(),
+            props(&[("Volume", Value::Str("not a number".into()))]),
+        ] {
+            let writes = std::cell::Cell::new(0);
+            let result = volume_step_from_props(&props, 0.1).map(|value| {
+                writes.set(writes.get() + 1);
+                value
+            });
+            assert!(result.is_err());
+            assert_eq!(writes.get(), 0);
+        }
     }
 
     #[test]
@@ -1316,11 +1387,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_malformed_fullscreen_never_reaches_the_write() {
+        for props in [
+            HashMap::new(),
+            props(&[("Fullscreen", Value::Str("unknown".into()))]),
+        ] {
+            let writes = std::cell::Cell::new(0);
+            let result = toggled_fullscreen(bool_of(&props, "Fullscreen")).map(|value| {
+                writes.set(writes.get() + 1);
+                value
+            });
+            assert!(result.is_err());
+            assert_eq!(writes.get(), 0);
+        }
+    }
+
+    #[test]
     fn missing_capability_props_default_to_unsupported() {
         let s = parse_state("p", &HashMap::new());
         assert!(!s.can_go_next);
         assert!(!s.can_go_previous);
         assert!(!s.can_seek);
+        let malformed = props(&[("CanGoNext", Value::Str("yes".into()))]);
+        assert!(!parse_state("p", &malformed).can_go_next);
     }
 
     fn props(pairs: &[(&str, Value<'_>)]) -> HashMap<String, OwnedValue> {
@@ -1333,7 +1422,7 @@ mod tests {
     #[test]
     fn capabilities_require_control_and_report_only_present_features() {
         let player = props(&[("Shuffle", Value::Bool(true)), ("Volume", Value::F64(0.5))]);
-        let caps = caps_from_props(&player, None, false);
+        let caps = caps_from_props(&player, None, false, false);
         assert!(!caps.shuffle);
         assert!(!caps.loop_mode);
         assert!(!caps.volume);
@@ -1345,7 +1434,7 @@ mod tests {
             ("Shuffle", Value::Bool(true)),
             ("Volume", Value::F64(0.5)),
         ]);
-        let caps = caps_from_props(&player, None, false);
+        let caps = caps_from_props(&player, None, false, false);
         assert!(caps.shuffle);
         assert!(!caps.loop_mode);
         assert!(caps.volume);
@@ -1359,14 +1448,53 @@ mod tests {
             ("HasTrackList", Value::Bool(false)),
             ("CanSetFullscreen", Value::Bool(true)),
         ]);
-        let caps = caps_from_props(&player, Some(&root), true);
+        let caps = caps_from_props(&player, Some(&root), true, true);
         assert!(!caps.queue);
         assert!(caps.fullscreen);
         assert!(caps.playlists);
 
-        let caps = caps_from_props(&player, None, false);
+        let caps = caps_from_props(&player, None, false, false);
         assert!(!caps.queue);
         assert!(!caps.fullscreen);
+    }
+
+    #[test]
+    fn capabilities_require_present_interfaces_and_report_player_flags() {
+        let player = props(&[
+            ("CanControl", Value::Bool(true)),
+            ("CanSeek", Value::Bool(true)),
+            ("Volume", Value::F64(f64::INFINITY)),
+        ]);
+        let root = props(&[
+            ("HasTrackList", Value::Bool(true)),
+            ("CanSetFullscreen", Value::Bool(false)),
+        ]);
+        let caps = caps_from_props(&player, Some(&root), false, false);
+        assert!(!caps.playlists);
+        assert!(!caps.queue);
+        assert!(!caps.volume);
+        assert!(caps.seek);
+        assert!(!caps.fullscreen);
+
+        let caps = caps_from_props(&player, Some(&root), true, true);
+        assert!(caps.playlists);
+        assert!(caps.queue);
+    }
+
+    #[test]
+    fn tracklist_errors_distinguish_missing_from_rejected() {
+        assert!(matches!(
+            map_tracklist_error(zbus::fdo::Error::UnknownInterface("TrackList".into())),
+            MediaError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_tracklist_error(zbus::fdo::Error::UnknownProperty("Tracks".into())),
+            MediaError::Unsupported(_)
+        ));
+        assert!(matches!(
+            map_tracklist_error(zbus::fdo::Error::AccessDenied("denied".into())),
+            MediaError::Backend(_)
+        ));
     }
 
     #[test]

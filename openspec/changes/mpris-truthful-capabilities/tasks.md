@@ -1,0 +1,4 @@
+- [x] Update MPRIS queue errors to preserve unsupported, empty, and failed outcomes.
+- [x] Derive optional interface availability for selected-player capabilities.
+- [x] Add property-map tests for mutation state, missing navigation flags, and capabilities.
+- [ ] Run remote Rust checks and the media test suite.

@@ -1445,6 +1445,18 @@
       "summary": "Overview tab shipped as the first monitor tab; per-tab view wiring continues in later batches."
     },
     {
+      "change": "mpris-truthful-capabilities",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-494",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "MPRIS uses reported state, advertises available capabilities, and preserves queue failure meaning."
+    },
+    {
       "change": "optimize-pane-damage",
       "lifecycle": "active",
       "disposition": "verification-gated",
