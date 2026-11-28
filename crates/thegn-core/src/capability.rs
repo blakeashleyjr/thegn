@@ -192,6 +192,12 @@ pub const CATALOG: &[HostCapability] = &[
         "List daemon sessions (worktree hints, geometry, lease state)",
     ),
     cap(
+        "sessions.search",
+        Verb::SearchSessions,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Search retained terminal output; MCP exposure awaits an owner decision",
+    ),
+    cap(
         "fleet.list",
         Verb::FleetList,
         SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Mcp]),
@@ -1815,6 +1821,15 @@ mod tests {
     }
 
     #[test]
+    fn session_search_is_operator_only_until_mcp_posture_is_decided() {
+        let search = lookup("sessions.search").expect("session search capability");
+        assert!(search.surfaces.contains(Surface::Cli));
+        assert!(search.surfaces.contains(Surface::Http));
+        assert!(!search.surfaces.contains(Surface::Mcp));
+        assert!(!search.surfaces.contains(Surface::Plugin));
+    }
+
+    #[test]
     fn worktree_sandbox_profile_rows_claim_only_implemented_surfaces() {
         let read = lookup("worktrees.sandbox_profile").unwrap();
         assert_eq!(
@@ -2044,9 +2059,9 @@ mod tests {
 
     #[test]
     fn ledger_counts_stub_apart_from_working() {
-        let http_impl = ["sessions.list"];
+        let http_impl = ["sessions.list", "sessions.search"];
         let l = ledger(Surface::Http, &http_impl);
-        assert_eq!(l.implemented, 1, "sessions.list is working");
+        assert_eq!(l.implemented, 2, "sessions.list and sessions.search are working");
         assert_eq!(l.stub, 0, "no universally inert row is advertised");
         // HTTP is no longer excuse-free: the CLI-first operator families
         // (`secret.*`, `project.*`) declare an HTTP surface

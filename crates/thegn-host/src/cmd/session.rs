@@ -66,6 +66,20 @@ pub enum SessionAction {
         #[arg(long)]
         live: bool,
     },
+    /// Search bounded terminal history retained by the daemon.
+    Search {
+        /// Text or regular expression to find.
+        query: String,
+        /// Search this worktree (the current directory) or the whole workspace.
+        #[arg(long, value_parser = ["worktree", "workspace"], default_value = "workspace")]
+        scope: String,
+        /// Interpret query as a regular expression.
+        #[arg(long)]
+        regex: bool,
+        /// Emit one JSON object with `hits` and `truncated`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open a session running a configured agent, into a worktree — the
     /// headless door onto the daemon's `sessions.open` + `AgentLaunch`
     /// composition (same sandbox/credentials/cap as a TUI launch). Prints the
@@ -568,6 +582,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
         &action,
         SessionAction::Move { json: true, .. }
             | SessionAction::List { json: true, .. }
+            | SessionAction::Search { json: true, .. }
             | SessionAction::Open { json: true, .. }
             | SessionAction::Fork { json: true, .. }
             | SessionAction::Close { json: true, .. }
@@ -655,6 +670,35 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             } else {
                 for s in &sessions {
                     outln!("{}", session_line(s));
+                }
+            }
+        }
+        SessionAction::Search { query, scope, regex, json } => {
+            let worktree = if scope == "worktree" {
+                Some(std::env::current_dir()?.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            let reply = client.search_sessions(&query, &scope, worktree.as_deref(), regex).await?;
+            if json {
+                super::emit_json(&reply)?;
+            } else {
+                for hit in &reply.hits {
+                    let where_from = hit.worktree.as_deref().unwrap_or("workspace");
+                    let captured_at = hit
+                        .captured_at_ms
+                        .map_or_else(|| "unknown".to_string(), |millis| millis.to_string());
+                    outln!(
+                        "{} · session {} · pane {} · {} · {}",
+                        where_from,
+                        hit.session_id,
+                        hit.pane,
+                        captured_at,
+                        hit.line
+                    );
+                }
+                if reply.truncated {
+                    outln!("results truncated (output limit reached)");
                 }
             }
         }
@@ -3774,6 +3818,30 @@ pub fn cli_control_caps() -> Vec<&'static str> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+#[cfg(test)]
+mod search_cli_tests {
+    #[test]
+    fn search_json_shape_has_bounded_hits_and_truncation_flag() {
+        let value = serde_json::to_value(thegn_svc::control::SessionSearchReply {
+            hits: vec![thegn_svc::control::SessionSearchHit {
+                session_id: "s1".into(),
+                worktree: Some("/wt/one".into()),
+                pane: "s1".into(),
+                line: "matched output".into(),
+                captured_at_ms: Some(42),
+            }],
+            truncated: true,
+        })
+        .unwrap();
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["hits"][0]["session_id"], "s1");
+        assert_eq!(value["hits"][0]["worktree"], "/wt/one");
+        assert_eq!(value["hits"][0]["pane"], "s1");
+        assert_eq!(value["hits"][0]["line"], "matched output");
+        assert_eq!(value["hits"][0]["captured_at_ms"], 42);
+    }
 }
 
 #[cfg(test)]

@@ -864,6 +864,29 @@ impl ControlClient {
         parse_session_roster(v)
     }
 
+    /// Search daemon-retained terminal history; the daemon returns bounded hits only.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        scope: &str,
+        worktree: Option<&str>,
+        regex: bool,
+    ) -> Result<super::SessionSearchReply> {
+        let mut params = serde_json::json!({
+            "query": query,
+            "scope": scope,
+            "regex": regex,
+        })
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("search parameters must be an object"))?;
+        if let Some(worktree) = worktree {
+            params.insert("worktree".into(), Value::String(worktree.to_string()));
+        }
+        let (method, path, body) = super::routes::build_call("sessions.search", params)?;
+        Ok(serde_json::from_value(self.request(&method, &path, body).await?)?)
+    }
+
     /// `GET /v1/worktrees` — the worktrees registered with the instance.
     ///
     /// # Errors
