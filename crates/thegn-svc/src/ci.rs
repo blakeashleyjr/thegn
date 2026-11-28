@@ -1994,11 +1994,9 @@ pub fn parse_gh_workflows(json: &str) -> Result<Vec<CiWorkflow>, CiError> {
                 name: nonempty(v, "name")?,
                 path: nonempty(v, "path")?,
                 // `gh workflow list` exposes neither the trigger set nor the
-                // input schema. Only an active reported state is dispatchable;
-                // missing or unknown state is not evidence of a manual trigger.
-                dispatchable: nonempty(v, "state")
-                    .map(|s| s.eq_ignore_ascii_case("active"))
-                    .unwrap_or(false),
+                // input schema. Active state alone does not prove
+                // `workflow_dispatch`, so discovery must leave it unverified.
+                dispatchable: false,
                 inputs: Vec::new(),
             })
         })
@@ -5633,7 +5631,8 @@ esac
         let wfs = parse_gh_workflows(json).unwrap();
         assert_eq!(wfs.len(), 3);
         assert_eq!(wfs[0].id, "1");
-        assert!(wfs[0].dispatchable);
+        // An active workflow is not necessarily configured for manual dispatch.
+        assert!(!wfs[0].dispatchable);
         assert!(!wfs[1].dispatchable);
         assert!(!wfs[2].dispatchable);
     }

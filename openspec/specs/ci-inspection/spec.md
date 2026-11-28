@@ -32,6 +32,12 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
   explicit validated ref and correctly structured inputs
 - **AND** GitLab does not advertise trigger support to callers
 
+#### Scenario: GitHub workflow trigger support is unknown
+
+- **WHEN** workflow discovery reports only workflow state without trigger evidence
+- **THEN** the workflow is not presented as dispatchable
+- **AND** callers do not infer `workflow_dispatch` support from an active state
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.

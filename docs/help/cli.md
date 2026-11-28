@@ -508,6 +508,8 @@ validated before any provider request; malformed or duplicate keys, control
 characters, and oversized keys or values are refused.
 GitLab pipeline creation is currently unavailable because the trigger contract
 does not carry the required explicit ref and structured inputs.
+GitHub workflow discovery does not mark active workflows as dispatchable because
+`gh workflow list` does not report whether they declare `workflow_dispatch`.
 
 On Unix, Ctrl-C or SIGTERM during `thegn ci rerun`, `ci trigger` or `ci cancel`
 stops the provider command and exits non-zero; the action may or may not have

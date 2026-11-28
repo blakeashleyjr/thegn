@@ -404,7 +404,8 @@ pub struct CiWorkflow {
     /// Repo-relative source path, when known (`.github/workflows/ci.yml`).
     #[serde(default)]
     pub path: String,
-    /// True only when the provider reported an active manually-triggerable state.
+    /// True only when the provider verified manual dispatch support. False also
+    /// covers unknown support when the provider cannot expose trigger evidence.
     #[serde(default)]
     pub dispatchable: bool,
     #[serde(default)]
