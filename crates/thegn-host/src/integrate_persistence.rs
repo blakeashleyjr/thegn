@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thegn_core::config::MergeQueueConfig;
 use thegn_core::db::Db;
 use thegn_core::merge_lifecycle::LifecycleEvent;
@@ -64,7 +64,7 @@ pub(crate) fn run_selected_fold(
     // queue projection. `begin_git_mutation` is reentrant on this thread, so
     // nested mutation helpers reuse this guard. Git ref CAS still fences
     // ordinary Git writers, which do not honor the advisory lock.
-    let _mutation = thegn_core::util::begin_git_mutation(repo_root, Duration::from_secs(120))
+    let _mutation = acquire_selected_fold_mutation(repo_root)
         .context("could not acquire repository mutation transaction for selected fold")?;
     anyhow::ensure!(
         super::main_checkout(repo_root).as_deref() == Some(repo_root),
@@ -91,6 +91,29 @@ pub(crate) fn run_selected_fold(
             run_fold_observed(config, repo_root, tips, history, stop_at_first_conflict)
         },
     )
+}
+
+fn acquire_selected_fold_mutation(repo_root: &Path) -> Result<thegn_core::util::MutationTxn> {
+    const TOTAL_WAIT: Duration = Duration::from_secs(120);
+    const RETRY_WAIT: Duration = Duration::from_millis(100);
+
+    let deadline = Instant::now() + TOTAL_WAIT;
+    loop {
+        anyhow::ensure!(
+            !crate::fold_cancel::requested(),
+            "selected fold cancelled while waiting for repository mutation transaction"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "timed out waiting 120 seconds for repository mutation transaction"
+        );
+        match thegn_core::util::begin_git_mutation(repo_root, remaining.min(RETRY_WAIT)) {
+            Ok(guard) => return Ok(guard),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn run_observed_fold(
@@ -488,6 +511,21 @@ mod tests {
         };
         assert!(
             format!("{error:#}").contains("could not acquire repository mutation transaction"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn selected_fold_lock_wait_observes_cancellation_before_acquiring() {
+        let fixture = Fixture::new();
+        let _cancel = crate::fold_cancel::scope(|| true);
+        let error = match acquire_selected_fold_mutation(&fixture.repo) {
+            Ok(_) => panic!("cancelled fold must not acquire a mutation transaction"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error.to_string().contains("selected fold cancelled while waiting"),
             "unexpected error: {error:#}"
         );
     }
