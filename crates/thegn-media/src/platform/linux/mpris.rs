@@ -328,7 +328,7 @@ impl MediaBackend for MprisZbus {
             let caps = caps_from_props(
                 &player,
                 root.as_ref(),
-                playlists.unwrap_or(false),
+                playlists,
                 tracklist.unwrap_or(false),
             );
             tracing::debug!(
@@ -685,20 +685,11 @@ impl MediaBackend for MprisZbus {
     }
 
     fn caps(&self) -> MediaCaps {
-        // This is the pre-snapshot upper bound; snapshot_with_caps reports the
-        // selected player's concrete capabilities.
+        // Before a player snapshot is available, only the backend's signal
+        // transport is known. snapshot_with_caps supplies selected-player caps.
         MediaCaps {
-            shuffle: true,
-            loop_mode: true,
-            volume: true,
-            playlists: true,
             signals: true,
-            seek: true,
-            art: true,
-            queue: true,
-            abs_volume: true,
-            chapters: false,
-            fullscreen: true,
+            ..MediaCaps::default()
         }
     }
 }
@@ -1136,7 +1127,8 @@ fn caps_from_props(
         queue: tracklist && root.and_then(|props| bool_of(props, "HasTrackList")) == Some(true),
         abs_volume: volume,
         chapters: false,
-        fullscreen: root.and_then(|props| bool_of(props, "CanSetFullscreen")) == Some(true),
+        fullscreen: control
+            && root.and_then(|props| bool_of(props, "CanSetFullscreen")) == Some(true),
     }
 }
 
