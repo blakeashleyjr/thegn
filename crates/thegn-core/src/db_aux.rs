@@ -2671,7 +2671,7 @@ impl WorktreeAuxStore for Db {
             .conn()
             .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC")?;
         let rows = stmt.query_map(params![worktree], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Record a sandbox event (exec, network, dns, orphan_gc) in the audit log.

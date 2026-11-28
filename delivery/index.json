@@ -2207,6 +2207,18 @@
       "summary": "Structured usage reasons, readable identity labels, and truthful network-consent state; remote Mac verification remains."
     },
     {
+      "change": "undo-redo-worktree-provenance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-388",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Isolate undo and redo provenance by host worktree identity; per-reset event records remain a separate schema follow-up."
+    },
+    {
       "change": "update-available-notice",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

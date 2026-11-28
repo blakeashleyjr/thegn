@@ -326,12 +326,19 @@
       ]
     },
     {
-      "issue": "THE-395",
-      "project": "Client API & Remote Access",
+      "issue": "THE-388",
+      "project": "Alpha Reliability & State Compatibility",
       "changes": [
-        "harden-remote-exec-and-sync-journal"
+        "undo-redo-worktree-provenance"
       ]
     },
+    {
+    "issue": "THE-395",
+    "project": "Client API & Remote Access",
+    "changes": [
+      "harden-remote-exec-and-sync-journal"
+    ]
+  },
     {
       "issue": "THE-413",
       "project": "Distribution & Release Readiness",

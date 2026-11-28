@@ -125,10 +125,13 @@ unstaged-only stash, and undo hold the git lock for their full multi-command
 operation. If restoring the index after an
 unstaged-only stash fails, the error says the temporary `[thegn] temp index`
 commit remains on `HEAD`.
-Thegn records the HEAD before each history-rewriting operation so undo and redo
-can distinguish Thegn's resets from yours. If that record cannot be read, undo
-and redo are refused; if recording fails after an operation, its result says
-`undo provenance not recorded`.
+Thegn records the HEAD before each history-rewriting operation under the
+host-side worktree key, so remote worktrees sharing a sandbox path keep separate
+undo histories. Undo and redo match full object IDs exactly; old abbreviated
+marks are ignored. If the mark database cannot be read, undo and redo are
+refused; if recording fails after an operation, its result says
+`undo provenance not recorded`. On upgrade, legacy marks are kept only for
+registered host worktree keys; ambiguous sandbox-path marks are discarded.
 
 ### files
 
