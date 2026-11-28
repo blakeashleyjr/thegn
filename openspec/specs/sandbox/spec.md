@@ -220,6 +220,9 @@ candidate resolution. A path systemd cannot encode safely (including `%`
 specifiers, whitespace, quotes, backslashes, or `:`) SHALL refuse the candidate
 before those data effects.
 
+When `on_error = "fail"`, a VPN plan that the resolved backend or mode cannot
+attach SHALL be refused before provider sync or remote worktree transfer.
+
 #### Scenario: Credentials are unreadable in a sealed bwrap sandbox
 
 - **WHEN** a sealed bwrap sandbox runs with canary files under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and thegn state

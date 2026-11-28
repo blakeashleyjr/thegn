@@ -65,6 +65,8 @@ the only honest option for bwrap/systemd), `in_container`, or `netns`.
 `on_error` decides what happens when the tunnel will not come up: `fail`
 refuses to launch, `warn` launches anyway, `offline` forces
 `network=none` so nothing leaks onto the host network.
+With `on_error = "fail"`, a backend or mode that cannot attach the requested
+tunnel is refused before provider sync or remote worktree transfer.
 A VPN is a route, not egress control: thegn never reports a tunnel as
 enforcing the allow/block lists. `dns` picks how resolution composes with the
 overlay: `tunnel` (default) lets the overlay own resolution; `filter-only`
