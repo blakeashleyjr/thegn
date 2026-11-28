@@ -545,7 +545,6 @@ pub fn reserve_checked_at(
             )))
         })?;
         if let Some(existing) = existing {
-            check(&existing).map_err(ReserveError::Store)?;
             if !rec.owner.is_empty() && !existing.owner.is_empty() && existing.owner != rec.owner {
                 return Err(ReserveError::OwnedByOther {
                     name: rec.name.clone(),
@@ -559,6 +558,7 @@ pub fn reserve_checked_at(
                     name: rec.name.clone(),
                 });
             }
+            check(&existing).map_err(ReserveError::Store)?;
         }
     }
     let occupied = occupied_at(&root, scope, &rec.account).map_err(ReserveError::Store)?;
@@ -1553,6 +1553,25 @@ mod tests {
             .expect_err("an unresolved create must not be overwritten");
         assert!(matches!(error, ReserveError::Store(_)));
         assert_eq!(read_at(tmp.path(), "tg-a-x1"), Some(first));
+    }
+
+    #[test]
+    fn new_create_reservation_reports_owner_conflicts_before_duplicate_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = VpsRecord {
+            owner: worktree_owner(b"/worktree/owner-a"),
+            ..rec("tg-a-x1", "creating")
+        };
+        reserve_new_at(tmp.path(), &existing, 5, ReserveScope::All).unwrap();
+
+        let candidate = VpsRecord {
+            owner: worktree_owner(b"/worktree/owner-b"),
+            ..rec("tg-a-x1", "creating")
+        };
+        assert!(matches!(
+            reserve_new_at(tmp.path(), &candidate, 5, ReserveScope::All),
+            Err(ReserveError::OwnedByOther { name }) if name == "tg-a-x1"
+        ));
     }
 
     #[test]
