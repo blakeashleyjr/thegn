@@ -177,6 +177,25 @@ pub struct SessionInfo {
     pub honoured: Vec<String>,
 }
 
+/// One bounded terminal-history search hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub worktree: Option<String>,
+    /// The daemon owns a PTY per session; its stable id is the pane identifier.
+    pub pane: String,
+    pub line: String,
+    /// Unix milliseconds when the history line was captured.
+    pub captured_at_ms: Option<u64>,
+}
+
+/// Search output is capped by both hit count and serialized byte size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchReply {
+    pub hits: Vec<SessionSearchHit>,
+    pub truncated: bool,
+}
+
 /// What to run when opening a fresh session.
 ///
 /// `Default` exists so callers can spread `..Default::default()` and pick up
@@ -1129,6 +1148,15 @@ pub struct CalendarEventsReply {
 /// through its mpsc + `TerminalWaker` path.
 pub trait ControlApi: Send + Sync + 'static {
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>>;
+
+    fn search_sessions<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("session search is not available")) })
+    }
 
     /// Read-only provider fleet report (`fleet.list`). The payload is the
     /// existing CLI JSON report so the control surface cannot drift models.

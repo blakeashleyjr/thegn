@@ -1925,6 +1925,85 @@
       ],
       "type": "object"
     },
+    "SessionSearchHit": {
+      "properties": {
+        "captured_at_ms": {
+          "description": "Unix milliseconds when the history line was captured.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "line": {
+          "type": "string"
+        },
+        "pane": {
+          "description": "The daemon owns a PTY per session; its stable id is the pane identifier.",
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "line",
+        "pane",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionSearchQuery": {
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "type": "boolean"
+        },
+        "scope": {
+          "default": "workspace",
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SessionSearchReply": {
+      "description": "Search output is capped by both hit count and serialized byte size.",
+      "properties": {
+        "hits": {
+          "items": {
+            "$ref": "#/definitions/SessionSearchHit"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hits",
+        "truncated"
+      ],
+      "type": "object"
+    },
     "SkillInfo": {
       "description": "Metadata-only description of one embedded or configured skill. The control API never returns target paths and never exposes a seed operation.",
       "properties": {
@@ -2368,6 +2447,11 @@
       "cap": "sessions.list",
       "method": "GET",
       "path": "/v1/sessions"
+    },
+    {
+      "cap": "sessions.search",
+      "method": "GET",
+      "path": "/v1/sessions/search"
     },
     {
       "cap": "sessions.open",
@@ -2873,6 +2957,15 @@
     },
     "SessionRecord": {
       "$ref": "#/definitions/SessionRecord"
+    },
+    "SessionSearchHit": {
+      "$ref": "#/definitions/SessionSearchHit"
+    },
+    "SessionSearchQuery": {
+      "$ref": "#/definitions/SessionSearchQuery"
+    },
+    "SessionSearchReply": {
+      "$ref": "#/definitions/SessionSearchReply"
     },
     "SkillInfo": {
       "$ref": "#/definitions/SkillInfo"

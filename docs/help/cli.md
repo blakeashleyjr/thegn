@@ -26,7 +26,7 @@ programs grouping repos):
 | Forge         | `pr` · `issue` · `ci` · `kaneo`                                                                                                               |
 | Automation    | `autopilot status [--repo PATH] [--json]`                                                                                                     |
 | Environments  | `env` · `zone` · `host` · `placement` · `fleet` · `job run` · `job route` · `job match` · `debug` · `mcp` · `plugin`                          |
-| Session       | `session list\|open\|snapshot\|attach\|wait` · `notify` · `logs` · `share` · `forward`                                                        |
+| Session       | `session list\|open\|snapshot\|attach\|wait\|search` · `notify` · `logs` · `share` · `forward`                                              |
 | Control plane | `serve` · `session` · `events` · `attach` · `pair` · `api`                                                                                    |
 | Meta          | `config` · `keys` · `theme` · `doctor` · `usage [--json] [--tokens]` · `db` · `setup` · `completions`                                         |
 
@@ -53,7 +53,7 @@ below do not cover in detail:
 | `notify push` · `read` · `read-all` · `dismiss` · `dismiss-all`              | Manage tray notifications                                                                         |
 | `logs count`                                                                 | Count log lines, optionally filtered                                                              |
 | `secret audit` · `secret rm`                                                 | List configured secret refs with their last outcome (never values); remove a stored secret        |
-| `session leases` · `session split`                                           | Show relay leases; open a sibling pane in a session                                               |
+| `session leases` · `session split` · `session search <query>`                | Show relay leases, open a sibling pane, or search daemon terminal history                         |
 | `agent sessions`                                                             | List discovered coding-agent sessions                                                             |
 | `merge conflicts`                                                            | Classify queue conflicts and print a reconcile draft                                              |
 | `supervise validations`                                                      | Show the validation runs recorded for a lane                                                      |

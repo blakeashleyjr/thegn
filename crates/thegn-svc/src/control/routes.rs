@@ -39,6 +39,7 @@ pub static ROUTES: &[Route] = &[
     route("/v1/sessions", &["sessions.list", "sessions.open"], || {
         get(http::list_sessions).post(http::open_session)
     }),
+    route("/v1/sessions/search", &["sessions.search"], || get(http::search_sessions)),
     route("/v1/sessions/fork", &["sessions.fork"], || {
         post(http::fork_session)
     }),
@@ -250,6 +251,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("fleet.list", "GET", "/v1/fleet"),
     ("env.status", "GET", "/v1/env/status"),
     ("sessions.list", "GET", "/v1/sessions"),
+    ("sessions.search", "GET", "/v1/sessions/search"),
     ("sessions.open", "POST", "/v1/sessions"),
     ("sessions.fork", "POST", "/v1/sessions/fork"),
     ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),

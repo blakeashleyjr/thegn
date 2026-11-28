@@ -315,6 +315,8 @@ pub fn resolve_serve_scopes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verb {
     ListSessions,
+    /// Search retained terminal output across daemon sessions.
+    SearchSessions,
     /// Read the provider-backed fleet inventory and estimate.
     FleetList,
     /// Read one worktree's remote sandbox health (provider state, lifetime,
@@ -557,6 +559,7 @@ impl Verb {
     /// against the enum.
     pub const ALL: &'static [Verb] = &[
         Verb::ListSessions,
+        Verb::SearchSessions,
         Verb::FleetList,
         Verb::EnvStatus,
         Verb::MigrateSession,
@@ -683,6 +686,7 @@ impl Verb {
 pub fn required_scope(verb: Verb) -> Scope {
     match verb {
         Verb::ListSessions
+        | Verb::SearchSessions
         | Verb::FleetList
         | Verb::EnvStatus
         | Verb::ListWorktrees
@@ -1188,6 +1192,7 @@ mod tests {
         use Verb::*;
         let read = [
             ListSessions,
+            SearchSessions,
             FleetList,
             EnvStatus,
             ListWorktrees,

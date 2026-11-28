@@ -99,6 +99,9 @@ pub(crate) enum SessionMsg {
     HistoryTail {
         reply: oneshot::Sender<String>,
     },
+    SearchHistory {
+        reply: oneshot::Sender<HistoryBuffer>,
+    },
     /// Start/stop/query this session's asciicast recording. The actor owns the
     /// recorder, so recording continues while every client is detached.
     Record {
@@ -468,6 +471,11 @@ impl SessionActor {
                             });
                         // best-effort: the fork request may have timed out.
                         let _ = reply.send(tail);
+                    }
+                    Some(SessionMsg::SearchHistory { reply }) => {
+                        if reply.send(self.history.clone()).is_err() {
+                            tracing::trace!("session search requester went away");
+                        }
                     }
                     Some(SessionMsg::Record { spec, reply }) => {
                         let _ = reply.send(self.on_record(spec)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
