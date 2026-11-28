@@ -1470,7 +1470,7 @@ impl RemoteProvider for VpsProvider {
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
-                registry::reserve(&intent, cap, registry::ReserveScope::All)
+                registry::reserve_new(&intent, cap, registry::ReserveScope::All)
                     .map(|()| registry::IntentGuard::new(&reservation_name))
             })
             .await

@@ -996,6 +996,9 @@ the first and counting the rest. An unchanged set does not repeat it.
 A VPS or Fly `max_instances` cap
 counts sandboxes for the same provider account; records without an account or
 that cannot be read count against every account.
+VPS and Fly creates also refuse a name that already has a ledger record. If a
+create response was lost, retry only after the reaper reconciles the record or
+you destroy the sandbox; the existing intent prevents a duplicate billable VM.
 On the dev channel, `max_lifetime_secs` is enforced by the Fly and VPS reapers
 (Hetzner and DigitalOcean). Providers without a lifetime reaper, such as
 machine0 and Sprites, do not enforce it; `thegn config validate` warns when it

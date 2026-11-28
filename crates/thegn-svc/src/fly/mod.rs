@@ -888,7 +888,7 @@ impl RemoteProvider for FlyProvider {
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
-                registry::reserve(
+                registry::reserve_new(
                     &intent,
                     cap,
                     registry::ReserveScope::Provider(LEDGER_PROVIDER),
