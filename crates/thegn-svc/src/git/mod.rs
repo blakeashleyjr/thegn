@@ -2889,16 +2889,39 @@ impl GitBackend for CliGit {
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
-        // `@{u}` resolves the upstream; the command fails when none is set, so a
-        // non-zero exit is treated as "no upstream" rather than an error. Routes
-        // through the persistent bridge when connected (no per-op spawn).
-        let (exit, out) = run_status(loc, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])?;
-        if exit != 0 {
+        // Resolve the symbolic branch and its configured upstream separately so
+        // an expected missing upstream stays distinct from a failed count read.
+        // Routes through the persistent bridge when connected (no per-op spawn).
+        let (exit, branch) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        if exit == 1 {
             return Ok(None);
         }
+        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+        let branch_ref = format!("refs/heads/{}", branch.trim());
+        let (exit, upstream) = run_status(
+            loc,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                "--count=1",
+                &branch_ref,
+            ],
+        )?;
+        anyhow::ensure!(exit == 0, "git for-each-ref upstream lookup exited with status {exit}");
+        let upstream = upstream.trim();
+        if upstream.is_empty() {
+            return Ok(None);
+        }
+        let (exit, out) = run_status(
+            loc,
+            &["rev-list", "--left-right", "--count", &format!("{upstream}...HEAD")],
+        )?;
+        anyhow::ensure!(exit == 0, "git rev-list upstream count exited with status {exit}");
         // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
         // right side is HEAD (commits ahead).
-        Ok(parse_ahead_behind(&out))
+        parse_ahead_behind(&out)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
@@ -3137,16 +3160,17 @@ impl GitBackend for GixGit {
         };
         // Its upstream tracking ref (e.g. refs/remotes/origin/main). Absent =>
         // no upstream configured => no counts.
-        let Some(upstream_name) = head_ref.remote_tracking_ref_name(gix::remote::Direction::Fetch)
+        let Some(upstream_name) = head_ref
+            .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+            .context("resolve upstream tracking ref")?
         else {
             return Ok(None);
         };
-        let upstream_name = match upstream_name {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        };
-        let Ok(mut upstream) = repo.find_reference(upstream_name.as_ref()) else {
-            return Ok(None);
+        let Some(mut upstream) = repo
+            .try_find_reference(upstream_name.as_ref())
+            .context("find upstream tracking ref")?
+        else {
+            anyhow::bail!("configured upstream tracking ref is missing");
         };
 
         let head_id = head_ref.id();
@@ -5800,6 +5824,13 @@ mod tests {
         let solo_loc = GitLoc::for_worktree(&solo);
         assert_eq!(gix.ahead_behind(&solo_loc).unwrap(), None);
         assert_eq!(cli.ahead_behind(&solo_loc).unwrap(), None);
+
+        // A configured upstream whose tracking ref cannot be resolved is a
+        // failed read, not the genuine no-upstream state above.
+        git_in(&solo, &["config", "branch.main.remote", "origin"]);
+        git_in(&solo, &["config", "branch.main.merge", "refs/heads/main"]);
+        assert!(gix.ahead_behind(&solo_loc).is_err());
+        assert!(cli.ahead_behind(&solo_loc).is_err());
     }
 
     #[test]

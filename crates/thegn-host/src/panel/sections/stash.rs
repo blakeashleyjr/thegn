@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn stash_unknown_chip_renders_a_question_mark() {
+    fn stash_unknown_chip_renders_dim_unavailable_marker() {
         let model = FrameModel {
             panel: crate::panel::PanelData {
                 stash_unknown: true,
@@ -120,6 +120,6 @@ mod tests {
             .iter()
             .map(|seg| seg.text.as_str())
             .collect::<String>();
-        assert_eq!(text, "?");
+        assert_eq!(text, "unavailable");
     }
 }

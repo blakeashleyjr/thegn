@@ -499,7 +499,7 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
             // `stash_count` is fetched unconditionally in the git fan-out, so the
             // summary populates even while the (lazily-loaded) Stash list is empty.
             if data.stash_unknown {
-                vec![seg(hue(Hue::Amber), "?")]
+                vec![seg(g2(), "unavailable")]
             } else if data.stash_count == 0 {
                 vec![seg(g2(), "—")]
             } else {
