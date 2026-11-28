@@ -231,14 +231,15 @@ For local OCI containers that thegn creates directly (not compose), thegn
 records each writable, non-cache bind source's identity before creating the
 container and checks it again afterward. If the source was swapped, thegn
 removes the container and refuses the launch.
-If a container with this worktree's container name belongs to another worktree
-(paths differing only in punctuation or case can share a name), or its owner
-cannot be read, the launch is refused with the `container-owner` class and the
-other container stays running.
-Close that worktree's sandbox first or rename one worktree directory. An older
-non-Apple container without a worktree owner label is also retained and refused
-for explicit migration. Apple containers still use the existing mount-only
-reuse check because that runtime has no verified label interface.
+For non-Compose OCI containers that thegn manages directly, if a container with
+this worktree's container name belongs to another worktree (paths differing
+only in punctuation or case can share a name), or its owner cannot be read, the
+launch is refused with the `container-owner` class and the other container
+stays running. Close that worktree's sandbox first or rename one worktree
+directory. An older non-Apple container without a worktree owner label is also
+retained and refused for explicit migration. Compose-managed and Apple
+containers are outside this ownership check; Apple has no verified label
+interface.
 
 **Sealed agent panes need a managed account.** The only exception to the
 deny list is the _managed_ per-account credential dir thegn creates under

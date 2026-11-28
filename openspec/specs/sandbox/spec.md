@@ -143,15 +143,16 @@ A sandboxed worktree SHALL remain on the host filesystem and MUST be bind-mounte
 - **THEN** the worktree is bind-mounted at its real path and git status/diff read
   from the host see the same working tree the sandboxed process edits
 
-### Requirement: Live OCI containers require a verified worktree owner
+### Requirement: Live directly managed OCI containers require a verified worktree owner
 
-Before reusing or replacing a running non-Apple OCI sandbox container, thegn
-SHALL verify that its `thegn.worktree` label matches the exact encoded worktree
-path for the requested sandbox. A foreign, missing, or unreadable owner SHALL
-cause launch refusal while leaving the live container untouched. Legacy
-containers without an owner label require explicit migration. Apple containers
-remain outside this guarantee because the runtime has no verified label
-interface.
+Before reusing or replacing a running non-Apple OCI sandbox container that
+thegn manages directly, thegn SHALL verify that its `thegn.worktree` label
+matches the versioned digest of the requested sandbox's encoded worktree path.
+A foreign, missing, or unreadable owner SHALL cause launch refusal while
+leaving the live container untouched. Legacy containers without an owner label
+require explicit migration. Compose-managed and Apple containers remain outside
+this guarantee; Compose has a separate lifecycle path, and Apple's runtime has
+no verified label interface.
 
 #### Scenario: A colliding name points to another worktree
 
@@ -160,9 +161,10 @@ interface.
 - **THEN** the launch is refused before reuse and the running container remains
   untouched
 
-#### Scenario: A legacy container has no owner label
+#### Scenario: A directly managed legacy container has no owner label
 
-- **WHEN** a running non-Apple container has no readable worktree owner label
+- **WHEN** a running, directly managed non-Apple container has no readable
+  worktree owner label
 - **THEN** the launch is refused and the container is retained for explicit
   migration
 
