@@ -1468,6 +1468,20 @@ mod tests {
     }
 
     #[test]
+    fn classify_does_not_report_done_when_apply_backend_rebase_state_is_present() {
+        let r = repo("classify-apply-backend-state");
+        let rebase_apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&rebase_apply).unwrap();
+        std::fs::write(rebase_apply.join("onto"), "abc\n").unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("apply-backend rebase state must not be reported as Done");
+        let message = format!("{error:#}");
+        assert!(message.contains("rebase-apply/onto"), "{message}");
+        assert!(message.contains("inspect the Git state"), "{message}");
+    }
+
+    #[test]
     fn rebase_status_with_no_sequencer_state_is_not_running() {
         let r = repo("rebase-status-clean");
         r.commit_file("initial.txt", "initial\n", "initial");
