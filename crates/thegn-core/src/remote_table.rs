@@ -230,10 +230,14 @@ impl RemoteRow {
         Some(l / f64::from(s.cpus.filter(|c| *c > 0).unwrap_or(1)))
     }
 
-    /// The worst filesystem by used percent: `(mount, percent, avail KiB)`.
-    pub fn worst_disk(&self) -> Option<(String, u64, u64)> {
+    /// The worst filesystem by severity, then used percent:
+    /// `(mount, percent, avail KiB)`.
+    pub fn worst_disk(&self, t: &Thresholds) -> Option<(String, u64, u64)> {
         let s = self.sample()?;
-        let worst = s.mounts.iter().max_by_key(|m| m.percent());
+        let worst = s
+            .mounts
+            .iter()
+            .max_by_key(|m| (t.disk(m.percent(), m.avail_kib), m.percent()));
         match worst {
             Some(m) => Some((m.mount.clone(), m.percent(), m.avail_kib)),
             None => Some(("/".into(), s.disk_percent()?, s.disk_avail_kib?)),
@@ -267,7 +271,7 @@ impl RemoteRow {
             sev = sev.max(t.load(l[0], s.cpus));
         }
         sev = sev.max(t.mem(s.memory_percent(), s.mem_psi_avg10));
-        if let Some((_, pct, avail)) = self.worst_disk() {
+        if let Some((_, pct, avail)) = self.worst_disk(t) {
             sev = sev.max(t.disk(pct, avail));
         }
         if let Some(left) = self
@@ -334,7 +338,7 @@ pub fn sort_rows(rows: &mut [RemoteRow], key: SortKey, t: &Thresholds, now_ms: i
                 m(b).total_cmp(&m(a))
             }
             SortKey::Disk => {
-                let d = |r: &RemoteRow| num(r.worst_disk().map(|(_, p, _)| p as f64));
+                let d = |r: &RemoteRow| num(r.worst_disk(t).map(|(_, p, _)| p as f64));
                 d(b).total_cmp(&d(a))
             }
             SortKey::Life => {
@@ -628,7 +632,7 @@ fn body_cell(
             }
             None => dash(),
         },
-        Column::Disk => match r.worst_disk() {
+        Column::Disk => match r.worst_disk(t) {
             Some((_, pct, avail)) => (
                 format!(
                     "{pct}% {}",
@@ -801,6 +805,21 @@ mod tests {
         let mut oom = row("c", RowState::Run, Some(sample(0.1, 10, 10)));
         oom.over_budget = true;
         assert_eq!(oom.severity(&t, NOW), Severity::Warn, "budget breach flags");
+    }
+
+    #[test]
+    fn disk_severity_checks_every_mount_free_space_floor() {
+        let t = Thresholds::default();
+        let mut sample = sample(0.1, 10, 70);
+        sample.mounts.push(DiskMount {
+            mount: "/mnt/data".into(),
+            total_kib: 10 * 1024 * 1024,
+            used_kib: 5 * 1024 * 1024,
+            avail_kib: 512 * 1024,
+        });
+        let row = row("a", RowState::Run, Some(sample));
+        assert_eq!(row.worst_disk(&t), Some(("/mnt/data".into(), 50, 512 * 1024)));
+        assert_eq!(row.severity(&t, NOW), Severity::Crit);
     }
 
     #[test]
