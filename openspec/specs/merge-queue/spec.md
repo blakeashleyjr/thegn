@@ -463,7 +463,9 @@ second pane does not invalidate the first. Mismatch or expiry SHALL rotate it
 atomically, and provider destroy/recycle or SSH worktree deletion SHALL revoke
 it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
-satisfy the remote control confidentiality policy.
+satisfy the remote control confidentiality policy. A serving-daemon registry
+row is live only when its heartbeat is not in the future and is within the
+heartbeat freshness window.
 
 #### Scenario: Destroy revokes the sprite token
 

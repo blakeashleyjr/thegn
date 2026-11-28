@@ -409,9 +409,10 @@ an explicit error and never creates a remote-local fallback row. If inbound
 secure serving is unavailable, select `remote_mode = "push"` deliberately.
 
 The control URL handed to a remote environment comes only from a live
-`thegn serve` daemon in this state directory, and must be a plain origin using
-the configured scheme. If live servers advertise different URLs, enqueue
-refuses until only one origin is advertised.
+`thegn serve` daemon in this state directory. Its heartbeat must be current and
+within the freshness window, and the URL must be a plain origin using the
+configured scheme. If live servers advertise different URLs, enqueue refuses
+until only one origin is advertised.
 
 For a branch on another host, the drain fetches its tip into a private
 per-attempt ref and removes that ref afterwards. Just before moving the target
