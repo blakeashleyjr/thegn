@@ -209,7 +209,7 @@ status.
   unreachable or absent daemon is reported as a warning after the move
 
 Remaining profile registry and broader design coverage is tracked by
-[THE-1985](https://linear.app/blakeashley/issue/THE-1985/named-profiles-firewall-remaining-design-items-after-option-b-the-444).
+THE-1985.
 
 ### Requirement: Profiles have a stable, user-editable switcher order
 
