@@ -400,6 +400,21 @@ class WorkflowPolicyTests(unittest.TestCase):
                             operations[0],
                         )
 
+            with self.subTest(tag="non-ASCII version character"):
+                environment["TAG"] = "v1.2.3-é"
+                environment["CONFIRMATION"] = "RETRACT v1.2.3-é"
+                environment["LC_ALL"] = "en_US.UTF-8"
+                log_path.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", str(script_path)],
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual([], log_path.read_text(encoding="utf-8").splitlines())
+
     def test_package_setup_action_comes_from_admitted_workflow_revision(self) -> None:
         steps = read_workflow("release.yml")["jobs"]["package"]["steps"]
         action_index = next(

@@ -5,6 +5,8 @@ tag="${TAG:?TAG is required}"
 repository="${GH_REPO:-${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}}"
 confirmation="${CONFIRMATION:?CONFIRMATION is required}"
 
+# Keep the version alphabet byte-wise ASCII, matching release admission.
+export LC_ALL=C
 tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 tag_pattern+='(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
 [[ "$tag" =~ $tag_pattern ]] || {

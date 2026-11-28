@@ -16,7 +16,9 @@ Git tag. Ordinary release automation remains unchanged.
   `packaging/release.py` already emits per-target receipts and a run-scoped
   saga artifact.
 - Focused guard test `test_break_glass_retirement_is_separate_and_confirmed`
-  in `packaging/tests/test_workflow_policy.py` — passed.
+  in `packaging/tests/test_workflow_policy.py` — passed, including rejection of
+  non-ASCII version characters under `en_US.UTF-8` (where Bash's range class
+  admits them without the explicit ASCII locale).
 - `python3 -m unittest packaging.tests.test_release` — 132 passed.
 - `bash -n .github/scripts/retract-release.sh`, Python compilation,
   `git diff --check`, and `openspec validate add-break-glass-release-retirement --strict` — passed.
