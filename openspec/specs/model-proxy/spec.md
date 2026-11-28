@@ -29,6 +29,30 @@ keeps its existing tolerated-and-warned behavior.
 - **THEN** the section is dropped with the existing one-line config warning and
   the proxy stays disabled
 
+### Requirement: Supervised reloads retain the last working proxy on failure
+
+When an enabled `[model_proxy]` configuration changes, the host supervisor
+SHALL apply the replacement off the UI event loop. It MUST NOT record the new
+configuration as applied until the replacement daemon passes its authenticated
+readiness probe. If stopping the prior daemon fails, the supervisor SHALL keep
+the prior applied configuration. If the replacement fails after shutdown, it
+SHALL attempt to restore the prior configuration and keep retrying the desired
+generation. Reload failures SHALL be logged with a useful reason.
+
+#### Scenario: A replacement fails after the old daemon stops
+
+- **WHEN** a valid host config reload requests a changed proxy configuration
+  and the replacement daemon does not become ready
+- **THEN** the supervisor attempts to restart the last working configuration,
+  leaves it as the applied configuration, and reports the reload failure in
+  logs
+
+#### Scenario: The supervisor cannot stop the old daemon
+
+- **WHEN** the stop operation fails or the recorded process is still listening
+- **THEN** the supervisor does not start or mark the replacement configuration
+  as applied
+
 ### Requirement: Providers form a declarative registry with seam semantics
 
 `[[model_proxy.providers]]` entries SHALL declare each upstream once — name,
