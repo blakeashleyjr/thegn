@@ -196,6 +196,15 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
             bail!("sprites: {name} is recorded by another controller/account; refusing to adopt it")
         }
         None => {
+            // The registry refuses a different owner or account before it calls
+            // the check above, so those arrive here rather than as `OtherScope`.
+            if let Err(ReserveError::OwnedByOther { .. } | ReserveError::OtherAccount { .. }) =
+                &reserved
+            {
+                bail!(
+                    "sprites: {name} is recorded by another controller/account; refusing to adopt it"
+                )
+            }
             reserved.map_err(|error| reserve_error(name, error))?;
             Ok(AdoptOutcome::Adopted)
         }

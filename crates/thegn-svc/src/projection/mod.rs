@@ -917,11 +917,12 @@ mod tests {
         let legacy_paths = s.legacy_mountpoints();
         let with_legacy = sshfs_unmount_plan(&s, &legacy_paths);
         assert_eq!(with_legacy[0], primary);
-        assert_eq!(with_legacy.len(), 2);
-        assert_eq!(
-            with_legacy[1],
-            SshPlacement::sshfs_unmount_argv(&legacy_paths[0])
-        );
+        // One argv per legacy mountpoint (the slug-only path, plus the v1 digest
+        // path when it differs from the current mountpoint), in order.
+        assert_eq!(with_legacy.len(), 1 + legacy_paths.len());
+        for (argv, path) in with_legacy[1..].iter().zip(&legacy_paths) {
+            assert_eq!(*argv, SshPlacement::sshfs_unmount_argv(path));
+        }
     }
 
     #[test]
