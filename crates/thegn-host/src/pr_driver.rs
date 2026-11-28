@@ -91,8 +91,12 @@ pub(crate) struct PrOutcome {
     pub merged: Vec<u64>,
     /// Auto-merge was enabled; the forge may merge these after its own rules pass.
     pub auto_merge_armed: Vec<u64>,
+    /// The forge accepted the PR into its server-side merge queue.
+    pub queued: Vec<u64>,
     /// The forge accepted or may have accepted a merge request, pending confirmation.
     pub merge_requested: Vec<u64>,
+    /// The request may have succeeded, but its result could not be confirmed.
+    pub merge_unknown: Vec<u64>,
     /// Green and mergeable, held for a human (`merge_mode = "ready"`).
     pub ready: Vec<u64>,
     /// Still blocked; will be re-examined next pass.
@@ -602,6 +606,20 @@ pub(crate) fn drive_queue(
                         step(PrqStatus::Ready.as_str(), detail, &mut progress);
                         out.auto_merge_armed.push(item.number);
                     }
+                    thegn_core::pr_merge_outcome::MergeOutcome::Queued => {
+                        let detail = "accepted into the forge merge queue; waiting for confirmation";
+                        if let Err(error) = db.update_pr_status(
+                            &item.key,
+                            PrqStatus::Merging.as_str(),
+                            Some(blocker.as_str()),
+                            Some(detail),
+                            Some(&head),
+                        ) {
+                            tracing::debug!(target: "thegn::prq", %error, "could not persist queued merge state");
+                        }
+                        step(PrqStatus::Merging.as_str(), detail, &mut progress);
+                        out.queued.push(item.number);
+                    }
                     thegn_core::pr_merge_outcome::MergeOutcome::Requested => {
                         let detail = "merge requested; waiting for the forge to confirm";
                         if let Err(error) = db.update_pr_status(
@@ -646,7 +664,7 @@ pub(crate) fn drive_queue(
                             tracing::debug!(target: "thegn::prq", %error, "could not persist unknown merge outcome");
                         }
                         step(PrqStatus::Merging.as_str(), &detail, &mut progress);
-                        out.merge_requested.push(item.number);
+                        out.merge_unknown.push(item.number);
                         out.warnings.push(format!("PR #{}: {detail}", item.number));
                     }
                     thegn_core::pr_merge_outcome::MergeOutcome::Rejected(why) => {
@@ -4002,7 +4020,7 @@ mod tests {
             |step| steps.push(step.status.to_owned()),
         );
         assert!(out.merged.is_empty());
-        assert_eq!(out.merge_requested, vec![7]);
+        assert_eq!(out.merge_unknown, vec![7]);
         assert!(
             out.warnings
                 .iter()
