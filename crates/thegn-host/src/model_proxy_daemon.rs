@@ -774,6 +774,20 @@ fn supervisor_step(
     }
 }
 
+/// Keep the last known good configuration as the supervisor's applied state
+/// unless the replacement daemon has passed its authenticated readiness probe.
+fn applied_after_restart(
+    previous: &ModelProxyConfig,
+    desired: &ModelProxyConfig,
+    replacement_ready: bool,
+) -> ModelProxyConfig {
+    if replacement_ready {
+        desired.clone()
+    } else {
+        previous.clone()
+    }
+}
+
 fn reap_spawned_child() -> bool {
     let mut spawned = SPAWNED
         .lock()
@@ -977,13 +991,18 @@ pub fn spawn_supervisor(cfg: &Config) {
                         }
                     }
                     SupervisorStep::Restart => {
-                        let old = applied.as_ref().expect("Restart has an applied config");
+                        let old = applied
+                            .clone()
+                            .expect("Restart has an applied config");
                         let stopped = match stop(&desired) {
-                            Ok(true) => wait_for_proxy_exit(old),
-                            Ok(false) => true,
+                            Ok(true) => wait_for_proxy_exit(&old),
+                            // A missing pid record is not proof that the old
+                            // listener stopped. Only proceed if its address is
+                            // actually down.
+                            Ok(false) => matches!(probe(&old), ProbeState::Down),
                             Err(error) => {
                                 tracing::warn!(target: "thegn::proxy", %error, "could not stop model proxy before applying reloaded config");
-                                true
+                                false
                             }
                         };
                         if !stopped {
@@ -992,22 +1011,48 @@ pub fn spawn_supervisor(cfg: &Config) {
                                 tracing::warn!(target: "thegn::proxy", "model proxy did not exit after config reload");
                             }
                         } else {
-                            match ensure_running(&desired) {
-                                Ok(true) => failures = 0,
+                            let replacement_ready = match ensure_running(&desired) {
+                                Ok(true) => {
+                                    failures = 0;
+                                    true
+                                }
                                 Ok(false) => {
                                     failures = failures.saturating_add(1);
                                     if failures == 1 {
                                         tracing::warn!(target: "thegn::proxy", "model proxy did not become ready after config reload");
                                     }
+                                    false
                                 }
                                 Err(error) => {
                                     failures = failures.saturating_add(1);
                                     if failures == 1 {
                                         tracing::warn!(target: "thegn::proxy", %error, "could not apply reloaded model-proxy config");
                                     }
+                                    false
+                                }
+                            };
+                            if !replacement_ready {
+                                match ensure_running(&old) {
+                                    Ok(true) => tracing::warn!(
+                                        target: "thegn::proxy",
+                                        "model-proxy reload failed; restored the last good configuration"
+                                    ),
+                                    Ok(false) => tracing::warn!(
+                                        target: "thegn::proxy",
+                                        "model-proxy reload failed and the last good configuration did not become ready"
+                                    ),
+                                    Err(error) => tracing::warn!(
+                                        target: "thegn::proxy",
+                                        %error,
+                                        "model-proxy reload failed and restoring the last good configuration also failed"
+                                    ),
                                 }
                             }
-                            applied = Some(desired.clone());
+                            applied = Some(applied_after_restart(
+                                &old,
+                                &desired,
+                                replacement_ready,
+                            ));
                         }
                     }
                     SupervisorStep::Ensure => {
@@ -1471,6 +1516,28 @@ mod tests {
         assert_eq!(
             supervisor_step(&desired, Some(&applied)),
             SupervisorStep::Restart
+        );
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_last_good_config_as_applied() {
+        let last_good = ModelProxyConfig {
+            enabled: true,
+            listen: "127.0.0.1:47996".into(),
+            ..ModelProxyConfig::default()
+        };
+        let desired = ModelProxyConfig {
+            listen: "127.0.0.1:47995".into(),
+            ..last_good.clone()
+        };
+
+        assert_eq!(
+            applied_after_restart(&last_good, &desired, false),
+            last_good
+        );
+        assert_eq!(
+            applied_after_restart(&last_good, &desired, true),
+            desired
         );
     }
 

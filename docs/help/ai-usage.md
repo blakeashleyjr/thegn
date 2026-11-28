@@ -210,13 +210,15 @@ and the daemon's `/stats` endpoint serves — one calculation, three surfaces.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
-starts it, and any other change restarts it. Requests in flight during a restart
-are cut and retried by the agent's client. If a reload moves `listen` to an
-address held by a foreign or incompatible listener, or the proxy secret cannot
-be read, the running proxy stays at its old address while the supervisor
-retries on its normal backoff. The reason is logged once per change under
-`thegn::proxy`; it is not shown in the UI. Keeping the same `listen` address
-does not trigger this check.
+starts it, and any other change restarts it. The daemon uses graceful shutdown
+when restarting, so accepted requests can finish against the old process's
+configuration. If a reload moves `listen` to an address held by a foreign or
+incompatible listener, the running proxy stays at its old address while the
+supervisor retries on its normal backoff. If the replacement fails after
+shutdown, the supervisor attempts to restore the last working configuration.
+Reload failures are logged under `thegn::proxy`; they are not shown in the UI.
+Keeping the same `listen` address does not trigger the foreign-listener
+preflight.
 
 Only metadata is ever recorded: route, backend, model, token counts (including
 prompt-cache reads/writes), cost, and timings — **never any prompt or response
