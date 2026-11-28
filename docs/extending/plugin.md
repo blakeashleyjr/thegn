@@ -69,6 +69,25 @@ the plugin.
 | `ForgeProvider`      | reserved         | `surface:provider`     | —                  | —                   | no dynamic selector              |
 | `DebugAdapter`       | reserved         | `surface:debug`        | —                  | —                   | THE-102                          |
 
+The five non-UI adapter contributions have explicit deferred dispositions for
+API 0.6. Their wire names remain accepted for forward compatibility, but the
+general plugin host rejects those contributions before activation and `thegn plugin check`
+reports them as unsupported:
+
+| Extension point  | Decision | Reason for deferral | Lifecycle and resources | Trust boundary |
+| ---------------- | -------- | ------------------- | ----------------------- | -------------- |
+| `Automation`     | defer    | The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined. | No adapter callback or adapter-specific resources; other accepted contributions may share the plugin process. | No plugin grants or execution authority are inferred from the contribution. |
+| `HarnessAdapter` | defer    | THE-117 established the harness seam, but the runtime registry remains closed to plugins. | No adapter callback or harness/session resources; other accepted contributions may share the plugin process. | Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy. |
+| `ProgramAdapter` | defer    | No plugin-facing program selection or lifecycle contract is defined. | No adapter callback or program process resources; other accepted contributions may share the plugin process. | `surface:program` grants no process-launch authority. |
+| `CiProvider`     | defer    | The current CI selector is closed and cannot select dynamic plugin providers. | No provider callback or CI resources; other accepted contributions may share the plugin process. | `surface:provider` grants no network access and does not contain plugin code. |
+| `ForgeProvider`  | defer    | The current forge selector is closed and cannot select dynamic plugin providers. | No provider callback or forge resources; other accepted contributions may share the plugin process. | `surface:provider` grants no network access and does not contain plugin code. |
+
+These are compatibility dispositions, not runtime promises. The capability
+names are vocabulary only for these rows; they authorize no scopes, callbacks,
+cadence, or resource use. Adoption requires a separately owned implementation
+issue, a lifecycle and resource contract, a trust review, and conformance
+fixtures before changing a row to wired.
+
 AppTab requires API 0.4.0 and a `surface`. An app-tab plugin is resident
 third-party code; granting `background:sync` requires `trusted_native = true`.
 
