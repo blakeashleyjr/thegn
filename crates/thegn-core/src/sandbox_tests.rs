@@ -1093,6 +1093,7 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
     let spec = spec(Backend::Docker);
     for verdict in [
         OwnerVerdict::Foreign("v1-other".into()),
+        OwnerVerdict::Legacy,
         OwnerVerdict::Unknown,
     ] {
         let error = foreign_owner_refusal(&spec, &verdict)
@@ -1110,7 +1111,6 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
         }
     }
     assert_eq!(foreign_owner_refusal(&spec, &OwnerVerdict::Ours), None);
-    assert_eq!(foreign_owner_refusal(&spec, &OwnerVerdict::Legacy), None);
 }
 
 #[test]

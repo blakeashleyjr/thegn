@@ -236,7 +236,9 @@ If a container with this worktree's container name belongs to another worktree
 cannot be read, the launch is refused with the `container-owner` class and the
 other container stays running.
 Close that worktree's sandbox first or rename one worktree directory. An older
-container without an owner label follows the existing reuse and recreate checks.
+non-Apple container without a worktree owner label is also retained and refused
+for explicit migration. Apple containers still use the existing mount-only
+reuse check because that runtime has no verified label interface.
 
 **Sealed agent panes need a managed account.** The only exception to the
 deny list is the _managed_ per-account credential dir thegn creates under
