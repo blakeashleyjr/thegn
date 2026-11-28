@@ -1433,10 +1433,13 @@ fn resolve_compose_from_base(
             std::path::Component::Normal(part) => parts.push(part.to_os_string()),
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                return Err(refuse("uses parent traversal (escapes the repository policy)"));
+                return Err(refuse(
+                    "uses parent traversal (escapes the repository policy)",
+                ));
             }
-            std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => return Err(refuse("escapes the repository")),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(refuse("escapes the repository"));
+            }
         }
     }
     let resolved = parts.into_iter().fold(root, |path, part| path.join(part));
@@ -1472,7 +1475,9 @@ fn check_compose_containment(
                     "Compose reference `{reference}` escapes the repository through a symlink"
                 ));
             }
-            return Err(format!("Compose reference `{reference}` escapes the repository"));
+            return Err(format!(
+                "Compose reference `{reference}` escapes the repository"
+            ));
         }
     };
     let mut current = canonical_root.clone();
@@ -1960,6 +1965,24 @@ mod tests {
         assert_eq!(ka, source_request(&a).unwrap().canonical(), "stable");
     }
 
+    /// A real, canonical `<tmp>/proj/.devcontainer[/sub]` directory. Repository
+    /// containment is verified against the filesystem, so a fictitious path can
+    /// never reach the behaviour a test names.
+    fn real_config_dir(sub: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("proj")
+            .join(".devcontainer");
+        if !sub.is_empty() {
+            dir.push(sub);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        (temp, dir)
+    }
+
     fn parse_with_dir(text: &str, dir: &str) -> DevContainer {
         let mut dc = parse(text).unwrap();
         dc.config_dir = Some(std::path::PathBuf::from(dir));
@@ -2118,9 +2141,10 @@ mod tests {
 
     #[test]
     fn build_parent_traversal_is_refused_when_it_escapes_repository() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "build": { "dockerfile": "../../../etc/passwd", "context": "." } }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -2156,9 +2180,11 @@ mod tests {
 
     #[test]
     fn build_is_trust_gated() {
+        let (_temp, config_dir) = real_config_dir("");
+        std::fs::write(config_dir.join("Dockerfile"), "FROM scratch\n").unwrap();
         let dc = parse_with_dir(
             r#"{ "build": { "dockerfile": "Dockerfile" } }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         // Denied → no build applied, request pends under devcontainer.build.
         let mut sb = SandboxConfig::default();
@@ -2175,10 +2201,11 @@ mod tests {
 
     #[test]
     fn compose_folds_into_encoded_field() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": ["docker-compose.yml", "override.yml"],
                 "service": "app", "runServices": ["db"] }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -2186,8 +2213,14 @@ mod tests {
         assert_eq!(
             cs.files,
             vec![
-                "/home/u/proj/.devcontainer/docker-compose.yml",
-                "/home/u/proj/.devcontainer/override.yml"
+                config_dir
+                    .join("docker-compose.yml")
+                    .to_string_lossy()
+                    .into_owned(),
+                config_dir
+                    .join("override.yml")
+                    .to_string_lossy()
+                    .into_owned(),
             ]
         );
         assert_eq!(cs.service.as_deref(), Some("app"));
@@ -2196,9 +2229,10 @@ mod tests {
 
     #[test]
     fn compose_is_trust_gated() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "c.yml", "service": "app" }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let o = apply_gated(&dc, &mut sb, &ctx(), "/w", &Approvals::deny_all());
@@ -2212,9 +2246,10 @@ mod tests {
 
     #[test]
     fn compose_warns_on_mounts_and_ports() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "c.yml", "service": "app", "forwardPorts": [3000] }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -2223,9 +2258,10 @@ mod tests {
 
     #[test]
     fn compose_absolute_path_is_refused() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "/abs.yml", "service": "app" }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -2235,26 +2271,36 @@ mod tests {
 
     #[test]
     fn compose_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let (_temp, config_dir) = real_config_dir("variant");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "../compose.yml", "service": "app" }"#,
-            "/home/u/proj/.devcontainer/variant",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.compose.is_none());
-        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
     }
 
     #[test]
     fn build_context_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let (_temp, config_dir) = real_config_dir("variant");
         let dc = parse_with_dir(
             r#"{ "build": { "dockerfile": "Dockerfile", "context": ".." } }"#,
-            "/home/u/proj/.devcontainer/variant",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.build.is_none());
-        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
     }
 
     #[test]
@@ -2314,8 +2360,7 @@ mod tests {
         let error = referenced_files(&escaping, &config_dir).unwrap_err();
         assert!(error.contains("../../outside/Dockerfile"), "{error}");
         assert!(error.contains("parent traversal"), "{error}");
-        let in_repo_traversal =
-            parse(r#"{ "build": { "dockerfile": "../Dockerfile" } }"#).unwrap();
+        let in_repo_traversal = parse(r#"{ "build": { "dockerfile": "../Dockerfile" } }"#).unwrap();
         let error = referenced_files(&in_repo_traversal, &config_dir).unwrap_err();
         assert!(error.contains("../Dockerfile"), "{error}");
         assert!(error.contains("parent traversal"), "{error}");
@@ -2342,7 +2387,10 @@ mod tests {
         let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
         let error = referenced_files(&config, &config_dir).unwrap_err();
         assert!(error.contains("Dockerfile"), "{error}");
-        assert!(error.contains("cannot verify repository containment"), "{error}");
+        assert!(
+            error.contains("cannot verify repository containment"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2389,6 +2437,11 @@ include: ["inc.yml"]
                     required: true,
                 },
                 ComposeReference {
+                    kind: ComposeReferenceKind::Dockerfile,
+                    path: config_dir.join("buildctx/docker/Dockerfile"),
+                    required: true,
+                },
+                ComposeReference {
                     kind: ComposeReferenceKind::Include,
                     path: config_dir.join("inc.yml"),
                     required: true,
@@ -2402,11 +2455,6 @@ include: ["inc.yml"]
                     kind: ComposeReferenceKind::EnvFile,
                     path: config_dir.join("opt.env"),
                     required: false,
-                },
-                ComposeReference {
-                    kind: ComposeReferenceKind::Dockerfile,
-                    path: config_dir.join("buildctx/docker/Dockerfile"),
-                    required: true,
                 },
             ]
         );
