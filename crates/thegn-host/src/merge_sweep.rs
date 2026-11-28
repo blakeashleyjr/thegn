@@ -2027,10 +2027,18 @@ mod tests {
             before,
             "source, victim and symbolic target all survive"
         );
-        db.retry_merge_entry(wt.to_str().unwrap()).unwrap();
+        assert_eq!(
+            db.retry_held_merge_entry(wt.to_str().unwrap()).unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotRetryable {
+                status: "landed".into()
+            }
+        );
         let retried = db.list_merge_queue().unwrap().remove(0);
-        assert_eq!(retried.status, "queued");
-        assert!(retried.error_detail.is_none());
+        assert_eq!(retried.status, "landed");
+        assert_eq!(
+            retried.error_detail.as_deref(),
+            Some(merge_sweep::CleanupHold::BranchRetained.marker())
+        );
     }
 
     #[test]

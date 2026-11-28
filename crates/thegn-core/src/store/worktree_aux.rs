@@ -469,12 +469,6 @@ pub trait WorktreeAuxStore {
     /// invocation of the drain.
     fn set_merge_agent_attempts(&self, worktree: &str, attempts: u32) -> Result<()>;
 
-    /// Re-arm a blocked row for another drain: back to `queued`, attempts reset,
-    /// prior failure detail cleared. The "I fixed it, try again" gesture.
-    /// Returns whether a row was actually reset. Production retry uses
-    /// [`Self::retry_held_merge_entry`] to refuse non-held states.
-    fn retry_merge_entry(&self, worktree: &str) -> Result<bool>;
-
     /// Re-arm only a held merge row: deferred, gate_failed, gate_error,
     /// agent_blocked, or needs_human. Other row states and active claims are
     /// returned as typed refusals.
@@ -575,8 +569,8 @@ pub trait WorktreeAuxStore {
 
     /// Queue (or re-queue) a pull request. Re-queueing resets it to `watching`
     /// and clears the prior blocker/detail/attempts, so "I fixed it, watch again"
-    /// starts clean — the same gesture as `retry_merge_entry`. This legacy
-    /// number-only path has no executable identity and is held for verification.
+    /// starts clean — the same operator gesture as held-only merge retry. This
+    /// legacy number-only path has no executable identity and is held for verification.
     fn enqueue_pr(
         &self,
         repo_root: &str,

@@ -737,6 +737,13 @@ report each claimed row it keeps.
 - **WHEN** an operator retries an unclaimed row with ready status
 - **THEN** the operation is refused and the row remains unchanged
 
+#### Scenario: Retry refuses landed and unknown rows
+
+- **WHEN** an operator retries an unclaimed row with landed or an unrecognised
+  status
+- **THEN** the operation is refused and the row, including its commit
+  provenance, remains unchanged
+
 #### Scenario: Clear removes unclaimed rows and reports a claimed row
 
 - **WHEN** a repo clear encounters one claimed row among unclaimed rows

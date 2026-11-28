@@ -1333,18 +1333,6 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
-    fn retry_merge_entry(&self, worktree: &str) -> Result<bool> {
-        let n = self.conn().execute(
-            r#"UPDATE merge_queue SET
-                 status='queued', agent_attempts=0, updated_at=?2,
-                 result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
-                 landed_source_oid=NULL, landed_target_base_oid=NULL
-               WHERE worktree=?1 AND claim_owner IS NULL"#,
-            params![worktree, util::now()],
-        )?;
-        Ok(n > 0)
-    }
-
     fn retry_held_merge_entry(&self, worktree: &str) -> Result<MergeRetryOutcome> {
         let base = self.conn();
         let tx = if base.is_autocommit() {

@@ -6889,12 +6889,18 @@ mod tests {
         // And the new column is writable on that migrated row.
         db.set_merge_agent_attempts("/wt/a", 2).unwrap();
         assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 2);
-        // `retry` clears both the status and the budget.
-        assert!(db.retry_merge_entry("/wt/a").unwrap());
+        // Held-only `retry` clears both the status and the budget.
+        assert_eq!(
+            db.retry_held_merge_entry("/wt/a").unwrap(),
+            crate::store::MergeRetryOutcome::Rearmed
+        );
         let r = &db.list_merge_queue().unwrap()[0];
         assert_eq!(r.status, "queued");
         assert_eq!(r.agent_attempts, 0);
-        assert!(!db.retry_merge_entry("/wt/nope").unwrap());
+        assert_eq!(
+            db.retry_held_merge_entry("/wt/nope").unwrap(),
+            crate::store::MergeRetryOutcome::NotQueued
+        );
         // best-effort: idempotent additive migration: the ignore is the already-applied no-op
         let _ = std::fs::remove_dir_all(&dir);
     }

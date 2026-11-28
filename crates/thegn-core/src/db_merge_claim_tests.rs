@@ -237,7 +237,10 @@ fn release_and_legacy_writers_obey_claim_state() {
             .to_string()
             .contains(crate::store::MERGE_CLAIM_ACTIVE)
     );
-    assert!(!db.retry_merge_entry(WT).unwrap());
+    assert_eq!(
+        db.retry_held_merge_entry(WT).unwrap(),
+        crate::store::MergeRetryOutcome::Claimed
+    );
     assert!(
         db.remove_merge_entry(WT)
             .unwrap_err()
