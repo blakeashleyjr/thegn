@@ -1121,10 +1121,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("marks.db");
         let db = thegn_core::db::Db::open_at(&db_path).unwrap();
-        add_mark(&db, "/host/one", "a".repeat(40).as_str()).unwrap();
+        let first_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/one"));
+        let second_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/two"));
+        add_mark(&db, &first_key, &"a".repeat(40)).unwrap();
 
-        assert_eq!(db.undo_marks("/host/one").unwrap().len(), 1);
-        assert!(db.undo_marks("/host/two").unwrap().is_empty());
+        assert_eq!(db.undo_marks(&first_key).unwrap().len(), 1);
+        assert!(db.undo_marks(&second_key).unwrap().is_empty());
     }
 
     #[test]
