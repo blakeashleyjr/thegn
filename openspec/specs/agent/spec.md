@@ -13,6 +13,18 @@ future AI layer must be strictly additive.
 
 ## Requirements
 
+### Requirement: Managed coding-agent accounts have a non-empty exact name
+
+The account resolver SHALL reject an empty or whitespace-only account name
+before creating or selecting a credential home. Account picker results and
+active-account bindings SHALL not make such a name launchable.
+
+#### Scenario: An empty configured name is not selectable
+
+- **WHEN** a coding-agent account has an empty or whitespace-only name
+- **THEN** the account is omitted from selection and no managed credential home
+  is created or used
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree

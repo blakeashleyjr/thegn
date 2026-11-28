@@ -250,6 +250,8 @@ shell warns and launches without the bundle HOME.
 Adding a managed account picks the lowest available `acct<N>` name with no
 account row and no existing home directory. Thegn never reuses an existing
 home for a new account, so it cannot adopt a forgotten account's login.
+Configured coding-agent account names must not be empty or whitespace-only;
+those entries are not selectable and do not create or use a credential home.
 
 The automatic build caches (`~/.cargo/registry`, nix, `~/.m2`, gradle and
 similar) are mounted read-only, and the sccache, prek and pre-commit caches
