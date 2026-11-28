@@ -14788,7 +14788,12 @@ async fn event_loop<T: Terminal>(
                         theme_store.set_active(&new_cfg.theme.preset);
                         if !theme_users
                             .iter()
-                            .any(|theme| theme.meta.name == new_cfg.theme.preset)
+                            .any(|theme| {
+                                thegn_core::theme_identity::matches(
+                                    &theme.meta.name,
+                                    &new_cfg.theme.preset,
+                                )
+                            })
                             && let Err(error) = theme_store.scan()
                         {
                             tracing::debug!(
