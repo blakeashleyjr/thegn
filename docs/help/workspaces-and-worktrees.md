@@ -262,19 +262,25 @@ for every knob.
 
 ### Pruning merged worktrees
 
-`thegn wt prune --merged` removes lane worktrees whose branch is already merged
-into the target, together with those branches. It is a dry run by default: it
-lists what would be removed and why every other worktree is kept; add `--apply`
-to remove. `--target <branch>` overrides the target (default: the repo's merge
-target). `--json` emits one JSON object. A bare `wt prune` is refused.
+`thegn wt prune --merged` inventories lane worktrees against the target and
+classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
+`unknown`. It removes ancestor branches by default. Add `--cherry` to also allow
+patch-equivalent branches (all branch-only commits have equivalent patches in
+the target) and empty branches (the branch tip equals the target). Cherry
+classification is limited to 256 branch-only commits; branches without a merge
+base or above that limit are `unknown`. `--apply` performs removals; without it
+the command is a dry run. `--target <branch>` overrides the target (default:
+the repo's merge target). `--json` emits one JSON object with each worktree's
+class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
-has a detached HEAD, is not merged (or Git cannot say), has a branch tip equal to
-the target (nothing worked on it yet), has uncommitted or
-untracked files, has a process running inside it (Linux only). Live sessions and merge-queue
+has a detached HEAD, has patch-equivalent, unique, or unknown commits without
+`--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
+equal to the target without `--cherry`, has uncommitted or untracked files, or
+has a process running inside it (Linux only). Live sessions and merge-queue
 rows are not checked. Each worktree is re-checked just before its removal and
-skipped if it changed meanwhile. A removal that fails is reported and the rest continue; the exit
-status is non-zero if any failed.
+skipped if it changed meanwhile. A removal that fails is reported and the rest
+continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with
 reason `missing` and do not stop the command.
 

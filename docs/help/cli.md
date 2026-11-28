@@ -301,9 +301,12 @@ those facts or read the live branch; a detached HEAD also refuses.
 
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no
 configured prefix or numbering); it conflicts with `--from-issue` and
-`--program`. `thegn wt prune --merged [--target <branch>] [--apply] [--json]`
-removes lane worktrees and branches already merged into the target; without
-`--apply` it is a dry run. See [[workspaces-and-worktrees]].
+`--program`. `thegn wt prune --merged [--cherry] [--target <branch>] [--apply] [--json]`
+inventories lane branches as `ancestor`, `patch-equivalent`, `empty`, `unique`,
+or `unknown`. By default, `--apply` removes only ancestors. `--cherry` also
+allows patch-equivalent and empty branches. Classification is bounded to 256
+branch-only commits; a branch with no merge base or more commits is `unknown`.
+Without `--apply` it is a dry run. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the

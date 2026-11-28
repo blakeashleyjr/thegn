@@ -27,6 +27,10 @@ pub struct PruneArgs {
     /// (required in this release; other modes are reserved).
     #[arg(long)]
     pub merged: bool,
+    /// Also prune branches whose commits are all patch-equivalent to the
+    /// target, plus branches with no commits beyond it.
+    #[arg(long)]
+    pub cherry: bool,
     /// Branch the worktrees must be merged into (default: the repo's merge
     /// target, `[merge_queue] target_branch`, else its default branch).
     #[arg(long)]
@@ -40,6 +44,84 @@ pub struct PruneArgs {
     /// Emit one JSON object instead of the human summary.
     #[arg(long)]
     pub json: bool,
+}
+
+const MAX_CHERRY_COMMITS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeClass {
+    Ancestor,
+    PatchEquivalent,
+    Empty,
+    Unique,
+    Unknown,
+}
+
+impl MergeClass {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Ancestor => "ancestor",
+            Self::PatchEquivalent => "patch-equivalent",
+            Self::Empty => "empty",
+            Self::Unique => "unique",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify without allowing Git to walk an unbounded branch history. The
+/// bounded rev-list count is checked before `git cherry` is run.
+fn classify_branch(dir: &Path, branch: &str, target: &str) -> MergeClass {
+    if branch.is_empty() {
+        return MergeClass::Unknown;
+    }
+    let git = GitLoc::Local(dir.to_path_buf());
+    let branch_tip = match git.git_text(&["rev-parse", "--verify", "-q", branch]) {
+        Ok(tip) => tip,
+        Err(_) => return MergeClass::Unknown,
+    };
+    let target_tip = match git.git_text(&["rev-parse", "--verify", "-q", target]) {
+        Ok(tip) => tip,
+        Err(_) => return MergeClass::Unknown,
+    };
+    if branch_tip == target_tip {
+        return MergeClass::Empty;
+    }
+    if util::git_is_ancestor(dir, branch, target) == Some(true) {
+        return MergeClass::Ancestor;
+    }
+    match git.git_text(&["merge-base", target, branch]) {
+        Ok(base) if !base.is_empty() => {}
+        _ => return MergeClass::Unknown,
+    }
+    let count = match git.git_text(&[
+        "rev-list",
+        "--count",
+        &format!("--max-count={}", MAX_CHERRY_COMMITS + 1),
+        &format!("{target}..{branch}"),
+    ]) {
+        Ok(count) => count,
+        Err(_) => return MergeClass::Unknown,
+    };
+    let Ok(count) = count.parse::<usize>() else {
+        return MergeClass::Unknown;
+    };
+    if count == 0 {
+        return MergeClass::Empty;
+    }
+    if count > MAX_CHERRY_COMMITS {
+        return MergeClass::Unknown;
+    }
+    match git.git_text(&["cherry", target, branch]) {
+        Ok(output)
+            if output.lines().count() == count
+                && output.lines().all(|line| line.starts_with('-')) =>
+        {
+            MergeClass::PatchEquivalent
+        }
+        Ok(output) if output.lines().any(|line| line.starts_with('+')) => MergeClass::Unique,
+        _ => MergeClass::Unknown,
+    }
 }
 
 /// Commit a local branch points at (`None` when the branch ref is absent).
@@ -67,6 +149,20 @@ fn facts_for(
     target: &str,
     root: &Path,
     provider_sandbox: bool,
+    cherry_enabled: bool,
+) -> Result<PruneFacts> {
+    let class = classify_branch(Path::new(path), branch, target);
+    facts_for_classified(path, branch, target, root, provider_sandbox, cherry_enabled, class)
+}
+
+fn facts_for_classified(
+    path: &str,
+    branch: &str,
+    target: &str,
+    root: &Path,
+    provider_sandbox: bool,
+    cherry_enabled: bool,
+    merge_class: MergeClass,
 ) -> Result<PruneFacts> {
     let dir = Path::new(path);
     let branch_opt = (!branch.is_empty()).then(|| branch.to_string());
@@ -91,6 +187,9 @@ fn facts_for(
         is_target_branch: branch == target,
         branch: branch_opt,
         ancestor_of_target,
+        patch_equivalent: merge_class == MergeClass::PatchEquivalent,
+        empty: merge_class == MergeClass::Empty,
+        cherry_enabled,
         tip_equals_target,
         tree_clean,
         live_cwd_pids: crate::platform::proc::pids_with_cwd_under(dir),
@@ -115,6 +214,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     };
     let root_s = root.to_string_lossy().into_owned();
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut classes: HashMap<String, MergeClass> = HashMap::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut facts: Vec<PruneFacts> = Vec::new();
     for worktree in super::list::collect(cfg)? {
@@ -131,17 +231,21 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 crate::provider_git::bound_offline(cfg, &worktree.path),
                 Ok(crate::provider_git::OfflineBinding::Unbound)
             );
-            let facts = facts_for(
+            let class = classify_branch(Path::new(&worktree.path), &worktree.branch, &target);
+            let facts = facts_for_classified(
                 &worktree.path,
                 &worktree.branch,
                 &target,
                 &root,
                 provider_sandbox,
+                args.cherry,
+                class,
             )?;
-            Ok::<_, anyhow::Error>((tip, facts))
+            Ok::<_, anyhow::Error>((tip, facts, class))
         })();
         match gathered {
-            Ok((tip, worktree_facts)) => {
+            Ok((tip, worktree_facts, class)) => {
+                classes.insert(worktree.path.clone(), class);
                 branches.push((worktree.path, worktree.branch, tip));
                 facts.push(worktree_facts);
             }
@@ -172,6 +276,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             cfg,
             &target,
             &root,
+            args.cherry,
             &mut |path, del| super::wt::rm_with(cfg, path, del, true, !args.json),
         );
         removed = out.removed;
@@ -186,9 +291,11 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             .map(|(path, d)| match d {
                 PruneDecision::Remove { delete_branch } => serde_json::json!({
                     "path": path, "action": "remove", "delete_branch": delete_branch,
+                    "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
                 }),
                 PruneDecision::Keep(r) => serde_json::json!({
                     "path": path, "action": "keep", "reason": r.code(),
+                    "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
                 }),
             })
             .collect();
@@ -203,10 +310,9 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         });
         outln!("{out}");
     } else {
-        if !args.apply {
-            for (path, d) in &plan {
-                outln!("{}", wt_prune::render(path, d));
-            }
+        for (path, d) in &plan {
+            let class = classes.get(path).copied().unwrap_or(MergeClass::Unknown);
+            outln!("{} [{}]", wt_prune::render(path, d), class.code());
         }
         for (path, why) in &skipped {
             thegn_core::msg::warn(&format!("kept {path}: {why}"));
@@ -251,6 +357,7 @@ fn apply_plan(
     cfg: &Config,
     target: &str,
     root: &Path,
+    cherry_enabled: bool,
     remove: &mut dyn FnMut(&str, bool) -> Result<()>,
 ) -> Applied {
     let mut out = Applied::default();
@@ -267,7 +374,7 @@ fn apply_plan(
             crate::provider_git::bound_offline(cfg, path),
             Ok(crate::provider_git::OfflineBinding::Unbound)
         );
-        let fresh = match facts_for(path, branch, target, root, provider_sandbox) {
+        let fresh = match facts_for(path, branch, target, root, provider_sandbox, cherry_enabled) {
             Ok(fresh) => fresh,
             Err(error) => {
                 if !Path::new(path).is_dir() {
@@ -351,6 +458,93 @@ mod tests {
     }
 
     #[test]
+    fn cherry_picked_branch_is_patch_equivalent() {
+        let main = repo();
+        git(main.path(), &["switch", "-c", "tg/cherry"]);
+        std::fs::write(main.path().join("change"), "same patch\n").unwrap();
+        git(main.path(), &["add", "change"]);
+        git(main.path(), &["commit", "-q", "-m", "change"]);
+        git(main.path(), &["switch", "main"]);
+        git(main.path(), &["cherry-pick", "-q", "tg/cherry"]);
+
+        assert_eq!(
+            classify_branch(main.path(), "tg/cherry", "main"),
+            MergeClass::PatchEquivalent
+        );
+        let mut facts = facts_for(
+            main.path().to_str().unwrap(),
+            "tg/cherry",
+            "main",
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        facts.is_primary = false;
+        assert!(matches!(
+            wt_prune::decide(&facts),
+            PruneDecision::Remove { .. }
+        ));
+    }
+
+    #[test]
+    fn squash_merged_multi_commit_branch_is_reported_as_unique() {
+        let main = repo();
+        git(main.path(), &["switch", "-c", "tg/squashed"]);
+        std::fs::write(main.path().join("one"), "one\n").unwrap();
+        git(main.path(), &["add", "one"]);
+        git(main.path(), &["commit", "-q", "-m", "one"]);
+        std::fs::write(main.path().join("two"), "two\n").unwrap();
+        git(main.path(), &["add", "two"]);
+        git(main.path(), &["commit", "-q", "-m", "two"]);
+        git(main.path(), &["switch", "main"]);
+        git(main.path(), &["merge", "--squash", "-q", "tg/squashed"]);
+        git(main.path(), &["commit", "-q", "-m", "squash"]);
+
+        assert_eq!(
+            classify_branch(main.path(), "tg/squashed", "main"),
+            MergeClass::Unique
+        );
+    }
+
+    #[test]
+    fn branch_at_target_is_classified_empty() {
+        let main = repo();
+        git(main.path(), &["branch", "tg/empty", "main"]);
+        assert_eq!(
+            classify_branch(main.path(), "tg/empty", "main"),
+            MergeClass::Empty
+        );
+        let mut facts = facts_for(
+            main.path().to_str().unwrap(),
+            "tg/empty",
+            "main",
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        facts.is_primary = false;
+        facts.is_target_branch = false;
+        assert!(matches!(
+            wt_prune::decide(&facts),
+            PruneDecision::Remove { .. }
+        ));
+    }
+
+    #[test]
+    fn branch_without_merge_base_is_unknown() {
+        let main = repo();
+        git(main.path(), &["checkout", "--orphan", "tg/disconnected"]);
+        git(main.path(), &["commit", "--allow-empty", "-q", "-m", "root"]);
+        git(main.path(), &["checkout", "-q", "main"]);
+        assert_eq!(
+            classify_branch(main.path(), "tg/disconnected", "main"),
+            MergeClass::Unknown
+        );
+    }
+
+    #[test]
     fn merged_clean_worktree_is_removable_and_unmerged_is_not() {
         let main = repo();
         let wt = main.path().join("wt-merged");
@@ -376,6 +570,7 @@ mod tests {
             "main",
             main.path(),
             false,
+            false,
         )
         .unwrap();
         assert!(f.ancestor_of_target && f.tree_clean && !f.is_primary && !f.is_target_branch);
@@ -393,6 +588,7 @@ mod tests {
             "main",
             main.path(),
             false,
+            false,
         )
         .unwrap();
         assert!(!f.ancestor_of_target);
@@ -407,6 +603,7 @@ mod tests {
             "main",
             "main",
             main.path(),
+            false,
             false,
         )
         .unwrap();
@@ -434,6 +631,7 @@ mod tests {
             "main",
             Path::new("/nonexistent"),
             false,
+            false,
         );
         child.kill().unwrap();
         child.wait().unwrap();
@@ -458,6 +656,7 @@ mod tests {
             "main",
             Path::new("/nonexistent"),
             false,
+            false,
         )
         .unwrap_err();
         assert!(error.to_string().contains("git"), "{error}");
@@ -472,6 +671,7 @@ mod tests {
             "main",
             "no-such-target",
             main.path(),
+            false,
             false,
         )
         .unwrap_err();
@@ -517,7 +717,7 @@ mod tests {
     fn one(main: &Path, wt: &Path, name: &str) -> OneResult {
         let path = wt.to_str().unwrap().to_string();
         let branch = format!("tg/{name}");
-        let f = facts_for(&path, &branch, "main", main, false).unwrap();
+        let f = facts_for(&path, &branch, "main", main, false, false).unwrap();
         let tips = HashMap::from([(path.clone(), branch_tip(wt, &branch).unwrap())]);
         (wt_prune::plan(vec![f]), tips, branch)
     }
@@ -537,7 +737,15 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        let f = facts_for(wt.to_str().unwrap(), "tg/fresh", "main", main.path(), false).unwrap();
+        let f = facts_for(
+            wt.to_str().unwrap(),
+            "tg/fresh",
+            "main",
+            main.path(),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(f.tip_equals_target && f.ancestor_of_target);
         assert!(matches!(
             wt_prune::decide(&f),
@@ -555,6 +763,7 @@ mod tests {
             "main",
             main.path(),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -578,6 +787,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            false,
             &mut |p, d| {
                 seen.push((p.to_string(), d));
                 Ok(())
@@ -604,6 +814,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            false,
             &mut |_, _| {
                 called = true;
                 Ok(())
@@ -628,6 +839,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            false,
             &mut |_, _| {
                 called = true;
                 Ok(())
@@ -659,6 +871,7 @@ mod tests {
             &Config::default(),
             "main",
             Path::new("/nonexistent"),
+            false,
             &mut |_, _| {
                 called = true;
                 Ok(())
@@ -684,6 +897,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            false,
             &mut |path, _| {
                 std::fs::remove_dir_all(path)?;
                 anyhow::bail!("worktree disappeared")
@@ -720,6 +934,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            false,
             &mut |p, _| {
                 if p == first {
                     anyhow::bail!("boom")
@@ -736,6 +951,7 @@ mod tests {
     fn bare_prune_without_merged_is_refused() {
         let args = PruneArgs {
             merged: false,
+            cherry: false,
             target: None,
             apply: false,
             json: false,
