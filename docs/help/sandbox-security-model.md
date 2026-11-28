@@ -19,8 +19,8 @@ it is not true yet.
   available.
 - Interactive worktree panes are sandboxed. Headless agent runs, the queue, the
   merge gate, tests and language servers run on the host (see the table below).
-- Network allow and block lists are advisory except on Sprites and Vercel (dev
-  channel).
+- Network allow and block lists are advisory except on Sprites and Vercel,
+  which translate them to their policy APIs.
 
 ## Posture
 
