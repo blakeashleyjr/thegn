@@ -3041,7 +3041,7 @@ compiler_cache = "off"
 # (e.g. "~/.histfile" for a custom history path) — bwrap overmounts the existing
 # inode. Only a NON-existent path can't be carved (bwrap can't create the
 # mount-point under the read-only $HOME). A read-only FILE (e.g.
-# "~/.gitconfig:ro") is served read-only by the $HOME bind.
+# "~/.gitconfig:ro") is served read-only by the $HOME bind when explicitly added.
 # This is the GLOBAL ("all projects") scope for default bind dirs. For a
 # single project, add `sandbox_mounts` under `[project.<slug>]` (see above);
 # those extend this list. A repo-root `.thegn.toml` `[sandbox] mounts` can

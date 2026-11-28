@@ -27,12 +27,12 @@ multiplexer; `[[plugins]]` extensions run as native, unsandboxed processes
 built on zellij; that architecture was fully stripped and it is now a
 from-scratch native compositor.)
 
-Worktree panes run **sandboxed by default**: an **accident guard**, not a
-boundary against a hostile agent. It hides well-known credential files and
-sibling repositories, but the rest of home stays readable and the network is
-direct. The opt-in `sealed` profile is the hardened tier that hides `$HOME`
-and disables network access. What is protected, what is not, and which
-launches still run on the host is in the
+Worktree panes run **sandboxed by default** with the `sealed` profile: it hides
+the host `$HOME`, denies network access, and requires at least a shared-kernel
+boundary. If no backend can meet that floor, the launch is refused. The
+`standard` profile is an explicit compatibility/developer choice that keeps
+host-home visibility and network access. What is protected, what is not, and
+which launches still run on the host is in the
 [sandbox security model](docs/help/sandbox-security-model.md); see also the
 sandbox-and-credentials note under [First run](#3-first-run).
 
@@ -114,15 +114,13 @@ is kept.
 
 More: press `F1`, or see [getting started](docs/help/getting-started.md).
 
-> **Sandbox and credentials.** Worktree panes run in a sandbox by default. The
-> default `standard` profile keeps files outside the worktree read-only, apart
-> from carved-back state directories. It hides well-known credential files
-> (`~/.ssh` private keys, `~/.aws`, `~/.config/gh` and similar) and the
-> repositories beside the worktree, but the rest of `$HOME` stays readable. The opt-in `sealed`
-> profile hides `$HOME` and disables network access, but still shares the host's
-> read-write toolchain caches. `standard` is an accident
-> guard, not a boundary against a hostile agent: the rest of home is readable,
-> network is direct by default, and the kernel is shared. `sealed` is the hardened tier.
+> **Sandbox and credentials.** Worktree panes use `sealed` by default. It
+> hides the host `$HOME`, denies network access, passes only terminal labels
+> from the host environment, and refuses when no backend meets the shared-kernel
+> floor. Toolchain caches are shared and some remain read-write. `standard` is
+> an explicit compatibility/developer profile that keeps host-home visibility
+> and network access. Headless agents and other automation still have separate
+> admission paths; see the [sandbox security model](docs/help/sandbox-security-model.md).
 > `[[plugins]]` extensions are native, unsandboxed processes. See the
 > [sandboxing help page](docs/help/sandboxing.md) and the
 > [security model](docs/help/sandbox-security-model.md).
@@ -590,17 +588,18 @@ environment and exactly which features are enabled vs degraded.
 ## Sandboxing worktrees
 
 By default each worktree's interactive process (agent / shell / tools) runs
-inside a container or sandbox using the `standard` profile. Only
+inside a container or sandbox using the `sealed` profile. It requires at least
+a shared-kernel isolation floor and refuses if no backend can meet it. Only
 **interactive panes** are sandboxed: headless `thegn agent run`, the agent
 queue and Autopilot, the merge gate, tests, lifecycle scripts and language
 servers run on the host in this alpha — the ⚠ table in the
 [sandbox security model](docs/help/sandbox-security-model.md) lists each
 launch. Files outside the worktree are read-only apart from a few carved-back
-state directories, and `$HOME` remains readable, credentials included. The
-opt-in `sealed` profile hides `$HOME` and disables network access (see the
-[sandboxing help page](docs/help/sandboxing.md)). The worktree stays on the
-host and is **bind-mounted at its real path**, so host-side git reads (sidebar,
-panel, PR) keep working.
+state directories. The host `$HOME` is hidden and network is denied by default;
+the explicit `standard` compatibility profile keeps host-home visibility and
+network access (see the [sandboxing help page](docs/help/sandboxing.md)). The
+worktree stays on the host and is **bind-mounted at its real path**, so
+host-side git reads (sidebar, panel, PR) keep working.
 
 - **Backends** (`[sandbox] backend`): `auto` walks `backend_chain` —
   `podman-rootless` → `podman-rootful` → `docker` → `apple` (macOS `container`)
@@ -608,11 +607,11 @@ panel, PR) keep working.
   absent off their respective OSes. There is no host fallback; a launch with
   no usable backend refuses. `systemd` is also selectable
   explicitly; `wsl`, `smol` and `appcontainer` are reserved and never
-  selected. Hardening presets: `open`, `standard` (the default: read-only
-  root, credentials readable), and `sealed` (opt-in: no network, read-only
-  root, all caps dropped). Set `[sandbox] profile = "sealed"`,
-  `[env.<name>.sandbox] profile = "sealed"`, or
-  `THEGN_SANDBOX_PROFILE=sealed` to opt in.
+  selected. Hardening presets: `open`, `standard` (compatibility: read-only
+  root, host home and network available), and `sealed` (the default: private
+  home, no network, read-only root, all caps dropped). Set `[sandbox] profile = "standard"`,
+  `[env.<name>.sandbox] profile = "standard"`, or
+  `THEGN_SANDBOX_PROFILE=standard` for the compatibility profile.
 - **Named environments** (`[env.<name>]`) place a worktree locally, over
   `ssh`, on Kubernetes, or on a managed provider; `thegn env` inspects and
   selects them. Sprites and Vercel Sandbox environments (and `thegn job run` on

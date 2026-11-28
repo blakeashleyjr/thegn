@@ -13,8 +13,8 @@ it is not true yet.
 
 ## Read this first
 
-- `sealed` is the default. It hides `$HOME`, denies network access, and shares
-  toolchain caches read-only.
+- `sealed` is the default. It hides `$HOME` and denies network access. Toolchain
+  caches are shared; some are read-write.
 - `standard` is a compatibility profile: home and network access remain
   available.
 - Interactive worktree panes are sandboxed. Headless agent runs, the queue, the
