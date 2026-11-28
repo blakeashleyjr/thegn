@@ -64,6 +64,10 @@ and MUST fall back to a text representation when the terminal lacks kitty
 graphics support. All document parsing and rasterization runs off the event
 loop, and these viewers depend on no AI/agent layer.
 
+External document renderers SHALL receive a synthetic home and staging-local
+Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
+`PUPPETEER_EXECUTABLE_PATH` values MUST NOT be passed to renderer processes.
+
 #### Scenario: CSV renders as a table
 
 - **WHEN** the user previews a `.csv` file
