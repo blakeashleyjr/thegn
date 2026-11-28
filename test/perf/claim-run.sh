@@ -20,13 +20,16 @@ OUTDIR="$(cd "$OUTDIR" && pwd -P)"
 cd "$ROOT"
 
 CURRENT_STAGE=preflight
+SCRATCH=""
 claim_run_exit() {
   local status=$?
   trap - EXIT
   if [ "$status" -ne 0 ]; then
     python3 "$HERE/lib/claim_failure.py" "$OUTDIR" "$CURRENT_STAGE" "$status" "$BINARY" \
-      "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+      "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" || \
+      echo 'claim-run: could not write failure artifacts' >&2
   fi
+  [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
   exit "$status"
 }
 trap claim_run_exit EXIT
@@ -96,7 +99,6 @@ PY
 }
 
 SCRATCH="$(mktemp -d "/tmp/thegn-claim.XXXXXX")"
-trap 'rm -rf "$SCRATCH"' EXIT
 STATE="$SCRATCH/state"
 LAUNCH="$SCRATCH/launch.sh"
 PREPARE="$SCRATCH/prepare.sh"
@@ -155,6 +157,7 @@ echo "claim-run: flood switch and input latency"
 bounded 360 "$HERE/flood.sh" --bin "$BINARY" --json \
   >"$OUTDIR/flood.json" 2>"$OUTDIR/flood.log"
 
+CURRENT_STAGE=report-generation
 OS_NAME="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS_NAME/$ARCH" in
