@@ -34,6 +34,32 @@ const COMPOSE_FILES: [&str; 4] = [
     "docker-compose.yml",
 ];
 
+// Manifests that contribute to a synthesized language environment. Include
+// lockfiles when present so dependency changes invalidate the derived image.
+const SYNTHESIZED_INPUTS: [&str; 21] = [
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "deno.json",
+    "deno.jsonc",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "poetry.lock",
+    "uv.lock",
+    "Cargo.toml",
+    "Cargo.lock",
+    "go.mod",
+    "go.sum",
+    "Gemfile",
+    "Gemfile.lock",
+    "build.sbt",
+    "project/build.properties",
+    ".scala-version",
+];
+
 /// The kind of repo artefact a builder image can be derived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -219,9 +245,20 @@ fn source_digest(
             None => "missing".to_string(),
         },
         SourceKind::Synthesized => {
+            let mut hasher = Sha256::new();
             let mut langs: Vec<String> = env.languages.iter().map(|l| format!("{l:?}")).collect();
             langs.sort();
-            sha256_hex(langs.join(",").as_bytes())
+            hash_field(&mut hasher, langs.join(",").as_bytes());
+            for name in SYNTHESIZED_INPUTS {
+                if worktree.join(name).exists() {
+                    hash_field(&mut hasher, name.as_bytes());
+                    hash_field(
+                        &mut hasher,
+                        file_digest(&worktree.join(name)).as_bytes(),
+                    );
+                }
+            }
+            format!("{:x}", hasher.finalize())
         }
         SourceKind::ToolchainPins => {
             let mut hasher = Sha256::new();
@@ -452,6 +489,20 @@ mod tests {
             }
         );
         assert!(spec.also_found.is_empty());
+    }
+
+    #[test]
+    fn synthesized_key_changes_when_manifest_contents_change() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Cargo.toml", "[package]\nname = \"x\"\n");
+        let first = detect_root(dir.path()).unwrap();
+        write(
+            dir.path(),
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"2\"\n",
+        );
+        let changed = detect_root(dir.path()).unwrap();
+        assert_ne!(first.image_key, changed.image_key);
     }
 
     #[test]
