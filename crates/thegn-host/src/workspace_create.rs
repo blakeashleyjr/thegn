@@ -569,14 +569,45 @@ fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
     let git_dir = dest.join(".git");
     let config = git_dir.join("config");
     let head = git_dir.join("HEAD");
+    let objects = git_dir.join("objects");
     std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.file_type().is_dir())
         && std::fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.file_type().is_file())
         && std::fs::symlink_metadata(&head).is_ok_and(|metadata| metadata.file_type().is_file())
+        && std::fs::symlink_metadata(&objects).is_ok_and(|metadata| metadata.file_type().is_dir())
         && configured_origin(dest, "origin")
             .ok()
             .flatten()
             .is_some_and(|origin| origin == expected)
+}
+
+/// The picker can cheaply recognize a likely existing clone, but resolution
+/// runs on a blocking worker and must check that Git can read it before opening
+/// it as a workspace. `fsck` catches interrupted clones that left config and
+/// HEAD behind but did not finish writing the referenced objects.
+fn verified_existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
+    if !existing_origin_matches(dest, expected) {
+        return false;
+    }
+    let mut command = thegn_core::util::git_cmd(dest);
+    command.args(["rev-parse", "--is-inside-work-tree"]);
+    if !run_git_probe(
+        &mut command,
+        "verify existing workspace worktree",
+        PROBE_TIMEOUT,
+    )
+    .is_ok_and(|(status, output)| status.success() && output.trim() == "true")
+    {
+        return false;
+    }
+    let mut command = thegn_core::util::git_cmd(dest);
+    command.args(["fsck", "--connectivity-only", "--no-reflogs"]);
+    run_git_probe(
+        &mut command,
+        "verify existing workspace clone",
+        PROBE_TIMEOUT,
+    )
+    .is_ok_and(|(status, _)| status.success())
 }
 
 fn has_expected_origin_without_head(dest: &std::path::Path, expected: &str) -> bool {
@@ -797,6 +828,14 @@ fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str
     anyhow::ensure!(
         status.success() && output.trim() == "true",
         "staged clone is not a git work tree: {}",
+        staging.display()
+    );
+    let mut command = thegn_core::util::git_cmd(staging);
+    command.args(["fsck", "--connectivity-only", "--no-reflogs"]);
+    let (status, _) = run_git_probe(&mut command, "verify staged workspace clone", PROBE_TIMEOUT)?;
+    anyhow::ensure!(
+        status.success(),
+        "staged clone has missing or invalid reachable objects: {}",
         staging.display()
     );
     if let Some(expected) = expected_origin {
@@ -1713,7 +1752,7 @@ pub(crate) fn resolve_workspace_input(
             dest.display()
         );
         anyhow::ensure!(
-            existing_origin_matches(&dest, &parsed.canonical_origin),
+            verified_existing_origin_matches(&dest, &parsed.canonical_origin),
             "clone of {input} is incomplete or its canonical origin does not match at {}",
             dest.display()
         );
@@ -2931,17 +2970,18 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         cfg.workspaces_dir = root.to_string_lossy().into_owned();
         let url = "https://github.com/acme/repo.git";
         let dest = workspace_clone_dest(url, &cfg).unwrap();
-        std::fs::create_dir_all(dest.join(".git")).unwrap();
-        std::fs::write(
-            dest.join(".git/config"),
-            "[remote \"origin\"]\n\turl = https://github.com/acme/repo.git\n",
-        )
-        .unwrap();
-        std::fs::write(dest.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(fixture_git(&dest, &["init", "-q"]).status.success());
+        assert!(
+            fixture_git(&dest, &["remote", "add", "origin", url])
+                .status
+                .success()
+        );
         assert!(matches!(
             plan_new_workspace_input(url, &cfg),
             SubmitPlan::Local(ref path) if path == url
         ));
+        assert!(resolve_workspace_input(url, &cfg).is_ok());
 
         std::fs::write(
             dest.join(".git/config"),
@@ -2955,17 +2995,43 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
 
         std::fs::remove_dir_all(&dest).unwrap();
         let legacy = root.join("repo");
-        std::fs::create_dir_all(legacy.join(".git")).unwrap();
-        std::fs::write(
-            legacy.join(".git/config"),
-            "[remote \"origin\"]\n\turl = https://github.com/acme/repo.git\n",
-        )
-        .unwrap();
-        std::fs::write(legacy.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert!(fixture_git(&legacy, &["init", "-q"]).status.success());
+        assert!(
+            fixture_git(&legacy, &["remote", "add", "origin", url])
+                .status
+                .success()
+        );
         assert!(matches!(
             plan_new_workspace_input(url, &cfg),
             SubmitPlan::Local(ref path) if path == url
         ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn existing_url_destination_with_missing_object_database_is_not_reused() {
+        let mut cfg = thegn_core::config::Config::default();
+        let root = tmp("incomplete-url-dest");
+        std::fs::remove_dir_all(&root).unwrap_or(());
+        cfg.workspaces_dir = root.to_string_lossy().into_owned();
+        let url = "https://github.com/acme/repo.git";
+        let dest = workspace_clone_dest(url, &cfg).unwrap();
+        std::fs::create_dir_all(dest.join(".git")).unwrap();
+        std::fs::write(
+            dest.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/repo.git\n",
+        )
+        .unwrap();
+        std::fs::write(dest.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Invalid(_)
+        ));
+        assert!(resolve_workspace_input(url, &cfg).is_err());
+        assert!(dest.join(".git/config").is_file());
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2980,13 +3046,21 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         std::fs::remove_dir_all(&root).unwrap_or(());
         std::fs::remove_dir_all(&outside).unwrap_or(());
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(outside.join(".git")).unwrap();
-        std::fs::write(
-            outside.join(".git/config"),
-            "[remote \"origin\"]\n\turl = https://github.com/acme/repo.git\n",
-        )
-        .unwrap();
-        std::fs::write(outside.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(fixture_git(&outside, &["init", "-q"]).status.success());
+        assert!(
+            fixture_git(
+                &outside,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/acme/repo.git"
+                ]
+            )
+            .status
+            .success()
+        );
         cfg.workspaces_dir = root.to_string_lossy().into_owned();
 
         let url = "https://github.com/acme/repo.git";
