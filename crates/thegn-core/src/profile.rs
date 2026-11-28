@@ -350,14 +350,33 @@ pub fn base_for(paths: &ProfilePaths) -> PathBuf {
 /// reroot; passing the source profile's paths or ambient credentials through
 /// the terminal would expose them before that boundary is established.
 pub fn switch_env_vars_to_clear<I: IntoIterator<Item = String>>(names: I) -> Vec<String> {
-    let mut clear = scrubbed_credential_vars(names, false);
+    let names: Vec<String> = names.into_iter().collect();
+    let mut clear = scrubbed_credential_vars(names.iter().cloned(), false);
+    clear.extend(names.into_iter().filter(|name| {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("GIT_CONFIG_KEY_") || upper.starts_with("GIT_CONFIG_VALUE_")
+    }));
     clear.extend(
         [
+            "AWS_CONFIG_FILE",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AZURE_CONFIG_DIR",
+            "CARGO_HOME",
+            "CLOUDSDK_CONFIG",
+            "DOCKER_CONFIG",
             "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
             "GH_CONFIG_DIR",
             "GNUPGHOME",
+            "GIT_SSH",
             "GIT_SSH_COMMAND",
+            "KUBECONFIG",
             "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
         ]
         .into_iter()
         .map(str::to_string),
@@ -1287,11 +1306,27 @@ mod tests {
                 "PATH",
                 "GH_TOKEN",
                 "AWS_ACCESS_KEY_ID",
+                "AWS_CONFIG_FILE",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+                "AZURE_CONFIG_DIR",
+                "CARGO_HOME",
+                "CLOUDSDK_CONFIG",
+                "DOCKER_CONFIG",
                 "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_SYSTEM",
                 "GH_CONFIG_DIR",
                 "GNUPGHOME",
+                "GIT_SSH",
                 "GIT_SSH_COMMAND",
+                "KUBECONFIG",
                 "SSH_AUTH_SOCK",
+                "SSH_AGENT_PID",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
             ]
             .into_iter()
             .map(str::to_string),
@@ -1300,11 +1335,27 @@ mod tests {
         for name in [
             "GH_TOKEN",
             "AWS_ACCESS_KEY_ID",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AZURE_CONFIG_DIR",
+            "CARGO_HOME",
+            "CLOUDSDK_CONFIG",
+            "DOCKER_CONFIG",
             "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
             "GH_CONFIG_DIR",
             "GNUPGHOME",
+            "GIT_SSH",
             "GIT_SSH_COMMAND",
+            "KUBECONFIG",
             "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
         ] {
             assert!(clear.iter().any(|removed| removed == name), "{name}");
         }

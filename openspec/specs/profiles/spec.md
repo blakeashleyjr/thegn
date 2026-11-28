@@ -62,8 +62,9 @@ user.email` resolves to the profile's identity
 The profile switcher SHALL launch the selected profile from the shared,
 unrerooted thegn directory and pre-profile state home, regardless of the source
 profile.
-The terminal launch SHALL clear source-profile credential paths, SSH agent
-sockets, and ambient credential variables before starting the target process.
+The terminal launch SHALL clear recognized source-profile credential path
+selectors, SSH agent sockets, and credential-shaped ambient variables before
+starting the target process.
 The target process SHALL resolve its own profile configuration, named identity,
 workspace admission, and credentials; switching profiles SHALL NOT copy
 workspace files or source-profile identity bindings.
@@ -73,7 +74,8 @@ workspace files or source-profile identity bindings.
 - **WHEN** a user switches from one named profile to another
 - **THEN** the new process resolves its state and configuration from the shared
   base, applies the target profile's identity and workspace policy, and receives
-  no source-profile credential paths or ambient credential variables
+  no recognized source-profile credential path selectors or credential-shaped
+  ambient variables
 
 ### Requirement: A subprofile scopes one subsystem in-process
 

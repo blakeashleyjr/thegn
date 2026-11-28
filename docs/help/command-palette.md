@@ -63,9 +63,9 @@ All of these are ordinary actions — bind a chord to any of them with
   order is saved to `~/.config/thegn/profiles-order.json` (shared across
   profiles) so it sticks. The new process starts from the shared profile base
   and applies that profile's own config, identity, workspace admission, and
-  credentials. Source credential variables and credential paths are cleared
-  before the terminal starts; switching does not copy workspace files or
-  identity bindings.
+  credentials. Known source credential variables and credential path selectors
+  are cleared before the terminal starts; switching does not copy workspace
+  files or identity bindings.
 
 Rows are ordered by frecency: what you use often and recently floats up.
 Custom `[[actions]]` from your config appear here too — see
