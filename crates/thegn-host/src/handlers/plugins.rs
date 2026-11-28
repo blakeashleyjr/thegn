@@ -5593,19 +5593,19 @@ mod tests {
     }
 
     #[test]
-    fn merge_add_audit_records_only_its_worktree_target_for_allowed_and_denied_calls() {
+    fn merge_add_audit_records_only_its_worktree_target_when_denied() {
         let target = serde_json::json!({ "worktree": "wt-a" });
         let git = spec("p", Vec::new(), vec![Scope::Git]);
-        let (mut allowed, _) = build_entry(loaded_state(git));
-        authorize_host_call(&mut allowed, "merge.add", &target).unwrap();
-        let audit = allowed.runtime.audit_log().last().unwrap();
-        assert_eq!(audit.decision, AuditDecision::Granted);
+        let (mut denied, _) = build_entry(loaded_state(git));
+        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
+        let audit = denied.runtime.audit_log().last().unwrap();
+        assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
         let bare = seg_spec("p");
-        let (mut denied, _) = build_entry(loaded_state(bare));
-        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
-        let audit = denied.runtime.audit_log().last().unwrap();
+        let (mut under_scoped, _) = build_entry(loaded_state(bare));
+        assert!(authorize_host_call(&mut under_scoped, "merge.add", &target).is_err());
+        let audit = under_scoped.runtime.audit_log().last().unwrap();
         assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
@@ -5645,10 +5645,13 @@ mod tests {
             serde_json::json!({ "Worktree": "wt-a" }),
             serde_json::json!(null),
         ] {
-            authorize_host_call(&mut entry, "merge.add", &params).unwrap();
+            assert!(authorize_host_call(&mut entry, "merge.add", &params).is_err());
             let audit = entry.runtime.audit_log().last().unwrap();
-            assert_eq!(audit.decision, AuditDecision::Granted);
-            assert_eq!(audit.target, None);
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(
+                audit.target.as_deref(),
+                params.get("worktree").and_then(serde_json::Value::as_str)
+            );
         }
     }
 
@@ -5687,12 +5690,14 @@ mod tests {
         let (mut entry, _) = build_entry(loaded_state(git));
         entry.session = Some(7);
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, Some(7));
 
         entry.session = Some(8);
@@ -5709,12 +5714,14 @@ mod tests {
         let git = spec("p", Vec::new(), vec![Scope::Git]);
         let (mut entry, _) = build_entry(loaded_state(git));
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
 
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, None);
     }

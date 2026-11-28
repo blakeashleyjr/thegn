@@ -170,7 +170,9 @@ The machine-readable source for this classification is embedded in
 `x-thegn-host-verb-support` table names verb authority and permitted modes, and
 the API version each verb needs (a verb newer than the plugin's declared `api`
 is refused as unsupported). `x-thegn-host-call-capabilities` is the exact set
-of dispatchable catalog ids.
+of dispatchable catalog ids; `merge.add` is intentionally absent because the
+daemon cannot bind a plugin session to a canonical worktree and branch at the
+queue mutation.
 The `io` host verb is reserved and not implemented; an `io` request is refused
 with an `unsupported` error naming it as reserved.
 `StatusBarSegment`, `NotificationSource`, and `PaletteAction` accept one-shot

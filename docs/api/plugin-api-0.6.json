@@ -1416,7 +1416,7 @@
         },
         "scopes": {
           "default": [],
-          "description": "Host-capability scopes this plugin holds for `host.call` — the same lattice as control-API tokens (`read` / `write` / `git` / `merge_add` / `exec` / `admin`), so a plugin is authorised exactly like a paired client. Write, Git, and Exec are independent; Admin implies all of them.",
+          "description": "Host-capability scopes this plugin holds for `host.call` — the same lattice as control-API tokens (`read` / `write` / `git` / `merge_add` / `exec` / `admin`). Write, Git, and Exec are independent; Admin implies all of them. Plugin `merge.add` is currently refused because the daemon cannot bind the plugin session to its canonical worktree and branch.",
           "items": {
             "$ref": "#/definitions/Scope"
           },
@@ -2653,7 +2653,6 @@
     "git.stage",
     "git.commit",
     "merge.list",
-    "merge.add",
     "merge.clear",
     "pr.status",
     "calendar.events",

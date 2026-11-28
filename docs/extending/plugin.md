@@ -25,14 +25,16 @@ a POSIX shell script with `printf` is enough.
    notifications on stdin; reply to `id`-bearing requests with
    `{"id":n,"result":…}` or `{"id":n,"error":{"code":…,"message":…}}`; send
    `update` / `notify` / `state.set` / `host.call` as you need.
-4. **Host calls** are checked against your `scopes` exactly like a control
-   token — `sessions.list` needs `read`, `worktrees.open` needs `write`, and
-   exposed predeclared tools need `exec`. `merge_add` is the narrow,
-   worktree-bound remote-enqueue grant. `write`, `git`, `merge_add`, and `exec` are
-   independent; `admin` implies every scope. Contribution capabilities do not
-   grant a host-call scope. `tools.run` is callable today; `launch.preset`
-   remains CLI-first and is not advertised to plugins until it has a generic
-   control route.
+4. **Host calls** are checked against your `scopes` using the control scope
+   lattice — `sessions.list` needs `read`, `worktrees.open` needs `write`, and
+   exposed predeclared tools need `exec`. Plugin `merge.add` is currently
+   refused for every scope because the daemon cannot bind the plugin session
+   to a canonical worktree and branch at the queue mutation. `write`, `git`,
+   `merge_add`, and `exec` are independent in the control scope lattice;
+   `admin` implies every scope there, but does not override the plugin
+   `merge.add` refusal. Contribution capabilities do not grant a host-call
+   scope. `tools.run` is callable today; `launch.preset` remains CLI-first and
+   is not advertised to plugins until it has a generic control route.
 5. **Provider plugins**: declare an `IssueProvider` contribution (with
    `capabilities = ["surface:provider"]`), an optional `caps` object, and
    answer `provider.call` requests —
@@ -99,8 +101,9 @@ Each update replaces the complete field value set; an empty `rows` list clears
 it. The host sanitises text to one line and at most 48 display columns.
 
 The host verb matrix is also embedded as `x-thegn-host-verb-support`, and the
-exact currently dispatchable catalog ids are in
-`x-thegn-host-call-capabilities`. The runtime implements `register`, `update`,
+currently dispatchable catalog ids are in
+`x-thegn-host-call-capabilities` (`merge.add` is deliberately absent). The
+runtime implements `register`, `update`,
 `invalidate`, `notify`, `emit`, and `state.set` for both modes. `io` and
 `host.value` are reserved: they are in the wire vocabulary but this host does
 not implement them (it seeds no host values), so either request gets an

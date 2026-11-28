@@ -462,8 +462,9 @@ pub struct PluginSpec {
     pub timeout_secs: u64,
     /// Host-capability scopes this plugin holds for `host.call` — the same
     /// lattice as control-API tokens (`read` / `write` / `git` / `merge_add` /
-    /// `exec` / `admin`), so a plugin is authorised exactly like a paired client.
-    /// Write, Git, and Exec are independent; Admin implies all of them.
+    /// `exec` / `admin`). Write, Git, and Exec are independent; Admin implies
+    /// all of them. Plugin `merge.add` is currently refused because the daemon
+    /// cannot bind the plugin session to its canonical worktree and branch.
     #[serde(default)]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]
@@ -2735,15 +2736,17 @@ impl PartialEq for RpcMessage {
 /// Host capabilities reachable from plugins via `host.call`, by catalog id —
 /// **derived from the catalog**: every row listing [`Surface::Plugin`] except
 /// streaming rows (the event feed is bridged separately, as `on_event`
-/// notifications). The host runtime dispatches these generically through the
-/// same capability→route spine `thegn api call` uses (scope-checked first), so
-/// a newly routed catalog verb becomes plugin-callable with no per-verb code.
+/// notifications) and `merge.add`, which is refused until daemon authorization
+/// can bind the plugin session to a canonical worktree and branch. The host
+/// runtime dispatches the returned capabilities generically through the same
+/// capability→route spine `thegn api call` uses (scope-checked first).
 ///
 /// [`Surface::Plugin`]: crate::capability::Surface::Plugin
 pub fn plugin_host_call_caps() -> Vec<&'static str> {
     use crate::capability::{Surface, for_surface};
     for_surface(Surface::Plugin)
         .filter(|c| !c.verb.is_streaming())
+        .filter(|c| c.id.as_str() != "merge.add")
         .map(|c| c.id.as_str())
         .collect()
 }
@@ -3240,16 +3243,17 @@ timeout_secs = 5
     #[test]
     fn plugin_host_calls_cover_catalog() {
         use crate::capability::{Surface, coverage_problems, for_surface};
-        // The plugin surface is fully covered: `host.call` reaches every
-        // non-streaming plugin row (derived set), and the resident-plugin feed
-        // subscribe bridge delivers the streaming rows (the event feed) as
-        // `on_event` notifications. Together they are every plugin row.
+        // `host.call` reaches every advertised non-streaming plugin row; the
+        // resident-plugin feed bridge delivers streaming rows as `on_event`.
+        // `merge.add` is accounted for here but deliberately omitted from the
+        // advertised set until the daemon can authorize a bound plugin target.
         let mut implemented = plugin_host_call_caps();
         implemented.extend(
             for_surface(Surface::Plugin)
                 .filter(|c| c.verb.is_streaming())
                 .map(|c| c.id.as_str()),
         );
+        implemented.push("merge.add");
         let problems = coverage_problems(Surface::Plugin, &implemented);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
@@ -3265,6 +3269,10 @@ timeout_secs = 5
         assert!(set.contains(&"sessions.list"));
         assert!(set.contains(&"git.commit"));
         assert!(set.contains(&"tools.run"));
+        assert!(
+            !set.contains(&"merge.add"),
+            "merge.add is denied to plugins"
+        );
         for local_only in ["launch.preset", "containers.list", "containers.control"] {
             assert!(
                 !set.contains(&local_only),
