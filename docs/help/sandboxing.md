@@ -466,14 +466,12 @@ the Lead cannot influence.
 
 ## The merge gate
 
-By default the merge queue's gate runs on the host. `[merge_queue] gate_sandbox
-= "sealed"` (global or trusted-profile config only, never a repo overlay) runs
-`gate_setup_command`, `gate_command` and `regenerate_command` in the repo's
-sealed sandbox instead. Not yet verified live.
-
-By default, gate commands run on your machine with your permissions. A
-candidate branch's code therefore runs unsandboxed. To isolate it, set
-`[merge_queue] gate_sandbox = "sealed"`; this requires Podman or Docker.
+The merge queue runs `gate_setup_command`, `gate_command` and
+`regenerate_command` in the repo's sealed sandbox by default, using a local
+Podman or Docker runtime. The setting is global or trusted-profile config only,
+never a repo overlay. Not yet verified live. To explicitly run gate commands
+on the host, set
+`[merge_queue] gate_sandbox = "off"`.
 
 - **Writable:** the gate checkout and its target dir, nothing else. A
   configured `gate_target_dir` is ignored.
@@ -483,13 +481,15 @@ candidate branch's code therefore runs unsandboxed. To isolate it, set
   environment is an allowlist.
 - **Network:** none. A land that needs a download goes red with a log headed
   "sandboxed gate (network: none)" and never lands.
-- **Backend:** local bwrap only. A sandbox with the Nix daemon socket or any
-  socket or device mount is refused, so `nix develop` gates cannot run sealed.
+- **Backend:** local Podman or Docker. A sandbox with the Nix daemon socket or
+  any socket or device mount is refused, so `nix develop` gates cannot run
+  sealed.
 
-If the sandbox cannot start or is refused, the gate is an infrastructure hold
-that asks for approval; it is never run on the host and never blamed on the
-branch. The fold itself stays thegn's own git. An unattended drain never hands
-a red gate or conflict to the fixer agent.
+If no supported sandbox can start, install Podman or Docker, or set
+`[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an
+infrastructure hold that asks for approval; it is never run on the host and
+never blamed on the branch. The fold itself stays thegn's own git. An
+unattended drain never hands a red gate or conflict to the fixer agent.
 
 ## Remote panes
 
