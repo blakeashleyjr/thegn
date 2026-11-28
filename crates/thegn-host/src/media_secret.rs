@@ -31,7 +31,10 @@ pub(crate) fn resolve_opts(
                 return Ok(opts);
             }
             Ok(None) => return Err(SecretResolveFailure::Missing),
-            Err(outcome) if opts.backend == thegn_media::BackendKind::Auto => {
+            Err(SecretResolveFailure::Missing)
+                if opts.backend == thegn_media::BackendKind::Auto =>
+            {
+                let outcome = SecretResolveFailure::Missing;
                 tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
                 opts.mpd_socket.clear();
                 return Ok(opts);
@@ -156,6 +159,7 @@ mod tests {
             SecretResolveFailure::Missing,
             SecretResolveFailure::Unavailable,
             SecretResolveFailure::Denied,
+            SecretResolveFailure::OutcomeUnknown,
         ] {
             let rendered = format!("media:mpd: {failure}");
             assert!(!rendered.contains(sentinel));

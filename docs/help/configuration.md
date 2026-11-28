@@ -108,6 +108,10 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
+Keyring operations have a bounded wait. If a read times out after starting,
+the broker reports an unknown outcome rather than treating the credential as
+missing or unavailable; presence checks do not cache that result as absent.
+
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
 - `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — rebind
