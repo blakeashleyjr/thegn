@@ -125,6 +125,14 @@ fn notify_prq(
     });
 }
 
+fn ready_notification_message(number: u64, branch: &str, detail: &str) -> String {
+    if detail.contains("auto-merge enabled") {
+        format!("PR #{number} ({branch}) is ready; auto-merge is enabled")
+    } else {
+        format!("PR #{number} ({branch}) is ready to merge")
+    }
+}
+
 /// The durable half of a settled PR queue transition for a pass with no UI
 /// drain (the daemon, THE-2211): the inbox row through the canonical routed
 /// emitter, and the typed `merge_landed` fact for a merge. Mirrors
@@ -143,7 +151,7 @@ pub(crate) fn record_settled_step(
         "merged" => (K::PrQueueMerged, format!("PR #{number} ({branch}) merged")),
         "ready" => (
             K::PrQueueReady,
-            format!("PR #{number} ({branch}) is ready to merge"),
+            ready_notification_message(number, branch, detail),
         ),
         "needs_human" => (
             K::PrQueueNeedsHuman,
@@ -660,7 +668,7 @@ pub(crate) fn drain_msgs(
                         K::PrQueueReady,
                         &key,
                         &wt,
-                        format!("PR #{number} ({branch}) is ready to merge"),
+                        ready_notification_message(number, &branch, &detail),
                     ),
                     "needs_human" => {
                         ctx.toasts.info_ttl(
@@ -1036,6 +1044,33 @@ mod tests {
         use thegn_core::store::NotificationStore;
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open().unwrap();
+        record_settled_step(
+            &db,
+            "k-ready",
+            "/wt/a",
+            6,
+            "b",
+            "ready",
+            "auto-merge enabled — the forge will merge it",
+        );
+        assert!(db.has_notification("pr_queue_ready", "k-ready").unwrap());
+        assert_eq!(
+            ready_notification_message(6, "b", "auto-merge enabled — the forge will merge it"),
+            "PR #6 (b) is ready; auto-merge is enabled"
+        );
+        assert_eq!(
+            ready_notification_message(6, "b", ""),
+            "PR #6 (b) is ready to merge"
+        );
+        assert!(
+            !db.has_notification("pr_queue_merged", "k-ready").unwrap(),
+            "arming auto-merge is pending, not a merge notification"
+        );
+        record_settled_step(&db, "k-merged", "/wt/a", 9, "b", "merged", "merged");
+        assert!(
+            db.has_notification("pr_queue_merged", "k-merged").unwrap(),
+            "the confirmed merge is recorded for the inbox"
+        );
         record_settled_step(&db, "k-human", "/wt/a", 7, "b", "needs_human", "conflict");
         assert!(
             db.has_notification("pr_queue_needs_human", "k-human")
