@@ -248,7 +248,9 @@ mod db_open_memo;
 /// (THE-2712). Purely additive new tables.
 /// v119: canonicalize pipeline roster issue identities, resolving unprefixed
 /// aliases only when one provider is present and reporting ambiguous aliases.
-pub const SCHEMA_VERSION: i64 = 119;
+/// v120: drops legacy undo marks whose key is not a registered host-side
+/// worktree key; ambiguous sandbox paths cannot be safely migrated.
+pub const SCHEMA_VERSION: i64 = 120;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2686,6 +2688,16 @@ impl Db {
                     target: "thegn::db",
                     collision = %collision,
                     "pipeline roster issue alias is ambiguous; leaving the unprefixed identity unchanged"
+                );
+            }
+        }
+        if ver < 120 {
+            let dropped = crate::db_migrate::migrate_v120(&conn)?;
+            if dropped > 0 {
+                tracing::warn!(
+                    target: "thegn::db",
+                    dropped,
+                    "dropped ambiguous legacy undo marks keyed by sandbox paths"
                 );
             }
         }

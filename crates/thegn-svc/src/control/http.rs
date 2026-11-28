@@ -839,6 +839,47 @@ pub(super) async fn list_sessions(
     }
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSearchQuery {
+    pub query: String,
+    #[serde(default = "default_search_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub regex: bool,
+    pub worktree: Option<String>,
+}
+
+fn default_search_scope() -> String {
+    "workspace".to_string()
+}
+
+pub(super) async fn search_sessions(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<SessionSearchQuery>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::SearchSessions) {
+        return response;
+    }
+    let worktree = match query.scope.as_str() {
+        "workspace" if query.worktree.is_none() => None,
+        "worktree" if query.worktree.as_deref().is_some_and(|path| !path.is_empty()) => {
+            query.worktree.as_deref()
+        }
+        "workspace" => return ControlError::InvalidArgument("workspace scope does not take worktree".into()).into_response(),
+        "worktree" => return ControlError::InvalidArgument("worktree scope requires worktree".into()).into_response(),
+        _ => return ControlError::InvalidArgument("scope must be worktree or workspace".into()).into_response(),
+    };
+    if query.query.trim().is_empty() {
+        return ControlError::InvalidArgument("query must not be empty".into()).into_response();
+    }
+    match state.api.search_sessions(&query.query, worktree, query.regex).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 pub(super) async fn list_worktrees(
     State(state): State<ControlState>,
     headers: HeaderMap,

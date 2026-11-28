@@ -2452,6 +2452,8 @@ fn badge_detail(
                 model.usage_tokens.as_ref(),
                 &model.usage_cfg,
                 false,
+                ctx.screen.cols,
+                ctx.screen.rows,
             );
             ov.placement = near;
             Some(ov)

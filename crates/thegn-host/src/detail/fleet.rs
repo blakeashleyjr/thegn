@@ -24,6 +24,7 @@ use crate::fleet_read::FleetSnapshot;
 use crate::seg::Tok;
 use thegn_core::placement::fleet_cost::{self, BudgetLevel};
 use thegn_core::remote_health::{self, HealthLevel, HealthReading, HealthSource};
+use thegn_core::remote_table;
 use thegn_core::theme::Hue;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -328,6 +329,60 @@ fn health_cells(reading: &HealthReading, now_ms: i64) -> Vec<Cell> {
     ]
 }
 
+/// The theme token of a Remotes-table tone.
+fn tone_tok(tone: remote_table::Tone) -> Tok {
+    match tone {
+        remote_table::Tone::Normal => Tok::Slot(S::Text),
+        remote_table::Tone::Dim => dim(),
+        remote_table::Tone::Good => Tok::Hue(Hue::Green),
+        remote_table::Tone::Warn => Tok::Hue(Hue::Amber),
+        remote_table::Tone::Crit => Tok::Hue(Hue::Red),
+    }
+}
+
+/// The Remotes overview: the header strip (counts, burn, today, MTD) and the
+/// width-adaptive table of load, memory, disk, lifetime and spend, worst
+/// rows first. Built from the same snapshot and health source as the rows
+/// table above it; a row that is not running shows its last sample greyed.
+fn remotes_sections(snap: &FleetSnapshot, now_ms: i64, health: &dyn HealthSource) -> Vec<Section> {
+    let thresholds = remote_table::Thresholds::default();
+    let mut rows =
+        remote_table::rows_from_fleet(&snap.view, &snap.cost, health, &|r| r.worktree.clone());
+    remote_table::sort_rows(
+        &mut rows,
+        remote_table::SortKey::Severity,
+        &thresholds,
+        now_ms,
+    );
+    rows.truncate(MAX_ROWS);
+    let strip = remote_table::Summary::of(&rows, &snap.cost, &thresholds, now_ms).line();
+    let mut lines = remote_table::render(&rows, WANT_COLS, &thresholds, now_ms).into_iter();
+    let header = lines
+        .next()
+        .map(|l| {
+            l.into_iter()
+                .map(|c| c.text.trim_end().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = lines
+        .map(|l| {
+            l.into_iter()
+                .map(|c| text(c.text.trim_end(), tone_tok(c.tone)))
+                .collect()
+        })
+        .collect();
+    vec![
+        spacer(),
+        heading("remotes", Some(strip)),
+        Section::Table(TableSection {
+            header,
+            rows: body,
+            sel: None,
+        }),
+    ]
+}
+
 /// [`build_sections`] with the health source injected (tests use a local
 /// cache; the popup reads the process-wide one). The `mem` / `up` / `life`
 /// columns and the warnings block appear only when some listed row has a
@@ -439,6 +494,9 @@ fn build_sections_with(
             rows,
             sel: None,
         }));
+        if show_health {
+            secs.extend(remotes_sections(snap, now_ms, health));
+        }
         let warnings: Vec<(String, String, Tok)> = view
             .rows
             .iter()

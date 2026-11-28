@@ -8,6 +8,28 @@ explains empty or capped result sets.
 
 ## Requirements
 
+### Requirement: Search daemon session history through operator surfaces
+
+The capability `sessions.search` SHALL search retained terminal output in the
+daemon using the same matcher as the in-app terminal search. The CLI SHALL
+provide `thegn session search <query>` with `worktree|workspace` scope, regex
+mode, and JSON output. The local control API SHALL expose the same operation.
+Replies SHALL include session id, worktree, pane, matching line and capture
+time; result count and serialized output bytes SHALL be bounded, and replies
+SHALL indicate truncation. This capability SHALL be exposed only to the CLI
+and local control API. MCP exposure awaits an explicit security decision
+because terminal output can contain secrets.
+
+#### Scenario: Worktree search excludes other sessions
+
+- **WHEN** a search is scoped to one worktree
+- **THEN** sessions associated with other worktrees are not searched
+
+#### Scenario: Search output is bounded
+
+- **WHEN** matching output exceeds the result or byte limit
+- **THEN** the response is cut and reports `truncated: true`
+
 ### Requirement: Query controls and session history
 
 Terminal history search SHALL expose literal, regex and fuzzy matching plus

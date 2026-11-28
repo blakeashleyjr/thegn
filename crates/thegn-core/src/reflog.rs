@@ -196,16 +196,14 @@ fn parse_reflog_with_limits(
     Ok(entries)
 }
 
-/// Full-or-prefix sha equality, either direction — reflog targets may be
-/// abbreviated while marks hold full `%H` hashes, or vice versa. Empty
-/// strings never match.
+/// Full object ids match exactly. Empty strings never match.
 fn sha_matches(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+    !a.is_empty() && a == b
 }
 
 /// Targets of `reset: moving to <sha>` entries that *we* created (undo and
 /// redo resets), persisted by the caller. Order-insensitive set semantics;
-/// membership matches on full sha or prefix in either direction.
+/// membership matches only full object ids.
 #[derive(Debug, Clone, Default)]
 pub struct OurMarks {
     shas: Vec<String>,
@@ -219,7 +217,7 @@ impl OurMarks {
         }
     }
 
-    /// Whether `sha` matches any stored mark (full or prefix, either way).
+    /// Whether `sha` exactly matches a stored full object id.
     pub fn contains(&self, sha: &str) -> bool {
         self.shas.iter().any(|m| sha_matches(m, sha))
     }
@@ -538,12 +536,14 @@ mod tests {
     // ── OurMarks ────────────────────────────────────────────────────────
 
     #[test]
-    fn marks_match_full_and_prefix_both_ways() {
-        let m = marks(&["abcdef012345"]);
-        assert!(m.contains("abcdef012345"), "exact");
-        assert!(m.contains("abcdef0"), "needle is a prefix of the mark");
-        assert!(m.contains("abcdef0123456789"), "mark is a prefix");
-        assert!(!m.contains("abce"), "diverging sha");
+    fn marks_require_full_oid_equality() {
+        let full = "abcdef0123456789abcdef0123456789abcdef01";
+        let colliding = "abcdef0123456789abcdef0123456789abcdef02";
+        let m = marks(&[full]);
+        assert!(m.contains(full), "exact full oid");
+        assert!(!m.contains("abcdef012345"), "legacy short marks do not match");
+        assert!(!m.contains(colliding), "a shared prefix is not equality");
+        assert!(!marks(&["abcdef012345"]).contains(full));
         assert!(!m.contains(""), "empty needle never matches");
         assert!(!marks(&[""]).contains("abc"), "empty mark never matches");
         assert!(!OurMarks::default().contains("abc"), "empty set");

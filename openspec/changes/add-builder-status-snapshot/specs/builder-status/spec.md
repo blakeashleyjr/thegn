@@ -1,0 +1,55 @@
+# Builder status
+
+## ADDED Requirements
+
+### Requirement: A builder's state follows its heartbeat age
+
+Each ssh builder SHALL have a state derived from the age of its last successful
+poll, measured on the observing process's monotonic clock. A builder with no
+successful poll is `unknown`. A builder whose last successful poll is at most
+15 seconds old is `up`. A heartbeat older than 15 seconds is `stale`, and older
+than 60 seconds is `down`. The state machine MUST NOT read a clock or perform
+I/O, and MUST NOT compare the builder's own clock with the observer's.
+
+#### Scenario: A quiet builder goes stale, then down
+
+- **WHEN** a builder answered at time T and no poll has succeeded since
+- **THEN** it is `up` at T + 15 s, `stale` at T + 15 s + 1 ms, and `down` at
+  T + 60 s + 1 ms
+
+#### Scenario: A builder that was never polled is unknown
+
+- **WHEN** no poll has ever succeeded for a builder
+- **THEN** its state is `unknown` and its heartbeat age is null
+
+#### Scenario: A failed poll does not refresh the heartbeat
+
+- **WHEN** a poll fails
+- **THEN** no heartbeat is recorded and the age keeps growing
+
+### Requirement: The status snapshot is JSON schema version 1
+
+The builder status snapshot SHALL serialize as one JSON object with `schema`
+set to `1` and a `builders` array in the order the builders were given. Each
+row MUST carry `env`, `host`, `state`, `heartbeat_age_ms`, `headroom` and
+`jobs`. `headroom` and `jobs` MUST hold the last successful sample, even when
+the state is `stale` or `down`, and are null when no sample exists.
+
+#### Scenario: A never-polled builder
+
+- **WHEN** a snapshot is taken for a builder with no successful poll
+- **THEN** the row has `state` `"unknown"`, and `heartbeat_age_ms`, `headroom`
+  and `jobs` are null
+
+### Requirement: Each poll reports the job queue beside the headroom sample
+
+The headroom probe SHALL report `RUNNING` and `QUEUED` job counts read from the
+SSH job runner's state directory on the builder. A job holding a run slot
+counts as running; every other queued job counts as queued. A builder with no
+queue reports zero for both. A probe output missing either key MUST be
+rejected rather than read as an empty queue.
+
+#### Scenario: A missing queue key is an error
+
+- **WHEN** the probe output contains `RUNNING=` but no `QUEUED=`
+- **THEN** the job-count parser returns an error

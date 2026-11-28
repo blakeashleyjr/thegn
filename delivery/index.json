@@ -81,6 +81,30 @@
       "summary": "One pure, bounded argv-element tokenizer is in thegn-core as the WS00-P1-07 stub; structural constructs and consumers remain with WS02-P4-02, so the change stays open until the first consumer lands."
     },
     {
+      "change": "add-builder-status-panels",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2758",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show stored host headroom, heartbeat age and image state in the Hosts panel."
+    },
+    {
+      "change": "add-builder-status-snapshot",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2755",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Pure builder heartbeat state and schema-1 status snapshot, with queue-count probe integration still pending the SSH runner."
+    },
+    {
       "change": "add-ci-logs-and-autofix",
       "archive_path": "openspec/changes/archive/2026-10-22-add-ci-logs-and-autofix/",
       "lifecycle": "archived",
@@ -999,6 +1023,18 @@
       "summary": "Outbound-only IDE handoff boundary published (help + extending guide + contract tests); inbound integration deferred by the 2026-10-20 owner decision; archived in batch 81."
     },
     {
+      "change": "derive-builder-image",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2760",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Derive a stable builder image key from repository artefacts; SSH builder lifecycle integration remains open."
+    },
+    {
       "change": "detect-active-network-kind",
       "lifecycle": "archived",
       "archive_path": "openspec/changes/archive/2026-10-19-detect-active-network-kind/",
@@ -1445,6 +1481,18 @@
       "summary": "Overview tab shipped as the first monitor tab; per-tab view wiring continues in later batches."
     },
     {
+      "change": "mpris-truthful-capabilities",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-494",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "MPRIS uses reported state, advertises available capabilities, and preserves queue failure meaning."
+    },
+    {
       "change": "optimize-pane-damage",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -1712,6 +1760,10 @@
       "owners": [
         {
           "issue": "THE-2712",
+          "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-2726",
           "project": "Workspace Product & Observability"
         }
       ],
@@ -2131,6 +2183,18 @@
       "summary": "Use one Unicode-normalized theme identity across storage, catalog, CLI, builder, and palette resolution; surface collisions with their source files."
     },
     {
+      "change": "truthful-git-panel-hydration",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-375",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Git panel read failures remain distinguishable from empty state; remote Rust verification remains."
+    },
+    {
       "change": "truthful-usage-account-states",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2141,6 +2205,18 @@
         }
       ],
       "summary": "Structured usage reasons, readable identity labels, and truthful network-consent state; remote Mac verification remains."
+    },
+    {
+      "change": "undo-redo-worktree-provenance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-388",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Isolate undo and redo provenance by host worktree identity; per-reset event records remain a separate schema follow-up."
     },
     {
       "change": "update-available-notice",

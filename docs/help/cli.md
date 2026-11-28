@@ -26,7 +26,7 @@ programs grouping repos):
 | Forge         | `pr` · `issue` · `ci` · `kaneo`                                                                                                               |
 | Automation    | `autopilot status [--repo PATH] [--json]`                                                                                                     |
 | Environments  | `env` · `zone` · `host` · `placement` · `fleet` · `job run` · `job route` · `job match` · `debug` · `mcp` · `plugin`                          |
-| Session       | `session list\|open\|snapshot\|attach\|wait` · `notify` · `logs` · `share` · `forward`                                                        |
+| Session       | `session list\|open\|snapshot\|attach\|wait\|search` · `notify` · `logs` · `share` · `forward`                                              |
 | Control plane | `serve` · `session` · `events` · `attach` · `pair` · `api`                                                                                    |
 | Meta          | `config` · `keys` · `theme` · `doctor` · `usage [--json] [--tokens]` · `db` · `setup` · `completions`                                         |
 
@@ -53,7 +53,7 @@ below do not cover in detail:
 | `notify push` · `read` · `read-all` · `dismiss` · `dismiss-all`              | Manage tray notifications                                                                         |
 | `logs count`                                                                 | Count log lines, optionally filtered                                                              |
 | `secret audit` · `secret rm`                                                 | List configured secret refs with their last outcome (never values); remove a stored secret        |
-| `session leases` · `session split`                                           | Show relay leases; open a sibling pane in a session                                               |
+| `session leases` · `session split` · `session search <query>`                | Show relay leases, open a sibling pane, or search daemon terminal history                         |
 | `agent sessions`                                                             | List discovered coding-agent sessions                                                             |
 | `merge conflicts`                                                            | Classify queue conflicts and print a reconcile draft                                              |
 | `supervise validations`                                                      | Show the validation runs recorded for a lane                                                      |
@@ -577,7 +577,16 @@ out (20 s), is shown as unavailable instead of failing the command.
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.
 `thegn env status [--watch] [--json]` is the same health for the current
-worktree's sandbox. `thegn fleet cost [--json]` prints the hourly burn per provider, today's and
+worktree's sandbox.
+`thegn fleet remotes [--sort n|s|l|m|d|t|c|v] [--filter <text>] [--width <cols>]` prints one
+table of every remote sandbox: state, CPU and load per core, memory with pressure, the worst
+disk, uptime, OOM kills, lifetime left and the hourly, daily and monthly spend, under a strip of
+up, asleep and warning counts. Rows are coloured against the load, memory, disk and lifetime
+limits and sort worst first by default; columns drop from the right as the width shrinks. It
+reads the last stored health samples and never probes: a sandbox that is not running keeps its
+last sample, greyed, and one never sampled shows dashes. The fleet popup carries the same
+table.
+`thegn fleet cost [--json]` prints the hourly burn per provider, today's and
 the month's spend so far, and 24 h / 30 d projections. Costs are estimates:
 `[placement.price]` rates win over the bundled price table, a size with no
 known price shows `?` and is counted as unpriced, and accrued cost assumes the

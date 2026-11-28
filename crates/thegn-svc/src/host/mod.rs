@@ -297,6 +297,23 @@ if command -v podman >/dev/null 2>&1; then
 elif command -v docker >/dev/null 2>&1; then
   echo "CONTAINERS=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
 fi
+# Job queue (the builder runner's FIFO under ~/.thegn/jobs): one file
+# per queued or running job; a job whose run dir holds a `running` marker has a
+# slot. Both keys are always emitted, so a builder with no queue reports zeros.
+jobs="${HOME:-/}/.thegn/jobs"
+queued=0
+running=0
+for entry in "$jobs"/queue/*; do
+  [ -e "$entry" ] || continue
+  job=${entry##*/}
+  is_running=0
+  for marker in "$jobs"/runs/*/"$job"/running; do
+    [ -e "$marker" ] && is_running=1
+  done
+  if [ "$is_running" = 1 ]; then running=$((running + 1)); else queued=$((queued + 1)); fi
+done
+echo "RUNNING=$running"
+echo "QUEUED=$queued"
 true
 "#;
 
@@ -1571,6 +1588,28 @@ mod tests {
              stdout was:\n{}",
             out.stdout
         );
+    }
+
+    #[test]
+    fn headroom_script_reports_job_queue_counts() {
+        // The job-queue half of the builder poll: the script must read the
+        // state dir and emit both keys the core parser requires.
+        assert!(
+            HEADROOM_SCRIPT.contains(".thegn/jobs/queue"),
+            "headroom script must read the builder runner's queue"
+        );
+        let out = exec_argv(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                HEADROOM_SCRIPT.to_string(),
+            ],
+            Duration::from_secs(15),
+        )
+        .expect("headroom script runs");
+        assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
+        thegn_core::host_probe::parse_job_counts(&out.stdout)
+            .expect("RUNNING and QUEUED must be emitted");
     }
 
     #[test]

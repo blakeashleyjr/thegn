@@ -40,6 +40,8 @@ pub mod backoff;
 pub mod blame;
 pub mod brief_render;
 pub mod budget_alert;
+pub mod builder_image;
+pub mod builder_status;
 pub mod bundle;
 pub mod calendar;
 pub mod capabilities;
@@ -341,6 +343,7 @@ pub mod pull_progress;
 pub mod rebase_todo;
 pub mod recipe_header;
 pub mod remote_health;
+pub mod remote_table;
 #[cfg(test)]
 mod spawn_ratchet_tests;
 // The canonical secret-redaction seam: one sensitive-key predicate + JSON

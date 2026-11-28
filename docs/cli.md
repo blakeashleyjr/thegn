@@ -13,7 +13,7 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 | Workspace     | `wt list\|new\|rm\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `map` · `land` · `integrate` · `merge` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                                                                                | stable                                                                          |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot` — Opt-in issue-to-PR supervisor; `status` is read-only and never starts work                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | stable                                                                          |
 | Environments  | `env` · `zone` · `host` (dev) · `placement` (dev) · `fleet` (dev) · `job` (dev) · `sandbox` · `debug` · `mcp` · `plugin`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | stable; `host`, `placement` and `fleet` are dev; `sandbox` remote parts are dev |
-| Session       | `session list\|open\|fork\|close\|send\|snapshot\|attach\|wait\|record` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable                                                                          |
+| Session       | `session list\|open\|fork\|close\|send\|snapshot\|attach\|wait\|record\|search` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable                                                                          |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | stable                                                                          |
 | Meta          | `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`) · `setup` · `completions`                                                                                                                                                      | stable; `voice` is dev                                                          |
 
@@ -72,6 +72,11 @@ optional `--timeout <ms>`; a timeout exits 2. `session send` types text, or with
 `--key <KEY>` (repeatable, at most 64) presses named keys such as `up`, `esc`,
 `f5` or `ctrl+c`; `--paste` sends the text as a paste and cannot be combined
 with `--key`.
+
+`session search <query> [--scope worktree|workspace] [--regex] [--json]`
+searches the daemon's retained terminal history. Workspace is the default;
+worktree scope uses the current directory. Output is
+bounded and reports `truncated` in JSON when a limit cuts the results.
 
 `session fork <id>` asks the daemon to start a new PTY from a live session.
 Use `--scrollback` for a bounded handoff, `--tab` for a new tab, and
@@ -328,6 +333,14 @@ warning that names this verb.
 one sprite's status, `created_at` and URL auth without waking it. `--policy`
 also reads the memory policy, which may wake a cold sprite; errors never print
 the request URL.
+
+## Listing remote health (`fleet remotes`)
+
+`thegn fleet remotes [--sort n|s|l|m|d|t|c|v] [--filter <text>] [--width <cols>]`
+prints a table of every remote sandbox with state, load, memory, disk, lifetime
+and spend, plus a summary strip. It reads stored health samples without probing
+and keeps a sleeping sandbox's last sample greyed. Sorting defaults to worst
+severity first; columns drop from the right to fit the requested width.
 
 ## Warming the devShell cache (`sandbox warm-devshell`)
 

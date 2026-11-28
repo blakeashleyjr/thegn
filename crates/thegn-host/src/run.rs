@@ -12470,6 +12470,10 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                 }
+                GitOpResult::UndoHistoryUnavailable(message) => {
+                    rehydrate = false;
+                    model.status = message;
+                }
                 GitOpResult::Output(text) => {
                     if text.trim().is_empty() {
                         model.status = format!("{} ✓ (no output)", done.label);
@@ -15474,6 +15478,8 @@ async fn event_loop<T: Terminal>(
                         model.usage_tokens.as_ref(),
                         &model.usage_cfg,
                         show_hidden_usage,
+                        cols,
+                        rows,
                     );
                     if alerted {
                         dirty = true;
@@ -15594,6 +15600,8 @@ async fn event_loop<T: Terminal>(
                             model.usage_tokens.as_ref(),
                             &model.usage_cfg,
                             show_hidden_usage,
+                            cols,
+                            rows,
                         );
                     }
                 }
@@ -20248,6 +20256,8 @@ async fn event_loop<T: Terminal>(
                                 model.usage_tokens.as_ref(),
                                 &model.usage_cfg,
                                 show_hidden_usage,
+                                cols,
+                                rows,
                             );
                             dirty = true;
                             continue;
@@ -24889,6 +24899,8 @@ async fn event_loop<T: Terminal>(
                                                     model.usage_tokens.as_ref(),
                                                     &model.usage_cfg,
                                                     show_hidden_usage,
+                                                    cols,
+                                                    rows,
                                                 )
                                             });
                                         }
@@ -28026,6 +28038,8 @@ async fn event_loop<T: Terminal>(
                                         model.usage_tokens.as_ref(),
                                         &model.usage_cfg,
                                         show_hidden_usage,
+                                        cols,
+                                        rows,
                                     )
                                 });
                                 crate::actions::spawn_usage(

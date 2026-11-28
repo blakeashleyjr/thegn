@@ -19,7 +19,7 @@ use thegn_svc::control::http::{
     AgentSessionsQuery, AttachQuery, CalendarIngestBody, CalendarQuery, CommentBody, CommitBody,
     DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody, SplitBody,
-    StageBody, WaitBody, WorktreeQuery,
+    SessionSearchQuery, StageBody, WaitBody, WorktreeQuery,
 };
 
 fn wire_schema() -> serde_json::Value {
@@ -40,6 +40,8 @@ fn wire_schema() -> serde_json::Value {
         SkillsList,
         EditorOpenRequest,
         SessionInfo,
+        SessionSearchHit,
+        SessionSearchReply,
         OpenSpec,
         ForkSpec,
         AttachKind,
@@ -97,6 +99,7 @@ fn wire_schema() -> serde_json::Value {
         AgentSessionsQuery,
         EventsQuery,
         AttachQuery,
+        SessionSearchQuery,
         PluginsStatusReply,
         PluginStatusRow,
     );

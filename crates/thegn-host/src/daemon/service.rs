@@ -23,12 +23,45 @@ use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionInfo,
-    ToolRunRequest, WaitCondition, WaitOutcome, check_pty_size,
+    SessionSearchHit, SessionSearchReply, ToolRunRequest, WaitCondition, WaitOutcome, check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
 
 use super::session::{IdleTransition, LiveMeta, ProbeReply, SessionMeta, SessionMsg};
 use super::tombstone::Tombstone;
+
+const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
+const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
+const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+
+fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
+    worktree.map_or(true, |path| {
+        session_worktree.is_some_and(|session_path| {
+            std::path::Path::new(session_path).starts_with(path)
+        })
+    })
+}
+
+fn admit_session_search_hit(
+    hits: &mut Vec<SessionSearchHit>,
+    bytes: &mut usize,
+    hit: SessionSearchHit,
+) -> Result<bool, serde_json::Error> {
+    if hits.len() >= SESSION_SEARCH_MAX_RESULTS {
+        return Ok(false);
+    }
+    let hit_bytes = serde_json::to_vec(&hit)?.len();
+    if bytes
+        .saturating_add(hit_bytes)
+        .saturating_add(SESSION_SEARCH_JSON_RESERVE)
+        > SESSION_SEARCH_MAX_BYTES
+    {
+        return Ok(false);
+    }
+    *bytes += hit_bytes;
+    hits.push(hit);
+    Ok(true)
+}
 
 /// Normal actor teardown needs about 300 ms of PTY TERM grace, 2 s for
 /// recording finish, and 500 ms of output drain; the rest is scheduling slack.
@@ -1951,6 +1984,99 @@ impl DaemonService {
 }
 
 impl ControlApi for DaemonService {
+    fn search_sessions<'a>(
+        &'a self,
+        query: &'a str,
+        worktree: Option<&'a str>,
+        regex: bool,
+    ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
+        Box::pin(async move {
+            let sessions = self.sessions.lock().await;
+            let targets: Vec<(String, Option<String>, mpsc::Sender<SessionMsg>)> = sessions
+                .values()
+                .filter(|entry| session_search_scope_matches(worktree, entry.meta.worktree.as_deref()))
+                .map(|entry| (entry.meta.id.clone(), entry.meta.worktree.clone(), entry.msg_tx.clone()))
+                .collect();
+            drop(sessions);
+
+            let mut hits = Vec::new();
+            let mut histories = Vec::new();
+            for (session_id, worktree, tx) in targets {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx.send(SessionMsg::SearchHistory { reply: reply_tx }).await.is_err() {
+                    continue;
+                }
+                let history = match reply_rx.await {
+                    Ok(history) => history,
+                    Err(_) => continue,
+                };
+                histories.push((session_id, worktree, history));
+            }
+            let query = query.to_string();
+            let regex_mode = regex;
+            let max_results = self
+                .config
+                .search
+                .max_results
+                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = 0usize;
+                let mut metadata = Vec::with_capacity(histories.len());
+                let mut owned_sources = Vec::with_capacity(histories.len());
+                for (index, (session_id, worktree, history)) in histories.into_iter().enumerate() {
+                    let Ok(pane_id) = u32::try_from(index) else {
+                        break;
+                    };
+                    let label = worktree.as_deref().unwrap_or("workspace").to_string();
+                    metadata.push((session_id, worktree));
+                    owned_sources.push((pane_id, label, history));
+                }
+                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
+                    .iter()
+                    .map(|(id, label, history)| (*id, label.as_str(), history))
+                    .collect();
+                let mut engine = thegn_core::search::SearchEngine::new(
+                    thegn_core::search::SearchScope::Workspace,
+                    max_results,
+                );
+                if regex_mode {
+                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
+                }
+                engine.set_query(&query, &sources);
+                if let Some(error) = engine.error() {
+                    return Err(ControlError::InvalidArgument(error.to_string()));
+                }
+                let mut truncated = engine.truncated();
+                for matched in engine.matches() {
+                    let Some((session_id, worktree)) = metadata.get(matched.pane_id as usize) else {
+                        continue;
+                    };
+                    let captured_at_ms = matched
+                        .captured_at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+                    let hit = SessionSearchHit {
+                        session_id: session_id.clone(),
+                        worktree: worktree.clone(),
+                        pane: session_id.clone(),
+                        line: matched.line.clone(),
+                        captured_at_ms,
+                    };
+                    if !admit_session_search_hit(&mut hits, &mut bytes, hit)
+                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                Ok(SessionSearchReply { hits, truncated })
+            })
+            .await
+            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+        })
+    }
+
     fn env_status<'a>(
         &'a self,
         worktree: &'a str,
@@ -4301,6 +4427,83 @@ fn merge_queue_control_error(error: anyhow::Error) -> ControlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_search_scope_filters_worktree() {
+        assert!(session_search_scope_matches(None, Some("/one")));
+        assert!(session_search_scope_matches(Some("/one"), Some("/one")));
+        assert!(session_search_scope_matches(Some("/one"), Some("/one/subdir")));
+        assert!(!session_search_scope_matches(Some("/two"), Some("/one")));
+        assert!(!session_search_scope_matches(Some("/one"), Some("/one-other")));
+        assert!(!session_search_scope_matches(Some("/one"), None));
+    }
+
+    #[test]
+    fn session_search_output_is_bounded_and_reports_truncation() {
+        let mut hits = Vec::new();
+        let mut bytes = 0;
+        let mut truncated = false;
+        for index in 0..SESSION_SEARCH_MAX_RESULTS + 1 {
+            let hit = SessionSearchHit {
+                session_id: "s".into(),
+                worktree: None,
+                pane: "s".into(),
+                line: format!("line {index}"),
+                captured_at_ms: Some(1),
+            };
+            if !admit_session_search_hit(&mut hits, &mut bytes, hit).unwrap() {
+                truncated = true;
+                assert_eq!(hits.len(), SESSION_SEARCH_MAX_RESULTS);
+                break;
+            }
+        }
+        assert_eq!(hits.len(), SESSION_SEARCH_MAX_RESULTS);
+        assert!(bytes <= SESSION_SEARCH_MAX_BYTES);
+        assert!(truncated);
+        let reply = SessionSearchReply {
+            hits: hits.clone(),
+            truncated,
+        };
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["hits"][0]["session_id"], "s");
+        assert!(json["hits"][0].get("worktree").is_some());
+        assert!(json["hits"][0].get("pane").is_some());
+        assert!(json["hits"][0].get("line").is_some());
+        assert!(json["hits"][0].get("captured_at_ms").is_some());
+
+        assert!(!admit_session_search_hit(
+            &mut hits,
+            &mut bytes,
+            SessionSearchHit {
+                session_id: "s".into(),
+                worktree: None,
+                pane: "s".into(),
+                line: "overflow".into(),
+                captured_at_ms: None,
+            },
+        ).unwrap());
+    }
+
+    #[test]
+    fn session_search_byte_limit_cuts_a_large_line() {
+        let mut hits = Vec::new();
+        let mut bytes = 0;
+        let admitted = admit_session_search_hit(
+            &mut hits,
+            &mut bytes,
+            SessionSearchHit {
+                session_id: "s".into(),
+                worktree: None,
+                pane: "s".into(),
+                line: "x".repeat(SESSION_SEARCH_MAX_BYTES),
+                captured_at_ms: None,
+            },
+        ).unwrap();
+        assert!(!admitted);
+        assert!(hits.is_empty());
+        assert_eq!(bytes, 0);
+    }
 
     #[test]
     fn taken_or_refuse_errors_on_non_repo() {

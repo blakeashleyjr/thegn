@@ -42,6 +42,7 @@ pub mod env_sync_retry;
 pub mod events;
 pub mod fleet;
 pub mod fleet_inspect;
+pub mod fleet_remotes;
 pub mod forward;
 pub mod host;
 pub mod inbox;

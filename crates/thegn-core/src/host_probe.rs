@@ -110,6 +110,42 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
     })
 }
 
+/// Job-queue counts on a builder, read from its `~/.thegn/jobs` queue files
+/// (one per queued or running job).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    /// Jobs holding a run slot (their run directory has a `running` marker).
+    pub running: u32,
+    /// Jobs waiting in the FIFO for a free slot.
+    pub queued: u32,
+}
+
+/// Parse the `RUNNING=` and `QUEUED=` keys the headroom script appends. Both
+/// are required: a silently missing key would read as an empty queue on a
+/// busy builder, the same hazard as a missing `LOAD1_MILLI`.
+pub fn parse_job_counts(out: &str) -> Result<JobCounts, String> {
+    let mut running = None;
+    let mut queued = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("RUNNING=") {
+            running = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("jobs: bad RUNNING={v}"))?,
+            );
+        } else if let Some(v) = line.strip_prefix("QUEUED=") {
+            queued = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("jobs: bad QUEUED={v}"))?,
+            );
+        }
+    }
+    Ok(JobCounts {
+        running: running.ok_or("jobs: missing RUNNING")?,
+        queued: queued.ok_or("jobs: missing QUEUED")?,
+    })
+}
+
 /// The effective PACKING ceiling for an independent host:
 /// `min(declared, probed) × overcommit × safety`, per axis, integer math.
 /// `None` when neither a declared capacity nor a probe exists — such a host
@@ -261,6 +297,27 @@ mod tests {
         assert!(!live_mem_gate_ok(&probed, 85, 13_601));
         assert!(live_mem_gate_ok(&probed, 100, 16_000));
         assert!(!live_mem_gate_ok(&probed, 100, 16_001));
+    }
+
+    #[test]
+    fn job_counts_parse_beside_headroom_keys() {
+        let out = format!("{FULL}RUNNING=1\nQUEUED=2\n");
+        assert_eq!(
+            parse_job_counts(&out).unwrap(),
+            JobCounts {
+                running: 1,
+                queued: 2
+            }
+        );
+        // Unknown keys around them are ignored by both parsers.
+        assert!(parse_headroom(&out).is_ok());
+    }
+
+    #[test]
+    fn job_counts_require_both_keys() {
+        for junk in ["", "RUNNING=1\n", "QUEUED=1\n", "RUNNING=x\nQUEUED=1\n"] {
+            assert!(parse_job_counts(junk).is_err(), "{junk:?}");
+        }
     }
 
     #[test]
