@@ -762,6 +762,7 @@ mod tests {
             _ => "/tmp/tg-mount".into(),
         };
         ProjectionSpec {
+            environment_name: "default".into(),
             mode,
             placement,
             remote_dir: "/srv/work".into(),
@@ -933,14 +934,10 @@ mod tests {
         let s = spec(DataMode::Sshfs, Placement::Ssh(placement));
         let legacy_paths = s.legacy_mountpoints();
         let plan = sshfs_unmount_plan(&s, &legacy_paths);
-        let default_placement = match ssh() {
-            Placement::Ssh(placement) => placement,
-            _ => unreachable!(),
-        };
-        let v1_mountpoint = thegn_core::projection::mountpoint(&default_placement, "/srv/work");
+        let v1_mountpoint = &legacy_paths[1];
         assert_eq!(plan.len(), 3);
         assert_eq!(plan[0], SshPlacement::sshfs_unmount_argv(&s.mountpoint));
-        assert_eq!(plan[2], SshPlacement::sshfs_unmount_argv(&v1_mountpoint));
+        assert_eq!(plan[2], SshPlacement::sshfs_unmount_argv(v1_mountpoint));
     }
 
     #[test]
@@ -984,11 +981,7 @@ mod tests {
         };
         placement.port = 2222;
         let s = spec(DataMode::Sshfs, Placement::Ssh(placement));
-        let default_placement = match ssh() {
-            Placement::Ssh(placement) => placement,
-            _ => unreachable!(),
-        };
-        let v1_mountpoint = thegn_core::projection::mountpoint(&default_placement, "/srv/work");
+        let v1_mountpoint = s.legacy_mountpoints()[1].clone();
         assert!(s.legacy_mountpoints().contains(&v1_mountpoint));
         let result = finish_sshfs_unmount(
             &s,

@@ -7,6 +7,7 @@ use thegn_core::projection::ProjectionSpec;
 
 fn projection_spec() -> ProjectionSpec {
     ProjectionSpec {
+        environment_name: "default".into(),
         mode: DataMode::Sshfs,
         placement: Placement::Local,
         remote_dir: "/remote/worktree".to_string(),

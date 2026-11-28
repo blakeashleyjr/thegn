@@ -1430,6 +1430,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-isolate-maintenance-regression-fixtures/"
     },
     {
+      "change": "isolate-ssh-projections-by-environment",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-508",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Separate SSH projection directories and ownership records by selected environment; worktree-scoped generation ownership remains open."
+    },
+    {
       "change": "lead-in-app-setup",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
