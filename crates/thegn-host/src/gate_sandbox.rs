@@ -39,7 +39,7 @@ pub(crate) const REQUIRE_SEALED_ENV: &str = "THEGN_GATE_REQUIRE_SEALED";
 
 /// How a gate command is executed.
 pub(crate) enum GateExec {
-    /// On the host (the `off` default).
+    /// On the host (the explicit `off` opt-out).
     Host,
     /// Inside this sealed sandbox.
     Sealed(Box<SandboxSpec>),
@@ -150,7 +150,12 @@ fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
         );
     }
     let profile = spec.backend.profile();
-    if profile.family == thegn_core::sandbox::BackendFamily::Oci
+    if matches!(
+        spec.backend,
+        thegn_core::sandbox::Backend::Podman
+            | thegn_core::sandbox::Backend::PodmanRootful
+            | thegn_core::sandbox::Backend::Docker
+    )
         && spec.placement.is_local()
         && spec.network == Network::None
     {
@@ -746,14 +751,20 @@ mod tests {
             ..SandboxSpec::default()
         };
         assert_eq!(gate_backend_refusal(&docker), None);
+        let apple = SandboxSpec {
+            backend: Backend::Apple,
+            network: Network::None,
+            ..SandboxSpec::default()
+        };
+        let why = gate_backend_refusal(&apple).expect("Apple container backend refused");
+        assert!(why.contains("Podman or Docker"), "{why}");
+        assert!(why.contains("network 'none'"), "{why}");
         let bwrap = SandboxSpec {
             backend: Backend::Bwrap,
             network: Network::None,
             ..SandboxSpec::default()
         };
-        let why = gate_backend_refusal(&bwrap).expect("bwrap refused");
-        assert!(why.contains("Podman or Docker"), "{why}");
-        assert!(why.contains("network 'none'"), "{why}");
+        assert!(gate_backend_refusal(&bwrap).is_some());
         let remote = SandboxSpec {
             backend: Backend::Bwrap,
             network: Network::None,
@@ -956,7 +967,7 @@ mod tests {
         let loaded = Cell::new(false);
         let resolved = resolve_for_gate_with(
             Path::new("/nonexistent"),
-            MergeQueueConfig::default().gate_sandbox,
+            GateSandbox::Off,
             false,
             || {
                 loaded.set(true);
