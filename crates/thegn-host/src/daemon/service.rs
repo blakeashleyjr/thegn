@@ -37,7 +37,7 @@ const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
 fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
     worktree.map_or(true, |path| {
         session_worktree.is_some_and(|session_path| {
-            std::path::Path::new(path).starts_with(session_path)
+            std::path::Path::new(session_path).starts_with(path)
         })
     })
 }
@@ -4432,8 +4432,9 @@ mod tests {
     fn session_search_scope_filters_worktree() {
         assert!(session_search_scope_matches(None, Some("/one")));
         assert!(session_search_scope_matches(Some("/one"), Some("/one")));
-        assert!(session_search_scope_matches(Some("/one/subdir"), Some("/one")));
+        assert!(session_search_scope_matches(Some("/one"), Some("/one/subdir")));
         assert!(!session_search_scope_matches(Some("/two"), Some("/one")));
+        assert!(!session_search_scope_matches(Some("/one"), Some("/one-other")));
         assert!(!session_search_scope_matches(Some("/one"), None));
     }
 
