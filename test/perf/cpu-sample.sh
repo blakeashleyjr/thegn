@@ -603,6 +603,9 @@ proc_threads() { # $1 = pid -> live thread count
   printf '%d' "$n"
 }
 
+# shellcheck source=test/perf/lib/thread-stability.sh disable=SC1091
+source "$HERE/lib/thread-stability.sh"
+
 # Read-syscall COUNT, not bytes. The runaway instance had made 4.5 TB of `rchar`
 # against 0.6 MB/s of real disk — i.e. it was re-reading the page cache, which
 # shows up in the syscall count and not in any I/O-bytes metric.
@@ -850,6 +853,15 @@ if [ "$SAMPLER" = proc ]; then
     fi
   fi
   if [ -n "$DPID" ]; then
+    # Tokio's multi-thread runtime creates workers lazily as the first pane
+    # traffic arrives. The UI has its own quiescence settle, but daemon startup
+    # is independent; comparing its first-traffic workers to an earlier count
+    # falsely labels pool warm-up as thread growth. Start its growth window only
+    # after five equal one-second samples. If it keeps changing for 20 seconds,
+    # proceed anyway so a genuine ongoing leak remains visible to the gate.
+    if ! perf_wait_thread_count_stable "$DPID" 5 20 1; then
+      echo 'note: daemon thread count did not stabilize within 20s; measuring growth from the latest count' >&2
+    fi
     read -r DC0 DZ0 DFD0 _ _ _ _ DTH0 _ <<<"$(res_sample "$DPID")"
     DRSS0="$(proc_rss_kb "$DPID")"
   fi

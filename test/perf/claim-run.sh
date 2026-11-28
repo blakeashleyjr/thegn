@@ -15,13 +15,26 @@ case "$BINARY" in
 /*) ;;
 *) BINARY="$PWD/$BINARY" ;;
 esac
+mkdir -p "$OUTDIR"
+OUTDIR="$(cd "$OUTDIR" && pwd -P)"
+cd "$ROOT"
+
+CURRENT_STAGE=preflight
+claim_run_exit() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" -ne 0 ]; then
+    python3 "$HERE/lib/claim_failure.py" "$OUTDIR" "$CURRENT_STAGE" "$status" "$BINARY" \
+      "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  fi
+  exit "$status"
+}
+trap claim_run_exit EXIT
+
 [ -f "$BINARY" ] && [ -x "$BINARY" ] || {
   echo "claim-run: binary is not an executable file: $BINARY" >&2
   exit 2
 }
-mkdir -p "$OUTDIR"
-OUTDIR="$(cd "$OUTDIR" && pwd -P)"
-cd "$ROOT"
 
 for tool in python3 git hyperfine script; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -112,11 +125,13 @@ else
 fi
 CHECKOUT_COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 
+CURRENT_STAGE=launch-cold
 echo "claim-run: cold launch (30 measured runs)"
 bounded 1800 hyperfine --runs 30 --warmup 3 \
   --prepare "$PREPARE" --export-json "$OUTDIR/launch-cold.json" "$PTY_LAUNCH" \
   >"$OUTDIR/launch-cold.log" 2>&1
 
+CURRENT_STAGE=launch-warm
 echo "claim-run: warm launch (30 measured runs)"
 # The initial warm-up uses the same PTY command and persistent isolated state.
 bounded 30 bash -c "$PTY_LAUNCH" >"$OUTDIR/launch-warm-prime.log" 2>&1
@@ -125,14 +140,17 @@ bounded 1800 hyperfine --runs 30 --warmup 3 \
   >"$OUTDIR/launch-warm.log" 2>&1
 
 for n in 1 8 32; do
+  CURRENT_STAGE="idle-$n"
   echo "claim-run: idle CPU and RSS ($n worktrees)"
   bounded 180 "$HERE/cpu-sample.sh" --scenario idle --bin "$BINARY" \
     --worktrees "$n" --json >"$OUTDIR/idle-$n.json" 2>"$OUTDIR/idle-$n.log"
+  CURRENT_STAGE="soak-daemon-$n"
   echo "claim-run: host and daemon RSS ($n worktrees)"
   bounded 180 "$HERE/cpu-sample.sh" --scenario soak-daemon --bin "$BINARY" \
     --worktrees "$n" --json >"$OUTDIR/soak-daemon-$n.json" 2>"$OUTDIR/soak-daemon-$n.log"
 done
 
+CURRENT_STAGE=flood
 echo "claim-run: flood switch and input latency"
 bounded 360 "$HERE/flood.sh" --bin "$BINARY" --json \
   >"$OUTDIR/flood.json" 2>"$OUTDIR/flood.log"
@@ -264,3 +282,4 @@ lines.extend([
 PY
 
 echo "claim-run: results written to $OUTDIR/summary.md"
+CURRENT_STAGE=complete
