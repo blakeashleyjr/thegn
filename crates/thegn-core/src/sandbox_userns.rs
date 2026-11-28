@@ -152,7 +152,8 @@ pub(crate) fn clear_status_cache() {
 
 /// Return the selected bwrap path only when the same live proof succeeds.
 pub fn usable_path() -> Option<PathBuf> {
-    let _ = status();
+    // Runs (or reuses) the live probe so the memo below is populated.
+    status();
     cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -163,7 +164,8 @@ pub fn usable_path() -> Option<PathBuf> {
 
 /// Resolve the executable path used by the next uncached probe.
 pub fn resolved_path() -> Option<PathBuf> {
-    let _ = status();
+    // Runs (or reuses) the live probe so the memo below is populated.
+    status();
     cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
