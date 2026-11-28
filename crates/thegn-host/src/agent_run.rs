@@ -3246,32 +3246,11 @@ mod tests {
     fn autonomous_agent_bwrap_sandbox_cannot_write_a_git_hook() {
         let _state = crate::testenv::IsolatedState::new();
         let fixture = git_control_fixture();
-        let Some(path) = std::env::var_os("PATH") else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let Some(bwrap) = std::env::split_paths(&path)
-            .map(|dir| dir.join("bwrap"))
-            .find(|candidate| candidate.is_file())
-        else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let mut probe = std::process::Command::new(&bwrap);
-        probe
-            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-            .current_dir(&fixture.worktree);
-        if !run_git_control_command(&mut probe).status.success() {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap with user namespaces",
-                false
-            ));
+        if !thegn_core::testenv::require_or_skip(
+            "bwrap with user namespaces",
+            thegn_core::sandbox_userns::status()
+                == thegn_core::sandbox_userns::UsernsStatus::Available,
+        ) {
             return;
         }
 
@@ -3344,32 +3323,11 @@ mod tests {
     fn autonomous_agent_bwrap_sandbox_commits_in_its_worktree_and_cannot_write_outside() {
         let _state = crate::testenv::IsolatedState::new();
         let fixture = git_control_fixture();
-        let Some(path) = std::env::var_os("PATH") else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let Some(bwrap) = std::env::split_paths(&path)
-            .map(|dir| dir.join("bwrap"))
-            .find(|candidate| candidate.is_file())
-        else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let mut probe = std::process::Command::new(&bwrap);
-        probe
-            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-            .current_dir(&fixture.worktree);
-        if !run_git_control_command(&mut probe).status.success() {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap with user namespaces",
-                false
-            ));
+        if !thegn_core::testenv::require_or_skip(
+            "bwrap with user namespaces",
+            thegn_core::sandbox_userns::status()
+                == thegn_core::sandbox_userns::UsernsStatus::Available,
+        ) {
             return;
         }
 

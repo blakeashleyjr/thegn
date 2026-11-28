@@ -168,7 +168,25 @@ pub fn support_report(
                     )
                     .isolation,
                 ),
-                remedy: remedy_for(backend, state),
+                remedy: if backend == Backend::Bwrap
+                    && placement.is_local()
+                    && matches!(
+                        crate::sandbox_userns::status(),
+                        crate::sandbox_userns::UsernsStatus::AppArmorRestricted { .. }
+                    )
+                {
+                    let path = crate::sandbox_userns::resolved_path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "bwrap".into());
+                    Some(format!(concat!(
+                        "AppArmor blocks user namespaces for {path}; install the profile with ",
+                        "`sudo install -m644 /usr/share/apparmor/extra-profiles/",
+                        "bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload ",
+                        "apparmor`, use rootless podman, or lower `isolation_floor`"
+                    )))
+                } else {
+                    remedy_for(backend, state)
+                },
                 caveat: caveat_for(backend, state),
             })
         })

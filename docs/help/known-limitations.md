@@ -102,6 +102,10 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   before the next pane starts and see the file it points to. The default plan
   has no such overlap. podman and docker re-check bind identities after
   creation and refuse a changed source. See [[sandbox-security-model]].
+- **Ubuntu 24.04 AppArmor can restrict bwrap user namespaces.** `bwrap` may be
+  installed but unusable, so thegn's bounded availability probe declines it and
+  `thegn doctor` shows the profile remedy, rootless Podman, or a lower
+  `isolation_floor`. See [[sandbox-backends]].
 
 ## Experimental subsystems
 

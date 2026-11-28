@@ -339,20 +339,7 @@ fn installer_toolchain_dirs(
 }
 
 fn usable_bwrap() -> Option<PathBuf> {
-    let path = PathBuf::from(util::which_path("bwrap")?);
-    let mut cmd = Command::new(&path);
-    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "true"]);
-    run_bounded(
-        &mut cmd,
-        Limits {
-            timeout: Duration::from_secs(10),
-            term_grace: Duration::from_secs(1),
-            read_grace: Duration::from_secs(1),
-        },
-        false,
-    )
-    .is_ok()
-    .then_some(path)
+    thegn_core::sandbox_userns::usable_path()
 }
 
 #[derive(Debug)]

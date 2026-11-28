@@ -391,6 +391,7 @@ pub mod sandbox_runtime_escape;
 pub mod sandbox_support;
 pub mod sandbox_tmp_hint;
 pub mod sandbox_truth;
+pub mod sandbox_userns;
 pub mod sandbox_volume_owner;
 pub mod sandbox_worker_ready;
 pub mod scan_sched;
