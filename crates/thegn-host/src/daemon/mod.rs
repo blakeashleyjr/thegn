@@ -3030,6 +3030,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_registry_check_purges_expired_rows_before_liveness_decisions() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..2 {
+            let id = format!("expired-{n}");
+            db.put_daemon(&DaemonRow {
+                heartbeat_at: 0,
+                ..row(&id, "/state/a", 11)
+            })
+            .unwrap();
+            db.put_lease(&id, &id, None, "relay", Some(i64::MAX), 0)
+                .unwrap();
+        }
+
+        let block = startup_registry_block_after_sweep(
+            &db,
+            "v1-state-a",
+            Some("/state/a"),
+            |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(block, None);
+        assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());
+        assert_eq!(db.leases("expired-0").unwrap().len(), 0);
+        assert_eq!(db.leases("expired-1").unwrap().len(), 0);
+    }
+
+    #[test]
     fn startup_registry_block_keeps_the_live_legacy_refusal() {
         let registry = ScopedRegistry {
             rows: vec![row("old-live", "/state/a", 22)],
