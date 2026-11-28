@@ -186,11 +186,12 @@ changes between claim and launch, launch is refused and the row is marked
 `failed` for retry. Changes to the `[sandbox]` policy in that window do not
 refuse launch; the daemon applies the policy it resolves at launch.
 
-Daemon exit handling, retry parking/publication, and reaping apply the same
-transition table as `dispatch set-status`. A stale run is checked against its
-session and run generation, and an illegal edge leaves the row untouched; a
-retry publication increments the generation only when its reservation is still
-current.
+Daemon exit handling, retry parking/publication, and reaping apply checked
+transitions. Retry parking and settling require the current `running` or
+`spawning` state; publication requires a current `spawning` reservation. A stale
+run is checked against its session and run generation, and an illegal edge
+leaves the row untouched. Successful retry publication increments the
+generation.
 `thegn dispatch lease acquire` prints the lease generation,
 including as `generation` in `--json`. Each new acquisition gets a higher
 generation; a live same-owner reacquire returns the current generation.

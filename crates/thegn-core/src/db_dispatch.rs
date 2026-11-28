@@ -1294,7 +1294,10 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
-        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id,
                 from: expected,
@@ -1323,7 +1326,10 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
-        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id: run.id,
                 from: expected,
@@ -1355,7 +1361,7 @@ impl Db {
         session_id: &str,
         artifact_path: &str,
     ) -> Result<bool> {
-        if !set_status_transition_allowed(expected, AgentDispatchStatus::Running) {
+        if expected != AgentDispatchStatus::Spawning {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id,
                 from: expected,
@@ -1414,7 +1420,10 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
-        if !set_status_transition_allowed(expected, AgentDispatchStatus::WaitingHuman) {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id: run.id,
                 from: expected,
@@ -5595,6 +5604,58 @@ mod tests {
         let row = db.get_dispatch(id).unwrap().unwrap();
         assert_eq!(row.status, AgentDispatchStatus::Done);
         assert_eq!(row.session_id, None);
+        assert!(db.dispatch_notes(id, None, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_writers_require_their_operation_reservation_state() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-242-RETRY-STATE", "/wt/retry-state");
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.stamp_dispatch_run(id, "current-session", "artifact.md")
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+
+        let results = [
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::Running,
+                "replacement-session",
+                "replacement.md",
+            ),
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::WaitingHuman,
+                "replacement-session",
+                "replacement.md",
+            ),
+            db.compare_and_set_dispatch_retry_park_run(
+                &run,
+                AgentDispatchStatus::WaitingHuman,
+                "late park",
+            ),
+            db.compare_and_set_dispatch_retry_settle_run(
+                &run,
+                AgentDispatchStatus::WaitingHuman,
+                "late settle",
+            ),
+        ];
+
+        for result in results {
+            assert!(matches!(
+                result
+                    .expect_err("retry operations require a current operation reservation")
+                    .downcast_ref::<DispatchTransitionConflict>(),
+                Some(DispatchTransitionConflict::Illegal { id: conflict_id, .. })
+                    if *conflict_id == id
+            ));
+        }
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+        assert_eq!(db.dispatch_run_ref(id).unwrap().unwrap(), run);
         assert!(db.dispatch_notes(id, None, 0).unwrap().is_empty());
     }
 

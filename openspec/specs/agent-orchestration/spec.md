@@ -487,9 +487,9 @@ is still current.
 | Operation | Legal status edge | Generation change | Required evidence |
 | --- | --- | --- | --- |
 | Run-fenced status CAS | Any edge allowed by the table above | No | Observed row, session and run generation |
-| Retry park | Active source → `waiting_human` | No | Expected status; exact run when run-fenced |
-| Retry publish | Active source → `running` | Yes, on successful CAS | Current retry reservation and new session/artifact |
-| Retry settle | Active source → `waiting_human` | No | Expected status and exact run |
+| Retry park | `running` or `spawning` → `waiting_human` | No | Expected status; exact run when run-fenced |
+| Retry publish | `spawning` → `running` | Yes, on successful CAS | Current spawning reservation and new session/artifact |
+| Retry settle | `running` or `spawning` → `waiting_human` | No | Expected status and exact run |
 
 #### Scenario: Running cannot move directly to merged
 
