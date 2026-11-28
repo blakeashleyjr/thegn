@@ -656,18 +656,13 @@ const STARTUP_FETCH_SLOT: u64 = 6;
 
 /// Ticker slot (500ms each) of the one-shot startup measurement kick — 2s in,
 /// clear of launch→first-frame, so a fresh session shows sizes and a LOC count
-/// within a couple of seconds. Both scans previously waited out a full pump
-/// interval before their first round, which is most of why a new workspace
-/// looked like it never got a size until the next launch.
+/// within a couple of seconds.
 const STARTUP_MEASURE_SLOT: u64 = 4;
 
-/// Floor (seconds) under the derived disk-pump cadence. `[disk]
-/// scan_interval_secs` drives the pump at a quarter of its value; this keeps a
-/// tiny configured TTL from turning the scanner into a spin loop.
-pub(crate) const DISK_PUMP_FLOOR_SECS: u64 = 15;
+/// Disk's quiet backoff, used to shape bounded rounds as well as the ticker.
+pub(crate) const DISK_PUMP_FLOOR_SECS: u64 = 600;
 
-/// Floor (seconds) under the derived LOC-pump cadence. Higher than the disk
-/// floor because a tokei walk costs more than a `du`.
+/// LOC round-shape cadence. The ticker does not schedule periodic LOC pumps.
 pub(crate) const LOC_PUMP_FLOOR_SECS: u64 = 60;
 
 /// Ticker slot of the one-shot first usage poll — 4s in. Same reasoning as

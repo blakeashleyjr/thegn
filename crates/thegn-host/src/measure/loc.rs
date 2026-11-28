@@ -22,9 +22,8 @@ use super::LOG;
 
 static INFLIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Background per-worktree LOC count. Same priority rules as the size scan: the
-/// active worktree and any never-counted one first, so a freshly created
-/// worktree gets a count immediately rather than after a full sweep.
+/// Background per-worktree LOC count. Initial kicks examine every path once;
+/// later counts are driven by the active filesystem watcher or a new path.
 ///
 /// `watch` marks a content-driven round (the diff filesystem watcher saw the
 /// active worktree change): that one path may bypass the long TTL, bounded by
@@ -96,9 +95,21 @@ pub(crate) fn spawn_scan_with_generation(
         let mut targets = super::targets(&db, &stamps, active.as_deref());
         // A background row examined and found unchanged was not re-counted,
         // so its DB stamp is old; the process memo says when it was last
-        // looked at. The ACTIVE row always keeps its DB stamp, so a
-        // switched-to worktree with an old count is recounted at once.
-        apply_examined(&mut targets, &examined());
+        // looked at. On a lifecycle kick the active row is reconsidered, while
+        // the Git-state sentinel still avoids tokei when its count is current.
+        let memo = examined();
+        apply_examined(&mut targets, &memo);
+        if trigger == RoundTrigger::Kick {
+            // A process's first kick examines cached background paths too.
+            // The lazy Git-state check below skips unchanged counts without
+            // running tokei; unseen paths cannot remain hidden behind the kick.
+            for target in targets.iter_mut() {
+                if target.active || !memo.contains_key(&target.path) {
+                    target.measured_at = None;
+                }
+            }
+        }
+        drop(memo);
         if watch {
             expire_watched(&mut targets, now, cfg.watch_invalidate_secs);
         }
@@ -133,7 +144,7 @@ pub(crate) fn spawn_scan_with_generation(
             let path = std::path::Path::new(path_s);
             let is_active = active.as_deref() == Some(path_s.as_str());
             let db_stamp = stamps.get(path_s.as_str()).copied();
-            if !needs_walk(is_active, db_stamp, || {
+            if !needs_walk(db_stamp, watch && is_active, || {
                 thegn_core::disk::git_state_unchanged_since(path, db_stamp.unwrap_or(0))
             }) {
                 remember_examined(path_s, now);
@@ -241,11 +252,14 @@ fn apply_examined(targets: &mut [scan_sched::ScanTarget], memo: &HashMap<String,
     }
 }
 
-/// Whether a planned row costs a tokei walk. The active row and never-counted
-/// rows always do; any other row only when its git state moved since its last
-/// count (`unchanged` is evaluated lazily, so they cost no `stat` here).
-fn needs_walk(is_active: bool, db_stamp: Option<i64>, unchanged: impl FnOnce() -> bool) -> bool {
-    is_active || db_stamp.is_none() || !unchanged()
+/// Whether a planned row costs a tokei walk. First sight and a watcher change
+/// count; otherwise Git state is checked lazily and unchanged rows stay idle.
+fn needs_walk(
+    db_stamp: Option<i64>,
+    changed: bool,
+    unchanged: impl FnOnce() -> bool,
+) -> bool {
+    changed || db_stamp.is_none() || !unchanged()
 }
 
 /// The watch pre-gate: skip a watch submission when the same active path was
@@ -431,6 +445,17 @@ mod tests {
     }
 
     #[test]
+    fn loc_walks_only_on_first_sight_or_a_change_signal() {
+        let now = NOW;
+        let cached_at = now - 1;
+        let unchanged = || true;
+        assert!(!needs_walk(Some(cached_at), false, unchanged));
+        assert!(needs_walk(Some(cached_at), true, || true));
+        assert!(needs_walk(None, false, || true));
+        assert!(needs_walk(Some(cached_at), false, || false));
+    }
+
+    #[test]
     fn the_watch_memo_skips_within_the_window() {
         let memo = ("/wt/a".to_string(), NOW - 30);
         assert!(watch_recently_counted(Some(&memo), "/wt/a", NOW, 60));
@@ -481,18 +506,18 @@ mod tests {
     #[test]
     fn only_changed_background_rows_cost_a_walk() {
         let probed = std::cell::Cell::new(false);
-        assert!(needs_walk(true, Some(NOW), || unreachable!(
-            "active never probes"
+        assert!(needs_walk(Some(NOW), true, || unreachable!(
+            "a change signal bypasses the probe"
         )));
-        assert!(needs_walk(false, None, || unreachable!(
-            "cold never probes"
+        assert!(needs_walk(None, false, || unreachable!(
+            "a never-counted row is cold"
         )));
-        assert!(!needs_walk(false, Some(NOW), || {
+        assert!(!needs_walk(Some(NOW), false, || {
             probed.set(true);
             true
         }));
         assert!(probed.get());
-        assert!(needs_walk(false, Some(NOW), || false));
+        assert!(needs_walk(Some(NOW), false, || false));
     }
 
     #[test]

@@ -500,11 +500,8 @@ fn spawn_worker_inner(
                 }
                 wake = true;
             }
-            // Measurement pumps, plus a one-shot startup kick so the first
-            // sizes/counts land seconds after launch rather than after a full
-            // pump interval. Both scans coalesce internally (a target inside its
-            // TTL is planned away), so the startup slot coinciding with a pump
-            // costs nothing.
+            // Disk has a ten-minute quiet backoff plus a one-shot startup kick.
+            // LOC is event-driven after its one-shot startup kick.
             if (disk_after == 0 && ticks == STARTUP_MEASURE_SLOT)
                 || due(ticks, disk_every, disk_after)
             {
@@ -513,8 +510,8 @@ fn spawn_worker_inner(
                 }
                 wake = true;
             }
-            if let Some(n) = loc_every
-                && ((loc_after == 0 && ticks == STARTUP_MEASURE_SLOT) || due(ticks, n, loc_after))
+            if (loc_after == 0 && ticks == STARTUP_MEASURE_SLOT)
+                || loc_every.is_some_and(|n| due(ticks, n, loc_after))
             {
                 if send_tick(&tx, active_generation, RefreshKind::Loc { watch: false }).is_err() {
                     break;

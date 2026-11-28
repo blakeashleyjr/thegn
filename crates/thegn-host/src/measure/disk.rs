@@ -14,6 +14,12 @@ use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 use super::LOG;
 
 static INFLIGHT: AtomicBool = AtomicBool::new(false);
+static CHANGE_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// Record a filesystem change in the watched worktree for the next disk round.
+pub(crate) fn signal_change() {
+    CHANGE_SIGNAL.store(true, std::sync::atomic::Ordering::Release);
+}
 
 type GenerationMemo = std::collections::HashMap<std::path::PathBuf, (u128, u64, Option<u64>)>;
 static GENERATION_MEMO: OnceLock<Mutex<GenerationMemo>> = OnceLock::new();
@@ -96,20 +102,16 @@ fn remember_generation_noop(
 /// imprecision: that probe can miss an edit that moves no sentinel, so trusting
 /// it forever would let a reported size drift permanently.
 ///
-/// A day, not an hour. The sentinels already catch the case that actually moves
-/// these numbers — every `cargo` invocation touches
-/// `target/<profile>/.cargo-lock` — so the ceiling exists only for the residual
-/// deep-edit case, where being a day stale costs a slightly wrong badge. An
-/// hourly ceiling would instead re-walk every worktree every hour whatever
-/// happened: on the machine this was diagnosed on that is 490 GiB, 368 GiB of it
-/// build output, which is the cost this whole gate exists to remove.
-const FORCE_WALK_AFTER_SECS: i64 = 86_400;
+/// Ten minutes. The sentinels catch common changes such as `cargo` touching
+/// `target/<profile>/.cargo-lock`; this backoff covers sentinel misses without
+/// imposing a short fixed scan interval on every worktree.
+const FORCE_WALK_AFTER_SECS: i64 = 600;
 
-fn lazy_skip(cached_at: i64, last_walk: i64, now: i64, quiet: bool) -> bool {
-    if cached_at <= 0 {
-        return false;
-    }
-    quiet && now.saturating_sub(last_walk) < FORCE_WALK_AFTER_SECS
+fn should_walk(cached_at: i64, last_walk: i64, now: i64, quiet: bool, changed: bool) -> bool {
+    cached_at <= 0
+        || changed
+        || !quiet
+        || now.saturating_sub(last_walk) >= FORCE_WALK_AFTER_SECS
 }
 
 fn last_walk_at(path: &std::path::Path, cached_at: i64) -> i64 {
@@ -218,9 +220,12 @@ pub(crate) fn spawn_scan(
     waker: Option<TerminalWaker>,
 ) {
     let fp = disk_fingerprint(&cfg, &policy);
-    // The disk lane has no Watch trigger: a kick or the pump.
+    // Watcher signals measure the active worktree; startup/switch kicks cover
+    // cold rows, and the ten-minute pump is the quiet backoff.
     let trigger = if super::DISK_GATE.take_kick() {
         RoundTrigger::Kick
+    } else if CHANGE_SIGNAL.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        RoundTrigger::Watch
     } else {
         RoundTrigger::Pump
     };
@@ -350,7 +355,7 @@ pub(crate) fn spawn_scan(
             let last_walk = last_walk_at(path, cached_at);
             let quiet = thegn_core::disk::likely_unchanged_since(path, cached_at)
                 && cached_all.contains_key(path_s.as_str());
-            if lazy_skip(cached_at, last_walk, now, quiet)
+            if !should_walk(cached_at, last_walk, now, quiet, trigger == RoundTrigger::Watch)
                 && let Some(&(total, target)) = cached_all.get(path_s.as_str())
             {
                 // Re-stamp so the scheduler treats the row as fresh; without
@@ -1406,15 +1411,32 @@ mod generation_tests {
     use std::fs;
 
     #[test]
-    fn lazy_skip_uses_the_last_real_walk_after_cache_restamps() {
+    fn disk_walk_is_idle_until_change_or_ten_minute_backoff() {
         let now = 200_000;
-        assert!(!lazy_skip(
-            now - 60,
-            now - FORCE_WALK_AFTER_SECS - 1,
-            now,
+        let cached_at = now - 30;
+        let last_walk = now - 30;
+
+        // Injected clock + no change signal: no walk is scheduled while idle.
+        assert!(!should_walk(cached_at, last_walk, now, true, false));
+        assert!(!should_walk(
+            cached_at,
+            last_walk,
+            now + FORCE_WALK_AFTER_SECS - 1,
             true,
+            false,
         ));
-        assert!(lazy_skip(now - 60, now - 60, now, true));
+        // A fake watcher signal resumes work immediately, even inside backoff.
+        assert!(should_walk(cached_at, last_walk, now + 1, true, true));
+        // Quiet backoff also guarantees a periodic correction at ten minutes.
+        assert!(should_walk(
+            cached_at,
+            last_walk,
+            now + FORCE_WALK_AFTER_SECS,
+            true,
+            false,
+        ));
+        // First sight always gets one complete sweep.
+        assert!(should_walk(0, 0, now, true, false));
     }
 
     #[test]

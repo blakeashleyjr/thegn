@@ -915,6 +915,8 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 // that single path — bounded by `watch_invalidate_secs`, so a
                 // save storm still recounts at most once per window.
                 let _ = tx.send(RefreshKind::Loc { watch: true }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                crate::measure::disk::signal_change();
+                let _ = tx.send(RefreshKind::Disk); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 // A branch-ref move also kicks the guarded main-checkout self-heal
                 // so a checkout sitting on that branch fast-forwards its own tree
                 // (external `update-ref` / a fold-actor CAS land elsewhere) without
