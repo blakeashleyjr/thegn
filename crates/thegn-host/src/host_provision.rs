@@ -369,7 +369,7 @@ pub(crate) fn provision_worktree_on_host(
                         for name in names {
                             let rel = safe_relative_path(name)?;
                             let source = host_home.join(&rel);
-                            let mut roots = vec![host_home];
+                            let mut roots: Vec<&std::path::Path> = vec![host_home.as_path()];
                             let nix_store = std::path::Path::new("/nix/store");
                             if nix_store.is_dir() {
                                 roots.push(nix_store);
