@@ -9,6 +9,8 @@ pub enum MergeOutcome {
     Confirmed,
     /// The forge accepted auto-merge and will act when its rules allow.
     AutoMergeArmed,
+    /// The forge reports that the pull request is in its server merge queue.
+    Queued,
     /// A direct merge request was accepted, but the PR remains open.
     Requested,
     /// The reviewed head changed before the provider accepted the merge.
@@ -26,18 +28,32 @@ pub fn classify_merge(
     after: Option<&PrStatus>,
     expected_head: Option<&str>,
 ) -> MergeOutcome {
-    if after.is_some_and(|status| status.state.eq_ignore_ascii_case("MERGED")) {
-        return MergeOutcome::Confirmed;
+    if let Some(status) = after
+        && status.state.eq_ignore_ascii_case("MERGED")
+    {
+        return match expected_head {
+            Some(head) if status.head_ref_oid.eq_ignore_ascii_case(head) => MergeOutcome::Confirmed,
+            Some(_) => MergeOutcome::Unknown(format!(
+                "forge reports merged at unexpected head {}",
+                status.head_ref_oid
+            )),
+            None => MergeOutcome::Unknown("merged PR has no expected head evidence".into()),
+        };
+    }
+
+    if let Some(status) = after
+        && expected_head.is_some_and(|head| !status.head_ref_oid.eq_ignore_ascii_case(head))
+    {
+        return MergeOutcome::StaleHead {
+            observed: status.head_ref_oid.clone(),
+        };
+    }
+
+    if after.is_some_and(|status| status.merge_state_status.eq_ignore_ascii_case("QUEUED")) {
+        return MergeOutcome::Queued;
     }
 
     if let Err(error) = result {
-        if let Some(status) = after
-            && expected_head.is_some_and(|head| status.head_ref_oid != head)
-        {
-            return MergeOutcome::StaleHead {
-                observed: status.head_ref_oid.clone(),
-            };
-        }
         return match error {
             ForgeError::Offline | ForgeError::RateLimited => {
                 MergeOutcome::Unknown(error.describe())
@@ -95,6 +111,23 @@ mod tests {
                 Some("reviewed")
             ),
             MergeOutcome::Requested
+        );
+        let queued = PrStatus {
+            merge_state_status: "QUEUED".into(),
+            ..status("OPEN", "reviewed")
+        };
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&queued), Some("reviewed")),
+            MergeOutcome::Queued
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Ok(()),
+                Some(&status("MERGED", "different")),
+                Some("reviewed")
+            ),
+            MergeOutcome::Unknown("forge reports merged at unexpected head different".into())
         );
         assert_eq!(
             classify_merge(

@@ -91,8 +91,12 @@ pub(crate) struct PrOutcome {
     pub merged: Vec<u64>,
     /// Auto-merge was enabled; the forge may merge these after its own rules pass.
     pub auto_merge_armed: Vec<u64>,
+    /// The forge accepted the PR into its server-side merge queue.
+    pub queued: Vec<u64>,
     /// The forge accepted or may have accepted a merge request, pending confirmation.
     pub merge_requested: Vec<u64>,
+    /// The request may have succeeded, but its result could not be confirmed.
+    pub merge_unknown: Vec<u64>,
     /// Green and mergeable, held for a human (`merge_mode = "ready"`).
     pub ready: Vec<u64>,
     /// Still blocked; will be re-examined next pass.
@@ -602,6 +606,20 @@ pub(crate) fn drive_queue(
                         step(PrqStatus::Ready.as_str(), detail, &mut progress);
                         out.auto_merge_armed.push(item.number);
                     }
+                    thegn_core::pr_merge_outcome::MergeOutcome::Queued => {
+                        let detail = "accepted into the forge merge queue; waiting for confirmation";
+                        if let Err(error) = db.update_pr_status(
+                            &item.key,
+                            PrqStatus::Merging.as_str(),
+                            Some(blocker.as_str()),
+                            Some(detail),
+                            Some(&head),
+                        ) {
+                            tracing::debug!(target: "thegn::prq", %error, "could not persist queued merge state");
+                        }
+                        step(PrqStatus::Merging.as_str(), detail, &mut progress);
+                        out.queued.push(item.number);
+                    }
                     thegn_core::pr_merge_outcome::MergeOutcome::Requested => {
                         let detail = "merge requested; waiting for the forge to confirm";
                         if let Err(error) = db.update_pr_status(
@@ -646,7 +664,7 @@ pub(crate) fn drive_queue(
                             tracing::debug!(target: "thegn::prq", %error, "could not persist unknown merge outcome");
                         }
                         step(PrqStatus::Merging.as_str(), &detail, &mut progress);
-                        out.merge_requested.push(item.number);
+                        out.merge_unknown.push(item.number);
                         out.warnings.push(format!("PR #{}: {detail}", item.number));
                     }
                     thegn_core::pr_merge_outcome::MergeOutcome::Rejected(why) => {
@@ -2286,6 +2304,7 @@ mod tests {
         rerun_error: std::sync::atomic::AtomicBool,
         merge_error: std::sync::Mutex<Option<ForgeError>>,
         merge_head_after: std::sync::Mutex<Option<String>>,
+        queue_on_merge: std::sync::atomic::AtomicBool,
         confirm_direct: std::sync::atomic::AtomicBool,
         expected_head_cap: std::sync::atomic::AtomicBool,
     }
@@ -2300,6 +2319,7 @@ mod tests {
                 rerun_error: std::sync::atomic::AtomicBool::new(false),
                 merge_error: Default::default(),
                 merge_head_after: Default::default(),
+                queue_on_merge: std::sync::atomic::AtomicBool::new(false),
                 confirm_direct: std::sync::atomic::AtomicBool::new(true),
                 expected_head_cap: std::sync::atomic::AtomicBool::new(true),
             }
@@ -2331,6 +2351,11 @@ mod tests {
         }
         fn with_merge_error(self, error: ForgeError) -> Self {
             *self.merge_error.lock().unwrap() = Some(error);
+            self
+        }
+        fn with_server_queue(self) -> Self {
+            self.queue_on_merge
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self
         }
         fn with_merge_head_after(self, head: &str) -> Self {
@@ -2412,6 +2437,13 @@ mod tests {
             }
             if let Some(error) = self.merge_error.lock().unwrap().clone() {
                 return Err(error);
+            }
+            if self
+                .queue_on_merge
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(status) = self.pr.lock().unwrap().as_mut()
+            {
+                status.merge_state_status = "QUEUED".into();
             }
             if !auto
                 && self
@@ -3911,6 +3943,36 @@ mod tests {
     }
 
     #[test]
+    fn server_merge_queue_acceptance_is_reported_separately() {
+        let (dir, db) = temp_db("prq-server-queue");
+        let row = enqueue_merge_test_row(&dir, &db);
+        let forge = FakeForge::new(Some(green_pr()))
+            .without_direct_confirmation()
+            .with_server_queue();
+        let mut config = cfg();
+        config.merge_mode = thegn_core::config::PrMergeMode::Thegn;
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![PrItem::from(&row)],
+            |_| {},
+        );
+
+        assert_eq!(out.queued, vec![7]);
+        assert!(out.merged.is_empty());
+        assert!(out.merge_requested.is_empty());
+        assert!(out.merge_unknown.is_empty());
+        let persisted = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(persisted.status, PrqStatus::Merging.as_str());
+        assert!(forge.calls().iter().any(|call| {
+            call.starts_with("merge Number(7)") && call.contains("head=Some(\"abc\")")
+        }));
+    }
+
+    #[test]
     fn stale_head_refusal_is_refresh_required_not_needs_human() {
         let (dir, db) = temp_db("prq-stale-head");
         let row = enqueue_merge_test_row(&dir, &db);
@@ -4002,7 +4064,7 @@ mod tests {
             |step| steps.push(step.status.to_owned()),
         );
         assert!(out.merged.is_empty());
-        assert_eq!(out.merge_requested, vec![7]);
+        assert_eq!(out.merge_unknown, vec![7]);
         assert!(
             out.warnings
                 .iter()
@@ -4185,7 +4247,7 @@ mod tests {
             vec![PrItem::from(&row)],
             |_| {},
         );
-        assert_eq!(first.merge_requested, vec![7]);
+        assert_eq!(first.merge_unknown, vec![7]);
 
         forge.pr.lock().unwrap().as_mut().unwrap().state = "MERGED".into();
         let second = drive_queue(

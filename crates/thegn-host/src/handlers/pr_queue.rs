@@ -688,6 +688,8 @@ pub(crate) fn drain_msgs(
                 let total = out.merged.len()
                     + out.merge_requested.len()
                     + out.auto_merge_armed.len()
+                    + out.queued.len()
+                    + out.merge_unknown.len()
                     + out.ready.len()
                     + out.blocked.len()
                     + out.needs_human.len()
@@ -696,16 +698,21 @@ pub(crate) fn drain_msgs(
                     "PR queue: nothing to refresh".to_string()
                 } else {
                     format!(
-                        "PR queue: {} merged, {} merge requested, {} auto-merge armed, {} ready, {} blocked, {} need a human",
+                        "PR queue: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} blocked, {} need a human",
                         out.merged.len(),
                         out.merge_requested.len(),
                         out.auto_merge_armed.len(),
+                        out.queued.len(),
+                        out.merge_unknown.len(),
                         out.ready.len(),
                         out.blocked.len(),
                         out.needs_human.len()
                     )
                 };
-                if out.needs_human.is_empty() && out.merge_requested.is_empty() {
+                if out.needs_human.is_empty()
+                    && out.merge_requested.is_empty()
+                    && out.merge_unknown.is_empty()
+                {
                     ctx.toasts.success(msg, now);
                 } else {
                     ctx.toasts
