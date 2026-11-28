@@ -25,8 +25,9 @@ unchanged.
 `[usage] hidden` SHALL default to an empty list of account labels or credential-
 home paths. Hidden accounts SHALL be absent from the Usage overlay and statusbar
 badge unless the user enables the overlay's session-only reveal toggle. The
-toggle SHALL NOT write config. A statusbar badge describing accounts from only
-one provider SHALL name that provider.
+toggle SHALL NOT write config. The statusbar badge SHALL identify the account's
+provider and the window closest to its limit, formatted as
+`<provider> NN% · <window>`.
 
 #### Scenario: Hidden accounts are normally omitted
 
@@ -37,3 +38,9 @@ one provider SHALL name that provider.
 
 - **WHEN** the user toggles hidden accounts in the Usage overlay
 - **THEN** they appear for the session without changing the saved hidden list
+
+#### Scenario: Statusbar badge names the tightest limit
+
+- **WHEN** multiple accounts or windows report usage
+- **THEN** the badge shows the provider, percentage, and window with the highest
+  usage percentage, and uses the configured severity thresholds for its color

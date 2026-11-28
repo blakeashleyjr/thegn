@@ -238,8 +238,8 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
     }
 }
 
-/// AI-account usage chip (`[usage]`): the most-consumed rate-limit window across
-/// every tracked account, as `◔ 87% 2h14m`, toned green/amber/red at the
+/// AI-account usage chip (`[usage]`): the tightest rate-limit window across
+/// every tracked account, as `claude 82% · 5h`, toned by severity at the
 /// configured thresholds. Activating it opens the full per-account overlay.
 ///
 /// Unlike the other badges this one is **not** silent when healthy. The rest of
@@ -286,43 +286,20 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
             },
         )
     };
-    let g = crate::caps::active_glyphs();
-    // The countdown is the actionable half — "91%" tells you to stop, "91%,
-    // resets in 12m" tells you to get a coffee. Omitted when unknown rather
-    // than padded, so the chip shrinks instead of showing an empty slot.
     let now = thegn_core::util::now();
-    let resets = thegn_core::usage::fmt_resets_in(w.resets_at, now)
-        .map(|r| format!(" {r}"))
-        .unwrap_or_default();
     let age = account
         .filter(|_| stale)
         .and_then(|a| a.fetched_at)
         .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
         .unwrap_or_default();
-    let single_provider = visible
-        .first()
-        .filter(|first| visible.iter().all(|a| a.provider == first.provider))
-        .map(|a| a.provider.as_str());
-    let provider_label = single_provider.map(|p| format!("{p} ")).unwrap_or_default();
-    let mut segs = vec![Seg::chip(
+    let provider_label = account.map(|a| a.provider.as_str()).unwrap_or("usage");
+    let segs = vec![Seg::chip(
         tone,
         format!(
-            " {provider_label}{} {:.0}%{resets}{age} ",
-            g.gauge, w.used_percent
+            " {provider_label} {:.0}% · {}{age} ",
+            w.used_percent, w.label
         ),
     )];
-    // Which account is peaking only matters when there is more than one; with a
-    // single account the label is noise on every frame.
-    if visible.len() > 1
-        && let Some(a) = account
-    {
-        let short = a.short_label();
-        let label = crate::seg::take_cols(&short, 14);
-        segs.push(Seg::chip(
-            Tok::Slot(crate::chrome::S::Dim),
-            format!("{label} "),
-        ));
-    }
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
 }
 
@@ -707,9 +684,9 @@ mod tests {
     }
 
     #[test]
-    fn usage_badge_names_a_single_provider_and_ignores_hidden_accounts() {
+    fn usage_badge_names_the_selected_provider_and_ignores_hidden_accounts() {
         let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
-        assert!(text.contains("claude"), "{text}");
+        assert_eq!(text.trim(), "claude 13% · 5h");
 
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
         model.usage[1].account_label = "Test".into();
@@ -720,14 +697,26 @@ mod tests {
     }
 
     #[test]
-    fn usage_badge_reports_the_worst_window_and_names_it() {
-        // With one account the label would be noise on every frame.
-        let (text, _) = usage_chip(&usage_model(&[("solo", 40.0)])).unwrap();
-        assert!(!text.contains("solo"), "{text}");
-        // With several, the chip has to say WHICH one is peaking.
-        let (text, _) = usage_chip(&usage_model(&[("calm", 10.0), ("hot", 91.0)])).unwrap();
-        assert!(text.contains("91%"), "{text}");
-        assert!(text.contains("hot"), "{text}");
+    fn usage_badge_selects_the_tightest_window_across_accounts() {
+        use thegn_core::usage::{AccountUsage, UsageWindow};
+        let mut model = usage_model(&[("calm", 10.0), ("hot", 91.0)]);
+        model.usage[0].provider = "codex".into();
+        model.usage[0].windows = vec![UsageWindow::new("5h", 10.0, None)];
+        model.usage[1].windows = vec![
+            UsageWindow::new("5h", 40.0, None),
+            UsageWindow::new("7d", 91.0, None),
+        ];
+        let (text, _) = usage_chip(&model).unwrap();
+        assert_eq!(text.trim(), "claude 91% · 7d");
+
+        model.usage[1] = AccountUsage::ok(
+            "claude",
+            "hot",
+            None,
+            vec![UsageWindow::new("5h", 91.0, None)],
+        );
+        let (text, _) = usage_chip(&model).unwrap();
+        assert_eq!(text.trim(), "claude 91% · 5h");
     }
 
     #[test]
