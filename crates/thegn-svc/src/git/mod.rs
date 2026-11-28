@@ -453,12 +453,13 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             let (exit, _) = run_status(loc, &["rev-parse", "-q", "--verify", what])?;
             classify_presence_exit(exit, what)
         };
-        let name_of = |what: &str| -> String {
-            run_status(loc, &["name-rev", "--name-only", "--always", what])
-                .ok()
-                .filter(|(exit, _)| *exit == 0)
-                .map(|(_, out)| out.trim().to_string())
-                .unwrap_or_default()
+        let name_of = |what: &str| -> Result<String> {
+            let (exit, out) =
+                run_status(loc, &["name-rev", "--name-only", "--always", what])?;
+            anyhow::ensure!(exit == 0, "git name-rev {what} exited with status {exit}");
+            let name = out.trim();
+            anyhow::ensure!(!name.is_empty(), "git name-rev {what} returned no name");
+            Ok(name.to_string())
         };
         // Probe a pseudo-ref before reading rebase state files. Besides keeping
         // merge detection first, this makes an invalid repository fail through
@@ -500,10 +501,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         } else {
             None
         };
-        Ok(kind.map(|(kind, head)| MergeInfo {
-            kind,
-            onto: name_of(head),
-        }))
+        let info = match kind {
+            Some((kind, head)) => Some(MergeInfo {
+                kind,
+                onto: name_of(head)?,
+            }),
+            None => None,
+        };
+        Ok(info)
     }
 
     /// The last `n` commits as graph rows (glyph prefix + sha/subject/refs).
