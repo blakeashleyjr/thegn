@@ -20,6 +20,12 @@ The native host SHALL let the user create a workspace by entering a local path o
 - **WHEN** the user enters a git URL
 - **THEN** the repository is cloned into the workspaces directory, registered, and switched to
 
+#### Scenario: Reuse a URL destination only when it is a verified matching workspace
+
+- **WHEN** the canonical destination for a URL already exists
+- **THEN** it is reused only if the destination and Git metadata are real directories and regular files, it is a valid worktree with complete reachable objects, and its canonical `origin` matches the requested URL
+- **AND** an incomplete, symlinked, unreadable, or different-origin destination is refused without opening or replacing it
+
 #### Scenario: Directory that is not a git repository
 
 - **WHEN** the user enters a path to a directory that is not a git repository
