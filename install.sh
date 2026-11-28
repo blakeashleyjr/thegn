@@ -31,6 +31,47 @@ shell_quote() {
   printf '%q' "$1"
 }
 
+# Desktop Entry Exec arguments use their own quoting rules, not shell quoting.
+# Quote one complete argument and escape every character interpreted by the
+# desktop-entry string/field-code parser. A literal percent is represented as
+# %% so it cannot introduce a field code.
+desktop_quote_arg() {
+  local input="$1" output='"' character index
+  for ((index = 0; index < ${#input}; index++)); do
+    character="${input:index:1}"
+    case "$character" in
+    [[:cntrl:]] | '=')
+      echo "install.sh: desktop Exec executable contains a control character or '='" >&2
+      return 1
+      ;;
+    $'\\') output+='\\\\' ;;
+    '"') output+='\"' ;;
+    '`') output+='\\`' ;;
+    '$') output+='\\$' ;;
+    '%') output+='%%' ;;
+    *) output+="$character" ;;
+    esac
+  done
+  output+='"'
+  printf '%s' "$output"
+}
+
+desktop_escape_string() {
+  local input="$1" output='' character index
+  for ((index = 0; index < ${#input}; index++)); do
+    character="${input:index:1}"
+    case "$character" in
+    [[:cntrl:]])
+      echo "install.sh: desktop entry strings cannot contain control characters" >&2
+      return 1
+      ;;
+    $'\\') output+='\\' ;;
+    *) output+="$character" ;;
+    esac
+  done
+  printf '%s' "$output"
+}
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dry_run=0
 batteries=0
@@ -187,7 +228,7 @@ sha256() {
 }
 
 validate_desktop_entry() {
-  local file="$1" launcher="$2" validator_file="${3:-$1}" line key value seen=$'\n' group_seen=0
+  local file="$1" launcher="$2" tryexec="$3" validator_file="${4:-$1}" line key value seen=$'\n' group_seen=0
   local type_ok=0 name_ok=0 installer_ok=0 exec_ok=0 tryexec_ok=0 icon_ok=0
   local key_pattern='^[A-Za-z0-9-]+(\[[A-Za-z0-9_@.-]+\])?='
   local validator_output
@@ -236,7 +277,7 @@ validate_desktop_entry() {
     'Name=thegn') name_ok=1 ;;
     'X-Thegn-Installer=true') installer_ok=1 ;;
     "Exec=$launcher --standalone") exec_ok=1 ;;
-    "TryExec=$launcher") tryexec_ok=1 ;;
+    "TryExec=$tryexec") tryexec_ok=1 ;;
     'Icon=thegn') icon_ok=1 ;;
     esac
   done <"$file"
@@ -486,8 +527,8 @@ preflight() {
       report_conflict "$macos_app_dir" "is not a directory"
     fi
   fi
-  if ((desktop_integration)) && [[ ! $bindir =~ ^[A-Za-z0-9/._+@-]+$ ]]; then
-    report_conflict "$bindir" "contains characters unsafe in a freedesktop Exec field"
+  if ((desktop_integration)) && ! desktop_quote_arg "$bindir/tg" >/dev/null; then
+    report_conflict "$bindir" "cannot be represented in a freedesktop Exec field"
   fi
   check_file_shape "$bindir/thegn"
   if ! owned_wrapper "$tg_tui" 'export THEGN_ALACRITTY_CONFIG='; then
@@ -918,6 +959,8 @@ if ((desktop_integration)); then
     ;;
   esac
   desktop_validator_tmp="$desktop_validation_dir/thegn.desktop"
+  desktop_launcher="$(desktop_quote_arg "$tg_launcher")"
+  desktop_tryexec="$(desktop_escape_string "$tg_launcher")"
   cat >"$desktop_tmp" <<EOF
 [Desktop Entry]
 Type=Application
@@ -926,8 +969,8 @@ Name=thegn
 X-Thegn-Installer=true
 GenericName=Git Worktree IDE
 Comment=Terminal-native git-worktree IDE + multiplexer
-Exec=$tg_launcher --standalone
-TryExec=$tg_launcher
+Exec=$desktop_launcher --standalone
+TryExec=$desktop_tryexec
 Terminal=false
 Icon=thegn
 Categories=Development;IDE;RevisionControl;
@@ -936,7 +979,7 @@ StartupNotify=true
 EOF
   chmod 0644 "$desktop_tmp"
   cp -- "$desktop_tmp" "$desktop_validator_tmp"
-  validate_desktop_entry "$desktop_tmp" "$tg_launcher" "$desktop_validator_tmp" || {
+  validate_desktop_entry "$desktop_tmp" "$desktop_launcher" "$desktop_tryexec" "$desktop_validator_tmp" || {
     echo "install.sh: refusing to install an invalid desktop entry" >&2
     exit 1
   }
