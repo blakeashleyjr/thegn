@@ -10,11 +10,10 @@
 //! Every production consumer goes through [`resolve`] or [`resolve_for_root`] (via
 //! [`crate::config::Config::workspace_overlay`] /
 //! [`crate::config::Config::workspace_overlay_for_key`]); nothing reads
-//! `Config::workspace` directly. Today the key is still the legacy basename
-//! slug (root-based selection refuses non-UTF-8 names). An optional `repo_path`
-//! is the explicit path mapping asked for by THE-515; the canonical binding to
-//! THE-516's `RepositoryId` and the admitted-config revision from THE-505 are
-//! still to come. See THE-515.
+//! `Config::workspace` directly. Root-based authority selection requires an
+//! explicit `repo_path` binding; a legacy basename key alone is never enough
+//! to select policy. Canonical path-plus-origin identity and admitted-config
+//! generation binding remain follow-up work for THE-515.
 //!
 //! What this module refuses now, independent of repository identity:
 //!
@@ -24,6 +23,8 @@
 //! * two or more table keys that normalize to the requested key (`foo` and
 //!   `Foo`) — the user's intent is ambiguous;
 //! * a block bound to another checkout, or multiple blocks bound to this one;
+//! * an unbound legacy basename block when a root-based authority lookup is
+//!   requested;
 //! * an empty key.
 //!
 //! A repository whose name has no slug (empty after normalization) selects no
@@ -57,6 +58,9 @@ pub enum OverlayRefusal {
         key: String,
         repositories: Vec<String>,
     },
+    /// A legacy basename block has no explicit checkout binding and therefore
+    /// cannot select trusted authority for a root-based lookup.
+    LegacyKeyRequiresBinding { key: String },
     /// The registry path contains the replacement character, so it may be a
     /// lossy rendering of a non-UTF-8 path and cannot safely select authority.
     LossyRepositoryPath { key: String, repo_path: String },
@@ -93,6 +97,12 @@ impl fmt::Display for OverlayRefusal {
                  `{key}`, and the block cannot tell them apart yet. Rename or delete the checkout \
                  the block is NOT for (it stops counting as soon as it is gone)",
                 repositories.join(" and ")
+            ),
+            Self::LegacyKeyRequiresBinding { key } => write!(
+                f,
+                "trusted [project.{key}] overlay refused: basename keys do not identify a \
+                 checkout; add an explicit absolute `repo_path` binding before this block can \
+                 grant trusted policy"
             ),
             Self::LossyRepositoryPath { key, repo_path } => write!(
                 f,
@@ -248,8 +258,9 @@ fn resolve_by_key<'a>(table: &'a OverlayTable, key: Option<&str>) -> WorkspaceOv
     }
 }
 
-/// Select a trusted overlay for a repository root using explicit path bindings
-/// first, then today's legacy key behavior.
+/// Select a trusted overlay for a repository root using an explicit path
+/// binding. A legacy key remains visible to key-only display consumers but
+/// cannot grant root-scoped policy.
 pub fn resolve_for_root<'a>(
     table: &'a OverlayTable,
     root: &Path,
@@ -294,7 +305,9 @@ pub fn resolve_for_root<'a>(
                             repo_path: repo_path.clone(),
                         })
                     } else {
-                        WorkspaceOverlay::Selected { key, overlay }
+                        WorkspaceOverlay::Refused(OverlayRefusal::LegacyKeyRequiresBinding {
+                            key: key.to_string(),
+                        })
                     }
                 }
                 result => result,
@@ -310,6 +323,7 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
         OverlayRefusal::AliasCollision { key, .. }
         | OverlayRefusal::NonCanonicalKey { canonical: key, .. }
         | OverlayRefusal::AmbiguousRepositories { key, .. }
+        | OverlayRefusal::LegacyKeyRequiresBinding { key }
         | OverlayRefusal::LossyRepositoryPath { key, .. }
         | OverlayRefusal::BoundToOtherCheckout { key, .. } => {
             candidates_carry_credentials(table, key)
@@ -779,6 +793,31 @@ mod tests {
     }
 
     #[test]
+    fn unbound_legacy_account_block_is_refused_for_a_registered_checkout() {
+        use crate::store::WorkspaceStore;
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.slug_for_repo("/repos/org-a/shared", "shared").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.workspace
+            .entry("shared".into())
+            .or_default()
+            .accounts
+            .insert("codex".into(), "work".into());
+
+        let result = cfg.workspace_overlay_for_tab_slug(&db, "shared");
+        assert!(matches!(
+            &result,
+            WorkspaceOverlay::Refused(OverlayRefusal::LegacyKeyRequiresBinding { key })
+                if key == "shared"
+        ));
+        assert!(refusal_carries_credentials(
+            &cfg.workspace,
+            result.refusal().expect("legacy account block refusal")
+        ));
+    }
+
+    #[test]
     fn refusal_carries_credentials_covers_every_variant() {
         let credentialed = |keys: &[&str]| {
             let mut t = table(keys);
@@ -804,6 +843,7 @@ mod tests {
                 key: "foo".into(),
                 repositories: vec![],
             },
+            OverlayRefusal::LegacyKeyRequiresBinding { key: "foo".into() },
             OverlayRefusal::LossyRepositoryPath {
                 key: "foo".into(),
                 repo_path: "/a/foo�".into(),
@@ -833,6 +873,7 @@ mod tests {
                 key: "foo".into(),
                 repositories: vec![],
             },
+            OverlayRefusal::LegacyKeyRequiresBinding { key: "foo".into() },
             OverlayRefusal::LossyRepositoryPath {
                 key: "foo".into(),
                 repo_path: "/a/foo�".into(),
@@ -854,11 +895,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unbound_block_still_selects_by_key_through_resolve_for_root() {
-        let t = table(&["foo"]);
+    fn an_unbound_legacy_block_cannot_select_root_scoped_policy() {
+        let mut t = table(&["foo"]);
+        t.get_mut("foo")
+            .unwrap()
+            .accounts
+            .insert("codex".into(), "work".into());
+        let result = resolve_for_root(&t, Path::new("/x/foo"), lexical_same_path);
         assert!(matches!(
-            resolve_for_root(&t, Path::new("/x/foo"), lexical_same_path),
-            WorkspaceOverlay::Selected { key: "foo", .. }
+            &result,
+            WorkspaceOverlay::Refused(OverlayRefusal::LegacyKeyRequiresBinding { key })
+                if key == "foo"
         ));
+        assert!(refusal_carries_credentials(
+            &t,
+            result.refusal().expect("legacy owner refusal")
+        ));
+        assert!(resolve(&t, Some("foo")).overlay().is_some());
     }
 }

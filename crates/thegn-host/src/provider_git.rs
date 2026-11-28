@@ -1499,6 +1499,7 @@ mod tests {
         cfg.workspace.insert(
             workspace_slug(&repo),
             WorkspaceConfig {
+                repo_path: Some(repo.to_string_lossy().into_owned()),
                 merge_queue: MergeQueueOverlay {
                     target_branch: Some("refs/heads/tg/b139-integration".into()),
                     ..MergeQueueOverlay::default()

@@ -1103,6 +1103,7 @@ fn workspace_sandbox_mounts_extend_global() {
     cfg.workspace.insert(
         slug,
         WorkspaceConfig {
+            repo_path: Some(dir.to_string_lossy().into_owned()),
             sandbox_mounts: vec!["~/datasets:ro".into()],
             ..Default::default()
         },
@@ -4208,6 +4209,7 @@ fn repo_merge_queue_applies_the_workspace_layer_for_that_repo_only() {
     cfg.workspace.insert(
         workspace_slug(&widgets),
         WorkspaceConfig {
+            repo_path: Some(widgets.to_string_lossy().into_owned()),
             merge_queue: MergeQueueOverlay {
                 gate_command: Some("pnpm install && pnpm test".into()),
                 target_branch: Some("ba/rearch".into()),
@@ -4255,6 +4257,7 @@ fn repo_git_applies_the_workspace_git_overlay_for_that_repo_only() {
     cfg.workspace.insert(
         workspace_slug(&acme),
         WorkspaceConfig {
+            repo_path: Some(acme.to_string_lossy().into_owned()),
             git: GitOverlay {
                 structural_diff: Some(StructuralDiff::Difft),
                 auto_fetch: Some(false),
@@ -4296,6 +4299,7 @@ fn repo_job_route_is_opt_in_per_project() {
     cfg.workspace.insert(
         workspace_slug(&a),
         WorkspaceConfig {
+            repo_path: Some(a.to_string_lossy().into_owned()),
             jobs: JobsOverlay {
                 runner: Some("sprite-a".into()),
                 route: Some("auto".into()),
@@ -4325,6 +4329,7 @@ fn repo_job_runner_prefers_the_project_binding_over_the_global_key() {
     cfg.workspace.insert(
         workspace_slug(&a),
         WorkspaceConfig {
+            repo_path: Some(a.to_string_lossy().into_owned()),
             jobs: JobsOverlay {
                 runner: Some(" sprite-a ".into()),
                 ..Default::default()
@@ -4356,6 +4361,7 @@ fn repo_ci_uses_only_the_trusted_workspace_overlay() {
     cfg.workspace.insert(
         workspace_slug(&dir),
         WorkspaceConfig {
+            repo_path: Some(dir.to_string_lossy().into_owned()),
             ci: CiAutofixOverlay {
                 mode: Some(CiAutofixMode::Auto),
             },
@@ -4397,17 +4403,64 @@ fn overlay_with_everything() -> WorkspaceConfig {
 }
 
 #[test]
-fn overlay_key_is_pure_and_matches_the_legacy_slug_for_repo_roots() {
-    // No git, no filesystem: a root that does not exist still derives.
+fn explicit_path_binding_selects_root_without_git_identity() {
+    // No git, no filesystem: an explicit path binding still selects a root
+    // that does not exist.
     let root = std::path::Path::new("/nonexistent/thegn-515/Sage.Widgets");
     let mut cfg = Config::default();
     cfg.workspace
         .insert("sage-widgets".into(), overlay_with_everything());
+    cfg.workspace.get_mut("sage-widgets").unwrap().repo_path = Some(root.display().to_string());
     assert_eq!(cfg.repo_merge_queue(root).gate_command, "overlay-gate");
     assert_eq!(cfg.repo_git(root).structural_diff, StructuralDiff::Difft);
     // A bare repository's `.git` suffix is not part of the key.
     let bare = std::path::Path::new("/nonexistent/thegn-515/sage.widgets.git");
-    assert_eq!(cfg.repo_merge_queue(bare).gate_command, "overlay-gate");
+    assert_eq!(
+        cfg.repo_merge_queue(bare).gate_command,
+        cfg.merge_queue.gate_command
+    );
+    assert!(matches!(
+        cfg.workspace_overlay(bare),
+        crate::workspace_overlay::WorkspaceOverlay::Refused(
+            crate::workspace_overlay::OverlayRefusal::BoundToOtherCheckout { .. }
+        )
+    ));
+}
+
+#[test]
+fn same_basename_roots_do_not_share_an_unbound_or_other_path_policy() {
+    let first = std::path::Path::new("/repos/org-a/shared");
+    let second = std::path::Path::new("/repos/org-b/shared");
+    let mut cfg = Config::default();
+    cfg.merge_queue.enabled = true;
+    cfg.workspace.insert(
+        "shared".into(),
+        WorkspaceConfig {
+            repo_path: Some(first.display().to_string()),
+            merge_queue: MergeQueueOverlay {
+                enabled: Some(true),
+                gate_command: Some("trusted-gate".into()),
+                ..MergeQueueOverlay::default()
+            },
+            ..WorkspaceConfig::default()
+        },
+    );
+
+    assert!(matches!(
+        cfg.workspace_overlay(first),
+        crate::workspace_overlay::WorkspaceOverlay::Selected { key: "shared", .. }
+    ));
+    assert!(matches!(
+        cfg.workspace_overlay(second),
+        crate::workspace_overlay::WorkspaceOverlay::Refused(
+            crate::workspace_overlay::OverlayRefusal::BoundToOtherCheckout { .. }
+        )
+    ));
+    assert_eq!(cfg.repo_merge_queue(first).gate_command, "trusted-gate");
+    assert_ne!(
+        cfg.repo_merge_queue(first).gate_command,
+        cfg.repo_merge_queue(second).gate_command
+    );
 }
 
 #[test]
@@ -4415,6 +4468,7 @@ fn empty_repository_slug_no_longer_falls_back_to_the_repo_block() {
     let mut cfg = Config::default();
     cfg.workspace
         .insert("repo".into(), overlay_with_everything());
+    cfg.workspace.get_mut("repo").unwrap().repo_path = Some("/nonexistent/thegn-515/repo".into());
     for name in ["___", "日本語", ".git"] {
         let root = std::path::Path::new("/nonexistent/thegn-515").join(name);
         assert_eq!(

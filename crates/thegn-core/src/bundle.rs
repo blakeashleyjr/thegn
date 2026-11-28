@@ -1472,7 +1472,9 @@ mod tests {
             .insert("cfg".into(), bundle_with_env(&[("X", "cfg")]));
         cfg.bundle
             .insert("ptr".into(), bundle_with_env(&[("X", "ptr")]));
-        cfg.workspace.entry("repo".into()).or_default().env_bundle = Some("cfg".into());
+        let workspace = cfg.workspace.entry("repo".into()).or_default();
+        workspace.repo_path = Some("/src/repo".into());
+        workspace.env_bundle = Some("cfg".into());
         // A ui_state workspace pointer also exists, but config wins.
         set_active(&db, Bind::Workspace, "/wt", Some("repo"), "ptr").unwrap();
         let r = compose(&cfg, &db, "/wt", Some("repo"), None);

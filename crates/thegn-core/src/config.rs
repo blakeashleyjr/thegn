@@ -7381,10 +7381,10 @@ impl Config {
     }
 
     /// The trusted `[workspace.<key>]` overlay for a repository ROOT — the
-    /// single selector every repo-scoped consumer uses (THE-515). The key is
-    /// selected by an explicit `repo_path` first, then by the legacy key
-    /// derived purely from the root path (no Git, safe on the UI loop); pass
-    /// the repository's main checkout, never a linked worktree path.
+    /// single selector every repo-scoped consumer uses (THE-515). Authority
+    /// requires an explicit `repo_path`; an unbound legacy basename key is
+    /// refused. Pass the repository's main checkout, never a linked worktree
+    /// path.
     pub fn workspace_overlay(
         &self,
         repo_root: &Path,
