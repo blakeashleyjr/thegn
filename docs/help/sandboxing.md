@@ -182,7 +182,9 @@ policy. There is no per-repo opt-out. The inspected service model and mount
 paths are what thegn launches;
 Compose files and interpolation inputs are inspected again on the next launch.
 If the config cannot be inspected, launch proceeds with a warning and is
-reported as host-process isolation. Remote placements are not checked.
+reported as host-process isolation, unless blocked environment keys are
+configured; then launch is refused because the environment policy cannot be
+verified. Remote placements are not checked.
 After `up`, thegn inspects the running project containers and stops the project
 (`compose down`) if any is privileged, uses the host network or PID namespace,
 adds `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `DAC_READ_SEARCH` or
