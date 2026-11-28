@@ -1616,6 +1616,28 @@ cadence = { kind = "interval", millis = 250 }
         assert!(developer_guide.contains("x-thegn-host-verb-support"));
         assert!(developer_guide.contains("x-thegn-host-call-capabilities"));
 
+        for (name, capability) in [
+            ("Automation", "surface:automation"),
+            ("HarnessAdapter", "surface:harness"),
+            ("ProgramAdapter", "surface:program"),
+            ("CiProvider", "surface:provider"),
+            ("ForgeProvider", "surface:provider"),
+        ] {
+            let row = developer_guide.lines().find_map(|line| {
+                let cells = line
+                    .strip_prefix('|')?
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                (cells.len() >= 8 && cells[0].trim_matches('`') == name).then_some(cells)
+            });
+            let row = row.unwrap_or_else(|| panic!("deferred disposition omits {name}"));
+            assert_eq!(row[1], "defer", "wrong disposition for {name}");
+            assert_eq!(row[2], "THE-200", "wrong owner issue for {name}");
+            assert_eq!(row[3].trim_matches('`'), capability);
+            assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
+        }
+
         let example: PluginSpec = toml::from_str(include_str!(
             "../../../../examples/plugins/hello/plugin.toml"
         ))

@@ -236,6 +236,17 @@ provider error. Re-invoking a running one-shot reports that the contribution
 is already running. `CiProvider`/`ForgeProvider`
 are reserved wire vocabulary for the same pattern.
 
+`Automation`, `HarnessAdapter`, and `ProgramAdapter` are also deferred wire
+vocabulary. The native automation engine owns rule evaluation; the harness
+registry is not open to plugins; and the program selector has no plugin
+lifecycle contract. `CiProvider` and `ForgeProvider` remain unsupported because
+their selectors cannot choose dynamic plugin providers. All five are rejected
+before adapter activation, allocate no adapter-specific resources, and gain no
+execution or network authority from their surface capability. An independently
+accepted contribution may still use the same plugin process. Each needs an owned
+implementation issue, a defined lifecycle/resource/trust contract, and
+conformance fixtures before host support can change.
+
 A manifest that is a symlink, or that lists the same capability twice, is
 refused. An issue plugin's update reply is checked against the requested
 fields. A listing over 1000 rows is reported as partial, and a reply naming

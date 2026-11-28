@@ -81,6 +81,25 @@ mark that surface supported.
 - **WHEN** help calls a reserved extension point wired
 - **THEN** the contract drift test fails naming that extension point
 
+### Requirement: Non-UI adapter vocabulary stays explicitly deferred
+
+`Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`, and
+`ForgeProvider` SHALL remain wire-compatible but reserved in API 0.6. The host
+SHALL reject each contribution before adapter activation, and `plugin check` SHALL
+report the unsupported contribution. Their surface capability names SHALL NOT
+grant scopes, callbacks, lifecycle, network access, or process-launch authority.
+Automation remains owned by the native rule engine; harness plugins await an
+open runtime registry; program adapters await a plugin-facing selection and
+lifecycle contract; CI and forge providers await dynamic provider selection.
+Changing any row to wired requires an owner issue, a defined lifecycle,
+resource, and trust boundary, and conformance fixtures.
+
+#### Scenario: A deferred adapter is requested
+
+- **WHEN** a plugin manifest requests any of the five deferred adapter contribution points
+- **THEN** decoding preserves the wire value, negotiation records a typed rejected contribution, and `plugin check` reports it unsupported before adapter activation
+- **AND** no adapter callback, scope, or adapter-specific resource is started
+
 ### Requirement: Plugin API v0.3 is additive over v0.2
 
 The API version, committed JSON schema, wire documentation, and host negotiation

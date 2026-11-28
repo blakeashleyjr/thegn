@@ -4559,6 +4559,37 @@ timeout_secs = 5
     }
 
     #[test]
+    fn deferred_adapter_points_negotiate_as_typed_unsupported_contributions() {
+        let host = current_host_contract();
+        let cases = [
+            (ExtensionPoint::Automation, "automation"),
+            (ExtensionPoint::HarnessAdapter, "harness"),
+            (ExtensionPoint::ProgramAdapter, "program"),
+            (ExtensionPoint::CiProvider, "provider"),
+            (ExtensionPoint::ForgeProvider, "provider"),
+        ];
+
+        for (point, capability) in cases {
+            let spec = support_spec(
+                point.clone(),
+                vec![Capability::new("surface", capability)],
+                PluginMode::Resident,
+            );
+            let negotiation = host.negotiate_spec(&spec).unwrap();
+            assert!(negotiation.accepted_contributions.is_empty());
+            assert_eq!(negotiation.unsupported_contributions.len(), 1);
+            assert_eq!(
+                negotiation.unsupported_contributions[0].extension_point,
+                point
+            );
+            assert_eq!(
+                negotiation.rejected_contributions[0].reason,
+                host.support_for(&point).unwrap().unavailable_reason()
+            );
+        }
+    }
+
+    #[test]
     fn support_negotiation_reports_missing_reserved_and_mode_reasons() {
         let host = current_host_contract();
         let missing = support_spec(
