@@ -7,7 +7,8 @@ daemon held the per-state allocation lock. Unix socket connects can wait when a
 listener backlog is full, leaving first-launch startup blocked in production.
 The probe now uses a nonblocking connect with a 50 ms deadline. Timeout and
 uncertain errors preserve the candidate as live; only `NotFound` and
-`ConnectionRefused` permit stale treatment.
+`ConnectionRefused` permit stale treatment. The raw probe descriptor is
+close-on-exec so concurrent child launches cannot inherit it.
 
 ## Evidence and checks
 

@@ -1021,6 +1021,13 @@
       "changes": [
         "ignore-thegn-metadata-when-pruning"
       ]
+    },
+    {
+      "issue": "THE-2785",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bound-daemon-fallback-probes"
+      ]
     }
   ]
 }
