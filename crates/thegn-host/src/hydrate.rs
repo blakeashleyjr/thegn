@@ -3771,13 +3771,12 @@ pub(crate) fn build_panel(
     let mut discarded_cached_ci_rows = 0;
     let mut foreign_ci_note = None;
     let cached_ci_entry = crate::ci_refresh::get_ci_cache_entry_for_branch(db, cwd, &panel.branch);
-    let ci_note_key = (!panel.branch.is_empty() && panel.branch != "HEAD")
-        .then(|| {
-            let repo_root =
-                thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
-            crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, &panel.branch)
-        })
-        .unwrap_or_else(|| cache_key.clone());
+    let ci_note_key = if !panel.branch.is_empty() && panel.branch != "HEAD" {
+        let repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, &panel.branch)
+    } else {
+        cache_key.clone()
+    };
     if let Some((json, cached_branch, fetched_at)) = cached_ci_entry {
         foreign_ci_note = thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch);
         if foreign_ci_note.is_none() {

@@ -334,9 +334,8 @@ pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
         let dot_end = chunk.rfind('·').map(|at| at + '·'.len_utf8());
         let space_end = chunk
             .char_indices()
-            .filter(|(_, ch)| ch.is_whitespace())
-            .map(|(at, ch)| at + ch.len_utf8())
-            .last();
+            .rfind(|(_, ch)| ch.is_whitespace())
+            .map(|(at, ch)| at + ch.len_utf8());
         let boundary = dot_end.or(space_end);
         let end = match boundary {
             Some(end) => end,

@@ -245,6 +245,7 @@ pub fn use_termwiz_renderer() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator::PaneEmulator as _;
     use termwiz::color::SrgbaTuple;
     use termwiz::escape::Action;
     use termwiz::escape::parser::Parser;
