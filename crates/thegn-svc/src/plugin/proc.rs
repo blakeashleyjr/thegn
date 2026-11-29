@@ -1446,18 +1446,23 @@ fn kill_errno_should_warn(errno: i32) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn kill_group(pid: u32) {
     // No process groups here; `taskkill /T` walks the tree instead.
-    let _ = Command::new("taskkill") // best-effort: kill failure surfaces via the next poll of the child
+    match Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    {
+        Ok(child) => hand_off_unreaped_child(child),
+        Err(error) => tracing::warn!(pid, %error, "failed to start plugin process-tree kill"),
+    }
 }
 
 #[cfg(all(test, unix))]
 mod process_tree_deadline_tests {
     use super::{
-        LIVE_PIPE_READERS, PluginError, READER_GRACE, READER_RECEIVE_MARGIN, poll_wait_ms,
-        spawn_ndjson, spawn_ndjson_cancellable, supervise_poll_interval,
+        LIVE_PIPE_READERS, PluginError, READER_GRACE, READER_RECEIVE_MARGIN,
+        hand_off_unreaped_child, poll_wait_ms, spawn_ndjson, spawn_ndjson_cancellable,
+        supervise_poll_interval,
     };
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
@@ -1794,6 +1799,35 @@ mod process_tree_deadline_tests {
         let sleep_for = supervise_poll_interval(Duration::from_secs(1))
             .min(deadline.saturating_duration_since(Instant::now()));
         assert!(sleep_for <= Duration::from_millis(3));
+    }
+
+    #[test]
+    fn reaper_handoff_does_not_block_on_a_slow_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("helper-finished");
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 0.5; touch \"$1\"",
+                "sh",
+                marker.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        hand_off_unreaped_child(child);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "reaper handoff blocked for {:?}",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "slow child did not finish");
     }
 
     #[test]

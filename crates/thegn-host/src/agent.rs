@@ -1892,7 +1892,18 @@ pub(crate) fn deproject(path: &str) {
         .and_then(|mut r| r.remove(path));
     if let Some(spec) = spec {
         let backend = thegn_svc::projection::for_data_mode(&spec);
-        let _ = backend.unmount(&spec); // best-effort: teardown: unmount of a possibly-already-gone mount
+        report_projection_teardown(path, backend.unmount(&spec));
+    }
+}
+
+fn report_projection_teardown(path: &str, result: anyhow::Result<()>) {
+    if let Err(error) = result {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            %error,
+            worktree = path,
+            "projection teardown failed"
+        );
     }
 }
 
