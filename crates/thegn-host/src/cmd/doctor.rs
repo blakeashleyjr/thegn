@@ -5967,6 +5967,7 @@ fn sandbox_report(cfg: &Config) {
         "  git metadata  {}",
         git_metadata_line(&exposure, cfg.sandbox.git.mode)
     );
+    agent_exec_config_report();
     cpu_cap_report(cfg);
     if all_weak {
         outln!("  note          even the strongest preset here shares the host kernel; for a");
@@ -5978,6 +5979,73 @@ fn sandbox_report(cfg: &Config) {
     outln!("");
     enforcement_matrix_report(cfg);
     stage_worker_access_report(cfg);
+}
+
+/// Report the empty executable-config placeholders currently present under
+/// provider homes, along with symlinks that cannot be safely pinned.
+fn agent_exec_config_report() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let mut placeholders = Vec::new();
+    let mut unpinnable = Vec::new();
+    for provider in thegn_core::account::providers() {
+        let mut dirs = Vec::new();
+        if let Ok(value) = std::env::var(provider.home_env)
+            && !value.is_empty()
+        {
+            dirs.push(std::path::PathBuf::from(thegn_core::util::expand_tilde(
+                &value,
+            )));
+        } else {
+            dirs.push(std::path::PathBuf::from(&home).join(provider.default_dir));
+        }
+        for dir in dirs {
+            for entry in thegn_core::sandbox_mounts::agent_exec_config_entries(provider.id) {
+                let path = dir.join(entry.path);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        unpinnable.push(path.display().to_string());
+                    }
+                    Ok(metadata) => match entry.kind {
+                        thegn_core::sandbox_mounts::AgentExecConfigKind::File
+                            if metadata.is_file()
+                                && entry.placeholder.is_some_and(|expected| {
+                                    std::fs::read(&path)
+                                        .is_ok_and(|bytes| bytes == expected.as_bytes())
+                                }) =>
+                        {
+                            placeholders.push(path.display().to_string());
+                        }
+                        thegn_core::sandbox_mounts::AgentExecConfigKind::Directory
+                            if metadata.is_dir()
+                                && std::fs::read_dir(&path)
+                                    .is_ok_and(|mut entries| entries.next().is_none()) =>
+                        {
+                            placeholders.push(path.display().to_string());
+                        }
+                        _ => {}
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        target: "thegn::sandbox",
+                        path = %path.display(),
+                        %error,
+                        "could not inspect agent executable config for doctor"
+                    ),
+                }
+            }
+        }
+    }
+    if !placeholders.is_empty() || !unpinnable.is_empty() {
+        outln!("  agent config  executable-config placeholders and unpinnable entries");
+        for path in placeholders {
+            outln!("    placeholder  {path}");
+        }
+        for path in unpinnable {
+            outln!("    symlink      {path} (cannot be pinned)");
+        }
+    }
 }
 
 fn compiler_cache_report(cfg: &Config, config_path: &std::path::Path, cli_overrides: &[String]) {

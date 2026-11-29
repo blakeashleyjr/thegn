@@ -6963,7 +6963,7 @@ pub fn launch_spec_full(
             )?,
         }
     }
-    let resolved = (!loc.is_remote())
+    let mut resolved = (!loc.is_remote())
         .then_some(db.as_ref())
         .flatten()
         .map(|db| {
@@ -6976,9 +6976,6 @@ pub fn launch_spec_full(
         && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
     {
         let mut config_dirs = Vec::new();
-        if let Some(dir) = thegn_core::account::effective_config_dir(provider) {
-            config_dirs.push(PathBuf::from(dir));
-        }
         for (key, dir) in &resolved.overrides {
             if key == provider.home_env && Path::new(dir).is_absolute() {
                 let path = PathBuf::from(dir);
@@ -6987,10 +6984,61 @@ pub fn launch_spec_full(
                 }
             }
         }
+        if let Ok(value) = std::env::var(provider.home_env)
+            && !value.is_empty()
+        {
+            let path = PathBuf::from(thegn_core::util::expand_tilde(&value));
+            if path.is_absolute() && !config_dirs.contains(&path) {
+                config_dirs.push(path);
+            }
+        } else if let Ok(home) = std::env::var("HOME") {
+            let path = PathBuf::from(home).join(provider.default_dir);
+            if path.is_absolute() && !config_dirs.contains(&path) {
+                config_dirs.push(path);
+            }
+        }
         for dir in config_dirs {
-            for notice in
-                crate::agent_exec_config::prepare_for_placement(provider.id, &dir, loc.is_local())
-            {
+            // The config home may not exist on a first launch. Create it at
+            // admission with owner-only permissions before preparing entries.
+            if let Err(error) = crate::agent_exec_config::ensure_config_dir(&dir) {
+                let notice = format!(
+                    "could not prepare {}: {error}; executable-config pins skipped",
+                    dir.display()
+                );
+                tracing::warn!(target: "thegn::sandbox", %notice, "agent executable config preparation failed");
+                for entry in thegn_core::sandbox_mounts::agent_exec_config_entries(provider.id) {
+                    let failed = dir.join(entry.path).to_string_lossy().into_owned();
+                    resolved.mounts.retain(|mount| mount.dest != failed);
+                }
+                crate::launch_notice::post(worktree, &notice);
+                continue;
+            }
+            let preparation =
+                crate::agent_exec_config::prepare_for_placement(provider.id, &dir, !loc.is_remote());
+            for failed in &preparation.failed {
+                let failed = failed.to_string_lossy();
+                resolved.mounts.retain(|mount| mount.dest != failed);
+            }
+            let (pins, _) = thegn_core::sandbox_mounts::agent_exec_config_paths(provider.id, &dir);
+            for path in pins {
+                let path = path.to_string_lossy().into_owned();
+                if preparation
+                    .failed
+                    .iter()
+                    .any(|failed| failed.to_string_lossy() == path)
+                {
+                    continue;
+                }
+                if !resolved.mounts.iter().any(|mount| mount.dest == path) {
+                    resolved.mounts.push(thegn_core::sandbox::Mount {
+                        host: path.clone(),
+                        dest: path,
+                        ro: true,
+                        cache: false,
+                    });
+                }
+            }
+            for notice in preparation.notices {
                 crate::launch_notice::post(worktree, &notice);
             }
         }

@@ -641,6 +641,16 @@ pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
     ),
 ];
 
+/// The pure executable-config plan for one provider. Host admission owns all
+/// filesystem writes; callers use this table to decide which entries to create.
+pub fn agent_exec_config_entries(provider_id: &str) -> &'static [AgentExecConfigEntry] {
+    AGENT_EXEC_CONFIG
+        .iter()
+        .find(|(id, _)| *id == provider_id)
+        .map(|(_, entries)| *entries)
+        .unwrap_or(&[])
+}
+
 /// Existing executable-config entries for a provider. Symlinks are reported
 /// and omitted because rebinding their target would pin the wrong inode.
 pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {

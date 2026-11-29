@@ -198,6 +198,28 @@ A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted 
   shared config
 - **THEN** the write fails by design
 
+### Requirement: Host-executed agent config stays read-only in sandboxes
+
+For local agent placements, listed executable-config entries in the agent's
+config home SHALL be pinned read-only after writable config-home mounts are
+composed. Missing entries SHALL be created once during launch admission: files
+use valid empty format contents and mode `0600`, and directories use mode
+`0700`. A symlinked entry or an entry that cannot be created SHALL be reported
+and omitted from the pin plan; under the default `standard` accident guard the
+launch proceeds. Remote placements SHALL NOT create local placeholders.
+
+#### Scenario: Missing host executable config is prepared and pinned
+
+- **WHEN** a local agent placement admits a launch with a missing listed
+  executable-config entry
+- **THEN** thegn creates it once with valid empty contents and pins it read-only
+  after the writable config-home mount, and reports the creation
+
+#### Scenario: Symlinked executable config is unpinnable
+
+- **WHEN** a listed executable-config entry is a symlink
+- **THEN** thegn reports it and does not pin it
+
 ### Requirement: Sealed profiles hide the host HOME
 
 The `sealed` and `sealed-tunnel` profiles SHALL NOT expose the ambient host
