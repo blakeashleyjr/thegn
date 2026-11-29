@@ -42,3 +42,28 @@
   read-only in this environment. No commit SHA is available.
 - No AgentMemory tool or local AgentMemory record is available in this
   environment; this handoff retains the source paths and test evidence.
+
+## Review follow-up
+
+- Kept the new sandbox behavior in this change's delta spec and restored the
+  accepted sandbox spec to its base-branch content.
+- Registered this active change in `delivery/index.json`. THE-251 is outside
+  the checked-in active issue inventory, and the local tracker daemon was
+  unavailable, so the delivery entry records an explicit owner-mapping
+  rationale instead of guessing a project.
+- `python3 scripts/delivery_state.py validate`, targeted strict OpenSpec
+  validation, rustfmt, and `git diff --check` pass. The all-changes strict
+  OpenSpec run still reports 12 failures outside this change; this change
+  validates successfully in that run.
+- `cargo check -p thegn-svc --lib --no-default-features` and
+  `cargo check -p thegn-svc --tests --no-default-features` pass with the review
+  changes. The focused nextest run was stopped after the test-profile build
+  stalled silently while compiling `thegn-svc`; the lane's earlier handoff
+  records the original reaper test passing before this review strengthened it
+  to exercise the spawn wrapper.
+- `cargo check -p thegn-svc --lib --no-default-features --target
+  x86_64-pc-windows-gnu` passes and compiles the non-Unix `taskkill` branch. It
+  reports the existing `thegn-core::fsperm::owner_uid_allowed` dead-code
+  warning.
+- Review commit creation was retried and remains blocked by the read-only
+  shared Git worktree index.
