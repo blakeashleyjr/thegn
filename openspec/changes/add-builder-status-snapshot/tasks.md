@@ -2,12 +2,14 @@
 
 ## 1. Probe
 
-- [ ] 1.1 `HEADROOM_SCRIPT` emits `RUNNING=` and `QUEUED=` from the job
+- [x] 1.1 `HEADROOM_SCRIPT` emits `RUNNING=` and `QUEUED=` from the job
       runner's queue files and run markers.
 - [x] 1.2 `host_probe::parse_job_counts` requires both keys.
-- [ ] 1.3 Contract test: the script reads the runner's state dir and its
-      output parses. The current worktree has no SSH job runner to bind this
-      probe to.
+- [x] 1.3 Contract test: the script reads the runner's state dir and its
+      output parses as headroom plus job counts.
+- [x] 1.4 `HostRunner::probe_builder_sample` returns the complete sample from
+      one bounded headroom-script exec; SSH reaches it through the existing
+      ControlMaster.
 
 ## 2. State machine and snapshot
 
@@ -25,8 +27,9 @@
 
 ## 4. Follow-ups
 
-- [ ] 4.1 Poll each ssh builder on a background task through its ControlMaster;
-      keep one `BuilderTrack` per ssh env in the daemon.
+- [ ] 4.1 Schedule recurring polls for each ssh builder on a background task;
+      keep one `BuilderTrack` per ssh env in the daemon and call
+      `probe_builder_sample` through its ControlMaster.
 - [ ] 4.2 Expose the snapshot: `thegn` CLI verb and a doctor line per builder.
 - [ ] 4.3 Surface stale and down in the UI.
 - [ ] 4.4 Decide whether to add the builder's own timestamp as a cross-check

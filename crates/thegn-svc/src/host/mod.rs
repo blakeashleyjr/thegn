@@ -72,6 +72,13 @@ pub trait HostRunner: Send {
     fn probe_headroom(&mut self) -> Result<thegn_core::host_probe::Headroom, ClassifiedErr> {
         Err("headroom probe unsupported for this reach".into())
     }
+    /// Probe headroom and the SSH runner queue in one round trip. Unsupported
+    /// reaches cannot refresh a builder heartbeat with partial telemetry.
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        Err("builder status probe unsupported for this reach".into())
+    }
 }
 
 /// Build the runner for a reach. `Reach::Iroh` LOWERS to ssh over a local
@@ -1313,6 +1320,19 @@ impl HostRunner for OciRunner {
             .map_err(|e| format!("headroom: {e}").into())
     }
 
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        let out = self
+            .exec(HEADROOM_SCRIPT, Duration::from_secs(15))
+            .map_err(|f| f.cerr("builder status"))?;
+        if !out.ok {
+            return Err(out.cerr("builder status"));
+        }
+        thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .map_err(|e| format!("builder status: {e}").into())
+    }
+
     fn install_runtime(
         &mut self,
         kind: RuntimeKind,
@@ -1609,8 +1629,16 @@ mod tests {
         )
         .expect("headroom script runs");
         assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
-        thegn_core::host_probe::parse_job_counts(&out.stdout)
-            .expect("RUNNING and QUEUED must be emitted");
+        let sample = thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .expect("headroom, RUNNING and QUEUED must be emitted");
+        assert!(sample.headroom.cpus >= 1);
+        assert!(sample.headroom.mem_total_kb > 0);
+
+        let mut runner = OciRunner::new(Placement::Local);
+        let combined = runner
+            .probe_builder_sample()
+            .expect("runner returns headroom and queue counts together");
+        assert!(combined.headroom.cpus >= 1);
     }
 
     #[test]

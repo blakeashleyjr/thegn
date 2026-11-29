@@ -120,6 +120,23 @@ pub struct JobCounts {
     pub queued: u32,
 }
 
+/// One builder status poll: host capacity and SSH runner queue counts from
+/// the same headroom script invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderSample {
+    pub headroom: Headroom,
+    pub jobs: JobCounts,
+}
+
+/// Parse one complete builder poll. Both halves must be present so a partial
+/// script result cannot refresh the heartbeat with incomplete telemetry.
+pub fn parse_builder_sample(out: &str) -> Result<BuilderSample, String> {
+    Ok(BuilderSample {
+        headroom: parse_headroom(out)?,
+        jobs: parse_job_counts(out)?,
+    })
+}
+
 /// Parse the `RUNNING=` and `QUEUED=` keys the headroom script appends. Both
 /// are required: a silently missing key would read as an empty queue on a
 /// busy builder, the same hazard as a missing `LOAD1_MILLI`.
@@ -318,6 +335,24 @@ mod tests {
         for junk in ["", "RUNNING=1\n", "QUEUED=1\n", "RUNNING=x\nQUEUED=1\n"] {
             assert!(parse_job_counts(junk).is_err(), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn builder_sample_requires_headroom_and_job_counts() {
+        let out = format!("{FULL}RUNNING=3\nQUEUED=4\n");
+        let sample = parse_builder_sample(&out).unwrap();
+        assert_eq!(sample.headroom.cpus, 8);
+        assert_eq!(sample.headroom.load1_milli, 2500);
+        assert_eq!(sample.headroom.disk_free_bytes, 100_000_000_000);
+        assert_eq!(
+            sample.jobs,
+            JobCounts {
+                running: 3,
+                queued: 4
+            }
+        );
+        assert!(parse_builder_sample(&FULL).is_err());
+        assert!(parse_builder_sample("RUNNING=3\nQUEUED=4\n").is_err());
     }
 
     #[test]
