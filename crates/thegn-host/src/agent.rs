@@ -7013,8 +7013,11 @@ pub fn launch_spec_full(
                 crate::launch_notice::post(worktree, &notice);
                 continue;
             }
-            let preparation =
-                crate::agent_exec_config::prepare_for_placement(provider.id, &dir, !loc.is_remote());
+            let preparation = crate::agent_exec_config::prepare_for_placement(
+                provider.id,
+                &dir,
+                !loc.is_remote(),
+            );
             for failed in &preparation.failed {
                 let failed = failed.to_string_lossy();
                 resolved.mounts.retain(|mount| mount.dest != failed);
