@@ -698,7 +698,7 @@ fn warm_emit_allocations_scale_with_style_runs() {
 }
 
 #[test]
-fn emit_changed_cells_cost_one_allocation_each() {
+fn emit_changed_cells_reuse_attributes_without_cell_allocations() {
     let mut grid = CellGrid::new(12, 1);
     grid.view(Rect::full(12, 1))
         .put_str(0, 0, "abcdefghijkl", CellStyle::default());
@@ -722,9 +722,10 @@ fn emit_changed_cells_cost_one_allocation_each() {
         emitter.emit(&grid, Rect::full(12, 1), &mut surface, 0, 0)
     });
     assert!(
-        counts.allocation_calls <= 4,
-        "three changed cells allow one row-table allocation plus one cell allocation each: {counts:?}"
+        counts.allocation_calls <= 1 && counts.realloc_calls == 0,
+        "three changed cells allow only the screen-cell row table: {counts:?}"
     );
+    assert_eq!(rows(&mut surface)[0], "axcdeyghijzl");
 }
 
 #[test]
