@@ -316,9 +316,9 @@ pub fn resolve_for_root<'a>(
     }
 }
 
-/// Compare checkout paths by filesystem identity when both paths exist, and
-/// use the caller's lexical or repository-aware comparison when either path
-/// cannot be canonicalized.
+/// Compare checkout paths canonically when both paths exist, and use the
+/// caller's lexical or repository-aware comparison when either path cannot be
+/// canonicalized.
 fn same_checkout_paths(
     bound: &Path,
     root: &Path,
