@@ -2316,10 +2316,12 @@ fn valid_remote_component(name: &str) -> bool {
     let windows_reserved = ["CON", "PRN", "AUX", "NUL"]
         .into_iter()
         .any(|reserved| windows_stem.eq_ignore_ascii_case(reserved))
-        || (1..=9).any(|number| {
-            windows_stem.eq_ignore_ascii_case(&format!("COM{number}"))
-                || windows_stem.eq_ignore_ascii_case(&format!("LPT{number}"))
-        });
+        || ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+            .into_iter()
+            .any(|number| {
+                windows_stem.eq_ignore_ascii_case(&format!("COM{number}"))
+                    || windows_stem.eq_ignore_ascii_case(&format!("LPT{number}"))
+            });
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -2336,12 +2338,23 @@ fn valid_remote_component(name: &str) -> bool {
 }
 
 /// A conservative collision key for names that alias on common host filesystems.
-/// NFC handles canonically equivalent Unicode spellings; lowercase catches
-/// case-insensitive volumes. Names are still preserved verbatim when published.
+/// Compatibility normalization and case folding catch canonically equivalent,
+/// compatibility-equivalent, and case-insensitive aliases. Names are still
+/// preserved verbatim when published.
 fn remote_component_collision_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
-    name.nfc().collect::<String>().to_lowercase()
+    let mut key = String::new();
+    for ch in name.nfkc().flat_map(char::to_lowercase) {
+        match ch {
+            // Unicode default case folding maps both forms to small sigma and
+            // expands sharp s. Rust's lowercase mapping alone does neither.
+            '\u{03c2}' => key.push('\u{03c3}'),
+            '\u{00df}' => key.push_str("ss"),
+            _ => key.push(ch),
+        }
+    }
+    key
 }
 
 /// Join a remote base dir and a relative path into a clean remote path.
@@ -10076,6 +10089,11 @@ mod tests {
                 size: 4,
             }],
             vec![FileEntry {
+                name: "COM¹.txt".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
                 name: "trailing.".into(),
                 is_dir: false,
                 size: 4,
@@ -10208,6 +10226,7 @@ mod tests {
             "\\\\server\\share",
             "NUL",
             "COM1.txt",
+            "COM¹.txt",
             "x:stream",
         ] {
             assert!(!valid_remote_component(name), "accepted {name:?}");
@@ -10237,7 +10256,7 @@ mod tests {
     #[tokio::test]
     async fn sync_reconcile_rejects_case_and_unicode_aliases_before_publish() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        for names in [["A", "a"], ["é", "e\u{301}"]] {
+        for names in [["A", "a"], ["é", "e\u{301}"], ["σ", "ς"], ["ß", "SS"]] {
             let temp = tempfile::tempdir().unwrap();
             let provider = ListingProvider::new(
                 names
