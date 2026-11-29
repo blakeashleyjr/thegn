@@ -396,6 +396,19 @@ pub trait WorktreeAuxStore {
         identity: &MergeEnqueueIdentity,
     ) -> Result<()>;
 
+    /// Enqueue a local candidate while validating its issue's Lead proof in
+    /// the same database transaction as the queue write.
+    fn enqueue_merge_candidate_with_identity_and_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()>;
+
     /// Read the recorded identity. `None` means either identity column is NULL.
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>>;
 

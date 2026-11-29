@@ -902,6 +902,45 @@ impl WorktreeAuxStore for Db {
         )
     }
 
+    fn enqueue_merge_candidate_with_identity_and_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()> {
+        Self::validate_merge_candidate(branch, candidate)?;
+        anyhow::ensure!(
+            valid_claim_text(&identity.common_dir, 4096)
+                && valid_claim_text(&identity.admin_dir, 4096),
+            "invalid merge enqueue identity"
+        );
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+            enqueue_merge_row(
+                self,
+                worktree,
+                branch,
+                target_branch,
+                Some(candidate),
+                Some(identity),
+            )
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK")?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>> {
         let pair = self
             .conn()
