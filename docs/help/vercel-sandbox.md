@@ -6,14 +6,13 @@ parent: sandboxing
 
 # Vercel sandboxes
 
-> **Dev channel only.** Provider environments are removed on the stable channel;
-> set `THEGN_CHANNEL=dev` to use them. See [[release-channels]].
+> **Stable since alpha.132.** Vercel Sandbox environments are opt-in and require
+> a Vercel access token plus team and project IDs. See [[release-channels]].
 
 An environment with `provider = "vercel"` runs a worktree in a Vercel Sandbox
 microVM. thegn drives it through Vercel's HTTP API and a hidden `thegn
-vercel-exec` bridge; there is no SSH. Vercel environments are supported on the
-stable channel, including `thegn job run` with a Vercel runner (see
-[[release-channels]]).
+vercel-exec` bridge; there is no SSH. The alpha.144 release proofs pass live
+on Linux and macOS.
 
 ## Setup
 
@@ -46,7 +45,9 @@ size = "2"
 
 - Terminal panes (an interactive PTY) and headless agent lanes.
 - The repo is copied in as a git bundle. Nothing is cloned inside the VM.
-- A stopped sandbox keeps its filesystem and resumes when you open a pane (resume behaviour is unverified).
+- A stopped sandbox resumes when you open a pane. The alpha.144 live proof
+  confirms Vercel reports it running after resume; filesystem persistence
+  across resume has not been verified live.
 
 ## What does not
 
@@ -125,10 +126,10 @@ branch fast-forwards. See [[sandboxing]].
   WARN rather than fail when a field is missing.
   Steps `8s` and `8r` prove that a stop and a resume reached Vercel.
 - **Fixtures.** `crates/thegn-svc/tests/fixtures/vercel/README.md` records
-  that those JSON files are the shapes thegn parses, not captured bodies.
-  After the first live run (THE-2234), replace each file with a captured body
-  (secrets removed) so a parse change fails CI instead of the next paid run.
-  Until then the destroy proof is UNVERIFIED live.
+  that those JSON files are the shapes thegn parses, not captured bodies. A
+  captured body (with secrets removed) would make a parse change fail CI
+  instead of waiting for the next paid run. The alpha.144 live proof covers
+  destruction in step 9 and the resulting fleet state in step 9c.
 
 ## Model credentials
 
@@ -388,15 +389,15 @@ and the usage report for job sandboxes are not done yet.
 
 ## Unverified
 
-The client was checked against Vercel's published API document on 2026-11-19
-and corrected where it differed. It has still not been run against a live
-account. Not yet checked on a live account; each is shown as unverified:
+The alpha.144 live release proof covers sandbox creation, the first command,
+stop and resume on Linux and macOS. Remaining live questions:
 
 - Whether the interactive PTY WebSocket works as implemented (hence the stream
   fallback), and the real WebSocket host (the default suffix list may narrow).
+- Whether filesystem contents persist across a resume.
 - Sandbox-name and tag charsets, upload and output size limits, and the token
   scopes required.
-- Whether resume behaves as described, and whether Nix works in the image.
+- Whether Nix works in the image.
 - 429 behaviour in practice, and whether deleting a sandbox also removes its
   snapshots.
 - Upload: that claude needs nothing beyond `.credentials.json` and

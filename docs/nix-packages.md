@@ -63,10 +63,11 @@ cross-build.
 ## Module defaults and stable users
 
 The Home Manager and nix-darwin modules default `programs.thegn.package` to
-`.#default`. Stable-channel builds clamp provider and remote features off by
-default, so the bridge included beside the stable default package is inert for
-stable users. Observe and plugin app tabs are available in stable; provider and
-remote features remain experimental and dev-channel only.
+`.#default`. Stable-channel builds support Sprites, Vercel and SSH/mosh remote
+environments; provider environments are opt-in and need their credentials. The
+adjacent bridge, where the package supplies one, serves those environments.
+Other provider features and experimental remote features remain dev-channel
+only.
 
 ## Platform limits
 

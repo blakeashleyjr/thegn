@@ -226,9 +226,11 @@ teardown, or session edges.
 
 ## Sprites
 
-A sprites env (`provider = "sprites"`, `placement = "provider"`) is paid, so
-thegn is strict about what it creates and deletes. Nothing in this section has
-been verified live against the real Sprites API yet.
+A Sprites env (`provider = "sprites"`, `placement = "provider"`) is stable since
+alpha.132 and opt-in; it requires Sprites credentials. The alpha.144 release
+proofs pass live on Linux and macOS. On a fresh account, first-time setup takes
+about one to two minutes, with a usable shell after about 20 seconds. Because
+Sprites is paid, thegn is strict about what it creates and deletes.
 
 - **First `env up` timing.** A first create on a fresh account takes about
   one to two minutes before everything is done, and your shell is usable after
@@ -399,7 +401,7 @@ It also checks the fleet `down` and `unrecorded` states and the read-only
 listing test (`SpritesProvider::with_list_page_size`, `max_results=n` on every
 list page, `#[ignore]`d and read-only) compares paged and unpaged results.
 
-Newer steps (dev channel, unverified live until a paid run passes them):
+Additional live-script checks (a pass covers only the paths it exercises):
 
 - `4b` checks that `sprite-exec` returns the command's exit status (3) and its
   stderr to the caller, accepting the remote command's error text on either
@@ -456,8 +458,9 @@ stay plan-only without the spend flags.
 
 ### Retry, inspect, drain and provision
 
-Unverified live. All of this works on both channels for Sprites and Vercel
-environments.
+These behaviors are available on the stable channel for Sprites and Vercel
+environments. Live proofs cover the release paths; individual provider edge
+cases remain called out below where they have not been exercised.
 
 - **Retry failed pull-backs.** The palette action "Retry failed pull-backs"
   (`retry-pullbacks`, no default chord) runs the same code as
@@ -524,9 +527,10 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
 
 ### Adopt, the daily loop and release
 
-Everything below is unverified live. It works on both channels for Sprites and
-Vercel environments; the Fly and machine0 parts need the dev channel
-(`THEGN_CHANNEL=dev`).
+These features are available on the stable channel for Sprites and Vercel
+environments; Fly and machine0 parts need the dev channel
+(`THEGN_CHANNEL=dev`). Live proofs cover the release paths, while individual
+provider edge cases remain called out below where they have not been exercised.
 
 - **Adopt.** `thegn env adopt <sprite> --env <S> [--yes] [--json]` records a
   sprite you made elsewhere so thegn may manage it. It reads the sprite (a 404
