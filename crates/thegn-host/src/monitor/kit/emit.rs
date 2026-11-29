@@ -179,7 +179,34 @@ impl Emitter {
                 let text = ch.encode_utf8(&mut encoded);
                 let dest = &mut dest_row[x + col];
                 if dest.attrs() != &self.attrs || dest.str() != text {
-                    *dest = Cell::new(ch, self.attrs.clone());
+                    // CellAttributes boxes truecolor values, so cloning the
+                    // style allocates for every changed screen cell. Keep the
+                    // destination's storage and copy the emitter's fields in
+                    // place; single-cell glyphs are stored inline by Cell.
+                    let attrs = dest.attrs_mut();
+                    attrs.set_hyperlink(None);
+                    attrs.clear_images();
+                    attrs.set_underline_color(ColorAttribute::Default);
+                    attrs.set_intensity(self.attrs.intensity());
+                    attrs.set_underline(self.attrs.underline());
+                    attrs.set_blink(self.attrs.blink());
+                    attrs.set_italic(self.attrs.italic());
+                    attrs.set_reverse(self.attrs.reverse());
+                    attrs.set_strikethrough(self.attrs.strikethrough());
+                    attrs.set_invisible(self.attrs.invisible());
+                    attrs.set_wrapped(self.attrs.wrapped());
+                    attrs.set_overline(self.attrs.overline());
+                    attrs.set_semantic_type(self.attrs.semantic_type());
+                    attrs.set_vertical_align(self.attrs.vertical_align());
+                    attrs.set_foreground(self.attrs.foreground());
+                    attrs.set_background(self.attrs.background());
+                    attrs.set_underline_color(self.attrs.underline_color());
+
+                    if dest.str() != text {
+                        let mut replacement = Cell::new(ch, CellAttributes::blank());
+                        std::mem::swap(replacement.attrs_mut(), dest.attrs_mut());
+                        *dest = replacement;
+                    }
                 }
             }
         }
