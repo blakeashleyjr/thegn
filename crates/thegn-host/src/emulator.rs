@@ -16,7 +16,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One styled cell, renderer-agnostic.
@@ -195,6 +195,10 @@ pub trait PaneEmulator: Send {
     fn snapshot_cursor(&self) -> (u16, u16) {
         self.cursor()
     }
+    /// Whether the inner application had its cursor visible in the last grid snapshot.
+    fn snapshot_cursor_visible(&self) -> bool {
+        true
+    }
     /// Scroll the viewport up into history by `n` rows (copy-mode / scrollback).
     fn scroll_up(&mut self, _n: usize) {}
     /// Scroll the viewport back down toward the live tail by `n` rows.
@@ -334,6 +338,7 @@ pub struct AlacrittyEmulator {
     /// keeps the render hot path lock-free — same pattern as the undercurl
     /// atomic in `seg.rs` and the caps atomics in `caps.rs`.
     snap_cursor: AtomicU32,
+    snap_cursor_visible: AtomicBool,
 }
 
 /// `snap_cursor` sentinel: no snapshot has been taken yet, so
@@ -386,6 +391,7 @@ impl AlacrittyEmulator {
             parser: Processor::new(),
             title,
             snap_cursor: AtomicU32::new(NO_SNAP_CURSOR),
+            snap_cursor_visible: AtomicBool::new(true),
         }
     }
 }
@@ -518,6 +524,10 @@ impl PaneEmulator for AlacrittyEmulator {
             pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
             Ordering::Relaxed,
         );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
+            Ordering::Relaxed,
+        );
         let mut out = Vec::with_capacity(rows);
         for row in 0..rows {
             let mut line = Vec::with_capacity(cols);
@@ -546,6 +556,10 @@ impl PaneEmulator for AlacrittyEmulator {
         let cursor = grid.cursor.point;
         self.snap_cursor.store(
             pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
+            Ordering::Relaxed,
+        );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
             Ordering::Relaxed,
         );
         out.rows = rows;
@@ -600,6 +614,10 @@ impl PaneEmulator for AlacrittyEmulator {
             pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
             Ordering::Relaxed,
         );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
+            Ordering::Relaxed,
+        );
         for &(row, left, right) in &out.damaged_rows {
             if row >= rows || left >= cols || right < left {
                 continue;
@@ -647,6 +665,10 @@ impl PaneEmulator for AlacrittyEmulator {
             NO_SNAP_CURSOR => self.cursor(),
             packed => unpack_cursor(packed),
         }
+    }
+
+    fn snapshot_cursor_visible(&self) -> bool {
+        self.snap_cursor_visible.load(Ordering::Relaxed)
     }
 
     fn scroll_up(&mut self, n: usize) {
