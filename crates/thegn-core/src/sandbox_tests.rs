@@ -1843,14 +1843,14 @@ fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
     s.read_only_root = true;
     s.mounts = vec![
         Mount {
-            host: "/home/user/.claude/shell-snapshots".into(),
-            dest: "/home/user/.claude/shell-snapshots".into(),
+            host: "/home/user/.claude".into(),
+            dest: "/home/user/.claude".into(),
             ro: false,
             cache: false,
         },
         Mount {
-            host: "/home/user/.claude/shell-snapshots".into(),
-            dest: "/home/user/.claude/shell-snapshots".into(),
+            host: "/home/user/.claude/settings.json".into(),
+            dest: "/home/user/.claude/settings.json".into(),
             ro: true,
             cache: false,
         },
@@ -1859,13 +1859,72 @@ fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
     assert!(
         props
             .iter()
-            .any(|p| p == "ReadWritePaths=/home/user/.claude/shell-snapshots")
+            .any(|p| p == "ReadWritePaths=/home/user/.claude")
     );
     assert!(
         props
             .iter()
-            .any(|p| p == "ReadOnlyPaths=/home/user/.claude/shell-snapshots")
+            .any(|p| p == "ReadOnlyPaths=/home/user/.claude/settings.json")
     );
+}
+
+#[test]
+fn bwrap_and_oci_keep_agent_exec_config_pins_after_writable_parent() {
+    let config_dir = "/home/user/.claude";
+    let settings = format!("{config_dir}/settings.json");
+    let hooks = format!("{config_dir}/hooks");
+    for backend in [Backend::Bwrap, Backend::Podman] {
+        let mut s = spec(backend);
+        s.mounts.extend([
+            Mount {
+                host: config_dir.into(),
+                dest: config_dir.into(),
+                ro: false,
+                cache: false,
+            },
+            Mount {
+                host: settings.clone(),
+                dest: settings.clone(),
+                ro: true,
+                cache: false,
+            },
+            Mount {
+                host: hooks.clone(),
+                dest: hooks.clone(),
+                ro: true,
+                cache: false,
+            },
+        ]);
+
+        let argv = backend_enter_argv(&s, "true").unwrap();
+        match backend {
+            Backend::Bwrap => {
+                let parent = argv
+                    .windows(3)
+                    .position(|args| args == ["--bind", config_dir, config_dir])
+                    .unwrap();
+                let settings_pin = argv
+                    .windows(3)
+                    .position(|args| args == ["--ro-bind", settings.as_str(), settings.as_str()])
+                    .unwrap();
+                let hooks_pin = argv
+                    .windows(3)
+                    .position(|args| args == ["--ro-bind", hooks.as_str(), hooks.as_str()])
+                    .unwrap();
+                assert!(parent < settings_pin && settings_pin < hooks_pin);
+            }
+            Backend::Podman => {
+                let parent = format!("{config_dir}:{config_dir}");
+                let settings_pin = format!("{settings}:{settings}:ro");
+                let hooks_pin = format!("{hooks}:{hooks}:ro");
+                let parent_index = argv.iter().position(|arg| arg == &parent).unwrap();
+                let settings_index = argv.iter().position(|arg| arg == &settings_pin).unwrap();
+                let hooks_index = argv.iter().position(|arg| arg == &hooks_pin).unwrap();
+                assert!(parent_index < settings_index && settings_index < hooks_index);
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
