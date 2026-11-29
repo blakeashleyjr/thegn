@@ -7,6 +7,22 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.147] — 2026-11-29
+
+Sandboxed agents can no longer change their own hooks or settings, provider downloads refuse more unsafe paths, and several smaller fixes.
+
+### Security
+
+- In `standard` and `open` sandboxes, an agent's hooks, settings, commands, plugins, skills and MCP config are read-only. Its config directory stays writable for session state.
+- Provider downloads refuse Windows device names and NTFS stream paths, and a download stops when a file's size changes between listing and reading.
+- The merge driver re-checks the branch identity at launch, so a branch switched after the check cannot start the fixer.
+
+### Fixed
+
+- A trusted overlay's `repo_path` matches when it reaches the checkout through a symlink, such as `/tmp` or `/var` on macOS.
+- `thegn doctor` warns about mosh persistence only when the SSH env uses `transport = "mosh"`.
+- Sidebar refresh scans at most two stale worktrees per pass, always including the active one, so a large registry no longer slows hydration.
+
 ## [0.1.0-alpha.146] — 2026-11-29
 
 A hardening release: trusted workspace overlays, merges, installers, sandboxes and provider credentials are bound to the exact checkout, branch or file they were approved for. The usage overlay is reworked, and the help pages now say that Sprites and Vercel are stable.
