@@ -921,7 +921,7 @@ impl WorktreeAuxStore for Db {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
-            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, proof)?;
+            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
             enqueue_merge_row(
                 self,
                 worktree,

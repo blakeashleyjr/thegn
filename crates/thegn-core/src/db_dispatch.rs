@@ -2703,11 +2703,35 @@ fn active_bound_leases(conn: &rusqlite::Connection, issue_id: &str) -> Result<Ve
 pub(crate) fn validate_issue_lead_proof(
     conn: &rusqlite::Connection,
     issue_id: &str,
+    worktree: &str,
     proof: LeadProof<'_>,
 ) -> Result<()> {
     if !matches!(proof, LeadProof::Fenced { .. }) {
         anyhow::bail!("merge enrollment requires a generation-fenced Lead proof");
     }
+    let mut stmt = conn.prepare(
+        "SELECT issue_id FROM agent_dispatches WHERE worktree_path=?1 \
+         AND status IN (?2,?3,?4,?5,?6)",
+    )?;
+    let lane_issues = stmt
+        .query_map(
+            rusqlite::params![
+                worktree,
+                AgentDispatchStatus::Queued.as_str(),
+                AgentDispatchStatus::Spawning.as_str(),
+                AgentDispatchStatus::Running.as_str(),
+                AgentDispatchStatus::WaitingHuman.as_str(),
+                AgentDispatchStatus::PrOpen.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        lane_issues
+            .iter()
+            .any(|lane_issue| crate::pipeline_identity::same_issue(lane_issue, issue_id)),
+        "merge enrollment worktree is not an active lane for issue {issue_id}"
+    );
     let bound = active_bound_leases(conn, issue_id)?;
     lead_check(conn, &bound, proof, util::now_ms())?;
     Ok(())
@@ -7606,6 +7630,56 @@ mod tests {
                 ..
             }) if *presented == first_generation && *current == current_generation
         ));
+        assert!(db.list_merge_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_enrollment_rejects_a_valid_lead_for_another_worktree() {
+        let (db, _dir) = temp_db();
+        let lease = "repo:linear:WORKTREE";
+        let generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        let proof = LeadProof::Fenced {
+            name: lease,
+            owner: "lead",
+            generation,
+        };
+        db.claim_dispatch_admitted_led(
+            crate::issue::NewDispatch {
+                stage: Some("code"),
+                ..crate::issue::NewDispatch::new("linear:WORKTREE", "/wt/issue", "coder")
+            },
+            2,
+            None,
+            None,
+            None,
+            proof,
+        )
+        .unwrap()
+        .unwrap();
+
+        let candidate = crate::store::MergeCandidate {
+            branch_ref: "refs/heads/feature".into(),
+            candidate_oid: "c".repeat(40),
+        };
+        let identity = crate::store::MergeEnqueueIdentity {
+            common_dir: "/repo/.git".into(),
+            admin_dir: "/repo/.git/worktrees/foreign".into(),
+        };
+        let error = db
+            .enqueue_merge_candidate_with_identity_and_lead(
+                "/wt/other-issue",
+                "feature",
+                "main",
+                &candidate,
+                &identity,
+                "linear:WORKTREE",
+                proof,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not an active lane"));
         assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
