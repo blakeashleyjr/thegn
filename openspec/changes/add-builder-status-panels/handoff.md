@@ -4,9 +4,10 @@
 
 Added Hosts panel render coverage for builder image state, the latest headroom
 and running-job line, sample age, and heartbeat age at Half and Full widths.
-Added a Half-width omission check for builders without headroom or heartbeat
-data. The existing panel snapshot and detail rendering provide these fields;
-this slice adds the missing width coverage.
+Added a Half-width omission check for builders without headroom while retaining
+the independently available heartbeat age. The existing panel snapshot and
+detail rendering provide these fields; this slice adds the missing width
+coverage.
 
 ## Decision
 
@@ -19,10 +20,10 @@ when a builder transitions down or recovers.
 
 - `cargo fmt --all -- --check` — passed.
 - `git diff --check` — passed.
-- Focused `cargo nextest run -p thegn-host ...` — could not complete. The
-  sandbox blocks `sccache`; disabling the Rust wrapper allowed Rust dependency
-  compilation to proceed, then `whisper-rs-sys` failed because the isolated
-  shell has no C standard headers.
+- Focused `RUSTC_WRAPPER= cargo nextest run -p thegn-host
+  builder_status_renders_at_half_and_full_width` — could not complete:
+  `whisper-rs-sys` needs the unavailable C header `stdio.h`; its CMake build
+  also reports `sccache: Operation not permitted`.
 - `nix develop --command just quick thegn-host` — could not start because Nix
   could not create its fetcher lock outside the writable worktree.
 

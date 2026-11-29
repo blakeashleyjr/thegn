@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_without_a_sample_omits_sample_and_heartbeat_rows() {
+    fn builder_without_headroom_omits_sample_rows_but_keeps_heartbeat() {
         let text = render_panel_at(
             vec![HostSnapshot {
                 name: "builder".into(),
@@ -422,6 +422,7 @@ mod tests {
                 target: "builder".into(),
                 state: "ready".into(),
                 image: "thegn/base:v1".into(),
+                heartbeat: Some(thegn_core::util::now() - 5),
                 ..Default::default()
             }],
             75,
@@ -430,8 +431,12 @@ mod tests {
         .join("\n");
 
         assert!(text.contains("thegn/base:v1 · ready"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("  sample   ")),
+            "{text}"
+        );
         assert!(!text.contains("sampled"), "{text}");
-        assert!(!text.contains("beat"), "{text}");
+        assert!(text.contains("beat"), "{text}");
     }
 
     #[test]
