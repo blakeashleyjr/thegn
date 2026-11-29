@@ -1100,6 +1100,22 @@ pub(super) async fn send_input(
             );
         }
     };
+    // An injected message waits out the user's unfinished draft in this pane:
+    // until the pane is quiet, or the hold cap passes (`thegn_core::input_hold`).
+    // The wait is an async sleep, so no other request or the loop is blocked.
+    let held_since = std::time::Instant::now();
+    let mut held = false;
+    while let Ok(Some(wait)) = state.api.injected_hold_remaining(&s, held_since).await {
+        if !held {
+            tracing::info!(
+                target: "thegn::control",
+                session = %s,
+                "held injected input while the user was typing a draft"
+            );
+            held = true;
+        }
+        tokio::time::sleep(wait).await;
+    }
     let sent = if ctx.lead_confined {
         // The bytes passed; the daemon still proves the session is a live
         // worker a Lead opened (and audits either way) before writing.
@@ -2547,10 +2563,10 @@ async fn pump_attach(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
                         Ok(AttachClientMsg::Input { b64 }) => {
-                            if let Ok(bytes) =
-                                base64::engine::general_purpose::STANDARD.decode(&b64)
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                                && let Err(error) = state.api.send_typed_input(&session, bytes).await
                             {
-                                let _ = state.api.send_input(&session, bytes).await; // best-effort: session may be gone; loop exits on next frame
+                                tracing::debug!(%error, session, "attach keystroke send failed");
                             }
                         }
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
@@ -2561,7 +2577,9 @@ async fn pump_attach(
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
                 Some(Ok(Message::Binary(bytes))) => {
-                    let _ = state.api.send_input(&session, bytes.to_vec()).await; // best-effort: session may be gone; loop exits on next frame
+                    if let Err(error) = state.api.send_typed_input(&session, bytes.to_vec()).await {
+                        tracing::debug!(%error, session, "attach keystroke send failed");
+                    }
                 }
                 Some(Ok(_)) => {} // ping/pong handled by axum
                 Some(Err(_)) | None => break, // client gone

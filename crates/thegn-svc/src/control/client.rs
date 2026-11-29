@@ -1022,7 +1022,9 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn send_input(&self, session: &str, bytes: &[u8], enter: bool) -> Result<()> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        self.request(
+        // The daemon may hold an injected send while the user finishes a draft
+        // (up to the input-hold cap), so it gets the long deadline, not the default.
+        self.request_long(
             "POST",
             &format!("/v1/sessions/{session}/input"),
             Some(json!({ "b64": b64, "enter": enter })),

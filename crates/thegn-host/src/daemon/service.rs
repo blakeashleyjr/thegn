@@ -98,6 +98,10 @@ pub(crate) struct SessionEntry {
     /// a daemon restart, which fails closed (the Lead is refused). Cleared by
     /// the first non-Lead `sessions.input` (the user took the session over).
     pub lead_opener: Option<String>,
+    /// The user's unfinished draft in this pane, fed by the keystrokes the user
+    /// types (not by injected sends). Injected sends wait on it, see
+    /// `thegn_core::input_hold`. In memory only, like `lead_opener`.
+    pub draft: thegn_core::input_hold::DraftTracker,
 }
 
 /// What a session id resolves to.
@@ -2338,6 +2342,45 @@ impl ControlApi for DaemonService {
                 })
                 .await;
             Ok(())
+        })
+    }
+
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            // The user's own keystrokes: record them so an injected send to
+            // this pane waits out an unfinished draft (`thegn_core::input_hold`).
+            let now = std::time::Instant::now();
+            if let Some(entry) = self.sessions.lock().await.get_mut(session) {
+                entry.draft.note_keys(&bytes, now);
+            }
+            self.send_input(session, bytes).await
+        })
+    }
+
+    fn injected_hold_remaining<'a>(
+        &'a self,
+        session: &'a str,
+        held_since: std::time::Instant,
+    ) -> BoxFuture<'a, ControlResult<Option<std::time::Duration>>> {
+        Box::pin(async move {
+            let sessions = self.sessions.lock().await;
+            let remaining = sessions.get(session).and_then(|entry| {
+                entry.draft.hold_remaining(
+                    held_since,
+                    std::time::Instant::now(),
+                    &thegn_core::input_hold::HoldConfig {
+                        quiet: std::time::Duration::from_secs(
+                            self.config.daemon.input_hold_quiet_secs,
+                        ),
+                        cap: std::time::Duration::from_secs(self.config.daemon.input_hold_cap_secs),
+                    },
+                )
+            });
+            Ok(remaining)
         })
     }
 
@@ -4670,6 +4713,7 @@ mod tests {
             recipe: None,
             process: None,
             lead_opener: None,
+            draft: Default::default(),
         }
     }
 
@@ -7781,6 +7825,7 @@ mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
 
@@ -9853,6 +9898,7 @@ mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
         tokio::spawn(async move {
