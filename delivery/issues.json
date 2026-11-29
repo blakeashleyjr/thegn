@@ -996,7 +996,8 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "attribute-main-loop-wakeups",
-        "poll-open-pr-feed-once-per-repo-ttl"
+        "poll-open-pr-feed-once-per-repo-ttl",
+        "share-issue-feed-across-repo-worktrees"
       ]
     },
     {

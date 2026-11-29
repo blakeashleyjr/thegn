@@ -2229,6 +2229,19 @@
       "archive_path": "openspec/changes/archive/2026-09-30-serialize-validate-frp-configuration/"
     },
     {
+      "change": "share-issue-feed-across-repo-worktrees",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2775",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Issue and CI feeds poll once per repo and branch at the configured TTL and share results across that repo's worktrees through a write-through cache.",
+      "delivered_at": "2026-11-29"
+    },
+    {
       "change": "ship-release-bridge",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
