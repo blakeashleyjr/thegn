@@ -1814,6 +1814,19 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "quiet-agent-readonly-sandbox-noise",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-11-29",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2667",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Agent runs disable automatic git GC and maintenance in read-only sandboxes, and the Docker shim treats optional ~/.docker setup failures as a quiet no-op."
+    },
+    {
       "change": "recover-sprites-across-instances",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

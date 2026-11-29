@@ -866,6 +866,13 @@
       ]
     },
     {
+      "issue": "THE-2667",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "quiet-agent-readonly-sandbox-noise"
+      ]
+    },
+    {
       "issue": "THE-2683",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
