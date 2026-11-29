@@ -1,0 +1,5 @@
+- [x] Add distinct per-turn source counters while retaining channel item counts.
+- [x] Classify input, elapsed poll deadlines, and otherwise unattributed waker returns.
+- [x] Expose both rates through the existing `thegn::perf` debug surface.
+- [x] Add tests for the idle baseline and per-turn source deduplication.
+- [ ] Collect an idle perf sample and fix the measured top source(s) if they are avoidable.

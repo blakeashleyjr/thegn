@@ -31,9 +31,13 @@ thegn::perf  perf rollup  wakes_per_s renders_per_s render_skips_per_s
 ```
 
 At `debug`, one `perf source` line per active wake source (`Model`, `Watcher`,
-`Stats`, …). Wake-source attribution works by counting messages at each of the
-~24 channel-drain sites (the `TerminalWaker` carries no reason), and CPU is the
-_thread's own_ `CLOCK_THREAD_CPUTIME_ID` charged per subsystem via RAII
+`Stats`, `Input`, `Timer`, `Waker`, …), with both `wakeups_per_s` and
+`items_per_s`. Channel wakeups count distinct loop turns that drained that
+source; multiple sources may coalesce into one turn. The reasonless
+`TerminalWaker` is reported as `Waker` when a poll returns without input before
+its deadline, while elapsed poll deadlines and input events are reported as
+`Timer` and `Input`. Channel item counts remain available to find which drain
+site produced work. CPU is the _thread's own_ `CLOCK_THREAD_CPUTIME_ID` charged per subsystem via RAII
 `perf::measure(Subsys::…)` guards — so an I/O-blocked git fan-out reports the CPU
 it burned, not the wall-clock it waited.
 
