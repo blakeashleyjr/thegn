@@ -944,9 +944,11 @@ dtach` (macOS) or `apt install dtach` (Debian/Ubuntu), or install mosh.
 
 `thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
 ssh target over a short, bounded ssh probe: whether the host is reachable, and
-whether `mosh-server` (mosh transport only), `dtach`, `podman` and `docker` are
-present. If no container runtime is found, the launch halts and names the fix:
-install podman or docker there, or set `[env.<name>.sandbox] backend = "none"`
+whether `mosh-server`, `dtach`, `podman` and `docker` are present. When both
+`mosh-server` and `dtach` are absent, doctor warns that panes end on detach and
+names the install commands above. If no container runtime is found, the launch
+halts and names the fix: install podman or docker there, or set
+`[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers
 `[h] run on host`, which runs that worktree bare on the ssh host (never on your
 machine) for this session only; nothing is remembered.

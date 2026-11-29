@@ -65,7 +65,14 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   and that choice runs the pane bare on the ssh host (never as a local shell)
   for the current session only, with nothing persisted
 - **AND** `thegn doctor` lists each such ssh env with bounded probes for
-  reachability, `mosh-server` (mosh transport), `dtach` and a container runtime
+  reachability, `mosh-server`, `dtach` and a container runtime
+
+#### Scenario: SSH env without dtach or mosh-server warns that panes will end on detach
+
+- **WHEN** `thegn doctor` probes a reachable SSH env and both `dtach` and
+  `mosh-server` are absent
+- **THEN** doctor warns that the SSH pane will end when detached and names
+  `brew install dtach`, `apt install dtach`, or `mosh-server` as fixes
 
 #### Scenario: Chain without host refuses
 
