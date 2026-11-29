@@ -466,7 +466,7 @@ fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
     let relative = resolved
         .strip_prefix(&root)
         .map_err(|_| "escapes the repository")?;
-    let mut current = canonical_root;
+    let mut current = canonical_root.clone();
     for component in relative.components() {
         if let std::path::Component::Normal(part) = component {
             current.push(part);
