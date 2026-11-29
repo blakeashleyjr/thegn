@@ -82,7 +82,13 @@ filter = 'test(merge_sweep::tests::landed_worktree_status_matrix_respects_expiry
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.default.overrides]]
-filter = 'test(/state_db_first_launch_race_process::/) | test(/daemon_first_launch_race_process::/) | test(agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry) | test(/monitor_sampler_tests::/)'
+filter = """
+    test(state_db_first_launch_race_every_launch_gets_a_usable_database) |
+    test(daemon_first_launch_race_converges_with_a_runtime_dir) |
+    test(daemon_first_launch_race_converges_without_a_runtime_dir) |
+    test(agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry) |
+    test(/monitor_sampler_tests::/)
+"""
 test-group = 'heavy'
 
 # `just test-windows-wine`: the workspace tests cross-compiled for
