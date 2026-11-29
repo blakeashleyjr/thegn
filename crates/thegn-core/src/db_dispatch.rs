@@ -2697,6 +2697,22 @@ fn active_bound_leases(conn: &rusqlite::Connection, issue_id: &str) -> Result<Ve
     Ok(leases)
 }
 
+/// Validate a Lead proof against the active lease bindings for an issue. Queue
+/// enrollment uses this inside its own `BEGIN IMMEDIATE` transaction so a
+/// lease change cannot race the queue write.
+pub(crate) fn validate_issue_lead_proof(
+    conn: &rusqlite::Connection,
+    issue_id: &str,
+    proof: LeadProof<'_>,
+) -> Result<()> {
+    if !matches!(proof, LeadProof::Fenced { .. }) {
+        anyhow::bail!("merge enrollment requires a generation-fenced Lead proof");
+    }
+    let bound = active_bound_leases(conn, issue_id)?;
+    lead_check(conn, &bound, proof, util::now_ms())?;
+    Ok(())
+}
+
 fn map_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchNote> {
     Ok(DispatchNote {
         id: r.get(0)?,
@@ -2770,6 +2786,7 @@ mod tests {
     use crate::db::Db;
     use crate::issue::ExitStamp;
     use crate::store::NotificationStore;
+    use crate::store::WorktreeAuxStore as _;
 
     fn temp_db() -> (Db, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -7299,8 +7316,17 @@ mod tests {
             std::thread::spawn(move || {
                 let lease = "repo:linear:RACE";
                 barrier.wait();
-                let acquired = matches!(db.acquire_pipeline_lease(lease, owner, 300), Ok(Ok(())));
-                let proof = LeadProof::Lease { name: lease, owner };
+                let generation = match db.acquire_pipeline_lease_fenced(lease, owner, 300) {
+                    Ok(Ok(generation)) => Some(generation),
+                    Ok(Err(_)) => None,
+                    Err(error) => panic!("pipeline lease acquisition failed: {error}"),
+                };
+                let acquired = generation.is_some();
+                let proof = LeadProof::Fenced {
+                    name: lease,
+                    owner,
+                    generation: generation.unwrap_or(1),
+                };
                 let code_result = db.claim_dispatch_admitted_led(
                     crate::issue::NewDispatch {
                         stage: Some("code"),
@@ -7411,6 +7437,26 @@ mod tests {
                 let resume_ok = matches!(resume_result, Ok(Ok(_)));
                 let resume_conflict = matches!(resume_result, Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some());
                 barrier.wait();
+                let candidate = crate::store::MergeCandidate {
+                    branch_ref: "refs/heads/feature".into(),
+                    candidate_oid: "a".repeat(40),
+                };
+                let identity = crate::store::MergeEnqueueIdentity {
+                    common_dir: "/repo/.git".into(),
+                    admin_dir: "/repo/.git/worktrees/race".into(),
+                };
+                let queue_result = db.enqueue_merge_candidate_with_identity_and_lead(
+                    "/wt/race",
+                    "feature",
+                    "main",
+                    &candidate,
+                    &identity,
+                    "linear:RACE",
+                    proof,
+                );
+                let queue_ok = queue_result.is_ok();
+                let queue_conflict = matches!(queue_result, Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some());
+                barrier.wait();
                 [
                     acquired,
                     code_ok,
@@ -7423,6 +7469,8 @@ mod tests {
                     put_conflict,
                     resume_ok,
                     resume_conflict,
+                    queue_ok,
+                    queue_conflict,
                 ]
             })
         };
@@ -7446,7 +7494,7 @@ mod tests {
         let a = a.join().unwrap();
         let b = b.join().unwrap();
         assert_eq!(usize::from(a[0] as u8) + usize::from(b[0] as u8), 1);
-        for (success, conflict) in [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)] {
+        for (success, conflict) in [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12)] {
             assert_eq!(
                 usize::from(a[success] as u8) + usize::from(b[success] as u8),
                 1
@@ -7493,7 +7541,72 @@ mod tests {
                 .0,
             winner
         );
-        // Queue enrollment (`merge add`) remains outside this lease decision chain.
+        assert_eq!(usize::from(a[11] as u8) + usize::from(b[11] as u8), 1);
+        assert_eq!(usize::from(a[12] as u8) + usize::from(b[12] as u8), 1);
+        assert_eq!(check_db.list_merge_queue().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merge_enrollment_rejects_a_stale_lead_generation_without_writing() {
+        let (db, _dir) = temp_db();
+        let lease = "repo:linear:ENROLL";
+        let first_generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        db.claim_dispatch_admitted_led(
+            crate::issue::NewDispatch::new("linear:ENROLL", "/wt/enroll", "coder"),
+            2,
+            None,
+            None,
+            None,
+            LeadProof::Fenced {
+                name: lease,
+                owner: "lead",
+                generation: first_generation,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        db.release_pipeline_lease_row(lease, "lead").unwrap();
+        let current_generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        assert!(current_generation > first_generation);
+
+        let candidate = crate::store::MergeCandidate {
+            branch_ref: "refs/heads/feature".into(),
+            candidate_oid: "b".repeat(40),
+        };
+        let identity = crate::store::MergeEnqueueIdentity {
+            common_dir: "/repo/.git".into(),
+            admin_dir: "/repo/.git/worktrees/enroll".into(),
+        };
+        let error = db
+            .enqueue_merge_candidate_with_identity_and_lead(
+                "/wt/enroll",
+                "feature",
+                "main",
+                &candidate,
+                &identity,
+                "linear:ENROLL",
+                LeadProof::Fenced {
+                    name: lease,
+                    owner: "lead",
+                    generation: first_generation,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<LeadLeaseConflict>(),
+            Some(LeadLeaseConflict::StaleGeneration {
+                presented,
+                current,
+                ..
+            }) if *presented == first_generation && *current == current_generation
+        ));
+        assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
     // Each round races two fresh connections to one file DB; no process,

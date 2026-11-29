@@ -12,6 +12,21 @@ The whole queue is drivable from a `merge` CLI namespace.
 
 ## Requirements
 
+### Requirement: Pipeline enrollment validates the issue Lead lease atomically
+
+When a pipeline lane enrolls a captured local candidate, the enrollment SHALL
+present its issue-scoped Lead lease name, holder and fencing generation. The
+database SHALL validate that proof in the same write transaction that inserts
+or re-enqueues the merge-queue row. A missing, foreign or stale proof SHALL
+leave the queue unchanged.
+
+#### Scenario: A Lead that lost the lease cannot enroll its lane
+
+- **WHEN** two Leads race for one issue lease and the losing Lead attempts to
+  enroll that issue's lane with its lease proof
+- **THEN** enrollment is refused and the merge queue contains no row written
+  by the losing Lead
+
 ### Requirement: Worktree branches can be assigned to the merge queue
 
 thegn SHALL let a user assign worktree branches to a per-repo merge queue,
