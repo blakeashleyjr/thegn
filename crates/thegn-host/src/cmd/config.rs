@@ -927,6 +927,7 @@ mod tests {
         cfg.workspace.insert(
             slug.clone(),
             WorkspaceConfig {
+                repo_path: Some(repo.to_string_lossy().into_owned()),
                 merge_queue: MergeQueueOverlay {
                     gate_command: Some("pnpm test".into()),
                     ..MergeQueueOverlay::default()

@@ -1300,7 +1300,7 @@ mod tests {
         assert_eq!(active_name(&cfg, &db, "/wt2", Some("foo-2"), "codex"), None);
         let refusal = cfg.workspace_overlay_for_tab_slug(&db, "foo-2");
         let text = refusal.refusal().expect("refused").to_string();
-        assert!(text.contains("Rename or delete"), "{text}");
+        assert!(text.contains("repo_path"), "{text}");
         // An explicit per-worktree pin is the user's own choice and stays.
         set_active(&db, Bind::Worktree, "/wt", Some("foo"), "codex", "pinned").unwrap();
         assert_eq!(
@@ -1331,7 +1331,8 @@ mod tests {
         std::fs::create_dir_all(&linked).unwrap();
         std::fs::write(linked.join(".git"), "gitdir: /x\n").unwrap();
         db.slug_for_repo(&linked.to_string_lossy(), "foo").unwrap();
-        let cfg = foo_config();
+        let mut cfg = foo_config();
+        cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
         assert_eq!(
             active_name(&cfg, &db, "/wt", Some("foo-2"), "codex").as_deref(),
             Some("work")
@@ -1347,7 +1348,8 @@ mod tests {
         let alias = dir.path().join("foo");
         db.slug_for_repo(&alias.to_string_lossy(), "foo").unwrap();
         assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
-        let cfg = foo_config();
+        let mut cfg = foo_config();
+        cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
         for slug in ["foo", "foo-2"] {
             assert_eq!(
                 active_name(&cfg, &db, "/wt", Some(slug), "codex").as_deref(),
@@ -1377,7 +1379,7 @@ mod tests {
         // be a registered repository (THE-515) — its directory name is the key.
         db.slug_for_repo("/src/repo", "repo").unwrap();
         let mut cfg = Config::default();
-        cfg.workspace.entry("repo".into()).or_default();
+        cfg.workspace.entry("repo".into()).or_default().repo_path = Some("/src/repo".into());
         // Nothing set anywhere.
         assert_eq!(active_name(&cfg, &db, "/wt", Some("repo"), "codex"), None);
 

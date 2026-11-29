@@ -1930,6 +1930,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.merge_queue.enabled = true;
         let mut ws = thegn_core::config::WorkspaceConfig::default();
+        ws.repo_path = Some(repo.to_string_lossy().into_owned());
         ws.merge_queue.enabled = Some(false);
         cfg.workspace.insert("acme".into(), ws);
         let sent = std::cell::RefCell::new(Vec::new());

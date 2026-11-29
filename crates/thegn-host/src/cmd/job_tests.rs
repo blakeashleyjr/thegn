@@ -233,6 +233,7 @@ fn the_route_report_reads_project_then_global_then_local() {
     cfg.workspace.insert(
         thegn_core::config::workspace_slug(root),
         WorkspaceConfig {
+            repo_path: Some(root.to_string_lossy().into_owned()),
             jobs: thegn_core::config::JobsOverlay {
                 runner: Some("missing".into()),
                 ..Default::default()

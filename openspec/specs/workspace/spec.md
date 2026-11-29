@@ -260,6 +260,29 @@ configured path matching rules when the path is representable without loss.
   replacement character
 - **THEN** the overlay is refused before any trusted block is selected
 
+### Requirement: Legacy workspace keys cannot select root-scoped authority
+
+A trusted `[workspace.<key>]` block without an explicit `repo_path` binding
+SHALL NOT grant root-scoped policy. Root-based consumers SHALL refuse such a
+legacy block visibly and apply none of its trusted policy. Key-only display
+consumers may continue to read legacy presentation settings. An explicit path
+binding is a migration bridge; canonical path-plus-origin identity and shared
+config-generation admission remain outstanding.
+
+#### Scenario: Two same-named checkouts cannot share a legacy policy block
+
+- **WHEN** two distinct checkouts have the same basename and a trusted block
+  exists only under that legacy basename
+- **THEN** neither root-scoped lookup applies the block, and each reports that
+  the block needs an explicit checkout binding
+
+#### Scenario: Explicit path binding selects only its checkout
+
+- **WHEN** a trusted block has an explicit `repo_path` for one checkout and a
+  second checkout has the same basename
+- **THEN** only the bound checkout selects the block, and the other checkout
+  refuses it as bound elsewhere
+
 ### Requirement: One-repository workspace presentation uses project vocabulary
 
 Sidebar chrome, palette/action labels, prompts, menus, help, configuration

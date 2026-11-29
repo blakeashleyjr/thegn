@@ -1610,9 +1610,10 @@ command = "git diff"
 # worktree_roots = ["~/agent-worktrees", "~/wt/my-work-repo"]
 # Default env bundle for this workspace (see [bundle.*] below):
 # env_bundle = "work"
-# Bind this block to ONE checkout when two repos share a directory name (each
-# gets its own block; a bound block never applies to another checkout, and two
-# blocks may not bind the same path):
+# Bind this block to ONE checkout before it can grant root-scoped trusted
+# policy (accounts, hooks, mounts, queues, CI, Git, MCP, env bundle). A bound
+# block never applies to another checkout, and two blocks may not bind the
+# same path. Legacy basename-only blocks remain preserved but are refused:
 # repo_path = "~/work/my-work-repo"
 
 # ── Environment bundles (AU) ────────────────────────────────────────────────

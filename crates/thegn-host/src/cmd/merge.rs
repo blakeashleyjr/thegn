@@ -1753,6 +1753,7 @@ mod routing_tests {
         cfg.workspace.insert(
             thegn_core::config::workspace_slug(root),
             thegn_core::config::WorkspaceConfig {
+                repo_path: Some(root.display().to_string()),
                 merge_queue: thegn_core::config::MergeQueueOverlay {
                     remote_mode: Some(thegn_core::config::MergeRemoteMode::RouteToHost),
                     ..Default::default()

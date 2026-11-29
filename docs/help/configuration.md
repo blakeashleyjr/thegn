@@ -48,7 +48,10 @@ When two checkouts share a directory name, give each its own block with
 `repo_path = "<absolute path>"` (`~` is allowed). A bound block is chosen by
 path and never applies to another checkout; that checkout's trusted settings
 are refused with the bound path named. Two blocks may not bind the same path.
-Use the same path spelling that thegn shows for the repo.
+Use the same path spelling that thegn shows for the repo. A basename-only
+legacy block is preserved but refused for root-scoped policy until it has an
+explicit path binding; keybind and editor presentation settings may still use
+the legacy key.
 Workspace keybinds and the workspace editor setting are not applied from a
 bound block.
 Repositories with a non-UTF-8 directory name do not select a legacy slug
