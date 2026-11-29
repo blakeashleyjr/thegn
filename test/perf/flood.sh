@@ -82,6 +82,8 @@ source "$HERE/lib/env.sh"
 source "$HERE/lib/fixture.sh"
 # shellcheck source=test/lib/pty.sh disable=SC1091
 source "$HERE/../lib/pty.sh"
+# shellcheck source=test/perf/lib/marker-ack.sh disable=SC1091
+source "$HERE/lib/marker-ack.sh"
 
 BIN="${TG_PERF_BIN:-target/release/thegn}"
 WORKTREES="${TG_PERF_WORKTREES:-8}"
@@ -219,12 +221,13 @@ TSCRIPT="$PERF_TMP/flood-typescript"
 SETTLE_MS="${TG_PERF_SETTLE_MS:-3000}"
 ESC_MS=1100 # Esc + 0.5 + Esc + 0.5: dismiss the first-launch wizard
 MARKERS="${TG_PERF_MARKERS:-6}"
-MARKER_GAP_MS=500
+MARKER_ACK_MS=5000
 SPLIT_MS="${TG_PERF_SPLIT_MS:-600}" # settle after each Alt+p/Alt+t key
 PANES_PER_TAB=16
 BURST_GAP_MS=120
-# + pre-marker settle, the pre-marker itself, and M markers
-MARKER_MS=$(((MARKERS + 1) * MARKER_GAP_MS + 500))
+# The marker phase's initial settle; per-marker acknowledgments are budgeted
+# separately below.
+MARKER_MS=500
 if [ "$MODE" = many-panes ]; then
   # (PANES−1) keys grow the layout — every pane after the first costs one
   # Alt+p split, and every tab after the first costs one Alt+t instead — so
@@ -237,13 +240,12 @@ else
   BUILD_MS=0
   FLOOD_PHASE_MS=$((FLOODS * 800))
 fi
-RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + MARKER_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
+RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
 DEADLINE_S=$(((RUN_MS / 1000) + 15))
 # Precomputed second-valued sleeps: the key loops below fire up to ~64 of them,
 # and a fresh awk per sleep would put harness noise inside the measurement.
 # BEGIN-only awk never reads stdin (same idiom as the settle sleep below).
 SPLIT_S="$(awk "BEGIN{print $SPLIT_MS/1000}")"
-MARKER_GAP_S="$(awk "BEGIN{print $MARKER_GAP_MS/1000}")"
 BURST_GAP_S="$(awk "BEGIN{print $BURST_GAP_MS/1000}")"
 
 printf -v INNER \
@@ -343,6 +345,10 @@ fi
 # Mid-flood quiet-pane markers: every command appends one byte-exact line to
 # $HOME/quiet.log (the pane shell inherits the harness's isolated HOME) and
 # echoes the same marker into the pane, which the typescript must show. The
+# file append is an acknowledgment: on a loaded VM, a fixed 500 ms gap can
+# overlap shell command handling even when input bytes are intact. Waiting for
+# each exact prefix keeps the next command from racing the previous one while
+# preserving the exact-history assertion as the dropped-key check.
 # pre-marker (TG-QUIET-0) makes the quiet pane non-empty BEFORE the measured
 # markers, so a truncating `>` cannot erase a silently-short history, and it
 # doubles as the "quiet shell is up" canary — a too-slow landing materialize
@@ -350,11 +356,22 @@ fi
 # near this file: it exits at the first match, the upstream pipe dies of
 # SIGPIPE, and pipefail turns a PASS into a fail.
 sleep 0.5
+QUIET_LOG="$HOME/quiet.log"
+QUIET_EXPECTED="$PERF_TMP/quiet.expected"
+: >"$QUIET_EXPECTED"
+printf 'TG-QUIET-0\n' >>"$QUIET_EXPECTED"
+QUIET_DELIVERY_OK=1
 keys "echo \"TG-QUIET-0\">>\"\$HOME/quiet.log\"; echo TG-QUIET-0\r"
-sleep "$MARKER_GAP_S"
+if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
+  QUIET_DELIVERY_OK=0
+fi
 for i in $(seq 1 "$MARKERS"); do
+  [ "$QUIET_DELIVERY_OK" = 1 ] || break
+  printf 'TG-QUIET-%s\n' "$i" >>"$QUIET_EXPECTED"
   keys "echo \"TG-QUIET-$i\">>\"\$HOME/quiet.log\"; echo TG-QUIET-$i\r"
-  sleep "$MARKER_GAP_S"
+  if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
+    QUIET_DELIVERY_OK=0
+  fi
 done
 
 # Mid-flood switch burst: the measurement the harness exists for. With a grid
@@ -436,20 +453,13 @@ PTY_BYTES_TOTAL="$({
 } || true)"
 
 # --- Correctness: quiet-pane markers -----------------------------------------
-QUIET_LOG="$HOME/quiet.log"
-QUIET_EXPECTED="$PERF_TMP/quiet.expected"
-: >"$QUIET_EXPECTED"
-printf 'TG-QUIET-0\n' >>"$QUIET_EXPECTED" # the pre-marker
-for i in $(seq 1 "$MARKERS"); do
-  printf 'TG-QUIET-%s\n' "$i" >>"$QUIET_EXPECTED"
-done
 QUIET_LINES=0
 if [ -f "$QUIET_LOG" ]; then
   QUIET_LINES="$(grep -c '^TG-QUIET-' "$QUIET_LOG" || true)"
 fi
 QUIET_TOTAL=$((MARKERS + 1)) # markers plus the pre-marker
 QUIET_OK=0
-if [ -f "$QUIET_LOG" ] && cmp -s "$QUIET_LOG" "$QUIET_EXPECTED"; then
+if [ "$QUIET_DELIVERY_OK" = 1 ] && [ -f "$QUIET_LOG" ] && cmp -s "$QUIET_LOG" "$QUIET_EXPECTED"; then
   QUIET_OK=1
 fi
 # The echo marker must reach the rendered output stream: the quiet pane's

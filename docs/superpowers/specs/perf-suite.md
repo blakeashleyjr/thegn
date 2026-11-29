@@ -94,7 +94,9 @@ Recipes:
   fixtures set `[git] auto_fetch = false` so initial per-worktree remote
   discovery stays outside the measurement window. Fixed resource ceilings
   apply to every non-debug procfs run; the CPU ceiling applies to non-debug
-  idle runs.
+  idle runs. The daemon thread-growth window starts after its thread count has
+  stayed constant for five one-second samples, so lazy Tokio worker creation
+  from initial pane traffic is treated as warm-up; ongoing growth remains gated.
   Cleanup signals a process group only while its tracked launcher is still a
   child of the harness, and only for groups registered by the harness; it does
   not signal a launcher group after that child has been reaped. Fixture cleanup
@@ -109,6 +111,12 @@ Recipes:
   bash test/perf/cpu-sample.sh --scenario soak --worktrees 3 --json 2>/dev/null |
     python3 -c 'import json,sys; json.load(sys.stdin)'
   ```
+
+- Flood correctness waits for each quiet-pane marker's exact file append before
+  sending the next marker. This prevents a fixed input cadence from making a
+  slow VM look like dropped keys. The resulting history and rendered-stream
+  checks still gate the run. `claim-run.sh` writes a failure manifest and
+  summary naming the failed stage when any bounded stage exits nonzero.
 
 The fixture (`lib/fixture.sh`) and the Rust bench fixture
 (`crates/thegn-svc/benches/support/fixture.rs`) build the same layout — keep

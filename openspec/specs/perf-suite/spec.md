@@ -90,6 +90,37 @@ when fewer than 100 samples were collected.
 - **AND** it writes raw JSON and a paste-ready Markdown summary
 - **AND** it does not claim histogram lower bucket edges are exact timings
 
+#### Scenario: A claim stage fails
+
+- **WHEN** a preflight or bounded measurement stage exits nonzero
+- **THEN** the harness writes `manifest.json` and `summary.md` before exiting
+- **AND** both artifacts name the failed stage and preserve the original exit status
+
+### Requirement: Flood correctness checks tolerate slow command handling
+
+The flood harness SHALL wait for each quiet-pane marker's exact file append
+before sending the next marker, while retaining the byte-exact history and
+rendered-stream correctness gates.
+
+#### Scenario: Quiet-pane shell handles commands slowly
+
+- **WHEN** a marker command is delayed but eventually appends its expected line
+- **THEN** the harness waits for that append before sending the next marker
+- **AND** it still fails if the final history is missing, reordered, or not rendered
+
+### Requirement: Daemon thread growth excludes initial lazy worker startup
+
+For `soak-daemon`, the daemon thread-growth baseline SHALL be taken after its
+live thread count is stable for five one-second samples, with a bounded wait.
+The measured soak window SHALL continue to fail when thread growth exceeds the
+fixed ceiling.
+
+#### Scenario: Tokio workers start lazily on initial pane traffic
+
+- **WHEN** the daemon adds workers during initial pane traffic and then stabilizes
+- **THEN** those startup workers are included in the baseline, not counted as soak growth
+- **AND** any growth during the subsequent measurement window remains gated
+
 ### Requirement: Input and CPU accounting preserve observed work
 
 The earliest pending input observation SHALL survive dispatch and coalescing.
