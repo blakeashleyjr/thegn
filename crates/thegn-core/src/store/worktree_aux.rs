@@ -398,6 +398,7 @@ pub trait WorktreeAuxStore {
 
     /// Enqueue a local candidate while validating its issue's Lead proof in
     /// the same database transaction as the queue write.
+    #[allow(clippy::too_many_arguments)] // mirrors enqueue_merge_candidate_with_identity plus the Lead proof pair; a struct would only wrap one call site
     fn enqueue_merge_candidate_with_identity_and_lead(
         &self,
         worktree: &str,

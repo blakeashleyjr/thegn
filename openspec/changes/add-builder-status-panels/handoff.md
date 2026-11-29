@@ -23,11 +23,11 @@ builder transitions down or recovers.
 - Review follow-up: the Half and Full width regression also asserts the disk
   capacity value survives wrapping.
 - `RUSTC_WRAPPER= cargo nextest run -p thegn-host
-  builder_status_renders_at_half_and_full_width --offline` — could not complete:
+builder_status_renders_at_half_and_full_width --offline` — could not complete:
   `whisper-rs-sys` could not find `stdio.h`, and the CMake build's `sccache`
   invocation reported `Operation not permitted`; the test executable did not run.
 - `RUSTC_WRAPPER= cargo nextest run -p thegn-host --no-default-features
-  builder_status_renders_at_half_and_full_width --offline` — compiled the host
+builder_status_renders_at_half_and_full_width --offline` — compiled the host
   crate, but the test build remained silent for several minutes and was stopped
   before the test executable ran.
 - `nix develop --command just quick thegn-host` — blocked because Nix could not
