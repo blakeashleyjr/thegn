@@ -126,6 +126,10 @@ fn glyph_fingerprints()
 pub(crate) const DEFAULT_MODEL_REFRESH_MS: u64 = 5000;
 const DEFAULT_BG_BUSY_GLYPH_TTL_MS: u64 = 30_000;
 const DEFAULT_BG_SAFETY_GLYPH_TTL_MS: u64 = 600_000;
+/// Bound git work per hydration even when many rows are simultaneously stale.
+/// The active row is always admitted; background rows drain through the TTL
+/// cache over subsequent hydrations.
+pub(crate) const MAX_GLYPH_SCANS_PER_HYDRATION: usize = 2;
 /// Focused and recently used worktrees are busy-window candidates. Hydration
 /// adds visible, pane-bearing, and agent-bearing paths before partitioning;
 /// other registered rows use the quiet safety window.
@@ -140,6 +144,28 @@ pub(crate) fn include_glyph_path(
         || since_active
             .get(path)
             .is_some_and(|age| *age <= RECENT_GLYPH_ACTIVITY)
+}
+
+/// Keep the per-hydration git workload independent of registry size. Prefer
+/// the active row even if candidate ordering places it after stale background
+/// rows; the remaining slot advances through the uncached/stale set as those
+/// selected rows refresh their cache timestamps.
+pub(crate) fn bound_glyph_scans(paths: Vec<String>, active_path: Option<&str>) -> Vec<String> {
+    let mut bounded = Vec::with_capacity(MAX_GLYPH_SCANS_PER_HYDRATION);
+    if let Some(active) = active_path
+        && paths.iter().any(|path| path == active)
+    {
+        bounded.push(active.to_owned());
+    }
+    for path in paths {
+        if bounded.len() == MAX_GLYPH_SCANS_PER_HYDRATION {
+            break;
+        }
+        if active_path != Some(path.as_str()) {
+            bounded.push(path);
+        }
+    }
+    bounded
 }
 
 /// Background glyph policy windows and the cadence used to interpret hints.
@@ -461,6 +487,18 @@ mod tests {
             Some(active),
             &since_active
         ));
+    }
+
+    #[test]
+    fn glyph_scan_budget_is_fixed_and_keeps_the_active_row() {
+        let paths: Vec<String> = (0..1_000)
+            .map(|index| format!("/repo/wt-{index}"))
+            .collect();
+        let selected = bound_glyph_scans(paths, Some("/repo/wt-999"));
+
+        assert_eq!(selected.len(), MAX_GLYPH_SCANS_PER_HYDRATION);
+        assert_eq!(selected[0], "/repo/wt-999");
+        assert_eq!(selected[1], "/repo/wt-0");
     }
 
     #[test]

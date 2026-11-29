@@ -2132,6 +2132,7 @@ fn collect_sidebar_status(
             },
         )
     };
+    let to_scan = crate::hydrate_tuning::bound_glyph_scans(to_scan, active_path.as_deref());
     for path in &to_scan {
         crate::hydrate_tuning::record_glyph_fingerprint(
             path,
