@@ -651,7 +651,11 @@ request and authenticated caller identity for the lifetime of its in-memory laun
 registry. A repeated id with an identical request and caller MAY replay the original
 session; reuse with any changed request field or caller SHALL be refused. The
 registry SHALL retain only a digest of the request, not its prompt or environment
-contents.
+contents. After the dispatch row has published a session id, a retry after daemon
+restart SHALL resolve through that row's current run generation, stage issuer,
+worktree, and session id, and SHALL refuse to spawn another session when the
+published identity cannot be verified. This recovery does not cover a daemon crash
+between process creation and dispatch-row publication.
 
 #### Scenario: A retry repeats the same stage open
 
@@ -663,6 +667,13 @@ contents.
 - **WHEN** a request reuses a launch id but changes its caller, row, worktree,
   config, prompt, or other open field
 - **THEN** the daemon refuses the request as a launch identity mismatch
+
+#### Scenario: A published stage launch is retried after daemon restart
+
+- **WHEN** a stage request is retried after restart for a row whose run is already
+  published
+- **THEN** the daemon returns the session only when the row issuer, worktree, and
+  live session identity match, and refuses without spawning otherwise
 
 ### Requirement: A guarded push command inbox maps signed messages to catalog capabilities
 
