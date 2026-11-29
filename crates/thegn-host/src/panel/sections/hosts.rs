@@ -280,6 +280,10 @@ mod tests {
     }
 
     fn render_at(hosts: Vec<HostSnapshot>, cols: usize) -> Vec<String> {
+        render_panel_at(hosts, cols, PanelWidth::Normal)
+    }
+
+    fn render_panel_at(hosts: Vec<HostSnapshot>, cols: usize, width: PanelWidth) -> Vec<String> {
         let model = FrameModel {
             panel: crate::panel::PanelData {
                 hosts,
@@ -289,7 +293,7 @@ mod tests {
         };
         let ui = crate::panel::PanelUi {
             open: Section::Hosts,
-            width: PanelWidth::Normal,
+            width,
             ..Default::default()
         };
         let ctx = SectionCtx {
@@ -375,6 +379,59 @@ mod tests {
         );
         assert!(text.contains("sampled"), "{text}");
         assert!(text.contains("beat"), "{text}");
+    }
+
+    #[test]
+    fn builder_status_renders_at_half_and_full_width() {
+        let now = thegn_core::util::now();
+        let host = HostSnapshot {
+            name: "builder".into(),
+            reach: "ssh".into(),
+            target: "builder".into(),
+            state: "ready".into(),
+            image: "thegn/base:v1".into(),
+            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running".into(),
+            last_headroom: Some(now - 90),
+            heartbeat: Some(now - 5),
+            ..Default::default()
+        };
+
+        for (width, cols) in [(PanelWidth::Half, 75), (PanelWidth::Full, 150)] {
+            let text = render_panel_at(vec![host.clone()], cols, width).join("\n");
+            for want in [
+                "thegn/base:v1 · ready",
+                "8 cpu · load 2.5 · mem 16.0/32.0 GiB",
+                "3 running",
+                "sampled",
+                "beat",
+            ] {
+                assert!(
+                    text.contains(want),
+                    "missing {want:?} at {width:?}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builder_without_a_sample_omits_sample_and_heartbeat_rows() {
+        let text = render_panel_at(
+            vec![HostSnapshot {
+                name: "builder".into(),
+                reach: "ssh".into(),
+                target: "builder".into(),
+                state: "ready".into(),
+                image: "thegn/base:v1".into(),
+                ..Default::default()
+            }],
+            75,
+            PanelWidth::Half,
+        )
+        .join("\n");
+
+        assert!(text.contains("thegn/base:v1 · ready"), "{text}");
+        assert!(!text.contains("sampled"), "{text}");
+        assert!(!text.contains("beat"), "{text}");
     }
 
     #[test]

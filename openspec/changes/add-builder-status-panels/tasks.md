@@ -10,7 +10,7 @@
 
 - [x] 2.1 Show image with state, the headroom sample, its age and the
       heartbeat age in the cursor host's detail.
-- [ ] 2.2 Render tests at half and full width, and omission when no sample.
+- [x] 2.2 Render tests at half and full width, and omission when no sample.
 
 ## 3. Follow-ups
 
