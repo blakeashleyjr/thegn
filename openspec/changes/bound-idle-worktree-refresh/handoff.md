@@ -18,17 +18,19 @@ timestamps.
 
 - Added `hydrate_tuning::tests::glyph_scan_budget_is_fixed_and_keeps_the_active_row` with 1,000 candidates.
 - `cargo fmt --all` applied formatting.
-- The focused host test did not complete: the default-feature build failed in
-  `whisper-rs-sys` because `stdio.h` is unavailable outside the Nix dev shell.
-  Retrying without default features stalled after starting `thegn-host`; no
-  test result was obtained.
-- `nix develop --offline --command just quick thegn-host` could not connect to
-  the Nix daemon (`/nix/var/nix/daemon-socket/socket`: operation not permitted).
-- `just bench-idle-many-worktrees` remains unverified; it requires the release
-  build produced by `just release` inside the dev shell.
+- Review confirmed the admission bound is applied after TTL partitioning and
+  before jobs are submitted to the scan pool. The 1,000-path unit test checks
+  the fixed budget and active-row priority.
+- `cargo fmt --all -- --check` and `git diff --check` pass.
+- The focused no-default-features host test timed out after 90 seconds. Cargo
+  printed only `Compiling thegn-host`; it produced no test or compiler result.
+- `just bench-idle-many-worktrees` could not start its release build because
+  `sccache rustc -vV` failed with `Operation not permitted`.
+- Retrying through `nix develop --offline` could not open the Nix fetcher lock
+  because the filesystem is read-only.
 
 ## Remaining
 
-Run the focused host test and `just bench-idle-many-worktrees` in a machine with
-the Nix daemon and development toolchain available. Confirm the sampled CPU
-cores stay below the harness's 0.12 ceiling at 1,000 worktrees.
+Run the focused host test and `just bench-idle-many-worktrees` in an environment
+with a writable Nix cache and working Rust compiler wrapper. Confirm the
+sampled CPU cores stay below the harness's 0.12 ceiling at 1,000 worktrees.
