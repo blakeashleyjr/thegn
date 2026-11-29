@@ -381,7 +381,10 @@ fn real_bwrap_sealed_cannot_read_canaries_but_worktree_and_git_work() {
             "{hidden} visible: {listing}"
         );
     }
-    assert!(rest.contains("gitconfighidden"), "host .gitconfig visible: {rest}");
+    assert!(
+        rest.contains("gitconfighidden"),
+        "host .gitconfig visible: {rest}"
+    );
     assert!(
         rest.contains("ok") && rest.contains("gitok"),
         "worktree+git: {rest}"

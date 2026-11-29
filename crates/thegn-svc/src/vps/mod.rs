@@ -2400,7 +2400,9 @@ mod tests {
 
     #[test]
     fn shutdown_poll_requires_an_explicit_stopped_state() {
-        assert!(!poll_stopped(hetzner::parse_power_state(&serde_json::json!({}))));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({})
+        )));
         assert!(!poll_stopped(hetzner::parse_power_state(
             &serde_json::json!({"server": {"status": "running"}})
         )));
@@ -2419,7 +2421,9 @@ mod tests {
         assert!(poll_stopped(digitalocean::parse_power_state(
             &serde_json::json!({"droplet": {"status": "off"}})
         )));
-        assert!(!poll_stopped(digitalocean::parse_power_state(&serde_json::json!({}))));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({})
+        )));
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ claim_run_exit() {
   trap - EXIT
   if [ "$status" -ne 0 ]; then
     python3 "$HERE/lib/claim_failure.py" "$OUTDIR" "$CURRENT_STAGE" "$status" "$BINARY" \
-      "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" || \
+      "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" ||
       echo 'claim-run: could not write failure artifacts' >&2
   fi
   [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"

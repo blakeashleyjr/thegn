@@ -9,7 +9,7 @@ confirmation="${CONFIRMATION:?CONFIRMATION is required}"
 export LC_ALL=C
 tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 tag_pattern+='(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
-[[ "$tag" =~ $tag_pattern ]] || {
+[[ $tag =~ $tag_pattern ]] || {
   echo "::error::invalid release tag"
   exit 2
 }
@@ -22,7 +22,7 @@ release="$(gh release view "$tag" --repo "$repository" --json databaseId,tagName
 release_id="$(jq -r '.databaseId' <<<"$release")"
 release_tag="$(jq -r '.tagName' <<<"$release")"
 is_draft="$(jq -r '.isDraft' <<<"$release")"
-[[ "$release_id" =~ ^[0-9]+$ ]] && [ "$release_tag" = "$tag" ] || {
+[[ $release_id =~ ^[0-9]+$ ]] && [ "$release_tag" = "$tag" ] || {
   echo "::error::release lookup did not return the requested release"
   exit 1
 }

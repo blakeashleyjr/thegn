@@ -201,7 +201,10 @@ fn file_search_paths(
         .map(|(index, score)| {
             let path = source[index].clone();
             let abs = root.join(&path);
-            let boost = frecency.get(&abs).copied().unwrap_or(0)
+            let boost = frecency
+                .get(&abs)
+                .copied()
+                .unwrap_or(0)
                 .saturating_add(combo.get(&path).copied().unwrap_or(0));
             PathHit {
                 path,
@@ -426,7 +429,9 @@ fn glob_match(glob: &str, path: &str) -> bool {
 /// Record that `rel_path` (relative to `root`) was opened for `query`.
 /// Best-effort; never fails the open.
 pub fn record_open(root: &Path, query: &str, rel_path: &str) {
-    let Ok(db) = thegn_core::db::Db::open() else { return };
+    let Ok(db) = thegn_core::db::Db::open() else {
+        return;
+    };
     let root_key = root.to_string_lossy();
     let path_key = format!("file-search:path:{root_key}:{rel_path}");
     let query_key = format!("file-search:query:{root_key}:{query}:{rel_path}");

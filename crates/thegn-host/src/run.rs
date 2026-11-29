@@ -23054,8 +23054,7 @@ async fn event_loop<T: Terminal>(
                                             Some(argv) => {
                                                 let mut c = std::process::Command::new(&argv[0]);
                                                 c.args(&argv[1..]);
-                                                let active_profile =
-                                                    thegn_core::profile::active();
+                                                let active_profile = thegn_core::profile::active();
                                                 c.env(
                                                     "THEGN_DIR",
                                                     thegn_core::profile::base_for(&active_profile),
@@ -23065,7 +23064,9 @@ async fn event_loop<T: Terminal>(
                                                     thegn_core::profile::default_state_home(),
                                                 );
                                                 let inherited_names = std::env::vars_os()
-                                                    .filter_map(|(name, _)| name.into_string().ok());
+                                                    .filter_map(|(name, _)| {
+                                                        name.into_string().ok()
+                                                    });
                                                 let clear_names =
                                                     thegn_core::profile::switch_env_vars_to_clear(
                                                         inherited_names,

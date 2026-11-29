@@ -1033,10 +1033,7 @@ enum ClaimPublish {
     Quarantine(String),
 }
 
-fn claim_command_result(
-    result: anyhow::Result<(i32, String)>,
-    action: &str,
-) -> Result<(), String> {
+fn claim_command_result(result: anyhow::Result<(i32, String)>, action: &str) -> Result<(), String> {
     match result {
         Ok((0, _)) => Ok(()),
         Ok((code, output)) => Err(format!(
@@ -1464,12 +1461,16 @@ mod tests {
     #[test]
     fn claim_setup_commands_must_exit_successfully() {
         assert!(claim_command_result(Ok((0, String::new())), "checkout").is_ok());
-        assert!(claim_command_result(Ok((1, "branch missing".into())), "checkout")
-            .unwrap_err()
-            .contains("status 1: branch missing"));
-        assert!(claim_command_result(Err(anyhow::anyhow!("provider unavailable")), "checkout")
-            .unwrap_err()
-            .contains("provider unavailable"));
+        assert!(
+            claim_command_result(Ok((1, "branch missing".into())), "checkout")
+                .unwrap_err()
+                .contains("status 1: branch missing")
+        );
+        assert!(
+            claim_command_result(Err(anyhow::anyhow!("provider unavailable")), "checkout")
+                .unwrap_err()
+                .contains("provider unavailable")
+        );
     }
 
     #[test]

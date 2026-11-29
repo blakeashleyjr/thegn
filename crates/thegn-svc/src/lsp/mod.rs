@@ -124,11 +124,9 @@ fn executable_identity(
     let mut hasher = sha2::Sha256::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|_| {
-                LspError::Spawn("language server executable could not be attested".into())
-            })?;
+        let read = file.read(&mut buffer).map_err(|_| {
+            LspError::Spawn("language server executable could not be attested".into())
+        })?;
         if read == 0 {
             break;
         }

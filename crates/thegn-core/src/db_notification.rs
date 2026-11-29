@@ -533,7 +533,8 @@ impl NotificationStore for Db {
         // including low-level daemon/API paths, creates a publishable stage
         // identity rather than a permanently artifactless stage row. This
         // savepoint also composes with callers that already own a transaction.
-        self.conn().execute_batch("SAVEPOINT put_dispatch_artifact")?;
+        self.conn()
+            .execute_batch("SAVEPOINT put_dispatch_artifact")?;
         let inserted = (|| -> Result<i64> {
             self.conn().execute(
                 r#"INSERT INTO agent_dispatches

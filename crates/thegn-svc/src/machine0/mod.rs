@@ -897,9 +897,8 @@ impl Machine0Provider {
         let limits = FLAKE_UPLOAD_LIMITS;
         let tree = if Path::new(&local_ref).is_absolute() {
             tokio::task::spawn_blocking(move || {
-                let root = local_flake_root(&local_ref)?.ok_or_else(|| {
-                    anyhow!("machine0: local provision flake does not exist")
-                })?;
+                let root = local_flake_root(&local_ref)?
+                    .ok_or_else(|| anyhow!("machine0: local provision flake does not exist"))?;
                 collect_flake_tree(&root, &limits).map(Some)
             })
             .await
@@ -1912,7 +1911,9 @@ fn validate_immutable_remote_flake_ref(reference: &str) -> Result<()> {
         .split_once('#')
         .map_or(reference, |(source, _)| source);
     if attribute_is_empty(reference) {
-        return Err(anyhow!("machine0: provision_flake has an empty output attribute"));
+        return Err(anyhow!(
+            "machine0: provision_flake has an empty output attribute"
+        ));
     }
     let (kind, path) = source
         .split_once(':')
@@ -1926,8 +1927,8 @@ fn validate_immutable_remote_flake_ref(reference: &str) -> Result<()> {
     let owner = parts.next().unwrap_or_default();
     let repo = parts.next().unwrap_or_default();
     let revision = parts.next().unwrap_or_default();
-    let valid_revision = matches!(revision.len(), 40 | 64)
-        && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let valid_revision =
+        matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
     if owner.is_empty() || repo.is_empty() || !valid_revision || parts.next().is_some() {
         return Err(anyhow!(
             "machine0: remote provision_flake must pin a 40- or 64-digit hexadecimal revision"

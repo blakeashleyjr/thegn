@@ -1813,9 +1813,7 @@ fn check_proc_paths(paths: &[String]) -> Result<()> {
     let path_bytes = paths.iter().try_fold(0usize, |total, path| {
         total.checked_add(path.len().saturating_add(1))
     });
-    if paths.len() > MAX_PROC_PATHS
-        || path_bytes.is_none_or(|bytes| bytes > MAX_PROC_PATH_BYTES)
-    {
+    if paths.len() > MAX_PROC_PATHS || path_bytes.is_none_or(|bytes| bytes > MAX_PROC_PATH_BYTES) {
         bail!("paths exceed bridge limits");
     }
     Ok(())

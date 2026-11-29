@@ -139,10 +139,9 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 let error = error.context("share: could not record the started provider");
                 return match process_teardown_failure(&teardown) {
                     Some(teardown_error) => {
-                        let record_error = mark_unverified_process_teardown(
-                            &db, &wt, port, generation, &kind,
-                        )
-                        .err();
+                        let record_error =
+                            mark_unverified_process_teardown(&db, &wt, port, generation, &kind)
+                                .err();
                         let mut message = format!(
                             "{error:#}; child teardown could not be verified ({teardown_error}); \
                              saved share record retained for recovery"

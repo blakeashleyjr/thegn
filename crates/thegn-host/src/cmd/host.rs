@@ -755,12 +755,10 @@ fn check_tailnet_node_identity(
             && existing.tailnet_node_id.as_deref() != Some(node_id)
     });
     if config_has_conflict || db_has_conflict {
-        anyhow::bail!(
-            concat!(
-                "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority ",
-                "after reviewing the machine identity"
-            )
-        );
+        anyhow::bail!(concat!(
+            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority ",
+            "after reviewing the machine identity"
+        ));
     }
     Ok(())
 }
@@ -807,27 +805,25 @@ mod tests {
 
     #[test]
     fn tailnet_promotion_rejects_changed_node_identity() {
-        let (_, mut existing) = thegn_core::host_config::parse_host_target("box.example", None)
-            .unwrap();
+        let (_, mut existing) =
+            thegn_core::host_config::parse_host_target("box.example", None).unwrap();
         existing.tailnet_node_id = Some("node:original".into());
         let definitions = vec![("box-example".into(), existing.clone())];
         let cfg = Config::default();
-        assert!(check_tailnet_node_identity(
-            &cfg,
-            "box.example",
-            "node:replacement",
-            &definitions
-        )
-        .is_err());
-        assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &definitions)
-            .is_ok());
+        assert!(
+            check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &definitions)
+                .is_err()
+        );
+        assert!(
+            check_tailnet_node_identity(&cfg, "box.example", "node:original", &definitions).is_ok()
+        );
         assert_eq!(definitions[0].1.tailnet_node_id, existing.tailnet_node_id);
     }
 
     #[test]
     fn tailnet_promotion_rejects_changed_identity_in_config_with_dns_normalization() {
-        let (_, mut existing) = thegn_core::host_config::parse_host_target("box.example", None)
-            .unwrap();
+        let (_, mut existing) =
+            thegn_core::host_config::parse_host_target("box.example", None).unwrap();
         existing.tailnet_node_id = Some("node:original".into());
         existing.ssh.host = "user@BOX.EXAMPLE.".into();
         let mut cfg = Config::default();

@@ -484,12 +484,12 @@ write still compares the expected status and the observed session/run generation
 atomically; retry publication advances the generation only when its reservation
 is still current.
 
-| Operation | Legal status edge | Generation change | Required evidence |
-| --- | --- | --- | --- |
-| Run-fenced status CAS | Any edge allowed by the table above | No | Observed row, session and run generation |
-| Retry park | `running` or `spawning` → `waiting_human` | No | Expected status; exact run when run-fenced |
-| Retry publish | `spawning` → `running` | Yes, on successful CAS | Current spawning reservation and new session/artifact |
-| Retry settle | `running` or `spawning` → `waiting_human` | No | Expected status and exact run |
+| Operation             | Legal status edge                         | Generation change      | Required evidence                                     |
+| --------------------- | ----------------------------------------- | ---------------------- | ----------------------------------------------------- |
+| Run-fenced status CAS | Any edge allowed by the table above       | No                     | Observed row, session and run generation              |
+| Retry park            | `running` or `spawning` → `waiting_human` | No                     | Expected status; exact run when run-fenced            |
+| Retry publish         | `spawning` → `running`                    | Yes, on successful CAS | Current spawning reservation and new session/artifact |
+| Retry settle          | `running` or `spawning` → `waiting_human` | No                     | Expected status and exact run                         |
 
 #### Scenario: Running cannot move directly to merged
 
