@@ -139,6 +139,9 @@ logs per worktree so the table stays bounded.
 
 Run and log cache reads SHALL be treated as current only when the cached
 provider context and the current provider context are both known and equal.
+The provider context SHALL include the authenticated account principal for the
+provider host and project. It MUST use a stable user identity, never a token or
+other credential, so changing accounts invalidates cached run and log data.
 When current context cannot be resolved, cached CI data MAY be exposed only as
 explicitly stale data with provenance; it SHALL NOT suppress refreshes, satisfy
 cache-first API reads, or count as current failure evidence.
@@ -148,6 +151,12 @@ cache-first API reads, or count as current failure evidence.
 - **WHEN** a run or log cache read cannot resolve the current provider context
 - **THEN** the cached row is not accepted as current and any stale presentation
   identifies its provenance
+
+#### Scenario: Authenticated account changes for the same project
+
+- **WHEN** a user switches to another authenticated account for the same
+  provider host and project
+- **THEN** cached run and log data from the previous account are not current
 
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
