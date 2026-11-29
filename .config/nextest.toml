@@ -57,6 +57,11 @@ test-threads = 8
 # git tests cost a few extra seconds of wall-clock instead of flaking.
 [test-groups]
 git-subprocess = { max-threads = 6 }
+# Fresh CLI/daemon launches and the monitor worker rendezvous are sensitive to
+# executable startup and scheduler delay when the host is already saturated by
+# parallel tests and builds. Keep these tests in one slot so their child-process
+# bursts and worker timing checks cannot amplify each other.
+heavy = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # Whole modules (not individual tests) so tests added to them inherit the cap.
@@ -75,6 +80,10 @@ test-group = 'git-subprocess'
 # allow it twice that before nextest kills it.
 filter = 'test(merge_sweep::tests::landed_worktree_status_matrix_respects_expiry_and_force_without_discarding_edits)'
 slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.default.overrides]]
+filter = 'test(/state_db_first_launch_race_process::/) | test(/daemon_first_launch_race_process::/) | test(agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry) | test(/monitor_sampler_tests::/)'
+test-group = 'heavy'
 
 # `just test-windows-wine`: the workspace tests cross-compiled for
 # x86_64-pc-windows-gnu and run under Wine (test/wine-runner.sh). Inherits
