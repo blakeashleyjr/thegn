@@ -65,7 +65,7 @@ pub(crate) fn mode_bits(path: &Path) -> Option<u32> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _unused = path;
         None
     }
 }
@@ -79,7 +79,7 @@ pub(crate) fn symlink_for_test(target: &str, link: &Path) -> std::io::Result<boo
     }
     #[cfg(not(unix))]
     {
-        let _ = (target, link);
+        let _unused = (target, link);
         Ok(false)
     }
 }
