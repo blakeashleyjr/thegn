@@ -25,6 +25,19 @@ active-account bindings SHALL not make such a name launchable.
 - **THEN** the account is omitted from selection and no managed credential home
   is created or used
 
+### Requirement: Refused account selections do not fall back to default credentials
+
+When an active coding-agent account is selected but its credential home cannot
+be resolved safely, launch resolution SHALL fail visibly instead of using the
+agent's inherited default credential home.
+
+#### Scenario: A refused selected home cannot fall back to the default login
+
+- **WHEN** an active account selection resolves to a shared, invalid, or unsafe
+  credential home
+- **THEN** launch resolution fails with a visible error instead of omitting the
+  account assignment and using the agent's inherited default credential home
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree

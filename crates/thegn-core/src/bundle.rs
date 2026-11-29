@@ -1390,6 +1390,54 @@ mod tests {
     }
 
     #[test]
+    fn compose_never_falls_back_to_default_home_for_a_shared_selected_account() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "claude".into(),
+            command: "claude".into(),
+            hints: vec![],
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        cfg.accounts.extend([
+            account::Account {
+                name: "first".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+            account::Account {
+                name: "second".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+        ]);
+        account::set_active(&db, account::Bind::Global, "/wt", None, "claude", "first").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, Some("claude"));
+
+        assert!(
+            !resolved
+                .overrides
+                .iter()
+                .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(resolved.mounts.is_empty());
+        assert!(resolved.unreadable.iter().any(|line| {
+            line.contains("claude account selection")
+                && line.contains("uniquely owned credential home")
+        }));
+    }
+
+    #[test]
     fn compose_with_readable_state_records_nothing_unreadable() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();

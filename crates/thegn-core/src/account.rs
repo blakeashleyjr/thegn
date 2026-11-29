@@ -856,7 +856,10 @@ pub fn launch_env_checked(
         return Ok(None);
     };
     let Some(dir) = account_dir(cfg, db, p.id, &name) else {
-        return Ok(None);
+        anyhow::bail!(
+            "selected {} account {name:?} has no safe, uniquely owned credential home",
+            p.id
+        );
     };
     let _ = db.touch_account(p.id, &name, util::now()); // best-effort: cache write: last-used touch; git/forge stays the source of truth
     Ok(Some((p.home_env.to_string(), dir)))
@@ -1462,6 +1465,30 @@ mod tests {
                 PathBuf::from("/creds/claude-work")
             ))
         );
+    }
+
+    #[test]
+    fn launch_env_checked_refuses_a_selected_shared_credential_home() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("claude", "claude", None));
+        cfg.accounts.extend([
+            Account {
+                name: "first".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+            Account {
+                name: "second".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+        ]);
+        set_active(&db, Bind::Global, "/wt", None, "claude", "first").unwrap();
+
+        let error = launch_env_checked(&cfg, &db, "/wt", None, "claude").unwrap_err();
+
+        assert!(error.to_string().contains("uniquely owned credential home"));
     }
 
     #[test]
