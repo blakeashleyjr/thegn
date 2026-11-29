@@ -22,6 +22,10 @@ pub const DEFAULT_QUIET: Duration = Duration::from_secs(3);
 /// steadily the user types.
 pub const DEFAULT_CAP: Duration = Duration::from_secs(60);
 
+/// Largest configurable cap, leaving time for the control request to complete
+/// within its five-minute long-request deadline.
+pub const MAX_CAP_SECS: u64 = 240;
+
 /// The two delays that bound a held injected send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldConfig {

@@ -1298,17 +1298,6 @@ pub trait ControlApi: Send + Sync + 'static {
         self.send_input(session, bytes)
     }
 
-    /// How much longer an injected send to `session` must wait, given it has
-    /// been held since `held_since`. `None` delivers now. The default never
-    /// holds. See `thegn_core::input_hold`.
-    fn injected_hold_remaining<'a>(
-        &'a self,
-        _session: &'a str,
-        _held_since: std::time::Instant,
-    ) -> BoxFuture<'a, ControlResult<Option<std::time::Duration>>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn resize<'a>(
         &'a self,
         session: &'a str,

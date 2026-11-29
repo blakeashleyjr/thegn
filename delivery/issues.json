@@ -936,6 +936,13 @@
       ]
     },
     {
+      "issue": "THE-2739",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "hold-injected-input-while-typing"
+      ]
+    },
+    {
       "issue": "THE-2741",
       "project": "Workspace Product & Observability",
       "changes": [

@@ -152,6 +152,8 @@ clipboard.remote_dir
 confirm_delete
 daemon.enabled
 daemon.headless_producers
+daemon.input_hold_cap_secs
+daemon.input_hold_quiet_secs
 daemon.idle_exit_secs
 daemon.lease_grace_secs
 daemon.socket

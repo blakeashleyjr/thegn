@@ -168,7 +168,8 @@ comes first. An idle pane takes the send at once. The daemon logs one line when
 it holds a send. Keys you type in an attached window count toward the draft;
 text sent by `session send` or another program does not. Configure the quiet
 period with `[daemon] input_hold_quiet_secs` and the maximum wait with
-`[daemon] input_hold_cap_secs`.
+`[daemon] input_hold_cap_secs` (up to 240 seconds, within the control client's
+long request deadline).
 
 `session snapshot --json` reports `seq`, `rows`, `cols`, the base64 ANSI, and
 the pane's `cursor` (`row`, `col`), `alt_screen`, `app_cursor` and

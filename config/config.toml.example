@@ -4564,7 +4564,8 @@ headless_producers = false
 # Hold injected messages while a user draft is open until this many seconds of
 # quiet have passed. Set to 0 to release immediately.
 input_hold_quiet_secs = 3
-# Maximum time an injected message waits, even if the user continues typing.
+# Maximum time an injected message waits, even if the user continues typing
+# (at most 240 seconds so the control client request can finish in time).
 input_hold_cap_secs = 60
 
 # `thegn serve`: pair remote thin clients (desktop/web/mobile) over a pairing

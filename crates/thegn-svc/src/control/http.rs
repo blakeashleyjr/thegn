@@ -1100,22 +1100,6 @@ pub(super) async fn send_input(
             );
         }
     };
-    // An injected message waits out the user's unfinished draft in this pane:
-    // until the pane is quiet, or the hold cap passes (`thegn_core::input_hold`).
-    // The wait is an async sleep, so no other request or the loop is blocked.
-    let held_since = std::time::Instant::now();
-    let mut held = false;
-    while let Ok(Some(wait)) = state.api.injected_hold_remaining(&s, held_since).await {
-        if !held {
-            tracing::info!(
-                target: "thegn::control",
-                session = %s,
-                "held injected input while the user was typing a draft"
-            );
-            held = true;
-        }
-        tokio::time::sleep(wait).await;
-    }
     let sent = if ctx.lead_confined {
         // The bytes passed; the daemon still proves the session is a live
         // worker a Lead opened (and audits either way) before writing.

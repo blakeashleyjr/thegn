@@ -142,7 +142,8 @@ pub struct DaemonConfig {
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub input_hold_quiet_secs: u64,
     /// Maximum seconds an injected send can wait for a draft to become quiet.
-    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    /// Kept below the control client's long request deadline.
+    #[schemars(range(max = "crate::input_hold::MAX_CAP_SECS"))]
     pub input_hold_cap_secs: u64,
 }
 
