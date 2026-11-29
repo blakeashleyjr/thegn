@@ -137,3 +137,18 @@ double-counting parent-thread spans or implying subprocess CPU coverage.
 
 - **WHEN** no existing loop event requires a rollup
 - **THEN** writer measurements add no timer or success wake
+
+### Requirement: Large-worktree idle regressions have fixed budgets
+
+The opt-in idle bench SHALL seed 1,000 worktrees in its isolated state directory,
+verify that each sidebar hydration scans at most two worktrees, and measure host
+CPU and event-loop wakeups over a fixed window against fixed ceilings.
+
+#### Scenario: Idle host starts with 1,000 registered worktrees
+
+- **WHEN** `just bench-idle-many-worktrees` runs
+- **THEN** the isolated registry contains all 1,000 fixture worktrees before the
+  measured launch
+- **AND** sidebar hydration reports no more than two scanned worktrees
+- **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
+- **AND** no real HOME state is read or written

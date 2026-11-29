@@ -220,7 +220,7 @@ All A/B or machine-dependent; none are in CI. They refuse a stale or debug binar
 | --------------------------- | ------- | --------------------------------------------------------------------- | ----- | ------ |
 | `bench`                     |         | Startup benchmarks with hyperfine (builds release).                   | Mac   | OK     |
 | `bench-idle`                |         | Idle CPU benchmark over a worktree fixture.                           | Mac   | OK     |
-| `bench-idle-many-worktrees` |         | Idle CPU ceiling with 1,000 linked worktrees.                         | Mac   | OK     |
+| `bench-idle-many-worktrees` |         | CPU and wake ceiling plus bounded sidebar scans with 1,000 worktrees. | Mac   | OK     |
 | `bench-idle-record`         |         | Record the idle reading as this machine's baseline.                   | Mac   | OK     |
 | `bench-steady`              |         | Steady-workload CPU benchmark.                                        | Mac   | OK     |
 | `bench-soak`                | `*args` | 40-worktree resource soak (children, fds, threads, read rate, RSS).   | Mac   | OK     |

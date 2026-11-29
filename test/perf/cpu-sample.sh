@@ -25,6 +25,7 @@
 #   cpu-sample.sh [--scenario idle|steady-workload|soak|soak-daemon] [--bin PATH]
 #                 [--worktrees N] [--dirty N] [--settle-ms MS] [--window-ms MS]
 #                 [--ceiling CORES] [--record] [--json] [--baseline-dir DIR]
+#                 [--wake-ceiling WAKES_PER_S]
 #                 [--zombie-ceiling N] [--child-growth-ceiling N]
 #                 [--fd-growth-ceiling N] [--thread-growth-ceiling N]
 #                 [--syscr-rate-ceiling N] [--db-fd-ceiling N]
@@ -83,6 +84,7 @@ WINDOW_MS=8000 # long enough to average the dashboard's 4s sysinfo cadence
 # pre-warmed dashboard collector; a true event-loop spin regression would be
 # 0.5-1.5 cores, far past this. Tighten once the dashboard poll is visibility-gated.
 CEILING=0.12
+WAKE_CEILING=""
 # Resource ceilings. FIXED guards like CEILING, never baseline-derived: a
 # regressed baseline must not be able to raise the bar on a leak.
 #
@@ -174,6 +176,10 @@ while [ $# -gt 0 ]; do
     ;;
   --ceiling)
     CEILING="$2"
+    shift 2
+    ;;
+  --wake-ceiling)
+    WAKE_CEILING="$2"
     shift 2
     ;;
   --zombie-ceiling)
@@ -352,6 +358,9 @@ LOG_ENV=""
 if [ "$WORKLOAD" = 1 ]; then
   LOG_ENV=THEGN_LOG=thegn::input=debug
 fi
+if [ -n "$WAKE_CEILING" ]; then
+  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info'
+fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
 # is read once at startup, and the UI must see the same path the harness binds.
@@ -424,6 +433,24 @@ if [ "$WORKTREES_COLLECTED" != "$EXPECTED_WORKTREES" ]; then
   if [ "$JSON_ONLY" = 1 ]; then
     printf '{"worktrees_collected":{"status":"failed","expected":%s}}\n' "$EXPECTED_WORKTREES"
   fi
+  exit 1
+fi
+# THE-2778 bounds sidebar hydration to two actual scans. The collection log is
+# emitted once per hydration and is already enabled by the isolated verify run.
+if ! awk '
+  index($0, "sidebar status collected") {
+    if (match($0, /scanned=[0-9]+/)) {
+      n = substr($0, RSTART + 8, RLENGTH - 8) + 0
+      if (n > 2) failed = 1
+      seen++
+    } else {
+      failed = 1
+    }
+  }
+  END { if (failed || seen == 0) exit 1 }
+' "$LOG_FILE"; then
+  perf_stop_process_group "$VERIFY_LAUNCHER" "$VERIFY_PIDFILE"
+  echo "FAIL: sidebar hydration scanned more than 2 worktrees or had no scan count in $LOG_FILE" >&2
   exit 1
 fi
 perf_stop_process_group "$VERIFY_LAUNCHER" "$VERIFY_PIDFILE"
@@ -796,6 +823,7 @@ RES_JSON="null"
 # path uses `ps -o rss=` through `proc_rss_kb` below.
 RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
+PERF_LOG_LINE_START=0
 
 if [ "$SAMPLER" = proc ]; then
   # Settle, then capture the process + per-thread baseline at the SAME instant
@@ -829,6 +857,10 @@ if [ "$SAMPLER" = proc ]; then
   done
 
   J0="$(proc_jiffies "$PID")"
+  PERF_LOG_LINE_START=0
+  if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+    PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+  fi
   # Resources at window start — AFTER the settle, so hydration and the lazy opens
   # it triggers are already accounted and any growth from here is accumulation.
   read -r C0 Z0 FD0 FDDB0 FDPR0 FDSK0 FDPI0 TH0 SR0 <<<"$(res_sample "$PID")"
@@ -1022,6 +1054,9 @@ else
   # /usr/bin/top explicitly: nix profiles on macOS can shadow `top` with procps'
   # Linux build, which has neither `-l` nor these `-stats`.
   sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
+  if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+    PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+  fi
   # Sample RSS across the same settled window. proc_rss_kb uses `ps -o rss=`
   # when procfs is unavailable, preserving the harness's peak-over-window
   # semantics on macOS too.
@@ -1050,6 +1085,24 @@ else
     SPAWN_FAIL=1
   fi
   CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
+fi
+
+WAKE_RATE_MAX="null"
+WAKE_ROLLUPS=0
+if [ -n "$WAKE_CEILING" ]; then
+  WAKE_STATS="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+    index($0, "perf rollup") && match($0, /wakes_per_s=[0-9.]+/) {
+      rate = substr($0, RSTART + 12, RLENGTH - 12) + 0
+      if (count == 0 || rate > max) max = rate
+      count++
+    }
+    END { if (count > 0) printf "%d %.3f", count, max; else print "0 0" }
+  ')"
+  read -r WAKE_ROLLUPS WAKE_RATE_MAX <<<"$WAKE_STATS"
+  if [ "$WAKE_ROLLUPS" -eq 0 ]; then
+    echo 'FAIL: no event-loop wakeup rollup was emitted during the idle window' >&2
+    exit 1
+  fi
 fi
 
 # Every measurement is taken. Stop thegn now instead of waiting out the bench
@@ -1112,6 +1165,9 @@ fi
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
 RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+if [ -n "$WAKE_CEILING" ]; then
+  RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
+fi
 
 BASELINE="$BASELINE_DIR/$HOST_TAG.$SCENARIO.json"
 if [ "$RECORD" = 1 ]; then
@@ -1126,6 +1182,9 @@ else
   echo "input: $INPUT_JSON"
   echo "binary=$BIN_ABS"
   echo "cores_total=$CORES_TOTAL  (host=$HOST_TAG sha=$GIT_SHA)"
+  if [ -n "$WAKE_CEILING" ]; then
+    echo "wakes_per_s_max=$WAKE_RATE_MAX rollups=$WAKE_ROLLUPS ceiling=$WAKE_CEILING"
+  fi
   echo "top threads (cores comm tid):"
   if [ -n "$THREAD_TABLE" ]; then
     printf '%s' "$THREAD_TABLE" | sort -rn | head -8 | sed 's/^/  /'
@@ -1173,6 +1232,12 @@ fi
 if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
   if awk "BEGIN{exit !($CORES_TOTAL > $CEILING)}"; then
     echo "FAIL: idle cores_total=$CORES_TOTAL exceeds ceiling=$CEILING cores" >&2
+    exit 2
+  fi
+fi
+if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
+  if awk "BEGIN{exit !($WAKE_RATE_MAX > $WAKE_CEILING)}"; then
+    echo "FAIL: idle wakes_per_s_max=$WAKE_RATE_MAX exceeds ceiling=$WAKE_CEILING" >&2
     exit 2
   fi
 fi
