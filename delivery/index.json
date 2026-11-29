@@ -1085,6 +1085,18 @@
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
     },
     {
+      "change": "disable-unsafe-plugin-merge-add",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-158",
+          "project": "Plugin UI Platform"
+        }
+      ],
+      "summary": "Plugin merge.add is refused before dispatch until daemon authorization is bound to the target branch; canonical branch binding remains open."
+    },
+    {
       "change": "dynamic-key-discovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1447,6 +1459,19 @@
         }
       ],
       "summary": "The top-right fleet $/h meter hides while its burn is zero; [bars] fleet_always_show keeps it; render tests at several widths."
+    },
+    {
+      "change": "ignore-thegn-metadata-when-pruning",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2783",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Worktree prune treats untracked paths under the worktree's own .thegn/ directory as clean, so merged worktrees prune without --force.",
+      "delivered_at": "2026-11-28"
     },
     {
       "change": "isolate-maintenance-regression-fixtures",

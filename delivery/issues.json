@@ -295,6 +295,13 @@
       ]
     },
     {
+      "issue": "THE-158",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "disable-unsafe-plugin-merge-add"
+      ]
+    },
+    {
       "issue": "THE-236",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -991,6 +998,13 @@
         "preserve-last-good-usage",
         "truthful-usage-account-states",
         "usage-overlay-actions"
+      ]
+    },
+    {
+      "issue": "THE-2783",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "ignore-thegn-metadata-when-pruning"
       ]
     }
   ]
