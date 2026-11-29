@@ -84,6 +84,32 @@ if [ ! -w "$tmp/readonly" ]; then
   test ! -e "$tmp/readonly/.docker"
 fi
 
+# Filesystem-level link failures stay quiet even when permission checks say the
+# directory is writable (as they can under root on a read-only mount).
+mkdir -p "$tmp/link-failure/.docker" "$tmp/link-failure-bin"
+cat >"$tmp/link-failure-bin/ln" <<'EOF'
+#!/bin/sh
+echo 'ln: failed to create symbolic link: Read-only file system' >&2
+exit 1
+EOF
+chmod +x "$tmp/link-failure-bin/ln"
+cat >"$tmp/link-failure-bin/mkdir" <<'EOF'
+#!/bin/sh
+echo 'mkdir: Read-only file system' >&2
+exit 1
+EOF
+chmod +x "$tmp/link-failure-bin/mkdir"
+# shellcheck disable=SC2016
+output=$(env -u DOCKER_HOST PATH="$tmp/link-failure-bin:$tmp/bin:$PATH" XDG_RUNTIME_DIR="$runtime" HOME="$tmp/link-failure" bash -c 'source "$1"' _ "$shim" 2>&1)
+test -z "$output"
+test ! -e "$tmp/link-failure/.docker/docker.sock"
+
+# Failure to create the optional parent directory is quiet too.
+# shellcheck disable=SC2016
+output=$(env -u DOCKER_HOST PATH="$tmp/link-failure-bin:$tmp/bin:$PATH" XDG_RUNTIME_DIR="$runtime" HOME="$tmp/readonly" bash -c 'source "$1"' _ "$shim" 2>&1)
+test -z "$output"
+test ! -e "$tmp/readonly/.docker"
+
 # Concurrent shell entries use symlink(2)'s atomic no-clobber behavior: exactly
 # one owned-compatible link appears and losing invocations stay quiet.
 mkdir -p "$tmp/concurrent/.docker"
@@ -104,6 +130,7 @@ test "$(readlink "$tmp/concurrent/.docker/docker.sock")" = "$runtime/podman/podm
 
 # The same mkdir race also succeeds when every invocation starts without a
 # .docker directory; exactly one directory/link is installed and all jobs pass.
+mkdir -p "$tmp/concurrent-missing"
 for n in 1 2 3 4 5 6 7 8; do
   run_shim "$tmp/concurrent-missing" >"$tmp/concurrent-missing-$n.out" 2>&1 &
   pids+=("$!")
