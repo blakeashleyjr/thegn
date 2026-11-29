@@ -995,7 +995,8 @@
       "issue": "THE-2775",
       "project": "Workspace Product & Observability",
       "changes": [
-        "poll-open-pr-feed-once-per-repo-ttl"
+        "poll-open-pr-feed-once-per-repo-ttl",
+        "attribute-main-loop-wakeups"
       ]
     },
     {

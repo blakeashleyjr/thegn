@@ -24,7 +24,7 @@
   could not find `stdio.h`; its native build also could not access the
   configured `sccache` daemon.
 - `XDG_RUNTIME_DIR=/tmp RUSTC_WRAPPER= cargo nextest run -p thegn-host
-  poll_wake_source_distinguishes_terminal_waker_from_input_and_timers`: blocked
+poll_wake_source_distinguishes_terminal_waker_from_input_and_timers`: blocked
   before host compilation by the same `whisper-rs-sys` missing-header and
   `sccache` failures.
 - AgentMemory's shared service is not running at `localhost:3111`, so the
