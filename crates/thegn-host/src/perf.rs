@@ -481,7 +481,8 @@ pub(crate) const TAIL_MIN_SAMPLES: u64 = 20;
 // ---------------------------------------------------------------------------
 
 /// Every distinct producer that drives the event loop. A wake is attributed by
-/// which channel-drain block produced messages, not by the (reasonless) waker.
+/// which channel-drain block produced messages, plus input, timer, or otherwise
+/// unattributed waker pulses. Several sources may coalesce into one loop turn.
 /// Keep [`WakeSource::ALL`] in sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -511,10 +512,12 @@ pub enum WakeSource {
     Input,
     Fold,
     Other,
+    Timer,
+    Waker,
 }
 
 impl WakeSource {
-    pub const ALL: [WakeSource; 25] = [
+    pub const ALL: [WakeSource; 27] = [
         WakeSource::Pty,
         WakeSource::Model,
         WakeSource::Pr,
@@ -540,6 +543,8 @@ impl WakeSource {
         WakeSource::Input,
         WakeSource::Fold,
         WakeSource::Other,
+        WakeSource::Timer,
+        WakeSource::Waker,
     ];
     pub const N: usize = Self::ALL.len();
 
@@ -570,6 +575,8 @@ impl WakeSource {
             WakeSource::Input => "Input",
             WakeSource::Fold => "Fold",
             WakeSource::Other => "Other",
+            WakeSource::Timer => "Timer",
+            WakeSource::Waker => "Waker",
         }
     }
 }
@@ -591,6 +598,8 @@ pub enum SwitchKind {
 /// when accounting is off. Reset each rollup interval by [`LoopPerf::take`].
 pub struct LoopPerf {
     drain_items: [u64; WakeSource::N],
+    source_wakes: [u64; WakeSource::N],
+    source_seen: [bool; WakeSource::N],
     pub wakes: u64,
     pub renders: u64,
     /// Renders served by the cheap pane-only fast path (incremental compose +
@@ -658,6 +667,8 @@ impl LoopPerf {
     pub fn new() -> Self {
         LoopPerf {
             drain_items: [0; WakeSource::N],
+            source_wakes: [0; WakeSource::N],
+            source_seen: [false; WakeSource::N],
             wakes: 0,
             renders: 0,
             pane_frames: 0,
@@ -697,8 +708,19 @@ impl LoopPerf {
     /// One wakeup observed (loop returned from `poll_input`).
     #[inline]
     pub fn wake(&mut self) {
+        self.source_seen = [false; WakeSource::N];
         if enabled() {
             self.wakes += 1;
+        }
+    }
+
+    /// Attribute one source to this loop turn. Sources are deduplicated per
+    /// turn because one wake can coalesce multiple messages from a channel.
+    #[inline]
+    pub fn wake_source(&mut self, src: WakeSource) {
+        if enabled() && !self.source_seen[src as usize] {
+            self.source_seen[src as usize] = true;
+            self.source_wakes[src as usize] += 1;
         }
     }
 
@@ -709,6 +731,7 @@ impl LoopPerf {
     pub fn tick(&mut self, src: WakeSource) {
         if enabled() {
             self.drain_items[src as usize] += 1;
+            self.wake_source(src);
         }
     }
 
@@ -718,6 +741,7 @@ impl LoopPerf {
     pub fn tick_n(&mut self, src: WakeSource, n: u64) {
         if n > 0 && enabled() {
             self.drain_items[src as usize] += n;
+            self.wake_source(src);
         }
     }
 
@@ -886,9 +910,16 @@ impl LoopPerf {
         self.drain_items[src as usize]
     }
 
+    /// Loop turns in which `src` produced work or woke the loop.
+    pub fn source_wakes(&self, src: WakeSource) -> u64 {
+        self.source_wakes[src as usize]
+    }
+
     /// Reset all counters and restart the interval clock.
     pub fn take(&mut self) {
         self.drain_items = [0; WakeSource::N];
+        self.source_wakes = [0; WakeSource::N];
+        self.source_seen = [false; WakeSource::N];
         self.wakes = 0;
         self.renders = 0;
         self.pane_frames = 0;
@@ -1245,10 +1276,12 @@ impl LoopPerf {
         // Per-source breakdown at debug level (mirrors the startup/frame tiers).
         for &s in &WakeSource::ALL {
             let n = self.items(s);
-            if n > 0 {
+            let wakes = self.source_wakes(s);
+            if n > 0 || wakes > 0 {
                 tracing::debug!(
                     target: "thegn::perf",
                     source = s.label(),
+                    wakeups_per_s = wakes as f64 / secs,
                     items_per_s = n as f64 / secs,
                     "perf source"
                 );
@@ -1633,6 +1666,7 @@ mod tests {
         assert_eq!(lp.pty_bytes, 80 * 1024);
         assert_eq!(lp.pty_budget_hits, 1);
         assert_eq!(lp.items(WakeSource::Model), 5);
+        assert_eq!(lp.source_wakes(WakeSource::Model), 1);
         assert_eq!(lp.hot_source(), WakeSource::Model);
         assert_eq!(lp.items(WakeSource::Pty), 10);
         // The render carried input + switch stamps, so both latency samples landed.
@@ -1645,6 +1679,50 @@ mod tests {
         assert!(lp.switch_ws_us.is_empty());
         assert!(!lp.drain_us.is_empty());
         assert!(!lp.flush_us.is_empty());
+        set_enabled(false);
+    }
+
+    #[test]
+    fn idle_perf_interval_has_no_wakes_after_startup_baseline() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        set_enabled(true);
+        let mut lp = LoopPerf::new();
+
+        // Model the startup turn, then a producer-free parked interval. The
+        // idle poll policy must remain blocking and add no source wake.
+        assert_eq!(
+            crate::idle_poll::poll_timeout(None, false, false, false),
+            None
+        );
+        lp.wake();
+        assert_eq!(
+            lp.wakes, 1,
+            "one startup loop turn is the documented baseline"
+        );
+        for source in WakeSource::ALL {
+            assert_eq!(lp.source_wakes(source), 0, "unexpected {source:?} wake");
+        }
+        lp.take();
+        assert_eq!(lp.wakes, 0, "parked idle interval must add no wakeups");
+        for source in WakeSource::ALL {
+            assert_eq!(lp.source_wakes(source), 0, "unexpected {source:?} wake");
+        }
+        set_enabled(false);
+    }
+
+    #[test]
+    fn source_wakeups_are_deduplicated_per_loop_turn() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        set_enabled(true);
+        let mut lp = LoopPerf::new();
+        lp.wake();
+        lp.tick(WakeSource::Model);
+        lp.tick(WakeSource::Model);
+        lp.wake_source(WakeSource::Timer);
+        lp.wake_source(WakeSource::Timer);
+        assert_eq!(lp.source_wakes(WakeSource::Model), 1);
+        assert_eq!(lp.items(WakeSource::Model), 2);
+        assert_eq!(lp.source_wakes(WakeSource::Timer), 1);
         set_enabled(false);
     }
 

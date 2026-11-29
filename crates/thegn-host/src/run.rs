@@ -7115,6 +7115,18 @@ pub(crate) fn container_health_for(
     }
 }
 
+fn classify_poll_wake_source(
+    event: Option<&InputEvent>,
+    timer_expired: bool,
+) -> crate::perf::WakeSource {
+    match event {
+        Some(InputEvent::Wake) => crate::perf::WakeSource::Waker,
+        Some(_) => crate::perf::WakeSource::Input,
+        None if timer_expired => crate::perf::WakeSource::Timer,
+        None => crate::perf::WakeSource::Waker,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn event_loop<T: Terminal>(
     resident_supervisor: thegn_svc::plugin::ResidentSupervisor,
@@ -9698,6 +9710,7 @@ async fn event_loop<T: Terminal>(
     // THE-657: fair-turn rotation shared by the budgeted ingress drains,
     // carried across iterations so sustained readiness cannot pin one source.
     let mut ingress_rotation: usize = 0;
+    let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
     loop {
         // Input handlers may continue early after closing/pausing the view.
         // Revoke first, before unrelated hydration work; positive admission
@@ -9719,6 +9732,9 @@ async fn event_loop<T: Terminal>(
         // the periodic rollup when due (piggy-backing on this wake — never a
         // dedicated timer thread). All no-ops unless perf accounting is on.
         loop_perf.wake();
+        if let Some(source) = pending_wake_source.take() {
+            loop_perf.wake_source(source);
+        }
         // Service a pending SIGUSR2 profiler toggle (no-op without the feature).
         crate::profile::poll();
         if crate::perf::enabled() {
@@ -18055,6 +18071,13 @@ async fn event_loop<T: Terminal>(
                 }
             }
         }
+        pending_wake_source = match &polled {
+            Ok(event) => Some(classify_poll_wake_source(
+                event.as_ref(),
+                timeout.is_some() || residue_expired,
+            )),
+            Err(_) => None,
+        };
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();

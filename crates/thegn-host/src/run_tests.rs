@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn poll_wake_source_distinguishes_terminal_waker_from_input_and_timers() {
+    assert_eq!(
+        classify_poll_wake_source(Some(&InputEvent::Wake), false),
+        crate::perf::WakeSource::Waker
+    );
+    assert_eq!(
+        classify_poll_wake_source(Some(&mk_key(KeyCode::Char('x'))), false),
+        crate::perf::WakeSource::Input
+    );
+    assert_eq!(
+        classify_poll_wake_source(None, true),
+        crate::perf::WakeSource::Timer
+    );
+}
+
+#[test]
 fn submodule_scan_coalesces_refreshes_and_ignores_completion_after_reset() {
     let mut scans = ScanCoalescer::default();
     let first = scans.request().unwrap();
