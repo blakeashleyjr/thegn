@@ -20,11 +20,21 @@ builder transitions down or recovers.
 
 - `rustfmt --edition 2024 --check` on both changed Rust files — passed.
 - `git diff --check` — passed.
-- Focused offline `cargo nextest run -p thegn-host
-builder_status_renders_at_half_and_full_width` — timed out after 180 seconds
-  while compiling dependencies; the test executable did not run.
+- Review follow-up: the Half and Full width regression also asserts the disk
+  capacity value survives wrapping.
+- `RUSTC_WRAPPER= cargo nextest run -p thegn-host
+  builder_status_renders_at_half_and_full_width --offline` — could not complete:
+  `whisper-rs-sys` could not find `stdio.h`, and the CMake build's `sccache`
+  invocation reported `Operation not permitted`; the test executable did not run.
+- `RUSTC_WRAPPER= cargo nextest run -p thegn-host --no-default-features
+  builder_status_renders_at_half_and_full_width --offline` — compiled the host
+  crate, but the test build remained silent for several minutes and was stopped
+  before the test executable ran.
 - `nix develop --command just quick thegn-host` — blocked because Nix could not
   create its fetcher lock outside the writable worktree.
+- `python3 scripts/delivery_state.py validate` — blocked by the unrelated
+  active OpenSpec change `share-issue-feed-across-repo-worktrees` missing from
+  the delivery index.
 - AgentMemory shared service at `localhost:3111` — unavailable; no memory write
   was possible in this session.
 

@@ -432,6 +432,7 @@ mod tests {
                 "thegn/base:v1 · ready",
                 "8 cpu · load 2.5 ·",
                 "mem 16.0/32.0 GiB ·",
+                "disk 40 GiB free",
                 "jobs     3 running · 4 queued",
                 "sampled",
                 "beat",
