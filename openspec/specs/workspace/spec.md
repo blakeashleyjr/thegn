@@ -324,11 +324,12 @@ with diagnostics excluded from machine-readable output.
 - **THEN** the documented JSON schema/fields are unchanged and no warning is
   mixed into the JSON stream
 
-### Requirement: Merged worktree pruning skips missing directories
+### Requirement: Merged worktree pruning skips missing or broken worktrees
 
 `thegn wt prune --merged` SHALL continue when a Git-registered worktree's
-directory is missing and report that worktree in `skipped` with reason
-`missing`. This SHALL apply to dry-run and apply output, including JSON output.
+directory is missing or its Git facts cannot be read, and report that worktree
+in `skipped` with a reason (`missing` or `broken: …`). This SHALL apply to
+dry-run and apply output, including JSON output.
 
 #### Scenario: Registered worktree directory is gone
 
@@ -336,6 +337,13 @@ directory is missing and report that worktree in `skipped` with reason
   directory no longer exists
 - **THEN** the worktree is skipped with reason `missing`, remaining worktrees
   are processed, and the command does not fail for the missing directory
+
+#### Scenario: Registered worktree has broken Git metadata
+
+- **WHEN** `thegn wt prune --merged` cannot read Git facts for an existing
+  registered worktree directory
+- **THEN** the worktree is skipped with a `broken` reason, remaining worktrees
+  are processed, and the command does not fail for that worktree
 
 ### Requirement: Worktree pruning classifies cherry-aware branch state
 

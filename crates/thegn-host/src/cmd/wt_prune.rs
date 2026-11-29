@@ -208,6 +208,23 @@ fn facts_for_classified(
     })
 }
 
+/// Gather one registered worktree without letting a damaged checkout abort the
+/// rest of the prune inventory. A path that vanishes during inspection keeps
+/// the stable `missing` reason; other Git fact failures are reported as broken.
+fn gather_candidate<T>(
+    path: &Path,
+    gather: impl FnOnce() -> Result<T>,
+) -> std::result::Result<T, String> {
+    if !path.is_dir() {
+        return Err("missing".to_string());
+    }
+    match gather() {
+        Ok(value) => Ok(value),
+        Err(_) if !path.is_dir() => Err("missing".to_string()),
+        Err(error) => Err(format!("broken: {error:#}")),
+    }
+}
+
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     if !args.merged {
         anyhow::bail!(
@@ -231,11 +248,11 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         if worktree.repo != root_s {
             continue;
         }
-        if !worktree.exists || !Path::new(&worktree.path).is_dir() {
+        if !worktree.exists {
             skipped.push((worktree.path, "missing".to_string()));
             continue;
         }
-        let gathered = (|| {
+        let gathered = gather_candidate(Path::new(&worktree.path), || {
             let tip = branch_tip(Path::new(&worktree.path), &worktree.branch)?;
             let provider_sandbox = !matches!(
                 crate::provider_git::bound_offline(cfg, &worktree.path),
@@ -252,17 +269,14 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 class,
             )?;
             Ok::<_, anyhow::Error>((tip, facts, class))
-        })();
+        });
         match gathered {
             Ok((tip, worktree_facts, class)) => {
                 classes.insert(worktree.path.clone(), class);
                 branches.push((worktree.path, worktree.branch, tip));
                 facts.push(worktree_facts);
             }
-            Err(_) if !Path::new(&worktree.path).is_dir() => {
-                skipped.push((worktree.path, "missing".to_string()));
-            }
-            Err(error) => return Err(error),
+            Err(reason) => skipped.push((worktree.path, reason)),
         }
     }
     let dirty_paths: HashMap<String, String> = facts
@@ -703,6 +717,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("git"), "{error}");
+    }
+
+    #[test]
+    fn broken_worktree_is_skipped_and_later_worktree_is_gathered() {
+        let broken = tempfile::tempdir().unwrap();
+        let main = repo();
+        let mut gathered = Vec::new();
+        let mut skipped = Vec::new();
+
+        for (path, branch) in [(broken.path(), "main"), (main.path(), "main")] {
+            let result = gather_candidate(path, || {
+                facts_for(
+                    path.to_str().unwrap(),
+                    branch,
+                    "main",
+                    main.path(),
+                    false,
+                    false,
+                )
+            });
+            match result {
+                Ok(facts) => gathered.push(facts.path),
+                Err(reason) => skipped.push((path.to_string_lossy().into_owned(), reason)),
+            }
+        }
+
+        assert_eq!(gathered, vec![main.path().to_string_lossy().into_owned()]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, broken.path().to_string_lossy());
+        assert!(skipped[0].1.starts_with("broken: git "), "{}", skipped[0].1);
     }
 
     #[test]
