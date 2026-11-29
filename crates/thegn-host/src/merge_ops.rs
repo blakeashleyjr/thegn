@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
+use thegn_core::db::LeadProof;
 use thegn_core::db::{Db, MergeQueueRow};
 use thegn_core::merge_lifecycle::LifecycleEvent;
 use thegn_core::models::WorktreeRow;
@@ -110,6 +111,34 @@ pub(crate) fn enqueue_bound_local_with(
             candidate_oid,
         },
         &identity,
+    )
+}
+
+pub(crate) fn enqueue_bound_local_with_lead(
+    db: &Db,
+    worktree: &str,
+    branch: &str,
+    target: &str,
+    issue_id: &str,
+    proof: LeadProof<'_>,
+) -> Result<()> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let candidate_oid = CliGit.rev_parse(&GitLoc::from_db(worktree, None), &branch_ref)?;
+    let identity = local_enqueue_identity(Path::new(worktree)).map_err(|reason| {
+        anyhow::anyhow!("cannot record the worktree identity of {worktree}: {reason}")
+    })?;
+    crate::cmd::dispatch::gate::pipeline_merge_admission(db, worktree, &candidate_oid, None)?;
+    db.enqueue_merge_candidate_with_identity_and_lead(
+        worktree,
+        branch,
+        target,
+        &MergeCandidate {
+            branch_ref,
+            candidate_oid,
+        },
+        &identity,
+        issue_id,
+        proof,
     )
 }
 
@@ -562,6 +591,31 @@ pub fn enqueue_worktree_with(
     Ok(format!("queued {branch}"))
 }
 
+pub(crate) fn enqueue_worktree_with_lead(
+    cfg: &Config,
+    db: &Db,
+    worktree: &Path,
+    issue_id: &str,
+    proof: LeadProof<'_>,
+) -> Result<String> {
+    let worktree = &canonical_worktree(worktree);
+    let root = resolve_repo_root(worktree)?;
+    let mq = &cfg.repo_merge_queue(&root);
+    let target = integrate::resolve_target(mq, &root);
+    let branch = branch_of(worktree)
+        .map_err(|reason| {
+            anyhow::anyhow!("{}: branch could not be read: {reason}", worktree.display())
+        })?
+        .with_context(|| format!("{}: not on a branch (detached HEAD?)", worktree.display()))?;
+    let wt_s = worktree.to_string_lossy().to_string();
+    if branch == target {
+        return Ok(format!("skipped {branch} (that's the target branch)"));
+    }
+    enqueue_bound_local_with_lead(db, &wt_s, &branch, &target, issue_id, proof)?;
+    crate::merge_lifecycle::apply(mq, db, &root, &wt_s, &branch, LifecycleEvent::Enqueued);
+    Ok(format!("queued {branch}"))
+}
+
 /// Immutable registry facts used to prepare a remote enqueue without holding
 /// the daemon's SQLite mutex across a provider/SSH round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,6 +762,51 @@ pub(crate) fn commit_remote_enqueue(
             &current.repo_root,
             &current.location,
             &prepared.target,
+        )?,
+        "registered remote worktree metadata changed while enqueueing; retry"
+    );
+    let overlay_root = std::fs::canonicalize(&current.repo_root)
+        .unwrap_or_else(|_| PathBuf::from(&current.repo_root));
+    let mq = cfg.repo_merge_queue(&overlay_root);
+    crate::merge_lifecycle::apply(
+        &mq,
+        db,
+        Path::new(&current.repo_root),
+        &current.worktree,
+        &current.branch,
+        LifecycleEvent::Enqueued,
+    );
+    Ok(format!("queued {}", current.branch))
+}
+
+pub(crate) fn commit_remote_enqueue_with_lead(
+    cfg: &Config,
+    db: &Db,
+    prepared: &PreparedRemoteEnqueue,
+    issue_id: &str,
+    proof: LeadProof<'_>,
+) -> Result<String> {
+    let current = registered_remote_worktree(db, &prepared.registered.worktree)?
+        .context("remote worktree location became local while enqueueing")?;
+    anyhow::ensure!(
+        current == prepared.registered,
+        "registered worktree metadata changed while enqueueing; retry"
+    );
+    if current.branch == prepared.target {
+        return Ok(format!(
+            "skipped {} (that's the target branch)",
+            current.branch
+        ));
+    }
+    anyhow::ensure!(
+        db.enqueue_merge_if_worktree_matches_with_lead(
+            &current.worktree,
+            &current.branch,
+            &current.repo_root,
+            &current.location,
+            &prepared.target,
+            issue_id,
+            proof,
         )?,
         "registered remote worktree metadata changed while enqueueing; retry"
     );
