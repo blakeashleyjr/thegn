@@ -2312,14 +2312,36 @@ fn is_dotgit_name(name: &str) -> bool {
 }
 
 fn valid_remote_component(name: &str) -> bool {
+    let windows_stem = name.split('.').next().unwrap_or(name);
+    let windows_reserved = ["CON", "PRN", "AUX", "NUL"]
+        .into_iter()
+        .any(|reserved| windows_stem.eq_ignore_ascii_case(reserved))
+        || (1..=9).any(|number| {
+            windows_stem.eq_ignore_ascii_case(&format!("COM{number}"))
+                || windows_stem.eq_ignore_ascii_case(&format!("LPT{number}"))
+        });
     !name.is_empty()
         && name != "."
         && name != ".."
         && !name.chars().any(|ch| matches!(ch, '/' | '\\' | '\0'))
         && !name.chars().any(char::is_control)
-        && !(name.len() >= 2
-            && name.as_bytes()[0].is_ascii_alphabetic()
-            && name.as_bytes()[1] == b':')
+        && !name
+            .chars()
+            .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        && !name
+            .chars()
+            .last()
+            .is_some_and(|ch| matches!(ch, '.' | ' '))
+        && !windows_reserved
+}
+
+/// A conservative collision key for names that alias on common host filesystems.
+/// NFC handles canonically equivalent Unicode spellings; lowercase catches
+/// case-insensitive volumes. Names are still preserved verbatim when published.
+fn remote_component_collision_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    name.nfc().collect::<String>().to_lowercase()
 }
 
 /// Join a remote base dir and a relative path into a clean remote path.
@@ -2470,7 +2492,7 @@ pub trait ProviderFiles: Send + Sync {
                         "provider returned an unsafe path component"
                     );
                     anyhow::ensure!(
-                        siblings.insert(e.name.clone()),
+                        siblings.insert(remote_component_collision_key(&e.name)),
                         "provider returned a duplicate directory entry"
                     );
                     let child = if rel.is_empty() {
@@ -2518,11 +2540,11 @@ pub trait ProviderFiles: Send + Sync {
                             total_bytes <= DOWNLOAD_MAX_TOTAL_BYTES,
                             "provider transfer exceeded total byte limit"
                         );
-                        if actual_size != e.size {
-                            tracing::warn!(target: "thegn::provider", path = %child,
-                                listed_size = e.size, actual_size, "provider file changed between listing and read; entry skipped");
-                            continue;
-                        }
+                        anyhow::ensure!(
+                            actual_size == e.size,
+                            "provider file changed between listing and read: {child} (listed {}, read {actual_size} bytes)",
+                            e.size
+                        );
                         dir.publish_file(&e.name, &data).with_context(|| {
                             format!(
                                 "publish download destination {}",
@@ -2621,7 +2643,7 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
                 "provider returned an unsafe path component"
             );
             anyhow::ensure!(
-                siblings.insert(entry.name.clone()),
+                siblings.insert(remote_component_collision_key(&entry.name)),
                 "provider returned a duplicate directory entry"
             );
             let child = if rel.is_empty() {
@@ -2676,11 +2698,11 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
                 total_bytes <= DOWNLOAD_MAX_TOTAL_BYTES,
                 "provider transfer exceeded total byte limit"
             );
-            if actual_size != entry.size {
-                tracing::warn!(target: "thegn::provider", path = %child,
-                    listed_size = entry.size, actual_size, "provider file changed between listing and read; entry skipped");
-                continue;
-            }
+            anyhow::ensure!(
+                actual_size == entry.size,
+                "provider file changed between listing and read: {child} (listed {}, read {actual_size} bytes)",
+                entry.size
+            );
             let remote_digest: [u8; 32] = Sha256::digest(&data).into();
             let local_data = match &dir {
                 Some(dir) => dir
@@ -10043,6 +10065,21 @@ mod tests {
                 is_dir: false,
                 size: 4,
             }],
+            vec![FileEntry {
+                name: "dir\\file".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
+                name: "CON.txt".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
+                name: "trailing.".into(),
+                is_dir: false,
+                size: 4,
+            }],
             vec![
                 FileEntry {
                     name: "same".into(),
@@ -10051,6 +10088,30 @@ mod tests {
                 },
                 FileEntry {
                     name: "same".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+            ],
+            vec![
+                FileEntry {
+                    name: "Makefile".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+                FileEntry {
+                    name: "makefile".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+            ],
+            vec![
+                FileEntry {
+                    name: "é".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+                FileEntry {
+                    name: "e\u{301}".into(),
                     is_dir: false,
                     size: 4,
                 },
@@ -10118,7 +10179,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_dir_accepts_case_distinct_linux_names() {
+    async fn download_dir_rejects_case_aliases_even_when_host_filesystem_is_case_sensitive() {
         let temp = tempfile::tempdir().unwrap();
         let provider = ListingProvider::new(
             vec![
@@ -10135,15 +10196,67 @@ mod tests {
             ],
             Vec::new(),
         );
-        provider.download_dir("id", "/", temp.path()).await.unwrap();
-        assert_eq!(
-            std::fs::read(temp.path().join("Makefile")).unwrap(),
-            b"data"
+        assert!(provider.download_dir("id", "/", temp.path()).await.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_component_rejects_windows_path_and_device_variants() {
+        for name in [
+            "C:\\escape",
+            "\\\\server\\share",
+            "NUL",
+            "COM1.txt",
+            "x:stream",
+        ] {
+            assert!(!valid_remote_component(name), "accepted {name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_reconcile_fails_when_file_changes_between_listing_and_read() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let files = ListingProvider::new(
+            vec![FileEntry {
+                name: "short.txt".into(),
+                is_dir: false,
+                size: 10,
+            }],
+            Vec::new(),
         );
-        assert_eq!(
-            std::fs::read(temp.path().join("makefile")).unwrap(),
-            b"data"
-        );
+
+        let result =
+            download_reconciled(&files, "id", "/", temp.path(), &SyncBaseline::new()).await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_reconcile_rejects_case_and_unicode_aliases_before_publish() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for names in [["A", "a"], ["é", "e\u{301}"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let provider = ListingProvider::new(
+                names
+                    .into_iter()
+                    .map(|name| FileEntry {
+                        name: name.into(),
+                        is_dir: false,
+                        size: 4,
+                    })
+                    .collect(),
+                Vec::new(),
+            );
+
+            let result =
+                download_reconciled(&provider, "id", "/", temp.path(), &SyncBaseline::new()).await;
+
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]
