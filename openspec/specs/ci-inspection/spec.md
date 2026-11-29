@@ -38,6 +38,14 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 - **THEN** the workflow is not presented as dispatchable
 - **AND** callers do not infer `workflow_dispatch` support from an active state
 
+#### Scenario: GitLab retry has no eligible jobs or incomplete job evidence
+
+- **WHEN** a failed-or-canceled retry is requested for a GitLab pipeline
+- **AND** the complete job list contains no failed or canceled jobs, or the job
+  list is incomplete
+- **THEN** the provider refuses the retry before sending the mutation request
+- **AND** a complete successful pipeline is not submitted as a retry
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
