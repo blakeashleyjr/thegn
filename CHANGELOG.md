@@ -7,6 +7,24 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.148] — 2026-11-29
+
+Sandboxed agents can no longer create missing hook or settings files, injected messages wait while you type, and pruning no longer stops on a missing worktree.
+
+### Security
+
+- When an agent's hook, settings or MCP config file is missing, thegn creates it once on the host as an empty file and pins it read-only, so a sandboxed agent cannot add one. The launch notice and `thegn doctor` list the files created and any entry that cannot be pinned, such as a symlink.
+
+### Changed
+
+- Messages that the pipeline, the Lead or a queue sends into an agent pane wait while you are typing a draft. Delivery waits until `daemon.input_hold_quiet_secs` of quiet, but never longer than `daemon.input_hold_cap_secs`.
+- Builders report a status snapshot (load, memory, disk, jobs) with stale and down states.
+
+### Fixed
+
+- `thegn wt prune` reports a missing or unreadable worktree and carries on instead of aborting.
+- Agent runs in read-only sandboxes no longer print git maintenance and Docker socket warnings.
+
 ## [0.1.0-alpha.147] — 2026-11-29
 
 Sandboxed agents can no longer change their own hooks or settings, provider downloads refuse more unsafe paths, and several smaller fixes.
