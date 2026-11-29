@@ -21,7 +21,7 @@ when a builder transitions down or recovers.
 - `cargo fmt --all -- --check` — passed.
 - `git diff --check` — passed.
 - Focused `RUSTC_WRAPPER= cargo nextest run -p thegn-host
-  builder_status_renders_at_half_and_full_width` — could not complete:
+builder_status_renders_at_half_and_full_width` — could not complete:
   `whisper-rs-sys` needs the unavailable C header `stdio.h`; its CMake build
   also reports `sccache: Operation not permitted`.
 - `nix develop --command just quick thegn-host` — could not start because Nix
