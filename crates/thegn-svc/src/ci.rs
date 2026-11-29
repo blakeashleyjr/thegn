@@ -2335,6 +2335,12 @@ impl CiProvider for GitlabCi {
                 }
             }));
         }
+        let detail = self.run_detail(loc, run_id)?;
+        if gitlab_retryable_job_ids(&detail)?.is_empty() {
+            return Err(CiError::Other(
+                "GitLab retry would be a no-op: no failed or canceled jobs".into(),
+            ));
+        }
         let remote = self.remote(loc)?;
         let proj = Self::project_seg(&remote);
         // GitLab's `retry` endpoint re-runs failed and canceled jobs only.
@@ -2372,6 +2378,26 @@ impl CiProvider for GitlabCi {
             cancel: true,
         }
     }
+}
+
+/// Return the jobs that GitLab's pipeline retry operation can retry. A partial
+/// detail cannot establish that retry has work to do, so refuse it rather than
+/// reporting a successful no-op.
+fn gitlab_retryable_job_ids(detail: &CiRunDetail) -> Result<Vec<&str>, CiError> {
+    if !detail.is_complete() || detail.discarded_jobs > 0 {
+        return Err(CiError::Unsupported(
+            "GitLab retry refused because the pipeline job evidence is incomplete or malformed"
+                .into(),
+        ));
+    }
+    let retryable = detail
+        .run
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, CiState::Fail | CiState::Cancelled))
+        .map(|job| job.id.as_str())
+        .collect::<Vec<_>>();
+    Ok(retryable)
 }
 
 enum GitlabJobPage {
@@ -5863,6 +5889,60 @@ esac
         assert!(matches!(
             provider.rerun(&loc, "123", RerunScope::Failed),
             Err(CiError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn gitlab_retry_requires_a_complete_job_list_and_selects_only_failed_or_canceled() {
+        let jobs = parse_gitlab_jobs(
+            r#"[
+              {"id":1,"name":"passed","status":"success"},
+              {"id":2,"name":"failed","status":"failed"},
+              {"id":3,"name":"canceled","status":"canceled"},
+              {"id":4,"name":"skipped","status":"skipped"}
+            ]"#,
+        )
+        .unwrap();
+        let detail = CiRunDetail {
+            run: CiRun {
+                jobs,
+                ..CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+
+        assert_eq!(gitlab_retryable_job_ids(&detail).unwrap(), ["2", "3"]);
+
+        let successful = CiRunDetail {
+            run: CiRun {
+                jobs: parse_gitlab_jobs(
+                    r#"[{"id":1,"status":"success"},{"id":2,"status":"skipped"}]"#,
+                )
+                .unwrap(),
+                ..CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+        assert!(gitlab_retryable_job_ids(&successful).unwrap().is_empty());
+
+        let incomplete = CiRunDetail {
+            incomplete: Some(CiDetailIncomplete::PageBudget { pages: 50 }),
+            ..detail
+        };
+        assert!(matches!(
+            gitlab_retryable_job_ids(&incomplete),
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete")
+        ));
+
+        let malformed = CiRunDetail {
+            discarded_jobs: 1,
+            ..successful
+        };
+        assert!(matches!(
+            gitlab_retryable_job_ids(&malformed),
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete or malformed")
         ));
     }
 
