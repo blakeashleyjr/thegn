@@ -1619,11 +1619,24 @@ mod tests {
                 && HEADROOM_SCRIPT.contains("\"$jobs\"/queue/"),
             "headroom script must read the builder runner's queue"
         );
+        let home = tempfile::tempdir().expect("isolated builder home");
+        let jobs_dir = home.path().join(".thegn/jobs");
+        let queue = jobs_dir.join("queue");
+        let running_dir = jobs_dir.join("runs/active/job-running");
+        std::fs::create_dir_all(&queue).expect("create queue");
+        std::fs::create_dir_all(&running_dir).expect("create running job dir");
+        std::fs::write(queue.join("job-running"), b"").expect("write running queue entry");
+        std::fs::write(queue.join("job-queued-a"), b"").expect("write queued entry");
+        std::fs::write(queue.join("job-queued-b"), b"").expect("write queued entry");
+        std::fs::write(running_dir.join("running"), b"").expect("write running marker");
+        let home = home.path().to_string_lossy();
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
         let out = exec_argv(
             &[
                 "sh".to_string(),
                 "-c".to_string(),
-                HEADROOM_SCRIPT.to_string(),
+                script,
             ],
             Duration::from_secs(15),
         )
@@ -1633,6 +1646,8 @@ mod tests {
             .expect("headroom, RUNNING and QUEUED must be emitted");
         assert!(sample.headroom.cpus >= 1);
         assert!(sample.headroom.mem_total_kb > 0);
+        assert_eq!(sample.jobs.running, 1);
+        assert_eq!(sample.jobs.queued, 2);
 
         let mut runner = OciRunner::new(Placement::Local);
         let combined = runner
