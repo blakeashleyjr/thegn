@@ -1633,11 +1633,7 @@ mod tests {
         let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
         let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
         let out = exec_argv(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                script,
-            ],
+            &["sh".to_string(), "-c".to_string(), script],
             Duration::from_secs(15),
         )
         .expect("headroom script runs");
