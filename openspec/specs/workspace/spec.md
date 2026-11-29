@@ -247,6 +247,9 @@ conversion cannot alias a trusted block. A registry path containing the Unicode
 replacement character SHALL be refused because it may be a lossy rendering of
 different filesystem bytes. An explicit path binding remains subject to the
 configured path matching rules when the path is representable without loss.
+When both the binding and checkout root exist, path matching SHALL compare
+their canonical paths; if either cannot be canonicalized, matching SHALL fall
+back to the lexical or repository-aware comparison.
 
 #### Scenario: Non-UTF-8 basename cannot select an ASCII overlay
 
@@ -282,6 +285,11 @@ config-generation admission remain outstanding.
   second checkout has the same basename
 - **THEN** only the bound checkout selects the block, and the other checkout
   refuses it as bound elsewhere
+
+#### Scenario: Explicit path binding follows a symlink to the checkout
+
+- **WHEN** a trusted block's `repo_path` reaches a checkout through a symlink
+- **THEN** the checkout selects the block by canonical path identity
 
 ### Requirement: One-repository workspace presentation uses project vocabulary
 

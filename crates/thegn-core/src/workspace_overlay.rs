@@ -273,7 +273,7 @@ pub fn resolve_for_root<'a>(
     for (key, overlay) in table {
         if let Some(raw) = overlay.repo_path.as_deref()
             && let Some(path) = normalize_repo_path(raw)
-            && same_checkout(&path, root)
+            && same_checkout_paths(&path, root, &same_checkout)
         {
             bound.push((key.as_str(), overlay));
         }
@@ -313,6 +313,20 @@ pub fn resolve_for_root<'a>(
                 result => result,
             }
         }
+    }
+}
+
+/// Compare checkout paths by filesystem identity when both paths exist, and
+/// use the caller's lexical or repository-aware comparison when either path
+/// cannot be canonicalized.
+fn same_checkout_paths(
+    bound: &Path,
+    root: &Path,
+    fallback: &impl Fn(&Path, &Path) -> bool,
+) -> bool {
+    match (bound.canonicalize(), root.canonicalize()) {
+        (Ok(bound), Ok(root)) => bound == root,
+        _ => fallback(bound, root),
     }
 }
 
@@ -703,19 +717,51 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repo_path_binding_matches_a_symlink_to_the_checkout() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout").join("foo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&checkout, &alias).unwrap();
+
+        let mut t = table(&["foo"]);
+        t.get_mut("foo").unwrap().repo_path = Some(alias.to_string_lossy().into_owned());
+        match resolve_for_root(&t, &checkout, lexical_same_path) {
+            WorkspaceOverlay::Selected { key, .. } => assert_eq!(key, "foo"),
+            other => panic!("expected symlink-bound overlay selection, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_bound_block_is_refused_for_another_checkout_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = dir.path().join("first").join("foo");
+        let root = dir.path().join("second").join("foo");
+        std::fs::create_dir_all(&bound).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
         let mut t = table(&["foo"]);
-        t.get_mut("foo").unwrap().repo_path = Some("/a/foo".into());
-        let result = resolve_for_root(&t, Path::new("/c/foo"), lexical_same_path);
+        let bound_display = bound.to_string_lossy().into_owned();
+        t.get_mut("foo").unwrap().repo_path = Some(bound_display.clone());
+        let result = resolve_for_root(&t, &root, lexical_same_path);
         assert!(matches!(
             &result,
             WorkspaceOverlay::Refused(OverlayRefusal::BoundToOtherCheckout {
                 key,
                 repo_path
-            }) if key == "foo" && repo_path == "/a/foo"
+            }) if key == "foo" && repo_path == &bound_display
         ));
-        assert!(result.refusal().unwrap().to_string().contains("/a/foo"));
+        assert!(
+            result
+                .refusal()
+                .unwrap()
+                .to_string()
+                .contains(&bound_display)
+        );
     }
 
     #[test]
