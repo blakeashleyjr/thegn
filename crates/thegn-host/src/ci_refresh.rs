@@ -2373,6 +2373,10 @@ mod tests {
         assert!(status.success(), "adding fixture origin failed");
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let cfg = thegn_core::config::CiConfig::default();
+        let empty_bin = temp.path().join("bin");
+        std::fs::create_dir(&empty_bin).expect("create empty provider path");
+        let path = empty_bin.to_string_lossy().into_owned();
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
 
         // The wall has been reached by the time the provider call runs: the
         // client carries the refresh's deadline, so the call ends at once with
@@ -2385,7 +2389,10 @@ mod tests {
         let (client, context) =
             refresh_client(&loc, &cfg, Arc::new(AtomicBool::new(false)), &budget)
                 .expect("GitHub origin resolves a provider");
-        assert_eq!(context.as_deref(), Some("github:github.com/o/b"));
+        assert!(
+            context.is_none(),
+            "spent deadline cannot resolve an account"
+        );
         let error = client
             .run_detail(&loc, "123")
             .map(|_| ())
@@ -2417,12 +2424,43 @@ mod tests {
         assert!(matches!(cached_runs_for_reader("not json", None), Ok(None)));
     }
 
+    #[test]
+    fn reader_withholds_rows_after_account_switch_on_the_same_project() {
+        let account_a = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        )
+        .expect("known account context");
+        let account_b = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "bob",
+        )
+        .expect("known account context");
+        let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
+            context: account_a.clone(),
+            runs: vec![thegn_core::ci::CiRun::default()],
+            ..Default::default()
+        })
+        .expect("encode account A cache");
+
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_a)),
+            Ok(Some(cache)) if cache.runs.len() == 1
+        ));
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_b)),
+            Err(ref note) if note.contains(&account_a)
+        ));
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "test fixture: initialize an isolated Git repository"
     )]
     #[test]
-    fn reader_cache_context_reads_the_local_origin_only() {
+    fn reader_cache_context_includes_the_authenticated_account() {
         let temp = private_tempdir();
         let worktree = temp.path().join("repo");
         std::fs::create_dir(&worktree).expect("create fixture repo");
@@ -2439,10 +2477,24 @@ mod tests {
             .expect("add fixture origin");
         assert!(status.success(), "adding fixture origin failed");
 
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("create fake provider bin");
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '41\\n'\n").expect("write fake gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         assert_eq!(
             reader_cache_context(&loc, &thegn_core::config::CiConfig::default()).as_deref(),
-            Some("github:github.com/o/b")
+            Some("github:github.com/o/b#account:41")
         );
         assert_eq!(
             reader_cache_context(

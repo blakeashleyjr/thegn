@@ -90,6 +90,12 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
     /// Which CI system this is.
     fn system(&self) -> CiSystem;
 
+    /// Stable authenticated principal for this provider, if it can be resolved
+    /// without exposing a credential. Cache readers fail closed when absent.
+    fn authenticated_account(&self, _loc: &GitLoc) -> Option<String> {
+        None
+    }
+
     /// Recent runs (newest first), optionally filtered to `branch`.
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError>;
 
@@ -199,7 +205,8 @@ pub fn provider_for_cancellable(
     cfg: &CiConfig,
     cancel: Arc<AtomicBool>,
 ) -> Option<CiClient> {
-    provider_and_context_for_cancellable(loc, cfg, cancel).map(|(client, _)| client)
+    let origin = origin_url(loc);
+    client_for_origin(loc, cfg, origin.as_deref(), cancel, None)
 }
 
 /// Pick a cancellable provider and context from the same origin snapshot.
@@ -222,29 +229,41 @@ pub fn provider_and_context_for_deadline(
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> Option<(CiClient, Option<String>)> {
+    let origin = origin_url(loc);
+    let system = resolve_system_from_origin(loc, cfg, origin.as_deref())?;
+    let client = client_for_origin(loc, cfg, origin.as_deref(), cancel, deadline)?;
+    let context = origin.as_deref().and_then(|origin| {
+        client
+            .authenticated_account(loc)
+            .as_deref()
+            .and_then(|account| cache_context_for_account(system, origin, account))
+    });
+    Some((client, context))
+}
+
+fn client_for_origin(
+    loc: &GitLoc,
+    cfg: &CiConfig,
+    origin: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Option<CiClient> {
     if cfg.provider == CiProviderKind::None {
         return None;
     }
-    let origin = origin_url(loc);
-    let system = resolve_system_from_origin(loc, cfg, origin.as_deref())?;
-    let context = origin
-        .as_deref()
-        .and_then(|origin| cache_context_for(system, origin));
+    let system = resolve_system_from_origin(loc, cfg, origin)?;
     if system == CiSystem::GithubActions {
         // Keep the exact origin snapshot used for provider selection. The
         // authenticated gh call must not re-read a possibly changed remote.
-        let remote = origin.as_deref().and_then(parse_github_remote)?;
-        return Some((
-            Box::new(GithubCi {
-                remote: Some(remote),
-                cancel,
-                deadline,
-            }),
-            context,
-        ));
+        let remote = origin.and_then(parse_github_remote)?;
+        return Some(Box::new(GithubCi {
+            remote: Some(remote),
+            cancel,
+            deadline,
+        }));
     }
     if system == CiSystem::GitlabCi {
-        let binding = match origin.as_deref() {
+        let binding = match origin {
             None => GitlabBinding::NoOrigin,
             Some(raw) => match parse_gitlab_remote(raw) {
                 Some(remote) => GitlabBinding::Bound(remote),
@@ -254,10 +273,9 @@ pub fn provider_and_context_for_deadline(
         let mut client = GitlabCi::from_config(cfg, cancel);
         client.binding = binding;
         client.deadline = deadline;
-        return Some((Box::new(client), context));
+        return Some(Box::new(client));
     }
     client_for_system_with_config_and_cancel(system, cfg, cancel, deadline)
-        .map(|client| (client, context))
 }
 
 /// Stable, account-free cache context for a parsed provider origin.
@@ -271,6 +289,20 @@ pub fn cache_context_for(system: CiSystem, origin: &str) -> Option<String> {
     }
 }
 
+/// Stable cache context for a parsed provider origin and authenticated account
+/// principal. `account` is the provider's user identity (for example, a login
+/// or numeric user ID), never a credential or token.
+pub fn cache_context_for_account(system: CiSystem, origin: &str, account: &str) -> Option<String> {
+    if account.chars().any(char::is_control) {
+        return None;
+    }
+    let account = account.trim();
+    if account.is_empty() {
+        return None;
+    }
+    cache_context_for(system, origin).map(|context| format!("{context}#account:{account}"))
+}
+
 /// Resolve the current provider context for a cache reader.
 pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
     if cfg.provider == CiProviderKind::None {
@@ -278,7 +310,15 @@ pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
     }
     let origin = origin_url(loc)?;
     let system = resolve_system_from_origin(loc, cfg, Some(&origin))?;
-    cache_context_for(system, &origin)
+    let client = client_for_origin(
+        loc,
+        cfg,
+        Some(&origin),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )?;
+    let account = client.authenticated_account(loc)?;
+    cache_context_for_account(system, &origin, &account)
 }
 
 /// The system → client factory (pure; `provider_for` adds remote/file sniffing).
@@ -1724,6 +1764,18 @@ impl CiProvider for GithubCi {
     fn system(&self) -> CiSystem {
         CiSystem::GithubActions
     }
+    fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
+        let output = run_cli(
+            self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
+            &self.cancel,
+            self.deadline,
+        )
+        .ok()?;
+        let account = output.trim();
+        (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| account.to_owned())
+    }
+
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
         if !loc.is_remote()
             && let Some(held) = crate::forge::native::poll_backoff_error()
@@ -2203,6 +2255,19 @@ impl CiProvider for GitlabCi {
     fn system(&self) -> CiSystem {
         CiSystem::GitlabCi
     }
+    fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
+        let remote = self.remote(loc).ok()?;
+        let output = run_cli(
+            self.command(loc, &remote, &["api", "user"]).ok()?,
+            &self.cancel,
+            self.deadline,
+        )
+        .ok()?;
+        let user: serde_json::Value =
+            decode_provider_json(&output, "GitLab authenticated user").ok()?;
+        user.get("id")?.as_u64().map(|id| id.to_string())
+    }
+
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
         let remote = self.remote(loc)?;
         let project_segment = Self::project_seg(&remote);
@@ -2793,6 +2858,100 @@ mod tests {
             cache_context_for(CiSystem::Drone, "https://github.com/o/r"),
             None
         );
+    }
+
+    #[test]
+    fn cache_context_for_account_separates_principals_on_the_same_project() {
+        let account_a = cache_context_for_account(
+            CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        );
+        let account_b =
+            cache_context_for_account(CiSystem::GithubActions, "https://github.com/o/r.git", "bob");
+
+        assert_eq!(
+            account_a.as_deref(),
+            Some("github:github.com/o/r#account:alice")
+        );
+        assert_eq!(
+            account_b.as_deref(),
+            Some("github:github.com/o/r#account:bob")
+        );
+        assert_ne!(account_a, account_b);
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "  alice  "
+            ),
+            account_a
+        );
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "\nalice"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn authenticated_account_switch_changes_provider_cache_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' \"$CI_TEST_ACCOUNT\" ;; *) printf '[]\\n' ;; esac\n",
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["remote", "add", "origin", "https://github.com/o/r.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(repo);
+        let cfg = CiConfig::default();
+        let _account_a =
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("CI_TEST_ACCOUNT", Some("101"))]);
+        let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
+        drop(_account_a);
+        let _account_b =
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("CI_TEST_ACCOUNT", Some("202"))]);
+        let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
+
+        assert_eq!(
+            context_a.as_deref(),
+            Some("github:github.com/o/r#account:101")
+        );
+        assert_eq!(
+            context_b.as_deref(),
+            Some("github:github.com/o/r#account:202")
+        );
+        assert_ne!(context_a, context_b);
     }
 
     #[test]
@@ -6117,7 +6276,7 @@ esac
         let log = fake.path().join("calls.log");
         std::fs::write(
             &glab,
-            format!("#!/bin/sh\nprintf '%s|%s|%s\\n' \"$GITLAB_HOST\" \"$GITLAB_TOKEN\" \"$*\" >> '{}'\nprintf '[]\\n'\n", log.display()),
+            format!("#!/bin/sh\nprintf '%s|%s|%s\\n' \"$GITLAB_HOST\" \"$GITLAB_TOKEN\" \"$*\" >> '{}'\ncase \"$*\" in *'api user'*) printf '{{\"id\":41}}\\n' ;; *) printf '[]\\n' ;; esac\n", log.display()),
         ).unwrap();
         if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
             return None;
@@ -6150,7 +6309,7 @@ esac
         let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
         assert_eq!(
             context.as_deref(),
-            Some("gitlab:gitlab.example.test/group/repo")
+            Some("gitlab:gitlab.example.test/group/repo#account:41")
         );
         assert!(
             thegn_core::util::git_cmd(repo.path())
