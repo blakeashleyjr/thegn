@@ -572,8 +572,65 @@ pub(crate) fn drive_queue(
                      target: &str,
                      failure: &Failure,
                      sandbox: Option<thegn_core::sandbox::SandboxSpec>| {
-                let result = run_agent(cfg, template, worktree, branch, target, failure, sandbox);
+                #[cfg(test)]
+                typed_read_tests::run_fixer_dispatch_test_hook();
                 let key = worktree.to_string();
+                let expected = expected_oids.borrow().get(&key).cloned();
+                let expected = match expected {
+                    Some(expected) => expected,
+                    None => {
+                        return crate::agent_run::AgentRunVerdict::NotStarted(
+                            thegn_core::merge_identity_drift::worktree_drift_detail(
+                                "queued candidate OID unavailable",
+                            ),
+                        );
+                    }
+                };
+                match db.merge_candidate(&key) {
+                    Ok(Some(_)) => match db.merge_enqueue_identity(&key) {
+                        Ok(Some(recorded)) => {
+                            if let Err(reason) =
+                                recorded_identity_drift(&recorded, Path::new(worktree), repo_root)
+                            {
+                                return crate::agent_run::AgentRunVerdict::NotStarted(
+                                    thegn_core::merge_identity_drift::worktree_drift_detail(
+                                        &reason,
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            return crate::agent_run::AgentRunVerdict::NotStarted(
+                                thegn_core::merge_identity_drift::worktree_drift_detail(
+                                    "queued worktree identity unavailable",
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            return crate::agent_run::AgentRunVerdict::NotStarted(
+                                thegn_core::merge_identity_drift::worktree_drift_detail(&format!(
+                                    "could not read queued worktree identity: {error}"
+                                )),
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        return crate::agent_run::AgentRunVerdict::NotStarted(
+                            thegn_core::merge_identity_drift::worktree_drift_detail(&format!(
+                                "could not read queued candidate: {error}"
+                            )),
+                        );
+                    }
+                }
+                if let Err(reason) =
+                    verify_fixer_checkout_for_dispatch(repo_root, worktree, branch, Some(&expected))
+                {
+                    return crate::agent_run::AgentRunVerdict::NotStarted(
+                        thegn_core::merge_identity_drift::worktree_drift_detail(&reason),
+                    );
+                }
+                let result = run_agent(cfg, template, worktree, branch, target, failure, sandbox);
                 match db.merge_candidate(&key) {
                     Ok(Some(_)) => {
                         let verified = verify_fixer_checkout(repo_root, worktree, branch, None)
@@ -1759,6 +1816,13 @@ fn drive_queue_with(
 /// not be cfg-gated — gating it left `drive_queue`'s dispatch arm calling a
 /// function that did not exist on the Windows target.
 fn agent_not_started_detail(reason: &str, refund_failed: bool) -> String {
+    if thegn_core::merge_identity_drift::drift_reason(reason).is_some() {
+        return if refund_failed {
+            format!("{reason}; attempt refund failed")
+        } else {
+            reason.to_owned()
+        };
+    }
     if refund_failed {
         format!("agent did not start: {reason}; held (attempt refund failed)")
     } else {
@@ -3376,6 +3440,43 @@ mod tests {
         }
 
         #[test]
+        fn checkout_changed_after_floor_gate_is_held_before_fixer_starts() {
+            let (_fixture, root, feat_wt) = conflicting_repo("dispatch-window-branch-switch");
+            let db = Db::open_memory().unwrap();
+            let queued = bound_item(&db, &feat_wt);
+            let sentinel = root.join("fixer-was-started");
+            let worktree = feat_wt.clone();
+            super::typed_read_tests::set_fixer_dispatch_test_hook(move || {
+                git(&worktree, &["switch", "-q", "-c", "other"]);
+            });
+
+            let outcome = drive_queue(
+                &cfg(&format!("touch {}", sentinel.display()), 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            assert!(
+                !sentinel.exists(),
+                "identity drift must prevent fixer launch"
+            );
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, "agent_blocked");
+            assert_eq!(
+                row.agent_attempts, 0,
+                "a non-started fixer spends no attempt"
+            );
+            assert!(row.error_detail.as_deref().is_some_and(|detail| {
+                thegn_core::merge_identity_drift::drift_reason(detail)
+                    .is_some_and(|reason| reason.contains("refs/heads/feat"))
+            }));
+        }
+
+        #[test]
         fn candidate_drift_held_fast_forward_is_adopted_and_lands_same_row() {
             let (_fixture, root, feat_wt) = clean_repo("held-fast-forward");
             let db = Db::open_memory().unwrap();
@@ -3910,6 +4011,18 @@ mod typed_read_tests {
 
     thread_local! {
         static DRAIN_LAND_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static FIXER_DISPATCH_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn set_fixer_dispatch_test_hook(hook: impl FnOnce() + 'static) {
+        FIXER_DISPATCH_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_fixer_dispatch_test_hook() {
+        let hook = FIXER_DISPATCH_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn set_drain_land_test_hook(hook: impl FnOnce() + 'static) {
