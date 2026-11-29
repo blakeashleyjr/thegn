@@ -1896,7 +1896,11 @@ fn bwrap_and_oci_keep_agent_exec_config_pins_after_writable_parent() {
             },
         ]);
 
-        let argv = backend_enter_argv(&s, "true").unwrap();
+        // OCI binds are emitted at container create, not by `podman exec`.
+        let argv = match backend {
+            Backend::Podman => oci_create_opts(&s).expect("valid volume names"),
+            _ => backend_enter_argv(&s, "true").unwrap(),
+        };
         match backend {
             Backend::Bwrap => {
                 let parent = argv

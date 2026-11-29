@@ -26,8 +26,8 @@ worktree started at `d280a84b51754f844118a86358cf6ffc803ad8ac`.
 - `RUSTC_WRAPPER= cargo nextest run -p thegn-svc sync_reconcile`: passed
   (18 tests).
 - `RUSTC_WRAPPER= cargo nextest run -p thegn-svc
-  download_dir_rejects_hostile_components_and_exact_duplicates
-  download_dir_rejects_case_aliases_even_when_host_filesystem_is_case_sensitive`:
+download_dir_rejects_hostile_components_and_exact_duplicates
+download_dir_rejects_case_aliases_even_when_host_filesystem_is_case_sensitive`:
   passed (2 tests).
 - Host close tests could not be completed: the default-feature build failed in
   `whisper-rs-sys` because its C build could not access `stdio.h` and `sccache`

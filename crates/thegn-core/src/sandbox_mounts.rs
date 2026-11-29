@@ -2191,8 +2191,10 @@ mod tests {
     fn carveouts_are_rw_existing_paths_under_home() {
         // Every carve-out is a read-write, non-cache path (dir or file) that
         // exists — bwrap needs the mountpoint present to overmount it.
-        for m in default_writable_carveouts(SandboxProfile::Hardened) {
-            assert!(!m.ro, "carve-out must be writable: {}", m.host);
+        // Entries are writable carves or (THE-2139) read-only exec-config
+        // pins; either way the host path must exist for the mountpoint.
+        let all = default_writable_carveouts(SandboxProfile::Hardened);
+        for m in &all {
             let p = std::path::Path::new(&m.host);
             assert!(
                 p.is_dir() || p.is_file(),
@@ -2500,8 +2502,13 @@ mod tests {
         assert!(
             !hardened
                 .iter()
-                .any(|m| m.host == present_s || m.host == settings_s),
-            "hardened profile must not carve the agent config dir or its settings"
+                .any(|m| !m.ro && (m.host == present_s || m.host == settings_s)),
+            "hardened profile must not carve the agent config dir or its settings writable"
+        );
+        // THE-2139: executable config is pinned read-only on top of the carve.
+        assert!(
+            hardened.iter().any(|m| m.host == settings_s && m.ro),
+            "hardened profile must pin the agent settings read-only"
         );
         assert!(
             !sealed.iter().any(|m| m.host.starts_with(&present_s)),

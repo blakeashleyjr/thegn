@@ -9912,6 +9912,8 @@ mod tests {
             "\\\\server\\share",
             "bad\0name",
             "bad\nname",
+            // THE-155: `:` is an NTFS stream separator, refused everywhere.
+            "foo:bar.txt",
         ] {
             assert!(
                 !valid_remote_component(name),
@@ -9921,7 +9923,6 @@ mod tests {
         assert!(valid_remote_component("nested-file.txt"));
         assert!(valid_remote_component("λ.txt"));
         assert!(valid_remote_component("~tilde.txt"));
-        assert!(valid_remote_component("foo:bar.txt"));
     }
 
     #[test]
@@ -10218,7 +10219,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn remote_component_rejects_windows_path_and_device_variants() {
         for name in [
@@ -10614,7 +10614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_dir_skips_size_drift_using_actual_bytes() {
+    async fn download_dir_fails_on_size_drift_using_actual_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let provider = ListingProvider::new(
             vec![FileEntry {
@@ -10624,7 +10624,8 @@ mod tests {
             }],
             Vec::new(),
         );
-        provider.download_dir("id", "/", temp.path()).await.unwrap();
+        // THE-155: a listing/read size mismatch aborts the download.
+        assert!(provider.download_dir("id", "/", temp.path()).await.is_err());
         assert!(!temp.path().join("file").exists());
     }
 
