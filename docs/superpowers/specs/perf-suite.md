@@ -66,6 +66,12 @@ Recipes:
 - `just bench-idle` — asserts idle `cores_total` ≤ a **fixed** ceiling (the 0%-idle
   invariant, finally a test). The ceiling is a constant, not the baseline, so a
   regressed baseline can't raise the bar.
+- `just bench-idle-many-worktrees` — seeds 1,000 linked worktrees into the isolated
+  state registry, settles for 10s, then measures an 8s idle window. It gates host
+  CPU at 0.12 cores and the maximum event-loop wake rate at 20/s. Its verification
+  launch also requires every logged sidebar hydration to report `scanned <= 2`,
+  proving THE-2778's bounded scan behavior at scale. All fixture, config, and state
+  data live below the temporary perf directory; the real HOME is not used.
 - `just bench-idle-record` — record this machine's baseline (`test/perf/baselines/
 <host-tag>.idle.json`; host-tag = arch + cpu-model hash, so machine dependence is
   explicit).
