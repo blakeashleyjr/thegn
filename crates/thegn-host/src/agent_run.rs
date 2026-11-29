@@ -447,10 +447,14 @@ fn scope_agent_spec(
     credential_free_spec(spec)
 }
 
-const RESET_CREDENTIAL_HELPER: [(&str, &str); 3] = [
-    ("GIT_CONFIG_COUNT", "1"),
+const AGENT_GIT_CONFIG: [(&str, &str); 7] = [
+    ("GIT_CONFIG_COUNT", "3"),
     ("GIT_CONFIG_KEY_0", "credential.helper"),
     ("GIT_CONFIG_VALUE_0", ""),
+    ("GIT_CONFIG_KEY_1", "gc.auto"),
+    ("GIT_CONFIG_VALUE_1", "0"),
+    ("GIT_CONFIG_KEY_2", "maintenance.auto"),
+    ("GIT_CONFIG_VALUE_2", "false"),
 ];
 
 /// Remove credential-bearing mounts and environment from an autonomous agent's
@@ -468,7 +472,7 @@ fn credential_free_spec_at(
 ) -> thegn_core::sandbox::SandboxSpec {
     spec.env
         .retain(|(key, _)| !credential_shaped(key) && !credential_locator(key));
-    for (key, value) in RESET_CREDENTIAL_HELPER {
+    for (key, value) in AGENT_GIT_CONFIG {
         spec.env.retain(|(existing, _)| existing != key);
         spec.env.push((key.to_string(), value.to_string()));
     }
@@ -1038,7 +1042,7 @@ pub(crate) fn run_outcome_cancellable(
         for (key, value) in credential_free_env(std::env::vars()) {
             cmd.env(key, value);
         }
-        for (key, value) in RESET_CREDENTIAL_HELPER {
+        for (key, value) in AGENT_GIT_CONFIG {
             cmd.env(key, value);
         }
         // Re-add the task context after clearing the inherited environment.
@@ -3473,7 +3477,7 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "THEGN_SANDBOX" && value == "1")
         );
-        for (key, value) in RESET_CREDENTIAL_HELPER {
+        for (key, value) in AGENT_GIT_CONFIG {
             assert!(
                 spec.env
                     .iter()
@@ -3481,6 +3485,26 @@ mod tests {
             );
         }
         assert!(spec.mounts.is_empty());
+    }
+
+    #[test]
+    fn managed_agent_git_disables_automatic_maintenance() {
+        let git_value = |key: &str| {
+            let output = Command::new("git")
+                .args(["config", "--get", key])
+                .envs(AGENT_GIT_CONFIG)
+                .output()
+                .expect("git config should run");
+            assert!(output.status.success(), "git config should resolve {key}");
+            String::from_utf8(output.stdout)
+                .expect("git config output should be UTF-8")
+                .trim()
+                .to_string()
+        };
+
+        assert_eq!(git_value("credential.helper"), "");
+        assert_eq!(git_value("gc.auto"), "0");
+        assert_eq!(git_value("maintenance.auto"), "false");
     }
 
     #[test]
