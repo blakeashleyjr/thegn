@@ -3489,9 +3489,10 @@ mod tests {
 
     #[test]
     fn managed_agent_git_disables_automatic_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
         let git_value = |key: &str| {
             let output = run_git_control_command(
-                std::process::Command::new("git")
+                thegn_core::util::git_cmd(dir.path())
                     .args(["config", "--get", key])
                     .envs(AGENT_GIT_CONFIG),
             );
