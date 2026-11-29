@@ -2384,9 +2384,10 @@ impl CiProvider for GitlabCi {
 /// detail cannot establish that retry has work to do, so refuse it rather than
 /// reporting a successful no-op.
 fn gitlab_retryable_job_ids(detail: &CiRunDetail) -> Result<Vec<&str>, CiError> {
-    if !detail.is_complete() {
+    if !detail.is_complete() || detail.discarded_jobs > 0 {
         return Err(CiError::Unsupported(
-            "GitLab retry refused because the pipeline job list is incomplete".into(),
+            "GitLab retry refused because the pipeline job evidence is incomplete or malformed"
+                .into(),
         ));
     }
     let retryable = detail
@@ -5932,7 +5933,16 @@ esac
         };
         assert!(matches!(
             gitlab_retryable_job_ids(&incomplete),
-            Err(CiError::Unsupported(message)) if message.contains("job list is incomplete")
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete")
+        ));
+
+        let malformed = CiRunDetail {
+            discarded_jobs: 1,
+            ..successful
+        };
+        assert!(matches!(
+            gitlab_retryable_job_ids(&malformed),
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete or malformed")
         ));
     }
 

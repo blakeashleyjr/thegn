@@ -42,7 +42,7 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 
 - **WHEN** a failed-or-canceled retry is requested for a GitLab pipeline
 - **AND** the complete job list contains no failed or canceled jobs, or the job
-  list is incomplete
+  evidence is incomplete or contains malformed rows
 - **THEN** the provider refuses the retry before sending the mutation request
 - **AND** a complete successful pipeline is not submitted as a retry
 
