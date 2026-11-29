@@ -437,8 +437,8 @@ fn fold_build(
 }
 
 /// Resolve a repo-authored path below the devcontainer directory. Traversal,
-/// absolute paths, and symlink components are refused before the path is
-/// lowered for a provider.
+/// absolute paths, and symlink components whose canonical target leaves the
+/// repository are refused before the path is lowered for a provider.
 fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
     let pp = Path::new(p);
     if pp.is_absolute() {
@@ -472,7 +472,13 @@ fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
             current.push(part);
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err("uses a symlink path");
+                    // A symlink is fine while its canonical target stays inside
+                    // the canonical repository root.
+                    match current.canonicalize() {
+                        Ok(target) if target.starts_with(&canonical_root) => {}
+                        Ok(_) => return Err("escapes the repository through a symlink"),
+                        Err(_) => return Err("cannot verify repository containment"),
+                    }
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -1486,9 +1492,21 @@ fn check_compose_containment(
             current.push(part);
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(format!(
-                        "Compose reference `{reference}` uses a symlink path"
-                    ));
+                    // A symlink is fine while its canonical target stays inside
+                    // the canonical repository root.
+                    match current.canonicalize() {
+                        Ok(target) if target.starts_with(&canonical_root) => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "Compose reference `{reference}` escapes the repository through a symlink"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "Compose reference `{reference}` cannot verify repository containment"
+                            ));
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -2150,7 +2168,11 @@ mod tests {
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.build.is_none());
         // Parent traversal is refused outright (THE-520), before any containment check.
-        assert!(warns.iter().any(|warning| warning.contains("parent traversal")));
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
     }
 
     #[test]
@@ -2379,6 +2401,49 @@ mod tests {
         let error = referenced_files(&config, &config_dir).unwrap_err();
         assert!(error.contains("linked/Dockerfile"), "{error}");
         assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_accepts_a_symlink_that_stays_inside_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().canonicalize().unwrap().join(".devcontainer");
+        std::fs::create_dir_all(config_dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(config_dir.join("real"), config_dir.join("linked")).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "linked/Dockerfile" } }"#).unwrap();
+        assert_eq!(
+            referenced_files(&config, &config_dir).unwrap(),
+            vec![config_dir.join("linked/Dockerfile")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_containment_accepts_an_in_repo_symlink_and_refuses_one_that_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config_dir = root.join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("shared.env"), "A=1\n").unwrap();
+        std::os::unix::fs::symlink(config_dir.join("shared.env"), config_dir.join(".env")).unwrap();
+        let accepted = check_compose_containment(&config_dir, &config_dir.join(".env"), ".env")
+            .expect("a symlink resolving inside the repository is allowed");
+        assert_eq!(accepted, config_dir.join(".env"));
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.env"), "B=2\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.env"),
+            config_dir.join("escape.env"),
+        )
+        .unwrap();
+        let error =
+            check_compose_containment(&config_dir, &config_dir.join("escape.env"), "escape.env")
+                .unwrap_err();
+        assert!(
+            error.contains("escapes the repository through a symlink"),
+            "{error}"
+        );
     }
 
     #[test]

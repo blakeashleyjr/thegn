@@ -1594,9 +1594,10 @@ mod tests {
             .unwrap();
         let error = config_digest(&config_path).unwrap_err().to_string();
         assert!(error.contains(".env"), "{error}");
-        // Any symlink on a compose reference path is refused (THE-520), which
-        // includes one that points outside the repository.
-        assert!(error.contains("uses a symlink path"), "{error}");
+        assert!(
+            error.contains("escapes the repository through a symlink"),
+            "{error}"
+        );
     }
 
     #[test]
