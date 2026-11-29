@@ -1,0 +1,2 @@
+- [x] Disable optional Git auto maintenance in managed agent processes.
+- [x] Add a regression test for the effective managed-agent Git settings.
