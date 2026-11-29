@@ -240,8 +240,6 @@ fn runs(
     // provider resolves is graceful degradation, not an error — emit a typed
     // JSON object / a friendly note and exit 0.
     let wt = resolve_worktree(worktree);
-    // Host-path cache key — matches the panel's reader (never `loc.path()`).
-    let cache_key = GitLoc::worktree_cache_key(&wt);
     let loc = GitLoc::for_worktree(&wt);
     let Some((client, context)) = thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) else {
         if json_out {
@@ -284,9 +282,9 @@ fn runs(
                         context: context.clone().unwrap_or_default(),
                     })
                     .unwrap_or_default();
-                    if let Err(error) = crate::ci_refresh::put_ci_cache_with_context(
+                    if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
                         &db,
-                        &cache_key,
+                        &wt,
                         cache_branch,
                         &json,
                         context.as_deref(),
@@ -311,9 +309,9 @@ fn runs(
                     context: context.clone().unwrap_or_default(),
                 })
                 .unwrap_or_default();
-                if let Err(error) = crate::ci_refresh::put_ci_cache_with_context(
+                if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
                     &db,
-                    &cache_key,
+                    &wt,
                     cache_branch,
                     &json,
                     context.as_deref(),

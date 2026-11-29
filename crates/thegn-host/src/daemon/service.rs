@@ -3007,25 +3007,37 @@ impl ControlApi for DaemonService {
             };
             let path_string = path.to_string_lossy().into_owned();
             self.confine_worktree(&path_string).await?;
-            let key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
+            let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
             let branch_path = path.clone();
             let branch_cfg = self.config.ci.clone();
-            let (branch, context) = tokio::task::spawn_blocking(move || {
+            let (branch, context, repo_root) = tokio::task::spawn_blocking(move || {
                 let loc = thegn_core::remote::GitLoc::for_worktree(&branch_path);
                 let branch = loc
                     .git_out(&["rev-parse", "--abbrev-ref", "HEAD"])
                     .filter(|branch| !branch.is_empty());
                 let context = thegn_svc::ci::cache_context(&loc, &branch_cfg);
-                (branch, context)
+                let repo_root = thegn_core::repo::main_worktree(&branch_path)
+                    .unwrap_or_else(|| branch_path.clone());
+                (branch, context, repo_root)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI runs task join: {e}")))?;
+            let key = branch
+                .as_deref()
+                .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+                .map(|branch| crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch))
+                .unwrap_or_else(|| worktree_key.clone());
             let cached = self
                 .with_db({
                     let key = key.clone();
+                    let worktree_key = worktree_key.clone();
                     move |db| {
                         use thegn_core::store::CacheStore;
-                        db.get_ci_cache_entry(&key)
+                        match db.get_ci_cache_entry(&key)? {
+                            Some(entry) => Ok(Some(entry)),
+                            None if key != worktree_key => db.get_ci_cache_entry(&worktree_key),
+                            None => Ok(None),
+                        }
                     }
                 })
                 .await
@@ -3112,14 +3124,14 @@ impl ControlApi for DaemonService {
                     context: provider_context.clone().unwrap_or_default(),
                 })
             {
-                let key_for_write = key.clone();
+                let path_for_write = path.clone();
                 let branch_for_write = branch.clone();
                 let context_for_write = provider_context.clone();
                 let _ = self
                     .with_db(move |db| {
-                        crate::ci_refresh::put_ci_cache_with_context(
+                        crate::ci_refresh::put_ci_cache_write_through(
                             db,
-                            &key_for_write,
+                            &path_for_write,
                             branch_for_write
                                 .as_deref()
                                 .filter(|branch| !branch.is_empty() && *branch != "HEAD")
