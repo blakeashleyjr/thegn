@@ -1380,13 +1380,29 @@ pub fn prepare_sandbox_env_with_selection(
     }
     // No runnable candidate remains. Admission must compare the actual host
     // fallback even when no earlier candidate reached the floor check at all.
-    let admission = crate::sandbox_admission::admit(
+    // A floor miss here is a policy refusal like every other one in this
+    // function: it must be a typed `SandboxHalt` on every OS, never a bare
+    // error that the spawn site cannot route to the halt modal.
+    let admission = match crate::sandbox_admission::admit(
         &sb,
         thegn_core::capabilities::IsolationClass::HostProcess,
         worktree,
         force_host_requested(worktree),
         &mut warnings,
-    )?;
+    ) {
+        Ok(admission) => admission,
+        Err(refusal) => {
+            return Err(SandboxHalt {
+                env_name: env_name.clone(),
+                placement: placement_label.clone(),
+                reason: format!("{refusal:#}"),
+                ask,
+                dormant: None,
+                sealed_home: sb.profile.hides_home(),
+            }
+            .into());
+        }
+    };
     // Every candidate is spent and we are opening a bare host shell. Say it once
     // here — under `Fallthrough::Exact` the resolver deliberately stays quiet,
     // because only this loop knows which candidate was the last one.

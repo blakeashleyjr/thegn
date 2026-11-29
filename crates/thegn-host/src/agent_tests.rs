@@ -319,7 +319,9 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
     .expect_err("refused Compose must not reach the local host entry");
     let halt = error
         .downcast_ref::<crate::agent::SandboxHalt>()
-        .expect("compose policy refusal must downcast to SandboxHalt");
+        .unwrap_or_else(|| {
+            panic!("compose policy refusal must downcast to SandboxHalt, got: {error:#}")
+        });
     assert!(
         halt.reason.contains("Compose cannot enforce"),
         "{}",
