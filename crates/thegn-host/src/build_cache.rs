@@ -629,7 +629,7 @@ fn sandbox_cache_mounts_at_home(
 }
 
 /// Overmount the pre-commit toolchain's caches read-write when a sandbox binds
-/// `$HOME` read-only (the sealed default, or any OCI backend). No-op
+/// `$HOME` read-only (the hardened/sealed default, or any OCI backend). No-op
 /// under an `open`/`all` profile — detected by the presence of a read-only
 /// `$HOME` bind in the already-resolved spec, so we never add a redundant mount
 /// where `$HOME` is already writable.

@@ -1554,25 +1554,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_standard_compatibility_config_is_not_refused() {
-        // The built-in default is `sealed` (THE-419) and is refused on a provider
-        // placement; the `standard` compatibility profile with NAT is not.
-        let standard = SandboxConfig {
-            profile: SandboxProfile::Hardened,
-            network: Network::Nat,
-            ..SandboxConfig::default()
-        };
-        assert_eq!(provider_refusal(true, &standard, "e"), None);
-    }
-
-    #[test]
-    fn provider_builtin_default_is_refused_as_sealed() {
-        let refusal = provider_refusal(true, &SandboxConfig::default(), "e")
-            .expect("the sealed built-in default cannot be enforced on a provider");
-        assert_eq!(
-            refusal.request,
-            ExplicitIsolation::SealedProfile(SandboxProfile::Sealed)
-        );
+    fn provider_default_config_is_not_refused() {
+        assert_eq!(provider_refusal(true, &SandboxConfig::default(), "e"), None);
     }
 
     #[test]

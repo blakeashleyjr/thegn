@@ -1479,7 +1479,7 @@ mod tests {
             ("ANTHROPIC_API_KEY", "ambient-secret"),
             ("TERM", "xterm-test"),
         ]);
-        // Not in the built-in allowlist (THE-419): the user lists it explicitly.
+        // Listed explicitly so the test does not depend on the default allowlist.
         let mut sandbox = crate::config::SandboxConfig::default();
         sandbox.env_passthrough.push("ANTHROPIC_API_KEY".to_owned());
         let denied = sandbox.passthrough_env_for(&CredentialFirewall::named(Vec::new()));

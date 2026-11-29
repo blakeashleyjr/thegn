@@ -9072,8 +9072,7 @@ args = ["--verbose"]
     #[test]
     fn network_rules_line_for_provider_env() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode, SandboxOverlay};
-        // Hostname lists only matter with networking on; the built-in default is
-        // `network = none` (THE-419).
+        // Hostname lists only matter with networking on; networking must be on.
         let base = thegn_core::config::SandboxConfig {
             network: thegn_core::config::Network::Nat,
             ..Default::default()

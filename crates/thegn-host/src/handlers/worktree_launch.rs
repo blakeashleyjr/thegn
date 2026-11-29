@@ -553,9 +553,9 @@ mod tests {
         c.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         c.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
-        // ...and the built-in `sealed` default (THE-419) refuses any host landing.
+        // ...and a `sealed` profile refuses any host landing.
         c.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
-        // ...and the built-in `fail` policy refuses a host landing on a runner with no backend.
+        // ...and `on_missing = warn` keeps a runner with no backend from halting.
         c.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         c
     }

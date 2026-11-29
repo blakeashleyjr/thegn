@@ -298,14 +298,14 @@ under `objects/`, or a `commondir` outside the common dir) is judged at launch:
 profiles warn and launch.
 
 Sandboxed and remote agents get no GitHub token by default: credentials stay
-with thegn. The default `[sandbox] env_passthrough` contains only terminal
-labels; `GH_TOKEN` and `GITHUB_TOKEN` are not passed into sandboxes or provider
-provisioning (nor are
+with thegn. With the default `credential = "none"`, `GH_TOKEN` and
+`GITHUB_TOKEN` are not passed into sandboxes or provider provisioning even
+though the default `[sandbox] env_passthrough` lists them (nor are
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN` and
 `GL_TOKEN`), and provisioning
 does not install a git token credential helper. Only `mode = "full"` with
 `credential = "repo-token"` or `"user-token"` passes the host token through.
-Agent credentials are admitted only by task/provider-specific configuration.
+`ANTHROPIC_API_KEY` and other agent credentials are unaffected.
 `credential = "deploy-key"` with `deploy_key = "~/.ssh/deploy"` (local
 placements only) binds that key read-only into the sandbox and sets
 `GIT_SSH_COMMAND` to use it; the key must be a regular file you own that is

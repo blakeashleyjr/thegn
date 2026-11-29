@@ -168,7 +168,7 @@ fn clear_force_host_clears_failed_sandbox_memo_for_worktree() {
 fn on_missing_fail_refuses_the_pane_instead_of_exiting() {
     with_temp_state("auto-host-on-missing-fail", || {
         let mut cfg = cfg_with(&[], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -778,7 +778,7 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
 fn automatic_prewarm_rejects_host_reintroduced_by_remembered_agent_relaunch() {
     with_temp_state("prewarm-relaunch-host", || {
         let mut cfg = cfg_with(&[("remembered", "remembered-agent")], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -1165,7 +1165,7 @@ fn removed_direnv_warm_is_inert_across_launch_seams_and_cache_leaf_shapes() {
         let mut cfg = Config::default();
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         let wt = worktree.to_string_lossy().into_owned();
         for mode in [
@@ -1851,7 +1851,7 @@ fn tool_drawer_launch_is_not_recorded_as_worktree_agent() {
     with_temp_state("tool-not-agent", || {
         // A real agent + a yazi tool; host backend so launch_spec resolves.
         let mut cfg = cfg_with(&[("claude", "claude")], &[("yazi", "yazi")]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -1904,7 +1904,7 @@ fn shell_materialize_with_suppressed_record_leaves_the_worktrees_agent_alone() {
     with_temp_state("shell-suppress", || {
         // Host backend so launch_spec resolves without a runtime.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -1968,7 +1968,7 @@ fn prewarm_spec_leaves_the_worktrees_agent_alone() {
     with_temp_state("prewarm-no-record", || {
         // Host backend so the Ok path resolves without a runtime.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -2032,7 +2032,7 @@ fn sandbox_argv_resolution_leaves_the_worktrees_agent_alone() {
         // have read-only side effects (THE-84) — the verb itself is a thin
         // CLI shell, not subprocess-tested per the crate's CLI policy.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -2096,7 +2096,7 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
 fn auto_backend_chain_can_fall_back_to_host() {
     with_temp_state("auto-host", || {
         let mut cfg = cfg_with(&[], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
@@ -2119,7 +2119,7 @@ fn auto_backend_chain_can_fall_back_to_host() {
 fn auto_backend_fallthrough_carries_visible_warning() {
     with_temp_state("auto-fallthrough-warning", || {
         let mut cfg = cfg_with(&[], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         // `apple` is a real (non-reserved) backend whose binary is absent on a
@@ -2452,7 +2452,7 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 #[test]
 fn prepare_sandbox_none_backend_falls_to_host() {
     let mut cfg = Config::default();
-    // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
     // `none` is an intentional host decision, so `on_missing = fail` must not
@@ -2502,7 +2502,7 @@ fn final_host_fallback_honors_fail_closed_floor_without_a_resolved_candidate() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::sandbox_fallback_memo::reset_for_test();
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         // No candidate reaches the pre-ensure floor check; final admission must
@@ -2526,7 +2526,7 @@ fn final_host_fallback_honors_fail_closed_floor_without_a_resolved_candidate() {
 fn explicit_host_does_not_override_fail_closed_floor() {
     with_temp_state("floor-explicit-host", || {
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
@@ -2550,7 +2550,7 @@ fn explicit_host_does_not_override_fail_closed_floor() {
 fn final_host_floor_degrade_reports_the_missed_boundary() {
     with_temp_state("floor-degraded-host", || {
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
@@ -2573,7 +2573,7 @@ fn final_host_floor_degrade_reports_the_missed_boundary() {
 fn bare_remote_ssh_honors_fail_closed_floor() {
     with_temp_state("floor-remote-host", || {
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
@@ -2598,7 +2598,7 @@ fn bare_remote_ssh_honors_fail_closed_floor() {
 #[test]
 fn prepare_remote_ssh_carries_exact_target_for_route_credential() {
     let mut cfg = Config::default();
-    // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
     let target = SshTarget {
@@ -2632,7 +2632,7 @@ fn prepare_remote_ssh_carries_exact_target_for_route_credential() {
 #[test]
 fn explicit_host_pick_overrides_nonauto_config() {
     let mut cfg = Config::default();
-    // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
     let loc = GitLoc::from_db("/wt/x", None);
@@ -2771,7 +2771,7 @@ fn sealed_hint_unresolved_env_uses_sealed_refusal_route() {
 fn launch_spec_none_backend_produces_valid_spec() {
     with_temp_state("launch-spec-none", || {
         let mut cfg = cfg_with(&[("claude", "claude --foo")], &[]);
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         let worktree = std::env::temp_dir().join(format!("tg-ls-none-{}", std::process::id()));
@@ -3133,7 +3133,7 @@ fn permissioned_launch_is_command_scoped_and_never_touches_the_repository() {
         cfg.agents[0].permissions = vec!["Read".into()];
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         for (name, perms, harness) in [
             ("code", vec!["Edit", "Bash(cargo test:*)"], None),
@@ -3308,7 +3308,7 @@ fn walkdir_names(dir: &Path) -> Vec<String> {
 fn default_floor_refuses_runtimeless_auto_host_chain() {
     with_temp_state("default-floor-runtimeless", || {
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["wsl".into(), "host".into()];
@@ -3323,7 +3323,7 @@ fn default_floor_refuses_runtimeless_auto_host_chain() {
 fn default_floor_skips_deliberate_host_choices() {
     with_temp_state("default-floor-host-choice", || {
         let mut cfg = Config::default();
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         // The forced-host stage below prints the no-backend notice; the built-in
         // `fail` policy would turn it into a process exit.
@@ -3549,7 +3549,7 @@ fn configured_launch_survives_a_held_write_lock() {
         let mut cfg = cfg_with(&[("worker", "claude")], &[]);
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
-        // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
 
         std::thread::scope(|scope| {
@@ -4084,7 +4084,7 @@ fn launch_spec_full_refuses_a_shell_on_an_unrecognised_location_when_a_provider_
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
-            // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
             profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
@@ -4128,7 +4128,7 @@ fn launch_spec_full_refuses_on_an_unopenable_state_db_when_a_host_is_pinned() {
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
-            // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
             profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
@@ -4164,7 +4164,7 @@ fn launch_spec_full_opens_the_state_database_once() {
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
-            // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
             profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
@@ -4209,7 +4209,7 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
-            // Host-semantics fixture: the built-in `sealed` default (THE-419) refuses a host landing.
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
             profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },

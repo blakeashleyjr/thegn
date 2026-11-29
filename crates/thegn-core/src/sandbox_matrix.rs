@@ -31,7 +31,7 @@ use crate::sandbox::Backend;
 use crate::sandbox_backend::{HostOs, backend_runs_on};
 use crate::sandbox_cpucap::{CapFacts, CpuCap};
 
-/// Filesystem isolation a backend provides on the default (`sealed`) profile.
+/// Filesystem isolation a backend provides on the default (`hardened`) profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsIsolation {
     /// A separate root (image rootfs / guest fs / mount namespace); the host

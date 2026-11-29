@@ -1169,8 +1169,7 @@ mod tests {
         assert!(!can_honor_sandbox(&sb));
 
         sb.profile = thegn_core::config::SandboxProfile::Open;
-        // The built-in default is `network = none` (THE-419); the CLI can only
-        // honour NAT networking, so a representable policy must ask for it.
+        // The CLI can only honour NAT networking, so name it explicitly.
         sb.network = thegn_core::config::Network::Nat;
         assert!(can_honor_sandbox(&sb));
         sb.isolation_floor = Some(thegn_core::config::IsolationFloor::GuestKernel);
@@ -1843,8 +1842,7 @@ mod tests {
                 } else {
                     String::new()
                 },
-                // The built-in default is `network = none` (THE-419); the CLI can
-                // only honour NAT, so the `Ready` row must ask for it.
+                // The CLI can only honour NAT, so the `Ready` row names it.
                 network: thegn_core::config::Network::Nat,
                 ..Default::default()
             };

@@ -1956,7 +1956,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         // The wizard fixtures create worktrees on the host; the built-in `sealed`
-        // default (THE-419) refuses that, and the profile row's "override only
+        // default may refuse that, and the profile row's "override only
         // when it differs from the global profile" contract needs a non-sealed base.
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.worktree_mode = WorktreeMode::InRepo;

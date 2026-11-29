@@ -1846,7 +1846,7 @@ mod tests {
     #[test]
     fn sandbox_selection_writes_backend_and_profile() {
         // Start from the compatibility profile so the row's first step is a
-        // real change; the built-in default (`sealed`, THE-419) would start
+        // real change; a different default would start
         // elsewhere in the cycle.
         let mut w = OnboardingWizard::new(&Config {
             repo_roots: vec!["~/code".into()],

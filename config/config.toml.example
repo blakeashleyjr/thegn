@@ -2877,12 +2877,13 @@ enabled = true
 # Selectable per level: here (global), per workspace/repo via a `.thegn.toml`
 # overlay, or the THEGN_SANDBOX_PROFILE env var.
 #   open     — no hardening; pre-preset behavior (escape hatch / back-compat).
-#   standard — compatibility/developer profile: read-only root + no-new-privileges
-#              + a process cap, with networking and capabilities enabled.
-#   sealed   — safe default: private HOME, network=none, read-only root, drop ALL caps,
+#   standard — read-only root + no-new-privileges + a process (pids) cap, with
+#              networking and Linux capabilities left intact so interactive dev
+#              (fetch/clone/build, debuggers, ping) keeps working. The default.
+#              `hardened` is accepted as an older name.
+#   sealed   — full lockdown: network=none, read-only root, drop ALL caps,
 #              no-new-privileges, tighter pids cap. For untrusted workloads.
-#   `hardened` is accepted as an alias for `standard`.
-# Under a read-only-root profile (standard/sealed), everything
+# Under a read-only-root profile (standard/sealed, the default), everything
 # OUTSIDE the worktree is read-only — including your $HOME — so a sandboxed
 # agent can't `cd` out and modify/delete host files. Writable: the worktree, its
 # git dir, build caches, /tmp, and a narrow set of $HOME carve-outs for shell
@@ -2898,7 +2899,7 @@ enabled = true
 # too, for HOME-swapping profile wrappers (claude-profile / claude-multiplex).
 # `profile = "open"` restores a fully-writable $HOME (zsh history/zoxide/
 # keychain) as the escape hatch; add more writable paths under `mounts` below.
-profile = "sealed"
+profile = "standard"
 
 # ── Backend selection ────────────────────────────────────────────────────────
 # Which containment backend to use. "auto" walks backend_chain until one works.
@@ -2914,8 +2915,8 @@ profile = "sealed"
 # of selecting one and failing every pane. Backends that cannot run on this OS
 # (bwrap on macOS, apple on Linux) are skipped without probing at all.
 #
-# When nothing in the chain is usable, enabled sandboxed launches refuse before
-# opening a host process; there is no default host fallback.
+# When nothing in the chain is usable, panes run on the host with NO kernel
+# boundary. Enabled sandboxed launches refuse before opening a host process;
 # choose `isolation_floor = "off"`, `backend = "none"`, disable sandboxing, or
 # use the one-shot run-on-host choice to opt in. `thegn doctor` shows each
 # backend and how to install or start it.
@@ -2974,7 +2975,7 @@ image = ""
 # host — share the host network stack (no isolation; fastest for local services).
 # none — no network (offline/air-gapped agents).
 # allowlist — accepted but currently fails closed as none until egress filtering exists.
-network = "none"
+network = "nat"
 
 # Host ports to publish from the container: ["host_port:container_port", ...].
 # E.g. expose a dev server started by the agent on port 3000:
@@ -3000,7 +3001,7 @@ network_audit = false
 #   all / host          — entire host filesystem (read-write, least isolated).
 #   none                — no filesystem access beyond the container root.
 #   custom              — only the explicit mounts list below.
-# Note: regardless of file_access, the default `sealed` profile makes
+# Note: regardless of file_access, the default `standard` profile makes
 # everything outside the worktree/caches READ-ONLY (see `profile` above). To get
 # a fully writable host filesystem use `file_access = "all"`; for the strictest
 # scoping use `"custom"`/`"none"`. Both file_access and profile are overridable
@@ -3046,7 +3047,7 @@ compiler_cache = "off"
 # single project, add `sandbox_mounts` under `[project.<slug>]` (see above);
 # those extend this list. A repo-root `.thegn.toml` `[sandbox] mounts` can
 # also override per repo.
-mounts = []
+mounts = ["~/.gitconfig:ro"]
 
 # ── GPU passthrough (OCI only) ───────────────────────────────────────────────
 # Expose a GPU device to the container. Values depend on the runtime:
@@ -3056,9 +3057,8 @@ mounts = []
 # gpu = "all"
 
 # ── Environment ──────────────────────────────────────────────────────────────
-# Host env vars forwarded into the SANDBOX. The default passes terminal labels
-# only. Add task-scoped credentials through an approved broker or explicit
-# trusted configuration.
+# Host env vars forwarded into the SANDBOX. Extend this list if your agent needs
+# additional credentials or toolchain vars.
 #
 # NOTE: separately, EVERY pane (sandboxed or not) is spawned clear-then-allowlist
 # — it does NOT inherit thegn's whole environment, so the launching shell's
@@ -3067,8 +3067,8 @@ mounts = []
 # vars a rootless runtime needs) is seeded, then the pane's bundle/profile
 # identity is layered on. To re-admit a specific var into a plain (non-sandbox)
 # shell, set it via a [bundle.*] `env` entry.
-# The default list contains no credential or agent socket names. The `sealed`
-# / `sealed-tunnel` tiers also drop SSH_AUTH_SOCK, and
+# THE-66 tightening: the `sealed` / `sealed-tunnel` tiers DROP SSH_AUTH_SOCK from
+# this list by default (a sealed pane must not reach the user's ssh-agent), and
 # `/run/user` is NO LONGER a default mount on ANY tier — so the OS keyring (via
 # the session bus) and the agent socket are unreachable from inside a pane unless
 # you add `/run/user` back to `mounts` explicitly. `thegn doctor` lists exactly
@@ -3086,9 +3086,17 @@ mounts = []
 # GH_TOKEN / GITHUB_TOKEN are withheld (from sandboxes and provider
 # provisioning) unless [sandbox.git] sets mode = "full" with
 # credential = "repo-token" | "user-token": by default credentials stay with
-# thegn. Agent credentials are admitted only by their task/provider-specific
-# configuration; they are not part of the default sandbox allowlist.
-env_passthrough = ["TERM", "COLORTERM"]
+# thegn. ANTHROPIC_API_KEY (agent auth) is unaffected.
+env_passthrough = [
+  "SSH_AUTH_SOCK",      # agent socket (dropped on sealed tiers; needs /run/user mounted to work)
+  "GH_TOKEN",           # GitHub CLI auth (only with [sandbox.git] credential = repo-/user-token)
+  "GITHUB_TOKEN",       # GitHub Actions / API compat alias (same gate)
+  "ANTHROPIC_API_KEY",
+  "TERM",
+  "COLORTERM",
+  "GIT_CONFIG_GLOBAL",  # profile git identity into the sandbox (H)
+  "GH_CONFIG_DIR",      # profile gh config into the sandbox (H)
+]
 
 # ── Shell ─────────────────────────────────────────────────────────────────────
 # Shell for plain "shell" panes inside the sandbox.
@@ -3166,7 +3174,7 @@ inject_devshell = false
 #   fail   — worktree panes: refuse that pane with a halt modal. (Terminal tabs
 #            and queue agent handoffs still use the older behaviour and exit
 #            thegn — known debt.)
-on_missing = "fail"
+on_missing = "warn"
 
 # ── Failover when the SELECTED environment can't be brought up ─────────────────
 # Distinct from on_missing (which governs only the local Auto backend chain).
@@ -3239,8 +3247,8 @@ oci_runtime = ""
 # DEMAND, compared over the HONEST isolation class after backend selection and any
 # `oci_runtime` degrade — so a `krun` that fell back to the daemon default counts
 # as `shared-kernel`, and a macOS local OCI container counts as `guest-kernel`.
-# The default is `shared-kernel`; enabled sandboxed launches refuse on a miss,
-# unless sandbox is disabled, `backend = "none"`, or run-on-host is chosen.
+# When omitted, enabled sandboxed launches require `shared-kernel`, unless
+# sandbox is disabled, `backend = "none"`, or run-on-host is chosen.
 #   "off"             — explicit opt-in to an uncontained launch.
 #   "shared-kernel"   — a namespaced container (podman/docker/bwrap/systemd). A
 #                       Windows Job Object is host-process class and does NOT meet it.

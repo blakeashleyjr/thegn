@@ -11,9 +11,8 @@ Part of [[sandboxing]]. The network mode and the allow and block lists.
 
 ## Network
 
-By default a `sealed` sandbox denies networking. The `standard`
-compatibility/developer profile keeps networking so fetch, clone, build, and
-debuggers work. `[sandbox]` also
+By default a `standard` sandbox keeps networking so fetch, clone, build,
+and debuggers work; `sealed` removes it entirely. `[sandbox]` also
 carries hostname allow/block lists for the middle ground. These lists are
 advisory, not an egress boundary: no local backend enforces them, and only the
 Sprites and Vercel providers lower them to their own policy API (Vercel takes

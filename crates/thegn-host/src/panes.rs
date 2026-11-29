@@ -2974,7 +2974,7 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_with_fail_floor_refuses() {
         let mut cfg = thegn_core::config::Config::default();
-        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        // Host-fallback semantics need a non-sealed profile (name it explicitly).
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
@@ -2987,7 +2987,7 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_with_degrade_floor_is_labelled_degraded() {
         let mut cfg = thegn_core::config::Config::default();
-        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        // Host-fallback semantics need a non-sealed profile (name it explicitly).
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Degrade;
@@ -3002,7 +3002,7 @@ mod tests {
     #[test]
     fn terminal_unknown_backend_without_floor_is_not_silent() {
         let mut cfg = thegn_core::config::Config::default();
-        // Host-fallback semantics need a non-sealed profile (the built-in default is `sealed`, THE-419).
+        // Host-fallback semantics need a non-sealed profile (name it explicitly).
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;

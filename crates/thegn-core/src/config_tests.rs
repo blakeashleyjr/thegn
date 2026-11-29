@@ -865,9 +865,9 @@ fn map_env(pairs: &[(&str, &str)]) -> MapEnv {
 
 #[test]
 fn sandbox_profile_defaults_and_env_overlay() {
-    // Safe-by-default: the worktree shell uses the sealed profile.
+    // Safe-by-default: the worktree shell uses the standard profile.
     let c = SandboxConfig::default();
-    assert_eq!(c.profile, SandboxProfile::Sealed);
+    assert_eq!(c.profile, SandboxProfile::Hardened);
 
     let o = env_overlay(&map_env(&[("THEGN_SANDBOX_PROFILE", "open")]));
     assert_eq!(o.sandbox.profile, Some(SandboxProfile::Open));
@@ -881,7 +881,7 @@ fn sandbox_profile_defaults_and_env_overlay() {
 #[test]
 fn sandbox_profile_standard_is_canonical_and_old_names_alias() {
     assert_eq!(SandboxProfile::Hardened.as_str(), "standard");
-    assert_eq!(SandboxProfile::default().to_string(), "sealed");
+    assert_eq!(SandboxProfile::default().to_string(), "standard");
     for name in ["standard", "hardened", "guarded"] {
         assert_eq!(
             SandboxProfile::from_str_validated(name),
@@ -2252,7 +2252,7 @@ fn path_is_under_xdg_config() {
 #[test]
 fn repo_sandbox_expands_mount_tildes() {
     let mut cfg = Config::default();
-    // The built-in default carries no mounts (THE-419); a configured tilde
+    // A configured tilde
     // mount is still expanded with its mode preserved.
     cfg.sandbox.mounts = vec!["~/.gitconfig:ro".into()];
     let dir = tmpdir("mounts");
@@ -4645,7 +4645,7 @@ fn sandbox_inject_devshell_defaults_off() {
 }
 
 #[test]
-fn sandbox_default_is_fail_closed_and_offline() {
+fn sandbox_default_is_fail_closed_and_online() {
     use crate::config::{IsolationFloor, Network, OnFloorMiss, SandboxBackend};
 
     let defaults = Config::default();
@@ -4656,17 +4656,7 @@ fn sandbox_default_is_fail_closed_and_offline() {
             .contains("isolation_floor")
     );
     assert_eq!(defaults.sandbox.on_floor_miss, OnFloorMiss::Fail);
-    assert_eq!(defaults.sandbox.network, Network::None);
-    assert_eq!(
-        defaults.sandbox.profile,
-        crate::config::SandboxProfile::Sealed
-    );
-    assert_eq!(defaults.sandbox.on_missing, crate::config::OnMissing::Fail);
-    assert_eq!(
-        defaults.sandbox.env_passthrough,
-        vec![String::from("TERM"), String::from("COLORTERM")]
-    );
-    assert!(defaults.sandbox.mounts.is_empty());
+    assert_eq!(defaults.sandbox.network, Network::Nat);
     assert!(defaults.sandbox.backend_chain.iter().all(|name| {
         SandboxBackend::from_str_validated(name)
             .is_ok_and(|backend| backend != SandboxBackend::None)

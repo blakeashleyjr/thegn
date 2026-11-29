@@ -1206,8 +1206,7 @@ mod tests {
         };
         // Default `[sandbox.git] credential = "none"`: no GitHub token, even
         // though env_passthrough lists both names.
-        // The built-in allowlist lists terminal labels only (THE-419), so the
-        // credential names are listed explicitly to exercise the git gate.
+        // The credential names are listed explicitly to exercise the git gate.
         let listed = |mut sb: SandboxConfig| {
             sb.env_passthrough
                 .extend(["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"].map(String::from));

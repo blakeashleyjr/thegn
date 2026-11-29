@@ -3570,8 +3570,8 @@ mod tests {
     }
 
     /// A sandbox whose `env_passthrough` lists the credential names a user may
-    /// grant explicitly. The built-in default lists terminal labels only
-    /// (THE-419), so the credential-stripping tests supply the names themselves.
+    /// grant explicitly, spelled out so the credential-stripping tests do not
+    /// depend on the built-in allowlist.
     fn listed_credential_sandbox() -> thegn_core::config::SandboxConfig {
         thegn_core::config::SandboxConfig {
             env_passthrough: [

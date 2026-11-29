@@ -11,7 +11,7 @@ fn config_enum_defaults_and_displays() {
     assert_eq!(NameScheme::default(), NameScheme::Words);
     assert_eq!(SandboxBackend::default(), SandboxBackend::Auto);
     assert_eq!(Network::default(), Network::Nat);
-    assert_eq!(OnMissing::default(), OnMissing::Fail);
+    assert_eq!(OnMissing::default(), OnMissing::Warn);
     assert_eq!(RemoteTransport::default(), RemoteTransport::Mosh);
     assert_eq!(RemoteMode::default(), RemoteMode::Remote);
     assert_eq!(LogLevel::default(), LogLevel::Info);
@@ -903,16 +903,12 @@ fn sandbox_config_default_collections() {
         ]
     );
     assert!(s.image.is_empty());
-    assert_eq!(s.profile, crate::config::SandboxProfile::Sealed);
-    assert_eq!(s.network, Network::None);
-    assert_eq!(
-        s.env_passthrough,
-        vec![String::from("TERM"), String::from("COLORTERM")]
-    );
+    assert!(s.env_passthrough.contains(&"SSH_AUTH_SOCK".to_string()));
+    assert!(s.env_passthrough.contains(&"GH_TOKEN".to_string()));
     assert!(s.auto_caches);
-    assert!(s.mounts.is_empty());
+    assert!(s.mounts.contains(&"~/.gitconfig:ro".to_string()));
     assert!(!s.devenv);
-    assert_eq!(s.on_missing, OnMissing::Fail);
+    assert_eq!(s.on_missing, OnMissing::Warn);
     assert_eq!(s.file_access, FileAccess::WorktreePlusCaches);
     assert!(s.network_allow.is_empty());
     assert!(!s.network_audit);
