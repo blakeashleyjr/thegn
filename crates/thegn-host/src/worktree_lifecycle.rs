@@ -2411,8 +2411,10 @@ mod tests {
         let root = dir.path().join("acme");
         std::fs::create_dir(&root).unwrap();
         let mut cfg = Config::default();
-        let mut ws = thegn_core::config::WorkspaceConfig::default();
-        ws.repo_path = Some(root.to_string_lossy().into_owned());
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         ws.hooks.post_create = vec![thegn_core::hooks::HookEntry::Command("echo trusted".into())];
         cfg.workspace.insert("acme".into(), ws);
         assert_eq!(

@@ -2994,7 +2994,7 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
 }
 
 #[test]
-fn credential_gate_refuses_agents_only_for_live_ambiguity() {
+fn credential_gate_refuses_agents_only_for_unbound_or_ambiguous_overlays() {
     use thegn_core::store::WorkspaceStore;
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open_memory().unwrap();
@@ -3015,15 +3015,18 @@ fn credential_gate_refuses_agents_only_for_live_ambiguity() {
     db.slug_for_repo(&gone, "foo").unwrap();
     let real = checkout("code/foo");
     assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
+    // THE-515: a basename key alone never grants trusted authority.
+    let error = credential_overlay_gate(&cfg, &db, "foo-2", "codex").unwrap_err();
+    assert!(format!("{error:#}").contains("repo_path"), "{error:#}");
+    // Bound to the real checkout, the stale row does not block.
+    cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real.clone());
     credential_overlay_gate(&cfg, &db, "foo-2", "codex").expect("stale row must not block");
-    // A second LIVE checkout named `foo`: agents are refused, shells are not.
+    // A second LIVE checkout named `foo` does not confuse a bound block.
     let other = checkout("other/foo");
     db.slug_for_repo(&other, "foo").unwrap();
-    let error = credential_overlay_gate(&cfg, &db, "foo-2", "codex").unwrap_err();
-    assert!(
-        format!("{error:#}").contains("Rename or delete"),
-        "{error:#}"
-    );
+    credential_overlay_gate(&cfg, &db, "foo-2", "codex").expect("a bound block is unambiguous");
+    // Shells always launch, even with the block unbound.
+    cfg.workspace.get_mut("foo").unwrap().repo_path = None;
     credential_overlay_gate(&cfg, &db, "foo-2", "shell").expect("a shell always launches");
 }
 

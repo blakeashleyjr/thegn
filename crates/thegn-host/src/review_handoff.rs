@@ -290,8 +290,10 @@ mod tests {
     #[test]
     fn review_queue_uses_the_active_groups_workspace_overlay() {
         let mut cfg = Config::default();
-        let mut workspace = thegn_core::config::WorkspaceConfig::default();
-        workspace.repo_path = Some("/src/widget".into());
+        let mut workspace = thegn_core::config::WorkspaceConfig {
+            repo_path: Some("/src/widget".into()),
+            ..Default::default()
+        };
         workspace.pr_queue.agent_command = Some("workspace-agent {prompt}".into());
         cfg.workspace.insert("widget".into(), workspace);
         let mut session = Session {

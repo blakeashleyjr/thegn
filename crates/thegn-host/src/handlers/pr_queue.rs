@@ -1260,6 +1260,9 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
+        // Canonical: `main_checkout` resolves symlinks (`/var` -> `/private/var`
+        // on macOS) and the overlay binding compares paths lexically.
+        let repo = repo.canonicalize().unwrap();
         (state, repo)
     }
 
@@ -1359,8 +1362,10 @@ mod tests {
         let (state, repo) = refused_acme();
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
-        let mut ws = thegn_core::config::WorkspaceConfig::default();
-        ws.repo_path = Some(repo.to_string_lossy().into_owned());
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         ws.pr_queue.enabled = Some(false);
         cfg.workspace.insert("acme".into(), ws);
         let sent = std::cell::RefCell::new(Vec::new());

@@ -1375,7 +1375,11 @@ mod tests {
         cfg.merge_queue.on_landed = OnLanded::Expire;
         cfg.merge_queue.target_branch = "main".into();
         let key = thegn_core::workspace_overlay::legacy_key_for_root(&root).unwrap();
-        cfg.workspace.insert(key.clone(), Default::default());
+        let bound = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.workspace.insert(key.clone(), bound);
         cfg.workspace.insert(key.to_uppercase(), Default::default());
 
         // The entry resolves the MAIN checkout from a linked worktree. The old

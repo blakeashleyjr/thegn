@@ -21,7 +21,11 @@ fn fixture(config: &str, repo_overlay: Option<&str>) -> Fixture {
     let worktree = repo.join("feature");
     std::fs::create_dir(&worktree).unwrap();
     let config_path = dir.path().join("config.toml");
-    std::fs::write(&config_path, config).unwrap();
+    std::fs::write(
+        &config_path,
+        config.replace("{repo}", &repo.to_string_lossy()),
+    )
+    .unwrap();
     if let Some(overlay) = repo_overlay {
         std::fs::write(repo.join(".thegn.toml"), overlay).unwrap();
     }
@@ -273,7 +277,7 @@ fn unresolved_environment_name_is_warned() {
 fn workspace_gate_is_selected_and_text_secrets_are_redacted() {
     let _state = crate::testenv::IsolatedState::new();
     let fixture = fixture(
-        "[workspace.app.merge_queue]\ngate_command = \"TOKEN=abc just test\"\n",
+        "[workspace.app]\nrepo_path = \"{repo}\"\n[workspace.app.merge_queue]\ngate_command = \"TOKEN=abc just test\"\n",
         None,
     );
     let source_env = MapEnv::default();
