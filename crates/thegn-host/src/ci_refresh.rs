@@ -2282,6 +2282,37 @@ mod tests {
         assert!(matches!(cached_runs_for_reader("not json", None), Ok(None)));
     }
 
+    #[test]
+    fn reader_withholds_rows_after_account_switch_on_the_same_project() {
+        let account_a = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        )
+        .expect("known account context");
+        let account_b = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "bob",
+        )
+        .expect("known account context");
+        let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
+            context: account_a.clone(),
+            runs: vec![thegn_core::ci::CiRun::default()],
+            ..Default::default()
+        })
+        .expect("encode account A cache");
+
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_a)),
+            Ok(Some(cache)) if cache.runs.len() == 1
+        ));
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_b)),
+            Err(ref note) if note.contains(&account_a)
+        ));
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "test fixture: initialize an isolated Git repository"

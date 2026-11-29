@@ -271,6 +271,17 @@ pub fn cache_context_for(system: CiSystem, origin: &str) -> Option<String> {
     }
 }
 
+/// Stable cache context for a parsed provider origin and authenticated account
+/// principal. `account` is the provider's user identity (for example, a login
+/// or numeric user ID), never a credential or token.
+pub fn cache_context_for_account(system: CiSystem, origin: &str, account: &str) -> Option<String> {
+    let account = account.trim();
+    if account.is_empty() || account.chars().any(char::is_control) {
+        return None;
+    }
+    cache_context_for(system, origin).map(|context| format!("{context}#account:{account}"))
+}
+
 /// Resolve the current provider context for a cache reader.
 pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
     if cfg.provider == CiProviderKind::None {
@@ -2791,6 +2802,43 @@ mod tests {
         );
         assert_eq!(
             cache_context_for(CiSystem::Drone, "https://github.com/o/r"),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_context_for_account_separates_principals_on_the_same_project() {
+        let account_a = cache_context_for_account(
+            CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        );
+        let account_b =
+            cache_context_for_account(CiSystem::GithubActions, "https://github.com/o/r.git", "bob");
+
+        assert_eq!(
+            account_a.as_deref(),
+            Some("github:github.com/o/r#account:alice")
+        );
+        assert_eq!(
+            account_b.as_deref(),
+            Some("github:github.com/o/r#account:bob")
+        );
+        assert_ne!(account_a, account_b);
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "  alice  "
+            ),
+            account_a
+        );
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "\nalice"
+            ),
             None
         );
     }
