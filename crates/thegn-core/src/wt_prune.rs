@@ -39,14 +39,39 @@ pub struct PruneFacts {
     pub cherry_enabled: bool,
     /// The branch tip is the very commit the target points at.
     pub tip_equals_target: bool,
-    /// `git status --porcelain` is empty (unknown counts as `false`).
+    /// No user changes remain after ignoring untracked root `.thegn/` files.
     pub tree_clean: bool,
+    /// First path reported as dirty, for explaining a refusal.
+    pub dirty_path: Option<String>,
     /// Pids whose cwd lies inside the worktree.
     pub live_cwd_pids: Vec<u32>,
     /// Held by a running session or an active queue row.
     pub held_by_session: bool,
     /// Bound to a provider sandbox, which prune never destroys.
     pub provider_sandbox: bool,
+}
+
+/// Return the first status path that should keep a worktree from pruning.
+/// Untracked files inside thegn's root metadata directory are disposable state;
+/// every other porcelain entry, including tracked changes under `.thegn/`, is
+/// still dirty.
+pub fn status_dirty_path(status: &str) -> Option<String> {
+    status.lines().find_map(|line| {
+        if line.is_empty() {
+            return None;
+        }
+        let Some((code, path)) = line.split_at_checked(2) else {
+            return Some(line.to_string());
+        };
+        let Some(path) = path.strip_prefix(' ') else {
+            return Some(line.to_string());
+        };
+        if code == "??" && path.starts_with(".thegn/") {
+            None
+        } else {
+            Some(path.to_string())
+        }
+    })
 }
 
 /// Why a worktree is kept.
@@ -190,6 +215,7 @@ mod tests {
             cherry_enabled: false,
             tip_equals_target: false,
             tree_clean: true,
+            dirty_path: None,
             live_cwd_pids: vec![],
             held_by_session: false,
             provider_sandbox: false,
@@ -203,6 +229,38 @@ mod tests {
             PruneDecision::Remove {
                 delete_branch: true
             }
+        );
+    }
+
+    #[test]
+    fn plan_removes_worktree_with_only_thegn_metadata_untracked() {
+        let status = "?? .thegn/state.json\n?? .thegn/cache/item";
+        let dirty_path = status_dirty_path(status);
+        assert_eq!(dirty_path, None);
+        let mut facts = removable();
+        facts.tree_clean = dirty_path.is_none();
+        facts.dirty_path = dirty_path;
+        assert!(matches!(
+            plan(vec![facts])[0].1,
+            PruneDecision::Remove { .. }
+        ));
+    }
+
+    #[test]
+    fn plan_keeps_worktree_with_other_untracked_file_and_names_it() {
+        let dirty_path = status_dirty_path("?? user-data.txt");
+        assert_eq!(dirty_path.as_deref(), Some("user-data.txt"));
+        assert_eq!(
+            status_dirty_path(" M .thegn/state.json").as_deref(),
+            Some(".thegn/state.json")
+        );
+        let mut facts = removable();
+        facts.tree_clean = dirty_path.is_none();
+        facts.dirty_path = dirty_path;
+        assert_eq!(facts.dirty_path.as_deref(), Some("user-data.txt"));
+        assert_eq!(
+            plan(vec![facts])[0].1,
+            PruneDecision::Keep(KeepReason::Dirty)
         );
     }
 
