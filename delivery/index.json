@@ -82,6 +82,18 @@
       "summary": "One pure, bounded argv-element tokenizer is in thegn-core as the WS00-P1-07 stub; structural constructs and consumers remain with WS02-P4-02, so the change stays open until the first consumer lands."
     },
     {
+      "change": "add-break-glass-release-retirement",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-423",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Resumable, transaction-safe release creation and multi-target publication, with break-glass retirement of a bad release."
+    },
+    {
       "change": "add-builder-status-panels",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -659,7 +671,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -1375,6 +1387,18 @@
         }
       ],
       "summary": "Admit one sandbox image source and publish digest-verified generations; attestation verification, SBOMs, atomic recovery and THE-156 integration remain open."
+    },
+    {
+      "change": "harden-source-installer-desktop-exec",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-415",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Ownership-aware, no-follow, transactional source installation, including the desktop Exec entry."
     },
     {
       "change": "harden-sprites-credentials-and-git-fence",

@@ -354,6 +354,20 @@
       ]
     },
     {
+      "issue": "THE-415",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-source-installer-desktop-exec"
+      ]
+    },
+    {
+      "issue": "THE-423",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "add-break-glass-release-retirement"
+      ]
+    },
+    {
       "issue": "THE-427",
       "project": "Runtime Security & Host Architecture",
       "changes": [
