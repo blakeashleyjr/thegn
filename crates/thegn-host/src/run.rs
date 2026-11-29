@@ -7115,6 +7115,18 @@ pub(crate) fn container_health_for(
     }
 }
 
+fn classify_poll_wake_source(
+    event: Option<&InputEvent>,
+    timer_expired: bool,
+) -> crate::perf::WakeSource {
+    match event {
+        Some(InputEvent::Wake) => crate::perf::WakeSource::Waker,
+        Some(_) => crate::perf::WakeSource::Input,
+        None if timer_expired => crate::perf::WakeSource::Timer,
+        None => crate::perf::WakeSource::Waker,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn event_loop<T: Terminal>(
     resident_supervisor: thegn_svc::plugin::ResidentSupervisor,
@@ -18028,7 +18040,6 @@ async fn event_loop<T: Terminal>(
         );
         let timeout =
             crate::idle_poll::fold_deadline(timeout, residue_deadline, std::time::Instant::now());
-        let mut poll_timed_out = false;
         let mut polled = match pending_input.pop_front() {
             Some(ev) => Ok(Some(ev)),
             None => {
@@ -18038,9 +18049,7 @@ async fn event_loop<T: Terminal>(
                 if timeout.is_none() && input_at.is_some() {
                     input_went_idle = true;
                 }
-                let poll_started = std::time::Instant::now();
                 let event = buf.terminal().poll_input(timeout);
-                poll_timed_out = timeout.is_some_and(|limit| poll_started.elapsed() >= limit);
                 // This boundary excludes only the terminal poll wait. Queued
                 // events and the following dispatch remain active wall time.
                 if crate::perf::enabled() {
@@ -18063,9 +18072,10 @@ async fn event_loop<T: Terminal>(
             }
         }
         pending_wake_source = match &polled {
-            Ok(Some(_)) => Some(crate::perf::WakeSource::Input),
-            Ok(None) if poll_timed_out || residue_expired => Some(crate::perf::WakeSource::Timer),
-            Ok(None) => Some(crate::perf::WakeSource::Waker),
+            Ok(event) => Some(classify_poll_wake_source(
+                event.as_ref(),
+                timeout.is_some() || residue_expired,
+            )),
             Err(_) => None,
         };
         match polled {

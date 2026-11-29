@@ -1683,13 +1683,13 @@ mod tests {
     }
 
     #[test]
-    fn idle_without_producers_records_only_the_startup_turn_baseline() {
+    fn idle_perf_interval_has_no_wakes_after_startup_baseline() {
         let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         set_enabled(true);
         let mut lp = LoopPerf::new();
 
-        // The event loop enters once to render startup state before blocking.
-        // A parked, producer-free interval adds no wake source or wake count.
+        // Model the startup turn, then a producer-free parked interval. The
+        // idle poll policy must remain blocking and add no source wake.
         assert_eq!(
             crate::idle_poll::poll_timeout(None, false, false, false),
             None
