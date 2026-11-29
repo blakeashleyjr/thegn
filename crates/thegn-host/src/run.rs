@@ -17753,7 +17753,7 @@ async fn event_loop<T: Terminal>(
                     )
                 };
                 match (focused_rect, panes.table.get(&cursor_pane)) {
-                    (Some(rect), Some(p)) => {
+                    (Some(rect), Some(p)) if p.emulator().snapshot_cursor_visible() => {
                         // The cursor as of this frame's grid snapshot, NOT the
                         // live one. The grid is parsed on the pane's reader
                         // thread, so a live read here belongs to a later state
@@ -17780,13 +17780,13 @@ async fn event_loop<T: Terminal>(
             // unless something painted over the cell it would land on.
             match crate::caret::resolve_frame(pane_caret) {
                 Some((x, y)) => {
-                    pending.push(Change::CursorVisibility(
-                        termwiz::surface::CursorVisibility::Visible,
-                    ));
                     pending.push(Change::CursorPosition {
                         x: Position::Absolute(x),
                         y: Position::Absolute(y),
                     });
+                    pending.push(Change::CursorVisibility(
+                        termwiz::surface::CursorVisibility::Visible,
+                    ));
                 }
                 None => pending.push(Change::CursorVisibility(
                     termwiz::surface::CursorVisibility::Hidden,
@@ -17819,7 +17819,8 @@ async fn event_loop<T: Terminal>(
             };
             let flush_t0 = std::time::Instant::now();
             if let Some(frames) = termwiz_frames.as_mut() {
-                let bytes = frames.render(&wire, cols, rows)?;
+                let bytes =
+                    crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -17834,11 +17835,14 @@ async fn event_loop<T: Terminal>(
                 // gate reserved the slot (only the writer drains the queue).
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
+                let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
                 if let Some(rec) = &mut recorder {
-                    let _ = rec.write_frame(&cells); // best-effort: recorder write: recording is advisory; a lost frame degrades replay fidelity only
+                    let recorded =
+                        std::str::from_utf8(&bytes).expect("wire renderer emits UTF-8 frame bytes");
+                    let _ = rec.write_frame(&recorded); // best-effort: recorder write: recording is advisory; a lost frame degrades replay fidelity only
                 }
                 if !writer.submit_frame(
-                    cells.into_bytes(),
+                    bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
                 ) {
                     // Unreachable by construction; if it ever fires, resync

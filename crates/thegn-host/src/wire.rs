@@ -68,6 +68,16 @@ pub struct WireRenderer {
     depth: ColorDepth,
 }
 
+/// Hide the host cursor before any cell or cursor movement in a frame. The
+/// frame's final `CursorVisibility` change restores the resolved caret state.
+pub(crate) fn hide_cursor_during_frame(frame: Vec<u8>) -> Vec<u8> {
+    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+    let mut guarded = Vec::with_capacity(HIDE_CURSOR.len() + frame.len());
+    guarded.extend_from_slice(HIDE_CURSOR);
+    guarded.extend_from_slice(&frame);
+    guarded
+}
+
 impl Default for WireRenderer {
     fn default() -> Self {
         WireRenderer {
@@ -394,6 +404,79 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, "\u{1b}[?25l\u{1b}[?25h");
+    }
+
+    #[test]
+    fn frame_keeps_host_cursor_hidden_until_final_cursor_position() {
+        let mut emulator = crate::emulator::AlacrittyEmulator::new(12, 24, 0);
+        emulator.advance(
+            b"\x1b[?25l\x1b[2;3Hfirst intermediate write\x1b[5;9Hsecond intermediate write\x1b[10;18Hfinal",
+        );
+        assert!(
+            emulator.grid_snapshot().is_some(),
+            "hidden TUI grid was snapshotted"
+        );
+        assert!(
+            !emulator.snapshot_cursor_visible(),
+            "TUI hid its cursor while redrawing"
+        );
+        emulator.advance(b"\x1b[?25h");
+        assert!(
+            emulator.grid_snapshot().is_some(),
+            "pane grid was snapshotted"
+        );
+        assert!(
+            emulator.snapshot_cursor_visible(),
+            "TUI showed its final cursor"
+        );
+        assert_eq!(emulator.snapshot_cursor(), (9, 17));
+
+        let mut r = WireRenderer::new();
+        let mut raw = String::new();
+        r.render(
+            &[
+                Change::CursorPosition {
+                    x: Position::Absolute(2),
+                    y: Position::Absolute(1),
+                },
+                Change::Text("first intermediate write".into()),
+                Change::CursorPosition {
+                    x: Position::Absolute(8),
+                    y: Position::Absolute(4),
+                },
+                Change::Text("second intermediate write".into()),
+                Change::CursorPosition {
+                    x: Position::Absolute(emulator.snapshot_cursor().1 as usize),
+                    y: Position::Absolute(emulator.snapshot_cursor().0 as usize),
+                },
+                Change::CursorVisibility(CursorVisibility::Visible),
+            ],
+            &mut raw,
+        );
+        let frame = hide_cursor_during_frame(raw.into_bytes());
+        let out = std::str::from_utf8(&frame).expect("renderer emits UTF-8");
+
+        assert!(
+            out.starts_with("\x1b[?25l"),
+            "cursor hide must lead the frame: {out:?}"
+        );
+        assert!(
+            out.ends_with("\x1b[?25h"),
+            "final cursor visibility must end the frame: {out:?}"
+        );
+        let last_position = out
+            .rfind("\x1b[10;18H")
+            .expect("final pane cursor position");
+        let last_show = out.rfind("\x1b[?25h").expect("final cursor show");
+        assert!(
+            last_position < last_show,
+            "show follows the final position: {out:?}"
+        );
+        assert_eq!(
+            out.matches("\x1b[?25h").count(),
+            1,
+            "intermediate positions stay hidden"
+        );
     }
 
     #[test]
