@@ -860,6 +860,44 @@ cleanup, success messages, or automatic expiry sweeps.
 - **THEN** automatic attempts remain Ready while explicit manual integration can
   land only after a successful gate and target CAS.
 
+### Requirement: Queued local branch identity is fenced through drain and lifecycle
+
+When a local branch is enqueued, the queue SHALL atomically retain the canonical
+repository common directory, linked-worktree administrative directory, full
+branch ref, and candidate commit OID alongside the row. Under the row's active
+claim generation, the drain SHALL re-read and compare this identity before each
+fold and immediately before each fixer dispatch. A local path MUST be the
+registered linked worktree captured at enqueue, currently on the queued full
+branch ref at the expected candidate OID. Detached HEAD, branch changes,
+registration replacement, repository replacement, path aliases, missing paths,
+branch deletion, or an unexpected ref update SHALL create a typed identity hold
+without dispatching an agent or consuming an attempt. The fixer SHALL never
+switch or repair worktree identity. After the fixer exits, the drain SHALL
+validate the same repository/worktree registration and branch before adopting
+its resulting candidate. Re-enqueue is the explicit operation that captures a
+new identity and candidate. Cross-host routing SHALL continue to use registered
+location metadata without probing remote paths on the local host.
+
+#### Scenario: A queued worktree changes identity before fixer dispatch
+
+- **WHEN** the linked worktree is switched, detached, removed and recreated, or
+  its repository/ref identity changes after enqueue
+- **THEN** the drain records an identity hold, leaves the attempt budget
+  unchanged, and does not launch the fixer
+
+#### Scenario: A fixer changes the checkout identity
+
+- **WHEN** a fixer exits with a replaced registration or a checkout that is no
+  longer on the queued branch
+- **THEN** the drain records an identity hold and does not fold the changed
+  checkout
+
+#### Scenario: Lifecycle action uses an aliased or changed checkout path
+
+- **WHEN** an automatic lifecycle action is about to file, unfile, detach, or
+  remove a queued worktree whose pinned identity no longer matches
+- **THEN** it refuses the action and retains the checkout and its evidence
+
 ### Requirement: Merge-guard hook installs only with consent
 
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
