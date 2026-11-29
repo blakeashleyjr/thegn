@@ -351,7 +351,7 @@ mod tests {
                 queued: 4
             }
         );
-        assert!(parse_builder_sample(&FULL).is_err());
+        assert!(parse_builder_sample(FULL).is_err());
         assert!(parse_builder_sample("RUNNING=3\nQUEUED=4\n").is_err());
     }
 

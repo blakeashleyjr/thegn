@@ -163,6 +163,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_config_home_is_created_with_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let state = crate::testenv::IsolatedState::new();
         let dir = std::env::var_os("HOME")
             .map(PathBuf::from)

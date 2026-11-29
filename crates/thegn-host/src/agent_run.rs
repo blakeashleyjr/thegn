@@ -3490,7 +3490,7 @@ mod tests {
     #[test]
     fn managed_agent_git_disables_automatic_maintenance() {
         let git_value = |key: &str| {
-            let output = Command::new("git")
+            let output = std::process::Command::new("git")
                 .args(["config", "--get", key])
                 .envs(AGENT_GIT_CONFIG)
                 .output()
