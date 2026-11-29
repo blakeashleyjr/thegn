@@ -335,14 +335,15 @@ pub(crate) fn host_call_check(spec: &PluginSpec, cap: &str) -> Result<(), RpcErr
     }
     let need = thegn_core::control::required_scope(row.verb);
     if spec.scope_set().allows(need) {
-        if row.verb == thegn_core::control::Verb::MergeAdd
-            && !thegn_core::control::route_to_host_token_allows_worktree(spec.scope_set(), "", "")
-        {
-            // An empty label means there is no route binding; the worktree
-            // argument is unused by this pure scope predicate.
+        if row.verb == thegn_core::control::Verb::MergeAdd {
+            // Plugin host.call dispatch uses the local control client, whose
+            // daemon credential is local-admin. Until the daemon accepts a
+            // non-forgeable plugin/session entitlement bound to a canonical
+            // worktree and branch, forwarding merge.add would widen this
+            // plugin grant to local-admin authority.
             return Err(RpcError::new(
                 RpcErrorCode::Denied,
-                "merge.add requires a worktree-bound route-to-host grant; plugins need the git scope",
+                "plugin merge.add is disabled until the daemon can authorize a canonical worktree and branch for this plugin session",
             ));
         }
         Ok(())
@@ -2717,8 +2718,32 @@ mod tests {
         )
         .expect("resident fixture starts");
 
-        let mut state = state_with(vec![spec("p", Vec::new(), vec![Scope::Read])]);
+        let mut state = state_with(vec![spec("p", Vec::new(), vec![Scope::Read, Scope::Git])]);
         state.plugins.get_mut("p").expect("plugin entry").writer = Some(session.writer());
+
+        assert!(matches!(
+            apply_host_call(
+                &mut state,
+                "p",
+                RpcMessage {
+                    id: Some(0),
+                    method: "host.call".into(),
+                    params: serde_json::json!({
+                        "cap": "merge.add",
+                        "params": { "worktree": "wt-a", "branch": "feature" }
+                    }),
+                },
+            ),
+            PluginDamage::None
+        ));
+        assert!(
+            state.dispatcher.is_none(),
+            "denied merge.add must not start the generic control dispatcher"
+        );
+        let audit = state.plugins["p"].runtime.audit_log().last().unwrap();
+        assert_eq!(audit.decision, AuditDecision::Denied);
+        assert_eq!(audit.target.as_deref(), Some("wt-a"));
+        assert_eq!(audit.session, Some(1));
 
         for id in [1, 2] {
             assert!(matches!(
@@ -5568,19 +5593,19 @@ mod tests {
     }
 
     #[test]
-    fn merge_add_audit_records_only_its_worktree_target_for_allowed_and_denied_calls() {
+    fn merge_add_audit_records_only_its_worktree_target_when_denied() {
         let target = serde_json::json!({ "worktree": "wt-a" });
         let git = spec("p", Vec::new(), vec![Scope::Git]);
-        let (mut allowed, _) = build_entry(loaded_state(git));
-        authorize_host_call(&mut allowed, "merge.add", &target).unwrap();
-        let audit = allowed.runtime.audit_log().last().unwrap();
-        assert_eq!(audit.decision, AuditDecision::Granted);
+        let (mut denied, _) = build_entry(loaded_state(git));
+        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
+        let audit = denied.runtime.audit_log().last().unwrap();
+        assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
         let bare = seg_spec("p");
-        let (mut denied, _) = build_entry(loaded_state(bare));
-        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
-        let audit = denied.runtime.audit_log().last().unwrap();
+        let (mut under_scoped, _) = build_entry(loaded_state(bare));
+        assert!(authorize_host_call(&mut under_scoped, "merge.add", &target).is_err());
+        let audit = under_scoped.runtime.audit_log().last().unwrap();
         assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
@@ -5596,14 +5621,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_add_requires_git_scope_not_naked_merge_scope() {
+    fn plugin_merge_add_is_denied_even_with_git_or_merge_scope() {
         let merge = spec("p", Vec::new(), vec![Scope::MergeAdd]);
         assert_eq!(
             host_call_check(&merge, "merge.add").unwrap_err().code,
             RpcErrorCode::Denied
         );
         let git = spec("p", Vec::new(), vec![Scope::Git]);
-        assert!(host_call_check(&git, "merge.add").is_ok());
+        let error = host_call_check(&git, "merge.add").unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::Denied);
+        assert!(error.message.contains("canonical worktree and branch"));
     }
 
     #[test]
@@ -5618,37 +5645,42 @@ mod tests {
             serde_json::json!({ "Worktree": "wt-a" }),
             serde_json::json!(null),
         ] {
-            authorize_host_call(&mut entry, "merge.add", &params).unwrap();
+            assert!(authorize_host_call(&mut entry, "merge.add", &params).is_err());
             let audit = entry.runtime.audit_log().last().unwrap();
-            assert_eq!(audit.decision, AuditDecision::Granted);
-            assert_eq!(audit.target, None);
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(
+                audit.target.as_deref(),
+                params.get("worktree").and_then(serde_json::Value::as_str)
+            );
         }
     }
 
     #[test]
-    fn merge_add_ambient_two_worktrees_audit_their_own_targets_in_order() {
+    fn plugin_merge_add_denial_audits_explicit_targets_without_dispatching() {
         let git = spec("p", Vec::new(), vec![Scope::Git]);
         let (mut entry, _) = build_entry(loaded_state(git));
+        entry.session = Some(7);
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a", "cwd": "/wt-b" }),
-        )
-        .unwrap();
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-b", "cwd": "/wt-a" }),
-        )
-        .unwrap();
+        for (worktree, ambient_focus) in [("wt-a", "wt-b"), ("wt-b", "wt-a")] {
+            let error = authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": worktree, "active": ambient_focus }),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, RpcErrorCode::Denied);
+        }
 
         let log = entry.runtime.audit_log();
         let n = log.len();
-        assert_eq!(log[n - 2].decision, AuditDecision::Granted);
-        assert_eq!(log[n - 1].decision, AuditDecision::Granted);
+        assert_eq!(log[n - 2].decision, AuditDecision::Denied);
+        assert_eq!(log[n - 1].decision, AuditDecision::Denied);
         assert_eq!(log[n - 2].target.as_deref(), Some("wt-a"));
         assert_eq!(log[n - 1].target.as_deref(), Some("wt-b"));
+        assert_eq!(log[n - 2].plugin.as_str(), "p");
+        assert_eq!(log[n - 1].plugin.as_str(), "p");
+        assert_eq!(log[n - 2].session, Some(7));
+        assert_eq!(log[n - 1].session, Some(7));
         assert!(log[n - 2].seq < log[n - 1].seq);
     }
 
@@ -5658,12 +5690,14 @@ mod tests {
         let (mut entry, _) = build_entry(loaded_state(git));
         entry.session = Some(7);
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, Some(7));
 
         entry.session = Some(8);
@@ -5680,36 +5714,39 @@ mod tests {
         let git = spec("p", Vec::new(), vec![Scope::Git]);
         let (mut entry, _) = build_entry(loaded_state(git));
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
 
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, None);
     }
 
     #[test]
-    fn merge_add_ambient_route_forwards_the_plugin_params_unchanged() {
-        let (method, path, body) = crate::cmd::api::resolve_call(
-            "merge.add",
-            serde_json::json!({ "worktree": "wt-b", "cwd": "/ambient" }),
-        )
-        .unwrap();
-        assert_eq!(method, "POST");
-        assert_eq!(path, "/v1/merge/add");
-        assert_eq!(
-            body,
-            Some(serde_json::json!({ "worktree": "wt-b", "cwd": "/ambient" }))
-        );
+    fn plugin_merge_add_targets_are_denied_including_stale_or_missing_targets() {
+        let git = spec("p", Vec::new(), vec![Scope::Git]);
+        let (mut entry, _) = build_entry(loaded_state(git));
 
-        let (_, _, body) =
-            crate::cmd::api::resolve_call("merge.add", serde_json::json!({})).unwrap();
-        assert_eq!(body, Some(serde_json::json!({})));
-        assert!(
-            crate::cmd::api::resolve_call("merge.add", serde_json::json!("not an object")).is_err()
-        );
+        for params in [
+            serde_json::json!({ "worktree": "/deleted/worktree", "branch": "feature" }),
+            serde_json::json!({ "worktree": "/registered/worktree", "branch": "feature" }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                authorize_host_call(&mut entry, "merge.add", &params)
+                    .unwrap_err()
+                    .code,
+                RpcErrorCode::Denied
+            );
+            assert_eq!(
+                entry.runtime.audit_log().last().unwrap().decision,
+                AuditDecision::Denied
+            );
+        }
     }
 
     #[test]

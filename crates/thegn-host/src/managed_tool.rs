@@ -2249,7 +2249,7 @@ mod tests {
             return;
         }
         let bash = util::which_path("bash");
-        if !thegn_core::testenv::require_or_skip("bash", bash.is_ok()) {
+        if !thegn_core::testenv::require_or_skip("bash", bash.is_some()) {
             return;
         }
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
