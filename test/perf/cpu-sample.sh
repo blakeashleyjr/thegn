@@ -359,7 +359,7 @@ if [ "$WORKLOAD" = 1 ]; then
   LOG_ENV=THEGN_LOG=thegn::input=debug
 fi
 if [ -n "$WAKE_CEILING" ]; then
-  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info'
+  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info,thegn::hydrate=debug'
 fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
@@ -454,6 +454,10 @@ if ! awk '
   exit 1
 fi
 perf_stop_process_group "$VERIFY_LAUNCHER" "$VERIFY_PIDFILE"
+MEASURE_LOG_LINE_START=0
+if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+  MEASURE_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+fi
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   # `$1`/`$@` are the bash -c positionals passed after `$0`, not outer values.
   # shellcheck disable=SC2016
@@ -1111,6 +1115,21 @@ if [ "$WORKLOAD" = 1 ]; then
   exec 3>&-
 fi
 perf_stop_process_group "$LAUNCHER" "$PIDFILE"
+if [ -n "$WAKE_CEILING" ] && ! tail -n +$((MEASURE_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+  index($0, "sidebar status collected") {
+    if (match($0, /scanned=[0-9]+/)) {
+      n = substr($0, RSTART + 8, RLENGTH - 8) + 0
+      if (n > 2) failed = 1
+      seen++
+    } else {
+      failed = 1
+    }
+  }
+  END { if (failed || seen == 0) exit 1 }
+'; then
+  echo 'FAIL: measured sidebar hydration scanned more than 2 worktrees or had no scan count' >&2
+  exit 1
+fi
 # Stop the daemon this run started. It lives in an isolated state dir, so a
 # leaked one would not corrupt anything — but it WOULD sit on a socket under a
 # temp dir the EXIT trap is about to delete, and outlive every future run.
