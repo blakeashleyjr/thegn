@@ -1461,6 +1461,14 @@
       "summary": "THE-2695 tightens the default standard sandbox: local panes mask well-known credential locations, private ~/.ssh entries and sibling repositories over the read-only $HOME (bwrap/OCI masks, systemd InaccessiblePaths), carve only agent runtime state writable, and explain the boundary in the first-run and new-worktree panels; remote build, tests and live bwrap check remain unchecked."
     },
     {
+      "change": "hide-cursor-during-pane-frames",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "Linear THE-2787 is outside the checked-in active issue inventory; the tracker daemon was unavailable during this review, so its project mapping could not be confirmed.",
+      "summary": "Capture inner cursor visibility with pane snapshots and hide the host cursor until each frame has painted its final caret."
+    },
+    {
       "change": "hide-zero-fleet-meter",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

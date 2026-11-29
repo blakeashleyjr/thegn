@@ -17837,9 +17837,14 @@ async fn event_loop<T: Terminal>(
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
                 if let Some(rec) = &mut recorder {
-                    let recorded =
-                        std::str::from_utf8(&bytes).expect("wire renderer emits UTF-8 frame bytes");
-                    let _ = rec.write_frame(&recorded); // best-effort: recorder write: recording is advisory; a lost frame degrades replay fidelity only
+                    let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
+                    if let Err(error) = rec.write_frame(recorded) {
+                        tracing::debug!(
+                            target: "thegn::recording",
+                            %error,
+                            "failed to record frame"
+                        );
+                    }
                 }
                 if !writer.submit_frame(
                     bytes,

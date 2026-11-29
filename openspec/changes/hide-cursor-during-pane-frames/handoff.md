@@ -22,6 +22,12 @@ input-field cursor claims still win.
 
 - `cargo fmt --all -- --check` — passed.
 - `git diff --check` — passed.
+- `rustfmt --edition 2024 --check` on the touched Rust files — passed.
+- `python3 scripts/delivery_state.py validate` — passed after registering this
+  change with the existing untracked-issue rationale; Linear was unavailable to
+  confirm the issue's project mapping.
+- `just openspec-validate` — this change passed; the repository-wide run had 12
+  failures in unrelated existing specs and changes.
 - Focused `cargo nextest` initially failed before compile because the configured
   `sccache` executable is denied by the sandbox.
 - `RUSTC_WRAPPER= XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp just quick thegn-host` got
@@ -32,8 +38,8 @@ input-field cursor claims still win.
   open its fetcher lock under the read-only home cache.
 - A focused `cargo nextest run -p thegn-host --no-default-features
 frame_keeps_host_cursor_hidden_until_final_cursor_position` began rebuilding
-  dependencies but made no further progress in the sandbox; it was stopped
-  before the test ran. The regression test remains unverified here.
+  dependencies but produced no test result in the sandbox. The regression test
+  remains unverified here.
 
 ## Open questions
 

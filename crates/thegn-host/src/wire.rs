@@ -409,9 +409,9 @@ mod tests {
     #[test]
     fn frame_keeps_host_cursor_hidden_until_final_cursor_position() {
         let mut emulator = crate::emulator::AlacrittyEmulator::new(12, 24, 0);
-        emulator.advance(
-            b"\x1b[?25l\x1b[2;3Hfirst intermediate write\x1b[5;9Hsecond intermediate write\x1b[10;18Hfinal",
-        );
+        emulator.advance(b"\x1b[?25l\x1b[2;3Hfirst intermediate write");
+        emulator.advance(b"\x1b[5;9Hsecond intermediate write");
+        emulator.advance(b"\x1b[10;18Hfinal");
         assert!(
             emulator.grid_snapshot().is_some(),
             "hidden TUI grid was snapshotted"
