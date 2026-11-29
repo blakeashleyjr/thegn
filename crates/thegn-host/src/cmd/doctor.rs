@@ -4395,10 +4395,10 @@ const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
 /// Every `[env.X] placement = "ssh"` that carries its own ssh target (not
 /// pinned to a `[host.*]`, which the host probe above already covers), as
-/// `(name, placement, mosh wanted)`. `thegn host` is dev-gated on stable, so
+/// `(name, placement, mosh transport)`. `thegn host` is dev-gated on stable, so
 /// without this an ssh env got no preflight at all.
 fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
-    use thegn_core::placement::{SshPlacement, TransportKind};
+    use thegn_core::placement::SshPlacement;
     let mut names: Vec<&String> = cfg.env.keys().collect();
     names.sort();
     names
@@ -4416,24 +4416,23 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
                 let t = s.trim();
                 (!t.is_empty()).then(|| t.to_string())
             };
-            let mosh = e.ssh.transport == thegn_core::config::RemoteTransport::Mosh;
             Some((
                 name.clone(),
                 SshPlacement {
                     host: host.to_string(),
                     port: if e.ssh.port == 0 { 22 } else { e.ssh.port },
                     forward_agent: e.ssh.forward_agent,
-                    kind: if mosh {
-                        TransportKind::Mosh
+                    kind: if e.ssh.transport == thegn_core::config::RemoteTransport::Mosh {
+                        thegn_core::placement::TransportKind::Mosh
                     } else {
-                        TransportKind::Ssh
+                        thegn_core::placement::TransportKind::Ssh
                     },
                     ssh_config: opt(&e.ssh.ssh_config),
                     jump_host: opt(&e.ssh.jump_host),
                     identity: opt(&e.ssh.identity),
                     extra_args: e.ssh.extra_args.clone(),
                 },
-                mosh,
+                e.ssh.transport == thegn_core::config::RemoteTransport::Mosh,
             ))
         })
         .collect()
@@ -4445,7 +4444,7 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
 /// repeat the same bounded timeout) and the single line says so.
 fn ssh_env_lines(
     name: &str,
-    mosh_wanted: bool,
+    mosh_transport: bool,
     none_backend: bool,
     dtach: RuntimeProbe,
     mosh: RuntimeProbe,
@@ -4460,10 +4459,15 @@ fn ssh_env_lines(
         return out;
     }
     out.push("    reachable   yes".into());
-    if mosh_wanted {
-        out.push(format!("    mosh-server {}", probe_word(mosh)));
-    }
+    out.push(format!("    mosh-server {}", probe_word(mosh)));
     out.push(format!("    dtach       {}", probe_word(dtach)));
+    let mosh_keeps_alive = mosh_transport && mosh == RuntimeProbe::Present;
+    if dtach == RuntimeProbe::Absent && !mosh_keeps_alive {
+        out.push(format!(
+            "    {}",
+            thegn_core::placement::dtach_missing_warning()
+        ));
+    }
     for (bin, probe) in runtimes {
         out.push(format!("    {bin:<11} {}", probe_word(*probe)));
     }
@@ -4486,7 +4490,7 @@ fn ssh_env_report(cfg: &Config) {
         return;
     }
     outln!("Remote sandbox runtime — ssh envs ([env.*] placement = \"ssh\")");
-    for (name, ssh, mosh_wanted) in envs {
+    for (name, ssh, mosh_transport) in envs {
         let placement = Placement::Ssh(ssh);
         let none_backend =
             cfg.env[&name].sandbox.backend == Some(thegn_core::config::SandboxBackend::None);
@@ -4494,11 +4498,7 @@ fn ssh_env_report(cfg: &Config) {
         let (mosh, runtimes) = if dtach == RuntimeProbe::Unreachable {
             (RuntimeProbe::Unreachable, Vec::new())
         } else {
-            let mosh = if mosh_wanted {
-                placement.probe_runtime("mosh-server")
-            } else {
-                RuntimeProbe::Absent
-            };
+            let mosh = placement.probe_runtime("mosh-server");
             // Only an OCI runtime holds a remote worktree; a host-toolchain
             // backend (bwrap, nspawn) from the local `[sandbox]` chain is dropped
             // on an ssh placement, so it is not probed here.
@@ -4508,7 +4508,7 @@ fn ssh_env_report(cfg: &Config) {
                 .collect();
             (mosh, runtimes)
         };
-        for line in ssh_env_lines(&name, mosh_wanted, none_backend, dtach, mosh, &runtimes) {
+        for line in ssh_env_lines(&name, mosh_transport, none_backend, dtach, mosh, &runtimes) {
             outln!("{line}");
         }
     }
@@ -7100,20 +7100,72 @@ mod tests {
     }
 
     #[test]
+    fn ssh_env_lines_warn_when_remote_has_no_pane_persistence() {
+        let lines = ssh_env_lines(
+            "box",
+            true,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Absent,
+            &[],
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("mosh-server absent"), "{text}");
+        assert!(text.contains("dtach       absent"), "{text}");
+        assert!(text.contains("pane will END when you detach"), "{text}");
+        assert!(text.contains("brew install dtach"), "{text}");
+        assert!(text.contains("apt install dtach"), "{text}");
+        assert!(
+            text.contains("install mosh-server and use mosh transport to keep it alive"),
+            "{text}"
+        );
+
+        let plain_ssh_with_mosh_server = ssh_env_lines(
+            "box",
+            false,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Present,
+            &[],
+        );
+        assert!(
+            plain_ssh_with_mosh_server
+                .join("\n")
+                .contains("pane will END when you detach"),
+            "{plain_ssh_with_mosh_server:?}"
+        );
+
+        let mosh_transport_with_server = ssh_env_lines(
+            "box",
+            true,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Present,
+            &[],
+        );
+        assert!(
+            !mosh_transport_with_server
+                .join("\n")
+                .contains("pane will END when you detach"),
+            "{mosh_transport_with_server:?}"
+        );
+    }
+
+    #[test]
     fn ssh_env_lines_with_runtime_or_none_backend_has_no_hint() {
         let ok = ssh_env_lines(
             "box",
-            false,
+            true,
             false,
             RuntimeProbe::Present,
             RuntimeProbe::Absent,
             &[("podman", RuntimeProbe::Present)],
         );
         assert!(!ok.join("\n").contains("no container runtime"));
-        assert!(!ok.join("\n").contains("mosh-server"));
+        assert!(ok.join("\n").contains("mosh-server absent"));
         let none = ssh_env_lines(
             "box",
-            false,
+            true,
             true,
             RuntimeProbe::Present,
             RuntimeProbe::Absent,

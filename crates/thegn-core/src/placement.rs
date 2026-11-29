@@ -43,7 +43,7 @@ fn dtach_session_id(host: &str, raw_command: &str) -> String {
 /// reattached.
 pub fn dtach_missing_warning() -> &'static str {
     "thegn: no usable dtach on this host, so this ssh pane will END when you detach. \
-Install dtach (brew install dtach / apt install dtach) or mosh-server to keep it alive."
+Install dtach (brew install dtach / apt install dtach), or install mosh-server and use mosh transport to keep it alive."
 }
 
 /// Build the remote `sh -lc` script: dtach when present, else run the raw
@@ -998,7 +998,7 @@ mod tests {
         let w = dtach_missing_warning();
         assert!(w.contains("brew install dtach"));
         assert!(w.contains("apt install dtach"));
-        assert!(w.contains("mosh-server"));
+        assert!(w.contains("install mosh-server and use mosh transport"));
         assert!(!w.contains('\''), "must stay safe inside single quotes");
     }
 
