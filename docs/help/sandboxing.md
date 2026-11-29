@@ -35,6 +35,11 @@ kernel).
 and test launches run on the host in this alpha.** The ⚠ table in
 [[sandbox-security-model]] lists each launch and its gap.
 
+Host-run merge gate results are labeled `untrusted: ran on host, not isolated`
+in queue status and CLI output. Retained gate failure details include this
+label before the command output; it means candidate code ran with the user's
+environment, files and network.
+
 In plain terms:
 
 - `standard` hides well-known credential files (`~/.ssh` private keys,
