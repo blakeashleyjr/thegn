@@ -511,14 +511,145 @@ fn lock_allocation_file_within(
 
 #[cfg(unix)]
 fn tmp_fallback_socket_live(socket: &std::path::Path) -> bool {
-    use std::os::unix::net::UnixStream;
+    fallback_socket_probe_result_is_live(connect_unix_socket_with_timeout(
+        socket,
+        std::time::Duration::from_millis(50),
+    ))
+}
 
-    // UnixStream::connect is blocking; a live listener with a full backlog can
-    // hold the allocation lock until the connect resolves, like the legacy probe.
-    match UnixStream::connect(socket) {
+#[cfg(unix)]
+fn fallback_socket_probe_result_is_live(result: std::io::Result<()>) -> bool {
+    match result {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => legacy_socket_decision(true, Some(error.kind())) == LegacySocketState::Live,
+    }
+}
+
+/// Connect to a candidate socket without letting stale-runtime reclamation
+/// hold the state allocation lock behind a full listener backlog.
+#[cfg(unix)]
+fn connect_unix_socket_with_timeout(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty()
+        || path_bytes.len() >= address.sun_path.len()
+        || path_bytes.contains(&0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unix socket path does not fit sockaddr_un",
+        ));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(path_bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let address_start = &address as *const libc::sockaddr_un as usize;
+    let path_start = address.sun_path.as_ptr() as usize;
+    let address_len = path_start - address_start + path_bytes.len() + 1;
+    let family_start = &address.sun_family as *const libc::sa_family_t as usize;
+    if family_start > address_start {
+        // BSD sockaddr_un variants store sun_len in the first byte.
+        unsafe { (address_start as *mut u8).write(address_len as u8) };
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let descriptor_flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+    if descriptor_flags < 0
+        || unsafe {
+            libc::fcntl(
+                socket.as_raw_fd(),
+                libc::F_SETFD,
+                descriptor_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let connected = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            address_len as libc::socklen_t,
+        )
+    };
+    if connected == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    let pending = error.raw_os_error().is_some_and(|code| {
+        code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+    });
+    if !pending {
+        return Err(error);
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut poll_fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out probing Unix socket",
+            ));
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out probing Unix socket",
+            ));
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let mut socket_error: libc::c_int = 0;
+        let mut error_len = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut socket_error as *mut libc::c_int as *mut libc::c_void,
+                &mut error_len,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return if socket_error == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(socket_error))
+        };
     }
 }
 
@@ -2134,6 +2265,26 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_socket_probe_detects_live_and_refused_endpoints() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(tmp_fallback_socket_live(&socket));
+        drop(listener);
+        assert!(!tmp_fallback_socket_live(&socket));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_socket_probe_timeout_preserves_candidate_as_live() {
+        let timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "test probe timeout");
+        assert!(fallback_socket_probe_result_is_live(Err(timeout)));
+    }
 
     #[cfg(feature = "iroh")]
     #[test]

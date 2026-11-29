@@ -928,6 +928,18 @@
       "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
     },
     {
+      "change": "bound-daemon-fallback-probes",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2785",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Bounded nonblocking fallback socket probes remove an unbounded allocator-lock wait; native macOS first-launch race verification remains open."
+    },
+    {
       "change": "bound-duration-and-refresh-policy",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

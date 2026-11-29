@@ -915,6 +915,21 @@ continue as a silent best-effort downgrade.
 - **THEN** it refuses or disables implicit local Admin and reports the exact
   remediation
 
+### Requirement: Private daemon fallback reclamation probes are bounded
+
+When first-launch startup reclaims private temporary daemon-runtime directories,
+socket liveness probes SHALL have a finite deadline while the state allocation
+lock is held. A probe timeout or uncertain socket error SHALL preserve the
+candidate directory; only a missing or positively refused endpoint may be
+treated as stale.
+
+#### Scenario: A fallback socket does not accept promptly
+
+- **WHEN** startup probes a candidate socket whose listener cannot complete a
+  connection before the probe deadline
+- **THEN** daemon allocation proceeds after the bounded probe and preserves the
+  candidate as potentially live
+
 ### Requirement: Token-required portability mode is explicit
 
 Platforms or filesystems without reliable Unix peer credentials or ownership/
