@@ -141,6 +141,9 @@ elif [ "$#" -eq 5 ] && [ "$1" = container ] && [ "$2" = inspect ] && [ "$3" = --
 elif [ "$#" -eq 5 ] && [ "$1" = image ] && [ "$2" = inspect ] && [ "$3" = --format ] && [ "$4" = '{{{{.Id}}}}' ] && [ "$5" = {image} ]; then
     printf 'image-id\n' >> "$journal"
     printf '{image_id}\n'
+elif [ "$#" -eq 5 ] && [ "$1" = container ] && [ "$2" = inspect ] && [ "$3" = --format ] && [ "$4" = '{{{{index .Config.Labels "thegn.worktree"}}}}' ] && [ "$5" = {name} ]; then
+    # Container-owner check before entry: answer with this worktree's ownership label.
+    printf '%s\n' {owner_label}
 elif [ "$#" -eq 5 ] && [ "$1" = exec ] && [ "$2" = {name} ] && [ "$3" = /bin/sh ] && [ "$4" = -lc ] && [ "$5" = true ]; then
     printf 'preflight-failed\n' >> "$journal"
     printf '%s\n' {failure} >&2
@@ -157,6 +160,9 @@ fi
             name = q(&name),
             policy = q(&policy_fp),
             failure = q(PREFLIGHT_FAILURE),
+            owner_label = q(&thegn_core::sandbox_manage::worktree_label_value(
+                worktree_text.as_bytes()
+            )),
         );
         std::fs::write(&executable, script).unwrap();
         let result =
