@@ -72,6 +72,13 @@ pub trait HostRunner: Send {
     fn probe_headroom(&mut self) -> Result<thegn_core::host_probe::Headroom, ClassifiedErr> {
         Err("headroom probe unsupported for this reach".into())
     }
+    /// Probe headroom and the SSH runner queue in one round trip. Unsupported
+    /// reaches cannot refresh a builder heartbeat with partial telemetry.
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        Err("builder status probe unsupported for this reach".into())
+    }
 }
 
 /// Build the runner for a reach. `Reach::Iroh` LOWERS to ssh over a local
@@ -1313,6 +1320,19 @@ impl HostRunner for OciRunner {
             .map_err(|e| format!("headroom: {e}").into())
     }
 
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        let out = self
+            .exec(HEADROOM_SCRIPT, Duration::from_secs(15))
+            .map_err(|f| f.cerr("builder status"))?;
+        if !out.ok {
+            return Err(out.cerr("builder status"));
+        }
+        thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .map_err(|e| format!("builder status: {e}").into())
+    }
+
     fn install_runtime(
         &mut self,
         kind: RuntimeKind,
@@ -1599,18 +1619,41 @@ mod tests {
                 && HEADROOM_SCRIPT.contains("\"$jobs\"/queue/"),
             "headroom script must read the builder runner's queue"
         );
+        let home = tempfile::tempdir().expect("isolated builder home");
+        let jobs_dir = home.path().join(".thegn/jobs");
+        let queue = jobs_dir.join("queue");
+        let running_dir = jobs_dir.join("runs/active/job-running");
+        std::fs::create_dir_all(&queue).expect("create queue");
+        std::fs::create_dir_all(&running_dir).expect("create running job dir");
+        std::fs::write(queue.join("job-running"), b"").expect("write running queue entry");
+        std::fs::write(queue.join("job-queued-a"), b"").expect("write queued entry");
+        std::fs::write(queue.join("job-queued-b"), b"").expect("write queued entry");
+        std::fs::write(running_dir.join("running"), b"").expect("write running marker");
+        let home = home.path().to_string_lossy();
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
         let out = exec_argv(
             &[
                 "sh".to_string(),
                 "-c".to_string(),
-                HEADROOM_SCRIPT.to_string(),
+                script,
             ],
             Duration::from_secs(15),
         )
         .expect("headroom script runs");
         assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
-        thegn_core::host_probe::parse_job_counts(&out.stdout)
-            .expect("RUNNING and QUEUED must be emitted");
+        let sample = thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .expect("headroom, RUNNING and QUEUED must be emitted");
+        assert!(sample.headroom.cpus >= 1);
+        assert!(sample.headroom.mem_total_kb > 0);
+        assert_eq!(sample.jobs.running, 1);
+        assert_eq!(sample.jobs.queued, 2);
+
+        let mut runner = OciRunner::new(Placement::Local);
+        let combined = runner
+            .probe_builder_sample()
+            .expect("runner returns headroom and queue counts together");
+        assert!(combined.headroom.cpus >= 1);
     }
 
     #[test]
