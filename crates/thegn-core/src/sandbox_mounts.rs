@@ -508,6 +508,7 @@ pub fn xdg_carveout_report_at(
                         cache: false,
                     });
                 }
+                mounts.extend(agent_exec_config_mounts(p.id, Path::new(&dir)));
             }
         }
     }
@@ -540,6 +541,203 @@ const CODEX_RUNTIME_STATE: &[&str] = &[
     "shell_snapshots",
     "history.jsonl",
 ];
+
+/// Host-executed agent configuration that must never be writable from a
+/// sandbox. Kept as a small interim provider table until preset data owns this
+/// policy (WS11-P2-08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentExecConfigKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentExecConfigEntry {
+    pub path: &'static str,
+    pub kind: AgentExecConfigKind,
+    pub placeholder: Option<&'static str>,
+}
+
+pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
+    (
+        "claude",
+        &[
+            AgentExecConfigEntry {
+                path: "settings.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: "settings.local.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: "hooks",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "commands",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "agents",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "plugins",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "skills",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "shell-snapshots",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "CLAUDE.md",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: ".mcp.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: ".claude.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+        ],
+    ),
+    (
+        "codex",
+        &[
+            AgentExecConfigEntry {
+                path: "config.toml",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: "AGENTS.md",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: "prompts",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+        ],
+    ),
+];
+
+/// Existing executable-config entries for a provider. Symlinks are reported
+/// and omitted because rebinding their target would pin the wrong inode.
+pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some((_, entries)) = AGENT_EXEC_CONFIG.iter().find(|(id, _)| *id == provider_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut pinned = Vec::new();
+    let mut unpinnable = Vec::new();
+    for entry in *entries {
+        let path = dir.join(entry.path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
+            Ok(metadata)
+                if match entry.kind {
+                    AgentExecConfigKind::File => metadata.is_file(),
+                    AgentExecConfigKind::Directory => metadata.is_dir(),
+                } =>
+            {
+                pinned.push(path)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                target: "thegn::sandbox",
+                path = %path.display(),
+                %error,
+                "could not inspect agent executable config"
+            ),
+        }
+    }
+    // Claude accepts additional settings*.json files as executable policy.
+    if provider_id == "claude"
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for item in entries {
+            let Ok(item) = item else {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    dir = %dir.display(),
+                    "could not enumerate Claude settings files"
+                );
+                continue;
+            };
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("settings") && name.ends_with(".json") && !pinned.contains(&path) {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
+                    Ok(metadata) if metadata.is_file() => pinned.push(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        target: "thegn::sandbox",
+                        path = %path.display(),
+                        %error,
+                        "could not inspect Claude settings file"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    } else if provider_id == "claude" {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            dir = %dir.display(),
+            "could not enumerate Claude settings files"
+        );
+    }
+    (pinned, unpinnable)
+}
+
+/// Read-only mount pins for the existing executable configuration of one
+/// provider. Call after its writable parent/runtime mounts so all backends
+/// lower the pin on top.
+pub fn agent_exec_config_mounts(provider_id: &str, dir: &Path) -> Vec<Mount> {
+    let (pinned, unpinnable) = agent_exec_config_paths(provider_id, dir);
+    for path in unpinnable {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %path.display(),
+            "agent executable config is a symlink and cannot be pinned"
+        );
+    }
+    pinned
+        .into_iter()
+        .map(|path| {
+            let path = path.to_string_lossy().into_owned();
+            Mount {
+                host: path.clone(),
+                dest: path,
+                ro: true,
+                cache: false,
+            }
+        })
+        .collect()
+}
 
 /// The existing runtime-state entries of an agent config `dir` that a
 /// sandboxed agent may write (THE-2695): the provider's runtime state plus its
@@ -2355,6 +2553,47 @@ mod tests {
             vec![".credentials.json"]
         );
         assert!(agent_runtime_state_paths("other", "auth.json", dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_exec_config_paths_pin_existing_entries_and_report_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.local.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("settings.extra.json"), b"{}").unwrap();
+        std::fs::create_dir(dir.path().join("hooks")).unwrap();
+        std::os::unix::fs::symlink("settings.local.json", dir.path().join("settings.link.json"))
+            .unwrap();
+
+        let (pinned, unpinnable) = agent_exec_config_paths("claude", dir.path());
+        assert!(pinned.contains(&dir.path().join("settings.local.json")));
+        assert!(pinned.contains(&dir.path().join("settings.extra.json")));
+        assert!(pinned.contains(&dir.path().join("hooks")));
+        assert!(unpinnable.contains(&dir.path().join("settings.link.json")));
+        assert!(!pinned.contains(&dir.path().join("settings.link.json")));
+    }
+
+    #[test]
+    fn agent_exec_config_placeholder_contents_match_file_formats() {
+        let entry = |provider, name| {
+            AGENT_EXEC_CONFIG
+                .iter()
+                .find(|(id, _)| *id == provider)
+                .and_then(|(_, entries)| entries.iter().find(|entry| entry.path == name))
+                .and_then(|entry| entry.placeholder)
+                .unwrap()
+        };
+        for name in [
+            "settings.json",
+            "settings.local.json",
+            ".mcp.json",
+            ".claude.json",
+        ] {
+            let _: serde_json::Value = serde_json::from_str(entry("claude", name)).unwrap();
+        }
+        let _: toml::Value = toml::from_str(entry("codex", "config.toml")).unwrap();
+        assert_eq!(entry("claude", "CLAUDE.md"), "");
+        assert_eq!(entry("codex", "AGENTS.md"), "");
     }
 
     #[test]

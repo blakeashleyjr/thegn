@@ -4614,8 +4614,8 @@ fn systemd_mount_props_with_carveouts(
         }
     }
     // systemd does not consume read-only mounts generally. Emit
-    // `ReadOnlyPaths=` for every git control pin and host-executed worktree
-    // pin, and, for a read-only common dir (e.g. a repo outside `$HOME`, which
+    // `ReadOnlyPaths=` for every read-only pin nested under a writable carve,
+    // every git control pin and host-executed worktree pin, and, for a read-only common dir (e.g. a repo outside `$HOME`, which
     // `ProtectHome=` never covers), `ReadOnlyPaths=<common>` plus
     // `ReadWritePaths=` for exactly the policy's writable carve-outs below it
     // (the more specific path wins). THE-2147.
@@ -4623,7 +4623,15 @@ fn systemd_mount_props_with_carveouts(
     for m in spec.mounts.iter().filter(|m| m.ro) {
         let is_common =
             ro_dest(&format!("{}/hooks", m.dest)) || ro_dest(&format!("{}/config", m.dest));
-        if is_git_control_pin(&m.dest) || is_host_exec_pin(&spec.worktree, &m.dest) || is_common {
+        let nested_in_rw = spec
+            .mounts
+            .iter()
+            .any(|rw| !rw.ro && std::path::Path::new(&m.dest).starts_with(&rw.dest));
+        if nested_in_rw
+            || is_git_control_pin(&m.dest)
+            || is_host_exec_pin(&spec.worktree, &m.dest)
+            || is_common
+        {
             push_unique(
                 &mut props,
                 crate::sandbox_mounts::systemd_path_property("ReadOnlyPaths", &m.dest)?,

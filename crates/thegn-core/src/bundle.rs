@@ -327,6 +327,18 @@ fn fold_cred_dir(
     ensure_dirs: &mut Vec<String>,
 ) {
     push_mount(mounts, dir);
+    if let Some(provider) = account::providers()
+        .iter()
+        .find(|provider| provider.home_env == home_env)
+    {
+        // Managed provider homes are mounted writable for login/runtime
+        // updates. Re-bind their host-executed configuration read-only after
+        // that parent mount, just like inherited config dirs in the XDG plan.
+        mounts.extend(crate::sandbox_mounts::agent_exec_config_mounts(
+            provider.id,
+            std::path::Path::new(dir),
+        ));
+    }
     if !ensure_dirs.iter().any(|d| d == dir) {
         ensure_dirs.push(dir.to_string());
     }
@@ -592,6 +604,10 @@ fn compose_inner(
                     ) {
                         push_mount(&mut mounts, &path.to_string_lossy());
                     }
+                    mounts.extend(crate::sandbox_mounts::agent_exec_config_mounts(
+                        p.id,
+                        std::path::Path::new(&dir),
+                    ));
                 }
             }
             Err(error) => {
