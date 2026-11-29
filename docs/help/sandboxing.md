@@ -293,9 +293,11 @@ caches, `/tmp`, and a narrow set of shell-state paths (`~/tmp`,
 relative, symlinked, non-UTF-8, or overlapping roots are omitted. In agent
 config dirs (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, or the `~/.claude` / `~/.codex`
 defaults) only the runtime state is writable for a non-sealed pane: sessions,
-project state, todos, session env, shell snapshots, logs, the prompt history
-and the login file. An agent CLI you run by hand can persist its state, while
-its settings, hooks, plugins and skills stay read-only. A carve-out whose path
+project state, todos, session env, logs, the prompt history and the login file.
+Hooks, settings, commands, agents, plugins, skills, shell snapshots and MCP
+configuration are read-only inside sandboxes; an agent cannot edit its own
+hooks or settings there. Edit them from a host shell. An agent CLI you run by
+hand can persist its other runtime state. A carve-out whose path
 has a symlink in any component below `$HOME` is skipped with a warning, never
 followed; the pane launches without it. `$HOME` itself may be reached through
 a system link (`/home -> /var/home`).

@@ -1838,6 +1838,37 @@ fn sealed_systemd_argv_uses_protecthome_tmpfs_and_binds_back_only_the_allowlist(
 }
 
 #[test]
+fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
+    let mut s = spec(Backend::Systemd);
+    s.read_only_root = true;
+    s.mounts = vec![
+        Mount {
+            host: "/home/user/.claude/shell-snapshots".into(),
+            dest: "/home/user/.claude/shell-snapshots".into(),
+            ro: false,
+            cache: false,
+        },
+        Mount {
+            host: "/home/user/.claude/shell-snapshots".into(),
+            dest: "/home/user/.claude/shell-snapshots".into(),
+            ro: true,
+            cache: false,
+        },
+    ];
+    let props = systemd_mount_props_with_carveouts(&s, &[]).unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.claude/shell-snapshots")
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadOnlyPaths=/home/user/.claude/shell-snapshots")
+    );
+}
+
+#[test]
 fn named_volume_admission_reports_pair_index_without_host_fallback() {
     let mut s = spec(Backend::Podman);
     s.volumes = vec![
