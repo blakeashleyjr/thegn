@@ -3490,11 +3490,11 @@ mod tests {
     #[test]
     fn managed_agent_git_disables_automatic_maintenance() {
         let git_value = |key: &str| {
-            let output = std::process::Command::new("git")
-                .args(["config", "--get", key])
-                .envs(AGENT_GIT_CONFIG)
-                .output()
-                .expect("git config should run");
+            let output = run_git_control_command(
+                std::process::Command::new("git")
+                    .args(["config", "--get", key])
+                    .envs(AGENT_GIT_CONFIG),
+            );
             assert!(output.status.success(), "git config should resolve {key}");
             String::from_utf8(output.stdout)
                 .expect("git config output should be UTF-8")

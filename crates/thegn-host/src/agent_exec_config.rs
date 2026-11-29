@@ -1,8 +1,6 @@
 //! Host-side creation of missing agent executable-config pins.
 
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
+use crate::platform::private_fs;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -15,16 +13,7 @@ pub(crate) struct Preparation {
 }
 
 pub(crate) fn ensure_config_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(path)
-    }
+    private_fs::create_private_dir_all(path)
 }
 
 pub(crate) fn prepare(provider: &str, dir: &Path) -> Preparation {
@@ -54,8 +43,10 @@ pub(crate) fn prepare(provider: &str, dir: &Path) -> Preparation {
         }
 
         let result = match entry.kind {
-            AgentExecConfigKind::Directory => create_directory(&path),
-            AgentExecConfigKind::File => create_file(&path, entry.placeholder.unwrap_or("")),
+            AgentExecConfigKind::Directory => private_fs::create_private_dir(&path),
+            AgentExecConfigKind::File => {
+                private_fs::create_private_file_excl(&path, entry.placeholder.unwrap_or(""))
+            }
         };
         match result {
             Ok(true) => notices.push(format!(
@@ -94,58 +85,6 @@ pub(crate) fn prepare_for_placement(provider: &str, dir: &Path, local: bool) -> 
     }
 }
 
-#[cfg(unix)]
-fn create_directory(path: &Path) -> std::io::Result<bool> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    match builder.create(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(not(unix))]
-fn create_directory(path: &Path) -> std::io::Result<bool> {
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(unix)]
-fn create_file(path: &Path, contents: &str) -> std::io::Result<bool> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(not(unix))]
-fn create_file(path: &Path, contents: &str) -> std::io::Result<bool> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,35 +99,29 @@ mod tests {
         (state, dir)
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_config_home_is_created_with_private_mode() {
-        use std::os::unix::fs::PermissionsExt;
         let state = crate::testenv::IsolatedState::new();
         let dir = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap()
             .join(".claude");
         ensure_config_dir(&dir).unwrap();
-        assert_eq!(
-            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        if let Some(mode) = private_fs::mode_bits(&dir) {
+            assert_eq!(mode, 0o700);
+        }
         drop(state);
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_settings_local_gets_placeholder_then_pin() {
         let (_state, dir) = isolated_dir();
         let notices = prepare("claude", &dir).notices;
         let path = dir.join("settings.local.json");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        if let Some(mode) = private_fs::mode_bits(&path) {
+            assert_eq!(mode, 0o600);
+        }
         assert!(
             notices
                 .iter()
@@ -198,21 +131,20 @@ mod tests {
         assert!(pins.contains(&path));
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_exec_config_dir_is_created_and_pinned() {
         let (_state, dir) = isolated_dir();
         let notices = prepare("claude", &dir).notices;
         let path = dir.join("hooks");
-        let metadata = std::fs::metadata(&path).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(path.is_dir());
+        if let Some(mode) = private_fs::mode_bits(&path) {
+            assert_eq!(mode, 0o700);
+        }
         assert!(notices.iter().any(|notice| notice.contains("hooks")));
         let (pins, _) = thegn_core::sandbox_mounts::agent_exec_config_paths("claude", &dir);
         assert!(pins.contains(&path));
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_codex_config_gets_placeholder_then_pin() {
         let state = crate::testenv::IsolatedState::new();
@@ -230,7 +162,6 @@ mod tests {
         drop(state);
     }
 
-    #[cfg(unix)]
     #[test]
     fn placeholder_contents_are_valid() {
         let (_state, dir) = isolated_dir();
@@ -254,7 +185,6 @@ mod tests {
         assert_eq!(std::fs::read(codex.join("AGENTS.md")).unwrap(), b"");
     }
 
-    #[cfg(unix)]
     #[test]
     fn remote_placement_creates_no_placeholder() {
         let (_state, dir) = isolated_dir();
@@ -266,7 +196,6 @@ mod tests {
         assert!(!dir.join("settings.local.json").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn placeholder_created_once_o_excl() {
         let (_state, dir) = isolated_dir();
@@ -277,7 +206,7 @@ mod tests {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                create_file(&path, contents).unwrap()
+                private_fs::create_private_file_excl(&path, contents).unwrap()
             })
         });
         barrier.wait();
@@ -288,11 +217,13 @@ mod tests {
         assert!(contents == "{}" || contents == "user data");
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinked_exec_config_is_reported() {
         let (_state, dir) = isolated_dir();
-        std::os::unix::fs::symlink("absent-target", dir.join("settings.local.json")).unwrap();
+        if !private_fs::symlink_for_test("absent-target", &dir.join("settings.local.json")).unwrap()
+        {
+            return;
+        }
         let notices = prepare("claude", &dir).notices;
         assert!(notices.iter().any(|notice| {
             notice.contains("settings.local.json") && notice.contains("symlink")

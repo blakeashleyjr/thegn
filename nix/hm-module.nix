@@ -642,6 +642,8 @@ self: {
     daemon.idle_exit_secs = cfg.daemonIdleExitSecs;
     daemon.lease_grace_secs = cfg.daemonLeaseGraceSecs;
     daemon.stream_gap_window_secs = cfg.daemonStreamGapWindowSecs;
+    daemon.input_hold_quiet_secs = cfg.daemonInputHoldQuietSecs;
+    daemon.input_hold_cap_secs = cfg.daemonInputHoldCapSecs;
     network.mode = cfg.networkMode;
     network.offline_after_failures = cfg.networkOfflineAfterFailures;
     network.recovery_probe_secs = cfg.networkRecoveryProbeSecs;
@@ -2020,6 +2022,18 @@ in {
       type = lib.types.nullOr (lib.types.ints.between 0 315360000);
       default = null;
       description = "Seconds of repeated attach-stream sequence gaps before a pane is ended; 0 never ends it. Unset (null) = the binary's default.";
+    };
+
+    daemonInputHoldQuietSecs = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 0 315360000);
+      default = null;
+      description = "Seconds without user input before an injected send may enter an unfinished draft. Unset (null) = the binary's default.";
+    };
+
+    daemonInputHoldCapSecs = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 0 240);
+      default = null;
+      description = "Maximum seconds an injected send can wait for a draft to become quiet. Unset (null) = the binary's default.";
     };
 
     networkOfflineAfterFailures = lib.mkOption {

@@ -1407,6 +1407,8 @@ fn hm_daemon_and_network_keys_are_rendered_and_rest_dispositioned() {
         "daemon.idle_exit_secs",
         "daemon.lease_grace_secs",
         "daemon.stream_gap_window_secs",
+        "daemon.input_hold_quiet_secs",
+        "daemon.input_hold_cap_secs",
         "network.offline_after_failures",
         "network.recovery_probe_secs",
     ] {
@@ -1768,6 +1770,8 @@ fn every_numeric_option_matches_its_destination_range() {
         ("daemonIdleExitSecs", "daemon.idle_exit_secs"),
         ("daemonLeaseGraceSecs", "daemon.lease_grace_secs"),
         ("daemonStreamGapWindowSecs", "daemon.stream_gap_window_secs"),
+        ("daemonInputHoldQuietSecs", "daemon.input_hold_quiet_secs"),
+        ("daemonInputHoldCapSecs", "daemon.input_hold_cap_secs"),
         (
             "networkOfflineAfterFailures",
             "network.offline_after_failures",

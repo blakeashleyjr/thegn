@@ -60,7 +60,9 @@ git-subprocess = { max-threads = 6 }
 # Fresh CLI/daemon launches and the monitor worker rendezvous are sensitive to
 # executable startup and scheduler delay when the host is already saturated by
 # parallel tests and builds. Keep these tests in one slot so their child-process
-# bursts and worker timing checks cannot amplify each other.
+# bursts and worker timing checks cannot amplify each other. The diff-watch
+# revival test waits on a real filesystem-event round trip (native macOS
+# FSEvents latency under load exceeded its 10s deadline once).
 heavy = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -87,7 +89,8 @@ filter = """
     test(daemon_first_launch_race_converges_with_a_runtime_dir) |
     test(daemon_first_launch_race_converges_without_a_runtime_dir) |
     test(agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry) |
-    test(/monitor_sampler_tests::/)
+    test(/monitor_sampler_tests::/) |
+    test(diff_watch::tests::a_withdrawal_revives_the_claim_without_a_tab_switch)
 """
 test-group = 'heavy'
 
