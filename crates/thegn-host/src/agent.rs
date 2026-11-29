@@ -6972,6 +6972,29 @@ pub fn launch_spec_full(
             bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
         })
         .unwrap_or_default();
+    if !loc.is_remote()
+        && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
+    {
+        let mut config_dirs = Vec::new();
+        if let Some(dir) = thegn_core::account::effective_config_dir(provider) {
+            config_dirs.push(PathBuf::from(dir));
+        }
+        for (key, dir) in &resolved.overrides {
+            if key == provider.home_env && Path::new(dir).is_absolute() {
+                let path = PathBuf::from(dir);
+                if !config_dirs.contains(&path) {
+                    config_dirs.push(path);
+                }
+            }
+        }
+        for dir in config_dirs {
+            for notice in
+                crate::agent_exec_config::prepare_for_placement(provider.id, &dir, loc.is_local())
+            {
+                crate::launch_notice::post(worktree, &notice);
+            }
+        }
+    }
     bundle_read_gate(cfg, worktree, choice, &resolved.unreadable)?;
     // Credential/HOME dirs the child writes into must exist before launch.
     for dir in &resolved.ensure_dirs {

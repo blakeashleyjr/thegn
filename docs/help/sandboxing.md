@@ -106,6 +106,9 @@ mounts the same way. Sealed
 profiles still apply their credential deny list, although `/tmp` report paths
 are outside it.
 
+For local agent placements, thegn creates listed executable-config files once
+when missing, then pins them read-only so a sandbox cannot add hooks there.
+
 Under `standard`, **everything outside the worktree is read-only —
 including your `$HOME`**, so a sandboxed agent cannot `cd` out and modify
 host files. On a local bwrap, podman, docker or systemd pane, `standard` also
