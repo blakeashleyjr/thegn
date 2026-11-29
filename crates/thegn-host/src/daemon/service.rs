@@ -98,6 +98,10 @@ pub(crate) struct SessionEntry {
     /// a daemon restart, which fails closed (the Lead is refused). Cleared by
     /// the first non-Lead `sessions.input` (the user took the session over).
     pub lead_opener: Option<String>,
+    /// The user's unfinished draft in this pane, fed by the keystrokes the user
+    /// types (not by injected sends). Injected sends wait on it, see
+    /// `thegn_core::input_hold`. In memory only, like `lead_opener`.
+    pub draft: thegn_core::input_hold::DraftTracker,
 }
 
 /// What a session id resolves to.
@@ -290,6 +294,56 @@ pub(crate) struct DaemonService {
 }
 
 impl DaemonService {
+    async fn wait_for_injected_input(&self, session: &str) {
+        let held_since = std::time::Instant::now();
+        let mut held = false;
+        loop {
+            let remaining = {
+                let sessions = self.sessions.lock().await;
+                sessions.get(session).and_then(|entry| {
+                    entry.draft.hold_remaining(
+                        held_since,
+                        std::time::Instant::now(),
+                        &thegn_core::input_hold::HoldConfig {
+                            quiet: std::time::Duration::from_secs(
+                                self.config.daemon.input_hold_quiet_secs,
+                            ),
+                            cap: std::time::Duration::from_secs(
+                                self.config.daemon.input_hold_cap_secs,
+                            ),
+                        },
+                    )
+                })
+            };
+            let Some(wait) = remaining else {
+                return;
+            };
+            if !held {
+                tracing::info!(
+                    target: "thegn::daemon",
+                    session,
+                    "held injected input while the user was typing a draft"
+                );
+                held = true;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn send_input_unheld(&self, session: &str, bytes: Vec<u8>) -> ControlResult<()> {
+        // User input to an adopted pane, or any other non-Lead caller, takes
+        // the session over so a Lead may no longer type into it.
+        if let Some(entry) = self.sessions.lock().await.get_mut(session)
+            && entry.lead_opener.take().is_some()
+        {
+            tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+        }
+        let tx = self.live_tx(session).await?;
+        tx.send(SessionMsg::Stdin(bytes))
+            .await
+            .map_err(|_| Self::not_found(session))
+    }
+
     /// Protect a retry reservation from the stale-spawning reaper. Construct
     /// before changing the row to `spawning`; dropping the guard releases it
     /// on every success, failure, and early-return path.
@@ -2341,23 +2395,30 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            // The user's own keystrokes: record them so an injected send to
+            // this pane waits out an unfinished draft (`thegn_core::input_hold`).
+            let now = std::time::Instant::now();
+            if let Some(entry) = self.sessions.lock().await.get_mut(session) {
+                entry.draft.note_keys(&bytes, now);
+            }
+            self.send_input_unheld(session, bytes).await
+        })
+    }
+
     fn send_input<'a>(
         &'a self,
         session: &'a str,
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
-            // A non-Lead input (the user typing in an adopted pane, or any other
-            // caller) takes the session over: the Lead may no longer type into it.
-            if let Some(entry) = self.sessions.lock().await.get_mut(session)
-                && entry.lead_opener.take().is_some()
-            {
-                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
-            }
-            let tx = self.live_tx(session).await?;
-            tx.send(SessionMsg::Stdin(bytes))
-                .await
-                .map_err(|_| Self::not_found(session))
+            self.wait_for_injected_input(session).await;
+            self.send_input_unheld(session, bytes).await
         })
     }
 
@@ -2368,6 +2429,7 @@ impl ControlApi for DaemonService {
         caller: LeadCaller,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            self.wait_for_injected_input(session).await;
             let tx = self.lead_input_precheck(session, &bytes, &caller).await?;
             thegn_svc::control::http::audit_lead_allowed(
                 &caller.pairing_id,
@@ -4670,7 +4732,52 @@ mod tests {
             recipe: None,
             process: None,
             lead_opener: None,
+            draft: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn typed_attach_input_opens_and_enter_clears_the_daemon_draft() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+        svc.send_typed_input("s1", b"draft".to_vec()).await.unwrap();
+        assert!(svc.sessions.lock().await["s1"].draft.draft_open());
+
+        svc.send_typed_input("s1", b"\r".to_vec()).await.unwrap();
+        assert!(!svc.sessions.lock().await["s1"].draft.draft_open());
+    }
+
+    #[tokio::test]
+    async fn direct_injected_send_waits_for_draft_quiet() {
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = 1;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+        svc.send_typed_input("s1", b"draft".to_vec()).await.unwrap();
+        assert!(matches!(msg_rx.recv().await, Some(SessionMsg::Stdin(bytes)) if bytes == b"draft"));
+
+        let send = tokio::spawn(async move { svc.send_input("s1", b"injected".to_vec()).await });
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), msg_rx.recv())
+                .await
+                .unwrap(),
+            Some(SessionMsg::Stdin(bytes)) if bytes == b"injected"
+        ));
+        send.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -7781,6 +7888,7 @@ mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
 
@@ -9853,6 +9961,7 @@ mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
         tokio::spawn(async move {

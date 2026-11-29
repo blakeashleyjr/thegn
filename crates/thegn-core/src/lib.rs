@@ -208,6 +208,7 @@ pub mod grants;
 // argv chokepoint). See the module docs; a shrink-only ratchet keeps host-key
 // literals out of every other call site.
 pub mod hostkey;
+pub mod input_hold;
 pub mod jj;
 // Bounded, TTL'd holding pen for recently-dead things (the daemon's exited
 // sessions), so a supervisor that polls a moment late still gets an answer.

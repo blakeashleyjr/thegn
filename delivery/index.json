@@ -1461,6 +1461,18 @@
       "summary": "The top-right fleet $/h meter hides while its burn is zero; [bars] fleet_always_show keeps it; render tests at several widths."
     },
     {
+      "change": "hold-injected-input-while-typing",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2739",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Daemon holds injected pane input during an unfinished attached-session draft; configured quiet release, bounded wait, and keystroke simulation are implemented, with Escape/Ctrl-C clearing deferred."
+    },
+    {
       "change": "ignore-thegn-metadata-when-pruning",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

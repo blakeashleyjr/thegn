@@ -1286,6 +1286,18 @@ pub trait ControlApi: Send + Sync + 'static {
         })
     }
 
+    /// Keystrokes the user typed into the pane (the attach socket's input),
+    /// as opposed to a message a supervisor injects through
+    /// [`ControlApi::send_input`]. The default is plain input; the daemon
+    /// overrides it to record the user's unfinished draft.
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.send_input(session, bytes)
+    }
+
     fn resize<'a>(
         &'a self,
         session: &'a str,

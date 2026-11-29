@@ -2547,10 +2547,10 @@ async fn pump_attach(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
                         Ok(AttachClientMsg::Input { b64 }) => {
-                            if let Ok(bytes) =
-                                base64::engine::general_purpose::STANDARD.decode(&b64)
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                                && let Err(error) = state.api.send_typed_input(&session, bytes).await
                             {
-                                let _ = state.api.send_input(&session, bytes).await; // best-effort: session may be gone; loop exits on next frame
+                                tracing::debug!(%error, session, "attach keystroke send failed");
                             }
                         }
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
@@ -2561,7 +2561,9 @@ async fn pump_attach(
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
                 Some(Ok(Message::Binary(bytes))) => {
-                    let _ = state.api.send_input(&session, bytes.to_vec()).await; // best-effort: session may be gone; loop exits on next frame
+                    if let Err(error) = state.api.send_typed_input(&session, bytes.to_vec()).await {
+                        tracing::debug!(%error, session, "attach keystroke send failed");
+                    }
                 }
                 Some(Ok(_)) => {} // ping/pong handled by axum
                 Some(Err(_)) | None => break, // client gone
