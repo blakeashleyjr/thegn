@@ -8035,6 +8035,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "unicode-normalization",
  "url",
  "webpki-roots 1.0.11",
  "windows-sys 0.59.0",
