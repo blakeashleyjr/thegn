@@ -1288,12 +1288,14 @@ check "merge list shows the run's effective target" \
   "'$SZ' merge list | grep -q '$GB'"
 # Per-repo `[merge_queue]`: the whole table used to be global-only, so a repo
 # whose gate or integration branch differed from the user's defaults could only
-# be handled with `--set` flags on every invocation.
+# be handled with `--set` flags on every invocation. THE-515: a trusted overlay
+# must carry an explicit absolute `repo_path`; basename-only blocks are refused.
 WSLUG="$(basename "$R")"
 cat >>"$XDG_CONFIG_HOME/thegn/config.toml" <<EOF
 
-[workspace.$WSLUG.merge_queue]
-target_branch = "smoke-target"
+[workspace.$WSLUG]
+repo_path = "$R"
+merge_queue.target_branch = "smoke-target"
 EOF
 check "a [workspace.<slug>] block refines merge_queue for that repo" \
   "[[ \$('$SZ' config explain merge_queue.target_branch --repo '$R' --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"value\"])') == 'smoke-target' ]]"

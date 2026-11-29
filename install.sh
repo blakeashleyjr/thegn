@@ -39,6 +39,7 @@ desktop_quote_arg() {
   local input="$1" output='"' character index
   for ((index = 0; index < ${#input}; index++)); do
     character="${input:index:1}"
+    # shellcheck disable=SC1003 # $'\\' is a literal backslash, not an escaped quote
     case "$character" in
     [[:cntrl:]] | '=')
       echo "install.sh: desktop Exec executable contains a control character or '='" >&2
@@ -60,6 +61,7 @@ desktop_escape_string() {
   local input="$1" output='' character index
   for ((index = 0; index < ${#input}; index++)); do
     character="${input:index:1}"
+    # shellcheck disable=SC1003 # $'\\' is a literal backslash, not an escaped quote
     case "$character" in
     [[:cntrl:]])
       echo "install.sh: desktop entry strings cannot contain control characters" >&2

@@ -185,7 +185,7 @@ def check_workflow(path: Path) -> None:
         'if [[ "$now" != "$PRIOR_DIGEST" ]]',
         "docker://$IMAGE@$amd64_digest",
         "docker://$IMAGE@$arm64_digest",
-        '"$IMAGE@$child_digest"',
+        '"docker://$IMAGE@$child_digest"',
         'get("os") != "linux"',
         "recheck admitted publication tag identity",
         "sandbox-image-receipt.json",
