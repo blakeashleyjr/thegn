@@ -7,6 +7,32 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.146] — 2026-11-29
+
+A hardening release: trusted workspace overlays, merges, installers, sandboxes and provider credentials are bound to the exact checkout, branch or file they were approved for. The usage overlay is reworked, and the help pages now say that Sprites and Vercel are stable.
+
+### Changed
+
+- A trusted `[project.<name>]` or `[workspace.<name>]` overlay now needs an explicit absolute `repo_path`. A block that has only a basename key is refused, with a message that says what to add, and agent launches that would use its accounts are refused until it is bound.
+- The usage overlay keeps live polling opt-in (`n` enables it after a confirmation), never refreshes another tool's sign-in, hides temporary and idle accounts (`t` shows them; `[usage] pin` and `hide` override), keeps the last good data when a poll fails, and shows readable plan names. The status bar badge shows the account closest to its limit.
+- The help pages describe Sprites, Vercel and SSH remotes as stable and opt-in.
+- `thegn wt prune --merged` treats a worktree whose only untracked files are under its own `.thegn/` directory as clean.
+
+### Security
+
+- Plugins can no longer call `merge.add`. It stays disabled until daemon authorization is bound to the target branch.
+- PR merges are fenced to the reviewed head commit, and the merge result is confirmed before it is reported.
+- Sandbox mounts are bound to the file the backend actually mounts, and a writable bind is refused when its identity cannot be checked.
+- Compose services get every hardened sandbox policy, or the launch is refused.
+- Devcontainer files may be symlinks inside the repository. A symlink that leaves the repository is refused.
+- Coding-agent accounts get collision-proof credential homes, and keyring operations are bounded and single-flight.
+- Source installs, the desktop entry, release publication, host provisioning secrets, managed npm and Cargo installers, document renderers, CI jobs, workspace clones, container names, projection mounts and sandbox image publication are each bound to their canonical identity and are transactional or no-follow where they write.
+- Pipeline stage launches are idempotent and recover from a lost response.
+
+### Fixed
+
+- The performance harness's flood correctness checks and soak thread-growth baseline.
+
 ## [0.1.0-alpha.145] — 2026-11-28
 
 The Usage screen is reworked to explain each account's state, the Remotes and Hosts views show more, and several background jobs and redraws do less work.
