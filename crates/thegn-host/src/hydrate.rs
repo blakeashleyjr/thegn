@@ -3770,7 +3770,15 @@ pub(crate) fn build_panel(
     // its fetch age (the summary's "Ns ago" stamp) and any fetch-health note.
     let mut discarded_cached_ci_rows = 0;
     let mut foreign_ci_note = None;
-    if let Ok(Some((json, cached_branch, fetched_at))) = db.get_ci_cache_entry(&cache_key) {
+    let cached_ci_entry = crate::ci_refresh::get_ci_cache_entry_for_branch(db, cwd, &panel.branch);
+    let ci_note_key = (!panel.branch.is_empty() && panel.branch != "HEAD")
+        .then(|| {
+            let repo_root =
+                thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
+            crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, &panel.branch)
+        })
+        .unwrap_or_else(|| cache_key.clone());
+    if let Some((json, cached_branch, fetched_at)) = cached_ci_entry {
         foreign_ci_note = thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch);
         if foreign_ci_note.is_none() {
             let current_ci_context = crate::ci_refresh::reader_cache_context(&loc, &app_cfg.ci);
@@ -3792,7 +3800,7 @@ pub(crate) fn build_panel(
             }
         }
     }
-    panel.ci_note = crate::ci_refresh::note_for(&cache_key)
+    panel.ci_note = crate::ci_refresh::note_for(&ci_note_key)
         .or_else(|| {
             (discarded_cached_ci_rows > 0).then(|| {
                 format!("omitted {discarded_cached_ci_rows} malformed cached CI run row(s)")
@@ -6431,7 +6439,16 @@ fn across_from_rows(
         } else {
             w.branch.clone()
         };
-        if let Ok(Some((json, cached_branch, _))) = db.get_ci_cache_entry(&w.worktree)
+        let current_branch = observed.get(&w.worktree).and_then(|branch| branch.branch());
+        if let Some((json, cached_branch, _)) = current_branch
+            .and_then(|branch| {
+                crate::ci_refresh::get_ci_cache_entry_for_branch(
+                    db,
+                    std::path::Path::new(&w.worktree),
+                    branch,
+                )
+            })
+            .or_else(|| db.get_ci_cache_entry(&w.worktree).ok().flatten())
             && !observed
                 .get(&w.worktree)
                 .and_then(|branch| branch.branch())

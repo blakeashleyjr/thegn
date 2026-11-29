@@ -680,6 +680,7 @@ fn refresh_repo_inner(
     }
     if report.is_none()
         && !accounts.is_empty()
+        && plugin_accounts.is_empty()
         && issue_caches_are_fresh(&repo_root, &accounts, cfg.ttl_secs, thegn_core::util::now())
     {
         return summary;
