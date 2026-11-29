@@ -317,25 +317,40 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
     }
 }
 
-/// Wrap plain text into `w`-col chunks by display width — the detail-column
-/// body wrapper shared by the Full list+detail views. Capped at 12 chunks so
-/// a runaway line never eats the whole column.
+/// Wrap plain text at words and middle-dot separators by display width — the
+/// detail-column body wrapper shared by the Full list+detail views. A single
+/// word may exceed the width, but is never split. Capped at 12 chunks so a
+/// runaway line never eats the whole column.
 pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
     let w = w.max(4);
     let mut out = Vec::new();
     let mut rest = s;
     while !rest.is_empty() {
         let chunk = seg::take_cols(rest, w);
-        // Guarantee progress on a glyph wider than the band.
-        let chunk = if chunk.is_empty() {
-            let mut it = rest.char_indices();
-            it.next();
-            &rest[..it.next().map(|(i, _)| i).unwrap_or(rest.len())]
-        } else {
-            chunk
+        if chunk.len() == rest.len() {
+            out.push(rest.to_string());
+            break;
+        }
+        let dot_end = chunk.rfind('·').map(|at| at + '·'.len_utf8());
+        let space_end = chunk
+            .char_indices()
+            .filter(|(_, ch)| ch.is_whitespace())
+            .map(|(at, ch)| at + ch.len_utf8())
+            .last();
+        let boundary = dot_end.or(space_end);
+        let end = match boundary {
+            Some(end) => end,
+            None => {
+                let next_boundary = rest
+                    .char_indices()
+                    .find(|(_, ch)| ch.is_whitespace() || *ch == '·')
+                    .map(|(at, _)| at);
+                next_boundary.unwrap_or(rest.len())
+            }
         };
-        out.push(chunk.to_string());
-        rest = &rest[chunk.len()..];
+        let end = if end == 0 { chunk.len() } else { end };
+        out.push(rest[..end].trim_end().to_string());
+        rest = rest[end..].trim_start();
         if out.len() >= 12 {
             break;
         }

@@ -241,7 +241,11 @@ fn detail_rows(h: &HostSnapshot, ctx: &SectionCtx, width: usize) -> Vec<PanelRow
     kv("used by", uses);
     kv("image", format!("{} · {}", h.image, h.short_status()));
     if !h.headroom.is_empty() {
-        kv("sample", h.headroom.clone());
+        let (sample, jobs) = split_sample_jobs(&h.headroom);
+        kv("sample", sample);
+        if let Some(jobs) = jobs {
+            kv("jobs", jobs);
+        }
         kv("sampled", since(h.last_headroom));
     }
     if h.heartbeat.is_some() {
@@ -265,6 +269,28 @@ fn detail_rows(h: &HostSnapshot, ctx: &SectionCtx, width: usize) -> Vec<PanelRow
         }
     }
     rows
+}
+
+/// Keep trailing running/queued counts together on a dedicated detail row.
+fn split_sample_jobs(sample: &str) -> (String, Option<String>) {
+    let mut parts: Vec<&str> = sample.split(" · ").collect();
+    let mut jobs = Vec::new();
+    while let Some(part) = parts.last().copied() {
+        let mut words = part.split_whitespace();
+        let count_is_numeric = words.next().is_some_and(|word| word.parse::<u32>().is_ok());
+        let kind = words.next();
+        if count_is_numeric && matches!(kind, Some("running" | "queued")) && words.next().is_none()
+        {
+            jobs.push(parts.pop().unwrap_or_default());
+        } else {
+            break;
+        }
+    }
+    jobs.reverse();
+    (
+        parts.join(" · "),
+        (!jobs.is_empty()).then(|| jobs.join(" · ")),
+    )
 }
 
 #[cfg(test)]
@@ -366,17 +392,17 @@ mod tests {
             target: "builder".into(),
             state: "ready".into(),
             image: "thegn/base:v1".into(),
-            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running".into(),
+            headroom:
+                "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running · 4 queued"
+                    .into(),
             last_headroom: Some(now - 90),
             heartbeat: Some(now - 5),
             ..Default::default()
         }])
         .join("\n");
         assert!(text.contains("thegn/base:v1 · ready"), "{text}");
-        assert!(
-            text.contains("8 cpu · load 2.5 · mem 16.0/32.0 GiB"),
-            "{text}"
-        );
+        assert!(text.contains("8 cpu · load 2.5 ·"), "{text}");
+        assert!(text.contains("jobs     3 running · 4 queued"), "{text}");
         assert!(text.contains("sampled"), "{text}");
         assert!(text.contains("beat"), "{text}");
     }
@@ -390,7 +416,11 @@ mod tests {
             target: "builder".into(),
             state: "ready".into(),
             image: "thegn/base:v1".into(),
-            headroom: "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running".into(),
+            headroom: concat!(
+                "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · ",
+                "host monitoring remains available · 3 running · 4 queued"
+            )
+            .into(),
             last_headroom: Some(now - 90),
             heartbeat: Some(now - 5),
             ..Default::default()
@@ -400,8 +430,10 @@ mod tests {
             let text = render_panel_at(vec![host.clone()], cols, width).join("\n");
             for want in [
                 "thegn/base:v1 · ready",
-                "8 cpu · load 2.5 · mem 16.0/32.0 GiB",
-                "3 running",
+                "8 cpu · load 2.5 ·",
+                "mem 16.0/32.0 GiB ·",
+                "disk 40 GiB free",
+                "jobs     3 running · 4 queued",
                 "sampled",
                 "beat",
             ] {
@@ -409,6 +441,18 @@ mod tests {
                     text.contains(want),
                     "missing {want:?} at {width:?}:\n{text}"
                 );
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            for pair in lines.windows(2) {
+                if pair[1].starts_with(&" ".repeat(super::KEY_W)) {
+                    let previous = pair[0].trim_end().chars().last();
+                    let next = pair[1].trim_start().chars().next();
+                    let mid_word = matches!(
+                        (previous, next),
+                        (Some(a), Some(b)) if a.is_alphanumeric() && b.is_alphanumeric()
+                    );
+                    assert!(!mid_word, "mid-word break at {width:?}: {pair:?}\n{text}");
+                }
             }
         }
     }
