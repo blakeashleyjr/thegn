@@ -1,0 +1,5 @@
+- [x] Key issue cache reads, writes, and TTL checks by the repo root.
+- [x] Coalesce refresh requests from sibling worktrees by repo root.
+- [x] Load the shared issue cache for each worktree while preserving local links.
+- [x] Add tests for sibling-worktree coalescing and shared cache visibility.
+- [ ] Share CI run history by repository and branch.

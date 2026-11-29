@@ -249,7 +249,10 @@ pub(crate) fn request_issue_refresh(
     waker: Option<TerminalWaker>,
     report: Option<RefreshReportTarget>,
 ) -> RefreshStart {
-    let key = cwd.to_string_lossy().into_owned();
+    // Cache and coalescing scope are repository-wide: one active repo refresh
+    // serves every linked worktree, while `cwd` remains the selected checkout
+    // used to resolve provider context and worktree-local issue links.
+    let key = issue_refresh_key(&cwd);
     let request = RefreshRequest {
         cwd,
         app_cfg,
@@ -283,6 +286,13 @@ pub(crate) fn request_issue_refresh(
             RefreshStart::Busy
         }
     }
+}
+
+fn issue_refresh_key(cwd: &std::path::Path) -> String {
+    thegn_core::repo::main_worktree(cwd)
+        .unwrap_or_else(|| cwd.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn run_once(request: RefreshRequest) {
@@ -669,8 +679,8 @@ fn refresh_repo_inner(
         return summary;
     }
     if report.is_none()
-        && plugin_accounts.is_empty()
-        && issue_caches_are_fresh(&cwd, &accounts, cfg.ttl_secs, thegn_core::util::now())
+        && !accounts.is_empty()
+        && issue_caches_are_fresh(&repo_root, &accounts, cfg.ttl_secs, thegn_core::util::now())
     {
         return summary;
     }
@@ -748,6 +758,7 @@ fn refresh_repo_inner(
         return summary;
     };
     let repo_key = cwd.to_string_lossy();
+    let cache_key = repo_root.to_string_lossy();
     let linked: std::collections::HashSet<String> = db
         .linked_issues(&repo_key)
         .unwrap_or_default()
@@ -775,7 +786,7 @@ fn refresh_repo_inner(
                 summary.accounts_failed += 1;
                 failures.push((format!("{provider}/{account}"), reason.to_owned()));
                 let last_good = db
-                    .get_issue_cache(&repo_key, provider, &account)
+                    .get_issue_cache(&cache_key, provider, &account)
                     .ok()
                     .flatten()
                     .and_then(|(json, _)| IssueCacheEntry::parse(&json))
@@ -797,7 +808,7 @@ fn refresh_repo_inner(
                     thegn_core::util::now_ms(),
                 );
                 if let Ok(json) = entry.to_json()
-                    && let Err(error) = db.put_issue_cache(&repo_key, provider, &account, &json)
+                    && let Err(error) = db.put_issue_cache(&cache_key, provider, &account, &json)
                 {
                     tracing::debug!(account = %account, provider, %error, "could not store partial issue cache entry");
                 }
@@ -824,7 +835,7 @@ fn refresh_repo_inner(
         };
         // Diff old vs new for this account to emit notifications first.
         let cached = db
-            .get_issue_cache(&repo_key, provider, &account)
+            .get_issue_cache(&cache_key, provider, &account)
             .ok()
             .flatten();
         let parsed = cached.and_then(|(j, _)| IssueCacheEntry::parse(&j));
@@ -870,7 +881,9 @@ fn refresh_repo_inner(
                 summary.events += 1;
             }
         }
-        let _ = db.put_issue_cache(&repo_key, provider, &account, &json); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        if let Err(error) = db.put_issue_cache(&cache_key, provider, &account, &json) {
+            tracing::debug!(account = %account, provider, %error, "could not update issue cache");
+        }
         changed = true;
         // The UI refresh already runs on `sched::spawn_bg` (the daemon tick
         // on `spawn_blocking`); autopilot claims here but schedules each slow
@@ -923,7 +936,7 @@ fn refresh_repo_inner(
 }
 
 fn issue_caches_are_fresh(
-    cwd: &std::path::Path,
+    repo_root: &std::path::Path,
     accounts: &[thegn_core::config::IssueAccount],
     ttl_secs: u64,
     now: i64,
@@ -931,7 +944,7 @@ fn issue_caches_are_fresh(
     let Ok(db) = thegn_core::db::Db::open() else {
         return false;
     };
-    let repo_key = cwd.to_string_lossy();
+    let repo_key = repo_root.to_string_lossy();
     accounts.iter().all(|account| {
         db.get_issue_cache(&repo_key, account.provider.as_str(), &account.name)
             .ok()
@@ -1207,11 +1220,74 @@ pub(crate) fn populate_tracker(
 mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
-        format_refresh_report, move_on_merge_failure_message, overdue_notifications,
-        partial_cache_entry, populate_tracker, prepare_tracker_toast_message,
-        record_tracker_failure, safe_report_text, shared_issue_ids, tracker_failures, tracker_load,
+        format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
+        overdue_notifications, partial_cache_entry, populate_tracker,
+        prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
+        tracker_failures, tracker_load,
     };
     use super::{PickupArgs, RefreshSite, RefreshSummary, route_pickup, should_fetch};
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "initialize isolated git worktrees for the cache-scope test"
+    )]
+    fn issue_refresh_coalesces_worktrees_of_the_same_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut init = thegn_core::util::git_cmd(repo.path());
+        init.args(["init", "-q", "-b", "main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(init.status().unwrap().success());
+        std::fs::write(repo.path().join("tracked"), "fixture").unwrap();
+        let mut commit = thegn_core::util::git_cmd(repo.path());
+        commit
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["add", "tracked"]);
+        assert!(commit.status().unwrap().success());
+        let mut commit = thegn_core::util::git_cmd(repo.path());
+        commit
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["commit", "-q", "-m", "fixture"]);
+        assert!(commit.status().unwrap().success());
+
+        let worktree_root = tempfile::tempdir().unwrap();
+        let worktrees =
+            ["worktree-a", "worktree-b", "worktree-c"].map(|name| worktree_root.path().join(name));
+        for (index, worktree) in worktrees.iter().enumerate() {
+            let branch = format!("fixture-{index}");
+            let mut add = thegn_core::util::git_cmd(repo.path());
+            add.args(["worktree", "add", "-q"])
+                .arg(worktree)
+                .args(["-b", &branch]);
+            assert!(add.status().unwrap().success());
+        }
+
+        let polls = RefreshCoalescer::new();
+        let root_key = issue_refresh_key(repo.path());
+        assert!(polls.begin(&root_key, worktrees[0].clone()).is_some());
+        for worktree in &worktrees[1..] {
+            assert!(
+                polls
+                    .begin(&issue_refresh_key(worktree), worktree.clone())
+                    .is_none()
+            );
+        }
+        assert_eq!(polls.next(&root_key), Some(worktrees[2].clone()));
+        assert_eq!(issue_refresh_key(&worktrees[0]), root_key);
+        assert_eq!(issue_refresh_key(&worktrees[1]), root_key);
+        assert_eq!(issue_refresh_key(&worktrees[2]), root_key);
+    }
 
     #[test]
     fn shared_issue_ids_covers_ok_and_partial_accounts() {
@@ -1686,6 +1762,39 @@ mod tests {
             panel.tracker_partial,
             entry.partial.into_iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn shared_issue_cache_populates_every_worktree_in_the_repo() {
+        use std::path::Path;
+        use thegn_core::store::CacheStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let issue = thegn_core::issue::Issue {
+            id: "linear:ABC-2".into(),
+            number: "ABC-2".into(),
+            provider: "linear".into(),
+            ..Default::default()
+        };
+        db.put_issue_cache(
+            "/repo/root",
+            "linear",
+            "work",
+            &serde_json::to_string(std::slice::from_ref(&issue)).unwrap(),
+        )
+        .unwrap();
+
+        for worktree in ["/repo/root", "/repo/worktree-a", "/repo/worktree-b"] {
+            let mut panel = crate::panel::PanelData::default();
+            populate_tracker(
+                &db,
+                "/repo/root",
+                Path::new(worktree),
+                &thegn_core::config::Config::default(),
+                &mut panel,
+            );
+            assert_eq!(panel.tracker_issues, vec![issue.clone()]);
+        }
     }
 
     #[test]

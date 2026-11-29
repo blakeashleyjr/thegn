@@ -4124,9 +4124,16 @@ pub(crate) fn build_panel(
     }
 
     // Issue tracker caches — DB-only reads; the background refresh keeps them
-    // warm (see `hydrate_tracker.rs`). Keyed by the host worktree path, same
-    // as the writer (`spawn_issue_cache_refresh` keys by its `cwd`).
-    crate::hydrate_tracker::populate_tracker(db, &cache_key, cwd, app_cfg, &mut panel);
+    // warm (see `hydrate_tracker.rs`). Shared across the active repo's
+    // worktrees, with links still loaded for this specific worktree.
+    let issue_repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    crate::hydrate_tracker::populate_tracker(
+        db,
+        &issue_repo_root.to_string_lossy(),
+        cwd,
+        app_cfg,
+        &mut panel,
+    );
     // The active worktree's repo root — the default scoping unit for the panel's
     // otherwise-global sections (My Work, notifications).
     let repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
