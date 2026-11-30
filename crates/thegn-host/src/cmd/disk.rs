@@ -256,10 +256,12 @@ fn lane_report(root: &std::path::Path, now: u64) -> Result<Vec<LaneRow>> {
         let kind = lane_kind(&path);
         let (owner, branch) = lane_checkout(&path);
         let (activity, activity_evidence) = lane_activity(&path, kind, usage.newest_mtime, now);
+        let bare = bare_owner_proof(&path, kind, now);
 
         let (eligibility, reason) = lane_verdict(
             kind,
             owner.as_deref(),
+            bare.as_ref(),
             activity,
             &activity_evidence,
             usage.newest_mtime,
@@ -302,6 +304,7 @@ fn lane_build_bytes(kind: LaneKind, usage: &disk::DiskUsage) -> u64 {
 fn lane_verdict(
     kind: LaneKind,
     owner: Option<&str>,
+    bare: Option<&Result<String, String>>,
     activity: &str,
     activity_evidence: &str,
     newest_mtime: u64,
@@ -323,13 +326,25 @@ fn lane_verdict(
             format!("{activity_evidence}; a build may be running"),
         )
     } else if kind == LaneKind::BuildDir {
-        // A bare target dir has no ownership proof today, and a directory that
-        // has a `.git` next to `debug/` is a checkout, not output. Neither is
-        // ever reclaimed whole.
-        (
-            "unknown",
-            "bare target dir: no ownership proof yet; never removed whole".to_string(),
-        )
+        // A bare target dir is reclaimed whole only on a proof from its owner
+        // marker ([`bare_owner_proof`]); anything less stays unknown.
+        match bare {
+            Some(Ok(proof)) if activity == "idle" => {
+                let idle_secs = now.saturating_sub(newest_mtime);
+                (
+                    "eligible",
+                    format!(
+                        "{proof}; nothing written for {} and no build lock held",
+                        human_age(idle_secs)
+                    ),
+                )
+            }
+            Some(Err(reason)) => ("unknown", reason.clone()),
+            _ => (
+                "unknown",
+                "bare target dir: no activity evidence; retained".to_string(),
+            ),
+        }
     } else if owner.is_none() {
         (
             "unknown",
@@ -364,15 +379,115 @@ fn lane_identity(lane: &std::path::Path) -> Result<LaneIdentity> {
     })
 }
 
-/// What `--apply` removes for a lane: the regenerable output only. A checkout
-/// copy keeps its sources, `.git` and `Cargo.toml`. A bare Cargo target dir has
-/// no ownership proof yet, so nothing is removed from it: the lane directory is
-/// never a removal target, as it may hold `.git`, sources or evidence.
-fn lane_reclaim_target(kind: LaneKind, lane: &std::path::Path) -> Option<std::path::PathBuf> {
+/// What `--apply` removes for a lane. A checkout copy gives up only its `target/`
+/// subtree, keeping its `.git`, `Cargo.toml` and sources. A bare Cargo target
+/// dir is removed whole, and only when `bare_proven` says its owner marker
+/// proves it is orphaned (`bare_owner_proof`). Without that proof it is never
+/// a removal target.
+fn lane_reclaim_target(
+    kind: LaneKind,
+    lane: &std::path::Path,
+    bare_proven: bool,
+) -> Option<std::path::PathBuf> {
     match kind {
         LaneKind::Checkout => Some(lane.join("target")),
+        LaneKind::BuildDir if bare_proven => Some(lane.to_path_buf()),
         LaneKind::BuildDir | LaneKind::Other => None,
     }
+}
+
+/// Ownership proof for a bare Cargo target lane, from its owner marker and the
+/// lane's contents. `None` for every other kind of lane.
+fn bare_owner_proof(
+    lane: &std::path::Path,
+    kind: LaneKind,
+    now: u64,
+) -> Option<Result<String, String>> {
+    (kind == LaneKind::BuildDir).then(|| prove_bare_owner(lane, now))
+}
+
+/// Prove a bare target lane is orphaned: its marker names a creator that no
+/// longer exists, the marker shows no recent use, and the lane holds no
+/// checkout or source files. Any doubt is an `Err` naming why.
+fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> {
+    let owner = match disk::read_lane_owner(lane) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => {
+            return Err("bare target dir: no owner marker; never removed whole".to_string());
+        }
+        Err(error) => {
+            return Err(format!(
+                "bare target dir: owner marker unreadable ({error}); never removed whole"
+            ));
+        }
+    };
+    if owner.creator_path.is_empty() {
+        return Err("owner marker names no creator path; retained".to_string());
+    }
+    if lane_holds_sources(lane) {
+        return Err("bare target dir holds .git or source files; never removed whole".to_string());
+    }
+    let creator = std::path::Path::new(&owner.creator_path);
+    if !creator.is_absolute() {
+        return Err(format!(
+            "owner {} is not an absolute path; retained",
+            owner.creator_path
+        ));
+    }
+    // A creator whose parent is also missing may sit on an unmounted volume or
+    // a vanished remote root, which proves nothing about the creator itself.
+    if !creator.parent().is_some_and(|parent| parent.exists()) {
+        return Err(format!(
+            "owner {} has no existing parent directory; retained",
+            owner.creator_path
+        ));
+    }
+    match std::fs::symlink_metadata(&owner.creator_path) {
+        Ok(_) => {
+            return Err(format!(
+                "owner {} still exists; retained",
+                owner.creator_path
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "owner {} is unverifiable: {error}; retained",
+                owner.creator_path
+            ));
+        }
+        Err(_) => {}
+    }
+    let used_secs = now.saturating_sub(owner.last_used_at);
+    if used_secs <= disk_reclaim::LOW_DISK_MIN_IDLE_SECS {
+        return Err(format!(
+            "owner marker shows use {} ago; retained",
+            human_age(used_secs)
+        ));
+    }
+    Ok(format!(
+        "owner {} (worktree {}) is gone",
+        owner.creator_path, owner.worktree_id
+    ))
+}
+
+/// Whether a bare target dir's top level holds anything a checkout or source
+/// tree would: `.git`, `Cargo.toml`, `src/` or a `.rs` file. An unreadable
+/// directory counts as holding them, so the lane is kept.
+fn lane_holds_sources(lane: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(lane) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".git" || name == "Cargo.toml" || name == "src" || name.ends_with(".rs") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Re-prove one reported lane immediately before removing its build output.
@@ -409,16 +524,15 @@ fn verified_reclaim_target(
     if owner != row.owner || branch != row.branch {
         return Err("lane ownership changed after the report".into());
     }
-    let Some(target) = lane_reclaim_target(kind, lane) else {
-        return Err("not a build lane: no build output to reclaim".into());
-    };
     // Activity last of the evidence checks, and immediately before the removal:
     // the Cargo lock probe is the only guard that can see a build starting.
     let usage = disk::measure_tree(lane);
     let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
+    let bare = bare_owner_proof(lane, kind, now);
     let (eligibility, reason) = lane_verdict(
         kind,
         owner.as_deref(),
+        bare.as_ref(),
         activity,
         &evidence,
         usage.newest_mtime,
@@ -427,6 +541,10 @@ fn verified_reclaim_target(
     if eligibility != "eligible" {
         return Err(format!("lane is now {eligibility}: {reason}"));
     }
+    let bare_proven = matches!(bare, Some(Ok(_)));
+    let Some(target) = lane_reclaim_target(kind, lane, bare_proven) else {
+        return Err("not a build lane: no build output to reclaim".into());
+    };
     let build_bytes = lane_build_bytes(kind, &usage);
     if usage.total_bytes != row.bytes || build_bytes != row.build_bytes {
         return Err("lane contents changed after the report".into());
@@ -585,7 +703,7 @@ fn run_lane_apply(root: &std::path::Path, report: &LaneReport, now: u64, json: b
         applied.apply_duration_ms
     );
     outln!(
-        "Only regenerable build output was removed; checkout sources, .git and Cargo.toml are kept. Bare target lanes are never removed (no ownership proof yet). Cleanup is opt-in: do not pass --apply to stop it."
+        "Only regenerable build output was removed; checkout sources, .git and Cargo.toml are kept. Bare target lanes are removed whole only with a verified owner marker; others are never removed. Cleanup is opt-in: do not pass --apply to stop it."
     );
     if failed > 0 {
         anyhow::bail!("{failed} lane(s) could not be fully removed");
@@ -1395,7 +1513,150 @@ mod lane_tests {
         let report = report_for(&root, now);
         let bare = row(&report.lanes, "bare");
         assert_eq!(bare.eligibility, "unknown");
-        assert!(bare.reason.contains("ownership proof"), "{}", bare.reason);
+        assert!(bare.reason.contains("no owner marker"), "{}", bare.reason);
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    /// A bare target lane: a `debug/` artifact and `.rustc_info.json`, no
+    /// sources. Returns the lane path; the caller writes any marker and then
+    /// backdates the tree.
+    fn bare_lane(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let lane = root.join(name);
+        fs::create_dir_all(lane.join("debug")).unwrap();
+        fs::write(lane.join("debug/artifact.bin"), [1u8; 17]).unwrap();
+        fs::write(lane.join(".rustc_info.json"), b"{}").unwrap();
+        lane
+    }
+
+    fn write_marker(lane: &std::path::Path, creator: &std::path::Path, last_used_at: u64) {
+        let owner = thegn_core::disk::LaneOwner {
+            creator_path: creator.to_string_lossy().into_owned(),
+            worktree_id: "wt-test".to_string(),
+            created_at: 1,
+            last_used_at,
+        };
+        thegn_core::disk::write_lane_owner(lane, &owner).unwrap();
+    }
+
+    fn three_days_ago() -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400)
+    }
+
+    #[test]
+    fn a_marked_bare_lane_whose_owner_is_gone_is_reclaimed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        // The creator path is never created: the owner is provably gone.
+        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_eq!(bare.eligibility, "eligible", "{}", bare.reason);
+        let applied = apply_lane_plan(&root, &report, now);
+        assert_eq!(
+            removed_names(&applied),
+            vec!["bare"],
+            "{:?}",
+            applied.skipped
+        );
+        assert!(applied.reclaimed_bytes > 0);
+        assert!(!lane.exists());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_with_a_relative_or_unrooted_owner_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let relative = bare_lane(&root, "relative");
+        write_marker(&relative, std::path::Path::new("deleted-worktree"), 1);
+        let unrooted = bare_lane(&root, "unrooted");
+        write_marker(
+            &unrooted,
+            &temp.path().join("no-such-dir/deleted-worktree"),
+            1,
+        );
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        for name in ["relative", "unrooted"] {
+            assert_ne!(row(&report.lanes, name).eligibility, "eligible", "{name}");
+        }
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(relative.join("debug/artifact.bin").is_file());
+        assert!(unrooted.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_whose_owner_exists_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let creator = temp.path().join("live-worktree");
+        fs::create_dir_all(&creator).unwrap();
+        write_marker(&lane, &creator, 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_ne!(bare.eligibility, "eligible");
+        assert!(bare.reason.contains("still exists"), "{}", bare.reason);
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_holding_git_is_never_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        fs::create_dir_all(lane.join(".git")).unwrap();
+        fs::write(lane.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_ne!(bare.eligibility, "eligible");
+        assert!(bare.reason.contains(".git"), "{}", bare.reason);
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(lane.join(".git/HEAD").is_file());
+        assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_holding_sources_is_never_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        fs::create_dir_all(lane.join("src")).unwrap();
+        fs::write(lane.join("src/main.rs"), "fn main() {}\n").unwrap();
+        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_ne!(bare.eligibility, "eligible");
+        assert!(bare.reason.contains("source files"), "{}", bare.reason);
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(lane.join("src/main.rs").is_file());
+        assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_recently_used_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        write_marker(&lane, &temp.path().join("deleted-worktree"), now);
+        backdate(&root, three_days_ago());
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_ne!(bare.eligibility, "eligible");
+        assert!(bare.reason.contains("shows use"), "{}", bare.reason);
         assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
         assert!(lane.join("debug/artifact.bin").is_file());
     }
