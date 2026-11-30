@@ -3784,6 +3784,7 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # placement = "ssh"
 # data = "in_env"            # in_env (files on the remote) | sshfs | sync | local_exec
 # failover = "halt"          # per-env override of [sandbox] failover:
+# agent_failover = "local"   # headless agent run only: retry in a configured local env
 #                            #   "halt" | "ask" (prompt) | "auto" (silent host drop)
 # notify_ready = true        # record (+ route: toast/sound per [notifications]) a
 #                            #   "worktree <branch> ready" notification when a

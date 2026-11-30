@@ -460,6 +460,77 @@ pub(crate) fn env_choice(
     }
 }
 
+fn local_fallback_env(cfg: &Config, failed_env: &str) -> Option<String> {
+    let failed = cfg.env.get(failed_env)?;
+    if failed.agent_failover != Some(thegn_core::config::AgentFailover::Local)
+        || failed.placement == thegn_core::config::PlacementMode::Local
+    {
+        return None;
+    }
+    let mut locals: Vec<&str> = cfg
+        .env
+        .iter()
+        .filter(|(name, env)| {
+            name.as_str() != failed_env && env.placement == thegn_core::config::PlacementMode::Local
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    locals.sort_by_key(|name| match *name {
+        "default" => 0,
+        "local" => 1,
+        _ => 2,
+    });
+    locals.first().map(|name| (*name).to_string()).or_else(|| {
+        cfg.env
+            .get("default")
+            .is_none_or(|env| env.placement == thegn_core::config::PlacementMode::Local)
+            .then(|| "default".to_string())
+    })
+}
+
+fn fallback_json(fallback: &Option<(String, String, String)>) -> serde_json::Value {
+    match fallback {
+        Some((from, to, reason)) => serde_json::json!({
+            "from": from,
+            "to": to,
+            "reason": reason,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+async fn pin_local_fallback(cfg: &Config, wt: &str, env: &str) -> Result<Option<String>> {
+    let (cfg_for_pin, wt_for_pin, env_for_pin) = (cfg.clone(), wt.to_string(), env.to_string());
+    tokio::task::spawn_blocking(move || {
+        pin_env_blocking(&cfg_for_pin, &wt_for_pin, Some(&env_for_pin))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("agent run local fallback pin task failed: {e}"))?
+}
+
+async fn resolved_env_for_run(cfg: &Config, wt: &str) -> Result<String> {
+    let (cfg, wt) = (cfg.clone(), wt.to_string());
+    tokio::task::spawn_blocking(move || {
+        let db = Db::open()?;
+        let repo_root = repo_root_of(&db, &wt);
+        let repo = repo_root.to_string_lossy();
+        let selected = db.effective_env_checked(&wt, &repo)?;
+        let loc = thegn_core::remote::GitLoc::for_worktree(Path::new(&wt));
+        let env = cfg.resolve_env(
+            &repo_root,
+            &loc,
+            Path::new(&wt),
+            &thegn_core::sandbox_pin::EnvSelection {
+                name: selected,
+                profile: None,
+            },
+        );
+        Ok::<_, anyhow::Error>(env.name)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("agent run env resolution task failed: {e}"))?
+}
+
 /// The repo root a worktree's workspace/overlay selection is keyed by.
 fn repo_root_of(db: &Db, wt: &str) -> PathBuf {
     db.repo_root_for(wt)
@@ -590,7 +661,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         .into_owned();
     // Pin the env before provisioning, so provisioning and the open both see
     // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
-    let pinned = {
+    let mut pinned = {
         let cfg = cfg.clone();
         let wt = wt.clone();
         tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
@@ -617,7 +688,59 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(e);
         }
     };
-    let provision = crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await?;
+    let selected_env = match pinned.clone() {
+        Some(env) => env,
+        None => resolved_env_for_run(cfg, &wt).await?,
+    };
+    let mut fallback_notice: Option<(String, String, String)> = None;
+    let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+        Ok(provision) => provision,
+        Err(error) => {
+            let failed_env = selected_env.clone();
+            let Some(local_env) = local_fallback_env(cfg, &failed_env) else {
+                if json {
+                    crate::cmd::emit_json(&serde_json::json!({
+                        "error": "environment_unavailable",
+                        "message": format!("{error:#}"),
+                        "fallback": null,
+                    }))?;
+                }
+                return Err(error);
+            };
+            let reason = error.to_string();
+            pinned = match pin_local_fallback(cfg, &wt, &local_env).await {
+                Ok(pinned) => pinned,
+                Err(pin_error) => {
+                    if json {
+                        crate::cmd::emit_json(&serde_json::json!({
+                            "error": "local_fallback_refused",
+                            "message": format!("{pin_error:#}"),
+                            "fallback": null,
+                        }))?;
+                    }
+                    return Err(pin_error);
+                }
+            };
+            let notice = format!(
+                "agent run: remote env {failed_env} could not start ({reason}); falling back to local env {local_env} inside its configured sandbox"
+            );
+            msg::warn(&notice);
+            fallback_notice = Some((failed_env, local_env, reason));
+            match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+                Ok(provision) => provision,
+                Err(local_error) => {
+                    if json {
+                        crate::cmd::emit_json(&serde_json::json!({
+                            "error": "local_fallback_unavailable",
+                            "message": format!("{local_error:#}"),
+                            "fallback": fallback_json(&fallback_notice),
+                        }))?;
+                    }
+                    return Err(local_error);
+                }
+            }
+        }
+    };
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
@@ -628,7 +751,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         thegn_core::msg::warn(&w);
     }
     let started = Instant::now();
-    let (mut info, row) = crate::cmd::session::open_plain(
+    let open = crate::cmd::session::open_plain(
         cfg,
         &client,
         crate::cmd::session::PlainOpen {
@@ -645,7 +768,39 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             widen_permissions: false,
         },
     )
-    .await?;
+    .await;
+    let (mut info, row) = match open {
+        Ok(opened) => opened,
+        Err(error) => {
+            if json {
+                crate::cmd::emit_json(&serde_json::json!({
+                    "error": "agent_open_failed",
+                    "message": format!("{error:#}"),
+                    "fallback": fallback_json(&fallback_notice),
+                }))?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some((from, to, reason)) = fallback_notice.as_ref() {
+        let note = format!("fell back from {from} to local env {to}: {reason}");
+        let worktree_for_notice = wt.clone();
+        let source = format!("agent-env-fallback:{}", info.id);
+        let recorded = tokio::task::spawn_blocking(move || {
+            let db = Db::open()?;
+            if let Some(row) = row {
+                db.append_dispatch_note(row, &note)?;
+            }
+            db.put_notification("automation", &source, &note, &worktree_for_notice)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        match recorded {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not record agent env fallback"),
+            Err(error) => tracing::warn!(%error, "agent env fallback record task failed"),
+        }
+    }
     if !wait {
         if json {
             crate::cmd::emit_json(&serde_json::json!({
@@ -654,6 +809,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "env": pinned,
                 "provision": provision.as_str(),
                 "backend": backend,
+                "fallback": fallback_json(&fallback_notice),
             }))?;
         } else {
             outln!("{}", display_cell(&info.id));
@@ -833,6 +989,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             "output_tail": tail,
             "duration_ms": duration_ms,
             "backend": backend,
+            "fallback": fallback_json(&fallback_notice),
         });
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
@@ -1514,9 +1671,10 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, pull_result, should_stop_after_run, stop_result,
-        strip_ansi, tail_lines, tracked_exit_status,
+        exit_hint, fallback_json, local_fallback_env, model_credentials_required,
+        other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
+        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -1598,6 +1756,45 @@ mod tests {
             );
         }
         assert_eq!(PIPELINE_ENV, "pipeline");
+    }
+
+    #[test]
+    fn local_fallback_requires_remote_opt_in_and_selects_local_env() {
+        let cfg: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n\
+             [env.local]\nplacement = \"local\"\n[env.default]\nplacement = \"local\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(
+            local_fallback_env(&cfg, "remote").as_deref(),
+            Some("default")
+        );
+        assert_eq!(local_fallback_env(&cfg, "local"), None);
+        let remote_default: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n\
+                             [env.default]\nplacement = \"provider\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(local_fallback_env(&remote_default, "remote"), None);
+        let no_opt_in: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\n[env.local]\nplacement = \"local\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(no_opt_in.env["remote"].agent_failover, None);
+        assert_eq!(local_fallback_env(&no_opt_in, "remote"), None);
+        assert_eq!(fallback_json(&None), serde_json::Value::Null);
+        assert_eq!(
+            fallback_json(&Some((
+                "remote".into(),
+                "local".into(),
+                "unreachable".into()
+            ))),
+            serde_json::json!({
+                "from": "remote",
+                "to": "local",
+                "reason": "unreachable",
+            })
+        );
     }
 
     fn cfg_with_envs() -> Config {

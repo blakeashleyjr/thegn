@@ -31,6 +31,15 @@ config_enum! {
 }
 
 config_enum! {
+    /// Explicit headless agent launch fallback after a selected remote env
+    /// cannot be brought up. `local` retries inside the configured local
+    /// sandbox; unset keeps the normal halt behavior.
+    pub enum AgentFailover: "agent failover" {
+        Local = "local",
+    } default = Local;
+}
+
+config_enum! {
     /// What thegn does when a launch would degrade to the host **because a
     /// container runtime is installed but not running** — a stopped `dockerd`, a
     /// `podman machine` that was never started, colima down. Distinct from

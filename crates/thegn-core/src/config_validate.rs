@@ -1919,9 +1919,11 @@ mod tests {
         // command/todoist/imap implemented; gmail/jmap/outlook/slack reserved).
         // 110 → 111 (THE-2234): `[env.<name>.provider] egress` (SandboxEgress)
         // — Vercel sandbox network egress (deny by default).
+        // 111 → 112 (THE-2791): `[env.<name>] agent_failover` (AgentFailover)
+        // — opt-in local-sandbox retry for headless agent launches.
         assert_eq!(
             defs.len(),
-            111,
+            112,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
