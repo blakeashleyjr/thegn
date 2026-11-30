@@ -1176,11 +1176,55 @@ fn runtime_attestation(
     };
     match judge_runtime_inspect(&inspect, guard) {
         Ok(Some(refusal)) => RuntimeAttestation::Refused(refusal),
-        Ok(None) => RuntimeAttestation::Clean,
+        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => RuntimeAttestation::Clean,
+        Ok(None) => RuntimeAttestation::Unverified(
+            "container inspect did not attest every listed container ID".into(),
+        ),
         Err(error) => RuntimeAttestation::Unverified(format!(
             "container inspect could not be parsed: {error}"
         )),
     }
+}
+
+fn runtime_inspect_covers_ids(ids: &[String], inspect: &str) -> bool {
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return false;
+    };
+    let Some(containers) = containers.as_array() else {
+        return false;
+    };
+    if ids.is_empty() || containers.len() != ids.len() {
+        return false;
+    }
+    let inspected_ids = containers
+        .iter()
+        .filter_map(|container| container.get("Id").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    if inspected_ids.len() != ids.len() || inspected_ids.iter().any(|id| id.is_empty()) {
+        return false;
+    }
+    let mut matched = vec![false; inspected_ids.len()];
+    for listed in ids {
+        if listed.is_empty() {
+            return false;
+        }
+        let candidates = inspected_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, inspected)| {
+                inspected.starts_with(listed.as_str()) || listed.starts_with(**inspected)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let [index] = candidates.as_slice() else {
+            return false;
+        };
+        if matched[*index] {
+            return false;
+        }
+        matched[*index] = true;
+    }
+    matched.into_iter().all(|was_matched| was_matched)
 }
 
 struct ProjectInspection {
@@ -2911,10 +2955,42 @@ mod tests {
             runtime_attestation(Some("id".into()), Some("not-json".into()), &guard),
             RuntimeAttestation::Unverified(_)
         ));
-        assert_eq!(
+        assert!(matches!(
             runtime_attestation(Some("id".into()), Some(r#"[{}]"#.into()), &guard),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert_eq!(
+            runtime_attestation(
+                Some("container-id".into()),
+                Some(r#"[{"Id":"container-id-full"}]"#.into()),
+                &guard
+            ),
             RuntimeAttestation::Clean
         );
+        assert!(matches!(
+            runtime_attestation(
+                Some("container-id".into()),
+                Some(r#"[{"Id":"different-container"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("one two".into()),
+                Some(r#"[{"Id":"one-full"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("container container-id".into()),
+                Some(r#"[{"Id":"container-id-full"},{"Id":"other"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
         assert!(matches!(
             judge_runtime_inspect("{}", &guard),
             Err(ConfigParseError(_))
