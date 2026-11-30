@@ -1914,6 +1914,25 @@ fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
             }
             Ok(())
         }
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let loc = thegn_core::remote::GitLoc::for_worktree_op(Path::new(&wt), "env pull")
+                .map_err(anyhow::Error::msg)?;
+            let thegn_core::remote::GitLoc::Remote { path, .. } = loc else {
+                anyhow::bail!(
+                    "env pull: {} is configured for SSH but has no recorded remote worktree",
+                    env.name
+                );
+            };
+            let report = crate::provider_git::pull_back_ssh(
+                cfg,
+                &wt,
+                &env.name,
+                &crate::ssh_seed::ssh_target(ssh),
+                &path,
+            )?;
+            outln!("{}", report.summary());
+            Ok(())
+        }
         other => anyhow::bail!(
             "env pull works on provider sandboxes; {} is {}",
             env.name,

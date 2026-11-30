@@ -55,6 +55,47 @@ impl SshSeed {
         }
     }
 
+    /// Read a bounded remote artifact, such as a pull-back bundle.
+    pub(crate) fn read(&self, path: &str, cap: usize) -> anyhow::Result<Vec<u8>> {
+        let mut cmd = self.loc.sh_command(&format!("cat -- {}", sh_quote(path)));
+        let timeout = crate::agent::provision_step_timeout("bundle_seed");
+        let limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::HeadOrFail { cap },
+            stderr: thegn_proc::Stream::Tail { cap: OUTPUT_TAIL },
+            reader_grace: std::time::Duration::from_secs(2),
+            ..thegn_proc::Limits::silent(timeout)
+        };
+        let run = thegn_proc::run(&mut cmd, &limits, &AtomicBool::new(false));
+        match &run.end {
+            thegn_proc::End::LeaderExited => {}
+            thegn_proc::End::TimedOut => {
+                anyhow::bail!("reading {path} from ssh host {} timed out", self.host())
+            }
+            _ => {
+                let why = run
+                    .error()
+                    .map_or_else(|| "did not finish".to_string(), |e| e.to_string());
+                anyhow::bail!("reading {path} from ssh host {}: {why}", self.host());
+            }
+        }
+        let code = run
+            .exit_status()
+            .and_then(|status| status.code())
+            .unwrap_or(-1);
+        anyhow::ensure!(
+            code == 0,
+            "reading {path} from ssh host {} failed (exit {code}): {}",
+            self.host(),
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&run.stderr.bytes))
+        );
+        anyhow::ensure!(
+            !run.stdout.truncated,
+            "remote artifact {path} exceeds the {} byte limit",
+            cap
+        );
+        Ok(run.stdout.bytes)
+    }
+
     /// Run `script` remotely with `input` on stdin, bounded by the
     /// `bundle_seed` step timeout. Returns the run and whether stdin was
     /// fully delivered.
@@ -76,7 +117,7 @@ impl SshSeed {
             String::from_utf8_lossy(&run.stdout.bytes),
             String::from_utf8_lossy(&run.stderr.bytes)
         );
-        match run.end {
+        match &run.end {
             thegn_proc::End::LeaderExited => {}
             thegn_proc::End::TimedOut => {
                 anyhow::bail!(
@@ -201,7 +242,7 @@ pub(crate) fn remote_workdir(
     ))
 }
 
-fn ssh_target(ssh: &thegn_core::placement::SshPlacement) -> SshTarget {
+pub(crate) fn ssh_target(ssh: &thegn_core::placement::SshPlacement) -> SshTarget {
     SshTarget {
         host: ssh.host.clone(),
         port: ssh.port,
