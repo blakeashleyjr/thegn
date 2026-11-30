@@ -154,9 +154,11 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String], hold: Option<Duration>) -> Re
 
 /// The sprites provider that owns sprite `id`, with its env name.
 fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
-    let record_account = thegn_svc::vps::registry::read(id)
-        .filter(|record| record.provider == "sprites")
-        .map(|record| record.account);
+    let record = thegn_svc::vps::registry::read(id).filter(|record| record.provider == "sprites");
+    let record_account = record.as_ref().map(|record| record.account.as_str());
+    let owner_env = record
+        .as_ref()
+        .and_then(|record| ledger_owner_env(&record.owner));
     let mut candidates = Vec::new();
     let mut providers = Vec::new();
     for (name, envc) in cfg
@@ -172,7 +174,7 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
         candidates.push((name.clone(), account));
         providers.push(provider);
     }
-    let selected = pick_sprites_env_named(id, &candidates, record_account.as_deref())
+    let selected = pick_sprites_env_named(id, &candidates, record_account, owner_env.as_deref())
         .map_err(|error| anyhow!(error))?;
     let env_name = candidates[selected].0.clone();
     let provider = providers
@@ -181,6 +183,21 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
         .flatten()
         .ok_or_else(|| anyhow!("sprite-exec: selected Sprites env has no resolvable API token"))?;
     Ok((provider, env_name))
+}
+
+/// Resolve the selected env of the worktree that owns a provider ledger row.
+fn ledger_owner_env(owner: &str) -> Option<String> {
+    use thegn_core::store::WorkspaceStore as _;
+    if owner.is_empty() {
+        return None;
+    }
+    let db = thegn_core::db::Db::open_read_only_current().ok()??;
+    let rows = db.worktrees().ok()?;
+    let row = rows.iter().find(|worktree| {
+        !worktree.worktree.is_empty()
+            && thegn_svc::vps::registry::worktree_owner(worktree.worktree.as_bytes()) == owner
+    })?;
+    db.effective_env(&row.worktree, &row.repo_root)
 }
 
 /// The default and largest `--max` for `--detach`: the keep-awake ceiling.
@@ -294,13 +311,14 @@ pub(crate) fn pick_sprites_env(
     candidates: &[(String, Option<String>)],
     record_account: Option<&str>,
 ) -> Result<usize, String> {
-    pick_sprites_env_named("the requested sprite", candidates, record_account)
+    pick_sprites_env_named("the requested sprite", candidates, record_account, None)
 }
 
 fn pick_sprites_env_named(
     id: &str,
     candidates: &[(String, Option<String>)],
     record_account: Option<&str>,
+    owner_env: Option<&str>,
 ) -> Result<usize, String> {
     let names = candidates
         .iter()
@@ -316,15 +334,27 @@ fn pick_sprites_env_named(
             .collect::<Vec<_>>();
         return match matches.as_slice() {
             [index] => Ok(*index),
+            _ if matches.len() > 1 => owner_env
+                .and_then(|owner| {
+                    matches.iter().copied().find(|index| {
+                        candidates[*index].0 == owner
+                            && candidates[*index].1.as_deref() == Some(record_account)
+                    })
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "sprite-exec: cannot match the Sprites ledger account to exactly one env ({names}); bind the worktree with `thegn env set <name> --worktree <path>`"
+                    )
+                }),
             _ => Err(format!(
-                "sprite-exec: cannot match the Sprites ledger account to exactly one env ({names})"
+                "sprite-exec: cannot match the Sprites ledger account to exactly one env ({names}); bind the worktree with `thegn env set <name> --worktree <path>`"
             )),
         };
     }
     match candidates {
         [_] => Ok(0),
         _ => Err(format!(
-            "sprite-exec: cannot tell which Sprites account owns {id}; it has no ledger record and {} Sprites envs are configured ({names})",
+            "sprite-exec: cannot tell which Sprites account owns {id}; it has no ledger record and {} Sprites envs are configured ({names}); bind the worktree with `thegn env set <name> --worktree <path>`",
             candidates.len()
         )),
     }
@@ -1212,8 +1242,8 @@ mod tests {
         EXIT_REMOTE_LOST, ExecControl, ExecFrame, FromTty, REATTACH_BUDGET_RESET, RemoteModes,
         STREAM_ENDED, StreamEnd, StreamIo, WAKE_NOTICE_AFTER, attempts_after_stream,
         coalesce_input, encode_input, explained_lost_line, hold_ceiling, hold_task_from, lost_line,
-        pick_sprites_env, pty_size, pump, reattach_line, reconnect_delays, should_reattach,
-        stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
+        pick_sprites_env, pick_sprites_env_named, pty_size, pump, reattach_line, reconnect_delays,
+        should_reattach, stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
     };
     use std::cell::Cell;
     use std::time::Duration;
@@ -1615,6 +1645,10 @@ mod tests {
             ("sprites-b".to_string(), Some("acct-a".to_string())),
         ];
         assert!(pick_sprites_env(&duplicate, Some("acct-a")).is_err());
+        assert_eq!(
+            pick_sprites_env_named("fixture", &duplicate, Some("acct-a"), Some("sprites-b")),
+            Ok(1)
+        );
 
         let one = vec![("sprites-a".to_string(), None)];
         assert_eq!(pick_sprites_env(&one, None), Ok(0));
