@@ -789,12 +789,18 @@ mod tests {
         order_memo().lock().unwrap().clear();
         let repo = tempfile::tempdir().unwrap();
         add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b"))
-            .unwrap();
+        db.put_ci_cache(
+            path,
+            "topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let ci = CiReader {
@@ -846,12 +852,18 @@ mod tests {
         order_memo().lock().unwrap().clear();
         let repo = tempfile::tempdir().unwrap();
         add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "old-topic", &failing_cache("github:github.com/o/b"))
-            .unwrap();
+        db.put_ci_cache(
+            path,
+            "old-topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(
@@ -940,12 +952,18 @@ mod tests {
         order_memo().lock().unwrap().clear();
         let repo = tempfile::tempdir().unwrap();
         add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b"))
-            .unwrap();
+        db.put_ci_cache(
+            path,
+            "topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(

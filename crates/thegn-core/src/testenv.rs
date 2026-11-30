@@ -97,6 +97,24 @@ impl EnvGuard {
         Self::mutate(keys.iter().map(|k| ((*k).to_string(), None)))
     }
 
+    /// Put a fake `gh` first on `PATH` that answers the authenticated-account
+    /// probe with `account` and returns `[]` for everything else, so a test
+    /// never reaches the real provider CLI. `bin_dir` must outlive the guard.
+    pub fn fake_gh_account(bin_dir: &Path, account: &str) -> Self {
+        let gh = bin_dir.join("gh");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' '{account}' ;; *) printf '[]\\n' ;; esac\n"
+        );
+        std::fs::write(&gh, script).expect("write fake gh");
+        crate::fsperm::make_executable_for_test(&gh).expect("make fake gh executable");
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self::mutate_pairs(&[("PATH", Some(&path))])
+    }
+
     /// Mixed set/unset in one guard (`Some` sets, `None` unsets). Use this
     /// instead of stacking two guards — `ENV_LOCK` is not reentrant.
     pub fn mutate_pairs(vars: &[(&str, Option<&str>)]) -> Self {

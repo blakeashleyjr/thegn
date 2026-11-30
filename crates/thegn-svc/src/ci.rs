@@ -537,6 +537,30 @@ fn run_cli(
     )
 }
 
+/// The authenticated-account probe runs on every context resolution, so it
+/// gets a much shorter wall than a data call. A slow, offline or failing probe
+/// yields `None` (an unknown account context, which withholds cached rows and
+/// fails safe) rather than stalling CI refresh.
+const CI_ACCOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn run_account_probe(
+    cmd: Command,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Option<String> {
+    let timeout = clip_timeout(CI_ACCOUNT_PROBE_TIMEOUT, deadline, Instant::now()).ok()?;
+    run_cli_within(
+        cmd,
+        crate::issue::gh_run::Limits {
+            timeout,
+            max_stdout: CI_CLI_MAX_STDOUT,
+            max_stderr: CI_CLI_MAX_STDERR,
+        },
+        cancel,
+    )
+    .ok()
+}
+
 fn run_cli_within(
     cmd: Command,
     limits: crate::issue::gh_run::Limits,
@@ -1765,12 +1789,11 @@ impl CiProvider for GithubCi {
         CiSystem::GithubActions
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
-        let output = run_cli(
+        let output = run_account_probe(
             self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
             &self.cancel,
             self.deadline,
-        )
-        .ok()?;
+        )?;
         let account = output.trim();
         (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| account.to_owned())
@@ -2257,12 +2280,11 @@ impl CiProvider for GitlabCi {
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
         let remote = self.remote(loc).ok()?;
-        let output = run_cli(
+        let output = run_account_probe(
             self.command(loc, &remote, &["api", "user"]).ok()?,
             &self.cancel,
             self.deadline,
-        )
-        .ok()?;
+        )?;
         let user: serde_json::Value =
             decode_provider_json(&output, "GitLab authenticated user").ok()?;
         user.get("id")?.as_u64().map(|id| id.to_string())
@@ -2902,10 +2924,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
+        // The fake `gh` reads the account from a file, so one PATH guard serves
+        // both probes (`EnvGuard` holds a non-reentrant lock: stacking two
+        // guards in one test deadlocks).
+        let account_file = temp.path().join("account");
         let gh = bin.join("gh");
         std::fs::write(
             &gh,
-            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' \"$CI_TEST_ACCOUNT\" ;; *) printf '[]\\n' ;; esac\n",
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" api user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
+                account_file.display()
+            ),
         )
         .unwrap();
         if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
@@ -2935,12 +2964,9 @@ mod tests {
         );
         let loc = GitLoc::Local(repo);
         let cfg = CiConfig::default();
-        let _account_a =
-            thegn_core::testenv::EnvGuard::mutate_pairs(&[("CI_TEST_ACCOUNT", Some("101"))]);
+        std::fs::write(&account_file, "101\n").unwrap();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
-        drop(_account_a);
-        let _account_b =
-            thegn_core::testenv::EnvGuard::mutate_pairs(&[("CI_TEST_ACCOUNT", Some("202"))]);
+        std::fs::write(&account_file, "202\n").unwrap();
         let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
 
         assert_eq!(

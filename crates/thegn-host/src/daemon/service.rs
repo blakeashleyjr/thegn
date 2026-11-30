@@ -6354,6 +6354,8 @@ mod tests {
     #[tokio::test]
     async fn ci_logs_reply_reports_whether_the_redactor_changed_the_cached_text() {
         let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -6457,6 +6459,8 @@ mod tests {
     #[tokio::test]
     async fn ci_logs_cache_hit_does_not_widen_past_configured_line_policy() {
         let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6688,6 +6692,8 @@ mod tests {
     #[tokio::test]
     async fn ci_logs_waits_for_an_inflight_fetch_then_serves_the_cache() {
         let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6758,7 +6764,7 @@ mod tests {
 
     /// Provider context of the fixture origin below. Cached CI rows are served
     /// only when the worktree's current provider context is known and equal.
-    const TEST_CI_CONTEXT: &str = "github:github.com/o/b";
+    const TEST_CI_CONTEXT: &str = "github:github.com/o/b#account:41";
 
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
     /// resolve a provider context for it.

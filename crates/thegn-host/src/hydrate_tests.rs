@@ -3553,6 +3553,8 @@ fn across_keeps_ci_cached_for_the_current_branch() {
     use thegn_core::store::{CacheStore, WorkspaceStore};
 
     // A known provider context is required for a cached row to count as current.
+    let gh_bin = tempfile::tempdir().unwrap();
+    let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
     let repo = tempfile::tempdir().unwrap();
     for args in [
         &["init", "-q", "-b", "topic"][..],
@@ -3575,7 +3577,7 @@ fn across_keeps_ci_cached_for_the_current_branch() {
             state: thegn_core::ci::CiState::Fail,
             ..Default::default()
         }],
-        context: "github:github.com/o/b".into(),
+        context: "github:github.com/o/b#account:41".into(),
         ..Default::default()
     })
     .unwrap();
