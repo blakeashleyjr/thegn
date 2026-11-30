@@ -787,6 +787,9 @@ mod tests {
             overlay.pending_ci,
             Some(CiPending {
                 run_id: "7".into(),
+                branch: String::new(),
+                head_sha: String::new(),
+                attempt: None,
                 origin: Some(PathBuf::from("/wt/a")),
             })
         );
