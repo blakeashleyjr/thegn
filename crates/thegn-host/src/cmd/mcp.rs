@@ -1007,6 +1007,7 @@ async fn fetch_state(
         "agent.dispatch" | "agents.run" => {
             let (agent, worktree, issue_id, prompt, stage, exec_env) =
                 dispatch.ok_or("agent launch was not admitted")?;
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let pinned_exec_env = if cap == "agents.run" {
                 let (cfg_for_pin, wt_for_pin, explicit_env) =
                     (cfg.clone(), worktree.to_string(), exec_env.map(str::to_string));
@@ -1047,7 +1048,6 @@ async fn fetch_state(
                 .map_err(|error| format!("could not pin execution env: {error}"))?;
             }
             let started = std::time::Instant::now();
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let (info, dispatch_id) = super::session::open_plain(
                 cfg,
                 &c,
