@@ -484,7 +484,7 @@ if [ -n "$TIMEOUT_BIN" ]; then
   if [ "$WORKLOAD" = 1 ]; then
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     "$TIMEOUT_BIN" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run "$1"' \
-      "$HERE/../lib/pty.sh" "$INNER" <"$FIFO" >/dev/null 2>&1 &
+      "$HERE/../lib/pty.sh" "$INNER" < <(cat "$FIFO") >/dev/null 2>&1 &
   else
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     "$TIMEOUT_BIN" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run "$1"' \
@@ -495,7 +495,7 @@ else
   # own, so we lose only the belt-and-braces deadline.
   if [ "$WORKLOAD" = 1 ]; then
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
-    bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" <"$FIFO" >/dev/null 2>&1 &
+    bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" < <(cat "$FIFO") >/dev/null 2>&1 &
   else
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" </dev/null >/dev/null 2>&1 &

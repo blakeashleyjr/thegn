@@ -98,6 +98,21 @@ sys.exit(status)
 PY
 }
 
+# A CI ceiling breach (cpu-sample.sh exit 2) still prints a full measurement.
+# This is a results run, not a gate: keep the numbers, record the exit status in
+# NAME.exit, and only abort on harness errors (any other non-zero status).
+record_exit() {
+  local name="$1" rc=0
+  shift
+  "$@" || rc=$?
+  printf '%s\n' "$rc" >"$OUTDIR/$name.exit"
+  if [ "$rc" -eq 2 ]; then
+    echo "claim-run: $name exceeded a harness ceiling (exit 2); measurement kept" >&2
+    return 0
+  fi
+  return "$rc"
+}
+
 SCRATCH="$(mktemp -d "/tmp/thegn-claim.XXXXXX")"
 STATE="$SCRATCH/state"
 LAUNCH="$SCRATCH/launch.sh"
@@ -144,11 +159,11 @@ bounded 1800 hyperfine --runs 30 --warmup 3 \
 for n in 1 8 32; do
   CURRENT_STAGE="idle-$n"
   echo "claim-run: idle CPU and RSS ($n worktrees)"
-  bounded 180 "$HERE/cpu-sample.sh" --scenario idle --bin "$BINARY" \
+  record_exit "idle-$n" bounded 180 "$HERE/cpu-sample.sh" --scenario idle --bin "$BINARY" \
     --worktrees "$n" --json >"$OUTDIR/idle-$n.json" 2>"$OUTDIR/idle-$n.log"
   CURRENT_STAGE="soak-daemon-$n"
   echo "claim-run: host and daemon RSS ($n worktrees)"
-  bounded 180 "$HERE/cpu-sample.sh" --scenario soak-daemon --bin "$BINARY" \
+  record_exit "soak-daemon-$n" bounded 180 "$HERE/cpu-sample.sh" --scenario soak-daemon --bin "$BINARY" \
     --worktrees "$n" --json >"$OUTDIR/soak-daemon-$n.json" 2>"$OUTDIR/soak-daemon-$n.log"
 done
 
@@ -206,8 +221,18 @@ def load(name):
 idle = {n: load(f"idle-{n}.json") for n in (1, 8, 32)}
 soak = {n: load(f"soak-daemon-{n}.json") for n in (1, 8, 32)}
 flood = load("flood.json")
-cold = load("launch-cold.json")["results"][0]
-warm = load("launch-warm.json")["results"][0]
+def hyperfine_result(name):
+    """Normalise hyperfine 1.x (times/mean/median) and 2.x (measurements/summary) exports."""
+    result = load(name)["results"][0]
+    if "times" in result:
+        return result
+    times = [m["time_wall_clock"]["value"] for m in result["measurements"]]
+    wall = result["summary"]["time_wall_clock"]
+    return {"times": times, "mean": wall["mean"], "stddev": wall["stddev"], "median": wall["median"],
+            "min": wall["min"], "max": wall["max"]}
+
+cold = hyperfine_result("launch-cold.json")
+warm = hyperfine_result("launch-warm.json")
 manifest = {
     "run_date_utc": os.environ["THEGN_RUN_DATE"],
     "binary": os.environ["THEGN_BINARY"],
@@ -253,8 +278,8 @@ lines = [
     "",
     "| Measurement | Result | Samples / setup |",
     "| --- | --- | --- |",
-    f"| Cold launch → first frame | median {cold['median'] * 1000:.2f} ms | {len(cold['times'])} runs; raw values below |",
-    f"| Warm launch → first frame | median {warm['median'] * 1000:.2f} ms | {len(warm['times'])} runs; raw values below |",
+    f"| Cold launch → first frame | mean {cold['mean'] * 1000:.2f} ± {cold['stddev'] * 1000:.2f} ms, median {cold['median'] * 1000:.2f} ms | {len(cold['times'])} runs; raw values below |",
+    f"| Warm launch → first frame | mean {warm['mean'] * 1000:.2f} ± {warm['stddev'] * 1000:.2f} ms, median {warm['median'] * 1000:.2f} ms | {len(warm['times'])} runs; raw values below |",
     "",
     "| Launch run | Cold (ms) | Warm (ms) |",
     "| ---: | ---: | ---: |",

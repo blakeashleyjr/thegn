@@ -1,0 +1,17 @@
+{
+  "artifacts_written_before_failure": [
+    "idle-1.json",
+    "idle-1.log",
+    "launch-cold.json",
+    "launch-cold.log",
+    "launch-warm-prime.log",
+    "launch-warm.json",
+    "launch-warm.log"
+  ],
+  "binary": "/tmp/claude-1000/perf/lx/thegn",
+  "checkout_commit": "7e91e4a26d86ceeaa740ecf711a37a37e4b460d6",
+  "exit_code": 2,
+  "failed_stage": "idle-1",
+  "run_date_utc": "2026-11-30T11:29:57.123691Z",
+  "run_status": "failed"
+}

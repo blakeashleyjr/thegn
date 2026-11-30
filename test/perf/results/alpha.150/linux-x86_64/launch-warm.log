@@ -1,0 +1,5 @@
+Benchmark 1: script -qec '/tmp/thegn-claim.s2F52t/launch.sh' /dev/null (30 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    167.6 ms  ±    18.7 ms     140.8 ms  …   207.8 ms
+  Memory        87.2 MiB ±     0.6 MiB     86.0 MiB …    88.3 MiB
+ 

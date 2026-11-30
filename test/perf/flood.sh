@@ -267,7 +267,7 @@ TIMEOUT="$(pty_timeout_bin)"
 # bound by the three arguments below, not this shell's. $1=INNER, $2=TSCRIPT.
 # shellcheck disable=SC2016
 "$TIMEOUT" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run_to "$2" "$1"' \
-  "$HERE/../lib/pty.sh" "$INNER" "$TSCRIPT" <"$FIFO" >/dev/null 2>&1 &
+  "$HERE/../lib/pty.sh" "$INNER" "$TSCRIPT" < <(cat "$FIFO") >/dev/null 2>&1 &
 LAUNCHER=$!
 exec 3>"$FIFO"
 

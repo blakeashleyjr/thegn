@@ -1,0 +1,19 @@
+{
+  "artifacts_written_before_failure": [
+    "idle-1.json",
+    "idle-1.log",
+    "launch-cold.json",
+    "launch-cold.log",
+    "launch-warm-prime.log",
+    "launch-warm.json",
+    "launch-warm.log",
+    "soak-daemon-1.json",
+    "soak-daemon-1.log"
+  ],
+  "binary": "/tmp/tgperf/bin/thegn",
+  "checkout_commit": "c9017ce5a34af84e79791c741e84a056f4e44763",
+  "exit_code": 2,
+  "failed_stage": "soak-daemon-1",
+  "run_date_utc": "2026-11-30T11:40:24.078445Z",
+  "run_status": "failed"
+}

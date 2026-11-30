@@ -1,0 +1,3 @@
+seed-registry: registered 32 worktrees in /tmp/tg-perf.w7lIo8/state/thegn/thegn.db
+FAIL: idle cores_total=0.8400 exceeds ceiling=0.12 cores
+claim-run: idle-32 exceeded a harness ceiling (exit 2); measurement kept
