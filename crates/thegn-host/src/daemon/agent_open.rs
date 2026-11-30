@@ -191,18 +191,33 @@ pub(crate) fn resolve_tool(
 /// Admit the already-resolved configured tool command against its selected
 /// worktree. MCP callers cannot supply command, environment or cwd overrides;
 /// the trusted config remains the source of those launch values.
+///
+/// The resolver sets the pane cwd to the worktree itself, to nothing (remote
+/// placement), or to the local mountpoint of a projected (`sshfs`/`sync`)
+/// tree. A cwd under the worktree is admitted as its worktree-relative path,
+/// so `..` traversal is refused by the authority. A projected mountpoint lies
+/// outside the worktree path by construction and is the workspace root for
+/// that launch; it is admitted as the root only when it is a clean absolute
+/// path. Any other shape (relative, or carrying `..`) is refused.
 pub(crate) fn admit_tool_launch(
     worktree: &str,
     launch: &LaunchSpec,
     source: Source,
 ) -> Result<Receipt, Refusal> {
+    use std::path::Component;
+    let bad = |path: &std::path::Path| Refusal::BadCwd(path.to_string_lossy().into_owned());
     let cwd = match launch.cwd.as_deref() {
         Some(path) => match path.strip_prefix(std::path::Path::new(worktree)) {
-            Ok(relative) => relative
-                .to_str()
-                .ok_or_else(|| Refusal::BadCwd(path.to_string_lossy().into_owned()))?
-                .to_owned(),
-            Err(_) => return Err(Refusal::BadCwd(path.to_string_lossy().into_owned())),
+            Ok(relative) => relative.to_str().ok_or_else(|| bad(path))?.to_owned(),
+            Err(_)
+                if path.is_absolute()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_))) =>
+            {
+                String::new()
+            }
+            Err(_) => return Err(bad(path)),
         },
         None => String::new(),
     };
@@ -963,10 +978,33 @@ mod tests {
     }
 
     #[test]
-    fn configured_tool_launch_refuses_cwd_outside_its_worktree() {
+    fn configured_tool_launch_admits_a_projected_mountpoint_as_the_root() {
         let launch = LaunchSpec {
             argv: vec!["trusted-tool".into()],
-            cwd: Some("/workspace/sibling".into()),
+            cwd: Some("/mnt/thegn-projection/project".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+        let at_root = LaunchSpec {
+            cwd: None,
+            ..launch.clone()
+        };
+
+        let projected = admit_tool_launch("/remote/project", &launch, Source::Mcp)
+            .expect("an sshfs/sync mountpoint cwd is the launch's workspace root");
+        let root = admit_tool_launch("/remote/project", &at_root, Source::Mcp)
+            .expect("no cwd is the workspace root");
+        assert_eq!(projected.key, root.key);
+    }
+
+    #[test]
+    fn configured_tool_launch_refuses_a_relative_cwd() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("sibling".into()),
             env: Vec::new(),
             backend: "host".into(),
             warnings: Vec::new(),

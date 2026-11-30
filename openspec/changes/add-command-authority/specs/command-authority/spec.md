@@ -15,14 +15,15 @@ receive the same receipt key, lifetime and route decision. A shell program MUST 
 ### Requirement: Configured MCP tool launches pass command admission
 
 An MCP `tools.run` launch SHALL pass the resolved configured argv and a worktree-relative cwd through
-`admit_command` before opening a session. A cwd outside the selected worktree, including parent traversal,
-MUST be refused before any process is launched. The MCP request MUST NOT override the configured command,
-environment or cwd.
+`admit_command` before opening a session. A cwd carrying parent traversal, or a relative cwd, MUST be
+refused before any process is launched. The local mountpoint of a projected (`sshfs`/`sync`) tree is the
+launch's workspace root and SHALL be admitted as such. The MCP request MUST NOT override the configured
+command, environment or cwd.
 
-#### Scenario: Configured tool cwd escapes its worktree
+#### Scenario: Projected tree mountpoint
 
-- **WHEN** the resolved configured tool launch has a cwd outside its selected worktree
-- **THEN** command admission refuses and the daemon opens no session
+- **WHEN** the resolved configured tool launch has a clean absolute cwd at a projected tree's mountpoint
+- **THEN** command admission admits it as the workspace root, with the same receipt key as no cwd
 
 #### Scenario: Configured tool cwd uses parent traversal
 

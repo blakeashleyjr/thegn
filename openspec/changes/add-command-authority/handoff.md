@@ -3,7 +3,8 @@
 Base checked: `eb18fa18d7d31975e278dbc96c32920a8f428893` (`tg/b310-polish`), equal to the
 starting `tg/b334-the-2336b` HEAD. The pure command authority from `be0e6c3c27` was present, but had
 no production callers. This slice routes the existing configured MCP `tools.run` launch through
-that authority and refuses cwd values outside its selected worktree.
+that authority and refuses relative or `..`-carrying cwd values. A projected (`sshfs`/`sync`)
+mountpoint cwd is admitted as the workspace root (review fix: refusing it broke those data modes).
 
 ## Decision
 
@@ -31,8 +32,8 @@ launch resolver. `Source::Automation` distinguishes automations that share this 
   unrun because the bridge could not ship the worktree. No local Cargo build was run.
 - Local Cargo builds were not run.
 
-This slice adds focused tests for an admitted in-worktree command, refusal of an external or
-parent-traversing cwd, and MCP argument refusal when callers supply command/environment/cwd
+This slice adds focused tests for an admitted in-worktree command, refusal of a relative or
+parent-traversing cwd, admission of a projected mountpoint as the root, and MCP argument refusal when callers supply command/environment/cwd
 overrides.
 
 - The required bridge attempts for core/host `cargo check`, both crates' `cargo clippy --all-targets
