@@ -34,7 +34,7 @@
   `cargo clippy -p thegn-core --all-targets -- -D warnings`, and the targeted
   `cargo nextest` filter were attempted. All three failed before shipping the
   worktree because SSH reported `Bad owner or permissions on
-/home/blake/.ssh/config` and could not read the repository. No local cargo,
+~/.ssh/config` and could not read the repository. No local cargo,
   just or nix build was run.
 - AgentMemory was unavailable (`agentmemory status`: no response at
   `http://localhost:3111`), so no memory entry was written.

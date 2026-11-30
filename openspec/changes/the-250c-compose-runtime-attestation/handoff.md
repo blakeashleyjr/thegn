@@ -52,6 +52,6 @@ Source: `crates/thegn-core/src/sandbox.rs` and
 `rustfmt --edition 2024 --check` and `git diff --check` passed. Mac bridge
 `cargo check -p thegn-core`, clippy, and the targeted nextest were each attempted.
 All three failed before shipping the worktree: the default SSH run rejected
-`/home/blake/.ssh/config` permissions; a protected temporary config retry then
+`~/.ssh/config` permissions; a protected temporary config retry then
 failed because the sandbox could not connect its control socket or resolve
-`ws-mac-1`. No local build was run. Compile, clippy, and test gates remain open.
+the Mac build host. No local build was run. Compile, clippy, and test gates remain open.
