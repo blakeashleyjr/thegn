@@ -29,8 +29,9 @@ from-scratch native compositor.)
 
 Worktree panes run **sandboxed by default** with the `standard` profile. It is
 an accident guard: it hides well-known credential files and sibling
-repositories, makes files outside the worktree read-only, and leaves the rest
-of `$HOME` readable with network access available. The opt-in `sealed` profile
+repositories, blocks accidental writes outside the worktree except for
+approved state paths, and leaves the rest of `$HOME` readable with network
+access available. The opt-in `sealed` profile
 hides `$HOME`, denies network access and drops capabilities. On macOS, use
 podman or docker for `sealed`; Apple's `container` backend cannot enforce its
 offline requirement. What is protected, what is not, and which launches still
@@ -118,8 +119,9 @@ More: press `F1`, or see [getting started](docs/help/getting-started.md).
 
 > **Sandbox and credentials.** Worktree panes use `standard` by default. It is
 > an accident guard that hides well-known credential files and sibling
-> repositories, while the rest of `$HOME` stays readable and network access
-> remains available. The opt-in `sealed` profile hides `$HOME`, denies network
+> repositories and blocks accidental writes outside the worktree except for
+> approved state paths, while the rest of `$HOME` stays readable and network
+> access remains available. The opt-in `sealed` profile hides `$HOME`, denies network
 > access and drops capabilities. On macOS, `sealed` requires podman or docker;
 > Apple's `container` backend cannot enforce offline networking. Headless agents
 > and other automation still have separate
