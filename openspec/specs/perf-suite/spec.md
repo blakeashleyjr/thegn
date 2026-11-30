@@ -90,6 +90,20 @@ when fewer than 100 samples were collected.
 - **AND** it writes raw JSON and a paste-ready Markdown summary
 - **AND** it does not claim histogram lower bucket edges are exact timings
 
+#### Scenario: Flood commands start in a large worktree fixture
+
+- **WHEN** the flood harness launches each flood command
+- **THEN** it waits for that pane's command acknowledgment before navigating away
+- **AND** it waits for the quiet pane's shell acknowledgment before sending markers
+- **AND** it does not report a low-throughput run when a flood command never started
+
+#### Scenario: Flood correctness fails during a claim run
+
+- **WHEN** the bounded flood stage exits nonzero after writing its measurements
+- **THEN** the claim run preserves the flood exit status and measurement output
+- **AND** it continues to write the manifest and summary with the gate failure
+- **AND** it stops the daemon in its isolated state directory on exit
+
 #### Scenario: A claim stage fails
 
 - **WHEN** a preflight or bounded measurement stage exits nonzero
@@ -100,7 +114,9 @@ when fewer than 100 samples were collected.
 
 The flood harness SHALL wait for each quiet-pane marker's exact file append
 before sending the next marker, while retaining the byte-exact history and
-rendered-stream correctness gates.
+rendered-stream correctness gates. A failed marker gate SHALL identify the
+target pane and first missing or corrupted marker, and include expected and
+observed marker history.
 
 #### Scenario: Quiet-pane shell handles commands slowly
 
