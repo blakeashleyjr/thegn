@@ -129,10 +129,12 @@ missing or unavailable; presence checks do not cache that result as absent.
   the cast a pipeline names. Each entry carries its `command`, and optionally
   its `harness`, `model`, `env` overlay and headless `permissions` — see
   **Agents, models and accounts** below.
+- `[pipeline].exec_env` — the default named `[env.<name>]` for pipeline lane
+  worktrees; a stage can override it with `[[pipeline.stages]].exec_env`.
 - `[[pipeline.stages]]` — the org chart a `/pipeline` Lead reads (stage,
-  agent, prompt, concurrency, `next`), with per-stage `model` / `env` /
-  `permissions` overrides. Structure only: thegn validates and displays it,
-  the Lead executes it. See [[system-monitor]] for the board.
+  agent, prompt, concurrency, execution environment, `next`), with per-stage
+  `model` / `env` / `permissions` overrides. Structure only: thegn validates
+  and displays it, the Lead executes it. See [[system-monitor]] for the board.
 - `[skills]` — embedded and user-authored prose recipes seeded into each
   configured harness's native project directory. See [[skills]].
 - `[hooks]` — host-side commands at worktree and session boundaries. Entries

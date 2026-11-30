@@ -1818,6 +1818,9 @@ command = "git diff"
 #   agent        the [[agents]]/[[tools]] entry that runs the stage (a bare
 #                harness id — "claude", "codex", "aider" — also resolves). NOT a
 #                shell command: a stage worker is launched by name.
+#   exec_env     named [env.<name>] placement for this stage's lane worktree;
+#                overrides [pipeline].exec_env. The name must survive the
+#                running channel's environment clamp.
 #   prompt       configurable task text the Lead renders for this stage's worker;
 #                thegn appends its generated completion/report contract at runtime.
 #                Variables:
@@ -1851,6 +1854,10 @@ command = "git diff"
 #                therefore means source-reviewed, never built. Only
 #                [pipeline.supervisor] acts on this. Empty = this stage's output
 #                is not machine-checkable (right for a stage producing prose).
+#   [pipeline].exec_env (optional) is the default [env.<name>] for new pipeline
+#   lane worktrees. A stage's exec_env overrides it. Remote workers should not
+#   rely on host-only paths such as $THEGN_BIN or CODEX_HOME; see the pipeline
+#   board help page for the report handoff.
 #   requires     what must already be a RECORDED FACT before the supervisor may
 #                dispatch INTO this stage — the review gate, as data. Closed
 #                vocabulary, checked by `config validate`:
@@ -1872,6 +1879,9 @@ command = "git diff"
 # source of truth) — the roster only stores a pointer to it, conventionally
 # `.thegn/pipeline/<stage>/<row-id>.md`. The architect writes one chunk file
 # per coder; each coder's row carries that file as its {parent_artifact}.
+#
+# [pipeline]
+# exec_env = "sprites"           # default named [env.<name>] for new pipeline lanes
 #
 # There is deliberately no "merger" stage below: landing is the existing merge
 # queue. The Lead finishes the chart by enqueuing the branch and running

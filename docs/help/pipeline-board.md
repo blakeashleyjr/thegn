@@ -136,6 +136,14 @@ existing `worktrees.create` control operation. Those doors use the shared
 `post_destroy` hooks apply when the worktree is later removed. There is no
 pipeline-specific hook configuration.
 
+For `pipeline.start` launches, `[pipeline].exec_env` chooses the named
+`[env.<name>]` for a newly created lane worktree. A stage's `exec_env` overrides
+that default. The selected environment must exist and remain available on the
+running channel; stable-channel configurations that drop a dev-only env are
+refused by config validation or launch. `pipeline.start` reuses an issue-linked
+worktree when one is already registered, and pins that worktree to the selected
+environment before opening the stage.
+
 `thegn wt folder <worktree> <name>` assigns a repo-local sidebar folder;
 `thegn wt folder <worktree> --clear` unfiles it without deleting the folder.
 Control clients use the Git-scoped `folders.assign` capability: pass exactly one
@@ -172,6 +180,15 @@ A report is stored only for the run it was verified against. If the row is
 republished while the report is being filed, the report is refused with "was
 republished while its report was being filed" and the old run's report is never
 attached to the new run; re-file it for the current run.
+
+Remote stage workers should treat the worktree and committed artifact as their
+handoff. They can report the commit, summary, validation status and any
+unverified checks in the stage artifact. The host-side Lead then reads that
+artifact and records the roster report with `thegn dispatch report <row>
+--text 'verdict: ...\ngate: ...'`. A provider shell must not assume host paths
+such as `$THEGN_BIN` or the host's `CODEX_HOME` are mounted there; use the
+daemon-backed report route when the worker environment provides it, otherwise
+have the Lead submit the report from the host.
 
 Before `thegn dispatch set-status <row> done` on a stage row with a worktree,
 the Lead runs

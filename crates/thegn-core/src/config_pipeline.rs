@@ -90,6 +90,9 @@ pub struct PipelineStage {
     /// Per-stage environment overlay, layered key-by-key over the agent
     /// entry's `env` (same `env:`/`file:` secret expansion).
     pub env: BTreeMap<String, String>,
+    /// Named `[env.<name>]` execution environment for the lane worktree used
+    /// by this stage. Overrides `[pipeline].exec_env` when set.
+    pub exec_env: Option<String>,
     /// Per-stage headless tool allow-list; replaces the agent entry's
     /// `permissions` when non-empty. The effective list rides the launch
     /// command through the harness's command-scoped grant (claude:
@@ -206,6 +209,7 @@ impl Default for PipelineStage {
             harness: None,
             model: None,
             env: BTreeMap::new(),
+            exec_env: None,
             permissions: Vec::new(),
             validate: Vec::new(),
             requires: Vec::new(),
@@ -264,6 +268,9 @@ const fn default_timeout_secs() -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Pipeline {
+    /// Default named `[env.<name>]` execution environment for pipeline lane
+    /// worktrees. A stage's `exec_env` overrides this value.
+    pub exec_env: Option<String>,
     /// The stages, in declaration order. The **first** entry is the entry point
     /// (the stage a new issue starts at); order is otherwise only a display
     /// convention — the edges are `next`.
@@ -551,9 +558,21 @@ fn index_of(stages: &[PipelineStage], name: &str) -> Option<usize> {
 pub fn validate_pipeline(cfg: &Config) -> Vec<String> {
     let stages = &cfg.pipeline.stages;
     let mut out = Vec::new();
+    validate_exec_env(
+        "pipeline.exec_env",
+        cfg.pipeline.exec_env.as_deref(),
+        cfg,
+        &mut out,
+    );
     let mut seen: Vec<&str> = Vec::new();
     for (i, s) in stages.iter().enumerate() {
         let label = label(i, s);
+        validate_exec_env(
+            &format!("{label}.exec_env"),
+            s.exec_env.as_deref(),
+            cfg,
+            &mut out,
+        );
         match s.stage_name() {
             None => out.push(format!(
                 "pipeline.stages[{i}].name: required (a stage is referenced by name — \
@@ -628,6 +647,19 @@ pub fn validate_pipeline(cfg: &Config) -> Vec<String> {
     out.extend(validate_transport_retry(&cfg.pipeline.transport_retry));
     out.extend(validate_supervisor(cfg));
     out
+}
+
+fn validate_exec_env(label: &str, exec_env: Option<&str>, cfg: &Config, out: &mut Vec<String>) {
+    let Some(name) = exec_env else {
+        return;
+    };
+    if name.trim().is_empty() {
+        out.push(format!("{label}: must name a configured [env.<name>]"));
+    } else if !cfg.env.contains_key(name) {
+        out.push(format!(
+            "{label}: [env.{name}] is not configured or is unavailable on this channel"
+        ));
+    }
 }
 
 /// Longest accepted stage name, in bytes (ASCII only, so also characters).
@@ -1003,6 +1035,52 @@ mod tests {
         assert_eq!(s.stage_name(), None);
         assert!(Pipeline::default().stages.is_empty());
         assert!(Pipeline::default().entry().is_none());
+        assert_eq!(Pipeline::default().exec_env, None);
+        assert_eq!(s.exec_env, None);
+    }
+
+    #[test]
+    fn exec_env_names_must_exist_for_pipeline_and_stage() {
+        let mut stage = stage("code", None);
+        stage.exec_env = Some("missing-stage-env".into());
+        let mut cfg = cfg_with(vec![stage]);
+        cfg.pipeline.exec_env = Some("missing-default-env".into());
+        let errors = validate_pipeline(&cfg);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("pipeline.exec_env") && e.contains("missing-default-env"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("pipeline.stages[0] (\"code\").exec_env")
+                    && e.contains("missing-stage-env"))
+        );
+
+        cfg.env.insert("remote".into(), Default::default());
+        cfg.pipeline.exec_env = Some("remote".into());
+        cfg.pipeline.stages[0].exec_env = Some("remote".into());
+        assert!(validate_pipeline(&cfg).is_empty());
+    }
+
+    #[test]
+    fn exec_env_fields_deserialize_from_pipeline_and_stage_tables() {
+        let cfg: Config = toml::from_str(
+            r#"
+[pipeline]
+exec_env = "sprites"
+
+[[pipeline.stages]]
+name = "code"
+agent = "codex"
+prompt = "Work on {issue_title}"
+exec_env = "vercel"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.pipeline.exec_env.as_deref(), Some("sprites"));
+        assert_eq!(cfg.pipeline.stages[0].exec_env.as_deref(), Some("vercel"));
     }
 
     #[test]
