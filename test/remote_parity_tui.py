@@ -492,14 +492,12 @@ def run_probe(
                 "(first-run screen or focus elsewhere)",
             )
         probe.write(READY_COMMAND)
-        while not probe.wait_for(READY, min(readiness_deadline, time.monotonic() + 5.0)):
-            if time.monotonic() >= readiness_deadline:
-                return result(
-                    "SKIP",
-                    "the pane showed a shell prompt but no shell ran the ready "
-                    f"command within {seconds_text(timeout)}s",
-                )
-            probe.write(READY_COMMAND)
+        if not probe.wait_for(READY, readiness_deadline):
+            return result(
+                "SKIP",
+                "the pane showed a shell prompt but no shell ran the ready "
+                f"command within {seconds_text(timeout)}s",
+            )
 
         if env_name and not self_test:
             offset, _ = probe.write(HOST_COMMAND)

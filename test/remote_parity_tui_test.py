@@ -197,6 +197,50 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertIn("not typed", payload["note"])
             self.assertEqual(dump.read_text(encoding="utf-8"), "")
 
+    def test_the_probe_does_not_retry_readiness_keystrokes_blindly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "prompt-without-shell"
+            dump = root / "stdin.txt"
+            fixture.write_text(
+                "#!/bin/sh\nprintf 'RPPROBE$ '\n"
+                'IFS= read -r line\n'
+                'printf "%s\\n" "$line" >"$RP_TUI_TEST_STDIN_DUMP"\n'
+                "sleep 10\n",
+                encoding="utf-8",
+            )
+            fixture.chmod(0o755)
+            environment = os.environ.copy()
+            environment["RP_TUI_TEST_STDIN_DUMP"] = str(dump)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--bin",
+                    str(fixture),
+                    "--repo",
+                    str(SCRIPT.parent.parent),
+                    "--samples",
+                    "1",
+                    "--timeout",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+                env=environment,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(completed.stdout)
+            self.assertEqual(payload["status"], "SKIP")
+            self.assertIn("no shell ran the ready command", payload["note"])
+            self.assertEqual(
+                dump.read_text(encoding="utf-8"),
+                load_probe().READY_COMMAND.decode().removesuffix("\r") + "\n",
+            )
+
     def test_the_isolation_guard_resolves_and_refuses_the_owner_config(self) -> None:
         probe = load_probe()
         with tempfile.TemporaryDirectory() as directory:
