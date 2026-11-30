@@ -72,12 +72,13 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
     let Some(root) = repo_root.to_str() else {
         return Err(format!("{NEEDS_SEALED} (repo path is not UTF-8)"));
     };
-    let gate = crate::agent_run::agent_floor_gate(
+    let gate = crate::agent_run::agent_floor_gate_with_profile(
         full,
         root,
         true,
         thegn_core::config::IsolationFloor::SharedKernel,
         thegn_core::config::OnFloorMiss::Fail,
+        Some(thegn_core::config::SandboxProfile::Sealed),
     );
     match gate {
         AgentDispatch::Run(Some(spec)) if host_validation_isolated(&spec) => {

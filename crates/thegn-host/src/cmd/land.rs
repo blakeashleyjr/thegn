@@ -715,6 +715,7 @@ fn persist_landed_row(
         result_oid: Some(result_oid),
         conflict_paths: None,
         error_detail: None,
+        isolated: false,
         // A raw land has no gated plan.
         provenance: None,
     };
