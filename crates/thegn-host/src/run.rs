@@ -17778,20 +17778,9 @@ async fn event_loop<T: Terminal>(
             };
             // An input field's claim wins; otherwise the pane keeps its caret
             // unless something painted over the cell it would land on.
-            match crate::caret::resolve_frame(pane_caret) {
-                Some((x, y)) => {
-                    pending.push(Change::CursorPosition {
-                        x: Position::Absolute(x),
-                        y: Position::Absolute(y),
-                    });
-                    pending.push(Change::CursorVisibility(
-                        termwiz::surface::CursorVisibility::Visible,
-                    ));
-                }
-                None => pending.push(Change::CursorVisibility(
-                    termwiz::surface::CursorVisibility::Hidden,
-                )),
-            }
+            pending.extend(crate::wire::cursor_changes(crate::caret::resolve_frame(
+                pane_caret,
+            )));
             // Keep `front` exactly in sync with what goes on the wire, and
             // trim both change logs (Surface retains them indefinitely).
             let seq = front.add_changes(pending.clone());

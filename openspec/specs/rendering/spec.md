@@ -1,5 +1,25 @@
 # Rendering
 
+### Requirement: The host cursor follows the focused pane at frame end
+
+The host SHALL hide its hardware cursor while writing a frame, then position
+and show it at the focused pane's snapshot cursor when that pane reports the
+cursor visible. It SHALL leave the cursor hidden when the pane hides it or no
+pane owns focus. The final visibility and position controls SHALL be serialized
+after cell and chrome changes so incremental and overlay rendering cannot leave
+the cursor hidden or expose an intermediate pane cursor position.
+
+#### Scenario: A focused pane shows its cursor
+
+- **WHEN** the focused pane's cursor is visible in the frame snapshot
+- **THEN** the frame bytes end with the pane cursor position followed by cursor
+  show
+
+#### Scenario: The pane hides its cursor or no pane is focused
+
+- **WHEN** the pane reports its cursor hidden, or no pane owns focus
+- **THEN** the frame ends with cursor hide and contains no cursor show
+
 ## Purpose
 
 thegn composites its entire UI (PTY panes plus in-process chrome) to the

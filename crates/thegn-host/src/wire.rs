@@ -78,6 +78,22 @@ pub(crate) fn hide_cursor_during_frame(frame: Vec<u8>) -> Vec<u8> {
     guarded
 }
 
+/// Add the resolved host caret to a frame after all cell changes. A missing
+/// position means a pane hid its cursor, no pane is focused, or chrome owns
+/// the caret for this frame.
+pub(crate) fn cursor_changes(cursor: Option<(usize, usize)>) -> Vec<Change> {
+    match cursor {
+        Some((x, y)) => vec![
+            Change::CursorPosition {
+                x: Position::Absolute(x),
+                y: Position::Absolute(y),
+            },
+            Change::CursorVisibility(CursorVisibility::Visible),
+        ],
+        None => vec![Change::CursorVisibility(CursorVisibility::Hidden)],
+    }
+}
+
 impl Default for WireRenderer {
     fn default() -> Self {
         WireRenderer {
@@ -480,6 +496,60 @@ mod tests {
             1,
             "intermediate positions stay hidden"
         );
+    }
+
+    fn rendered_cursor_frame(cursor: Option<(usize, usize)>) -> Vec<u8> {
+        let mut renderer = WireRenderer::new();
+        let mut changes = vec![Change::Text("frame".into())];
+        changes.extend(cursor_changes(cursor));
+        let mut raw = String::new();
+        renderer.render(&changes, &mut raw);
+        hide_cursor_during_frame(raw.into_bytes())
+    }
+
+    #[test]
+    fn rendered_frame_shows_resolved_pane_caret_at_its_position() {
+        let frame = rendered_cursor_frame(Some((7, 4)));
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25h"), "{frame:?}");
+        let position = frame.rfind("\x1b[5;8H").expect("pane cursor position");
+        let show = frame.rfind("\x1b[?25h").expect("final cursor show");
+        assert!(
+            position < show,
+            "cursor is positioned before it is shown: {frame:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_frame_hides_cursor_when_pane_hid_it() {
+        let mut hidden_pane = crate::emulator::AlacrittyEmulator::new(8, 12, 0);
+        hidden_pane.advance(b"\x1b[?25l");
+        assert!(hidden_pane.grid_snapshot().is_some(), "pane grid snapshot");
+        assert!(
+            !hidden_pane.snapshot_cursor_visible(),
+            "pane hid its cursor"
+        );
+        let hidden_pane_cursor = hidden_pane
+            .snapshot_cursor_visible()
+            .then_some(hidden_pane.snapshot_cursor());
+        let frame = rendered_cursor_frame(hidden_pane_cursor);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[?25h"), "{frame:?}");
+    }
+
+    #[test]
+    fn rendered_frame_hides_cursor_when_no_pane_is_focused() {
+        let frame = rendered_cursor_frame(None);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[?25h"), "{frame:?}");
     }
 
     #[test]

@@ -48,3 +48,25 @@ frame_keeps_host_cursor_hidden_until_final_cursor_position` began rebuilding
   outside the reviewed active inventory.
 - AgentMemory is not exposed in this session, so no memory entry or commit
   citation could be recorded yet.
+
+## THE-2780 follow-up (alpha.150 base)
+
+`origin/main` is at alpha.150 (`b88bde2bb8`). The alpha.141 to alpha.143
+diff contains no changes to `crates/thegn-host/src/run.rs`, `wire.rs`, or
+`emulator.rs`; the later cursor restoration is in `f3dc9b499e` (THE-2787),
+which snapshots pane DECTCEM visibility and emits the host hide before each
+frame. The host already positions the cursor from the same snapshot used for
+the pane cells, then emits the final visibility after the content.
+
+This follow-up factors the final host cursor changes into
+`crates/thegn-host/src/wire.rs::cursor_changes` and adds rendered-byte tests
+for a visible pane cursor, a DECTCEM-hidden pane cursor, and no focused pane.
+The rendering OpenSpec now records the final frame ordering and visibility
+rule. DECSCUSR shape/blink is still not copied from the pane into the host
+cursor; it remains open.
+
+Verification: `rustfmt --edition 2024` and `git diff --check` pass. Mac bridge
+check, clippy, and nextest attempts all stop before shipping because SSH rejects
+`/home/blake/.ssh/config` permissions. The Linear daemon is unavailable, and
+AgentMemory is not exposed in this session, so the tracker handoff and memory
+entry could not be updated.
