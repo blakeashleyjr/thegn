@@ -4897,6 +4897,12 @@ fn path_setting_warnings(cfg: &Config) -> Vec<String> {
     warnings
 }
 
+/// Keep configured path values on one terminal line while preserving ordinary
+/// path characters verbatim.
+fn escape_path_display(value: &str) -> String {
+    value.chars().flat_map(char::escape_debug).collect()
+}
+
 fn path_setting_warnings_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Array(
         path_setting_warnings(cfg)
@@ -5147,7 +5153,12 @@ fn paths_report(cfg: &Config) {
     outln!("Paths");
     let mark = |p: &std::path::Path| if p.exists() { "" } else { "  (MISSING)" };
     let home = thegn_core::util::home();
-    outln!("  {:<15} {}{}", "$HOME", home.display(), mark(&home));
+    outln!(
+        "  {:<15} {}{}",
+        "$HOME",
+        escape_path_display(&home.display().to_string()),
+        mark(&home)
+    );
     for (label, var) in [
         ("XDG_STATE_HOME", "XDG_STATE_HOME"),
         ("XDG_CONFIG_HOME", "XDG_CONFIG_HOME"),
@@ -5158,7 +5169,7 @@ fn paths_report(cfg: &Config) {
         if let Ok(v) = std::env::var(var)
             && !v.is_empty()
         {
-            outln!("  ${label:<14} {v}");
+            outln!("  ${label:<14} {}", escape_path_display(&v));
         }
     }
     for (label, path) in [
@@ -5172,7 +5183,11 @@ fn paths_report(cfg: &Config) {
         ("worktrees", std::path::PathBuf::from(&cfg.worktrees_dir)),
         ("workspaces", std::path::PathBuf::from(&cfg.workspaces_dir)),
     ] {
-        outln!("  {label:<15} {}{}", path.display(), mark(&path));
+        outln!(
+            "  {label:<15} {}{}",
+            escape_path_display(&path.display().to_string()),
+            mark(&path)
+        );
     }
     if cfg.repo_roots.is_empty() {
         outln!("  {:<15} (none configured)", "repo_roots");
@@ -5180,7 +5195,11 @@ fn paths_report(cfg: &Config) {
     for (i, r) in cfg.repo_roots.iter().enumerate() {
         let p = std::path::PathBuf::from(r);
         let label = if i == 0 { "repo_roots" } else { "" };
-        outln!("  {label:<15} {}{}", p.display(), mark(&p));
+        outln!(
+            "  {label:<15} {}{}",
+            escape_path_display(&p.display().to_string()),
+            mark(&p)
+        );
     }
 }
 
@@ -9929,11 +9948,18 @@ args = ["--verbose"]
         assert_eq!(warnings.len(), 4);
         assert!(warnings[0].contains("worktrees_dir"));
         assert!(warnings[0].contains("\\n"));
+        assert!(warnings[0].contains("$(touch marker)"));
         assert!(warnings[0].contains("remove them from the path"));
         assert!(warnings[1].contains("projects_dir"));
         assert!(warnings[2].contains("stats.disk_path"));
         assert!(warnings[3].contains("repo_roots[0]"));
-        assert!(path_setting_warnings_json(&cfg).is_array());
+        let json_warnings = path_setting_warnings_json(&cfg);
+        assert_eq!(json_warnings.as_array().unwrap().len(), 4);
+        assert!(json_warnings[0].as_str().unwrap().contains("\\n"));
+        assert_eq!(
+            escape_path_display("/tmp/path\nwith\tcontrols"),
+            "/tmp/path\\nwith\\tcontrols"
+        );
 
         let clean = path_setting_warnings(&Config::default());
         assert!(clean.is_empty());
