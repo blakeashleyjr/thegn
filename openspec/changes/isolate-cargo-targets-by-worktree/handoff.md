@@ -33,7 +33,7 @@ exposes the probe; it must run through the Mac bridge.
 - `git diff --check`: passed.
 - Python AST parse for `test/cargo_worktree_provenance.py`: passed.
 - The Mac bridge did not reach the build host. Its first attempt stopped because
-  OpenSSH rejected `/home/blake/.ssh/config` mode `777`. A private mode-`600`
+  OpenSSH rejected `~/.ssh/config` mode `777`. A private mode-`600`
   copy fixed that check, but the sandbox then denied the configured control
   socket and host resolution. No Cargo command started and no target/fingerprint
   files were changed.
@@ -52,7 +52,7 @@ exposes the probe; it must run through the Mac bridge.
 Next required commands from this worktree, through the Mac build bridge:
 
 ```sh
-bash /home/blake/.local/share/thegn-devbox/lanes/macrun.sh -- python3 -B test/cargo_worktree_provenance.py
-bash /home/blake/.local/share/thegn-devbox/lanes/macrun.sh -- cargo nextest run -p thegn-host shared_target_isolated_between_worktrees_but_shared_for_same_checkout
-bash /home/blake/.local/share/thegn-devbox/lanes/macrun.sh -- cargo clippy -p thegn-host --all-targets -- -D warnings
+<mac-runner> -- python3 -B test/cargo_worktree_provenance.py
+<mac-runner> -- cargo nextest run -p thegn-host shared_target_isolated_between_worktrees_but_shared_for_same_checkout
+<mac-runner> -- cargo clippy -p thegn-host --all-targets -- -D warnings
 ```

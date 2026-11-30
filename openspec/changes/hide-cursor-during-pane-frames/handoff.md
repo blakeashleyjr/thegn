@@ -76,7 +76,7 @@ and shape behavior.
 - Workspace `just openspec-validate` — 218 passed, 19 unrelated existing
   failures.
 - Mac bridge `cargo check`, clippy, and targeted nextest — blocked before
-  shipping the worktree: SSH rejects `/home/blake/.ssh/config` permissions.
+  shipping the worktree: SSH rejects `~/.ssh/config` permissions.
   None of these commands reached the Mac build host.
 - The requested review commit could not be created because the shared Git
   metadata is read-only (`fatal: Unable to create .../.git/worktrees/b334-the-2780/index.lock`).

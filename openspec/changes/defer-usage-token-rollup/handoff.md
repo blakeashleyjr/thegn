@@ -29,7 +29,7 @@ that behavior, and skip unchanged files using path, mtime, and size metadata.
 - `shellcheck test/perf/lib/env.sh test/perf/lib/test_env.sh`: passed.
 - `git diff --check`: passed.
 - The Mac bridge could not ship this worktree: OpenSSH rejected the permissive
-  `/home/blake/.ssh/config`; a private temporary config retry then failed to
+  `~/.ssh/config`; a private temporary config retry then failed to
   connect to the Mac host because the sandbox could not resolve its hostname.
   Targeted Rust tests and `thegn-host` clippy therefore remain unverified. No
   local cargo command was run.
