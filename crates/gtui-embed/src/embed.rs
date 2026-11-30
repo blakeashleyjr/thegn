@@ -258,7 +258,8 @@ impl AppTile for ObserveTile {
             .map(|panel| format!(" · panel {}", panel.title))
             .unwrap_or_default();
         Some(format!(
-            "observe · window {}{focus} · [tab/arrows] panel  [r] refresh  [ [ / ] ] window  [esc] back",
+            "observe · [tab/shift-tab/arrows/hjkl] panel · [home/end] ends · [r] refresh · \
+             [[/]] window · [esc] back · window {}{focus}",
             fmt_dur(secs)
         ))
     }
@@ -1513,12 +1514,10 @@ mod tests {
                 HostSourceInit::Fed(HostFeed::new()),
             )
             .unwrap();
-            assert!(
-                tile.status_line()
-                    .as_deref()
-                    .unwrap()
-                    .contains("panel CPU %")
-            );
+            let status = tile.status_line().unwrap();
+            assert!(status.contains("[tab/shift-tab/arrows/hjkl] panel"));
+            assert!(status.contains("[home/end] ends"));
+            assert!(status.contains("[r] refresh"));
             assert_eq!(
                 tile.handle_input(InputEvent::key(Key::Tab)),
                 InputResult::Consumed
@@ -1583,6 +1582,22 @@ mod tests {
                 InputResult::Consumed
             );
             assert_eq!(tile.app.selected_panel, 2);
+
+            for (key, expected) in [
+                (Key::Right, 3),
+                (Key::Down, 0),
+                (Key::Char('j'), 1),
+                (Key::Char('l'), 2),
+                (Key::Left, 1),
+                (Key::Char('k'), 0),
+                (Key::Char('h'), 3),
+            ] {
+                assert_eq!(
+                    tile.handle_input(InputEvent::key(key)),
+                    InputResult::Consumed
+                );
+                assert_eq!(tile.app.selected_panel, expected);
+            }
         });
     }
 
