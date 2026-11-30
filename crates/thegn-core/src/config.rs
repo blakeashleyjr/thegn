@@ -2368,10 +2368,10 @@ pub struct GitConfig {
     /// the canonical worktree's filesystem view can be incoherent and silently
     /// corrupt the merge. On by default; points at `thegn integrate` (an
     /// object-DB fold with no checkout). The hook is only installed after the
-    /// owner answers yes to a once-per-repo prompt (remembered in the git dir's
-    /// `thegn-merge-guard`); a non-interactive start never installs it. No-op
-    /// outside a sandbox, in linked worktrees, and when a foreign hook is already present. Per-merge escape
-    /// hatch: `THEGN_MERGE_GUARD_OFF=1`.
+    /// owner records `yes` in the git dir's `thegn-merge-guard`; startup never
+    /// prompts on the raw terminal, and an unanswered repo is left untouched.
+    /// No-op outside a sandbox, in linked worktrees, and when a foreign hook is
+    /// already present. Per-merge escape hatch: `THEGN_MERGE_GUARD_OFF=1`.
     pub merge_guard: bool,
     /// Poll the remote in the background (`git fetch --prune`, never a merge) so
     /// the sidebar's `↓N` badge and the panel header's `⇣N` reflect the remote

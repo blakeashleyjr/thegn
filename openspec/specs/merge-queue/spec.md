@@ -932,15 +932,17 @@ location metadata without probing remote paths on the local host.
 ### Requirement: Merge-guard hook installs only with consent
 
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
-without an owner "yes" recorded for that repository. It MUST ask once per
-repository on an interactive start and remember the answer in the repository's
-git dir; a non-interactive start with no recorded answer MUST leave the hooks
-untouched. A guard hook of ours already installed MAY keep being refreshed.
+without an owner "yes" recorded for that repository. Startup MUST NOT ask for
+consent on the raw terminal; without recorded consent, hooks remain untouched
+until the owner explicitly records a choice in the repository's git dir. A
+non-interactive start with no recorded answer MUST leave the hooks untouched.
+A guard hook of ours already installed MAY keep being refreshed.
 
 #### Scenario: First interactive start in a repo
 
 - **WHEN** thegn starts interactively in a repo with no recorded answer
-- **THEN** it asks before installing, and records yes or no
+- **THEN** it starts the TUI without a raw-terminal consent prompt and does not
+  install or modify hooks
 
 #### Scenario: Declined or non-interactive
 
