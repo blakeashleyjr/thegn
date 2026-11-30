@@ -3612,6 +3612,23 @@ mod tests {
     }
 
     #[test]
+    fn captured_job_snapshot_never_contains_ssh_private_keys() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(root.path().join("tools")).unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join(".ssh/id_ed25519"), "private key").unwrap();
+        std::fs::write(root.path().join("tools/id_rsa"), "private key").unwrap();
+        std::fs::write(root.path().join(".ssh/id_ed25519.pub"), "public key").unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let snapshot = DirSnapshot::new(root.path()).capture().unwrap();
+        let files: Vec<_> = snapshot.files().map(|(path, _)| path).collect();
+
+        assert_eq!(files, ["src/main.rs"]);
+    }
+
+    #[test]
     fn tail_keeps_the_last_cap_bytes_and_the_total() {
         let mut tail = Tail::new(8);
         tail.push(b"12345");
