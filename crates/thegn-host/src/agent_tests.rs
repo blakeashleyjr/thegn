@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn close_projection_unmount_failure_is_logged_with_worktree_context() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        report_projection_teardown(
+            "/tmp/worktree-fixture",
+            Err(anyhow::anyhow!("fixture unmount failure")),
+        );
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("projection teardown failed"), "log: {log}");
+    assert!(log.contains("fixture unmount failure"), "log: {log}");
+    assert!(log.contains("/tmp/worktree-fixture"), "log: {log}");
+}
+
+#[test]
 fn sandbox_resolution_does_not_authorize_implicit_host_fallback() {
     use thegn_core::config::{SandboxBackend, SandboxConfig};
     use thegn_core::placement::Placement;

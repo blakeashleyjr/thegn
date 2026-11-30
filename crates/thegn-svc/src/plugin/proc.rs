@@ -986,6 +986,13 @@ pub(super) fn hand_off_unreaped_child(mut child: std::process::Child) {
     }
 }
 
+#[cfg(any(not(unix), test))]
+fn spawn_with_background_reaper(command: &mut Command) -> std::io::Result<()> {
+    let child = command.spawn()?;
+    hand_off_unreaped_child(child);
+    Ok(())
+}
+
 fn deliver_line<S: NdjsonSink>(sink: &mut S, line: &[u8], accepting: &mut bool, lines: &mut usize) {
     if !*accepting || *lines >= MAX_LINES {
         return;
@@ -1446,18 +1453,22 @@ fn kill_errno_should_warn(errno: i32) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn kill_group(pid: u32) {
     // No process groups here; `taskkill /T` walks the tree instead.
-    let _ = Command::new("taskkill") // best-effort: kill failure surfaces via the next poll of the child
+    let mut command = Command::new("taskkill");
+    command
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    if let Err(error) = spawn_with_background_reaper(&mut command) {
+        tracing::warn!(pid, %error, "failed to start plugin process-tree kill");
+    }
 }
 
 #[cfg(all(test, unix))]
 mod process_tree_deadline_tests {
     use super::{
         LIVE_PIPE_READERS, PluginError, READER_GRACE, READER_RECEIVE_MARGIN, poll_wait_ms,
-        spawn_ndjson, spawn_ndjson_cancellable, supervise_poll_interval,
+        spawn_ndjson, spawn_ndjson_cancellable, spawn_with_background_reaper,
+        supervise_poll_interval,
     };
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
@@ -1794,6 +1805,33 @@ mod process_tree_deadline_tests {
         let sleep_for = supervise_poll_interval(Duration::from_secs(1))
             .min(deadline.saturating_duration_since(Instant::now()));
         assert!(sleep_for <= Duration::from_millis(3));
+    }
+
+    #[test]
+    fn reaper_handoff_does_not_block_on_a_slow_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("helper-finished");
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "sleep 2; touch \"$1\"",
+            "sh",
+            marker.to_str().unwrap(),
+        ]);
+
+        let started = Instant::now();
+        spawn_with_background_reaper(&mut command).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reaper handoff blocked for {:?}",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "slow child did not finish");
     }
 
     #[test]

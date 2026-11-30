@@ -1181,6 +1181,14 @@
       "summary": "THE-2491 owns pipeline worktree filing; implementation landed, with coordinator Mac sidebar proof and rendered evidence still unchecked."
     },
     {
+      "change": "finish-projection-teardown-deadlines",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "THE-251B is a lane follow-up to THE-251, which is outside the checked-in active issue inventory; the tracker daemon was unavailable during review, so its project could not be verified for mapping.",
+      "summary": "Report close-time projection unmount failures and hand off subprocess kill-helper children without extending the caller deadline."
+    },
+    {
       "change": "fix-clean-remove-default",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
