@@ -1,4 +1,6 @@
 //! Versioned, renderer-independent app widgets. No terminal escape sequences.
+#![warn(missing_docs)]
+
 use crate::plugin_api::Span;
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +17,14 @@ mod validation_tests;
 /// control characters. Call `validate` before rendering a view from a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppView {
+    /// Plugin-defined namespace for state attached to this view; at most 256 bytes.
     #[serde(default)]
     pub state_scope: String,
+    /// Plugin-chosen view revision, used to identify the displayed snapshot.
     pub revision: u64,
+    /// Root of the rendered widget tree.
     pub root: Widget,
+    /// Optional status-line text displayed with the view.
     #[serde(default)]
     pub status: String,
 }
@@ -26,8 +32,11 @@ pub struct AppView {
 /// One row of a `Widget::List`. `depth` is the indentation level (0 for top level).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Item {
+    /// Stable item identity within the widget.
     pub id: String,
+    /// Text displayed for the item.
     pub label: String,
+    /// Indentation level, with zero at the top level.
     #[serde(default)]
     pub depth: u16,
 }
@@ -36,24 +45,35 @@ pub struct Item {
 /// `helper` are display text. `choices` lists the options offered to the user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Field {
+    /// Controls the input widget used to edit this field.
     #[serde(default)]
     pub kind: FieldKind,
+    /// Whether the form requires a value for this field.
     #[serde(default)]
     pub required: bool,
+    /// Whether the field's current value can be edited.
     #[serde(default)]
     pub read_only: bool,
+    /// Whether the field is currently unavailable for editing.
     #[serde(default)]
     pub disabled: bool,
+    /// Supporting text displayed with the field.
     #[serde(default)]
     pub helper: String,
+    /// Validation message displayed with the field.
     #[serde(default)]
     pub error: String,
+    /// Stable field identity used in form submissions.
     pub id: String,
+    /// User-facing field label.
     pub label: String,
+    /// Current field contents.
     #[serde(default)]
     pub value: String,
+    /// Whether a text field accepts multiple lines.
     #[serde(default)]
     pub multiline: bool,
+    /// Choices offered when `kind` is `Choice`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<ChoiceOption>,
 }
@@ -63,13 +83,18 @@ pub struct Field {
 /// explains why `disabled` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Action {
+    /// Routing target and optional precondition for the resulting event.
     #[serde(default)]
     pub binding: InteractionBinding,
+    /// Whether the action is unavailable for selection.
     #[serde(default)]
     pub disabled: bool,
+    /// Displayed explanation when the action is disabled.
     #[serde(default)]
     pub disabled_reason: String,
+    /// Stable action identity within the widget.
     pub id: String,
+    /// User-facing action label.
     pub label: String,
 }
 
@@ -81,88 +106,150 @@ pub struct Action {
 /// `child_widgets` to walk both kinds.
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Widget {
+    /// A split of child widgets without explicit per-child size constraints.
     Split {
+        /// Stable widget identity within the view.
         id: String,
+        /// Child widgets, in display order.
         children: Vec<Widget>,
+        /// Whether the children are arranged vertically rather than horizontally.
         #[serde(default)]
         vertical: bool,
     },
+    /// A list of labeled items.
     List {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional title displayed above the list.
         title: String,
+        /// List entries in display order.
         items: Vec<Item>,
     },
+    /// Read-only text content.
     Text {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional title displayed above the text.
         title: String,
+        /// Text displayed by the widget.
         text: String,
     },
+    /// A form that submits values through its configured binding.
     Form {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional identity for distinguishing repeated form instances.
         #[serde(default)]
         instance: String,
+        /// Routing target and optional precondition for form events.
         #[serde(default)]
         binding: InteractionBinding,
+        /// Form title.
         title: String,
+        /// Form inputs in display order.
         fields: Vec<Field>,
+        /// Label for the form's submit action.
         submit: String,
     },
+    /// A group of actions offered by the widget.
     Actions {
+        /// Stable widget identity within the view.
         id: String,
+        /// Available actions in display order.
         actions: Vec<Action>,
     },
+    /// A confirmation prompt that emits an activation event when accepted.
     Confirm {
+        /// Stable widget identity within the view.
         id: String,
+        /// Routing target and optional precondition for confirmation events.
         #[serde(default)]
         binding: InteractionBinding,
+        /// Confirmation message.
         message: String,
+        /// Label for the accept action.
         accept: String,
     },
+    /// A split whose children specify relative weights and minimum sizes.
     WeightedSplit {
+        /// Stable widget identity within the view.
         id: String,
+        /// Child widgets with layout constraints, in display order.
         children: Vec<SplitChild>,
+        /// Whether the children are arranged vertically rather than horizontally.
         #[serde(default)]
         vertical: bool,
     },
+    /// Tabular data with optional selection and row actions.
     Table {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional title displayed above the table.
         title: String,
+        /// Columns in the order used by each row's `cells`.
         columns: Vec<TableColumn>,
+        /// Table rows in display order.
         rows: Vec<TableRow>,
+        /// Whether the user may select multiple rows.
         #[serde(default)]
         multiple: bool,
+        /// Actions available for the table.
         #[serde(default)]
         actions: Vec<Action>,
     },
+    /// Hierarchical items with optional selection and node actions.
     Tree {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional title displayed above the tree.
         title: String,
+        /// Tree nodes; each node names its parent by identity.
         items: Vec<TreeItem>,
+        /// Whether the user may select multiple nodes.
         #[serde(default)]
         multiple: bool,
+        /// Actions available for the tree.
         #[serde(default)]
         actions: Vec<Action>,
     },
+    /// Progress information with an optional cancellation action.
     Progress {
+        /// Stable widget identity within the view.
         id: String,
+        /// Text describing the operation.
         label: String,
+        /// Completed work, if known.
         current: Option<u64>,
+        /// Total work, if known.
         total: Option<u64>,
+        /// Optional cancellation action.
         cancel: Option<Action>,
     },
+    /// A status message with a semantic state and optional actions.
     Presentation {
+        /// Stable widget identity within the view.
         id: String,
+        /// Optional title displayed above the message.
         title: String,
+        /// Message text.
         message: String,
+        /// Semantic state associated with the message.
         state: PresentationState,
+        /// Actions available with the message.
         #[serde(default)]
         actions: Vec<Action>,
     },
+    /// A fixed-size grid of positioned cells.
     Grid {
+        /// Stable widget identity within the view.
         id: String,
+        /// Grid width in cells.
         width: u16,
+        /// Grid height in cells.
         height: u16,
+        /// Cells placed in the grid.
         cells: Vec<GridCell>,
+        /// Optional cursor position as `(x, y)`.
         cursor: Option<(u16, u16)>,
     },
 }
@@ -171,19 +258,27 @@ pub enum Widget {
 /// The input type of a form `Field`. `Text` is the default.
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
+    /// Single-line text input; also the default for omitted wire values.
     #[default]
     Text,
+    /// Selection from the field's choice options.
     Choice,
+    /// Boolean toggle.
     Toggle,
+    /// Integer input.
     Integer,
+    /// Date input.
     Date,
+    /// Date and time input.
     DateTime,
 }
 
 /// One option of a choice field. `value` is the raw form value; `id` is the routing identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChoiceOption {
+    /// Stable choice identity used for routing.
     pub id: String,
+    /// User-facing choice label.
     pub label: String,
     /// Raw form value; routing identity remains separate from stored content.
     #[serde(default)]
@@ -196,16 +291,22 @@ pub struct ChoiceOption {
 /// and `min_size` its minimum size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SplitChild {
+    /// Child widget.
     pub widget: Box<Widget>,
+    /// Relative share of available space; interpretation is renderer-defined.
     pub weight: u16,
+    /// Minimum size requested for the child.
     pub min_size: u16,
 }
 
 /// A column of a `Widget::Table`. `sortable` marks whether the user may sort by it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TableColumn {
+    /// Stable column identity, used by sort events.
     pub id: String,
+    /// User-facing column label.
     pub label: String,
+    /// Optional requested column width.
     pub width: Option<u16>,
     #[serde(default)]
     pub sortable: bool,
@@ -214,10 +315,14 @@ pub struct TableColumn {
 /// A row of a `Widget::Table`. `cells` holds the cell text in column order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TableRow {
+    /// Stable row identity used in selection and interaction events.
     pub id: String,
+    /// Cell text in the same order as the table's columns.
     pub cells: Vec<String>,
+    /// Routing target and optional precondition for row activation.
     #[serde(default)]
     pub binding: InteractionBinding,
+    /// Whether the row is unavailable for selection or activation.
     #[serde(default)]
     pub disabled: bool,
 }
@@ -225,13 +330,19 @@ pub struct TableRow {
 /// A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TreeItem {
+    /// Stable node identity used in selection and interaction events.
     pub id: String,
+    /// User-facing node label.
     pub label: String,
+    /// Parent node identity, or `None` for a root node.
     pub parent: Option<String>,
+    /// Routing target and optional precondition for node activation.
     #[serde(default)]
     pub binding: InteractionBinding,
+    /// Whether the node is unavailable for selection or activation.
     #[serde(default)]
     pub disabled: bool,
+    /// Whether this node's children are initially shown.
     #[serde(default)]
     pub expanded: bool,
 }
@@ -240,19 +351,28 @@ pub struct TreeItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PresentationState {
+    /// The operation is in progress.
     Loading,
+    /// The operation completed with no content.
     Empty,
+    /// The source is unavailable.
     Offline,
+    /// The content may be out of date.
     Stale,
+    /// The operation failed.
     Error,
+    /// The content is available and current.
     Ready,
 }
 
 /// A cell of a `Widget::Grid` at position `x`, `y` with the given `span`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GridCell {
+    /// Horizontal grid coordinate.
     pub x: u16,
+    /// Vertical grid coordinate.
     pub y: u16,
+    /// Display style for this cell.
     pub span: Span,
 }
 
