@@ -1242,8 +1242,8 @@ mod tests {
         EXIT_REMOTE_LOST, ExecControl, ExecFrame, FromTty, REATTACH_BUDGET_RESET, RemoteModes,
         STREAM_ENDED, StreamEnd, StreamIo, WAKE_NOTICE_AFTER, attempts_after_stream,
         coalesce_input, encode_input, explained_lost_line, hold_ceiling, hold_task_from, lost_line,
-        pick_sprites_env, pty_size, pump, reattach_line, reconnect_delays, should_reattach,
-        stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
+        pick_sprites_env, pick_sprites_env_named, pty_size, pump, reattach_line, reconnect_delays,
+        should_reattach, stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
     };
     use std::cell::Cell;
     use std::time::Duration;
