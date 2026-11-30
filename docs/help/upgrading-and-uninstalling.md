@@ -266,8 +266,8 @@ report and remove any files you want gone yourself.
 
 ### Release archive
 
-There is no install manifest for a release archive. Delete the `thegn` binary
-you installed and any `tg` alias you created.
+There is no install manifest for a release archive. Delete the `thegn` and
+`thegn-musl` binaries you installed and any `tg` alias you created.
 
 ### Homebrew
 
