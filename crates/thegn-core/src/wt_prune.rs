@@ -17,7 +17,8 @@
 //!    cherry-aware mode is disabled.
 //! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
 //! 8. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
-//! 9. [`KeepReason::LiveSession`] — held by a live session or a queue row.
+//! 9. [`KeepReason::LiveSession`] — held by a live session, active dispatch, or
+//!    explicitly pinned lane.
 
 /// Facts about one worktree, gathered by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +115,7 @@ impl KeepReason {
             Self::NoWork => "branch tip equals the target (no work on it yet)",
             Self::Dirty => "uncommitted or untracked changes",
             Self::LiveProcess => "a process is running inside it",
-            Self::LiveSession => "held by a live session",
+            Self::LiveSession => "held by a live session or pinned dispatch",
             Self::ProviderSandbox => {
                 "bound to a provider sandbox: `thegn land --release-sandbox` or `thegn env down --worktree <wt>` first (prune never destroys a sandbox)"
             }

@@ -23,7 +23,7 @@ fn cleanup_tenancy_holds_raw_sandbox_and_worktree_associations() {
 }
 
 #[test]
-fn cleanup_dispatch_holds_unknown_nonterminal_and_pending_rows() {
+fn cleanup_dispatch_holds_unknown_active_pinned_and_pending_rows() {
     let db = Db::open_memory().unwrap();
     let store: &dyn crate::store::NotificationStore = &db;
     assert!(!store.has_cleanup_dispatch("private/wt").unwrap());
@@ -52,7 +52,14 @@ fn cleanup_dispatch_holds_unknown_nonterminal_and_pending_rows() {
             "{status}"
         );
     }
-    for status in ["done", "failed", "merged", "abandoned"] {
+    for status in [
+        "done",
+        "failed",
+        "merged",
+        "landed",
+        "superseded",
+        "abandoned",
+    ] {
         db.conn()
             .execute("UPDATE agent_dispatches SET status=?1", [status])
             .unwrap();
@@ -62,8 +69,15 @@ fn cleanup_dispatch_holds_unknown_nonterminal_and_pending_rows() {
         );
     }
     db.conn()
+        .execute("UPDATE agent_dispatches SET status='keep'", [])
+        .unwrap();
+    assert!(
+        store.has_cleanup_dispatch("private/wt").unwrap(),
+        "keep is terminal but pins its lane against cleanup"
+    );
+    db.conn()
         .execute(
-            "UPDATE agent_dispatches SET pending_worktree_path='private/next'",
+            "UPDATE agent_dispatches SET status='done', pending_worktree_path='private/next'",
             [],
         )
         .unwrap();

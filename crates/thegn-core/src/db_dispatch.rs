@@ -437,9 +437,11 @@ const SUPERSEDED_DISPATCH_NOTE: &str = "superseded by a --resume-work finisher d
 /// and `Queued` is never a target. Active states may move to
 /// `Spawning|Running|WaitingHuman|PrOpen|Abandoned|Failed`; `Done` is reachable
 /// only from `Running|Spawning|WaitingHuman|Failed`; and `Merged` only from
-/// `Done|PrOpen`. Terminal transitions also include `Done -> Abandoned`,
-/// `Failed -> Abandoned`, and `Unknown -> Failed|Abandoned`. All other
-/// transitions, including resurrection to an active state, are refused.
+/// `Done|PrOpen`. `Landed` is reachable from `Running|Done|PrOpen|Merged`; `Superseded`
+/// and `Keep` may close any recognized active or completed row. Terminal
+/// transitions also include `Done -> Abandoned`, `Failed -> Abandoned`, and
+/// `Unknown -> Failed|Abandoned`. All other transitions, including
+/// resurrection to an active state, are refused.
 pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatchStatus) -> bool {
     use AgentDispatchStatus::*;
     if to == Unknown || to == Queued {
@@ -450,6 +452,8 @@ pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatc
     }
     match to {
         Merged => matches!(from, Done | PrOpen),
+        Landed => matches!(from, Running | Done | PrOpen | Merged),
+        Superseded | Keep => from.is_active() || matches!(from, Done | Failed | Merged),
         Done => matches!(from, Running | Spawning | WaitingHuman | Failed),
         _ => {
             from.is_active()
@@ -5595,7 +5599,10 @@ mod tests {
             WaitingHuman,
             PrOpen,
             Merged,
+            Landed,
+            Superseded,
             Abandoned,
+            Keep,
             Done,
             Failed,
             Unknown,
@@ -5606,23 +5613,68 @@ mod tests {
                     (from, to),
                     (
                         Queued,
-                        Spawning | Running | WaitingHuman | PrOpen | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Spawning,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Running,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         WaitingHuman,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         PrOpen,
-                        Spawning | Running | WaitingHuman | PrOpen | Merged | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Merged
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (Merged, Merged)
+                        | (Merged, Landed | Superseded | Keep)
                         | (Abandoned, Abandoned)
-                        | (Done, Done | Merged | Abandoned)
-                        | (Failed, Failed | Done | Abandoned)
+                        | (Done, Done | Merged | Landed | Superseded | Abandoned | Keep)
+                        | (Failed, Failed | Done | Superseded | Abandoned | Keep)
+                        | (Landed, Landed)
+                        | (Superseded, Superseded)
+                        | (Keep, Keep)
                         | (Unknown, Failed | Abandoned)
                 );
                 assert_eq!(
