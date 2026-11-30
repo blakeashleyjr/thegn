@@ -28,16 +28,21 @@
 
 ## Verification
 
+- Review found that the fake-SSH test called the low-level runner directly and
+  did not cover the SSH placement/location selection in teardown. It now calls
+  the shared teardown selector used by `teardown_runtime`.
+- Review also found that a raw substring match could reap a sibling path such as
+  `feature-old` for worktree `feature`. The awk matcher now requires a path
+  boundary after the worktree path.
 - `rustfmt --edition 2024` and `git diff --check` completed locally.
 - No Cargo command was run locally, as required.
 - Mac bridge `cargo check -p thegn-host`, `cargo clippy -p thegn-host
---all-targets -- -D warnings`, and focused `cargo nextest run -p thegn-host
-reaper` were attempted. The default SSH config failed with “Bad owner or permissions
-  on /home/blake/.ssh/config”. Retrying with a temporary config reached SSH but
-  could not resolve `ws-mac-1`; no command reached Cargo on the Mac.
-- AgentMemory and Linear handoff tools are not exposed in this session. `just
-agent-context THE-2816` also reported the issue outside the reviewed active
-  inventory and instructed a Linear lookup, which could not be performed.
+  --all-targets -- -D warnings`, and focused `cargo nextest run -p thegn-host
+  reaper` were attempted. All failed before reaching Cargo because SSH rejected
+  `/home/blake/.ssh/config` with “Bad owner or permissions”.
+- `just agent-context THE-2816` reported the issue outside the reviewed active
+  inventory and instructed a Linear lookup. `thegn/issues_get` could not read
+  Linear because the local thegn daemon was unreachable.
 
 ## Open question
 

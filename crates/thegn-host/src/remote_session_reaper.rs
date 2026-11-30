@@ -9,8 +9,19 @@ fn reap_script(remote_path: &str) -> String {
     format!(
         r#"ps -ww -axo pid=,ppid=,command= 2>/dev/null | awk -v worktree={worktree} '
           {{ pid=$1; parent=$2; $1=$2=""; sub(/^  */, ""); args[pid]=$0; ppid[pid]=parent;
-             if (index($0, worktree) && $0 !~ /awk -v worktree=/ &&
+             if (worktree_command($0) && $0 !~ /awk -v worktree=/ &&
                  $0 !~ /ps -ww -axo pid=/ && $0 !~ /while read -r pid socket/) matched[pid]=1 }}
+          function worktree_command(command, position, suffix) {{
+            position=index(command, worktree)
+            while (position) {{
+              suffix=substr(command, position + length(worktree), 1)
+              if (suffix == "" || suffix == " " || suffix == "'" ||
+                  suffix == "\"" || suffix == "/" || suffix == ";") return 1
+              command=substr(command, position + length(worktree))
+              position=index(command, worktree)
+            }}
+            return 0
+          }}
           function socket_for(pid, words, count, i) {{
             socket=""
             count=split(args[pid], words, " ")

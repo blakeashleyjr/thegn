@@ -1277,17 +1277,12 @@ fn teardown_runtime(
         if let Err(error) = crate::remote_enqueue_auth::revoke_for_ssh(&target, &path) {
             failures.push(format!("SSH route credential: {error:#}"));
         }
-        if let thegn_core::remote::GitLoc::Remote {
-            ssh: remote_ssh,
-            path: remote_path,
-            ..
-        } = loc
+        if let Err((remote_path, error)) =
+            reap_ssh_sessions_for_teardown(&env.placement, loc, "ssh")
         {
-            if let Err(error) = reap_ssh_worktree_sessions(remote_ssh, remote_path) {
-                let note = format!("could not reap remote SSH sessions for {remote_path}: {error}");
-                thegn_core::msg::warn(&note);
-                guard_notes.push(note);
-            }
+            let note = format!("could not reap remote SSH sessions for {remote_path}: {error}");
+            thegn_core::msg::warn(&note);
+            guard_notes.push(note);
         }
     }
     let sync_succeeded = match crate::agent::deprovision_sync(&path) {
@@ -1347,6 +1342,26 @@ fn reap_ssh_worktree_sessions(
     reap_ssh_worktree_sessions_with_program(target, remote_path, "ssh")
 }
 
+fn reap_ssh_sessions_for_teardown(
+    placement: &thegn_core::placement::Placement,
+    loc: &thegn_core::remote::GitLoc,
+    program: &str,
+) -> Result<(), (String, String)> {
+    if !matches!(placement, thegn_core::placement::Placement::Ssh(_)) {
+        return Ok(());
+    }
+    let thegn_core::remote::GitLoc::Remote {
+        ssh: remote_ssh,
+        path: remote_path,
+        ..
+    } = loc
+    else {
+        return Ok(());
+    };
+    reap_ssh_worktree_sessions_with_program(remote_ssh, remote_path, program)
+        .map_err(|error| (remote_path.clone(), error))
+}
+
 fn reap_ssh_worktree_sessions_with_program(
     target: &thegn_core::remote::SshTarget,
     remote_path: &str,
@@ -1381,12 +1396,12 @@ fn reap_ssh_worktree_sessions_with_program(
 
 #[cfg(all(test, unix))]
 mod remote_session_reaper_tests {
-    use super::reap_ssh_worktree_sessions_with_program;
+    use super::reap_ssh_sessions_for_teardown;
     use std::os::unix::fs::PermissionsExt;
     use thegn_core::remote::SshTarget;
 
     #[test]
-    fn wt_rm_reaper_invokes_fake_ssh_for_the_remote_worktree() {
+    fn ssh_worktree_teardown_invokes_fake_ssh_for_the_remote_worktree() {
         let scratch = tempfile::tempdir().unwrap();
         let log = scratch.path().join("ssh.log");
         let fake_ssh = scratch.path().join("ssh");
@@ -1403,12 +1418,18 @@ mod remote_session_reaper_tests {
         std::fs::set_permissions(&fake_ssh, permissions).unwrap();
 
         let target = SshTarget::plain("test-host.invalid".into(), 22, false);
-        reap_ssh_worktree_sessions_with_program(
-            &target,
-            "/srv/work/feature",
-            fake_ssh.to_str().unwrap(),
-        )
-        .unwrap();
+        let loc = thegn_core::remote::GitLoc::Remote {
+            ssh: target,
+            path: "/srv/work/feature".into(),
+        };
+        let placement =
+            thegn_core::placement::Placement::Ssh(thegn_core::placement::SshPlacement::plain(
+                "test-host.invalid".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ));
+        reap_ssh_sessions_for_teardown(&placement, &loc, fake_ssh.to_str().unwrap()).unwrap();
 
         let arguments = std::fs::read_to_string(log).unwrap();
         assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
