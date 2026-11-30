@@ -32,12 +32,14 @@ Remote environments get a round of fixes: Vercel works with several envs, SSH en
 - The delete-worktree dialog says what happens to the remote sandbox.
 - `thegn doctor` flags a corrupt `worktrees_dir` and explains a held Vercel reaper; the Vercel docs drop the stale experimental label.
 - The README and help pages describe the default sandbox accurately.
+- The merge-queue help page matches its default (on), and the help pages match the current CLI.
 
 ### Security
 
 - Config validation rejects paths and hosts containing newlines or shell text, and SSH usernames that start with `-`.
 - The pipeline terminal merge path carries the Lead lease proof.
 - Projection teardown reports unmount errors, and subprocess deadlines cover the remaining gaps.
+- Compose-backed sandboxes are matched by their exact container ID, and the sandbox mount check is bound to the inode the backend mounts.
 
 ## [0.1.0-alpha.149] — 2026-11-29
 
