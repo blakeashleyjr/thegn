@@ -754,12 +754,22 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
     };
     let problem = if plugin.dir.is_some() {
         format!(
-            "refused: declares {} but capabilities do not sandbox native plugin code; move this plugin directory out of plugins/ (or remove its plugin.toml), then declare it as a [[plugins]] entry with absolute command and cwd paths and trusted_native = true to run it with your full user authority",
+            concat!(
+                "refused: declares {} but this host does not enforce capabilities ",
+                "on plugin subprocesses; move this plugin directory out of plugins/ ",
+                "(or remove its plugin.toml), then declare it as a [[plugins]] entry ",
+                "with absolute command and cwd paths and trusted_native = true to ",
+                "run it with your full user authority"
+            ),
             gated_by.join(", ")
         )
     } else {
         format!(
-            "refused: declares {} but capabilities do not sandbox native plugin code; add trusted_native = true to its [[plugins]] entry to run it with your full user authority",
+            concat!(
+                "refused: declares {} but this host does not enforce capabilities ",
+                "on plugin subprocesses; add trusted_native = true to its ",
+                "[[plugins]] entry to run it with your full user authority"
+            ),
             gated_by.join(", ")
         )
     };
@@ -1260,7 +1270,7 @@ cadence = { kind = "interval", millis = 250 }
 
         for capability in [
             Capability::new("surface", "statusbar"),
-            Capability::new("network", "example.com"),
+            Capability::new("network", "203.0.113.2"),
             Capability::new("run", "tools/helper-v2"),
             Capability::new("run", "/usr/bin/git"),
             Capability::new("run", "./bin/helper"),
@@ -1652,7 +1662,7 @@ cadence = { kind = "interval", millis = 250 }
         plugin_spec
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         let plugin = LoadedPlugin {
             spec: plugin_spec,
             dir: None,
@@ -1660,9 +1670,36 @@ cadence = { kind = "interval", millis = 250 }
         };
         let problem = native_trust_refusal(&plugin).expect("gated plugin is refused");
         assert!(problem.to_string().contains("untrusted"));
-        assert!(problem.problem.contains("network:example.com"));
+        assert!(problem.problem.contains("network:203.0.113.2"));
         assert!(problem.problem.contains("trusted_native = true"));
         assert!(problem.problem.contains("its [[plugins]] entry"));
+        assert!(problem.problem.contains("does not enforce capabilities"));
+    }
+
+    #[test]
+    fn capability_sandbox_refusal_names_filesystem_network_and_process_grants() {
+        for (kind, target) in [
+            ("fs", "read"),
+            ("network", "203.0.113.1:443"),
+            ("process", "spawn"),
+        ] {
+            let mut plugin_spec = spec("untrusted", vec!["true".into()]);
+            plugin_spec
+                .manifest
+                .capabilities
+                .push(Capability::new(kind, target));
+            let plugin = LoadedPlugin {
+                spec: plugin_spec,
+                dir: None,
+                trusted_native_ignored: false,
+            };
+
+            let problem = native_trust_refusal(&plugin)
+                .unwrap_or_else(|| panic!("{kind} grant must be refused without enforcement"));
+            assert!(problem.problem.contains(&format!("{kind}:{target}")));
+            assert!(problem.problem.contains("does not enforce capabilities"));
+            assert!(problem.problem.contains("plugin subprocesses"));
+        }
     }
 
     #[test]
@@ -1674,7 +1711,7 @@ cadence = { kind = "interval", millis = 250 }
         plugin_spec
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         plugin_spec.trusted_native = true;
         std::fs::write(
             dir.join("plugin.toml"),
@@ -1702,7 +1739,7 @@ cadence = { kind = "interval", millis = 250 }
         gated
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         let surface: PluginSpec = toml::from_str(include_str!(
             "../../../../examples/plugins/hello/plugin.toml"
         ))
