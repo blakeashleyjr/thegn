@@ -749,7 +749,9 @@ pub fn check_loaded(loaded: &[LoadedPlugin], broken: Vec<SpecProblem>) -> Vec<Sp
     out
 }
 
-/// Refuse one enabled native plugin until subprocess isolation is available.
+/// Refuse one enabled native plugin until its platform sandbox is wired into
+/// plugin launches. Keep this admission check in place even when a backend
+/// binary exists: availability alone does not prove the launch is contained.
 pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
     if !plugin.spec.enabled || plugin.spec.trusted_native {
         return None;
@@ -762,11 +764,12 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let backend = plugin_sandbox_backend_status();
     let problem = if plugin.dir.is_some() {
         format!(
             concat!(
-                "refused: this host does not enforce filesystem, network, or process ",
-                "restrictions for plugin capabilities [{}]; move this plugin directory ",
+                "refused: {backend}; filesystem, network, and process restrictions ",
+                "are not enforced for plugin capabilities [{}]. Move this plugin directory ",
                 "out of plugins/ (or remove its plugin.toml), then declare it as a ",
                 "[[plugins]] entry with absolute command and cwd paths and ",
                 "trusted_native = true to run it with your full user authority"
@@ -776,8 +779,8 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
     } else {
         format!(
             concat!(
-                "refused: this host does not enforce filesystem, network, or process ",
-                "restrictions for plugin capabilities [{}]; add trusted_native = true ",
+                "refused: {backend}; filesystem, network, and process restrictions ",
+                "are not enforced for plugin capabilities [{}]. Add trusted_native = true ",
                 "to the [[plugins]] entry to run it with your full user authority"
             ),
             declared
@@ -787,6 +790,21 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem,
     })
+}
+
+fn plugin_sandbox_backend_status() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "the bwrap plugin launch backend is not wired"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "the sandbox-exec plugin profile backend is not wired"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "no plugin sandbox backend is supported on this platform"
+    }
 }
 
 #[cfg(test)]
@@ -1682,8 +1700,9 @@ cadence = { kind = "interval", millis = 250 }
         assert!(
             problem
                 .problem
-                .contains("does not enforce filesystem, network, or process")
+                .contains("filesystem, network, and process restrictions")
         );
+        assert!(problem.problem.contains(plugin_sandbox_backend_status()));
     }
 
     #[test]
@@ -1699,7 +1718,12 @@ cadence = { kind = "interval", millis = 250 }
         };
 
         let problem = native_trust_refusal(&plugin).expect("surface grants do not sandbox code");
-        assert!(problem.problem.contains("filesystem, network, or process"));
+        assert!(
+            problem
+                .problem
+                .contains("filesystem, network, and process restrictions")
+        );
+        assert!(problem.problem.contains(plugin_sandbox_backend_status()));
         assert!(problem.problem.contains("trusted_native = true"));
     }
 
@@ -1781,8 +1805,9 @@ cadence = { kind = "interval", millis = 250 }
             assert!(
                 problem
                     .problem
-                    .contains("does not enforce filesystem, network, or process")
+                    .contains("filesystem, network, and process restrictions")
             );
+            assert!(problem.problem.contains(plugin_sandbox_backend_status()));
             assert!(problem.problem.contains("plugin subprocesses"));
         }
     }

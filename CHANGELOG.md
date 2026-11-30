@@ -10,8 +10,9 @@ All notable changes to **thegn** are documented here. The format follows
 ### Security
 
 - Plugins are refused before launch unless the user explicitly opts into
-  unrestricted native execution; subprocess filesystem, network, and process
-  isolation is not yet available.
+  unrestricted native execution. Admission now names the missing platform
+  integration (`bwrap` on Linux or the `sandbox-exec` profile path on macOS);
+  plugin launch isolation is not yet wired.
 
 ## [0.1.0-alpha.151] — 2026-11-30
 

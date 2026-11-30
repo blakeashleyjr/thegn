@@ -117,10 +117,13 @@ and backed by the generic control route spine; event streams use the resident
 call, while the CLI-first `launch.preset` is excluded.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
-the host. This host does not yet enforce filesystem, network, or process
-restrictions on plugin subprocesses, so every enabled plugin is refused unless
-the user sets `trusted_native = true` in the `[[plugins]]` entry. That setting
-explicitly allows the plugin to run with the user's full OS authority.
+the host. Plugin launches are not yet wired through the Linux `bwrap` or macOS
+`sandbox-exec` profile backend, so filesystem, network, and process restrictions
+are not enforced. Every enabled plugin is refused unless the user sets
+`trusted_native = true` in the `[[plugins]]` entry. That setting explicitly
+allows the plugin to run with the user's full OS authority. The refusal names
+the missing platform backend; installing its executable alone does not enable
+plugin isolation.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)
 directory under thegn's state directory (`plugins/<id>`), created before
 launch; a plugin whose directory cannot be created safely is refused. Use this
