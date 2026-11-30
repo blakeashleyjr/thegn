@@ -108,7 +108,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             fixture.write_text(
                 "#!/bin/sh\n"
                 'env >"$RP_TUI_TEST_ENV_DUMP"\n'
-                "printf 'probe$ '\n"
+                "printf 'RPPROBE$ '\n"
                 "exec /bin/sh -i\n",
                 encoding="utf-8",
             )
@@ -220,7 +220,7 @@ class RemoteParityTuiTests(unittest.TestCase):
                 Path("/home/o/.config/thegn/config.toml"),
             )
             self.assertIn(
-                "real user config",
+                "real user home",
                 probe.isolation_refusal(owner, root, owner) or "",
             )
             child = probe.isolated_environment(owner, root)
@@ -229,7 +229,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
             self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
 
-    def test_an_isolating_caller_keeps_its_state_dir(self) -> None:
+    def test_caller_state_dirs_are_replaced_by_throwaway_dirs(self) -> None:
         probe = load_probe()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "throwaway"
@@ -240,10 +240,10 @@ class RemoteParityTuiTests(unittest.TestCase):
                 "THEGN_DIR": "/run/parity/thegn",
             }
             child = probe.isolated_environment(base, root)
-            self.assertEqual(child["XDG_STATE_HOME"], "/run/parity/state")
-            self.assertEqual(child["THEGN_DIR"], "/run/parity/thegn")
+            self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
+            self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
             self.assertEqual(child["XDG_CONFIG_HOME"], str(root / "config"))
-            self.assertNotIn("THEGN_NO_DAEMON", child)
+            self.assertEqual(child["THEGN_NO_DAEMON"], "1")
 
     def test_state_inside_the_owner_home_is_replaced(self) -> None:
         probe = load_probe()
@@ -259,6 +259,32 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
             self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
             self.assertEqual(child["THEGN_NO_DAEMON"], "1")
+
+    def test_the_isolation_guard_refuses_a_real_user_state_path(self) -> None:
+        probe = load_probe()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "throwaway"
+            root.mkdir()
+            owner = {"HOME": "/home/owner"}
+            child = probe.isolated_environment(owner, root)
+            child["XDG_STATE_HOME"] = "/home/owner/.local/state"
+            self.assertIn(
+                "real user home",
+                probe.isolation_refusal(child, root, owner) or "",
+            )
+
+    def test_the_isolation_guard_refuses_a_non_throwaway_external_state_path(self) -> None:
+        probe = load_probe()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "throwaway"
+            root.mkdir()
+            owner = {"HOME": "/home/owner"}
+            child = probe.isolated_environment(owner, root)
+            child["THEGN_DIR"] = "/run/parity/thegn"
+            self.assertIn(
+                "outside the throwaway root",
+                probe.isolation_refusal(child, root, owner) or "",
+            )
 
     def test_any_caller_set_no_daemon_value_is_left_alone(self) -> None:
         # thegn disables the daemon for ANY set THEGN_NO_DAEMON value, "0"
@@ -335,7 +361,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             uname.chmod(0o755)
             fixture = root / "fake-tui"
             fixture.write_text(
-                "#!/bin/sh\nprintf 'probe$ '\nexec /bin/sh -i\n", encoding="utf-8"
+                "#!/bin/sh\nprintf 'RPPROBE$ '\nexec /bin/sh -i\n", encoding="utf-8"
             )
             fixture.chmod(0o755)
             environment = {
@@ -354,7 +380,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             return json.loads(completed.stdout)
 
     def test_a_pane_on_another_host_passes_the_remote_check(self) -> None:
-        payload = self._drive_env_probe("remote-box.internal")
+        payload = self._drive_env_probe("example.invalid")
         self.assertEqual(payload["status"], "PASS", payload["note"])
 
     def test_a_pane_on_this_host_fails_as_a_silent_local_fallback(self) -> None:
@@ -385,12 +411,17 @@ class RemoteParityTuiTests(unittest.TestCase):
         probe = load_probe()
         self.assertIsNone(probe.shell_prompt(b"\x1b[2J\x1b[H\x1b[1mbuilding\x1b[0m\n"))
         self.assertEqual(
-            probe.shell_prompt(b"\x1b[4;1Hbash-5.2$ \x1b[4;12H\x1b[7m P20B \x1b[0m"),
-            "bash-5.2$",
+            probe.shell_prompt(b"\x1b[4;1HRPPROBE$ \x1b[4;12H\x1b[7m P20B \x1b[0m"),
+            "RPPROBE$",
         )
         self.assertIsNone(
             probe.shell_prompt(b"printf '%s%s\\n' RP TUIREADY\r\nRPTUIREADY\r\n")
         )
+
+    def test_the_prompt_gate_rejects_generic_tui_input_fields(self) -> None:
+        probe = load_probe()
+        self.assertIsNone(probe.shell_prompt(b"Select environment >"))
+        self.assertIsNone(probe.shell_prompt(b"~/project %"))
 
     def test_the_status_bar_is_not_a_shell_prompt(self) -> None:
         probe = load_probe()
@@ -401,8 +432,8 @@ class RemoteParityTuiTests(unittest.TestCase):
         )
         for row in rows:
             self.assertIsNone(probe.shell_prompt(row.encode("utf-8")))
-        prompt = "\x1b[40;1Hblake@host ~/code %"
-        self.assertEqual(probe.shell_prompt(prompt.encode("utf-8")), "blake@host ~/code %")
+        prompt = "\x1b[40;1HRPPROBE$ "
+        self.assertEqual(probe.shell_prompt(prompt.encode("utf-8")), "RPPROBE$")
 
 
 if __name__ == "__main__":

@@ -67,12 +67,8 @@ CURSOR_MOVE = re.compile(r"\x1b\[[0-9;]*[Hf]")
 ANSI_ESCAPE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=>78c])"
 )
-PROMPT_TAILS = ("$", "#", "%", ">", "❯", "λ")
 PROMPT_SCAN_ROWS = 200
 PROMPT_SCAN_BYTES = 65536
-# thegn's status bar is a row that ends in a percentage. A prompt that ends in
-# `%` has a space, not a digit, in front of it.
-PERCENT_TAIL = re.compile(r"\d%$")
 
 
 def result(
@@ -140,19 +136,17 @@ def seconds_text(value: float) -> str:
 
 
 def shell_prompt(output: bytes) -> str | None:
-    """The most recent shell-prompt-shaped row in a terminal byte stream.
+    """Find the known prompt configured for this probe in the terminal stream.
 
-    Only a row that ends in a prompt character counts, so a frame that has not
-    drawn a prompt yet (a splash, a wizard, a picker, the status bar) yields
-    nothing and the caller types no keystroke at all.
+    A generic trailing prompt character can also appear in a TUI field. The
+    unique PS1 marker is set in the isolated child environment, so only a
+    shell that inherited that prompt can authorize driven keystrokes.
     """
     text = output.decode("utf-8", "replace")
     rows = ANSI_ESCAPE.sub("", CURSOR_MOVE.sub("\n", text)).splitlines()
     for row in reversed(rows[-PROMPT_SCAN_ROWS:]):
         line = row.strip()
-        if not line or len(line) > 160 or PERCENT_TAIL.search(line):
-            continue
-        if line.endswith(PROMPT_TAILS):
+        if line == PROBE_PS1.strip():
             return line
     return None
 
@@ -170,23 +164,6 @@ def config_path_for(env: Mapping[str, str]) -> Path:
     if not config_home:
         config_home = os.path.join(env.get("HOME") or "", ".config")
     return Path(config_home) / "thegn" / "config.toml"
-
-
-def keep_throwaway(value: str, home: Path, fallback: Path) -> str:
-    """A caller's state dir when it is already throwaway, else one under `root`.
-
-    A run finds its own daemon through its state dir, so state a caller already
-    isolated stays put. State under the owner's home is the owner's, not a
-    run's, and driving it would attach the probe to real sessions.
-    """
-    if value:
-        try:
-            resolved = Path(value).resolve()
-        except (OSError, RuntimeError):
-            return str(fallback)
-        if not resolved.is_relative_to(home):
-            return value
-    return str(fallback)
 
 
 def env_table_text(text: str, name: str) -> str:
@@ -236,10 +213,8 @@ def seed_env_config(owner: Mapping[str, str], child_config_dir: Path, name: str)
 def isolated_environment(base: Mapping[str, str], root: Path) -> dict[str, str]:
     """A child environment that cannot reach the owner's thegn.
 
-    Home and config always move under `root`. State only moves when the caller
-    left it inside the owner's home: the TUI finds a running daemon through the
-    control socket its state dir keys, so replacing a run's own state would
-    detach the probe from that run instead of isolating anything.
+    Every configuration and state directory moves under `root`; the probe
+    cannot attach to a caller's daemon or write to a caller's configuration.
     """
     if not (base.get("HOME") or ""):
         raise ValueError("HOME is not set, so the owner's home cannot be told apart")
@@ -247,7 +222,6 @@ def isolated_environment(base: Mapping[str, str], root: Path) -> dict[str, str]:
         (root / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     (root / "config" / "thegn").mkdir(mode=0o700, parents=True, exist_ok=True)
     env = dict(base)
-    home = Path(env["HOME"]).resolve()
     env["HOME"] = str(root / "home")
     env["XDG_CONFIG_HOME"] = str(root / "config")
     env["THEGN_CONFIG_DIR"] = str(root / "config" / "thegn")
@@ -257,18 +231,13 @@ def isolated_environment(base: Mapping[str, str], root: Path) -> dict[str, str]:
     # A known prompt for shells that honour it, so prompt detection is not left
     # to whatever the owner's shell rc draws.
     env["PS1"] = PROBE_PS1
-    env["XDG_STATE_HOME"] = keep_throwaway(
-        env.get("XDG_STATE_HOME") or "", home, root / "state"
-    )
-    env["THEGN_DIR"] = keep_throwaway(
-        env.get("THEGN_DIR") or "", home, root / "thegn"
-    )
-    if env["XDG_STATE_HOME"] == str(root / "state"):
-        # No daemon lives in a state dir this run just made, and starting one
-        # would leave it behind: run panes in-process for this throwaway run.
-        # thegn treats any set THEGN_NO_DAEMON value as "no daemon", so a
-        # value the caller already set is left alone.
-        env.setdefault("THEGN_NO_DAEMON", "1")
+    env["XDG_STATE_HOME"] = str(root / "state")
+    env["THEGN_DIR"] = str(root / "thegn")
+    # No daemon lives in a state dir this run just made, and starting one
+    # would leave it behind: run panes in-process for this throwaway run.
+    # thegn treats any set THEGN_NO_DAEMON value as "no daemon", so a
+    # value the caller already set is left alone.
+    env.setdefault("THEGN_NO_DAEMON", "1")
     return env
 
 
@@ -277,15 +246,33 @@ def isolation_refusal(
 ) -> str | None:
     """Why the child could still write the owner's config, or None when it cannot.
 
-    Two independent claims: the resolved path is not the owner's, and it sits
-    inside the throwaway root this run just made.
+    Every path variable used for config or state must resolve under this run's
+    throwaway root. This also rejects caller-provided dirs outside the real
+    home that could still connect to a real thegn daemon.
     """
+    root = root.resolve()
+    paths = {
+        "HOME": child.get("HOME") or "",
+        "XDG_CONFIG_HOME": child.get("XDG_CONFIG_HOME") or "",
+        "XDG_STATE_HOME": child.get("XDG_STATE_HOME") or "",
+        "THEGN_CONFIG_DIR": child.get("THEGN_CONFIG_DIR") or "",
+        "THEGN_DIR": child.get("THEGN_DIR") or "",
+    }
+    for name, value in paths.items():
+        if not value:
+            return f"{name} is not set to a throwaway path"
+        try:
+            resolved = Path(value).resolve()
+        except (OSError, RuntimeError):
+            return f"{name} cannot be resolved safely"
+        if not resolved.is_relative_to(root):
+            owner_home = Path(owner.get("HOME") or ".").resolve()
+            if resolved.is_relative_to(owner_home):
+                return f"{name} points into the real user home: {resolved}"
+            return f"{name} is outside the throwaway root {root}: {resolved}"
     child_config = config_path_for(child).resolve()
-    owner_config = config_path_for(owner).resolve()
-    if child_config == owner_config:
-        return f"{child_config} is the real user config"
-    if not child_config.is_relative_to(root.resolve()):
-        return f"{child_config} is outside the throwaway root {root}"
+    if not child_config.is_relative_to(root):
+        return f"the config file is outside the throwaway root {root}: {child_config}"
     return None
 
 
