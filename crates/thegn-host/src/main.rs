@@ -322,6 +322,7 @@ mod spawn_progress;
 mod spawn_ratchet_tests;
 mod sprite_bridge;
 mod sprites_reaper;
+mod ssh_probe;
 mod ssh_seed;
 mod ssh_shim;
 mod stage_prompt;

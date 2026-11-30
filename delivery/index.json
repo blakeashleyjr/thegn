@@ -2308,6 +2308,18 @@
       "summary": "Sprites exec sockets ping every 15 s and drop a silent peer; non-tty sprite-exec reattaches with output_offset after a drop (THE-2710)."
     },
     {
+      "change": "ssh-worktree-visibility",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2796",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show registered SSH worktrees and bounded host state in env status and fleet list; last-attach tracking remains open."
+    },
+    {
       "change": "stabilize-process-monitor-refresh",
       "archive_path": "openspec/changes/archive/2026-10-19-stabilize-process-monitor-refresh/",
       "lifecycle": "archived",

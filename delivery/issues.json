@@ -1036,6 +1036,13 @@
       "changes": [
         "stable-ssh-env-host-resolution"
       ]
+    },
+    {
+      "issue": "THE-2796",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "ssh-worktree-visibility"
+      ]
     }
   ]
 }
