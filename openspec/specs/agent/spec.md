@@ -820,8 +820,8 @@ An `[env.<name>] agent_failover = "local"` setting MAY authorize a headless
 environment cannot be brought up. The retry MUST use the resolved local
 sandbox and MUST preserve the configured sandbox profile and security defaults.
 Without this key, the launch MUST retain its existing failure behavior. A
-successful retry MUST expose the fallback reason in CLI output and JSON, and in
-the tracked dispatch history.
+successful retry MUST expose the fallback reason in CLI output and JSON, in the
+notification inbox, and in tracked dispatch history when tracking is enabled.
 
 #### Scenario: Opted-in remote agent launch falls back locally
 

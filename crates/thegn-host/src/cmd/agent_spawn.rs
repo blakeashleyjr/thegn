@@ -455,6 +455,29 @@ async fn pin_local_fallback(cfg: &Config, wt: &str, env: &str) -> Result<Option<
     .map_err(|e| anyhow::anyhow!("agent run local fallback pin task failed: {e}"))?
 }
 
+async fn resolved_env_for_run(cfg: &Config, wt: &str) -> Result<String> {
+    let (cfg, wt) = (cfg.clone(), wt.to_string());
+    tokio::task::spawn_blocking(move || {
+        let db = Db::open()?;
+        let repo_root = repo_root_of(&db, &wt);
+        let repo = repo_root.to_string_lossy();
+        let selected = db.effective_env_checked(&wt, &repo)?;
+        let loc = thegn_core::remote::GitLoc::for_worktree(Path::new(&wt));
+        let env = cfg.resolve_env(
+            &repo_root,
+            &loc,
+            Path::new(&wt),
+            &thegn_core::sandbox_pin::EnvSelection {
+                name: selected,
+                profile: None,
+            },
+        );
+        Ok::<_, anyhow::Error>(env.name)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("agent run env resolution task failed: {e}"))?
+}
+
 /// The repo root a worktree's workspace/overlay selection is keyed by.
 fn repo_root_of(db: &Db, wt: &str) -> PathBuf {
     db.repo_root_for(wt)
@@ -601,16 +624,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
     };
+    let selected_env = match pinned.clone() {
+        Some(env) => env,
+        None => resolved_env_for_run(cfg, &wt).await?,
+    };
     let mut fallback_notice: Option<(String, String, String)> = None;
-    let mut provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+    let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
         Ok(provision) => provision,
         Err(error) => {
-            let failed_env = pinned
-                .clone()
-                .or_else(|| {
-                    (!cfg.sandbox.default_env.is_empty()).then(|| cfg.sandbox.default_env.clone())
-                })
-                .unwrap_or_else(|| "default".to_string());
+            let failed_env = selected_env.clone();
             let Some(local_env) = local_fallback_env(cfg, &failed_env) else {
                 if json {
                     crate::cmd::emit_json(&serde_json::json!({
@@ -685,92 +707,10 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     .await;
     let (mut info, row) = match open {
         Ok(opened) => opened,
-        Err(error) if fallback_notice.is_none() => {
-            let failed_env = pinned
-                .clone()
-                .or_else(|| {
-                    (!cfg.sandbox.default_env.is_empty()).then(|| cfg.sandbox.default_env.clone())
-                })
-                .unwrap_or_else(|| "default".to_string());
-            let fallback = local_fallback_env(cfg, &failed_env);
-            let Some(local_env) = fallback else {
-                if json {
-                    crate::cmd::emit_json(&serde_json::json!({
-                        "error": "environment_unavailable",
-                        "message": format!("{error:#}"),
-                        "fallback": null,
-                    }))?;
-                }
-                return Err(error);
-            };
-            let reason = error.to_string();
-            pinned = match pin_local_fallback(cfg, &wt, &local_env).await {
-                Ok(pinned) => pinned,
-                Err(pin_error) => {
-                    if json {
-                        crate::cmd::emit_json(&serde_json::json!({
-                            "error": "local_fallback_refused",
-                            "message": format!("{pin_error:#}"),
-                            "fallback": null,
-                        }))?;
-                    }
-                    return Err(pin_error);
-                }
-            };
-            let notice = format!(
-                "agent run: remote env {failed_env} could not start ({reason}); falling back to local env {local_env} inside its configured sandbox"
-            );
-            msg::warn(&notice);
-            fallback_notice = Some((failed_env, local_env, reason));
-            match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
-                Ok(local_provision) => provision = local_provision,
-                Err(local_error) => {
-                    if json {
-                        crate::cmd::emit_json(&serde_json::json!({
-                            "error": "local_fallback_unavailable",
-                            "message": format!("{local_error:#}"),
-                            "fallback": fallback_json(&fallback_notice),
-                        }))?;
-                    }
-                    return Err(local_error);
-                }
-            }
-            let retry = crate::cmd::session::open_plain(
-                cfg,
-                &client,
-                crate::cmd::session::PlainOpen {
-                    agent: Some(agent.clone()),
-                    backend: backend.clone(),
-                    stage: None,
-                    worktree: Some(worktree.clone()),
-                    prompt: prompt.clone(),
-                    headless: true,
-                    bind: true,
-                    adopt: false,
-                    track: track.as_deref(),
-                    permissions: Vec::new(),
-                    widen_permissions: false,
-                },
-            )
-            .await;
-            match retry {
-                Ok(opened) => opened,
-                Err(local_error) => {
-                    if json {
-                        crate::cmd::emit_json(&serde_json::json!({
-                            "error": "local_fallback_open_failed",
-                            "message": format!("{local_error:#}"),
-                            "fallback": fallback_json(&fallback_notice),
-                        }))?;
-                    }
-                    return Err(local_error);
-                }
-            }
-        }
         Err(error) => {
             if json {
                 crate::cmd::emit_json(&serde_json::json!({
-                    "error": "local_fallback_open_failed",
+                    "error": "agent_open_failed",
                     "message": format!("{error:#}"),
                     "fallback": fallback_json(&fallback_notice),
                 }))?;
@@ -778,11 +718,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
-    if let (Some(row), Some((from, to, reason))) = (row, fallback_notice.as_ref()) {
+    if let Some((from, to, reason)) = fallback_notice.as_ref() {
         let note = format!("fell back from {from} to local env {to}: {reason}");
+        let worktree_for_notice = wt.clone();
+        let source = format!("agent-env-fallback:{}", info.id);
         let recorded = tokio::task::spawn_blocking(move || {
             let db = Db::open()?;
-            db.append_dispatch_note(row, &note)?;
+            if let Some(row) = row {
+                db.append_dispatch_note(row, &note)?;
+            }
+            db.put_notification("automation", &source, &note, &worktree_for_notice)?;
             Ok::<_, anyhow::Error>(())
         })
         .await;
@@ -1012,9 +957,6 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
-        }
-        if let Some((from, to, reason)) = &fallback_notice {
-            outln!("[agent run: fell back from {from} to local env {to}: {reason}]");
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
@@ -1726,6 +1668,18 @@ mod tests {
         assert_eq!(no_opt_in.env["remote"].agent_failover, None);
         assert_eq!(local_fallback_env(&no_opt_in, "remote"), None);
         assert_eq!(fallback_json(&None), serde_json::Value::Null);
+        assert_eq!(
+            fallback_json(&Some((
+                "remote".into(),
+                "local".into(),
+                "unreachable".into()
+            ))),
+            serde_json::json!({
+                "from": "remote",
+                "to": "local",
+                "reason": "unreachable",
+            })
+        );
     }
 
     fn cfg_with_envs() -> Config {
