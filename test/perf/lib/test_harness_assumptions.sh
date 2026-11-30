@@ -3,12 +3,15 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "$HERE/thread-growth-ceiling.sh"
+# shellcheck source=/dev/null
 source "$HERE/wait-for-text.sh"
 
+# shellcheck disable=SC2329 # invoked by perf_thread_growth_ceiling
 getconf() { printf '8\n'; }
 [ "$(perf_thread_growth_ceiling soak-daemon 0 2)" = 8 ]
 [ "$(perf_thread_growth_ceiling soak-daemon 1 3)" = 3 ]
 [ "$(perf_thread_growth_ceiling idle 0 2)" = 2 ]
+# shellcheck disable=SC2329
 getconf() { printf 'unavailable\n'; }
 [ "$(perf_thread_growth_ceiling soak-daemon 0 2)" = 1 ]
 
