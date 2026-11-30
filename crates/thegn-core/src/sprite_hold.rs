@@ -337,9 +337,13 @@ mod tests {
         sock: PathBuf,
     }
 
-    /// A wrapper run that takes longer than this is a hang, not slowness: the
-    /// runs here finish in well under a second.
-    const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+    /// A wrapper run that takes longer than this is a hang, not slowness. Runs
+    /// finish in about a second on an idle host, but every run execs freshly
+    /// written shim scripts, which macOS scans on first exec (~0.4 s each, far
+    /// more under a loaded workspace run). It stays under the 30 s that the
+    /// signal tests' child sleeps, so a wrapper that fails to end its child
+    /// still fails here instead of passing when that sleep expires.
+    const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(25);
 
     /// The host's real `sleep`, so the fixture can log every nap and exec it.
     fn host_sleep(host_path: &str) -> Option<PathBuf> {
@@ -569,7 +573,9 @@ mod tests {
         // anywhere in its startup: before its trap, while it forks its nap, or
         // in `wait`. Real 60 s naps make a swallowed TERM a visible stall;
         // instant naps (the test override) race the stop against refreshes.
-        const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+        // Well under the 60 s nap a swallowed TERM would wait out, yet clear of
+        // macOS's slow first exec of each freshly written shim.
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
         for fast_naps in [false, true] {
             let fixture = Fixture { fast_naps, ..HELD };
             for round in 0..20 {

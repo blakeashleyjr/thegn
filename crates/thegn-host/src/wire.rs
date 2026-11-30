@@ -430,7 +430,9 @@ mod tests {
             emulator.snapshot_cursor_visible(),
             "TUI showed its final cursor"
         );
-        assert_eq!(emulator.snapshot_cursor(), (9, 17));
+        // The cursor rests after the five cells of "final" written from
+        // column 18 (index 17), i.e. column index 22.
+        assert_eq!(emulator.snapshot_cursor(), (9, 22));
 
         let mut r = WireRenderer::new();
         let mut raw = String::new();
@@ -466,7 +468,7 @@ mod tests {
             "final cursor visibility must end the frame: {out:?}"
         );
         let last_position = out
-            .rfind("\x1b[10;18H")
+            .rfind("\x1b[10;23H")
             .expect("final pane cursor position");
         let last_show = out.rfind("\x1b[?25h").expect("final cursor show");
         assert!(

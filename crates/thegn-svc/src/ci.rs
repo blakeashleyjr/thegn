@@ -6442,6 +6442,9 @@ esac
         let mut cfg_b = cfg_a.clone();
         cfg_b.gitlab.token = "fixture-token-b".into();
         let _client_b = provider_and_context_for(&loc, &cfg_b).unwrap();
+        // Building a client probes its own account with its own token; only
+        // the calls made through `client_a` are under test.
+        std::fs::write(fake.path().join("calls.log"), "").unwrap();
         client_a.runs(&loc, None, 10).unwrap();
         let calls = std::fs::read_to_string(fake.path().join("calls.log")).unwrap();
         assert!(calls.contains("fixture-token-a"));

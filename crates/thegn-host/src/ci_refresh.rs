@@ -2373,9 +2373,25 @@ mod tests {
         assert!(status.success(), "adding fixture origin failed");
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let cfg = thegn_core::config::CiConfig::default();
-        let empty_bin = temp.path().join("bin");
-        std::fs::create_dir(&empty_bin).expect("create empty provider path");
-        let path = empty_bin.to_string_lossy().into_owned();
+        // A sentinel `gh` first on PATH proves the spent wall never spawns it.
+        // The rest of PATH stays so the fixture's `git` origin read still works.
+        let sentinel_bin = temp.path().join("bin");
+        std::fs::create_dir(&sentinel_bin).expect("create sentinel provider path");
+        let spawned = temp.path().join("gh-spawned");
+        let gh = sentinel_bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", spawned.display()),
+        )
+        .expect("write sentinel gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            sentinel_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
 
         // The wall has been reached by the time the provider call runs: the
@@ -2401,6 +2417,7 @@ mod tests {
             error,
             thegn_core::ci::CiError::Other("CI operation deadline reached".into())
         );
+        assert!(!spawned.exists(), "a spent wall must not spawn gh");
     }
 
     #[test]
@@ -2779,6 +2796,22 @@ mod tests {
             "git remote add failed for unborn worktree"
         );
 
+        // The provider context carries the authenticated account, so a fake
+        // `gh` answers the account probe the reader makes.
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("create fake provider bin");
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '41\\n'\n").expect("write fake gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let branch = local_ci_cache_branch(&loc).expect("gix resolves unborn branch name");
         assert_eq!(branch, "topic");
@@ -2788,7 +2821,7 @@ mod tests {
         db.put_ci_cache(
             &key,
             &branch,
-            r#"{"runs":[],"discarded_rows":0,"context":"github:github.com/o/b"}"#,
+            r#"{"runs":[],"discarded_rows":0,"context":"github:github.com/o/b#account:41"}"#,
         )
         .expect("seed fresh CI cache row");
         let cached = db.get_ci_cache_entry(&key).expect("read cache row");

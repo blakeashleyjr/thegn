@@ -443,8 +443,17 @@ mod tests {
                 );
             }
             let lines: Vec<&str> = text.lines().collect();
+            // A wrapped value continues under the value column: it is indented
+            // past the key column by the key width. Rows that merely sit at the
+            // key column (the Full layout's right-hand detail block) are
+            // separate rows, not continuations.
+            let key_col = lines
+                .iter()
+                .find_map(|line| line.find("jobs     "))
+                .expect("jobs row present");
+            let continuation_indent = " ".repeat(key_col + super::KEY_W);
             for pair in lines.windows(2) {
-                if pair[1].starts_with(&" ".repeat(super::KEY_W)) {
+                if pair[1].starts_with(&continuation_indent) {
                     let previous = pair[0].trim_end().chars().last();
                     let next = pair[1].trim_start().chars().next();
                     let mid_word = matches!(
