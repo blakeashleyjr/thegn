@@ -1067,6 +1067,13 @@
       ]
     },
     {
+      "issue": "THE-2792",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "pipeline-stage-exec-env"
+      ]
+    },
+    {
       "issue": "THE-2796",
       "project": "Workspace Product & Observability",
       "changes": [

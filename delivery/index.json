@@ -1806,6 +1806,19 @@
       "summary": "THE-2148 (WS11-P3-02) pins objects/info/alternates and http-alternates read-only under [sandbox.git] and probes the object store at launch (alternates, symlinks in objects/, an outside commondir): sealed and sealed-tunnel refuse, other profiles warn; remote build and tests remain unchecked."
     },
     {
+      "change": "pipeline-stage-exec-env",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2792",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Pipeline lanes get an explicit execution environment: pipeline default plus per-stage override through the wt new --env placement path.",
+      "delivered_at": "2026-11-30"
+    },
+    {
       "change": "poll-open-pr-feed-once-per-repo-ttl",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
