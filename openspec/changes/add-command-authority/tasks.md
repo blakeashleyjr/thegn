@@ -8,6 +8,7 @@
 
 ## 2. Follow-ups
 
+- [x] 2.1a Route the existing MCP `tools.run` configured-command launch through `admit_command`; reject cwd outside its selected worktree
 - [ ] 2.1 Catalog rows, control verbs and MCP `StateToolSpec`s for `run_command` and `start_service`
 - [ ] 2.2 Route the stock harness shell boundary through `admit_command`
 - [ ] 2.3 Receipt lookup, tail, result, cancel, renew and release

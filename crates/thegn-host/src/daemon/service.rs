@@ -3651,6 +3651,16 @@ impl ControlApi for DaemonService {
                 })
                 .await
                 .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            let source = if request.automation_origin.is_some() {
+                thegn_core::command_authority::Source::Automation
+            } else {
+                thegn_core::command_authority::Source::Mcp
+            };
+            let receipt = super::agent_open::admit_tool_launch(&worktree, &launch, source)
+                .map_err(|error| {
+                    ControlError::Conflict(format!("command admission refused: {error}"))
+                })?;
+            tracing::debug!(command_receipt = %receipt.key, "admitted configured tool launch");
             self.open(OpenSpec {
                 argv: launch.argv,
                 cwd: launch.cwd.map(|path| path.to_string_lossy().into_owned()),

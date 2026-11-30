@@ -27,6 +27,9 @@
 //! worktree. That is the price of parity and it is worth paying.
 
 use anyhow::{Context, Result, bail};
+use thegn_core::command_authority::{
+    Caps, CommandSpec, Receipt, Refusal, Shape, Source, admit_command,
+};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::store::WorkspaceStore;
@@ -182,6 +185,37 @@ pub(crate) fn resolve_tool(
             suppress_agent_record: true,
             ..LaunchExtras::default()
         },
+    )
+}
+
+/// Admit the already-resolved configured tool command against its selected
+/// worktree. MCP callers cannot supply command, environment or cwd overrides;
+/// the trusted config remains the source of those launch values.
+pub(crate) fn admit_tool_launch(
+    worktree: &str,
+    launch: &LaunchSpec,
+    source: Source,
+) -> Result<Receipt, Refusal> {
+    let cwd = match launch.cwd.as_deref() {
+        Some(path) => match path.strip_prefix(std::path::Path::new(worktree)) {
+            Ok(relative) => relative
+                .to_str()
+                .ok_or_else(|| Refusal::BadCwd(path.to_string_lossy().into_owned()))?
+                .to_owned(),
+            Err(_) => return Err(Refusal::BadCwd(path.to_string_lossy().into_owned())),
+        },
+        None => String::new(),
+    };
+    admit_command(
+        source,
+        &CommandSpec {
+            shape: Shape::Argv(launch.argv.clone()),
+            cwd,
+            hint: None,
+            outputs: Vec::new(),
+        },
+        None,
+        Caps::default(),
     )
 }
 
@@ -902,6 +936,66 @@ mod tests {
 
         assert!(configured_tool_command(&cfg(), "claude").is_err());
         assert!(ensure_configured_agent(&cfg(), "claude").is_err());
+    }
+
+    #[test]
+    fn configured_tool_launch_is_admitted_within_its_worktree() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into(), "--version".into()],
+            cwd: Some("/workspace/project/packages/app".into()),
+            env: vec![("TOOL_MODE".into(), "safe".into())],
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        let receipt = admit_tool_launch("/workspace/project", &launch, Source::Mcp)
+            .expect("in-worktree configured command is admitted");
+
+        assert_eq!(receipt.source, Source::Mcp);
+        assert_eq!(
+            receipt.lifetime,
+            thegn_core::command_authority::Lifetime::Finite {
+                deadline_secs: thegn_core::command_authority::DEFAULT_DEADLINE_SECS,
+            }
+        );
+    }
+
+    #[test]
+    fn configured_tool_launch_refuses_cwd_outside_its_worktree() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("/workspace/sibling".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        assert!(matches!(
+            admit_tool_launch("/workspace/project", &launch, Source::Mcp),
+            Err(Refusal::BadCwd(_))
+        ));
+    }
+
+    #[test]
+    fn configured_tool_launch_refuses_cwd_parent_traversal() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("/workspace/project/../sibling".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        assert!(matches!(
+            admit_tool_launch("/workspace/project", &launch, Source::Mcp),
+            Err(Refusal::BadCwd(_))
+        ));
     }
 
     #[test]

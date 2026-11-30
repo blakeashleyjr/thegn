@@ -2093,6 +2093,41 @@ mod tests {
     }
 
     #[test]
+    fn tools_run_refuses_caller_command_environment_and_cwd_overrides() {
+        let spec = STATE_TOOLS
+            .iter()
+            .find(|tool| tool.cap == "tools.run")
+            .expect("tools.run schema exists");
+        assert_eq!(
+            spec.args.iter().map(|arg| arg.name).collect::<Vec<_>>(),
+            vec!["name", "worktree"]
+        );
+
+        let router = StateRouter::new(vec!["tools.run"], |_, _| {
+            panic!("invalid tools.run overrides must be refused before dispatch")
+        });
+        for overrides in [
+            json!({"env": {"TOOL_MODE": "unsafe"}}),
+            json!({"cwd": "/workspace/sibling"}),
+            json!({"command": "untrusted-command"}),
+        ] {
+            let mut args = json!({"name": "build", "worktree": "/workspace/project"});
+            args.as_object_mut()
+                .expect("arguments are an object")
+                .extend(
+                    overrides
+                        .as_object()
+                        .expect("overrides are an object")
+                        .clone(),
+                );
+            assert!(matches!(
+                router.call("tools_run", &args),
+                Some(Err((-32602, _)))
+            ));
+        }
+    }
+
+    #[test]
     fn git_stage_and_commit_are_git_scoped_tools_with_control_body_args() {
         for cap in ["git.stage", "git.commit"] {
             assert_eq!(scope_of(lookup(cap).unwrap()), Scope::Git);
