@@ -868,6 +868,12 @@ pub const CATALOG: &[HostCapability] = &[
         "Launch one configured agent in a worktree and record its durable dispatch",
     ),
     cap(
+        "agents.run",
+        Verb::AgentRun,
+        SurfaceSet::of(&[Surface::Mcp]),
+        "Launch one headless agent in a sandboxed worktree and record its durable dispatch",
+    ),
+    cap(
         "dispatches.set_status",
         Verb::DispatchesSetStatus,
         SurfaceSet::ALL,

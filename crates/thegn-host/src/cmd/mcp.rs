@@ -135,7 +135,8 @@ pub enum Action {
         /// `agent_sessions`, `sessions_wait`, `sessions_snapshot`, `semantic_map`,
         /// `semantic_blast_radius`); the mutating tools (`sessions_open`,
         /// `sessions_input`, `sessions_kill`, `sessions_resize`, `sessions_split`,
-        /// `worktrees_open`, `worktrees_create`, `agent_dispatch`, `notify_push`, `dispatches_put`,
+        /// `worktrees_open`, `worktrees_create`, `agent_dispatch`, `agents_run`,
+        /// `notify_push`, `dispatches_put`,
         /// `dispatches_set_status`, `issues_update`, `issues_comment`) additionally need
         /// `write`, `folders_assign` needs `git`, and `merge_add` and
         /// `merge_drain` and `worktrees_create` need `git`. Explicit env
@@ -472,15 +473,15 @@ fn allowed_state_caps(
         .collect()
 }
 
-/// `agent.dispatch` writes its roster row from this MCP process, so it is
-/// neither listed nor runnable when the server reaches the daemon through a
-/// scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path). Pure.
+/// `agent.dispatch` and `agents.run` write their roster row from this MCP
+/// process, so they are neither listed nor runnable when the server reaches the
+/// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
 fn without_local_orchestration(
     mut caps: Vec<&'static str>,
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| *id != "agent.dispatch");
+        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
     }
     caps
 }
@@ -495,9 +496,10 @@ type AgentDispatchAdmit<'a> = (
     Option<&'a str>,
 );
 
-/// Admission for `agent.dispatch`, before any daemon contact: refuses a
-/// token-addressed caller, a non-absolute worktree, a bad identity, an unknown
-/// stage or a blank task. Returns `(agent, worktree, issue_id, prompt, stage, exec_env)`.
+/// Admission for the local agent launch MCP tools, before any daemon contact:
+/// refuses a token-addressed caller, a non-absolute worktree, a bad identity,
+/// an unknown stage or a blank task. Returns
+/// `(agent, worktree, issue_id, prompt, stage, exec_env)`.
 /// Pure over `cfg` and `args`.
 fn agent_dispatch_admit<'a>(
     cfg: &Config,
@@ -506,7 +508,7 @@ fn agent_dispatch_admit<'a>(
 ) -> Result<AgentDispatchAdmit<'a>, String> {
     if token_addressed {
         return Err(
-            "agent.dispatch is not available over a scoped control token; \
+            "agent launch is not available over a scoped control token; \
              the Lead opens a configured agent with sessions.open"
                 .to_string(),
         );
@@ -774,7 +776,7 @@ async fn fetch_state(
     }
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
-    let dispatch = if cap == "agent.dispatch" {
+    let dispatch = if matches!(cap, "agent.dispatch" | "agents.run") {
         let token_addressed =
             super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
         Some(agent_dispatch_admit(cfg, args, token_addressed)?)
@@ -1002,10 +1004,38 @@ async fn fetch_state(
             let info = c.open(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
-        "agent.dispatch" => {
+        "agent.dispatch" | "agents.run" => {
             let (agent, worktree, issue_id, prompt, stage, exec_env) =
-                dispatch.ok_or("agent.dispatch was not admitted")?;
-            if let Some(env_name) = exec_env {
+                dispatch.ok_or("agent launch was not admitted")?;
+            let pinned_exec_env = if cap == "agents.run" {
+                let (cfg_for_pin, wt_for_pin, explicit_env) =
+                    (cfg.clone(), worktree.to_string(), exec_env.map(str::to_string));
+                tokio::task::spawn_blocking(move || {
+                    use thegn_core::store::WorkspaceStore;
+                    let db = thegn_core::db::Db::open()?;
+                    let repo_root = db
+                        .repo_root_for(&wt_for_pin)?
+                        .filter(|root| !root.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            thegn_core::repo::main_worktree(std::path::Path::new(&wt_for_pin))
+                        })
+                        .unwrap_or_else(|| std::path::PathBuf::from(&wt_for_pin));
+                    crate::cmd::agent_spawn::pin_env_for_run(
+                        &cfg_for_pin,
+                        &db,
+                        &wt_for_pin,
+                        &repo_root,
+                        explicit_env.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|error| format!("could not pin agent run environment: {error}"))?
+                .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            if cap != "agents.run" && let Some(env_name) = exec_env {
                 let path = worktree.to_string();
                 let env = env_name.to_string();
                 tokio::task::spawn_blocking(move || {
@@ -1047,7 +1077,7 @@ async fn fetch_state(
                 "final_message": null,
                 "duration_ms": thegn_core::time_policy::saturating_i64(elapsed_ms),
                 "exit_status": null,
-                "exec_env": exec_env,
+                "exec_env": pinned_exec_env.or_else(|| exec_env.map(str::to_string)),
             }))
         }
         "worktrees.create" => {
@@ -2208,10 +2238,12 @@ api_key = "mcp-token-sentinel-9e0"
     fn agent_dispatch_is_not_listed_over_a_scoped_token() {
         let write = allowed_state_caps(ScopeSet::parse("write"), false);
         assert!(write.contains(&"agent.dispatch"));
+        assert!(write.contains(&"agents.run"));
         let local = super::without_local_orchestration(write.clone(), false);
         assert!(local.contains(&"agent.dispatch"));
         let token = super::without_local_orchestration(write, true);
         assert!(!token.contains(&"agent.dispatch"));
+        assert!(!token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
     }
 }

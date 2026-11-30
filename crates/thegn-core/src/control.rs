@@ -435,6 +435,8 @@ pub enum Verb {
     DispatchesPut,
     /// Launch and durably track one configured worker through the native agent path.
     AgentDispatch,
+    /// Launch one headless sandboxed worker and record its dispatch row.
+    AgentRun,
     /// Advance a dispatch's status on the roster.
     DispatchesSetStatus,
     /// Report whether a roster row's handoff artifact is real — exists in the
@@ -623,6 +625,7 @@ impl Verb {
         Verb::DispatchesList,
         Verb::DispatchesPut,
         Verb::AgentDispatch,
+        Verb::AgentRun,
         Verb::DispatchesSetStatus,
         Verb::DispatchesVerify,
         Verb::DispatchesWait,
@@ -764,6 +767,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::IssuesComment
         | Verb::DispatchesPut
         | Verb::AgentDispatch
+        | Verb::AgentRun
         | Verb::DispatchesSetStatus
         | Verb::DispatchesReport
         | Verb::DispatchesNote
@@ -1264,6 +1268,7 @@ mod tests {
             IssuesComment,
             DispatchesPut,
             AgentDispatch,
+            AgentRun,
             DispatchesSetStatus,
             DispatchesReport,
             DispatchesNote,

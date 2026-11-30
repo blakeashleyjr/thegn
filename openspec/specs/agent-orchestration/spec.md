@@ -26,6 +26,15 @@ and final_message MUST be null. The MCP audit event for the call MUST NOT carry
 the task text: it MUST use the same length-and-digest marker as the other
 free-text arguments, while the identifying fields survive unchanged.
 
+The same launch capability SHALL also be exposed as `agents.run`, with the
+same write scope, arguments, admission checks, durable row, and response shape.
+This spelling gives orchestrators an explicit run tool alongside the existing
+`agent.dispatch` name.
+
+`agents.run` SHALL apply the same environment selection as `thegn agent run`:
+an explicit `exec_env` must be configured and owner-allowlisted; otherwise an
+unbound worktree is pinned to `pipeline` when that environment exists.
+
 #### Scenario: A write-scoped MCP caller dispatches a configured worker
 
 - **WHEN** a caller with write scope supplies a configured agent, an existing
