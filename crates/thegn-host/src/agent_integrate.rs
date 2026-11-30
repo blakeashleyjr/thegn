@@ -1,9 +1,8 @@
 //! Out-of-the-box agent integration inside a remote environment (THE-2714).
 //!
 //! After the provisioning steps that install the coding agents and carry their
-//! logins, this wires each agent in the sandbox the same way `thegn mcp wire`
-//! does on the host, and seeds the everyday `thegn` skill into the agent's
-//! user-level skill folder:
+//! logins, this removes unusable host-generated MCP entries and seeds the
+//! everyday `thegn` skill into the agent's user-level skill folder:
 //!
 //! * **MCP.** Remove thegn's marked entries from each agent's settings in the
 //!   sandbox. The resident bridge is host-managed and has no scoped control
@@ -88,7 +87,7 @@ fn without_thegn_settings(
     let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true)?;
     let changed = outcomes
         .iter()
-        .any(|(_, o)| !matches!(o, wire::WireOutcome::Unchanged));
+        .any(|(_, outcome)| matches!(outcome, wire::WireOutcome::Removed));
     Ok(changed.then_some(text))
 }
 
@@ -327,6 +326,25 @@ mod tests {
                 "second cleanup is a no-op ({format:?})"
             );
             assert!(cleaned.contains(user_setting), "{cleaned}");
+        }
+    }
+
+    #[test]
+    fn cleanup_without_managed_entries_does_not_rewrite_settings() {
+        for (format, container, body) in [
+            (
+                WireFormat::Json,
+                &["mcpServers"][..],
+                "{\"theme\":\"dark\"}",
+            ),
+            (WireFormat::Toml, &["mcp_servers"][..], "model = \"x\"\n"),
+            (WireFormat::Yaml, &["mcp_servers"][..], "model: x\n"),
+        ] {
+            assert_eq!(
+                without_thegn_settings(format, container, body).unwrap(),
+                None,
+                "clean settings stay untouched ({format:?})"
+            );
         }
     }
 
