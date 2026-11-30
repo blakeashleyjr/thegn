@@ -4658,6 +4658,18 @@ mod tests {
     }
 
     #[test]
+    fn api_06_plugin_localized_row_text_survives_runtime_update() {
+        let mut state = state_with(vec![row_spec("p", "ci")]);
+        let supplied_text = "作業完了: 100%";
+        let update = row_params(serde_json::json!([
+            {"worktree": "main", "text": supplied_text, "role": "Good"}
+        ]));
+
+        assert_eq!(apply_row_update(&mut state, "p", &update), Ok(true));
+        assert_eq!(row_value(&state, "main").unwrap().text, supplied_text);
+    }
+
+    #[test]
     fn row_ttl_expires_at_deadline_and_damages_sidebar() {
         let mut state = state_with(vec![row_spec("p", "ci")]);
         let before = std::time::Instant::now();

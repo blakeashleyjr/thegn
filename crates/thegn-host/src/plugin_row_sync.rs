@@ -148,6 +148,19 @@ mod tests {
     }
 
     #[test]
+    fn api_06_plugin_text_is_preserved_verbatim_by_the_host_projection() {
+        let supplied_text = "作業完了: 100%";
+        let mut rows = vec![row(Some("/wt/a"), "feat/a")];
+        let snap = snapshot(&[("ci", "status", "/wt/a", supplied_text)]);
+        let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
+
+        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+
+        assert_eq!(texts(&projected["/wt/a"]), [supplied_text]);
+        assert_eq!(texts(&rows[0].plugin_fields), [supplied_text]);
+    }
+
+    #[test]
     fn projects_values_onto_pipeline_worktree_rows() {
         let mut pipeline = row(Some("/wt/pipeline"), "feat/pipeline");
         pipeline.kind = RowKind::PipelineWorktree;

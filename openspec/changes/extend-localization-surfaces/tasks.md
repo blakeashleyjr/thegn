@@ -48,12 +48,43 @@
 
 ## Milestone 6 — plugin strings
 
-- [ ] Specify versioned namespaced keys, fallback text, locale selection,
-      sanitization, size/budget limits, and compatibility behavior.
-- [ ] Implement registration/render integration and contract tests without
-      allowing plugins to mutate host bundles.
+- [x] Decide and document API 0.6's plain-text plugin localization behavior;
+      add runtime and projection fixtures proving supplied text remains
+      literal, with existing API negotiation/schema coverage.
+- [x] Document the versioning, fallback, size, and compatibility requirements
+      for any future locale-keyed plugin contract.
+- [ ] Implement a future locale-keyed contract only under a separately
+      negotiated API version; API 0.6 continues to carry plain text.
 
 ## Validation
 
-- [ ] Run focused core/host tests, literal/help ratchets, schema checks, strict
-      OpenSpec validation, and the full repository gate for each milestone.
+- [ ] Run focused core/host tests, literal/help ratchets, schema checks, and
+      the full repository gate for each milestone.
+- [x] Run strict OpenSpec validation for this change.
+
+## Handoff — 2026-11-30
+
+- Decision and source: API 0.6 carries plugin-selected plain text without host
+  locale negotiation or catalog lookup; see `docs/extending/plugin.md` and the
+  API 0.6 requirement above. Future locale bundles require a negotiated API
+  version.
+- Added runtime and host projection fixtures:
+  `api_06_plugin_localized_row_text_survives_runtime_update` in
+  `crates/thegn-host/src/handlers/plugins.rs` exercises the plugin update
+  handler and confirms the plugin's Japanese text is retained;
+  `api_06_plugin_text_is_preserved_verbatim_by_the_host_projection` in
+  `crates/thegn-host/src/plugin_row_sync.rs`. Existing API schema and version
+  negotiation coverage remains in `thegn_core::plugin_api` tests
+  `api_version_schema_matches_unchanged_string_wire_format` and
+  `negotiation_rejects_extensions_newer_than_the_manifest_api`.
+- `rustfmt --edition 2024 --check`, `git diff --check`, and
+  `openspec validate extend-localization-surfaces --strict` passed. Targeted
+  nextest and host clippy were attempted through `macrun.sh`, but could not
+  start: SSH rejected `/home/blake/.ssh/config` for bad owner/permissions
+  while shipping the base commit. Both checks remain unverified until the Mac
+  bridge can connect.
+- Remaining: full native chrome catalog coverage and ratchet cleanup, shared
+  locale-aware time/date, RTL/restart guidance and end-to-end coverage,
+  localized help, CLI locale invariance, future locale-bundle schema and
+  negotiation coverage if that contract is pursued, pseudolocale visual e2e,
+  and full workspace CI.
