@@ -75,9 +75,9 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **`sealed-tunnel` refuses to launch when a VPN is configured.** Use `sealed`
   without the tunnel requirement, or resolve the VPN configuration before
   retrying; see [[sandboxing]].
-- **Allow/block lists (`network_allow`, `network_block`) are advisory
-  everywhere, except Sprites, where they are translated to its own policy
-  API.** See [[sandbox-network]].
+- **Allow/block lists (`network_allow`, `network_block`) are advisory on local
+  backends and enforced through policy APIs on Sprites and Vercel.** See
+  [[sandbox-network]].
 - **A VPN sidecar routes traffic but is not an exclusive route; it does not
   confine the sandbox.** See [[sandbox-network]].
 - **`network_audit` is a podman `network` event feed (attach/detach), not a

@@ -112,8 +112,8 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
   metadata endpoints.
 - The network namespace on bwrap. With `network = "nat"` it is the host's, so
   abstract unix sockets and localhost TCP are reachable.
-- ⚠ Shared read-write toolchain caches that your host later executes (`.rustup`,
-  the cargo registry and git caches, pre-commit caches).
+- ⚠ Shared read-only toolchain and package caches (`.rustup`, the cargo
+  registry and git caches) may contain artifacts your host later executes.
 - ⚠ A shared `.git` that stays writable in some launches (see Git and landing).
 - ⚠ On bwrap, a bind source is resolved by path when the pane starts, not
   when thegn checks it. A writable mount that contains another mount's source
@@ -122,10 +122,10 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
 
 `sealed` lists the shared kernel as its limit. Its gaps:
 
-- ⚠ Today sealed profiles share the host's read-write toolchain and package
-  caches (`.rustup`, the cargo registry and git caches, pre-commit and nix
-  caches), which your host later executes. Local tools work; the caches are warm
-  and not private.
+- ⚠ Today sealed profiles share the host's read-only toolchain and package
+  caches (`.rustup`, the cargo registry and git caches, and nix caches), which
+  your host later executes. Hook and compiler caches are private to each
+  sandbox. Local tools work; the shared package caches are warm and not private.
 - ⚠ In linked mode a sandbox can rewrite the shared object store.
 - ⚠ There is no private copy of the workspace yet.
 - ⚠ On bwrap, a bind source is resolved by path when the pane starts, not
@@ -196,7 +196,7 @@ hooks read-only.
 Your interactive panes (worktree shells, interactive agent panes, terminal tabs,
 tools you start yourself) use `standard` by default. That is an accident guard.
 Untrusted and headless launches are the untrusted classes of the sandbox security
-programme ([THE-791](https://linear.app/example/issue/THE-791/sandbox-security-programme-private-workspaces-enforceable-policy)).
+programme (THE-791).
 
 The target default for every untrusted class is `sealed`, private copy, private
 home, `offline` (or the `agent` preset for agents), and no credentials. A later change
