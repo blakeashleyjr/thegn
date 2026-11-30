@@ -15,7 +15,7 @@ forced removal, but its test only exercised the selection helpers.
 - Forced `wt rm` skips remote observations and may identify a matching remote
   row by its recorded branch when the caller supplies its branch name.
 - Added caller-level regressions for `env up` selection resolution and `agent
-  run` env pinning/resolution, alongside the existing core clamp and forced
+run` env pinning/resolution, alongside the existing core clamp and forced
   removal helper tests.
 
 ## Verification
@@ -25,7 +25,7 @@ forced removal, but its test only exercised the selection helpers.
 - `cargo fmt --all -- --check`, `git diff --check`, and `just delivery-check`
   pass. The delivery check validates schemas, ownership, docs and ratchets.
 - `RUSTC_WRAPPER= cargo test -p thegn-core
-  stable_clamp_keeps_a_host_pinned_ssh_env_target` passed.
+stable_clamp_keeps_a_host_pinned_ssh_env_target` passed.
 - `RUSTC_WRAPPER= cargo test -p thegn-host host_pinned_ssh_target` could not
   reach test execution: `whisper-rs-sys` failed in its native build because
   Clang could not find `stdio.h`, and the C build's `sccache` invocation was

@@ -62,7 +62,7 @@
   records the original reaper test passing before this review strengthened it
   to exercise the spawn wrapper.
 - `cargo check -p thegn-svc --lib --no-default-features --target
-  x86_64-pc-windows-gnu` passes and compiles the non-Unix `taskkill` branch. It
+x86_64-pc-windows-gnu` passes and compiles the non-Unix `taskkill` branch. It
   reports the existing `thegn-core::fsperm::owner_uid_allowed` dead-code
   warning.
 - Review commit creation was retried and remains blocked by the read-only
