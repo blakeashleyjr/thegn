@@ -66,21 +66,23 @@ Or install a published Linux x86_64 release tarball with the same commands as
 distributions, and put `$HOME/.local/bin` on `PATH`:
 
 ```sh
-TAG="$(gh release list --repo blakeashleyjr/thegn --exclude-drafts --limit 100 --json tagName --jq '.[0].tagName')"
+TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-gh release download "$TAG" --repo blakeashleyjr/thegn --pattern "$ARCHIVE" --pattern "$CHECKSUM"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
 sha256sum -c "$CHECKSUM"
-gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
-The tarball commands need the GitHub CLI (`gh auth login`); alternatively
-download the archive and `.sha256` in a browser (see
-[Prebuilt binary](#prebuilt-binary-no-nix)).
+Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
+page][releases]. The optional `gh attestation verify "$ARCHIVE" --repo
+blakeashleyjr/thegn` command checks build provenance and requires GitHub CLI
+authentication.
 
 ### 2. Prerequisites
 
@@ -366,31 +368,34 @@ the pinned nixpkgs has dropped `x86_64-darwin`, so the flake declares
 Release archives are attached to [each published release][releases], starting
 for every alpha: Linux x86_64 (GNU and musl) and macOS aarch64 (Apple
 silicon). Intel macOS has no release binary. On Linux x86_64, install the GNU
-or musl archive for your system. For example, with GitHub CLI installed and authenticated
-(`gh auth login`), this downloads the GNU archive and its checksum for the
-newest published release:
+or musl archive for your system. Set `TAG` to the tag shown on the [releases
+page][releases]; the following downloads the GNU archive and its checksum
+without GitHub CLI:
 
 ```sh
-TAG="$(gh release list --repo blakeashleyjr/thegn --exclude-drafts --limit 100 --json tagName --jq '.[0].tagName')"
+TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-gh release download "$TAG" --repo blakeashleyjr/thegn --pattern "$ARCHIVE" --pattern "$CHECKSUM"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
 sha256sum -c "$CHECKSUM"
-gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 The musl build is statically linked and works on any Linux distribution. The
 GNU build needs glibc 2.28 or newer (Debian 10+, Ubuntu 18.10+, RHEL 8+); on
-anything older, use the musl archive. The archive contains only `thegn` at its root, so
-run `thegn` (the flake package and `./install.sh` also provide the `tg` alias).
-Put `$HOME/.local/bin` on `PATH` if it is not already there. The `.sha256`
-sidecar checks the archive digest, and
-`gh attestation verify` checks its build provenance. You can also download the
-archive and sidecar in a browser and run the verification commands locally.
+anything older, use the musl archive. The archive contains `thegn`,
+`thegn-musl`, `README.md` and licence files at its root. Keep `thegn-musl`
+beside `thegn`: the host looks for that sibling executable when starting the
+remote bridge used by Sprites and Vercel environments. The `.sha256` sidecar
+checks the archive digest. Optionally, run
+`gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn` to check its
+build provenance; this extra check requires GitHub CLI authentication. Put
+`$HOME/.local/bin` on `PATH` if it is not already there.
 `git` is required at runtime. `fzf` or `gum`, `yazi`, `gdu`, `lazygit` and
 `gh` are optional for their related pickers, files drawer, worktree-size
 inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff
@@ -399,9 +404,13 @@ highlighting is built in. The flake wraps these optional tools onto `PATH`.
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
 does not quarantine its downloads, so this needs no extra step. The
 `aarch64-apple-darwin` release tarball works too, but it is not yet signed or
-notarized, so a copy downloaded through a browser is quarantined by
-Gatekeeper; run `xattr -d com.apple.quarantine ./thegn` once before it will
-launch. The formula lives in the
+notarized, so downloads are quarantined by Gatekeeper. To install it manually,
+use `TARGET=aarch64-apple-darwin` in the download commands above and verify
+with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
+then install both in the same directory (for example,
+`$HOME/.local/bin`). If downloaded through a browser, clear quarantine on both
+with `xattr -d com.apple.quarantine ./thegn ./thegn-musl` before launching.
+The formula lives in the
 [`homebrew-thegn`](https://github.com/blakeashleyjr/homebrew-thegn) tap and is
 updated each release. AUR publication is pending owner setup. Nix store paths and the locally generated `thegn.app` are
 not quarantined, so neither hits that. The reasoning is in

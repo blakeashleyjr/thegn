@@ -13,7 +13,8 @@ project, worktree, and pane position.
 ## First-run checklist
 
 1. Install git, then start `thegn`. The flake and `./install.sh` also install
-   `tg`; the release tarball contains only `thegn`. To try it without
+   `tg`; release tarballs contain `thegn` and the adjacent `thegn-musl`
+   remote bridge. To try it without
    installing, run the flake's default app with
    `nix run github:blakeashleyjr/thegn`.
 2. The first launch opens the [[onboarding]] tour: the workspace model, a

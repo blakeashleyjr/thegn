@@ -50,27 +50,30 @@ ones you want from Ubuntu or their upstream releases.
 
 ## 4. Install the release tarball
 
-Run these inside the Ubuntu shell. They are the same commands as the README's
-prebuilt-binary section, and they verify the checksum and the GitHub
-attestation before installing:
+Run these inside the Ubuntu shell. Replace the tag placeholder with the
+published release tag shown on the GitHub releases page. These commands
+download and verify the archive without GitHub CLI:
 
 ```sh
-TAG="$(gh release list --repo blakeashleyjr/thegn --exclude-drafts --limit 100 --json tagName --jq '.[0].tagName')"
+TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-gh release download "$TAG" --repo blakeashleyjr/thegn --pattern "$ARCHIVE" --pattern "$CHECKSUM"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
 sha256sum -c "$CHECKSUM"
-gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
-The `gh` commands need the GitHub CLI signed in (`gh auth login`). Without it,
-download the archive and its `.sha256` from the release page in a Windows
-browser, then copy them into the Linux home. If you are on an older
-distribution, use the musl archive instead (`x86_64-unknown-linux-musl`).
+The archive includes `thegn`, `thegn-musl`, `README.md` and licence files.
+Keep the two binaries in the same directory; the host finds the remote bridge
+as a sibling of `thegn`. To optionally verify build provenance, run
+`gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn` (requires the
+GitHub CLI and authentication). If you are on an older distribution, use the
+musl archive instead (`x86_64-unknown-linux-musl`).
 
 Make sure `$HOME/.local/bin` is on `PATH` (Ubuntu's default `~/.profile` adds
 it when the directory exists at login; open a new shell after creating it).
