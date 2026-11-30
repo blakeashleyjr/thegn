@@ -122,7 +122,8 @@ fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
     let on_destroy = Arc::clone(&destroyed);
     let on_destroy_name = Arc::clone(&destroyed_name);
     let result = {
-        let _created = ProvisionedSandbox::new(
+        let _created = provision_guard_for_ensure_result(
+            true,
             "fresh-sandbox".to_string(),
             Box::new(move |name| {
                 on_destroy.fetch_add(1, Ordering::SeqCst);
@@ -131,7 +132,8 @@ fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.to_string());
                 Ok(())
             }),
-        );
+        )
+        .expect("a sandbox created by ensure_exists must receive a rollback guard");
         crate::provider_git::seed_from_bundle_with(
             &FailingSeedTransport,
             worktree.to_str().unwrap(),

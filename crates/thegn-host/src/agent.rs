@@ -3737,12 +3737,14 @@ fn provision_provider_env_inner(
                 worktree,
                 name_override.is_none() && !credential_free,
             )?;
+            commit_provisioned_sandbox(&mut created_sandbox);
             return Ok(ProvisionOutcome::ready(None));
         }
         journal::PhaseAction::AlreadyDone => {
             if let Err(error) = journal::clear(&id) {
                 tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed provision journal");
             }
+            commit_provisioned_sandbox(&mut created_sandbox);
             return Ok(ProvisionOutcome::ready(None));
         }
         journal::PhaseAction::Abandon => {
@@ -3750,6 +3752,7 @@ fn provision_provider_env_inner(
                 tracing::debug!(target: "thegn::provider", %id, %error, "could not clear abandoned provision journal");
             }
             crate::provider_workdir::clear_provisioned(&id);
+            commit_provisioned_sandbox(&mut created_sandbox);
             return Ok(ProvisionOutcome::not_provisioned());
         }
         journal::PhaseAction::ReportPending => {
@@ -3772,6 +3775,7 @@ fn provision_provider_env_inner(
                     None
                 }
             };
+            commit_provisioned_sandbox(&mut created_sandbox);
             return Ok(ProvisionOutcome::pending(&id, lease));
         }
         journal::PhaseAction::RunAll
@@ -4398,9 +4402,7 @@ fn provision_provider_env_inner(
         if i == fg_len && !deferred_only && !tail_done {
             let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref())?;
             if phase == Phase::Foreground && journaled {
-                if let Some(guard) = created_sandbox.take() {
-                    guard.commit();
-                }
+                commit_provisioned_sandbox(&mut created_sandbox);
                 return Ok(ProvisionOutcome {
                     provisioned: true,
                     checkpoint: None,
@@ -4576,9 +4578,7 @@ fn provision_provider_env_inner(
 
     if !deferred_only && !tail_done {
         fg_tail(base_checkpoint.as_deref())?;
-        if let Some(guard) = created_sandbox.take() {
-            guard.commit();
-        }
+        commit_provisioned_sandbox(&mut created_sandbox);
         return Ok(ProvisionOutcome::ready(base_checkpoint));
     }
 
@@ -4606,6 +4606,7 @@ fn provision_provider_env_inner(
             {
                 tracing::warn!(target: "thegn::provider", %id, %error, "could not revoke cancelled sandbox credential");
             }
+            commit_provisioned_sandbox(&mut created_sandbox);
             return Ok(ProvisionOutcome::not_provisioned());
         }
     }
@@ -4652,9 +4653,7 @@ fn provision_provider_env_inner(
             lease: None,
         })
     };
-    if let Some(guard) = created_sandbox.take() {
-        guard.commit();
-    }
+    commit_provisioned_sandbox(&mut created_sandbox);
     Ok(ProvisionOutcome {
         provisioned: true,
         checkpoint: base_checkpoint,
@@ -5351,6 +5350,12 @@ fn provision_guard_for_ensure_result(
     destroy: ProvisionDestroyFn,
 ) -> Option<ProvisionedSandbox> {
     created.then(|| ProvisionedSandbox::new(name, destroy))
+}
+
+fn commit_provisioned_sandbox(guard: &mut Option<ProvisionedSandbox>) {
+    if let Some(guard) = guard.take() {
+        guard.commit();
+    }
 }
 
 impl Drop for ProvisionedSandbox {
