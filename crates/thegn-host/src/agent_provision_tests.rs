@@ -59,6 +59,98 @@ fn provision_guard_destroy_failure_does_not_panic() {
     drop(guard);
 }
 
+struct FailingSeedTransport;
+
+impl crate::provider_git::SeedTransport for FailingSeedTransport {
+    fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+        if script.contains("TG-SEED-ERROR") {
+            Ok((
+                70,
+                "TG-SEED-ERROR:clone\nCould not read missing-parent".to_string(),
+            ))
+        } else {
+            Ok((0, String::new()))
+        }
+    }
+
+    fn write(&self, _path: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn label(&self) -> String {
+        "seed failure test".to_string()
+    }
+}
+
+#[test]
+fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["init", "-q", "-b", "lane"]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args([
+        "-c",
+        "commit.gpgsign=false",
+        "config",
+        "user.name",
+        "Seed Test",
+    ]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args([
+        "-c",
+        "commit.gpgsign=false",
+        "config",
+        "user.email",
+        "seed@example.invalid",
+    ]);
+    assert!(git.status().unwrap().success());
+    std::fs::write(worktree.join("seed.txt"), "seed\n").unwrap();
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["add", "seed.txt"]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"]);
+    assert!(git.status().unwrap().success());
+
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let destroyed_name = Arc::new(Mutex::new(None));
+    let on_destroy = Arc::clone(&destroyed);
+    let on_destroy_name = Arc::clone(&destroyed_name);
+    let result = {
+        let _created = ProvisionedSandbox::new(
+            "fresh-sandbox".to_string(),
+            Box::new(move |name| {
+                on_destroy.fetch_add(1, Ordering::SeqCst);
+                *on_destroy_name
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.to_string());
+                Ok(())
+            }),
+        );
+        crate::provider_git::seed_from_bundle_with(
+            &FailingSeedTransport,
+            worktree.to_str().unwrap(),
+            "/workspace",
+            "lane",
+        )
+    };
+
+    let error = result.expect_err("the forced seed failure must fail provisioning");
+    assert!(format!("{error:#}").contains("TG-SEED-ERROR:clone"));
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *destroyed_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some("fresh-sandbox".to_string())
+    );
+}
+
 #[test]
 fn provision_preexisting_sandbox_is_not_destroyed() {
     let calls = Arc::new(AtomicUsize::new(0));

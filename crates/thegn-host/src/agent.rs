@@ -3596,6 +3596,23 @@ fn provision_provider_env_inner(
         }
     };
     tracing::debug!(target: "thegn::startup", %id, created, "sandbox ensured");
+    // A new provider instance is billable immediately. Keep it under rollback
+    // until the required provisioning steps (including repository seeding) pass.
+    let destroy_config = pc.clone();
+    let destroy_owner = owner.clone();
+    let mut created_sandbox = provision_guard_for_ensure_result(
+        created,
+        id.clone(),
+        Box::new(move |sandbox_name| {
+            let destroy_provider = crate::provider_factory::provider_for_named_owned(
+                &destroy_config,
+                sandbox_name,
+                destroy_owner.as_deref(),
+            )
+            .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
+            block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })
+        }),
+    );
 
     // A freshly created sprite cold-boots (Firecracker) for a few seconds; gate the
     // first fs/exec on a bounded readiness probe so we don't race the boot — the
@@ -4381,6 +4398,9 @@ fn provision_provider_env_inner(
         if i == fg_len && !deferred_only && !tail_done {
             let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref())?;
             if phase == Phase::Foreground && journaled {
+                if let Some(guard) = created_sandbox.take() {
+                    guard.commit();
+                }
                 return Ok(ProvisionOutcome {
                     provisioned: true,
                     checkpoint: None,
@@ -4556,6 +4576,9 @@ fn provision_provider_env_inner(
 
     if !deferred_only && !tail_done {
         fg_tail(base_checkpoint.as_deref())?;
+        if let Some(guard) = created_sandbox.take() {
+            guard.commit();
+        }
         return Ok(ProvisionOutcome::ready(base_checkpoint));
     }
 
@@ -4629,6 +4652,9 @@ fn provision_provider_env_inner(
             lease: None,
         })
     };
+    if let Some(guard) = created_sandbox.take() {
+        guard.commit();
+    }
     Ok(ProvisionOutcome {
         provisioned: true,
         checkpoint: base_checkpoint,
@@ -5336,7 +5362,7 @@ impl Drop for ProvisionedSandbox {
                 target: "thegn::sandbox",
                 %error,
                 name = %self.name,
-                "could not destroy a provider sandbox created by a refused launch"
+                "could not destroy a provider sandbox whose provisioning did not complete"
             );
         }
     }

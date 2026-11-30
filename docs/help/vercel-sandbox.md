@@ -44,7 +44,8 @@ size = "2"
 ## What works
 
 - Terminal panes (an interactive PTY) and headless agent lanes.
-- The repo is copied in as a git bundle. Nothing is cloned inside the VM.
+- The repo is copied in as a git bundle, or as a boundary-aware Git pack when
+  the local checkout is shallow. Nothing is cloned from an origin inside the VM.
 - A stopped sandbox resumes when you open a pane. The alpha.144 live proof
   confirms Vercel reports it running after resume; filesystem persistence
   across resume has not been verified live.

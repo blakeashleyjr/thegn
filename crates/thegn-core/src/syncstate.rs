@@ -433,6 +433,37 @@ pub fn bundle_seed_script(
     )
 }
 
+/// Seed an empty sandbox from a pack plus its shallow-boundary file. Git
+/// bundles cannot represent the boundary of a shallow source clone.
+pub fn shallow_seed_script(
+    workdir: &str,
+    staged_pack: &str,
+    staged_shallow: &str,
+    branch: &str,
+    expected_oid: &str,
+) -> String {
+    let wd = sh_quote(workdir);
+    let pack = sh_quote(staged_pack);
+    let shallow = sh_quote(staged_shallow);
+    let br = sh_quote(branch);
+    let oid = sh_quote(expected_oid);
+    format!(
+        "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
+         cleanup() {{ rm -f -- {pack} {shallow} || fail cleanup; rmdir -- \"$(dirname -- {pack})\" 2>/dev/null || :; }}; \
+         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ]; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         [ -s {pack} ] && [ -f {shallow} ] || fail artifact_validation; \
+         mkdir -p -- {wd} || fail workdir; \
+         [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+         git -C {wd} init -q 2>&1 || fail init; \
+         if [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
+         git -C {wd} index-pack --stdin < {pack} 2>&1 || fail index; \
+         git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
+         git -C {wd} checkout -q {br} 2>&1 || fail checkout; \
+         [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] || fail verify; \
+         cleanup; echo 'TG-SEED-OK seeded'"
+    )
+}
+
 /// Scratch ref a non-empty sandbox workdir fetches the seed bundle into before
 /// fast-forwarding the branch.
 pub const SEED_SCRATCH_REF: &str = "refs/thegn/seed";
@@ -575,6 +606,22 @@ mod tests {
             !s.contains("--force") && !s.contains("+refs/"),
             "never forced"
         );
+    }
+
+    #[test]
+    fn shallow_seed_script_preserves_boundary_and_checks_tip() {
+        let script = shallow_seed_script(
+            "/work/it's here",
+            "/tmp/st g/seed.pack",
+            "/tmp/st g/seed.shallow",
+            "feat/x",
+            OID,
+        );
+        assert!(script.contains("index-pack --stdin"));
+        assert!(script.contains("cp -- '/tmp/st g/seed.shallow'"));
+        assert!(script.contains("update-ref refs/heads/'feat/x'"));
+        assert!(script.contains("TG-SEED-ERROR:checkout"));
+        assert!(script.contains(OID));
     }
 
     #[test]
