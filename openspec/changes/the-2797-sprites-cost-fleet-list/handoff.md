@@ -27,7 +27,7 @@ placement OpenSpec, CLI contract, and help text describe the behavior.
 - Mac bridge `cargo check -p thegn-host`, host clippy, and both focused nextest
   filters were attempted after the review fix. Each failed before execution:
   `macrun: could not ship base b14905a31111386b53eee7203926143309124e68 to the
-  Mac` (SSH says the repository could not be accessed). No local build or tests
+Mac` (SSH says the repository could not be accessed). No local build or tests
   were run, per the issue rules.
 - CodeGraph `just graph-find row_cost` could not sync because its database was
   locked; the semantic-map MCP rejected the local daemon schema mismatch.

@@ -33,9 +33,9 @@
   with `RUSTC_WRAPPER=` entered `Checking thegn-host` but produced no further
   output and was stopped.
 - `rustfmt --check --edition 2024 crates/thegn-host/src/agent.rs
-  crates/thegn-host/src/agent_provision_tests.rs` passed.
+crates/thegn-host/src/agent_provision_tests.rs` passed.
 - `RUSTC_WRAPPER= cargo nextest run -p thegn-host
-  provision_failure_rollback_destroys_the_new_sandbox_once` compiled the host
+provision_failure_rollback_destroys_the_new_sandbox_once` compiled the host
   crate during a cold dependency build, then the execution runtime timed out
   before returning a test result. Treat the test result as inconclusive.
 - The rollback and egress tests are present in
