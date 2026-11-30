@@ -1565,15 +1565,13 @@ mod tests {
         let existing = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-a"),
             ..rec("tg-a-x1", "creating")
-                    worktree: String::new(),
-};
+        };
         reserve_new_at(tmp.path(), &existing, 5, ReserveScope::All).unwrap();
 
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-                    worktree: String::new(),
-};
+        };
         assert!(matches!(
             reserve_new_at(tmp.path(), &candidate, 5, ReserveScope::All),
             Err(ReserveError::OwnedByOther { name }) if name == "tg-a-x1"
@@ -1748,8 +1746,7 @@ mod tests {
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-                    worktree: String::new(),
-};
+        };
 
         assert!(matches!(
             reserve_at(dir, &candidate, 0, ReserveScope::All),
@@ -1766,8 +1763,7 @@ mod tests {
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-                    worktree: String::new(),
-};
+        };
 
         reserve_at(dir, &candidate, 5, ReserveScope::All).unwrap();
 
