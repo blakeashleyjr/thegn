@@ -2080,6 +2080,15 @@ fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
     );
     for (field, set) in [
         (
+            "memory_high_off",
+            Box::new(|s: &mut SandboxSpec| s.limits.memory_high = Some("off".into()))
+                as Box<dyn Fn(&mut SandboxSpec)>,
+        ),
+        (
+            "memory_swap_off",
+            Box::new(|s| s.limits.memory_swap = Some("off".into())),
+        ),
+        (
             "cpu_total_off",
             Box::new(|s: &mut SandboxSpec| s.limits.cpu_total = Some("off".into()))
                 as Box<dyn Fn(&mut SandboxSpec)>,
