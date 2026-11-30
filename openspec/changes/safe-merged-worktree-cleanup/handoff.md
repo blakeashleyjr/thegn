@@ -1,6 +1,6 @@
 # THE-596 follow-up handoff
 
-Date: 2026-11-30  
+Date: 2026-11-30
 Worktree head reviewed: `58cfb657700299b2711337cb7449f6921f82e65b`
 
 ## Decision
@@ -31,9 +31,13 @@ and [Git files ref backend](https://github.com/git/git/blob/master/refs/files-ba
 
 - `git diff --check`: passed.
 - `rustfmt --check crates/thegn-host/src/merge_sweep.rs`: passed.
-- Targeted nextest and host clippy via `lanes/macrun.sh`: not run; both bridge
-  invocations stopped before shipping because SSH rejected
-  `/home/blake/.ssh/config` permissions.
+- Review follow-up: `git diff --check` passed after removing trailing
+  whitespace from this handoff; the branch hold message and its output test
+  agree with the retained-hold path in `crates/thegn-host/src/merge_sweep.rs`.
+- `cargo check -p thegn-host`, host clippy, and the targeted
+  `report_lines_keep_every_existing_message_text` nextest run were each
+  attempted through `lanes/macrun.sh`. All three stopped before shipping
+  because SSH rejected `/home/blake/.ssh/config` permissions.
 
 ## Remaining
 
