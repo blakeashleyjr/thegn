@@ -764,6 +764,41 @@ invisible format characters (such as bidirectional overrides) with `�`
 (U+FFFD). This prevents a branch name, path or remote message from injecting
 terminal escape sequences.
 
+## Headless agent runs
+
+Start an agent in a registered worktree without opening a visible pane:
+
+```sh
+thegn agent run --agent <role> --worktree <path> --prompt "<task>"
+thegn agent run --agent <role> --worktree <path> --brief-file task.md --var ISSUE=THE-123
+```
+
+Choose exactly one of `--prompt` and `--brief-file`. A brief file can use
+repeatable `--var KEY=VALUE` bindings. `--agent` accepts an `[[agents]]` or
+`[[tools]]` name, or a bare harness id when no entry has that name. Use
+`--backend <name>` to pin a configured backend, `--env <ENV>` to pin the
+worktree to an environment for this run, and `--track <ISSUE>` to record the
+run in the dispatch roster under an issue id.
+
+Add `--wait` to block for completion and print the output tail. The default
+wait limit is 3600 seconds; `--timeout <SECS>` changes it. A timeout leaves
+the agent session running. `--pull` fetches the agent's commits from a provider
+sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
+the agent exits; both require `--wait`. `--json` emits the run/session result
+as JSON. See [[environments]] for remote sandbox behavior and
+[[agent-integrations]] for backend selection.
+
+For a run started without `--wait`, inspect it later with exactly one target:
+
+```sh
+thegn agent result --row <dispatch-row>
+thegn agent result --session <session-id> --json
+```
+
+The result reports `running`, `exited` or `unknown` and an output tail; it
+does not wait. A still-running session exits with status 3. `--json` emits
+`row`, `session`, `status`, `exit_code`, `output_tail` and `tail_note`.
+
 ## Inspecting the setup
 
 `thegn agent list` is the one-screen answer to "what will actually run": one
