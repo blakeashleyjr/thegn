@@ -28,12 +28,13 @@
 //! CAS-advances, and syncs the checkouts.
 //!
 //! This module ships a `pre-merge-commit` hook that detects exactly that
-//! situation and refuses, pointing at `thegn integrate`. thegn installs it
-//! into the shared hooks dir (`core.hooksPath` → the canonical `.git/hooks`) at
-//! startup, on by default (`[git] merge_guard`). The hook is bind-mounted into
-//! sandboxes at the same path and fires for *any* `git merge`, including a raw
-//! one typed by a sandboxed agent — which thegn's own (host-side, always
-//! coherent) merges never need.
+//! situation and refuses, pointing at `thegn integrate`. After the owner
+//! records consent, thegn installs it into the shared hooks dir
+//! (`core.hooksPath` → the canonical `.git/hooks`) at startup; the feature is
+//! enabled by default (`[git] merge_guard`). Startup never prompts on the raw
+//! terminal. The hook is bind-mounted into sandboxes at the same path and fires
+//! for *any* `git merge`, including a raw one typed by a sandboxed agent — which
+//! thegn's own (host-side, always coherent) merges never need.
 //!
 //! `pre-merge-commit` runs in *every* worktree, so the script is doubly scoped:
 //! it acts only when `THEGN_SANDBOX` is set **and** it is running in the
@@ -453,8 +454,8 @@ pub enum Decision {
     Install,
     /// Leave the hooks dir untouched.
     Skip,
-    /// Never asked and nothing of ours is there: ask the owner first.
-    Ask,
+    /// No consent is recorded and no existing hook establishes prior consent.
+    ConsentRequired,
 }
 
 /// Pure startup decision. A hook of ours already on disk (any revision) keeps
@@ -468,7 +469,7 @@ pub fn decide(enabled: bool, ours_present: bool, consent: Option<bool>) -> Decis
         Some(true) => Decision::Install,
         Some(false) => Decision::Skip,
         None if ours_present => Decision::Install,
-        None => Decision::Ask,
+        None => Decision::ConsentRequired,
     }
 }
 
@@ -949,7 +950,7 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
 
     #[test]
     fn decide_never_installs_without_consent() {
-        assert_eq!(decide(true, false, None), Decision::Ask);
+        assert_eq!(decide(true, false, None), Decision::ConsentRequired);
         assert_eq!(decide(true, false, Some(true)), Decision::Install);
         assert_eq!(decide(true, false, Some(false)), Decision::Skip);
         assert_eq!(decide(true, true, None), Decision::Install);

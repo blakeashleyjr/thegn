@@ -510,6 +510,38 @@ fn since_process_ms() -> u64 {
         .map_or(0, |t| t.elapsed().as_millis() as u64)
 }
 
+/// Install after consent, or refresh a guard already installed by the owner.
+/// Runs on a blocking worker because git metadata and hook files use blocking I/O.
+fn install_merge_guard_if_consented(cwd: &std::path::Path) {
+    let common = thegn_core::util::git_common_dir(cwd);
+    if !common.is_dir() {
+        return;
+    }
+    let hooks = common.join("hooks");
+    let decision = thegn_core::merge_guard::decide(
+        true,
+        thegn_core::merge_guard::ours_present(&hooks),
+        thegn_core::merge_guard::consent(&common),
+    );
+    if decision != thegn_core::merge_guard::Decision::Install {
+        tracing::debug!(target: "thegn::startup", ?decision, "merge-guard hook not installed");
+        return;
+    }
+    match thegn_core::merge_guard::install(&hooks) {
+        Ok(plan) => tracing::debug!(
+            target: "thegn::startup",
+            ?plan,
+            dir = %hooks.display(),
+            "merge-guard hook"
+        ),
+        Err(e) => tracing::debug!(
+            target: "thegn::startup",
+            error = %e,
+            "merge-guard hook install skipped"
+        ),
+    }
+}
+
 pub async fn main(
     cli: crate::Cli,
     admitted: std::sync::Arc<thegn_core::config_admission::AdmittedConfig>,
@@ -902,34 +934,7 @@ pub async fn main(
     // files — blocking fs I/O that nothing in the first frame depends on.
     if cfg.git.merge_guard {
         let guard_cwd = cwd.clone();
-        tokio::task::spawn_blocking(move || {
-            let common = thegn_core::util::git_common_dir(&guard_cwd);
-            let hooks = common.join("hooks");
-            // Never create or modify a repo's hooks without a recorded "yes"
-            // (an already-installed guard of ours keeps being refreshed).
-            let decision = thegn_core::merge_guard::decide(
-                true,
-                thegn_core::merge_guard::ours_present(&hooks),
-                thegn_core::merge_guard::consent(&common),
-            );
-            if decision != thegn_core::merge_guard::Decision::Install {
-                tracing::debug!(
-                    target: "thegn::startup", ?decision, "merge-guard hook not installed"
-                );
-                return;
-            }
-            match thegn_core::merge_guard::install(&hooks) {
-                // Log the whole plan: `placement`/`restore_shim` are what tell you a
-                // pre-commit framework is in play, which is otherwise invisible until
-                // a merge fails.
-                Ok(plan) => tracing::debug!(
-                    target: "thegn::startup", ?plan, dir = %hooks.display(), "merge-guard hook"
-                ),
-                Err(e) => tracing::debug!(
-                    target: "thegn::startup", error = %e, "merge-guard hook install skipped"
-                ),
-            }
-        });
+        tokio::task::spawn_blocking(move || install_merge_guard_if_consented(&guard_cwd));
     }
     // Reconcile configured skills into persisted local worktrees. The adapter
     // immediately hands the bounded filesystem work to a Background thread;

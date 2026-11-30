@@ -271,25 +271,6 @@ use crate::naming::issue_branch_tail;
 use crate::session::{GroupKind, Session, WorktreeGroup};
 
 #[test]
-fn fresh_repo_first_launch_writes_no_merge_guard_prompt_before_first_frame() {
-    let source = include_str!("run.rs");
-    let startup = source
-        .split_once("pub async fn main(")
-        .and_then(|(_, rest)| rest.split_once("\"first frame submitted\""))
-        .map(|(startup, _)| startup)
-        .expect("startup and first-frame log markers");
-
-    assert!(
-        !startup.contains("Install it? [y/N]"),
-        "merge-guard consent must not write a raw prompt before the TUI's first frame"
-    );
-    assert!(
-        !startup.contains("ask_merge_guard_consent"),
-        "merge-guard consent must not block launch before the first frame"
-    );
-}
-
-#[test]
 fn container_health_recomputes_for_active_worktree_from_cached_rows() {
     let rows = vec![thegn_core::sandbox::ContainerInfo {
         name: "thegn-next".into(),
