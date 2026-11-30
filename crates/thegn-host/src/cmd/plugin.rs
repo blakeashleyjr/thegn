@@ -33,8 +33,8 @@ const LIVE_HEALTH_UNAVAILABLE: &str = "no attached compositor";
 const CONTAINMENT_NOTE: &str = concat!(
     "capabilities and scopes are protocol permissions, not containment: ",
     "a plugin with containment none runs unsandboxed as your user; ",
-    "containment bwrap confines it to its own directory, its state directory ",
-    "and its declared fs and network grants"
+    "the platform sandbox confines it to its own directory, its state ",
+    "directory and its declared fs and network grants"
 );
 
 fn containment_line(admitted: &AdmittedPlugin) -> String {
@@ -811,18 +811,28 @@ mod tests {
     }
 
     #[test]
-    fn sandboxed_plugin_lists_as_sandboxed_with_bwrap_containment() {
+    fn sandboxed_plugin_lists_with_platform_containment() {
         let mut plugin = inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
         plugin.spec.scopes.clear();
-        let admitted =
-            admitted_plugin_with(plugin, &Backend::Bwrap(PathBuf::from("/usr/bin/bwrap")));
+        let (backend, containment) = if cfg!(target_os = "macos") {
+            (
+                Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec")),
+                "sandbox-exec",
+            )
+        } else {
+            (Backend::Bwrap(PathBuf::from("/usr/bin/bwrap")), "bwrap")
+        };
+        let admitted = admitted_plugin_with(plugin, &backend);
         let row = list_row(&admitted);
         assert_eq!(row.trust, "sandboxed");
-        assert_eq!(serde_json::to_value(&row).unwrap()["containment"], "bwrap");
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["containment"],
+            containment
+        );
         assert!(
             inspection_lines(&admitted)
                 .iter()
-                .any(|line| line.starts_with("  containment: bwrap"))
+                .any(|line| line.starts_with(&format!("  containment: {containment}")))
         );
     }
 

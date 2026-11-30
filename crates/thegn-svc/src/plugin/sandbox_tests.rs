@@ -80,10 +80,16 @@ fn live_backend() -> Option<Backend> {
 /// stderr).
 fn run(fx: &Fixture, backend: &Backend, plugin: &LoadedPlugin) -> (bool, String, String) {
     let launch = resolve_launch_in(plugin, &fx.state, backend, &fx.host).unwrap();
-    assert_eq!(launch.containment, CONTAINMENT_BWRAP);
+    let expected = match backend {
+        Backend::Bwrap(_) => CONTAINMENT_BWRAP,
+        Backend::SandboxExec(_) => CONTAINMENT_SANDBOX_EXEC,
+        Backend::Missing(_) => panic!("live backend cannot be missing"),
+    };
+    assert_eq!(launch.containment, expected);
     let (program, args) = launch.argv.split_first().unwrap();
     let out = Command::new(program)
         .args(args)
+        .current_dir(launch.cwd.as_deref().unwrap_or_else(|| Path::new(".")))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(&launch.env)
@@ -94,6 +100,50 @@ fn run(fx: &Fixture, backend: &Backend, plugin: &LoadedPlugin) -> (bool, String,
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+#[test]
+fn sandbox_exec_profile_limits_paths_exec_and_network() {
+    let profile = sandbox_exec_profile(
+        &[PathBuf::from("/opt/plugin"), PathBuf::from("/srv/read")],
+        &[
+            PathBuf::from("/var/state/plugin"),
+            PathBuf::from("/srv/write"),
+        ],
+        false,
+    )
+    .unwrap();
+    assert!(profile.contains("(deny default)"));
+    assert!(profile.contains("(subpath \"/opt/plugin\")"));
+    assert!(profile.contains("(subpath \"/srv/read\")"));
+    assert!(profile.contains("(subpath \"/var/state/plugin\")"));
+    assert!(profile.contains("(subpath \"/usr/lib\")"));
+    assert!(profile.contains("(subpath \"/System/Library\")"));
+    assert!(profile.contains("(subpath \"/private/var/db/dyld\")"));
+    assert!(!profile.contains("(subpath \"/System\")"));
+    assert!(profile.contains("(allow process-exec"));
+    assert!(profile.contains("(allow file-map-executable"));
+    assert!(!profile.contains("(allow network-outbound)"));
+    assert!(
+        !profile
+            .lines()
+            .any(|line| line.trim() == "(allow file-write*)")
+    );
+
+    let network = sandbox_exec_profile(&[], &[], true).unwrap();
+    assert!(network.contains("(allow network-outbound)"));
+    assert!(network.contains("(allow network-inbound)"));
+    assert!(!network.contains("(allow file-write*"));
+    assert!(!network.contains("(allow process-exec"));
+}
+
+#[test]
+fn sandbox_exec_profile_escapes_profile_string_literals() {
+    let profile = sandbox_exec_profile(&[PathBuf::from("/tmp/a\"b\\c")], &[], false);
+    let profile = profile.unwrap();
+    assert!(profile.contains("(subpath \"/tmp/a\\\"b\\\\c\")"));
+    assert!(!profile.contains("(allow file-write*"));
+    assert!(sandbox_exec_profile(&[PathBuf::from("/tmp/bad\npath")], &[], false).is_err());
 }
 
 #[test]
@@ -186,9 +236,14 @@ fn sandboxed_plugin_is_admitted_without_trusted_native() {
         "{:?}",
         admitted.plugins[0].decision
     );
+    let platform_containment = if cfg!(target_os = "macos") {
+        CONTAINMENT_SANDBOX_EXEC
+    } else {
+        CONTAINMENT_BWRAP
+    };
     assert_eq!(
         crate::plugin::loader::containment(&admitted.plugins[0]),
-        CONTAINMENT_BWRAP
+        platform_containment
     );
     // An unenforceable grant is still refused with the escape hatch.
     let refused = loaded(spec("q", &["true"], &["network:api.example.com"]));
@@ -273,7 +328,8 @@ fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
     std::fs::create_dir_all(&data).unwrap();
     let secret = data.join("secret.txt");
     std::fs::write(&secret, "TOP-SECRET").unwrap();
-    let script = r#"if cat "$1"; then echo READ; else echo DENIED; fi"#;
+    let script =
+        r#"if IFS= read -r value < "$1"; then echo "$value"; echo READ; else echo DENIED; fi"#;
     let secret_arg = secret.display().to_string();
     let argv = ["sh", "-c", script, "plugin", secret_arg.as_str()];
 
@@ -376,5 +432,47 @@ fn sandboxed_plugin_writes_only_its_state_dir() {
     assert_eq!(
         std::fs::read_to_string(fx.state.join("plugins/p/out")).unwrap(),
         "kept\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_exec_plugin_cannot_read_home_secret() {
+    let backend = live_backend().expect("macOS sandbox-exec backend");
+    assert!(matches!(backend, Backend::SandboxExec(_)));
+    let fx = fixture();
+    let secret = fx.home.join("secret.txt");
+    std::fs::write(&secret, "MACOS-PLUGIN-SECRET").unwrap();
+    let secret_arg = secret.display().to_string();
+    let argv = [
+        "/bin/sh",
+        "-c",
+        "if IFS= read -r value < \"$1\"; then echo \"$value\"; else echo DENIED; fi",
+        "plugin",
+        secret_arg.as_str(),
+    ];
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("DENIED"), "stdout={out} stderr={err}");
+    assert!(!out.contains("MACOS-PLUGIN-SECRET"), "{out}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_exec_plugin_cannot_connect_to_local_listener() {
+    let backend = live_backend().expect("macOS sandbox-exec backend");
+    assert!(matches!(backend, Backend::SandboxExec(_)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo CONNECTED; else echo DENIED; fi"
+    );
+    let argv = ["/bin/bash", "-c", script.as_str()];
+    let fx = fixture();
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("DENIED"), "stdout={out} stderr={err}");
+    assert!(
+        listener.accept().is_err(),
+        "nothing reached the host listener"
     );
 }

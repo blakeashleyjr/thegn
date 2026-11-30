@@ -162,7 +162,12 @@ MUST NOT receive a success-shaped `null` for a value the host never provides.
 
 An enabled plugin whose user-owned `[[plugins]]` configuration does not set
 `trusted_native = true` SHALL launch only inside the plugin sandbox: on Linux,
-bwrap with the host read-only; `$HOME`, thegn's own config, state, data and
+bwrap; on macOS, a generated `sandbox-exec` profile. On macOS the profile
+denies file reads and writes outside the plugin directory, its state directory,
+declared `fs:` paths and required system startup paths, and denies process
+execution outside allowed paths. Both platforms deny network unless
+`network:any`. On Linux bwrap presents the host read-only; `$HOME`, thegn's own
+config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
 control-socket dirs hidden; only the plugin's own directory and program
 (read-only), its private state directory (read-write) and the paths named by
@@ -170,8 +175,8 @@ its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
 session, dying with its launcher. Admission and launch SHALL refuse such a
 plugin, naming the missing piece and the `trusted_native = true` escape hatch,
-when no sandbox backend is usable on the host (including every platform other
-than Linux) or when it declares a capability the sandbox cannot enforce (a
+when no sandbox backend is usable on the host or when it declares a capability
+the sandbox cannot enforce (a
 per-destination `network:` target, `process:`, or a kind other than `surface`,
 `control`, `host`, `background`, `fs` and `network`). A launch SHALL NOT fall
 back to an unsandboxed process. Invalid plugin specifications SHALL retain
@@ -181,8 +186,8 @@ manifest SHALL NOT grant trust.
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
-  user-owned native trust opt-in, and bwrap is usable
-- **THEN** admission accepts it and it launches under bwrap
+  user-owned native trust opt-in, and the platform sandbox is usable
+- **THEN** admission accepts it and it launches under bwrap or sandbox-exec
 - **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
   a host binary the sandbox hides
 

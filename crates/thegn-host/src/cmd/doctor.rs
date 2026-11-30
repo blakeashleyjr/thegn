@@ -2662,7 +2662,7 @@ fn plugins_trust_json(cfg: &Config, config_path: &std::path::Path) -> serde_json
 }
 
 fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
-    outln!("Plugins (capabilities are not a sandbox; containment bwrap is)");
+    outln!("Plugins (capabilities are not a sandbox; platform containment is)");
     let rows = plugin_trust_rows(cfg, config_path);
     if rows.is_empty() {
         let config_dir = config_path
@@ -2742,12 +2742,22 @@ fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
 
     // With a sandbox backend the surface-only plugin loads sandboxed, while
     // a per-destination network grant stays refused.
-    let bwrap = thegn_svc::plugin::sandbox::Backend::Bwrap("/usr/bin/bwrap".into());
-    let rows = plugin_trust_rows_with(&cfg, &tmp.path().join("config.toml"), &bwrap);
+    let (backend, containment) = if cfg!(target_os = "macos") {
+        (
+            thegn_svc::plugin::sandbox::Backend::SandboxExec("/usr/bin/sandbox-exec".into()),
+            "sandbox-exec",
+        )
+    } else {
+        (
+            thegn_svc::plugin::sandbox::Backend::Bwrap("/usr/bin/bwrap".into()),
+            "bwrap",
+        )
+    };
+    let rows = plugin_trust_rows_with(&cfg, &tmp.path().join("config.toml"), &backend);
     assert_eq!(rows[1]["trust"], "refused-untrusted");
     assert!(rows[1]["status"].as_str().unwrap().contains("network:any"));
     assert_eq!(rows[2]["trust"], "sandboxed");
-    assert_eq!(rows[2]["containment"], "bwrap");
+    assert_eq!(rows[2]["containment"], containment);
 }
 
 /// The effective launch view of every `[[agents]]` entry (harness, model, env
