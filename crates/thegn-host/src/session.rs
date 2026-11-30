@@ -695,12 +695,10 @@ impl Session {
             }
         }
 
-        // Order worktrees in three tiers so a freshly-created worktree always
-        // lands at the bottom. The bug this guards against: a new worktree gets
-        // a low registry `position` (e.g. 0 on a fresh registry), while a
-        // pre-existing branch that predates position tracking has none — so
-        // ordering naively by position (treating "none" as +∞) floated the new
-        // one *above* the old one. Tiers, stable within each:
+        // Order worktrees in three tiers. A registered new worktree sorts by
+        // its persisted position (newest first by default); a branch from an
+        // older session that has no registry row stays ahead of registered
+        // worktrees. Tiers, stable within each:
         //   0. `home` — first in the raw vec (the sidebar floats it first at
         //      display time anyway; keeping it first keeps worktree cycling sane).
         //   1. legacy/unregistered branches — predate position tracking, so
@@ -1064,8 +1062,8 @@ impl Session {
     /// **not** re-run the three-tier sort, because `self.active` is an *index*
     /// into `self.worktrees` — re-sorting a live session would silently move the
     /// user's focus to a different worktree and reorder tabs under their hands.
-    /// Appending also matches resurrect's own tier-2 intent, where a
-    /// newly-registered worktree lands at the bottom.
+    /// Sidebar display order comes from the registry, where a newly registered
+    /// worktree is inserted first within its workspace.
     ///
     /// The workspace slug is resolved from `self.id`, guarded on it being an
     /// absolute path: a non-path session id (the legacy `"default"`, or an empty
@@ -2186,6 +2184,41 @@ mod tests {
         // The new worktree must stay at the BOTTOM, below the pre-existing
         // (positionless) "old" branch — home leads, registered worktrees trail.
         assert_eq!(names, vec!["app/home", "app/old", "app/new"]);
+    }
+
+    #[test]
+    fn manual_registry_order_survives_session_resurrection() {
+        let db = temp_db();
+        let session = Session {
+            id: "/r".to_string(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/r"),
+                WorktreeGroup::new("app/a", GroupKind::Branch, "/wt/a"),
+                WorktreeGroup::new("app/b", GroupKind::Branch, "/wt/b"),
+                WorktreeGroup::new("app/c", GroupKind::Branch, "/wt/c"),
+            ],
+            active: 0,
+        };
+        session.persist(&db, "/r", 1234).unwrap();
+        db.put_workspace("/r", "app", "repo").unwrap();
+        for (tab, path) in [("app/a", "/wt/a"), ("app/b", "/wt/b"), ("app/c", "/wt/c")] {
+            db.put_worktree(tab, "/r", path, "branch", None, None)
+                .unwrap();
+        }
+        let manual_order = vec![
+            "/wt/c".to_string(),
+            "/wt/a".to_string(),
+            "/wt/b".to_string(),
+        ];
+        db.set_worktree_order(&manual_order).unwrap();
+
+        let restored = Session::resurrect(&db, "/r").unwrap();
+        let names: Vec<&str> = restored
+            .worktrees
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["app/home", "app/c", "app/a", "app/b"]);
     }
 
     #[test]
