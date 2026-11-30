@@ -107,6 +107,11 @@ Recipes:
   idle runs. The daemon thread-growth window starts after its thread count has
   stayed constant for five one-second samples, so lazy Tokio worker creation
   from initial pane traffic is treated as warm-up; ongoing growth remains gated.
+  In `soak-daemon`, the growth gate measures only the daemon and defaults to the
+  online CPU count, because its Tokio worker pool can add workers lazily up to
+  that parallelism. Other scenarios retain the fixed host thread-growth
+  ceiling. `claim-run.sh` records each stage's exit status in `manifest.json`
+  and `summary.md`, including ceiling failures that do not abort data collection.
   Cleanup signals a process group only while its tracked launcher is still a
   child of the harness, and only for groups registered by the harness; it does
   not signal a launcher group after that child has been reaped. Fixture cleanup
@@ -124,8 +129,9 @@ Recipes:
 
 - Flood correctness waits for each quiet-pane marker's exact file append before
   sending the next marker. This prevents a fixed input cadence from making a
-  slow VM look like dropped keys. The resulting history and rendered-stream
-  checks still gate the run. `claim-run.sh` writes a failure manifest and
+  slow VM look like dropped keys. The rendered-stream check allows a bounded
+  delay after command acknowledgment because PTY transcript capture can lag
+  while flood output drains. `claim-run.sh` writes a failure manifest and
   summary naming the failed stage when any bounded stage exits nonzero.
 
 The fixture (`lib/fixture.sh`) and the Rust bench fixture
