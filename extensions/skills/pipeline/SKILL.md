@@ -123,6 +123,14 @@ daemon picks the change up on the next launch (no restart).
 
 ## 0. Read the structure
 
+Run `just agent-context <issue>` in the issue worktree before recording durable
+issue notes. It prints a per-worktree state directory outside the checkout;
+write issue-level `handoff.md` notes there so they do not ride into commits or
+merges. It also lists legacy issue handoffs under `openspec/changes/*/handoff.md`
+and `.thegn/pipeline/<issue>` for reading. These issue notes are separate from
+the pipeline stage artifact at `{artifact}`: stage artifacts remain committed
+in the worker worktree because the next stage verifies that commit.
+
 ```bash
 thegn config get pipeline --json
 thegn agent list          # what each role + stage actually launches: harness, model, env keys
