@@ -5562,7 +5562,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_check_denies_dispatches_and_flags_unknown_caps() {
+    fn host_call_authorization_checks_scopes_capabilities_and_surfaces() {
         // No scopes → Denied.
         let bare = seg_spec("p");
         let err = host_call_check(&bare, "sessions.list").unwrap_err();
@@ -5594,6 +5594,7 @@ mod tests {
             .manifest
             .capabilities
             .retain(|cap| cap.as_str() != "control:sessions.list");
+        assert!(undeclared.scope_set().allows(Scope::Read));
         let err = host_call_check(&undeclared, "sessions.list").unwrap_err();
         assert_eq!(err.code, RpcErrorCode::Denied);
         assert!(err.message.contains("was not declared"), "{err:?}");
