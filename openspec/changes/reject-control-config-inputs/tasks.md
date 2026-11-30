@@ -1,0 +1,5 @@
+- [x] Add shared validation for path controls and `[user@]host` SSH values.
+- [x] Refuse invalid values in config writer entry points.
+- [x] Cover validation, writer, and doctor config-health behavior with tests.
+- [ ] Run scoped Mac bridge tests and clippy for changed crates (blocked: bridge could not ship base commit; see handoff).
+- [x] Record implementation and verification status in the handoff.
