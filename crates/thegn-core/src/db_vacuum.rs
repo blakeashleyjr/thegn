@@ -394,10 +394,12 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// Returns `VacuumError::Busy` when a prune or the selected step hits a busy
-    /// or locked database. Other failures are returned as raw errors, or as the
-    /// errors of `incremental_vacuum` or `convert_to_incremental` when the step
-    /// fails. Prunes that already ran are committed and are not rolled back.
+    /// Returns `VacuumError::Busy` when pruning hits a busy or locked database,
+    /// or when an incremental-vacuum pragma or conversion `VACUUM` hits one.
+    /// SQLite errors from reading space counters are returned raw, including
+    /// during a selected step. Other failures are returned raw or as the errors
+    /// of `incremental_vacuum` or `convert_to_incremental` when the step fails.
+    /// Prunes that already ran are committed and are not rolled back.
     pub fn maintain(&self, now_secs: i64, step: MaintenanceStep) -> Result<MaintenanceReport> {
         let cutoff = now_secs.saturating_sub(NOTIFICATION_READ_RETENTION_SECS);
         let pruned_notifications = self
