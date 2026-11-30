@@ -426,12 +426,26 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
         stage,
         linked,
     } = target;
+    let exec_env = pipeline_exec_env(&cfg, &stage)?;
     if let Some(reason) = crate::agent_run::headless_unsupported() {
         anyhow::bail!("pipeline.start held: {reason}");
     }
 
     let worktree = match linked {
-        Some(worktree) => worktree,
+        Some(worktree) => {
+            if let Some(env) = exec_env {
+                let worktree = worktree.clone();
+                let env = env.to_string();
+                tokio::task::spawn_blocking(move || -> Result<String> {
+                    use thegn_core::store::WorkspaceStore;
+                    thegn_core::db::Db::open()?.set_worktree_env(&worktree, &env)?;
+                    Ok(worktree)
+                })
+                .await??
+            } else {
+                worktree
+            }
+        }
         None => {
             let cfg = Arc::clone(&cfg);
             let issue = issue_id.clone();
@@ -441,16 +455,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
                 let config_dir = config_path.parent().unwrap_or(Path::new(""));
                 let (created, filing_error) = crate::cmd::wt::new_core(
                     &cfg,
-                    crate::cmd::wt::NewOptions {
-                        name: None,
-                        repo: Some(root),
-                        base: None,
-                        env: None,
-                        profile: None,
-                        from_issue: Some(issue),
-                        exact_branch: false,
-                        folder: None,
-                    },
+                    new_lane_options(root, issue, exec_env),
                     config_dir,
                 )?;
                 if let Some(error) = filing_error {
@@ -534,6 +539,37 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
     Ok(())
 }
 
+/// Resolve stage placement with the same stage-over-pipeline precedence used
+/// by the launch path. `stage_for` has already checked the name, but keeping
+/// the error here makes this helper safe for every caller.
+fn pipeline_exec_env<'a>(cfg: &'a Config, stage_name: &str) -> Result<Option<&'a str>> {
+    let stage = cfg
+        .pipeline
+        .stage(stage_name)
+        .ok_or_else(|| anyhow::anyhow!("unknown pipeline stage {stage_name:?}"))?;
+    Ok(stage
+        .exec_env
+        .as_deref()
+        .or(cfg.pipeline.exec_env.as_deref()))
+}
+
+fn new_lane_options(
+    repo_root: String,
+    issue_id: String,
+    exec_env: Option<&str>,
+) -> crate::cmd::wt::NewOptions {
+    crate::cmd::wt::NewOptions {
+        name: None,
+        repo: Some(repo_root),
+        base: None,
+        env: exec_env.map(str::to_string),
+        profile: None,
+        from_issue: Some(issue_id),
+        exact_branch: false,
+        folder: None,
+    }
+}
+
 /// Map the floor gate to a refusal. Only a runnable, sandboxed dispatch that
 /// met the floor passes; a host run, a degraded run or a hold refuses.
 fn floor_refusal(gate: crate::agent_run::AgentDispatch) -> Option<String> {
@@ -586,6 +622,46 @@ fn floor_refusal(gate: crate::agent_run::AgentDispatch) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_start_uses_stage_exec_env_for_new_lane_and_pipeline_fallback() {
+        use thegn_core::config_pipeline::PipelineStage;
+
+        let mut cfg = Config::default();
+        cfg.pipeline.exec_env = Some("default-remote".into());
+        cfg.pipeline.stages = vec![
+            PipelineStage {
+                name: "code".into(),
+                exec_env: Some("stage-remote".into()),
+                ..Default::default()
+            },
+            PipelineStage {
+                name: "review".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            pipeline_exec_env(&cfg, "code").unwrap(),
+            Some("stage-remote")
+        );
+        assert_eq!(
+            pipeline_exec_env(&cfg, "review").unwrap(),
+            Some("default-remote")
+        );
+        assert_eq!(
+            pipeline_exec_env(&cfg, "missing").unwrap_err().to_string(),
+            "unknown pipeline stage \"missing\""
+        );
+        let options = new_lane_options(
+            "/repo".into(),
+            "linear:THE-7".into(),
+            pipeline_exec_env(&cfg, "code").unwrap(),
+        );
+        assert_eq!(options.repo.as_deref(), Some("/repo"));
+        assert_eq!(options.from_issue.as_deref(), Some("linear:THE-7"));
+        assert_eq!(options.env.as_deref(), Some("stage-remote"));
+    }
 
     fn cfg_with_stages(names: &[&str]) -> Config {
         let mut cfg = Config::default();

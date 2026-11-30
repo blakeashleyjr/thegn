@@ -854,10 +854,12 @@ mod tests {
         });
         for key in [
             "pipeline",
+            "pipeline.exec_env",
             "pipeline.stages",
             "pipeline.stages.0.name",
             "pipeline.stages.0.concurrency",
             "pipeline.stages.0.on_blocked",
+            "pipeline.stages.0.exec_env",
         ] {
             assert!(
                 get(&cfg, key, true, &PathBuf::from("/tmp/config.toml")).is_ok(),
