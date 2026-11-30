@@ -6263,6 +6263,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn worktree_create_persists_the_selected_execution_env() {
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let output = thegn_core::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut config = thegn_core::config::Config::default();
+        config.env.insert("build".into(), Default::default());
+        let (svc, _rx) = service_with_config(0, config);
+        let info = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                repo: Some(repo.path().to_string_lossy().into_owned()),
+                branch: Some("env-selection-test".into()),
+                env_name: Some("build".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create worktree");
+
+        assert_eq!(
+            svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
+            Some("build".into())
+        );
+    }
+
     #[test]
     fn issue_router_errors_keep_typed_control_statuses() {
         use thegn_svc::issue::IssueError;

@@ -487,7 +487,7 @@ fn without_local_orchestration(
 
 /// Admission for `agent.dispatch`, before any daemon contact: refuses a
 /// token-addressed caller, a non-absolute worktree, a bad identity, an unknown
-/// stage or a blank task. Returns `(agent, worktree, issue_id, prompt, stage)`.
+/// stage or a blank task. Returns `(agent, worktree, issue_id, prompt, stage, exec_env)`.
 /// Pure over `cfg` and `args`.
 fn agent_dispatch_admit<'a>(
     cfg: &Config,
@@ -1028,8 +1028,8 @@ async fn fetch_state(
                     worktree: Some(worktree.to_string()),
                     prompt: prompt.to_string(),
                     headless: true,
-                    // Unlike `agent run --track`: no worktree agent binding, no
-                    // headless provisioning, env pin or CLI preflight.
+                    // Unlike `agent run --track`: no worktree agent binding,
+                    // headless provisioning or CLI preflight.
                     bind: false,
                     adopt: false,
                     track: Some(issue_id),
@@ -2177,6 +2177,16 @@ api_key = "mcp-token-sentinel-9e0"
         super::admit_exec_env(&cfg, "build").expect("allowed env");
         let unknown = super::admit_exec_env(&cfg, "missing").expect_err("unknown env");
         assert!(unknown.contains("unknown execution env"), "{unknown}");
+
+        let args = serde_json::json!({
+            "agent": "worker",
+            "worktree": "/tmp/worktree",
+            "issue_id": "linear:THE-2586",
+            "prompt": "task",
+            "exec_env": "build"
+        });
+        let admitted = super::agent_dispatch_admit(&cfg, &args, false).expect("dispatch admitted");
+        assert_eq!(admitted.5, Some("build"));
     }
 
     #[test]
