@@ -115,10 +115,12 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
 - ⚠ Shared read-only toolchain and package caches (`.rustup`, the cargo
   registry and git caches) may contain artifacts your host later executes.
 - ⚠ A shared `.git` that stays writable in some launches (see Git and landing).
-- ⚠ On bwrap, a bind source is resolved by path when the pane starts, not
-  when thegn checks it. A writable mount that contains another mount's source
-  lets a sandbox redirect that bind. podman and docker re-attest bind sources
-  after creation.
+- ⚠ Local bind admission is not bound to the inode consumed by the backend.
+  bwrap and systemd resolve source pathnames during launch. Podman and Docker
+  compare host identities before and after creation, but a same-UID process can
+  swap a path while the engine resolves it and restore it before that check.
+  A writable mount containing another mount's source increases exposure; the
+  default plan has no such overlap. Do not treat these binds as race-safe.
 
 `sealed` lists the shared kernel as its limit. Its gaps:
 
@@ -128,10 +130,12 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
   sandbox. Local tools work; the shared package caches are warm and not private.
 - ⚠ In linked mode a sandbox can rewrite the shared object store.
 - ⚠ There is no private copy of the workspace yet.
-- ⚠ On bwrap, a bind source is resolved by path when the pane starts, not
-  when thegn checks it. A writable mount that contains another mount's source
-  lets a sandbox redirect that bind. podman and docker re-attest bind sources
-  after creation.
+- ⚠ Local bind admission is not bound to the inode consumed by the backend.
+  bwrap and systemd resolve source pathnames during launch. Podman and Docker
+  compare host identities before and after creation, but a same-UID process can
+  swap a path while the engine resolves it and restore it before that check.
+  A writable mount containing another mount's source increases exposure; the
+  default plan has no such overlap. Do not treat these binds as race-safe.
 
 Process limits and privilege locking vary by backend:
 
