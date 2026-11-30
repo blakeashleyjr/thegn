@@ -288,6 +288,13 @@ impl Db {
     }
 
     /// Read the current SQLite page and auto-vacuum counters without writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the raw SQLite error when one of the `PRAGMA` reads fails. Busy
+    /// or locked results are not mapped to `VacuumError::Busy` here. Also
+    /// returns an error when SQLite reports an auto-vacuum mode this build does
+    /// not know.
     pub fn space(&self) -> Result<DbSpace> {
         let conn = self.conn();
         let page_size = conn.query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))?;
@@ -304,6 +311,17 @@ impl Db {
     }
 
     /// Free at most `max_pages` from the freelist in an incremental-mode DB.
+    ///
+    /// Returns the number of pages actually freed, which may be fewer than
+    /// `max_pages`. A `max_pages` of zero frees nothing and returns `Ok(0)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VacuumError::NotIncremental` before attempting reclamation when
+    /// the database is not in incremental auto-vacuum mode. Returns
+    /// `VacuumError::Busy` when the `PRAGMA` hits a busy or locked database.
+    /// Other SQLite failures, including those from reading the space counters,
+    /// are returned as raw errors.
     pub fn incremental_vacuum(&self, max_pages: u32) -> Result<u64> {
         if self.space()?.auto_vacuum != AutoVacuum::Incremental {
             return Err(VacuumError::NotIncremental.into());
@@ -325,6 +343,17 @@ impl Db {
     }
 
     /// Convert a legacy DB. The normal five-second timeout is restored on all paths.
+    ///
+    /// The in-place `VACUUM` runs under `busy` as its busy timeout. A failure to
+    /// truncate the WAL afterwards is logged and does not fail the conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VacuumError::Busy` when the connection is busy or locked during
+    /// the `VACUUM`. Returns the raw SQLite error for other failures, including
+    /// reads of the space counters. Returns an error when the database is not
+    /// in incremental auto-vacuum mode afterwards. On error the database may be
+    /// left unconverted, and the caller should not assume it was.
     pub fn convert_to_incremental(&self, busy: Duration) -> Result<ConvertOutcome> {
         let before = self.space()?;
         let conversion = match self.conn().busy_timeout(busy) {
@@ -346,6 +375,11 @@ impl Db {
     }
 
     /// Count expired read notifications before a writable open's startup prune.
+    ///
+    /// # Errors
+    ///
+    /// Returns the raw SQLite error when the count query fails. Returns an error
+    /// when the count does not fit in `usize`.
     pub fn expired_read_notification_count(&self, now_secs: i64) -> Result<usize> {
         let cutoff = now_secs.saturating_sub(NOTIFICATION_READ_RETENTION_SECS);
         let count = self.conn().query_row(
@@ -357,6 +391,15 @@ impl Db {
     }
 
     /// Prune expired read notifications first, then perform the selected step.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VacuumError::Busy` when pruning hits a busy or locked database,
+    /// or when an incremental-vacuum pragma or conversion `VACUUM` hits one.
+    /// SQLite errors from reading space counters are returned raw, including
+    /// during a selected step. Other failures are returned raw or as the errors
+    /// of `incremental_vacuum` or `convert_to_incremental` when the step fails.
+    /// Prunes that already ran are committed and are not rolled back.
     pub fn maintain(&self, now_secs: i64, step: MaintenanceStep) -> Result<MaintenanceReport> {
         let cutoff = now_secs.saturating_sub(NOTIFICATION_READ_RETENTION_SECS);
         let pruned_notifications = self
@@ -405,6 +448,12 @@ impl Db {
     /// `PRAGMA wal_checkpoint(TRUNCATE)`; when that is blocked by a reader or
     /// writer, one `PASSIVE` checkpoint instead. Returns whether TRUNCATE
     /// succeeded (the WAL file is then empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns the raw SQLite error when the `TRUNCATE` checkpoint fails for a
+    /// reason other than busy or locked. Returns `VacuumError::Busy` when the
+    /// `PASSIVE` fallback hits a busy or locked database.
     pub fn checkpoint_truncate(&self) -> Result<bool> {
         let conn = self.conn();
         if let Err(error) = conn.busy_timeout(CHECKPOINT_BUSY) {
