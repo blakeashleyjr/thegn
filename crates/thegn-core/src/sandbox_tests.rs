@@ -2046,6 +2046,14 @@ fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
         ),
         ("cpu", Box::new(|s| s.limits.cpu = Some("1".into()))),
         ("memory", Box::new(|s| s.limits.memory = Some("1g".into()))),
+        (
+            "memory_high",
+            Box::new(|s| s.limits.memory_high = Some("1g".into())),
+        ),
+        (
+            "memory_swap",
+            Box::new(|s| s.limits.memory_swap = Some("1g".into())),
+        ),
         ("ports", Box::new(|s| s.ports.push("8080:80".into()))),
         ("gpu", Box::new(|s| s.gpu = Some("all".into()))),
         (
@@ -2071,6 +2079,15 @@ fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
         "VPN must refuse Compose"
     );
     for (field, set) in [
+        (
+            "memory_high_off",
+            Box::new(|s: &mut SandboxSpec| s.limits.memory_high = Some("off".into()))
+                as Box<dyn Fn(&mut SandboxSpec)>,
+        ),
+        (
+            "memory_swap_off",
+            Box::new(|s| s.limits.memory_swap = Some("off".into())),
+        ),
         (
             "cpu_total_off",
             Box::new(|s: &mut SandboxSpec| s.limits.cpu_total = Some("off".into()))

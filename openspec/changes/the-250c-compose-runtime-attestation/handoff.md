@@ -20,3 +20,38 @@ Review of source commit `17292b360a` found that ID matching also accepted an ins
 - Confirm on supported Compose engines that inspect IDs are full IDs or unambiguous prefixes of the IDs returned by `compose ps --quiet`.
 - Broaden runtime attestation to verify all isolation settings that can be expressed for an allowed lower-trust Compose launch, and exercise stale-project recreation against supported engine variants.
 - Remote Compose remains host-process isolation because local inspection cannot attest its runtime.
+
+## THE-250D audit and follow-up
+
+The inherited Compose refusal gate covered per-pane CPU and memory maxima but
+missed the per-pane `memory_high` and `memory_swap` controls. OCI Compose
+launches do not apply active values for these controls. `compose_cannot_enforce`
+now uses the shared limit resolvers, so disabled `off` values do not trigger a
+false refusal. `compose_refusal_tracks_unenforced_policy_and_requested_features`
+covers active values and the disabled values. The OpenSpec requirement now
+names both controls explicitly.
+
+The other requirements in this issue were already present on the base branch:
+the launch chokepoint refuses unsupported Compose policy before the Compose
+path (`sandbox.rs::launchable_guarded`,
+`sandbox_tests.rs::compose_policy_refusal_tracks_unenforced_policy_and_requested_features`);
+protected binds and blocked environment are checked before `up`
+(`sandbox_compose.rs::effective_compose_binds_refuse_protected_sources_and_accept_worktree_and_named_volume`,
+`sandbox_compose.rs::blocked_compose_environment_refuses_before_up`); an
+uninspectable local Compose launch reports host-process and runtime ID
+attestation fails closed (`sandbox_compose.rs::unverified_compose_is_reported_as_host_process`,
+`sandbox_compose.rs::runtime_attestation_fails_closed_for_missing_or_malformed_inspection`);
+and sealed reuse checks policy, labels, mounts, and Apple inspection shape
+(`sandbox_tests.rs::sealed_container_reuse_requires_exact_mounts_and_a_matching_seal_label`,
+`sandbox_tests.rs::sealed_apple_reuse_refuses_a_missing_mounts_array`). The
+owner-selected `standard` default, credential passthrough, gitconfig mount,
+`nat`, and `on_missing = warn` defaults were not changed.
+
+Source: `crates/thegn-core/src/sandbox.rs` and
+`crates/thegn-core/src/sandbox_tests.rs`, based on `7e91e4a26d`.
+`rustfmt --edition 2024 --check` and `git diff --check` passed. Mac bridge
+`cargo check -p thegn-core`, clippy, and the targeted nextest were each attempted.
+All three failed before shipping the worktree: the default SSH run rejected
+`/home/blake/.ssh/config` permissions; a protected temporary config retry then
+failed because the sandbox could not connect its control socket or resolve
+`ws-mac-1`. No local build was run. Compile, clippy, and test gates remain open.

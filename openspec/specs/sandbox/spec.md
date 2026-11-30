@@ -243,7 +243,9 @@ launch with a warning and report host-process isolation. Compose-backed OCI
 launches SHALL also be refused before Compose inspection or
 launch side effects whenever the resolved spec requests restrictions Compose
 does not apply: read-only root, no-new-privileges, PID or per-pane resource
-limits, dropped capabilities, sealed home, host or disabled networking,
+limits (CPU, memory, `memory_high`, or `memory_swap`), dropped capabilities,
+sealed home,
+host or disabled networking,
 hostname filters, egress policy, a custom OCI runtime, or a VPN. A Compose
 recipe that requests capability additions, port mappings, GPU access, or
 `[sandbox] volumes` SHALL also be refused because Compose launch does not apply

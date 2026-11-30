@@ -1401,8 +1401,8 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
         "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \
          host or disabled networking, network filters, egress policy, oci_runtime, \
-         per-pane CPU/memory limits, capability additions, port mappings, GPU access, \
-         sandbox volumes, and VPN. \
+         per-pane CPU/memory/high-water/swap limits, capability additions, \
+         port mappings, GPU access, sandbox volumes, and VPN. \
          Remove the conflicting restriction or Compose config."
             .to_string()
     })
@@ -1425,6 +1425,8 @@ fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
         || spec.oci_runtime.is_some()
         || spec.limits.cpu.is_some()
         || spec.limits.memory.is_some()
+        || crate::sandbox_cpucap::resolve_memory_high(&spec.limits).is_some()
+        || crate::sandbox_cpucap::resolve_memory_swap(&spec.limits).is_some()
         || !spec.ports.is_empty()
         || spec.gpu.is_some()
         || !spec.volumes.is_empty()
