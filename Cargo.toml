@@ -245,7 +245,7 @@ sysinfo = { version = "0.39", default-features = false, features = [
 ] }
 # Battery is the one metric sysinfo does not cover. Linux keeps our native sysfs
 # reader (+ adapter `online` flag); other platforms use this cross-platform crate.
-starship-battery = "0.11"
+starship-battery = "0.12"
 # --- internal crates ---
 thegn-core = { path = "crates/thegn-core" }
 thegn-cas = { path = "crates/thegn-cas" }
