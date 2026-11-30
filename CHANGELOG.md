@@ -7,6 +7,38 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.150] — 2026-11-30
+
+Remote environments get a round of fixes: Vercel works with several envs, SSH envs show up everywhere, remote agents start logged in, and failed sandbox setups clean up after themselves.
+
+### Fixed
+
+- `vercel-exec` no longer refuses to run when more than one Vercel env is configured.
+- An SSH env that names a `[host.*]` entry now resolves to that host.
+- SSH worktrees pull their commits back like other remote worktrees.
+- SSH envs appear in `env status` and `fleet list`.
+- Remote sandboxes can seed from a shallow clone.
+- A failed provider `env up` destroys the sandbox it created, and a Nix install blocked by default-deny egress says which hosts to allow.
+- Headless agents on a remote env start with their model credentials, or say clearly why they cannot.
+- A dragged worktree keeps its sidebar position, and new worktrees no longer jump to the bottom.
+- Sprites cost shows for a warm sprite, and `fleet list` no longer prints never-provisioned rows.
+- Selecting a remote env for a workspace no longer rebinds existing worktrees or the main checkout.
+
+### Changed
+
+- Headless agents can opt in to falling back to a local env, inside its configured sandbox, with a notice when the remote env cannot start.
+- MCP can create a worktree on a named env and dispatch an agent onto an env.
+- Agents inside a sprite use host-side thegn controls; the remote MCP entry is removed.
+- The delete-worktree dialog says what happens to the remote sandbox.
+- `thegn doctor` flags a corrupt `worktrees_dir` and explains a held Vercel reaper; the Vercel docs drop the stale experimental label.
+- The README and help pages describe the default sandbox accurately.
+
+### Security
+
+- Config validation rejects paths and hosts containing newlines or shell text, and SSH usernames that start with `-`.
+- The pipeline terminal merge path carries the Lead lease proof.
+- Projection teardown reports unmount errors, and subprocess deadlines cover the remaining gaps.
+
 ## [0.1.0-alpha.149] — 2026-11-29
 
 The pane cursor no longer flashes while an app redraws, daemon first launch can no longer hang, and polling and CI caches are shared per repo and bound to the signed-in account.
