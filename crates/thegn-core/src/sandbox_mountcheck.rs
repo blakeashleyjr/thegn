@@ -90,12 +90,14 @@ pub fn mount_identity(_path: &std::path::Path) -> Option<MountIdentity> {
 }
 
 /// Snapshot every local writable, non-cache bind. Return the first source path
-/// whose identity cannot be read.
+/// whose identity cannot be read or whose final component is a symlink.
 ///
 /// A writable single-file bind can be atomically replaced (for example by an
 /// editor's rename-over) between admission and post-create. Its new inode is
 /// refused as drift; this fails closed even though the replacement may be
-/// intentional.
+/// intentional. OCI runtimes follow a source symlink when creating a bind, so
+/// recording the symlink inode would not attest the inode the runtime mounts.
+/// Refuse that source until the backend can consume a pinned target identity.
 pub fn admitted_identities(spec: &SandboxSpec) -> Result<Vec<(String, MountIdentity)>, String> {
     if !spec.placement.is_local() {
         return Ok(Vec::new());
@@ -104,9 +106,10 @@ pub fn admitted_identities(spec: &SandboxSpec) -> Result<Vec<(String, MountIdent
         .iter()
         .filter(|mount| !mount.ro && !mount.cache)
         .map(|mount| {
-            mount_identity(std::path::Path::new(&mount.host))
-                .map(|identity| (mount.host.clone(), identity))
-                .ok_or_else(|| mount.host.clone())
+            let identity = mount_identity(std::path::Path::new(&mount.host))
+                .filter(|identity| identity.kind != MountKind::Symlink)
+                .ok_or_else(|| mount.host.clone())?;
+            Ok((mount.host.clone(), identity))
         })
         .collect()
 }
