@@ -571,15 +571,17 @@ On the dev channel, scale-down also keeps and warns by name about an engine
 host whose tenant count or last use cannot be read, or whose creation time and
 use are both unrecorded; it never treats that missing age as idle.
 
-`thegn fleet list [--env <name>] [--json]` lists every
+`thegn fleet list [--env <name>] [--all] [--json]` lists every
 sandbox the configured `[env.<name>]` providers report (on the stable channel
 that is Sprites and Vercel environments only; the other providers need the dev
 channel), one row per sandbox
 with its state, size, region, age, hourly rate, accrued cost and owning
 worktree. A sandbox no worktree records is marked `ORPHAN`; a sandbox a
 worktree records but the provider no longer lists appears under "Recorded, not
-listed". An env whose token does not resolve, or whose listing fails or times
-out (20 s), is shown as unavailable instead of failing the command.
+listed". Not-running rows are hidden by default; use `--all` to show those
+rows. The list reports how many it hid. An env whose token does not resolve,
+or whose listing fails or times out (20 s), is shown as unavailable instead
+of failing the command.
 `thegn fleet inspect <sprite> --env <S> [--policy] [--probe] [--json]` reads one sprite;
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.

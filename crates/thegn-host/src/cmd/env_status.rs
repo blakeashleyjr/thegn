@@ -40,7 +40,8 @@ pub struct StatusArgs {
     pub target: super::target::WorktreeTarget,
 }
 
-/// One sandbox's cost at "now" from the bundled price table and `[placement.price]`.
+/// One sandbox's cost at "now" from the bundled price table, `[placement.price]`,
+/// or Sprites' per-sprite usage API.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct CostView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +106,37 @@ fn row_cost(cfg: &Config, row: FleetRow, now_ms: i64) -> Option<CostView> {
         })
 }
 
+fn sprites_usage_cost(
+    reading: &thegn_svc::sprites::usage::UsageReading,
+    created_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<CostView> {
+    if !reading.reported {
+        return None;
+    }
+    let created_ms = created_ms?;
+    let elapsed_hours = now_ms.saturating_sub(created_ms).max(1) as f64 / 3_600_000.0;
+    let accrued_usd = fleet_cost::sprites_usd(
+        reading.usage.cpu_seconds / 3600.0,
+        reading.usage.reserved_gb_hours,
+    );
+    Some(CostView {
+        burn_usd_per_hour: Some(accrued_usd / elapsed_hours),
+        accrued_usd: Some(accrued_usd),
+    })
+}
+
+fn sprites_usage_cost_or_listed(
+    reading: Option<&thegn_svc::sprites::usage::UsageReading>,
+    listed: Option<CostView>,
+    created_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<CostView> {
+    reading
+        .and_then(|reading| sprites_usage_cost(reading, created_ms, now_ms))
+        .or(listed)
+}
+
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
@@ -165,7 +197,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         _ => super::fleet_inspect::probe_provider(&provider, &id, lifetime_left, "sandbox"),
     };
     let cost = info.as_ref().and_then(|i| {
-        row_cost(
+        let listed = row_cost(
             cfg,
             FleetRow {
                 provider: provider_name.clone(),
@@ -180,7 +212,33 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
                 unrecorded: false,
             },
             now_ms,
-        )
+        );
+        if listed
+            .as_ref()
+            .is_some_and(|cost| cost.burn_usd_per_hour.is_some())
+        {
+            return listed;
+        }
+        let thegn_svc::provider::Provider::Sprites(sprites) = &provider else {
+            return listed;
+        };
+        let Some(created_ms) = i.created_at_ms else {
+            return listed;
+        };
+        let start = thegn_svc::sprites::usage::usage_window_start(created_ms / 1000);
+        let since = chrono::DateTime::<chrono::Utc>::from_timestamp(start, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reading = crate::agent::block_on_provider(|| async {
+            sprites
+                .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
+                .await
+        });
+        let reading = match reading {
+            Ok(reading) => reading,
+            Err(_) => None,
+        };
+        sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
     });
     Ok(EnvStatusReport {
         generated_ms: now_ms,
@@ -346,6 +404,35 @@ mod tests {
         );
         assert_eq!(lines[1], "cost $0.1280/h  accrued $1.50");
         assert_eq!(lines[2], "health ok  uptime 2m  boot b1");
+    }
+
+    #[test]
+    fn sprites_usage_prices_a_warm_sprite_from_published_rates() {
+        let reading = thegn_svc::sprites::usage::UsageReading {
+            usage: thegn_svc::sprites::usage::SpriteUsage {
+                cpu_seconds: 3600.0,
+                reserved_gb_hours: 2.0,
+                partial: false,
+            },
+            reported: true,
+            ..thegn_svc::sprites::usage::UsageReading::default()
+        };
+        let cost = sprites_usage_cost(&reading, Some(0), 3_600_000).unwrap();
+        let expected = fleet_cost::sprites_usd(1.0, 2.0);
+        assert!((cost.burn_usd_per_hour.unwrap() - expected).abs() < 1e-9);
+        assert!((cost.accrued_usd.unwrap() - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_sprites_usage_keeps_the_listed_cost() {
+        let listed = CostView {
+            burn_usd_per_hour: None,
+            accrued_usd: None,
+        };
+        assert_eq!(
+            sprites_usage_cost_or_listed(None, Some(listed.clone()), Some(0), 3_600_000),
+            Some(listed)
+        );
     }
 
     #[test]

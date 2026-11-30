@@ -327,6 +327,12 @@ state `Failed` whose worktree directory exists. It never destroys a sandbox, and
 exits nonzero while any entry still fails. A failed pull-back on close shows a
 warning that names this verb.
 
+## Listing provider sandboxes (`fleet list`)
+
+`thegn fleet list [--env <name>] [--all] [--json]` lists provider sandboxes
+and their worktree ownership. Not-running rows are hidden by default; `--all`
+includes them, and the default output reports the number hidden.
+
 ## Inspecting a sprite (`fleet inspect`)
 
 `thegn fleet inspect <sprite> --env <S> [--policy] [--json]` (dev channel) reads

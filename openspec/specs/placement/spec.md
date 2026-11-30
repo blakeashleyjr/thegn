@@ -154,6 +154,30 @@ never be double-counted across the claim transition.
 - **THEN** the host's reserved totals are unchanged by the claim (the row is
   rebound, not re-added)
 
+### Requirement: Fleet inventory defaults to actionable rows
+
+`thegn fleet list` SHALL use the same Sprites usage pricing source as
+`thegn fleet cost` when estimating Sprites burn. `thegn env status` SHALL
+price a Sprites sandbox from its per-sprite usage when no explicit price
+override exists. By default, `fleet list` SHALL hide down records and report
+their count; `fleet list --all` SHALL show them.
+
+#### Scenario: Warm Sprites sandbox has a usage-based cost
+
+- **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
+- **THEN** it reports the cost using the published Sprites CPU and memory
+  rates, matching the pricing source used by the fleet cost report
+
+#### Scenario: Fleet list hides down records by default
+
+- **WHEN** the fleet contains down records and the user runs `fleet list`
+- **THEN** the rows are omitted and one line reports how many are hidden
+
+#### Scenario: Fleet list shows all down records on request
+
+- **WHEN** the user runs `fleet list --all`
+- **THEN** the down records appear in the list
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the
