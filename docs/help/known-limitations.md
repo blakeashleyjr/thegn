@@ -96,12 +96,14 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   and [[sandbox-profiles]].
 - **Native plugins run unsandboxed as your user.** Enable only plugins you
   trust; see [[plugins]].
-- **On bwrap, mount sources are re-resolved by path at launch.** If you add a
-  writable mount that contains another mount's source (for example all of
-  `~/.claude-profiles`), a sandboxed process can swap that source for a symlink
-  before the next pane starts and see the file it points to. The default plan
-  has no such overlap. podman and docker re-check bind identities after
-  creation and refuse a changed source. See [[sandbox-security-model]].
+- **Local bind sources are not bound to the inode the backend consumes.**
+  bwrap and systemd resolve source pathnames during launch. Docker and Podman
+  compare host-side identities before and after creation and remove a
+  container if the pathname still differs, but that check cannot detect a
+  source swapped while the engine resolves it and restored before re-attestation.
+  A writable mount containing another mount's source makes this especially
+  risky; the default plan has no such overlap. Do not treat local bind mounts as
+  race-safe against concurrent same-UID processes. See [[sandbox-security-model]].
 - **Ubuntu 24.04 AppArmor can restrict bwrap user namespaces.** `bwrap` may be
   installed but unusable, so thegn's bounded availability probe declines it and
   `thegn doctor` shows the profile remedy, rootless Podman, or a lower
