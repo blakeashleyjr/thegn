@@ -458,6 +458,10 @@ class RemoteParityTuiTests(unittest.TestCase):
             probe.shell_prompt(b"\x1b[4;1HRPPROBE$ \x1b[4;12H\x1b[7m P20B \x1b[0m"),
             "RPPROBE$",
         )
+        self.assertEqual(
+            probe.shell_prompt(b"/tmp/project RPPROBE$ "),
+            "/tmp/project RPPROBE$",
+        )
         self.assertIsNone(
             probe.shell_prompt(b"printf '%s%s\\n' RP TUIREADY\r\nRPTUIREADY\r\n")
         )

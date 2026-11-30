@@ -146,7 +146,7 @@ def shell_prompt(output: bytes) -> str | None:
     rows = ANSI_ESCAPE.sub("", CURSOR_MOVE.sub("\n", text)).splitlines()
     for row in reversed(rows[-PROMPT_SCAN_ROWS:]):
         line = row.strip()
-        if line == PROBE_PS1.strip():
+        if line.endswith(PROBE_PS1.strip()):
             return line
     return None
 

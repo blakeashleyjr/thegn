@@ -92,15 +92,15 @@ print_plan() {
 remote-parity plan (nothing is created without both --env <name> and
 --i-accept-spend, plus THEGN_CHANNEL=dev)
 
-Will create : ONE provider sandbox via [env.$env_name] in fresh XDG_STATE_HOME
-              and THEGN_DIR, with a scratch git repo on branch rp/parity.
+Will use    : [env.$env_name] with a scratch git repo on branch rp/parity.
+              Providers create one sandbox; SSH runs on its configured host.
               No agent is started and no model usage is spent.
-Max spend   : one sprite for about 10 minutes; --idle-probe adds 2.5 minutes.
+Max spend   : one provider sandbox for about 10 minutes; SSH creates none.
+              --idle-probe adds 2.5 minutes.
               --startup-only measures cold and warm prompt startup only;
               --fill-spare adds one warm spare sandbox; --tui-probe exports RP_TUI_PROBE=1.
 Teardown    : close both sessions, stop the daemon, env down, deprovision only
-              this run's ledger records, env reap --provider <kind> --apply --yes,
-              then verify fleet list --env <name> has no owned sandbox.
+              this run's ledger records, and reap provider records when used.
 Steps:
   P00 preflight and daemon-session token visibility
   P01 prompt startup latency (120 s timeout)
@@ -117,8 +117,18 @@ Steps:
   P22 remote close leak check             P23 idle probe (only --idle-probe)
   --startup-only: cold/warm prompt startup table; --fill-spare adds a spare claim.
 Output     : one PASS|WARN|FAIL line per case, a summary table, a RUN SUMMARY block, and FAILED CASES.
-Known quirk: THE-2450 is reported as WARN when only the first tty line ending differs.
+Known quirk: Sprites' THE-2450 first tty line ending difference is WARN.
 PLAN
+}
+
+PROVIDER_PREFIX=()
+SSH_PREFIX=()
+provider_session_prefix() {
+  case "$provider" in
+  sprites) PROVIDER_PREFIX=(env "THEGN_LOG=thegn::provider=debug,thegn::sprites=debug" "THEGN_TRACE_FILE=$TMP/bridge.log" "$THEGN_BIN" sprite-exec "$1" --) ;;
+  ssh) PROVIDER_PREFIX=("${SSH_PREFIX[@]}") ;;
+  *) return 2 ;;
+  esac
 }
 
 self_test_run() {
@@ -127,6 +137,35 @@ self_test_run() {
   export XDG_STATE_HOME="$test_tmp/state" THEGN_DIR="$test_tmp/thegn"
   unset THEGN_CONFIG_DIR THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN
   mkdir -p "$XDG_STATE_HOME" "$THEGN_DIR" "$test_tmp/repo"
+
+  local fake_ssh="$test_tmp/fake-ssh"
+  cat >"$fake_ssh" <<'FAKE_SSH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RP_SSH_ARGS_LOG"
+for arg in "$@"; do
+  command_line="$arg"
+done
+exec /bin/sh -c "$command_line"
+FAKE_SSH
+  chmod +x "$fake_ssh"
+  export RP_SSH_ARGS_LOG="$test_tmp/ssh-args.log"
+  : >"$RP_SSH_ARGS_LOG"
+  provider=ssh
+  SSH_PREFIX=("$fake_ssh" -tt -p 22 fake-target)
+  provider_session_prefix ""
+  ssh_output="$("${PROVIDER_PREFIX[@]}" /bin/sh -c 'printf ssh-bridge-self-test')"
+  [ "$ssh_output" = "ssh-bridge-self-test" ] || {
+    echo "self-test: fake SSH bridge did not return remote output" >&2
+    rm -rf "$test_tmp"
+    exit 1
+  }
+  grep -Fq -- "-tt -p 22 fake-target" "$RP_SSH_ARGS_LOG" &&
+    grep -Fq -- "ssh-bridge-self-test" "$RP_SSH_ARGS_LOG" || {
+    echo "self-test: fake SSH bridge did not receive target and command" >&2
+    rm -rf "$test_tmp"
+    exit 1
+  }
+  provider=sprites
 
   self_test_cleanup() {
     local rc="${1:-$?}"
@@ -247,8 +286,8 @@ provider="$(printf '%s\n' "$preflight" | sed -n 's/^PROVIDER=//p')"
 
 # Provider-specific code lives in this table. Keep these functions shaped as
 # the provider table so test/lib/live.sh can replace the implementations later;
-# do not source that library here. The live parity bridge currently supports
-# Sprites; Vercel remains explicit until THE-2234 lands.
+# do not source that library here. Sprites and direct SSH have headless exec
+# bridges; Vercel remains explicit until THE-2234 lands.
 provider_ledger_name() {
   case "$provider" in
   sprites)
@@ -262,6 +301,7 @@ provider_ledger_name() {
       printf '%s\n' "${id%.json}"
     done
     ;;
+  ssh) return 0 ;;
   *) return 2 ;;
   esac
 }
@@ -277,12 +317,7 @@ provider_ledger_all() {
       printf '%s\n' "${id%.json}"
     done
     ;;
-  *) return 2 ;;
-  esac
-}
-provider_session_prefix() {
-  case "$provider" in
-  sprites) PROVIDER_PREFIX=(env "THEGN_LOG=thegn::provider=debug,thegn::sprites=debug" "THEGN_TRACE_FILE=$TMP/bridge.log" "$THEGN_BIN" sprite-exec "$1" --) ;;
+  ssh) return 0 ;;
   *) return 2 ;;
   esac
 }
@@ -290,17 +325,58 @@ provider_workdir_expr() {
   # shellcheck disable=SC2016 # literal: the remote shell expands $HOME, not this one
   case "$provider" in
   sprites) printf '%s\n' '$HOME/workspace' ;;
+  ssh) printf '%s\n' '$HOME/thegn-worktrees/repo/repo' ;;
   *) return 2 ;;
   esac
 }
 provider_known_quirks() {
   case "$provider" in
   sprites) printf '%s\n' 'THE-2450 (first tty chunk without its line ending)' ;;
+  ssh) printf '%s\n' '' ;;
   *) return 2 ;;
   esac
 }
+SSH_PREFIX=()
 case "$provider" in
 sprites) ;;
+ssh)
+  ssh_config_json="$("$THEGN_BIN" config get "env.$env_name" --json 2>/dev/null)" || {
+    echo "remote-parity: cannot read SSH environment config for $env_name" >&2
+    exit 2
+  }
+  while IFS= read -r -d '' ssh_arg; do
+    SSH_PREFIX+=("$ssh_arg")
+  done < <(SSH_CONFIG_JSON="$ssh_config_json" python3 -I -c '
+import json, os, sys
+config = json.loads(os.environ["SSH_CONFIG_JSON"])
+ssh = config.get("ssh") or {}
+host = (ssh.get("host") or config.get("host") or "").strip()
+if not host:
+    raise SystemExit("SSH environment has no configured host")
+args = ["ssh", "-tt", "-p", str(ssh.get("port") or 22)]
+for key, flag in (("ssh_config", "-F"), ("jump_host", "-J"), ("identity", "-i")):
+    value = (ssh.get(key) or "").strip()
+    if value:
+        args.extend((flag, value))
+if ssh.get("forward_agent"):
+    args.append("-A")
+args.extend(ssh.get("extra_args") or [])
+args.append(host)
+for arg in args:
+    sys.stdout.buffer.write(arg.encode() + b"\0")
+') || {
+    echo "remote-parity: invalid SSH environment config for $env_name" >&2
+    exit 2
+  }
+  [ "${#SSH_PREFIX[@]}" -gt 0 ] || {
+    echo "remote-parity: SSH environment has no configured target" >&2
+    exit 2
+  }
+  if [ "$fill_spare" -eq 1 ]; then
+    echo "remote-parity: --fill-spare is not supported for SSH environments" >&2
+    exit 2
+  fi
+  ;;
 *)
   echo "remote-parity: no headless exec bridge for provider $provider yet" >&2
   exit 2
@@ -368,7 +444,9 @@ teardown() {
     case "$n" in *[!a-zA-Z0-9._-]*) continue ;; esac
     "$THEGN_BIN" env deprovision "$n" --env "$env_name" >/dev/null 2>&1 || rc=1
   done <<<"$RUN_RECORDS"
-  "$THEGN_BIN" env reap --provider "$provider" --apply --yes >/dev/null 2>&1 || rc=1
+  if [ "$provider" != ssh ]; then
+    "$THEGN_BIN" env reap --provider "$provider" --apply --yes >/dev/null 2>&1 || rc=1
+  fi
   while IFS= read -r n; do
     [ -z "$n" ] && continue
     if [ -f "$XDG_STATE_HOME/thegn/vps/$n.json" ] || ! listing_lacks_name "$n"; then
@@ -551,7 +629,7 @@ print(json.dumps(json.loads(os.environ["PROVIDER_PREFIX_JSON"])+["/bin/sh","-c",
     }
     [ -n "$up_measure" ] && read -r shell_ready_s env_up_s <<<"$up_measure"
     RUN_RECORDS="$(provider_ledger_name)"
-    if [ "$(printf '%s\n' "$RUN_RECORDS" | sed '/^$/d' | wc -l)" -ne 1 ]; then
+    if [ "$provider" != ssh ] && [ "$(printf '%s\n' "$RUN_RECORDS" | sed '/^$/d' | wc -l)" -ne 1 ]; then
       echo "FAIL cold: expected exactly one ready $provider ledger record" >&2
       startup_failed=1
       startup_row cold "${env_up_s:--}" "${shell_ready_s:--}" "-" "ledger record missing"
@@ -685,11 +763,15 @@ up_measure="$(measure_up "$TMP/up.ts")" || up_measure="- -"
 read -r RP_SHELL_READY_S RP_ENV_UP_S <<<"$up_measure"
 export RP_SHELL_READY_S RP_ENV_UP_S
 RUN_RECORDS="$(provider_ledger_name)"
-if [ "$(printf '%s\n' "$RUN_RECORDS" | sed '/^$/d' | wc -l)" -ne 1 ]; then
+if [ "$provider" != ssh ] && [ "$(printf '%s\n' "$RUN_RECORDS" | sed '/^$/d' | wc -l)" -ne 1 ]; then
   echo "FAIL P00: expected exactly one ready $provider ledger record from this run" >&2
   exit 1
 fi
-echo "sandbox: $RUN_RECORDS"
+if [ "$provider" = ssh ]; then
+  echo "ssh target: configured in env '$env_name'"
+else
+  echo "sandbox: $RUN_RECORDS"
+fi
 
 "$THEGN_BIN" daemon >"$TMP/daemon.log" 2>&1 &
 DAEMON_PID=$!

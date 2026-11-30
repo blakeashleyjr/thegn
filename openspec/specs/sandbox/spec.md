@@ -75,6 +75,14 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
   setting `transport = "mosh"` as fixes
 
+#### Scenario: Remote parity recognizes SSH environments
+
+- **WHEN** the remote parity harness preflights an `[env.<name>]` with
+  `placement = "ssh"`
+- **THEN** `thegn doctor --json` includes a `remote_live` row with provider
+  `ssh`, and the harness runs its remote commands through that environment's
+  configured SSH target without treating it as a provider-ledger sandbox
+
 #### Scenario: Chain without host refuses
 
 - **WHEN** no backend is runnable and the configured `backend_chain` does not name `host`
