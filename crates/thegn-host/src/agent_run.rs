@@ -641,6 +641,20 @@ pub(crate) fn agent_floor_gate(
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
 ) -> AgentDispatch {
+    agent_floor_gate_with_profile(full, worktree, sandbox_on, floor, on_miss, None)
+}
+
+/// Resolve a queued agent sandbox while requiring a particular profile. Used
+/// by merge gates, whose isolation policy is independent of the worktree's
+/// ordinary sandbox profile.
+pub(crate) fn agent_floor_gate_with_profile(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+) -> AgentDispatch {
     if !sandbox_on {
         let (effective, profile_known) = match effective_uncontained_agent_sandbox(full, worktree) {
             Ok(effective) => effective,
@@ -648,8 +662,19 @@ pub(crate) fn agent_floor_gate(
         };
         return uncontained_agent_gate(&effective, Some(worktree), profile_known);
     }
-    let effective = effective_agent_sandbox(full, worktree);
+    let effective = effective_agent_sandbox(full, worktree)
+        .map(|effective| require_sandbox_profile(effective, required_profile));
     agent_floor_gate_with_effective(full, worktree, floor, on_miss, effective)
+}
+
+fn require_sandbox_profile(
+    mut sandbox: thegn_core::config::SandboxConfig,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+) -> thegn_core::config::SandboxConfig {
+    if let Some(profile) = required_profile {
+        sandbox.profile = profile;
+    }
+    sandbox
 }
 
 /// Resolve the sandbox an uncontained (`agent_sandbox = false`) queue agent
@@ -1920,6 +1945,21 @@ mod tests {
             name: "agent-preflight-test".into(),
             ..thegn_core::sandbox::SandboxSpec::default()
         }
+    }
+
+    #[test]
+    fn required_gate_profile_does_not_change_the_normal_sandbox_default() {
+        let full = thegn_core::config::Config::default();
+        let gate = require_sandbox_profile(
+            full.sandbox.clone(),
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        );
+
+        assert_eq!(gate.profile, thegn_core::config::SandboxProfile::Sealed);
+        assert_eq!(
+            full.sandbox.profile,
+            thegn_core::config::SandboxProfile::Hardened
+        );
     }
 
     #[test]

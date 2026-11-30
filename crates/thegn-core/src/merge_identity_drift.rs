@@ -62,6 +62,7 @@ mod tests {
             error_detail,
             location: "local".to_owned(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 

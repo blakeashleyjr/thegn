@@ -610,6 +610,7 @@ pub(crate) fn apply_step(
                 error_detail: None,
                 location: String::new(),
                 agent_attempts: 0,
+                isolated: false,
             });
             panel.merge_queue.last_mut().expect("just pushed")
         }
@@ -1971,6 +1972,7 @@ mod tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 

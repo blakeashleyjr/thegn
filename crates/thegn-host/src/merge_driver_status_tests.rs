@@ -953,6 +953,7 @@ impl AuditFixture {
                     result_oid: None,
                     conflict_paths: None,
                     error_detail: Some(format!("agent fixing ({}/3)", saved.agent_attempts)),
+                    isolated: false,
                 }
             );
         }

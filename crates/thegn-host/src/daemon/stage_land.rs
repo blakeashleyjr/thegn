@@ -17,9 +17,10 @@
 //! - The land rule's seventh check (`gate_isolated`, backed by
 //!   [`merge_gate_isolated`]) passes only when `[merge_queue] gate_sandbox =
 //!   "sealed"` and the sealed spec resolves for the lane's repo right now
-//!   (THE-2200). With the host gate (`off`, the default) `merge` behaves like
-//!   `review`: every land stops for the owner's approval with "the merge gate
-//!   is not sandboxed"; a sealed gate that cannot start asks with its cause.
+//!   (THE-2200). With the host gate (`off`, an explicit opt-out) `merge`
+//!   behaves like `review`: every land stops for the owner's approval with
+//!   "the merge gate is not sandboxed"; a sealed gate that cannot start asks
+//!   with its cause.
 //!
 //! Other escalations ([`on_escalate`]) ring the owner (and the Lead) once
 //! per (row, head, reason), only for `on_blocked = "escalate"` stages or an
@@ -868,8 +869,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_off_gate_is_not_isolated_without_resolving() {
-        let cfg = Arc::new(Config::default());
+    async fn an_explicit_off_gate_is_not_isolated_without_resolving() {
+        let mut config = Config::default();
+        config.merge_queue.gate_sandbox = thegn_core::config::GateSandbox::Off;
+        let cfg = Arc::new(config);
         assert_eq!(
             merge_gate_isolated(&cfg, Path::new("/nonexistent")).await,
             Err(thegn_core::stage_land::GATE_NOT_ISOLATED.to_owned())

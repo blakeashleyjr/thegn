@@ -191,13 +191,13 @@ the API, MCP or the Lead's tool surface except by authoring a rule.
 `autonomy = "propose" | "review" | "merge"` (default `review`) is the ceiling a
 rule runs at. `propose` starts nothing: it raises an approval request instead.
 `review` and `merge` both start the pipeline today; the difference is the
-recorded ceiling, which the stage executor enforces at land. In this release
-`merge` lands unattended only with `[merge_queue] gate_sandbox = "sealed"`
-(default `off`) and a sealed gate that resolves for the repo. Otherwise it
-behaves like `review` and stops for your approval, because the gate runs the
-lane's own code (its justfile, build scripts and tests) and would otherwise run
-on the host. The approval's reason says why. A sealed gate has no network, so a
-gate that downloads dependencies or runs `nix develop` still asks.
+recorded ceiling, which the stage executor enforces at land. `merge` lands
+unattended only when the sealed gate resolves for the repo. The sealed gate is
+the default; set `[merge_queue] gate_sandbox = "off"` to opt out. Without a
+runtime, the land stops for your approval because the gate runs the lane's own
+code (its justfile, build scripts and tests). The approval's reason says why.
+A sealed gate has no network, so a gate that downloads dependencies or runs
+`nix develop` still asks.
 
 The stage executor's validations run inside the lane worktree's sealed
 sandbox, never on the host. A worktree without a sealed sandbox records an

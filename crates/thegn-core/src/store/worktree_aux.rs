@@ -152,6 +152,8 @@ pub struct MergeStatusFields {
     pub result_oid: Option<String>,
     pub conflict_paths: Option<String>,
     pub error_detail: Option<String>,
+    /// Whether the gate result was produced by the sealed runner.
+    pub isolated: bool,
 }
 
 /// Settled fold outcomes only. This vocabulary is not evidence that Git advanced;
@@ -223,6 +225,8 @@ pub struct MergeFinalOutcome<'a> {
     pub result_oid: Option<&'a str>,
     pub conflict_paths: Option<&'a str>,
     pub error_detail: Option<&'a str>,
+    /// Whether the gate that produced this outcome ran in the sealed sandbox.
+    pub isolated: bool,
     pub provenance: Option<LandedProvenance<'a>>,
 }
 

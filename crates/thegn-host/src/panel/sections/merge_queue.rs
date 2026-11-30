@@ -430,6 +430,7 @@ mod expiry_tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 

@@ -310,6 +310,13 @@ pub(super) fn persist(
             result_oid: row.result_oid.as_deref(),
             conflict_paths: row.conflict_paths.as_deref(),
             error_detail: row.error_detail.as_deref(),
+            isolated: matches!(
+                row.status,
+                thegn_core::store::MergeFinalStatus::Landed
+                    | thegn_core::store::MergeFinalStatus::GateFailed
+            ) && config.gate_on
+                && !config.gate_command.trim().is_empty()
+                && config.gate_sandbox == thegn_core::config::GateSandbox::Sealed,
             provenance: row.provenance.as_ref().map(|(source, base)| {
                 thegn_core::store::LandedProvenance {
                     source_oid: source,
