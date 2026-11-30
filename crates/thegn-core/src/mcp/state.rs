@@ -126,6 +126,32 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         args: &[],
     },
     StateToolSpec {
+        cap: "sessions.search",
+        description: "Search daemon-retained, rendered terminal history. Results are redacted and \
+                      bounded by the daemon. Requires `read` scope; set \
+                      `[mcp] terminal_search = true` on the server to allow this tool.",
+        args: &[
+            ArgSpec {
+                name: "query",
+                kind: ArgKind::String,
+                required: true,
+                description: "Text or regular expression to find",
+            },
+            ArgSpec {
+                name: "scope",
+                kind: ArgKind::String,
+                required: false,
+                description: "`worktree` or `workspace` (default)",
+            },
+            ArgSpec {
+                name: "regex",
+                kind: ArgKind::Boolean,
+                required: false,
+                description: "Interpret query as a regular expression",
+            },
+        ],
+    },
+    StateToolSpec {
         cap: "worktrees.list",
         description: "List the worktrees registered with thegn: path, branch, repo root, \
                       remote location. Answers from the daemon when one is running, else \
@@ -1454,6 +1480,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "fleet.list",
     "env.status",
     "sessions.list",
+    "sessions.search",
     "worktrees.list",
     "worktrees.sandbox_profile",
     "folders.assign",
@@ -1767,6 +1794,18 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
             .is_some_and(|v| !v.trim().is_empty())
     };
     match cap {
+        "sessions.search" => {
+            if !non_empty("query") {
+                return Err("`query` must not be empty".into());
+            }
+            if args
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|scope| !matches!(scope, "worktree" | "workspace"))
+            {
+                return Err("`scope` must be `worktree` or `workspace`".into());
+            }
+        }
         "calendar.ingest" => {
             let events = args.get("events").cloned().ok_or("missing `events`")?;
             serde_json::from_value::<Vec<crate::calendar::CalEvent>>(events)
@@ -1920,6 +1959,55 @@ mod tests {
     fn state_tools_match_state_caps() {
         let spec_caps: Vec<&str> = STATE_TOOLS.iter().map(|t| t.cap).collect();
         assert_eq!(spec_caps, MCP_STATE_CAPS);
+    }
+
+    #[test]
+    fn session_search_tool_requires_nonempty_query_and_known_scope() {
+        assert!(
+            validate_args(
+                STATE_TOOLS
+                    .iter()
+                    .find(|tool| tool.cap == "sessions.search")
+                    .unwrap()
+                    .args,
+                &json!({"query": "error:"})
+            )
+            .and_then(|()| validate_semantics("sessions.search", &json!({"query": "error:"})))
+            .is_ok()
+        );
+        assert!(validate_semantics("sessions.search", &json!({"query": "  "})).is_err());
+        assert!(
+            validate_semantics(
+                "sessions.search",
+                &json!({"query": "error:", "scope": "pane"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn session_search_tool_is_refused_without_read_scope() {
+        let router = StateRouter::new(Vec::new(), |_, _| {
+            Err("unscoped search must not reach the daemon".into())
+        });
+        let result = router
+            .call("sessions_search", &json!({"query": "error:"}))
+            .expect("known tool is refused, not treated as unknown");
+        assert!(matches!(result, Err((-32001, message)) if message.contains("scope `read`")));
+    }
+
+    #[test]
+    fn session_search_tool_routes_validated_arguments() {
+        let router = StateRouter::new(vec!["sessions.search"], |cap, args| {
+            assert_eq!(cap, "sessions.search");
+            assert_eq!(args["query"], "error:");
+            Ok(json!({"hits": [], "truncated": false}))
+        });
+        let reply = router
+            .call("sessions_search", &json!({"query": "error:"}))
+            .expect("known tool")
+            .expect("validated read call");
+        assert_eq!(reply, json!({"hits": [], "truncated": false}));
     }
 
     #[test]

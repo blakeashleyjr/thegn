@@ -333,10 +333,11 @@ fn serve(
         clamp.as_str()
     ));
     let token_addressed = super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
-    let allowed = without_local_orchestration(
+    let allowed_caps = with_terminal_search_opt_in(
         allowed_state_caps(scope_set, allow_session_input),
-        token_addressed,
+        cfg.mcp.terminal_search,
     );
+    let allowed = without_local_orchestration(allowed_caps, token_addressed);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -470,6 +471,16 @@ fn allowed_state_caps(
                     || thegn_core::control::route_to_host_token_allows_worktree(scopes, "", ""))
         })
         .collect()
+}
+
+fn with_terminal_search_opt_in(
+    mut caps: Vec<&'static str>,
+    terminal_search: bool,
+) -> Vec<&'static str> {
+    if !terminal_search {
+        caps.retain(|id| *id != "sessions.search");
+    }
+    caps
 }
 
 /// `agent.dispatch` writes its roster row from this MCP process, so it is
@@ -839,6 +850,22 @@ async fn fetch_state(
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let sessions = c.sessions().await.map_err(|e| e.to_string())?;
             Ok(json!({ "sessions": sessions }))
+        }
+        "sessions.search" => {
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let query = str_arg(args, "query").ok_or("missing `query`")?;
+            let scope = str_arg(args, "scope").unwrap_or("workspace");
+            let worktree = (scope == "worktree")
+                .then(|| super::resolve_worktree(None).to_string_lossy().into_owned());
+            let regex = args
+                .get("regex")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let reply = c
+                .search_sessions(query, scope, worktree.as_deref(), regex)
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(reply).map_err(|error| error.to_string())
         }
         "preview.fetch" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1520,6 +1547,7 @@ mod tests {
     use super::input_payload;
     use super::issue_write_call;
     use super::routed_params;
+    use super::with_terminal_search_opt_in;
     use thegn_core::control::ScopeSet;
 
     const READ_CAPS: &[&str] = &[
@@ -1528,6 +1556,7 @@ mod tests {
         "fleet.list",
         "env.status",
         "sessions.list",
+        "sessions.search",
         "worktrees.list",
         "worktrees.sandbox_profile",
         "preview.fetch",
@@ -1605,7 +1634,18 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 30);
+        assert_eq!(READ_CAPS.len(), 31);
+    }
+
+    #[test]
+    fn session_search_is_read_scoped_and_requires_server_opt_in() {
+        let read = allowed_state_caps(ScopeSet::parse("read"), false);
+        assert!(read.contains(&"sessions.search"));
+        assert!(!with_terminal_search_opt_in(read.clone(), false).contains(&"sessions.search"));
+        assert!(with_terminal_search_opt_in(read, true).contains(&"sessions.search"));
+
+        let no_read = allowed_state_caps(ScopeSet::empty(), false);
+        assert!(!with_terminal_search_opt_in(no_read, true).contains(&"sessions.search"));
     }
 
     #[test]

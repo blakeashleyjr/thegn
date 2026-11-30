@@ -325,6 +325,48 @@ impl Control for GrpcControl {
         }))
     }
 
+    async fn search_sessions(
+        &self,
+        req: Request<proto::SearchSessionsRequest>,
+    ) -> Result<Response<proto::SessionSearchReply>, Status> {
+        self.authed(&req, Verb::SearchSessions)?;
+        let request = req.into_inner();
+        let query = bounded_string(request.query, "query")?;
+        if query.trim().is_empty() {
+            return Err(Status::invalid_argument("query must not be empty"));
+        }
+        let scope = if request.scope.is_empty() {
+            "workspace"
+        } else {
+            request.scope.as_str()
+        };
+        let worktree = match scope {
+            "workspace" if request.worktree.is_empty() => None,
+            "worktree" if !request.worktree.is_empty() => {
+                Some(bounded_string(request.worktree, "worktree")?)
+            }
+            "workspace" => {
+                return Err(Status::invalid_argument(
+                    "workspace scope does not take worktree",
+                ));
+            }
+            "worktree" => {
+                return Err(Status::invalid_argument("worktree scope requires worktree"));
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "scope must be worktree or workspace",
+                ));
+            }
+        };
+        let reply = self
+            .api
+            .search_sessions(&query, worktree.as_deref(), request.regex)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(session_search_to_proto(reply)))
+    }
+
     type AttachStream = EventStream;
 
     async fn attach(
@@ -1290,6 +1332,7 @@ where
 /// in `SURFACE_GAPS` (and a mirrored one must have its excuse removed).
 pub const GRPC_CAPS: &[&str] = &[
     "sessions.list",
+    "sessions.search",
     "sessions.attach",
     "sessions.detach",
     "sessions.open",
@@ -1335,6 +1378,24 @@ pub const GRPC_CAPS: &[&str] = &[
     "agent.sessions",
     "worktrees.create",
 ];
+
+fn session_search_to_proto(reply: super::SessionSearchReply) -> proto::SessionSearchReply {
+    proto::SessionSearchReply {
+        hits: reply
+            .hits
+            .into_iter()
+            .map(|hit| proto::SessionSearchHit {
+                session_id: hit.session_id,
+                worktree: hit.worktree.unwrap_or_default(),
+                pane: hit.pane,
+                line: hit.line,
+                captured_at_ms: hit.captured_at_ms.unwrap_or_default(),
+                has_captured_at_ms: hit.captured_at_ms.is_some(),
+            })
+            .collect(),
+        truncated: reply.truncated,
+    }
+}
 
 const MAX_CONTROL_FIELD_BYTES: usize = 64 * 1024;
 
@@ -1412,6 +1473,26 @@ mod tests {
 
     use super::*;
     use thegn_core::control_wire::Hello;
+
+    #[test]
+    fn session_search_reply_maps_sources_time_and_truncation() {
+        let reply = session_search_to_proto(super::super::SessionSearchReply {
+            hits: vec![super::super::SessionSearchHit {
+                session_id: "session-a".into(),
+                worktree: Some("/worktree".into()),
+                pane: "session-a".into(),
+                line: "error: linker".into(),
+                captured_at_ms: Some(42),
+            }],
+            truncated: true,
+        });
+        assert_eq!(reply.hits[0].session_id, "session-a");
+        assert_eq!(reply.hits[0].worktree, "/worktree");
+        assert_eq!(reply.hits[0].line, "error: linker");
+        assert_eq!(reply.hits[0].captured_at_ms, 42);
+        assert!(reply.hits[0].has_captured_at_ms);
+        assert!(reply.truncated);
+    }
 
     #[test]
     fn tonic_request_carries_listener_peer_identity() {
