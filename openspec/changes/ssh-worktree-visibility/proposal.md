@@ -1,3 +1,5 @@
+Linear: THE-2796
+
 # SSH worktree visibility
 
 `env status` currently rejects SSH placements as if they had no remote sandbox,

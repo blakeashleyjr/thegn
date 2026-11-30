@@ -115,7 +115,11 @@ struct FleetAgent {
 /// additional provider usage calls reserved for `fleet cost`.
 pub(crate) fn control_report(cfg: &Config) -> Result<serde_json::Value> {
     let snapshot = crate::fleet_read::read(cfg)?;
-    fleet_list_json(&snapshot, remote_agents(&snapshot.view), ssh_worktrees(cfg))
+    fleet_list_json(
+        &snapshot,
+        remote_agents(&snapshot.view),
+        ssh_worktrees(cfg, None),
+    )
 }
 
 /// The pure composition behind [`control_report`]: one snapshot's list
@@ -707,7 +711,7 @@ fn remote_agents(view: &FleetView) -> std::collections::BTreeMap<String, FleetAg
 
 /// SSH worktrees are not provider inventory rows. Read their registered location
 /// and make one bounded probe per worktree, on the command/control worker only.
-fn ssh_worktrees(cfg: &Config) -> Vec<SshFleetWorktree> {
+fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> {
     use thegn_core::store::WorkspaceStore;
     let rows = match thegn_core::db::Db::open().and_then(|db| db.worktrees()) {
         Ok(rows) => rows,
@@ -734,6 +738,9 @@ fn ssh_worktrees(cfg: &Config) -> Vec<SshFleetWorktree> {
             let thegn_core::placement::Placement::Ssh(ssh) = env.placement else {
                 return None;
             };
+            if only_env.is_some_and(|name| name != env.name.as_str()) {
+                return None;
+            }
             let status = crate::ssh_probe::probe(&ssh, path);
             Some(SshFleetWorktree {
                 worktree: row.worktree,
@@ -791,7 +798,11 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     } else {
         std::collections::BTreeMap::new()
     };
-    let ssh_rows = if list { ssh_worktrees(cfg) } else { Vec::new() };
+    let ssh_rows = if list {
+        ssh_worktrees(cfg, only_env.as_deref())
+    } else {
+        Vec::new()
+    };
     if json {
         return super::emit_json(&FleetReport {
             generated_ms: now_ms,
@@ -977,11 +988,13 @@ fn render_list(
         out.push(String::new());
         out.push("SSH worktrees:".into());
         let mut ssh_rows = vec![["WORKTREE", "HOST", "STATE"].map(String::from).to_vec()];
-        ssh_rows.extend(
-            ssh_worktrees
-                .iter()
-                .map(|row| vec![row.worktree.clone(), row.host.clone(), row.state.clone()]),
-        );
+        ssh_rows.extend(ssh_worktrees.iter().map(|row| {
+            vec![
+                sanitize_text(&row.worktree, 256),
+                sanitize_text(&row.host, 128),
+                row.state.clone(),
+            ]
+        }));
         out.push(table(&ssh_rows));
     }
     if !view.down.is_empty() {

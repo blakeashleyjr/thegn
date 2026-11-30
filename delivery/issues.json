@@ -1029,6 +1029,13 @@
       "changes": [
         "bound-daemon-fallback-probes"
       ]
+    },
+    {
+      "issue": "THE-2796",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "ssh-worktree-visibility"
+      ]
     }
   ]
 }

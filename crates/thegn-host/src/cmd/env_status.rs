@@ -126,28 +126,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             }
         };
         let ssh_status = crate::ssh_probe::probe(ssh, remote_path.as_deref());
-        return Ok(EnvStatusReport {
-            generated_ms: thegn_core::util::now_ms(),
-            worktree: wt,
-            env: env.name,
-            provider: "ssh".into(),
-            sandbox_id: String::new(),
-            state: Some(if ssh_status.reachable {
-                "reachable".into()
-            } else {
-                "unreachable".into()
-            }),
-            created_at_ms: None,
-            size: None,
-            region: None,
-            cost: None,
-            inventory_note: None,
-            health: super::fleet_inspect::unprobed_report(
-                "SSH worktree; provider health sampling does not apply".into(),
-                None,
-            ),
-            ssh: Some(ssh_status),
-        });
+        return Ok(ssh_report(env.name, wt, ssh_status));
     }
     let id = match &env.placement {
         thegn_core::placement::Placement::Provider(p) => p.id.trim().to_string(),
@@ -236,6 +215,31 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         health,
         ssh: None,
     })
+}
+
+fn ssh_report(env: String, worktree: String, ssh: crate::ssh_probe::SshStatus) -> EnvStatusReport {
+    EnvStatusReport {
+        generated_ms: thegn_core::util::now_ms(),
+        worktree,
+        env,
+        provider: "ssh".into(),
+        sandbox_id: String::new(),
+        state: Some(if ssh.reachable {
+            "reachable".into()
+        } else {
+            "unreachable".into()
+        }),
+        created_at_ms: None,
+        size: None,
+        region: None,
+        cost: None,
+        inventory_note: None,
+        health: super::fleet_inspect::unprobed_report(
+            "SSH worktree; provider health sampling does not apply".into(),
+            None,
+        ),
+        ssh: Some(ssh),
+    }
 }
 
 fn find_row(rows: Vec<SandboxInfo>, id: &str) -> Option<SandboxInfo> {
@@ -428,6 +432,29 @@ mod tests {
             mosh_server: Some(false),
         });
         let text = report_lines(&r).join("\n");
+        assert!(
+            text.contains("ssh host test-host  reachable  worktree /srv/worktree"),
+            "{text}"
+        );
+        assert!(text.contains("dtach present  mosh-server absent"), "{text}");
+    }
+
+    #[test]
+    fn fake_ssh_probe_facts_reach_env_status_report() {
+        let ssh = thegn_core::placement::SshPlacement::plain(
+            "test-host".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        let status = crate::ssh_probe::probe_with(&ssh, Some("/srv/worktree"), |_, timeout| {
+            assert_eq!(timeout, std::time::Duration::from_secs(6));
+            Some((true, "THEGN_SSH_PROBE DTACH=1 MOSH=0".into()))
+        });
+        let report = ssh_report("dev".into(), "/host/worktree".into(), status);
+        assert_eq!(report.state.as_deref(), Some("reachable"));
+        assert_eq!(report.ssh.as_ref().and_then(|s| s.dtach), Some(true));
+        let text = report_lines(&report).join("\n");
         assert!(
             text.contains("ssh host test-host  reachable  worktree /srv/worktree"),
             "{text}"
