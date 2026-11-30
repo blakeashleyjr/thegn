@@ -107,7 +107,16 @@ impl Fixture {
         let script = format!("#!/bin/sh\necho fired >> '{}'\n", sentinel.display());
         for hook_dir in [repo.join(".git/hooks"), hooks.clone()] {
             std::fs::create_dir_all(&hook_dir).unwrap();
-            for hook in ["post-checkout", "post-merge"] {
+            for hook in [
+                "pre-checkout",
+                "post-checkout",
+                "pre-commit",
+                "post-commit",
+                "pre-merge-commit",
+                "post-merge",
+                "pre-rebase",
+                "post-rewrite",
+            ] {
                 let path = hook_dir.join(hook);
                 std::fs::write(&path, &script).unwrap();
                 make_executable(&path);
@@ -185,6 +194,62 @@ fn fenced_worktree_add_does_not_fire_hooks() {
         ]
     ));
     assert!(!fixture.sentinel.exists());
+}
+
+#[test]
+fn fenced_checkout_commit_and_rebase_do_not_fire_hooks() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "--detach", "HEAD"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "checkout hook fired");
+
+    std::fs::write(fixture.repo.join("fenced-commit.txt"), "fenced\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "fenced-commit.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "fenced commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "commit hook fired");
+
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "feat"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "branch checkout hook fired");
+    let rebase = super::cmd(&fixture.repo)
+        .args(["rebase", "main"])
+        .status()
+        .unwrap();
+    assert!(!rebase.success(), "fixture rebase should conflict");
+    assert!(!fixture.sentinel.exists(), "rebase hook fired");
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["rebase", "--abort"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "rebase cleanup hook fired");
 }
 
 #[test]
