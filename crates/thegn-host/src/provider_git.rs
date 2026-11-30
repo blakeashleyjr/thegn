@@ -2272,59 +2272,65 @@ mod tests {
     }
 
     #[test]
-    fn bundle_seed_then_pull_back_fast_forwards_the_branch() {
+    fn bundle_seed_and_pull_round_trip_in_a_git_worktree() {
         let root = tempfile::tempdir().unwrap();
-        let host = root.path().join("host wt");
-        std::fs::create_dir_all(&host).unwrap();
-        git(&host, &["init", "-q", "-b", "lane"]);
-        std::fs::create_dir_all(host.join(".git/info")).unwrap();
-        std::fs::write(host.join(".git/info/exclude"), "").unwrap();
-        git(&host, &["config", "user.name", "Seed Test"]);
-        git(&host, &["config", "user.email", "seed@example.invalid"]);
-        std::fs::write(host.join("a.txt"), "one\n").unwrap();
-        git(&host, &["add", "a.txt"]);
-        git(&host, &["commit", "-q", "-m", "first"]);
+        let repo = root.path().join("repo");
+        let host = root.path().join("host worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Seed Test"]);
+        git(&repo, &["config", "user.email", "seed@example.invalid"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let host_path = host.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "lane", &host_path]);
         let tip = branch_tip(&host, "lane").unwrap();
 
-        // Seed a "sandbox" dir from the bundle with the generated script.
-        let stage = root.path().join("stage");
-        std::fs::create_dir_all(&stage).unwrap();
-        let staged = stage.join("seed.bundle");
-        bundle_branch(&host, "lane", &staged).unwrap();
-        let vm = root.path().join("vm's repo");
-        let seed = thegn_core::syncstate::bundle_seed_script(
+        // Seed the isolated worktree into a provider-shaped sandbox using the
+        // same bundle transport and shell script as the Sprites provisioner.
+        let vm = root.path().join("sprite worktree");
+        seed_from_bundle_with(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
             vm.to_str().unwrap(),
-            staged.to_str().unwrap(),
             "lane",
-            &tip,
-        );
-        let out = sh(&seed);
-        assert!(out.contains("TG-SEED-OK seeded"), "{out}");
-        assert!(!staged.exists(), "the staged bundle is removed");
+        )
+        .unwrap();
         assert_eq!(git(&vm, &["rev-parse", "HEAD"]), tip);
         assert_eq!(git(&vm, &["symbolic-ref", "--short", "HEAD"]), "lane");
         assert_eq!(git(&vm, &["remote"]), "", "the bundle origin is removed");
         assert_eq!(std::fs::read_to_string(vm.join("a.txt")).unwrap(), "one\n");
-        // Idempotent: a second run is a no-op.
-        assert!(sh(&seed).contains("TG-SEED-OK present"));
+        // Seeding an already provisioned sandbox is idempotent.
+        seed_from_bundle_with(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            vm.to_str().unwrap(),
+            "lane",
+        )
+        .unwrap();
+        assert_eq!(git(&vm, &["rev-parse", "HEAD"]), tip);
 
-        // Nothing new yet.
+        // No sandbox commits means the pull script emits no bundle.
         let out_path = root.path().join("pull.bundle");
-        let script = thegn_core::syncstate::pull_back_script(
+        let pull_script = thegn_core::syncstate::pull_back_script(
             vm.to_str().unwrap(),
             &tip,
             out_path.to_str().unwrap(),
         );
-        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&script)).unwrap();
+        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&pull_script)).unwrap();
         assert_eq!(markers.bundle_bytes, None);
 
-        // Commit inside the "sandbox", then pull it back.
-        git(&vm, &["config", "user.name", "Seed Test"]);
-        git(&vm, &["config", "user.email", "seed@example.invalid"]);
-        std::fs::write(vm.join("a.txt"), "two\n").unwrap();
-        git(&vm, &["commit", "-q", "-am", "in the sandbox"]);
+        // Simulate the agent's commit inside its Sprites worktree.
+        git(&vm, &["config", "user.name", "Lane Agent"]);
+        git(&vm, &["config", "user.email", "agent@example.invalid"]);
+        std::fs::write(vm.join("a.txt"), "agent result\n").unwrap();
+        git(&vm, &["commit", "-q", "-am", "agent result"]);
         let vm_head = git(&vm, &["rev-parse", "HEAD"]);
-        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&script)).unwrap();
+
+        // The sandbox's pull script creates the same bundle the provider file
+        // API returns; apply it through the production fast-forward path.
+        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&pull_script)).unwrap();
         assert_eq!(markers.head, vm_head);
         let size = markers.bundle_bytes.expect("a bundle");
         assert_eq!(std::fs::metadata(&out_path).unwrap().len(), size);
@@ -2341,7 +2347,7 @@ mod tests {
         assert_eq!(git(&host, &["rev-parse", "refs/heads/lane"]), vm_head);
         assert_eq!(
             std::fs::read_to_string(host.join("a.txt")).unwrap(),
-            "two\n",
+            "agent result\n",
             "the checkout moved with the branch"
         );
         assert_eq!(
