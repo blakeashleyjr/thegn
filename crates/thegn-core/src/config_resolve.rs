@@ -1155,12 +1155,25 @@ impl Config {
                 }
                 Feature::Providers => {
                     let was = !self.host.is_empty();
+                    // SSH itself is stable even though the managed host pool is
+                    // dev-only. Preserve the connection settings for a stable
+                    // SSH env that names a host before dropping `[host.*]`.
+                    // The stable env then uses the ordinary inline-SSH path.
+                    for env in self.env.values_mut() {
+                        if env.placement == crate::config::PlacementMode::Ssh
+                            && let Some(host) = self.host.get(env.host.trim())
+                            && host.reach == crate::host_config::HostReach::Ssh
+                        {
+                            env.ssh = host.ssh.clone();
+                            env.host.clear();
+                        }
+                    }
                     self.host.clear();
                     let env_count = self.env.len();
                     // Sprites and Vercel envs graduated to stable
                     // (`EnvProviderKind::stable_channel`); every other provider
                     // env (Fly / DO / Hetzner / Machine0 / Daytona / custom) and
-                    // the `[host.*]` pool stay dev-only.
+                    // the managed `[host.*]` pool stay dev-only.
                     self.env.retain(|_, env| {
                         let names_provider = env.placement
                             == crate::config::PlacementMode::Provider
@@ -3427,6 +3440,35 @@ mod tests {
         );
         assert!(matches!(env.placement, Placement::Ssh(_)));
         assert!(!env.unresolved_selection);
+    }
+
+    #[test]
+    fn stable_clamp_keeps_a_host_pinned_ssh_env_target() {
+        use crate::channel::Channel;
+        use crate::placement::Placement;
+
+        let source = "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\njump_host = \"bastion.invalid\"\n";
+        let mut cfg: Config = toml::from_str(source).expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let env = cfg.env.get("box").expect("stable SSH env is retained");
+        assert_eq!(env.ssh.host, "build@builder.invalid");
+        assert_eq!(env.ssh.jump_host, "bastion.invalid");
+        assert!(env.host.is_empty(), "the dangling host alias is removed");
+        assert!(cfg.host.is_empty(), "managed host pool remains dev-only");
+
+        let loc = GitLoc::Local(std::path::PathBuf::from("/wt/x"));
+        let (resolved, _) = resolve_environment(
+            &cfg,
+            std::path::Path::new("/repo"),
+            &loc,
+            std::path::Path::new("/wt/x"),
+            &crate::sandbox_pin::EnvSelection::named("box"),
+            &Approvals::deny_all(),
+        );
+        assert!(
+            matches!(resolved.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
     }
 
     #[test]
