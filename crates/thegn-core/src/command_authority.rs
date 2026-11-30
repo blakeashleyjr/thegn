@@ -37,6 +37,7 @@ pub const MAX_READY_SECS: u64 = 10 * 60;
 pub enum Source {
     Mcp,
     NativeShell,
+    Automation,
 }
 
 /// What to run. A shell program is one opaque unit: it is never split on

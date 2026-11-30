@@ -12,6 +12,29 @@ receive the same receipt key, lifetime and route decision. A shell program MUST 
 - **WHEN** `cd app && cargo test | tee out` arrives through MCP and through the shell boundary
 - **THEN** both receipts carry the same key, lifetime and route, and differ only in source
 
+### Requirement: Configured MCP tool launches pass command admission
+
+An MCP `tools.run` launch SHALL pass the resolved configured argv and a worktree-relative cwd through
+`admit_command` before opening a session. A cwd carrying parent traversal, or a relative cwd, MUST be
+refused before any process is launched. The local mountpoint of a projected (`sshfs`/`sync`) tree is the
+launch's workspace root and SHALL be admitted as such. The MCP request MUST NOT override the configured
+command, environment or cwd.
+
+#### Scenario: Projected tree mountpoint
+
+- **WHEN** the resolved configured tool launch has a clean absolute cwd at a projected tree's mountpoint
+- **THEN** command admission admits it as the workspace root, with the same receipt key as no cwd
+
+#### Scenario: Configured tool cwd uses parent traversal
+
+- **WHEN** the resolved configured tool launch has a cwd containing a parent component
+- **THEN** command admission refuses and the daemon opens no session
+
+#### Scenario: MCP caller supplies command, environment or cwd override
+
+- **WHEN** `tools.run` receives an unrecognized command, environment or cwd argument
+- **THEN** MCP argument validation refuses before dispatching to the daemon
+
 ### Requirement: Lifetimes by command kind
 
 A finite command SHALL be admitted with a deadline (default 30 minutes, at most 6 hours). A service SHALL be
