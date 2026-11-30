@@ -2624,7 +2624,7 @@
     },
     {
       "change": "the-2816-ssh-worktree-session-reap",
-      "lifecycle": "delivered-awaiting-archive",
+      "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
@@ -2632,8 +2632,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "THE-2816 lane change.",
-      "delivered_at": "2026-11-30"
+      "summary": "THE-2816 lane change."
     },
     {
       "change": "the-2817",
