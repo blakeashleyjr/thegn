@@ -181,6 +181,52 @@ pub fn measure_tree(path: &Path) -> DiskUsage {
     measure_worktree(path)
 }
 
+/// File a job writes into the root of a bare Cargo target lane to claim it.
+///
+/// Its presence is what lets `thegn wt disk --lanes` reclaim the lane whole
+/// once the owner is provably gone. A bare lane without it stays `unknown`.
+pub const LANE_OWNER_FILE: &str = ".thegn-lane-owner";
+
+/// Who created a bare build lane, and when it was last used.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaneOwner {
+    /// Path of the job or worktree that created the lane, as it was then.
+    pub creator_path: String,
+    /// Stable identifier of the creating worktree or job.
+    pub worktree_id: String,
+    /// Unix seconds when the lane was created.
+    pub created_at: u64,
+    /// Unix seconds of the most recent build that used the lane.
+    pub last_used_at: u64,
+}
+
+/// Read the owner marker at the root of `lane`.
+///
+/// `Ok(None)` means there is no marker. `Err` means one is present but cannot
+/// be read as a regular file or parsed, which callers must treat as no proof.
+pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
+    let path = lane.join(LANE_OWNER_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let text =
+        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Write the owner marker at the root of `lane`, replacing any earlier one.
+pub fn write_lane_owner(lane: &Path, owner: &LaneOwner) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(owner).map_err(std::io::Error::other)?;
+    std::fs::write(lane.join(LANE_OWNER_FILE), format!("{text}\n"))
+}
+
 /// Threads for the size walk. Bounded well below the core count: this runs on
 /// the background measurement lane beside builds and the compositor, and the
 /// walk is dominated by `stat` latency rather than CPU, so more threads buy

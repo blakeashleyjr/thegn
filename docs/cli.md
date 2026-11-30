@@ -222,15 +222,15 @@ Cargo target dir contributes itself, and anything else contributes nothing.
 
 Classification is evidence-based, and every row prints its reason:
 
-- **Owner** — the lane's own git checkout (`HEAD`'s branch), read from a `.git`
-  directory or a linked worktree's `gitdir:` file. A directory with no checkout
-  of its own is reported as `owner unknown`; it is never attributed to the
-  checkout that happens to contain it, because ownership is what makes a lane
-  reclaimable. The owner field is the lane's own checkout path (the same as
-  `path`), not a coordinating job: no job attribution is recorded. The checkout
-  must resolve: a `gitdir:` file pointing at a missing directory, or a git dir
-  with no readable `HEAD`, is an orphan and reports `owner unknown`. Symlinked
-  lane entries are listed as unknown and never followed.
+- **Owner** — checkout lanes use their own git checkout (`HEAD`'s branch), read
+  from a `.git` directory or a linked worktree's `gitdir:` file. Bare target
+  lanes use a `.thegn-lane-owner` JSON marker with `creator_path`, `worktree_id`,
+  `created_at` and `last_used_at` (Unix seconds). A marked bare lane is eligible
+  only if its creator path is absolute, its parent exists, the creator is gone,
+  the marker is older than the recent-activity window, and the lane has no
+  `.git`, `Cargo.toml`, `src/` or `.rs` file. Missing or unreadable markers and
+  unverifiable creators remain unknown. Symlinked lane entries are listed as
+  unknown and never followed.
 - **Activity** — Cargo's per-profile `.cargo-lock` first (a `try_lock` that
   fails means a build is running; the probe never waits and releases
   immediately), then the newest write anywhere in the lane, compared against the
@@ -258,16 +258,16 @@ bytes must all still match the dry run; if any of them changed — the lane
 started building, took another branch, or was replaced — the lane is left
 touched and the new reason is printed. Ambiguous lanes are never reclaimed.
 
-Removal takes only the regenerable output. A checkout lane keeps its `.git`,
-`Cargo.toml` and sources; only its `target/` subtree goes. A lane that is itself
-a lane that is itself a bare Cargo target dir is never removed: it has no
-ownership proof yet (a follow-up), so it is reported `unknown`. The Cargo build
-locks are held across each removal, and any failed or partial removal makes the
-command exit non-zero. Measuring the next comparable build time is a manual
-operator step; nothing measures rebuild cost.
-Nothing outside the selected lane's output is touched: the checkout being
-scanned, other lanes, ordinary `target/` output, and the lane's git evidence all
-stay.
+Removal takes only regenerable output. A checkout lane keeps its `.git`,
+`Cargo.toml` and sources; only its `target/` subtree goes. A bare target lane is
+removed whole only with a verified owner marker proving its creator is gone,
+the lane is idle, and it contains no checkout or source files. Unmarked lanes
+and lanes with a live or unverifiable owner remain unknown or held. The Cargo
+build locks are held across each removal, and any failed or partial removal
+makes the command exit non-zero. Measuring the next comparable build time is a
+manual operator step; nothing measures rebuild cost. Nothing outside the
+selected lane's output is touched: the checkout being scanned, other lanes, and
+ordinary `target/` output stay.
 
 The apply report lists each removed lane with the apparent bytes removed, every
 lane left untouched with its reason, the total reclaimed, and the cleanup
