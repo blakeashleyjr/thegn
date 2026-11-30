@@ -108,7 +108,6 @@ impl Fixture {
         for hook_dir in [repo.join(".git/hooks"), hooks.clone()] {
             std::fs::create_dir_all(&hook_dir).unwrap();
             for hook in [
-                "pre-checkout",
                 "post-checkout",
                 "pre-commit",
                 "post-commit",
@@ -250,6 +249,94 @@ fn fenced_checkout_commit_and_rebase_do_not_fire_hooks() {
             .success()
     );
     assert!(!fixture.sentinel.exists(), "rebase cleanup hook fired");
+
+    // A clean rebase exercises post-rewrite, which the conflicting rebase above
+    // cannot reach. Advance main after branching so the rebase rewrites a commit.
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-qb", "clean"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(fixture.repo.join("clean-branch.txt"), "clean branch\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "clean-branch.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "clean branch"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(fixture.repo.join("main-advance.txt"), "advance main\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "main-advance.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "advance main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "clean"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["rebase", "main"])
+            .status()
+            .unwrap()
+            .success(),
+        "clean fixture rebase should succeed"
+    );
+    assert!(!fixture.sentinel.exists(), "successful rebase hook fired");
+
+    // Rebase leaves a non-fast-forward branch, so this executes merge hooks.
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["merge", "--no-ff", "clean", "-m", "clean merge"])
+            .status()
+            .unwrap()
+            .success(),
+        "clean fixture merge should succeed"
+    );
+    assert!(!fixture.sentinel.exists(), "merge hook fired");
 }
 
 #[test]
