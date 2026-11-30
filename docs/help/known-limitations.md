@@ -97,11 +97,11 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **Native plugins run unsandboxed as your user.** Enable only plugins you
   trust; see [[plugins]].
 - **Local bind sources are not bound to the inode the backend consumes.**
-  bwrap and systemd resolve source pathnames during launch. OCI runtimes
-  refuse local writable sources whose final component is a symlink, then
-  compare host-side identities before and after creation and remove a
-  container if the pathname still differs, but that check cannot detect a
-  source swapped while the engine resolves it and restored before re-attestation.
+  bwrap and systemd resolve source pathnames during launch. For OCI launches,
+  thegn refuses local writable sources whose final component is a symlink, then
+  compares host-side identities before and after creation and removes a
+  container if the pathname still differs. That check cannot detect a source
+  swapped while the engine resolves it and restored before re-attestation.
   A writable mount containing another mount's source makes this especially
   risky; the default plan has no such overlap. Do not treat local bind mounts as
   race-safe against concurrent same-UID processes. See [[sandbox-security-model]].

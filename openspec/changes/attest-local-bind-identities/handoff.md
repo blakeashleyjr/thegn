@@ -17,7 +17,7 @@
 
 - Admission and regression test: `crates/thegn-core/src/sandbox_mountcheck.rs`
   and `crates/thegn-core/src/sandbox_mountcheck_tests.rs`, test
-  `local_writable_symlink_mount_is_refused_before_backend_creation`.
+  `local_writable_symlink_mount_is_refused_at_admission`.
 - User-facing limits: `docs/help/known-limitations.md` and
   `docs/help/sandbox-security-model.md`.
 - OpenSpec decision and remaining work: `design.md` and `tasks.md` in this

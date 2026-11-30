@@ -25,7 +25,7 @@ fn local_mount_attestation_fails_closed_when_identity_unavailable() {
 
 #[cfg(unix)]
 #[test]
-fn local_writable_symlink_mount_is_refused_before_backend_creation() {
+fn local_writable_symlink_mount_is_refused_at_admission() {
     use std::os::unix::fs::symlink;
 
     let root = tempfile::tempdir().expect("create fixture directory");
