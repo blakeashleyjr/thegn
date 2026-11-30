@@ -1121,9 +1121,9 @@ pub(crate) fn spawn_usage_with_generation(
     spawn_usage_rollup(refresh_tx, waker, cfg_for_rollup, generation);
 }
 
-/// Refresh the host-wide transcript token rollup, at most once per
-/// [`ROLLUP_INTERVAL`]. Delivered on its own `RefreshKind` so a slow scan can
-/// never delay the per-account windows.
+/// Refresh the host-wide transcript token rollup after startup, at most once
+/// per [`ROLLUP_INTERVAL`]. Delivered on its own `RefreshKind` so a slow scan
+/// can never delay the per-account windows.
 fn spawn_usage_rollup(
     refresh_tx: &UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
@@ -1166,6 +1166,11 @@ fn spawn_usage_rollup(
     });
 }
 
+/// Keep transcript scans out of the launch window. Far longer than the
+/// startup path needs, and still short enough that an opt-in token overlay
+/// gets its first totals promptly after the app has settled.
+const ROLLUP_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Minimum wall-clock gap between transcript rollup scans. Far longer than the
 /// usage poll: the scan reads thousands of files, and token totals move slowly
 /// enough that an hour-old number is not misleading.
@@ -1177,18 +1182,29 @@ const ROLLUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600
 /// opening the overlay repeatedly would rescan every time.
 fn usage_rollup_due() -> bool {
     use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let Ok(mut last) = LAST.lock() else {
         return false; // poisoned: skip the expensive work, never panic the task
     };
     let now = std::time::Instant::now();
-    match *last {
-        Some(t) if now.duration_since(t) < ROLLUP_INTERVAL => false,
-        _ => {
-            *last = Some(now);
-            true
-        }
+    let started = *STARTED.get_or_init(|| now);
+    if usage_rollup_due_at(started, *last, now) {
+        *last = Some(now);
+        true
+    } else {
+        false
     }
+}
+
+fn usage_rollup_due_at(
+    started: std::time::Instant,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    now.duration_since(started) >= ROLLUP_STARTUP_DELAY
+        && last.is_none_or(|t| now.duration_since(t) >= ROLLUP_INTERVAL)
 }
 
 /// Persist this gather's windows and read back the recent history for each.
@@ -2710,6 +2726,41 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_token_rollup_waits_until_startup_window_has_passed() {
+        let started = std::time::Instant::now();
+        assert!(
+            !usage_rollup_due_at(
+                started,
+                None,
+                started + ROLLUP_STARTUP_DELAY - std::time::Duration::from_secs(1)
+            ),
+            "the rollup must not be due during the first minute"
+        );
+        assert!(usage_rollup_due_at(
+            started,
+            None,
+            started + ROLLUP_STARTUP_DELAY
+        ));
+    }
+
+    #[test]
+    fn usage_token_rollup_respects_hourly_interval_after_startup() {
+        let started = std::time::Instant::now();
+        let first = started + ROLLUP_STARTUP_DELAY;
+        assert!(usage_rollup_due_at(started, None, first));
+        assert!(!usage_rollup_due_at(
+            started,
+            Some(first),
+            first + ROLLUP_INTERVAL - std::time::Duration::from_secs(1)
+        ));
+        assert!(usage_rollup_due_at(
+            started,
+            Some(first),
+            first + ROLLUP_INTERVAL
+        ));
+    }
 
     #[test]
     fn ci_lower_r_reruns_failed_upper_r_reruns_all() {

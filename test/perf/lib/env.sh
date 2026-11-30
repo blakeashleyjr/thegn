@@ -20,7 +20,8 @@ perf_make_tmp() {
   while IFS= read -r -d '' entry; do
     v="${entry%%=*}"
     case "$v" in
-    THEGN_* | GH_* | GITHUB_* | KANEO_* | LINEAR_* | JIRA_* | AWS_* | *TOKEN* | *API_KEY* | *SECRET*)
+    THEGN_* | GH_* | GITHUB_* | KANEO_* | LINEAR_* | JIRA_* | AWS_* | *TOKEN* | *API_KEY* | *SECRET* | \
+      CLAUDE_CONFIG_DIR | CODEX_HOME | HERMES_HOME | PI_CODING_AGENT_DIR | GEMINI_CLI_HOME)
       case "$v" in
       TG_PERF_*) ;;
       *) unset "$v" ;;
@@ -36,6 +37,14 @@ perf_make_tmp() {
   PERF_TMP="$(mktemp -d "${TMPDIR:-/tmp}/tg-perf.XXXXXX")"
   export PERF_TMP
   export HOME="$PERF_TMP/home"
+  # Agent CLIs can override HOME with provider-specific variables. Clear the
+  # inherited values above, then point the known homes into this run's tree so
+  # usage discovery cannot escape through an ambient login configuration.
+  export CLAUDE_CONFIG_DIR="$PERF_TMP/claude"
+  export CODEX_HOME="$PERF_TMP/codex"
+  export HERMES_HOME="$PERF_TMP/hermes"
+  export PI_CODING_AGENT_DIR="$PERF_TMP/pi"
+  export GEMINI_CLI_HOME="$PERF_TMP/gemini"
   export XDG_CONFIG_HOME="$PERF_TMP/config"
   export XDG_DATA_HOME="$PERF_TMP/data"
   export XDG_STATE_HOME="$PERF_TMP/state"
@@ -60,7 +69,9 @@ perf_make_tmp() {
   ln -s "$(command -v bash)" "$PERF_PANE_SHELL"
   export PERF_PANE_SHELL
   export SHELL="$PERF_PANE_SHELL"
-  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+  mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$HERMES_HOME" \
+    "$PI_CODING_AGENT_DIR" "$GEMINI_CLI_HOME" "$XDG_CONFIG_HOME" \
+    "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
   # 0700 to match the real run dir: the daemon rejects a lax one.
   mkdir -p "$XDG_RUNTIME_DIR"
   chmod 700 "$XDG_RUNTIME_DIR"
@@ -105,6 +116,11 @@ perf_sandbox_off_default() {
   fi
   printf '\n[sandbox.limits]\ncpu_total = "off"\nmemory_total = "off"\n' \
     >>"$XDG_CONFIG_HOME/thegn/config.toml"
+  if [ "${TG_PERF_TOKEN_ROLLUPS:-}" = 1 ]; then
+    printf '\n[usage]\ntoken_rollups = true\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
+  else
+    printf '\n[usage]\ntoken_rollups = false\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
+  fi
 }
 
 # Catch callers that ignored a fail-closed systemd shim's nonzero status.
