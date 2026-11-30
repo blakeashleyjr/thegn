@@ -7,6 +7,26 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.151] — 2026-11-30
+
+Sandbox and plugin hardening, more agent controls over MCP, and the first published performance numbers.
+
+### Added
+
+- Launch performance results for the published alpha.150 binaries on Linux x86_64 and macOS arm64 (`docs/performance-results.md`).
+- MCP exposes `git.stage`, `git.commit` and `calendar.ingest`, with the same scopes as the control socket.
+
+### Fixed
+
+- The performance harness reports which pane failed the flood check, collects enough switch samples, and stops every daemon it started.
+
+### Security
+
+- Compose-backed sandboxes refuse hardened launches when a requested resource limit cannot be applied.
+- Sandbox mount admission refuses a writable leaf symlink.
+- CI caches and async results are bound to the provider account and run identity, so results from another account never show as current.
+- Plugins can call only the control verbs they declare; undeclared calls are refused and recorded.
+
 ## [0.1.0-alpha.150] — 2026-11-30
 
 Remote environments get a round of fixes: Vercel works with several envs, SSH envs show up everywhere, remote agents start logged in, and failed sandbox setups clean up after themselves.
