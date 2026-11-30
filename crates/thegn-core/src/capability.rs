@@ -1027,8 +1027,9 @@ pub const CATALOG: &[HostCapability] = &[
 /// When the table reaches empty, the pinning test asserts it stays empty.
 ///
 /// The remaining debt, by surface: the **plugin** surface has none (`host.call`
-/// dispatches every non-streaming row generically); **MCP** owes its remaining state
-/// tools; **gRPC** owes the mirror for the rows HTTP already serves; and
+/// dispatches every non-streaming row generically); **MCP** retains only unsafe
+/// or inapplicable actions; **gRPC** owes the mirror for rows HTTP already
+/// serves; and
 /// **HTTP** owes control routes for the CLI-first operator families
 /// (`secret.*`, `project.*`)
 /// — those run against local custody today, so the CLI implements them directly.
@@ -1221,33 +1222,18 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
-    // -- MCP: state tools not yet landed (the MCP write-tools branch retires
-    //    these). The plugin surface has NO excuses left: `host.call` dispatches
-    //    every non-streaming row generically off the `API_CALLS` spine.
+    // -- MCP: only actions with no useful agent-call contract stay excused.
+    //    The plugin surface has NO excuses left: `host.call` dispatches every
+    //    non-streaming row generically off the `API_CALLS` spine.
     (
         "sessions.detach",
         Surface::Mcp,
-        "MCP state tools land in the client-API phase",
-    ),
-    (
-        "git.stage",
-        Surface::Mcp,
-        "MCP state tools land in the client-API phase",
-    ),
-    (
-        "git.commit",
-        Surface::Mcp,
-        "MCP state tools land in the client-API phase",
+        "MCP owns no client id; detaching could interrupt another attached client",
     ),
     (
         "merge.clear",
         Surface::Mcp,
-        "MCP state tools land in the client-API phase",
-    ),
-    (
-        "calendar.ingest",
-        Surface::Mcp,
-        "MCP state tools land in the client-API phase",
+        "Clearing a repository merge queue is an operator recovery action",
     ),
     // --- agent orchestration (THE-57): HTTP + CLI today ----------------------
     // The eight orchestration rows are served over the control HTTP surface
@@ -1434,31 +1420,8 @@ pub const GAP_DISPOSITIONS: &[(&str, Surface, GapDisposition)] = &[
         GapDisposition::Deferred { review: "THE-204" },
     ),
     // -- mcp: dispositions follow the corresponding SURFACE_GAPS rows --
-    (
-        "sessions.detach",
-        Surface::Mcp,
-        GapDisposition::Deferred { review: "THE-203" },
-    ),
-    (
-        "git.stage",
-        Surface::Mcp,
-        GapDisposition::Deferred { review: "THE-203" },
-    ),
-    (
-        "git.commit",
-        Surface::Mcp,
-        GapDisposition::Deferred { review: "THE-203" },
-    ),
-    (
-        "merge.clear",
-        Surface::Mcp,
-        GapDisposition::Deferred { review: "THE-203" },
-    ),
-    (
-        "calendar.ingest",
-        Surface::Mcp,
-        GapDisposition::Deferred { review: "THE-203" },
-    ),
+    ("sessions.detach", Surface::Mcp, GapDisposition::Unsafe),
+    ("merge.clear", Surface::Mcp, GapDisposition::Unsafe),
 ];
 
 /// The disposition of an excused gap; `None` when `(id, s)` is not a gap.
@@ -1794,10 +1757,10 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("sessions.list") && p[0].contains("not implemented"));
 
-        // Implementing an excused row ⇒ stale gap (git.commit is still
+        // Implementing an excused row ⇒ stale gap (merge.clear is still
         // excused on MCP).
         let mut stale: Vec<&str> = required_for(Surface::Mcp).map(|c| c.id.0).collect();
-        stale.push("git.commit"); // excused on MCP
+        stale.push("merge.clear"); // excused on MCP
         let p = coverage_problems(Surface::Mcp, &stale);
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("stale"));
@@ -1817,13 +1780,15 @@ mod tests {
     #[test]
     fn required_for_excludes_gaps() {
         // The rows gRPC mirrors are required of it; the ones it still owes
-        // (the CLI-first operator families) are excused, as MCP's state tools are.
+        // (the CLI-first operator families) are excused.
         let grpc: Vec<&str> = required_for(Surface::Grpc).map(|c| c.id.0).collect();
         assert!(grpc.contains(&"sessions.list"));
         assert!(grpc.contains(&"merge.list"), "gRPC now mirrors merge.list");
         let mcp: Vec<&str> = required_for(Surface::Mcp).map(|c| c.id.0).collect();
         assert!(mcp.contains(&"sessions.list"));
         assert!(mcp.contains(&"git.status"), "git.status is mirrored on MCP");
+        assert!(mcp.contains(&"git.stage"), "git.stage is mirrored on MCP");
+        assert!(mcp.contains(&"git.commit"), "git.commit is mirrored on MCP");
     }
 
     #[test]
@@ -2090,10 +2055,11 @@ mod tests {
         assert_eq!(l.excused, http_gaps, "the ledger lists every HTTP excuse");
         assert_eq!(l.gaps.len(), http_gaps);
         assert_eq!(l.declared, for_surface(Surface::Http).count());
-        // MCP carries the remaining excuses; its ledger lists them.
+        // MCP retains only actions without a useful agent-call contract.
         let mcp = ledger(Surface::Mcp, &["sessions.list"]);
-        assert!(mcp.excused > 0);
-        assert!(mcp.gaps.iter().any(|(id, _)| *id == "git.commit"));
+        assert_eq!(mcp.excused, 2);
+        assert!(mcp.gaps.iter().any(|(id, _)| *id == "merge.clear"));
+        assert!(mcp.gaps.iter().any(|(id, _)| *id == "sessions.detach"));
     }
 
     #[test]

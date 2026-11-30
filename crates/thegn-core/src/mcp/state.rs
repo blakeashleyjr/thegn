@@ -44,6 +44,8 @@ pub enum ArgKind {
     Boolean,
     /// A JSON array whose elements must all be strings (`argv`, …).
     StringArray,
+    /// A JSON array whose elements must all be objects (`CalEvent`, …).
+    ObjectArray,
     /// An unstructured JSON object (`env`, …) — validated as "is an object";
     /// any deeper shape (e.g. that its values are themselves strings) is the
     /// host fetch closure's job, not this router's — it is specific to one
@@ -58,6 +60,7 @@ impl ArgKind {
             ArgKind::Integer => "integer",
             ArgKind::Boolean => "boolean",
             ArgKind::StringArray => "array",
+            ArgKind::ObjectArray => "array",
             ArgKind::Object => "object",
         }
     }
@@ -68,6 +71,7 @@ impl ArgKind {
             ArgKind::Integer => v.is_i64() || v.is_u64(),
             ArgKind::Boolean => v.is_boolean(),
             ArgKind::StringArray => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            ArgKind::ObjectArray => v.as_array().is_some_and(|a| a.iter().all(Value::is_object)),
             ArgKind::Object => v.is_object(),
         }
     }
@@ -241,6 +245,44 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         }],
     },
     StateToolSpec {
+        cap: "git.stage",
+        description: "Stage the selected paths in a worktree. Git-scoped (`--scopes git`); \
+                      requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the worktree",
+            },
+            ArgSpec {
+                name: "paths",
+                kind: ArgKind::StringArray,
+                required: true,
+                description: "Paths to stage, relative to the worktree",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "git.commit",
+        description: "Commit staged changes in a worktree. Git-scoped (`--scopes git`); \
+                      requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the worktree",
+            },
+            ArgSpec {
+                name: "message",
+                kind: ArgKind::String,
+                required: true,
+                description: "Commit message",
+            },
+        ],
+    },
+    StateToolSpec {
         cap: "merge.list",
         description: "List the merge queue for a worktree's repository. Defaults to the \
                       server's resolved worktree when `worktree` is omitted. Read-scoped; \
@@ -360,6 +402,27 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         description: "Read the resolved home and configured world clocks. Read-only; \
                       requires a running daemon.",
         args: &[],
+    },
+    StateToolSpec {
+        cap: "calendar.ingest",
+        description: "Push events into a calendar source's cache. Each event requires `uid`, \
+                      `title`, `start`, and `end`; it accepts the CalEvent fields from the \
+                      calendar plugin API. Write-scoped (`--scopes write`); requires a running \
+                      daemon.",
+        args: &[
+            ArgSpec {
+                name: "account",
+                kind: ArgKind::String,
+                required: true,
+                description: "Calendar source account id",
+            },
+            ArgSpec {
+                name: "events",
+                kind: ArgKind::ObjectArray,
+                required: true,
+                description: "CalEvent objects with required uid, title, start, and end fields",
+            },
+        ],
     },
     StateToolSpec {
         cap: "issues.list",
@@ -1397,6 +1460,8 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "editor.open",
     "preview.fetch",
     "git.status",
+    "git.stage",
+    "git.commit",
     "merge.list",
     "merge.add",
     "pr.status",
@@ -1406,6 +1471,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "ci.logs",
     "calendar.events",
     "calendar.clocks",
+    "calendar.ingest",
     "issues.list",
     "issues.get",
     "issues.update",
@@ -1582,8 +1648,10 @@ fn input_schema(args: &[ArgSpec]) -> Value {
     let mut required = Vec::new();
     for a in args {
         let mut prop = json!({ "type": a.kind.schema_type(), "description": a.description });
-        if a.kind == ArgKind::StringArray {
-            prop["items"] = json!({ "type": "string" });
+        match a.kind {
+            ArgKind::StringArray => prop["items"] = json!({ "type": "string" }),
+            ArgKind::ObjectArray => prop["items"] = json!({ "type": "object" }),
+            ArgKind::String | ArgKind::Integer | ArgKind::Boolean | ArgKind::Object => {}
         }
         properties.insert(a.name.to_string(), prop);
         if a.required {
@@ -1699,6 +1767,11 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
             .is_some_and(|v| !v.trim().is_empty())
     };
     match cap {
+        "calendar.ingest" => {
+            let events = args.get("events").cloned().ok_or("missing `events`")?;
+            serde_json::from_value::<Vec<crate::calendar::CalEvent>>(events)
+                .map_err(|error| format!("`events` contains an invalid calendar event: {error}"))?;
+        }
         "issues.update" => {
             if !non_empty("id") {
                 return Err("`id` must be a non-empty string".into());
@@ -1763,11 +1836,12 @@ fn text_digest(text: &str) -> String {
 }
 
 /// Redact a mutating tool call's arguments for the audit log: any value that
-/// can carry a secret (terminal input bytes, launch environment variables)
-/// becomes a non-reversible size descriptor, and free text (an issue comment
-/// body, a dispatch task) becomes a length-and-digest marker, rather than
-/// being omitted — the log still shows *that* a value was present and roughly
-/// how large it was, never its content. Every other field survives unredacted:
+/// can carry a secret (terminal input bytes, launch environment variables,
+/// calendar event payloads) becomes a non-reversible size descriptor, and free
+/// text (an issue comment body, a dispatch task) becomes a length-and-digest
+/// marker, rather than being omitted — the log still shows *that* a value was
+/// present and roughly how large it was, never its content. Every other field
+/// survives unredacted:
 /// they name what ran and where, not a secret.
 pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     let Value::Object(obj) = args else {
@@ -1775,6 +1849,15 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     };
     let mut out = obj.clone();
     match cap {
+        "calendar.ingest" => {
+            let digest = out
+                .get("events")
+                .filter(|v| v.is_array())
+                .map(|v| text_digest(&v.to_string()));
+            if let Some(digest) = digest {
+                out.insert("events".to_string(), json!(digest));
+            }
+        }
         "sessions.input" => {
             for key in ["text", "bytes_b64"] {
                 if let Some(v) = out.get(key).and_then(Value::as_str) {
@@ -1870,6 +1953,105 @@ mod tests {
         assert_eq!(schema["properties"]["session"]["type"], "string");
         assert_eq!(schema["required"], json!(["session"]));
         assert_eq!(schema["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn git_stage_and_commit_are_git_scoped_tools_with_control_body_args() {
+        for cap in ["git.stage", "git.commit"] {
+            assert_eq!(scope_of(lookup(cap).unwrap()), Scope::Git);
+            let spec = STATE_TOOLS.iter().find(|tool| tool.cap == cap).unwrap();
+            assert!(spec.description.contains("`--scopes git`"));
+        }
+
+        let r = StateRouter::new(vec!["git.stage", "git.commit"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let entries = r.tool_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "git_stage");
+        assert_eq!(
+            entries[0]["inputSchema"]["required"],
+            json!(["worktree", "paths"])
+        );
+        assert_eq!(
+            entries[0]["inputSchema"]["properties"]["paths"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(entries[1]["name"], "git_commit");
+        assert_eq!(
+            entries[1]["inputSchema"]["required"],
+            json!(["worktree", "message"])
+        );
+
+        assert!(
+            r.call(
+                "git_stage",
+                &json!({ "worktree": "/repo/wt", "paths": ["src/lib.rs"] })
+            )
+            .unwrap()
+            .is_ok()
+        );
+        assert!(
+            r.call(
+                "git_commit",
+                &json!({ "worktree": "/repo/wt", "message": "finish task" })
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn calendar_ingest_is_write_scoped_with_account_path_and_event_objects() {
+        assert_eq!(scope_of(lookup("calendar.ingest").unwrap()), Scope::Write);
+        let r = StateRouter::new(vec!["calendar.ingest"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let entries = r.tool_entries();
+        let entry = &entries[0];
+        assert_eq!(entry["name"], "calendar_ingest");
+        assert_eq!(
+            entry["inputSchema"]["required"],
+            json!(["account", "events"])
+        );
+        assert_eq!(
+            entry["inputSchema"]["properties"]["events"]["items"]["type"],
+            "object"
+        );
+        assert!(
+            r.call(
+                "calendar_ingest",
+                &json!({
+                    "account": "calendar-account",
+                    "events": [{
+                        "uid": "event-1",
+                        "title": "Planning",
+                        "start": {
+                            "kind": "instant",
+                            "at": "2026-11-30T09:00:00Z"
+                        },
+                        "end": {
+                            "kind": "instant",
+                            "at": "2026-11-30T09:30:00Z"
+                        }
+                    }]
+                })
+            )
+            .unwrap()
+            .is_ok()
+        );
+        let (code, message) = r
+            .call(
+                "calendar_ingest",
+                &json!({
+                    "account": "calendar-account",
+                    "events": [{ "title": "missing required fields" }]
+                }),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("events"), "{message}");
     }
 
     #[test]
@@ -2737,6 +2919,22 @@ mod tests {
     }
 
     #[test]
+    fn redact_for_audit_hides_calendar_event_payloads() {
+        let args = json!({
+            "account": "team-calendar",
+            "events": [{
+                "uid": "event-1",
+                "title": "Private meeting",
+                "description": "Sensitive notes"
+            }]
+        });
+        let redacted = redact_for_audit("calendar.ingest", &args);
+        assert_eq!(redacted["account"], "team-calendar");
+        assert!(redacted["events"].as_str().unwrap().contains("sha256:"));
+        assert!(redacted.to_string().find("Sensitive notes").is_none());
+    }
+
+    #[test]
     fn tool_entries_string_array_declares_items() {
         let r = StateRouter::new(vec!["sessions.open"], |_, _| Ok(json!(null)));
         let entries = r.tool_entries();
@@ -2949,7 +3147,7 @@ mod tests {
             let c = lookup(cap).expect("state cap in catalog");
             assert_eq!(scope_of(c), Scope::MergeAdd, "{cap}");
         }
-        // Exhaustive: every implemented cap is in one of the two groups.
+        // Exhaustive: every implemented cap is in exactly one scope group.
         let mut grouped: Vec<&str> = read
             .iter()
             .chain(write.iter())
@@ -3013,6 +3211,11 @@ mod tests {
             (ArgKind::Integer, json!(5), json!("nope")),
             (ArgKind::Boolean, json!(true), json!("nope")),
             (ArgKind::StringArray, json!(["a", "b"]), json!(["a", 1])),
+            (
+                ArgKind::ObjectArray,
+                json!([{ "uid": "event" }]),
+                json!(["not an object"]),
+            ),
             (ArgKind::Object, json!({"a": "b"}), json!("nope")),
         ];
         for (kind, good, bad) in cases {
