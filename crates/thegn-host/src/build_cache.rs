@@ -1,7 +1,8 @@
 //! Build- and hook-tooling caches for interactive panes.
 //!
 //! Two concerns, both driven by `[disk]`:
-//!  * the env a pane needs for a shared `sccache` compile cache / `CARGO_TARGET_DIR`
+//!  * the env a pane needs for a shared `sccache` compile cache and a
+//!    worktree-isolated subdirectory under the configured target root
 //!    ([`build_env_vars`]), and
 //!  * making the target and pre-commit hook FRAMEWORK caches
 //!    (`prek`/`pre-commit`) — writable *inside* a sandbox that binds `$HOME`
@@ -10,6 +11,7 @@
 //!
 //! Extracted from `agent.rs` (pinned at its god-file ratchet ceiling).
 
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -542,8 +544,9 @@ where
 }
 
 /// Build-tooling env injected into interactive panes from `[disk]`: a shared
-/// `sccache` compile cache and/or a shared `CARGO_TARGET_DIR`. Empty when both
-/// are off (the common case), so panes are untouched unless opted in.
+/// `sccache` compile cache and/or a worktree-isolated `CARGO_TARGET_DIR` under
+/// the configured shared target root. Empty when both are off (the common case),
+/// so panes are untouched unless opted in.
 pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if cfg.disk.sccache
@@ -558,22 +561,26 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
         out.push(("SCCACHE_DIR".to_string(), dir));
     }
     if !cfg.disk.shared_target_dir.is_empty() {
+        let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
+        let worktree_key = format!(
+            "{:x}",
+            Sha256::digest(repo_root.as_os_str().as_encoded_bytes())
+        );
         out.push((
             "CARGO_TARGET_DIR".to_string(),
-            resolve_build_path(&cfg.disk.shared_target_dir, repo_root),
+            format!("{shared_root}/worktree-{}", &worktree_key[..16]),
         ));
     }
     out
 }
 
-/// Explain target-directory settings that can make Cargo reuse artifacts from
-/// another worktree. This is deliberately a pure config report: it performs no
-/// filesystem access.
+/// Explain target-directory settings. This is deliberately a pure config
+/// report: it performs no filesystem access.
 pub(crate) fn shared_target_hazards(cfg: &Config, gate_target_dir: &str) -> Vec<String> {
     let mut hazards = Vec::new();
     if !cfg.disk.shared_target_dir.is_empty() {
         hazards.push(format!(
-            "[disk] shared_target_dir is set to {:?}: every worktree of a repository builds into one CARGO_TARGET_DIR, and Cargo can reuse a crate compiled from another worktree's source (same relative paths); build one worktree at a time or leave it empty",
+            "[disk] shared_target_dir is set to {:?}: Cargo outputs are partitioned by worktree under this root; sccache remains available for compatible shared compilation",
             cfg.disk.shared_target_dir
         ));
     }
@@ -714,18 +721,42 @@ mod tests {
         let mut cfg = Config::default();
         cfg.disk.shared_target_dir = "shared-target".into();
         let env = build_env_vars(&cfg, Path::new("/repo"));
-        // shared_target_dir present → CARGO_TARGET_DIR resolved against repo root.
+        // The configured shared directory provides one base, with local crate
+        // outputs isolated by worktree so Cargo cannot reuse another checkout's rlib.
         assert!(env.contains(&(
             "CARGO_TARGET_DIR".to_string(),
-            "/repo/shared-target".to_string()
+            format!(
+                "/repo/shared-target/worktree-{}",
+                &format!("{:x}", Sha256::digest(b"/repo"))[..16]
+            )
         )));
         // sccache off → no RUSTC_WRAPPER regardless of PATH.
         assert!(!env.iter().any(|(k, _)| k == "RUSTC_WRAPPER"));
 
-        // An absolute shared dir is used verbatim.
+        // Absolute shared roots are also partitioned by checkout.
         cfg.disk.shared_target_dir = "/abs/target".into();
         let env = build_env_vars(&cfg, Path::new("/repo"));
-        assert!(env.contains(&("CARGO_TARGET_DIR".to_string(), "/abs/target".to_string())));
+        assert!(env.contains(&(
+            "CARGO_TARGET_DIR".to_string(),
+            format!(
+                "/abs/target/worktree-{}",
+                &format!("{:x}", Sha256::digest(b"/repo"))[..16]
+            )
+        )));
+    }
+
+    #[test]
+    fn shared_target_isolated_between_worktrees_but_shared_for_same_checkout() {
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = "/cache/thegn".into();
+
+        let target_a = build_env_vars(&cfg, Path::new("/repo/worktree-a"));
+        let target_a_again = build_env_vars(&cfg, Path::new("/repo/worktree-a"));
+        let target_b = build_env_vars(&cfg, Path::new("/repo/worktree-b"));
+
+        assert_eq!(target_a, target_a_again);
+        assert_ne!(target_a, target_b);
+        assert!(target_a[0].1.starts_with("/cache/thegn/worktree-"));
     }
 
     #[test]
@@ -744,7 +775,7 @@ mod tests {
         };
         let hazards = shared_target_hazards(&cfg, "/tmp/gate");
         assert_eq!(hazards.len(), 2);
-        assert!(hazards[0].contains("[disk] shared_target_dir"));
+        assert!(hazards[0].contains("partitioned by worktree"));
         assert!(hazards[1].contains("[merge_queue] gate_target_dir"));
     }
 

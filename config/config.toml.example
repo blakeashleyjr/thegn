@@ -2095,11 +2095,9 @@ command = "git diff"
 # sccache = false              # inject RUSTC_WRAPPER=sccache into host panes (no-op if not on PATH);
 #                              #   sandbox use is separately authorized by [sandbox].compiler_cache
 # sccache_dir = ""             # SCCACHE_DIR ("" = sccache default); ~ and repo-relative paths ok
-# shared_target_dir = ""       # one CARGO_TARGET_DIR shared across a repo's worktrees.
-#                              #   Biggest disk win, BUT cargo's per-target build lock
-#                              #   SERIALIZES concurrent builds across worktrees — opt-in.
-#                              #   Hazard: Cargo can reuse a crate compiled from another
-#                              #   worktree's source; doctor warns while this is set.
+# shared_target_dir = ""       # shared root for worktree-isolated Cargo targets.
+#                              #   Each checkout gets a stable subdirectory; sccache
+#                              #   remains available for compatible compiler results.
 #                              #   "" = off; ~ expands to home; relative paths resolve to the repo root.
 
 # Lines-of-code counting (tokei) behind the bottom-bar LOC chip, its detail

@@ -518,9 +518,10 @@ With `gate_reuse_worktree = true` (the default), the gate reuses a stable
 per-repository target under thegn's state directory. An explicit
 `gate_target_dir` is split into a per-repository directory, so repositories do
 not share a target. A gate that does not reuse its worktree always builds in a
-private target and ignores `gate_target_dir`. `thegn doctor` warns that
-`[disk] shared_target_dir` can let Cargo reuse a crate built from another
-worktree's source. When `gate_target_dir` is set, doctor reports its
+private target and ignores `gate_target_dir`. `[disk] shared_target_dir` is a
+shared root with a stable target subdirectory per worktree, which prevents local
+crates from being reused across checkouts while leaving compatible compiler
+results available through sccache. When `gate_target_dir` is set, doctor reports its
 `<dir>/repo-<id>` layout.
 
 Pressing Ctrl-C or sending SIGTERM during `thegn integrate`, `thegn land`, or
