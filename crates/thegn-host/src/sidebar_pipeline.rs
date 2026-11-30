@@ -637,7 +637,8 @@ mod tests {
         let out = lanes(&rows);
         assert_eq!(out[0].worktrees.len(), 1);
         assert_eq!(out[0].worktrees[0].at_ms, 1_000);
-        assert!(out[0].worktrees[0].settled);
+        // One alias is still Running, so the single leaf is not settled.
+        assert!(!out[0].worktrees[0].settled);
     }
 
     #[test]

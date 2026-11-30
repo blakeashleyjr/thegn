@@ -377,7 +377,7 @@ fn regenerate_merge_does_not_fire_hooks() {
         "true",
         Duration::from_secs(30),
         &[],
-        Default::default(),
+        thegn_core::config::GateSandbox::Off,
     );
     assert!(result.is_some());
     assert!(!fixture.sentinel.exists());

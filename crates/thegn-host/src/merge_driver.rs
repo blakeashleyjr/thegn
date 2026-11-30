@@ -2715,6 +2715,7 @@ mod tests {
             MergeQueueConfig {
                 target_branch: "main".into(),
                 gate_on: false,
+                gate_sandbox: thegn_core::config::GateSandbox::Off,
                 gate_command: String::new(),
                 agent_command: agent_command.into(),
                 agent_max_attempts: max,

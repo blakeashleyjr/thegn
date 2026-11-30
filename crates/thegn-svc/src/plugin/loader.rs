@@ -1780,7 +1780,9 @@ cadence = { kind = "interval", millis = 250 }
             &admitted.plugins[0].decision,
             PluginDecision::RefusedUntrusted(_)
         ));
-        assert!(admitted.startable().is_err());
+        // A refused plugin is excluded from the startable set without
+        // rejecting its peers (see `AdmittedPluginSet::startable`).
+        assert!(admitted.startable().unwrap().is_empty());
     }
 
     #[test]
@@ -1984,7 +1986,8 @@ cadence = { kind = "interval", millis = 250 }
                 .iter()
                 .any(|problem| problem.problem.contains("plugin.toml does not parse"))
         );
-        assert_eq!(admitted.problems(), admitted.startable().unwrap_err());
+        // Refused plugins are reported by `problems()` but never block the set.
+        assert_eq!(admitted.set_problems, admitted.startable().unwrap_err());
     }
 
     #[test]

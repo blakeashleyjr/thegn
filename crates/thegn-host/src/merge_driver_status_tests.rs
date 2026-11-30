@@ -9,6 +9,7 @@ fn register_local(db: &Db, repo_root: &str, worktree: &str, branch: &str) {
 
 fn config() -> MergeQueueConfig {
     MergeQueueConfig {
+        gate_sandbox: thegn_core::config::GateSandbox::Off,
         target_branch: "main".into(),
         organize_folders: false,
         conflict_handoff: ConflictHandoff::Notify,

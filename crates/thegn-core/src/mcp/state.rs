@@ -2056,7 +2056,9 @@ mod tests {
             .call("sessions_search", &json!({"query": "error:"}))
             .expect("known tool")
             .expect("validated read call");
-        assert_eq!(reply, json!({"hits": [], "truncated": false}));
+        let text = reply["content"][0]["text"].as_str().expect("text content");
+        let routed: Value = serde_json::from_str(text).expect("JSON text content");
+        assert_eq!(routed, json!({"hits": [], "truncated": false}));
     }
 
     #[test]
@@ -3231,6 +3233,7 @@ mod tests {
             "issues.get",
             "dispatches.list",
             "agent.sessions",
+            "sessions.search",
             "sessions.wait",
             "sessions.snapshot",
             "semantic.map",
@@ -3256,6 +3259,7 @@ mod tests {
             "dispatches.put",
             "dispatches.set_status",
             "agent.dispatch",
+            "agents.run",
             "issues.update",
             "issues.comment",
             "notifications.ack",

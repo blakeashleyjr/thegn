@@ -57,6 +57,7 @@
       "description": "Envelope for one event sent to a resident app plugin. Call `validate` before dispatch when constructing an event directly.",
       "oneOf": [
         {
+          "description": "An action was selected.",
           "properties": {
             "data": {
               "$ref": "#/definitions/Interaction"
@@ -75,6 +76,7 @@
           "type": "object"
         },
         {
+          "description": "A list, row, or tree item was activated.",
           "properties": {
             "data": {
               "$ref": "#/definitions/Interaction"
@@ -93,6 +95,7 @@
           "type": "object"
         },
         {
+          "description": "A form was submitted.",
           "properties": {
             "data": {
               "$ref": "#/definitions/Submission"
@@ -111,6 +114,7 @@
           "type": "object"
         },
         {
+          "description": "Editing of a form instance was cancelled.",
           "properties": {
             "data": {
               "$ref": "#/definitions/FormIdentity"
@@ -129,6 +133,7 @@
           "type": "object"
         },
         {
+          "description": "A form's draft values changed.",
           "properties": {
             "data": {
               "$ref": "#/definitions/FormEdit"
@@ -147,6 +152,7 @@
           "type": "object"
         },
         {
+          "description": "Selection changed in a list, table, or tree.",
           "properties": {
             "data": {
               "$ref": "#/definitions/Selection"
@@ -165,6 +171,7 @@
           "type": "object"
         },
         {
+          "description": "A key was pressed while the widget had input focus.",
           "properties": {
             "data": {
               "$ref": "#/definitions/KeyInput"
@@ -183,13 +190,16 @@
           "type": "object"
         },
         {
+          "description": "Text was pasted into a widget.",
           "properties": {
             "data": {
               "properties": {
                 "text": {
+                  "description": "Pasted text.",
                   "type": "string"
                 },
                 "widget": {
+                  "description": "Target widget identity.",
                   "type": "string"
                 }
               },
@@ -213,18 +223,22 @@
           "type": "object"
         },
         {
+          "description": "The widget's available dimensions changed.",
           "properties": {
             "data": {
               "properties": {
                 "height": {
+                  "description": "New height in cells.",
                   "format": "uint16",
                   "minimum": 0.0,
                   "type": "integer"
                 },
                 "widget": {
+                  "description": "Target widget identity.",
                   "type": "string"
                 },
                 "width": {
+                  "description": "New width in cells.",
                   "format": "uint16",
                   "minimum": 0.0,
                   "type": "integer"
@@ -251,10 +265,12 @@
           "type": "object"
         },
         {
+          "description": "Focus entered or left the app surface.",
           "properties": {
             "data": {
               "properties": {
                 "focused": {
+                  "description": "Whether the surface now has focus.",
                   "type": "boolean"
                 }
               },
@@ -277,14 +293,17 @@
           "type": "object"
         },
         {
+          "description": "The app surface became visible or hidden.",
           "properties": {
             "data": {
               "properties": {
                 "background": {
                   "default": false,
+                  "description": "Whether the surface remains mounted in the background.",
                   "type": "boolean"
                 },
                 "visible": {
+                  "description": "Whether the surface is visible.",
                   "type": "boolean"
                 }
               },
@@ -307,10 +326,12 @@
           "type": "object"
         },
         {
+          "description": "An app-defined invocation was requested.",
           "properties": {
             "data": {
               "properties": {
                 "id": {
+                  "description": "Identity of the requested invocation.",
                   "type": "string"
                 }
               },
@@ -333,16 +354,20 @@
           "type": "object"
         },
         {
+          "description": "The user changed table sort order.",
           "properties": {
             "data": {
               "properties": {
                 "column": {
+                  "description": "Identity of the sorted column.",
                   "type": "string"
                 },
                 "descending": {
+                  "description": "Whether sorting is descending.",
                   "type": "boolean"
                 },
                 "widget": {
+                  "description": "Target table identity.",
                   "type": "string"
                 }
               },
@@ -367,6 +392,7 @@
           "type": "object"
         },
         {
+          "description": "The app surface was closed.",
           "properties": {
             "event": {
               "enum": [
@@ -529,6 +555,7 @@
       "properties": {
         "disabled": {
           "default": false,
+          "description": "The choice is shown but cannot be selected.",
           "type": "boolean"
         },
         "id": {
@@ -814,15 +841,50 @@
     },
     "FieldKind": {
       "description": "The input type of a form `Field`. `Text` is the default.",
-      "enum": [
-        "text",
-        "choice",
-        "toggle",
-        "integer",
-        "date",
-        "date_time"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "description": "Single-line text input; also the default for omitted wire values.",
+          "enum": [
+            "text"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Selection from the field's choice options.",
+          "enum": [
+            "choice"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Boolean toggle.",
+          "enum": [
+            "toggle"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Integer input.",
+          "enum": [
+            "integer"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Date input.",
+          "enum": [
+            "date"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Date and time input.",
+          "enum": [
+            "date_time"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "FormEdit": {
       "description": "Updated draft values from an in-progress form edit.",
@@ -1090,6 +1152,7 @@
       "type": "object"
     },
     "KeyModifiers": {
+      "description": "Modifier keys held during a key event.",
       "properties": {
         "alt": {
           "description": "Alt modifier is pressed.",
@@ -1117,7 +1180,7 @@
       "type": "object"
     },
     "NamedKey": {
-      "description": "A named key or a Unicode character key.",
+      "description": "A named key or textual key input.",
       "oneOf": [
         {
           "description": "A character key, represented by its text.",
@@ -1531,15 +1594,50 @@
     },
     "PresentationState": {
       "description": "The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready.",
-      "enum": [
-        "loading",
-        "empty",
-        "offline",
-        "stale",
-        "error",
-        "ready"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "description": "The operation is in progress.",
+          "enum": [
+            "loading"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The operation completed with no content.",
+          "enum": [
+            "empty"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The source is unavailable.",
+          "enum": [
+            "offline"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The content may be out of date.",
+          "enum": [
+            "stale"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The operation failed.",
+          "enum": [
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The content is available and current.",
+          "enum": [
+            "ready"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "RowFieldSlot": {
       "enum": [
@@ -1859,6 +1957,7 @@
         },
         "sortable": {
           "default": false,
+          "description": "The user can sort the table by this column.",
           "type": "boolean"
         },
         "width": {

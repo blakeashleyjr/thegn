@@ -324,6 +324,7 @@ fn gate_history_mutation_is_infrastructure_not_blame_or_advancement() {
                 fixture.first,
                 fixture.second
             ),
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             ..Default::default()
         };
         let before = fixture.snapshot();

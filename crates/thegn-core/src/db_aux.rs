@@ -88,7 +88,7 @@ fn merge_outcome_observation(conn: &Connection, worktree: &str) -> Result<MergeO
     let queue = conn
         .query_row(
             "SELECT worktree,branch,target_branch,status,queued_at,updated_at,\
-                    result_oid,conflict_paths,error_detail,location,agent_attempts \
+                    result_oid,conflict_paths,error_detail,location,agent_attempts,isolated \
              FROM merge_queue WHERE worktree=?1",
             [worktree],
             |row| Ok((merge_queue_row(row)?, row.get::<_, Option<String>>(9)?)),

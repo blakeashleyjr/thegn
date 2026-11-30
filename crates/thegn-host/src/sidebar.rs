@@ -1880,6 +1880,14 @@ fn push_pipeline_group(
     // Preserve unresolved leaves while any roster row for the path is
     // unsettled. Once every row is terminal, an unresolved leaf is only stale
     // history; remove it before computing headers and child counts.
+    // A lane stays a folder when hiding settled leaves leaves it one row: its
+    // shape follows the roster, not the hidden history. Only a lane that never
+    // referenced more than one worktree collapses into a single leaf.
+    let multi_worktree: std::collections::HashSet<&str> = lanes
+        .iter()
+        .filter(|lane| lane.worktrees.len() > 1)
+        .map(|lane| lane.key.as_str())
+        .collect();
     let lanes: Vec<_> = lanes
         .iter()
         .filter_map(|lane| {
@@ -1925,7 +1933,9 @@ fn push_pipeline_group(
         let lane_key = format!("pipeline/lane:{}", lane.key);
         // A single-worktree lane is one row: the worktree leaf carries the
         // lane's name instead of sitting under a header that repeats it.
-        if let [wt] = lane.worktrees.as_slice() {
+        if let [wt] = lane.worktrees.as_slice()
+            && !multi_worktree.contains(lane.key.as_str())
+        {
             let visible = !context.parent_collapsed && !group_collapsed;
             push_pipeline_leaf(rows, &context, wt, &lane.label, 2, visible);
             continue;

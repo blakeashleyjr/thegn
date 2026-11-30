@@ -772,6 +772,7 @@ impl Fixture {
         git(&repo, &["branch", "candidate"]);
         git(&repo, &["reset", "--hard", &first]);
         let config = MergeQueueConfig {
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             gate_command: "test \"$(git rev-parse HEAD)\" = \"$THEGN_GATE_OID\"".into(),
             gate_setup_command: String::new(),
             gate_reuse_worktree: true,

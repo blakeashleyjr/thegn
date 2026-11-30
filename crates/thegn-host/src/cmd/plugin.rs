@@ -655,17 +655,25 @@ mod tests {
         let plugin = inspected_plugin(ExtensionPoint::PanelSection, &["surface:panel"]);
         let text = inspection_lines(&admitted_plugin(plugin)).join("\n");
         assert!(
-            text.contains("rejected unsupported extension point PanelSection: reserved by THE-108"),
+            text.contains(
+                "rejected: unsupported extension point PanelSection: reserved by THE-108"
+            ),
             "{text}"
         );
     }
 
     #[test]
     fn list_row_labels_trust_states_and_json_fields() {
-        let mut trusted = inspected_plugin(ExtensionPoint::PaletteAction, &["network:example.com"]);
+        let mut trusted = inspected_plugin(
+            ExtensionPoint::PaletteAction,
+            &["surface:palette", "network:203.0.113.2"],
+        );
         trusted.spec.scopes.clear();
         trusted.spec.trusted_native = true;
-        let mut refused = inspected_plugin(ExtensionPoint::PaletteAction, &["network:example.com"]);
+        let mut refused = inspected_plugin(
+            ExtensionPoint::PaletteAction,
+            &["surface:palette", "network:203.0.113.2"],
+        );
         refused.spec.scopes.clear();
         let mut surface_only =
             inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
@@ -678,21 +686,32 @@ mod tests {
         ];
         assert_eq!(rows[0].trust, "trusted-native");
         assert_eq!(rows[1].trust, "refused-untrusted");
-        assert!(rows[1].status.contains("network:example.com"));
+        assert!(rows[1].status.contains("network:203.0.113.2"));
         assert_eq!(rows[2].trust, "refused-untrusted");
         assert!(rows[2].status.contains("surface:palette"));
         let json = serde_json::to_value(&rows[1]).unwrap();
         assert_eq!(json["trust"], "refused-untrusted");
-        assert_eq!(json["gated_by"], serde_json::json!(["network:example.com"]));
+        assert_eq!(json["gated_by"], serde_json::json!(["network:203.0.113.2"]));
     }
 
     #[test]
     fn refused_directory_list_status_explains_how_to_grant_trust() {
-        let mut plugin = inspected_plugin(ExtensionPoint::PaletteAction, &["network:example.com"]);
+        let mut plugin = inspected_plugin(
+            ExtensionPoint::PaletteAction,
+            &["surface:palette", "network:203.0.113.2"],
+        );
         plugin.spec.scopes.clear();
         plugin.dir = Some(std::path::PathBuf::from("/tmp/plugins/untrusted"));
 
-        let row = list_row(&admitted_plugin(plugin));
+        // Admission rebuilds the plugin from config (no directory), so derive
+        // the refusal for the directory-sourced plugin explicitly.
+        let missing = Backend::Missing("test: no plugin sandbox backend".into());
+        let mut admitted = admitted_plugin_with(plugin, &missing);
+        let problem =
+            thegn_svc::plugin::loader::native_trust_refusal_with(&admitted.plugin, &missing)
+                .expect("an untrusted directory plugin is refused without a sandbox");
+        admitted.decision = PluginDecision::RefusedUntrusted(problem);
+        let row = list_row(&admitted);
 
         assert!(
             row.status
@@ -848,8 +867,10 @@ mod tests {
         let disabled = admitted_plugin(disabled_spec);
         assert!(matches!(&disabled.decision, PluginDecision::Disabled));
 
-        let mut refused_spec =
-            inspected_plugin(ExtensionPoint::PaletteAction, &["network:example.com"]);
+        let mut refused_spec = inspected_plugin(
+            ExtensionPoint::PaletteAction,
+            &["surface:palette", "network:203.0.113.2"],
+        );
         refused_spec.spec.scopes.clear();
         let refused = admitted_plugin(refused_spec);
 
