@@ -379,7 +379,9 @@ fn collection_budget_field(key: &str) -> &'static str {
 /// Versioned, collision-resistant identifier for a canonical repo/config pair,
 /// suitable for `${devcontainerId}` and deterministic volume names. Exact
 /// encoded path bytes are used so non-UTF-8 names remain distinct; file contents
-/// are not included, so edits keep the same id.
+/// are not included, so edits keep the same id. The hash domain stays `v2`:
+/// already-canonical roots keep the id that labels their existing volumes, and
+/// only symlink-aliased roots converge on the canonical id.
 pub fn devcontainer_id(repo_root: &Path, config_relative_path: &Path) -> String {
     let canonical_root = repo_root
         .canonicalize()
@@ -391,7 +393,7 @@ pub fn devcontainer_id(repo_root: &Path, config_relative_path: &Path) -> String 
 
 fn devcontainer_id_from_bytes(repo_bytes: &[u8], config_bytes: &[u8]) -> String {
     let digest = crate::identity::digest_parts(
-        "thegn.devcontainer-id.v3",
+        "thegn.devcontainer-id.v2",
         &[
             crate::identity::BytePart::new(repo_bytes),
             crate::identity::BytePart::new(config_bytes),
@@ -402,7 +404,7 @@ fn devcontainer_id_from_bytes(repo_bytes: &[u8], config_bytes: &[u8]) -> String 
         // exact components directly under a distinct overflow domain rather
         // than truncating, lossy-converting, or reverting to FNV.
         let mut hasher = Sha256::new();
-        hasher.update(b"thegn.devcontainer-id.v3.overflow\0");
+        hasher.update(b"thegn.devcontainer-id.v2.overflow\0");
         hasher.update((repo_bytes.len() as u64).to_be_bytes());
         hasher.update(repo_bytes);
         hasher.update((config_bytes.len() as u64).to_be_bytes());

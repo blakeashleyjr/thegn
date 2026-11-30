@@ -3,7 +3,9 @@
 ### Requirement: Canonical devcontainer identity and selected-file fencing
 
 The devcontainer identifier SHALL use the canonical repository root when it
-exists, so aliases to the same repository produce the same identifier. A
+exists, so aliases to the same repository produce the same identifier. The
+identifier's hash domain SHALL NOT change, so a repository already addressed by
+its canonical root keeps the identifier recorded as its volume owner. A
 selected config's approval snapshot SHALL retain the Unix device/inode identity
 of the config and each path component from the worktree root through its
 parent. Provider preparation and later session use SHALL refuse when that

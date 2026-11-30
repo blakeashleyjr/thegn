@@ -241,9 +241,7 @@ fn overlay_devcontainer(
             return None;
         }
     };
-    let Some(config_identity) = selected.identity.clone() else {
-        return None;
-    };
+    let config_identity = selected.identity.clone()?;
     let Ok(db) = Db::open() else { return None };
     let root_s = repo_root.to_string_lossy().to_string();
     let approvals = approvals_for(&db, &root_s);
