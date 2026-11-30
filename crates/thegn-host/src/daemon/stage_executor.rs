@@ -1071,7 +1071,7 @@ pub(crate) fn chain_of(rows: &[(i64, Option<i64>)], leaf: i64) -> Vec<i64> {
 async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
     let leaf = lane.row.id;
     let first_parent = lane.row.parent_id;
-    let links = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(i64, Option<i64>)>> {
+    let links = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let db = Db::open()?;
         let mut links = vec![(leaf, first_parent)];
         let mut next = first_parent;
@@ -1084,10 +1084,11 @@ async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
             links.push((id, parent));
             next = parent;
         }
-        Ok(links)
+        let root = links.last().map(|(id, _)| *id).unwrap_or(leaf);
+        Ok((links, db.dispatch_lead_proof(root)?))
     })
     .await;
-    let links = match links {
+    let (links, lead_proof) = match links {
         Ok(Ok(links)) => links,
         Ok(Err(error)) => {
             tracing::warn!(target: "thegn::supervise", row = leaf, error = %format!("{error:#}"), "could not read the lane chain");
@@ -1106,6 +1107,7 @@ async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
         head_sha: lane.facts.head_sha.clone(),
         facts: lane.facts.clone(),
         chain: chain_of(&links, leaf),
+        lead_proof,
     })
 }
 

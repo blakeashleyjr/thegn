@@ -2829,6 +2829,33 @@ pub(crate) fn migrate_v120(conn: &Connection) -> Result<usize> {
     )?)
 }
 
+/// v121: retain the exact Lead lease proof that authorized each dispatch
+/// claim, so later pipeline terminal work cannot borrow a replacement holder's
+/// proof from the live lease row.
+pub(crate) fn migrate_v121(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("lead_lease_owner", "TEXT"),
+        ("lead_lease_generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
+    for column in ["lead_lease_owner", "lead_lease_generation"] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v121 migration did not add agent_dispatches.{column}");
+        }
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -3840,6 +3867,22 @@ mod tests {
         }
         let upgraded = Db::open_at(&path).unwrap();
         super::verify_v90_schema(upgraded.conn()).unwrap();
+    }
+
+    #[test]
+    fn v121_adds_claim_time_lead_proof_columns_idempotently() {
+        let fresh = Db::open_memory().unwrap();
+        super::verify_v121_schema(fresh.conn()).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY); PRAGMA user_version=120;",
+        )
+        .unwrap();
+        assert!(super::verify_v121_schema(&conn).is_err());
+        super::migrate_v121(&conn).unwrap();
+        super::migrate_v121(&conn).unwrap();
+        super::verify_v121_schema(&conn).unwrap();
     }
 
     #[test]

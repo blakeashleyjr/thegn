@@ -35,6 +35,28 @@ pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
 
+fn store_dispatch_lead_proof(
+    conn: &rusqlite::Connection,
+    id: i64,
+    proof: LeadProof<'_>,
+) -> Result<()> {
+    let (name, owner, generation) = match proof {
+        LeadProof::Fenced {
+            name,
+            owner,
+            generation,
+        } => (Some(name), Some(owner), Some(generation)),
+        LeadProof::Lease { name, owner } => (Some(name), Some(owner), None),
+        LeadProof::Unbound | LeadProof::Admin { .. } => (None, None, None),
+    };
+    conn.execute(
+        "UPDATE agent_dispatches SET lead_lease=?1, lead_lease_owner=?2, \
+         lead_lease_generation=?3 WHERE id=?4",
+        rusqlite::params![name, owner, generation, id],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeadProof<'a> {
     Unbound,
@@ -905,6 +927,27 @@ impl Db {
         Ok(())
     }
 
+    /// The original generation-fenced Lead proof stored when this dispatch
+    /// was claimed, if it was created by a fenced Lead.
+    pub fn dispatch_lead_proof(&self, id: i64) -> Result<Option<(String, String, i64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT lead_lease, lead_lease_owner, lead_lease_generation \
+                 FROM agent_dispatches WHERE id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .and_then(|(name, owner, generation)| Some((name?, owner?, generation?))))
+    }
+
     /// Read the durable gate override for one dispatch, if present.
     pub fn dispatch_override(&self, id: i64) -> Result<Option<DispatchOverride>> {
         Ok(self.conn().query_row(
@@ -1034,12 +1077,7 @@ impl Db {
                 self.validate_parent_edge(parent_id, new.issue_id)?;
             }
             let id = self.put_agent_dispatch(new)?;
-            if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                conn.execute(
-                    "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                    rusqlite::params![name, id],
-                )?;
-            }
+            store_dispatch_lead_proof(conn, id, proof)?;
             if let Some(audit) = audit_note {
                 let audit = crate::pipeline_report::note_text(&audit)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2071,12 +2109,7 @@ impl Db {
                 return Ok(Err(DispatchAdmissionDecision::Claim(decision)));
             }
             let id = self.put_agent_dispatch(new)?;
-            if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                conn.execute(
-                    "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                    rusqlite::params![name, id],
-                )?;
-            }
+            store_dispatch_lead_proof(conn, id, proof)?;
             if let Some(audit) = audit_note {
                 let audit = crate::pipeline_report::note_text(&audit)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2251,12 +2284,7 @@ impl Db {
                     return Ok(Err(decision));
                 }
                 let finisher = self.put_agent_dispatch(new)?;
-                if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                    conn.execute(
-                        "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                        rusqlite::params![name, finisher],
-                    )?;
-                }
+                store_dispatch_lead_proof(conn, finisher, proof)?;
                 if let Some(audit) = audit_note {
                     let audit = crate::pipeline_report::note_text(&audit)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -6616,6 +6644,31 @@ mod tests {
     }
 
     #[test]
+    fn fenced_claim_persists_the_original_lead_proof_for_the_terminal_lane() {
+        let db = Db::open_memory().unwrap();
+        let lease = "repo:linear:CLAIM-PROOF";
+        let generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead-a", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        let id = lead_claim(
+            &db,
+            "linear:CLAIM-PROOF",
+            "/wt/claim-proof",
+            LeadProof::Fenced {
+                name: lease,
+                owner: "lead-a",
+                generation,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.dispatch_lead_proof(id).unwrap(),
+            Some((lease.into(), "lead-a".into(), generation))
+        );
+    }
+
+    #[test]
     fn lead_lease_claim_refuses_a_lease_the_owner_does_not_hold() {
         let db = Db::open_memory().unwrap();
         db.acquire_pipeline_lease("held", "owner-b", 300)
@@ -7568,6 +7621,56 @@ mod tests {
         assert_eq!(usize::from(a[11] as u8) + usize::from(b[11] as u8), 1);
         assert_eq!(usize::from(a[12] as u8) + usize::from(b[12] as u8), 1);
         assert_eq!(check_db.list_merge_queue().unwrap().len(), 1);
+
+        // Model the original Lead losing the issue lease before its terminal
+        // action runs. The executor recovers the proof saved on the lane's
+        // root dispatch; it must not borrow the replacement Lead's live proof.
+        let old_proof = check_db
+            .dispatch_lead_proof(*code.lock().unwrap().as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        check_db
+            .release_pipeline_lease_row("repo:linear:RACE", winner)
+            .unwrap();
+        let replacement = if winner == "lead-a" {
+            "lead-b"
+        } else {
+            "lead-a"
+        };
+        let replacement_generation = check_db
+            .acquire_pipeline_lease_fenced("repo:linear:RACE", replacement, 300)
+            .unwrap()
+            .unwrap();
+        assert!(replacement_generation > old_proof.2);
+        let removed = check_db
+            .conn()
+            .execute("DELETE FROM merge_queue WHERE worktree='/wt/race'", [])
+            .unwrap();
+        assert_eq!(removed, 1, "remove the winner's earlier enrollment");
+        let stale_terminal = check_db.enqueue_merge_candidate_with_identity_and_lead(
+            "/wt/race",
+            "feature",
+            "main",
+            &crate::store::MergeCandidate {
+                branch_ref: "refs/heads/feature".into(),
+                candidate_oid: "d".repeat(40),
+            },
+            &crate::store::MergeEnqueueIdentity {
+                common_dir: "/repo/.git".into(),
+                admin_dir: "/repo/.git/worktrees/race".into(),
+            },
+            "linear:RACE",
+            LeadProof::Fenced {
+                name: &old_proof.0,
+                owner: &old_proof.1,
+                generation: old_proof.2,
+            },
+        );
+        assert!(matches!(
+            stale_terminal,
+            Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some()
+        ));
+        assert!(check_db.list_merge_queue().unwrap().is_empty());
     }
 
     #[test]
@@ -7578,20 +7681,23 @@ mod tests {
             .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
             .unwrap()
             .unwrap();
-        db.claim_dispatch_admitted_led(
-            crate::issue::NewDispatch::new("linear:ENROLL", "/wt/enroll", "coder"),
-            2,
-            None,
-            None,
-            None,
-            LeadProof::Fenced {
-                name: lease,
-                owner: "lead",
-                generation: first_generation,
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let lane_row = db
+            .claim_dispatch_admitted_led(
+                crate::issue::NewDispatch::new("linear:ENROLL", "/wt/enroll", "coder"),
+                2,
+                None,
+                None,
+                None,
+                LeadProof::Fenced {
+                    name: lease,
+                    owner: "lead",
+                    generation: first_generation,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let (saved_lease, saved_owner, saved_generation) =
+            db.dispatch_lead_proof(lane_row).unwrap().unwrap();
         db.release_pipeline_lease_row(lease, "lead").unwrap();
         let current_generation = db
             .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
@@ -7616,9 +7722,9 @@ mod tests {
                 &identity,
                 "linear:ENROLL",
                 LeadProof::Fenced {
-                    name: lease,
-                    owner: "lead",
-                    generation: first_generation,
+                    name: &saved_lease,
+                    owner: &saved_owner,
+                    generation: saved_generation,
                 },
             )
             .unwrap_err();

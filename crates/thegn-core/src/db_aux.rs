@@ -510,9 +510,53 @@ impl Db {
         location: &str,
         target_branch: &str,
     ) -> Result<bool> {
+        self.enqueue_merge_if_worktree_matches_inner(
+            worktree,
+            branch,
+            repo_root,
+            location,
+            target_branch,
+            None,
+        )
+    }
+
+    /// Remotely enqueue a prepared worktree while atomically validating the
+    /// pipeline lane identity and its generation-fenced Lead proof.
+    pub fn enqueue_merge_if_worktree_matches_with_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        repo_root: &str,
+        location: &str,
+        target_branch: &str,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<bool> {
+        self.enqueue_merge_if_worktree_matches_inner(
+            worktree,
+            branch,
+            repo_root,
+            location,
+            target_branch,
+            Some((issue_id, proof)),
+        )
+    }
+
+    fn enqueue_merge_if_worktree_matches_inner(
+        &self,
+        worktree: &str,
+        branch: &str,
+        repo_root: &str,
+        location: &str,
+        target_branch: &str,
+        lead: Option<(&str, crate::db::LeadProof<'_>)>,
+    ) -> Result<bool> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<bool> {
+            if let Some((issue_id, proof)) = lead {
+                crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+            }
             let matches: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM worktrees \
                  WHERE worktree=?1 AND COALESCE(branch,'')=?2 \

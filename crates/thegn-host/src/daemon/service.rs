@@ -2152,6 +2152,71 @@ impl DaemonService {
     }
 }
 
+impl DaemonService {
+    /// Enqueue a pipeline lane using the exact Lead proof captured at claim
+    /// time. The queue write validates it again under the enrollment
+    /// transaction, after any remote Git lookup has completed.
+    pub(crate) async fn merge_add_for_lead(
+        &self,
+        worktree: &str,
+        issue_id: &str,
+        lease_name: String,
+        lease_owner: String,
+        generation: i64,
+    ) -> ControlResult<String> {
+        let wt = worktree.to_owned();
+        let issue = issue_id.to_owned();
+        let cfg = self.config.clone();
+        let lookup = wt.clone();
+        let registered = self
+            .with_db(move |db| crate::merge_ops::registered_remote_worktree(db, &lookup))
+            .await?;
+        if let Some(registered) = registered {
+            let prepared = tokio::task::spawn_blocking({
+                let cfg = cfg.clone();
+                move || crate::merge_ops::prepare_remote_enqueue(&cfg, registered)
+            })
+            .await
+            .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
+            .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+            let cfg = cfg.clone();
+            return self
+                .with_db(move |db| {
+                    crate::merge_ops::commit_remote_enqueue_with_lead(
+                        &cfg,
+                        db,
+                        &prepared,
+                        &issue,
+                        thegn_core::db::LeadProof::Fenced {
+                            name: &lease_name,
+                            owner: &lease_owner,
+                            generation,
+                        },
+                    )
+                })
+                .await;
+        }
+        self.confine_worktree(worktree).await?;
+        tokio::task::spawn_blocking(move || {
+            let db = thegn_core::db::Db::open()?;
+            crate::merge_ops::enqueue_worktree_with_lead(
+                &cfg,
+                &db,
+                std::path::Path::new(&wt),
+                &issue,
+                thegn_core::db::LeadProof::Fenced {
+                    name: &lease_name,
+                    owner: &lease_owner,
+                    generation,
+                },
+            )
+        })
+        .await
+        .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
+        .map_err(merge_queue_control_error)
+    }
+}
+
 impl ControlApi for DaemonService {
     fn search_sessions<'a>(
         &'a self,

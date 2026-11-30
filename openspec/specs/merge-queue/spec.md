@@ -19,7 +19,9 @@ present its issue-scoped Lead lease name, holder and fencing generation, and
 the worktree SHALL be an active lane for that issue. The database SHALL
 validate both facts in the same write transaction that inserts or re-enqueues
 the merge-queue row. A missing, foreign, stale or cross-issue proof SHALL leave
-the queue unchanged.
+the queue unchanged. Dispatch claims SHALL retain the original holder and
+generation so a terminal lane action presents the claim-time proof, even after
+the live lease has expired or changed hands.
 
 #### Scenario: A Lead that lost the lease cannot enroll its lane
 
@@ -27,6 +29,13 @@ the queue unchanged.
   enroll that issue's lane with its lease proof
 - **THEN** enrollment is refused and the merge queue contains no row written
   by the losing Lead
+
+#### Scenario: A terminal lane cannot borrow a replacement Lead's proof
+
+- **WHEN** a lane's Lead lease changes hands after its dispatch claim and the
+  original Lead reaches the terminal enrollment path
+- **THEN** the terminal path presents the saved claim-time proof, enrollment is
+  refused, and the queue remains unchanged
 
 #### Scenario: A valid Lead cannot enroll another issue's worktree
 

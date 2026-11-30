@@ -36,7 +36,6 @@ use thegn_core::config_pipeline::OnBlocked;
 use thegn_core::db::Db;
 use thegn_core::pipeline_supervise::{EscalationReason, LaneFacts, SuperviseAction};
 use thegn_core::stage_land::{RuleStanding, UnattendedFacts};
-use thegn_svc::control::ControlApi;
 
 use super::lead_caps::merge_drain::{self, DrainEnv};
 use super::service::DaemonService;
@@ -55,6 +54,8 @@ pub(crate) struct LaneCtx {
     pub facts: LaneFacts,
     /// Dispatch row ids from the lane's root to `row`.
     pub chain: Vec<i64>,
+    /// Original fenced Lead proof captured on the lane's root dispatch claim.
+    pub lead_proof: Option<(String, String, i64)>,
 }
 
 /// What the terminal step did.
@@ -187,6 +188,11 @@ async fn enqueue(
         // Checked before any I/O: a propose lane never lands.
         return held(enqueue_hold(autonomy, true, false, &Ok(())));
     }
+    let Some((lease_name, lease_owner, generation)) = ctx.lead_proof.clone() else {
+        return held(Some(
+            "the lane has no generation-fenced Lead proof from its claim".into(),
+        ));
+    };
     let head = read_head(&ctx.worktree).await;
     let head_matches = head.as_deref().is_some_and(|h| same_commit(h, commit_sha));
     if !head_matches {
@@ -211,7 +217,16 @@ async fn enqueue(
         return held(Some(reason));
     }
 
-    if let Err(error) = svc.merge_add(&ctx.worktree).await {
+    if let Err(error) = svc
+        .merge_add_for_lead(
+            &ctx.worktree,
+            &ctx.issue_id,
+            lease_name,
+            lease_owner,
+            generation,
+        )
+        .await
+    {
         return Ok(TerminalOutcome::Held {
             reason: format!("enqueue failed: {error}"),
         });
