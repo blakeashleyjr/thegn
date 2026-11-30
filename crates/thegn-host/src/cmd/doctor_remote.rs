@@ -1,4 +1,4 @@
-//! Doctor's "Remote live readiness" block (sprites + vercel envs).
+//! Doctor's "Remote live readiness" block (remote envs usable by live probes).
 //!
 //! Offline: no provider call, names only, never values. `json` is a stable
 //! shape that the live preflight reads (`remote_live`).
@@ -40,7 +40,10 @@ fn remote_envs(cfg: &Config) -> Vec<(&String, EnvProviderKind)> {
         .env
         .iter()
         .map(|(name, e)| (name, EnvProviderKind::of(e.provider.provider.trim())))
-        .filter(|(_, kind)| matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel))
+        .filter(|(name, kind)| {
+            cfg.env[*name].placement == thegn_core::config::PlacementMode::Ssh
+                || matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel)
+        })
         .collect();
     v.sort_by(|a, b| a.0.cmp(b.0));
     v
@@ -166,6 +169,9 @@ fn warm_pool_report_line(
     if provider == "vercel" {
         return Some("  warm pool: not used for vercel".to_string());
     }
+    if provider == "ssh" {
+        return None;
+    }
     (ready != 0 || provisioning != 0 || other != 0 || size != 0).then(|| {
         format!(
             "  warm pool: {ready} ready, {provisioning} provisioning ([lifecycle.pool] size = {size}; per-project sizes: TUI +/- or thegn env pool-fill --size)"
@@ -249,8 +255,15 @@ pub(crate) fn json_with(
         .map(|(name, kind)| {
             let env = &cfg.env[name];
             let pc = &env.provider;
-            let provider = if kind == EnvProviderKind::Vercel { "vercel" } else { "sprites" };
-            let ledger = ledger_names_for(records, provider);
+            let ssh = env.placement == thegn_core::config::PlacementMode::Ssh;
+            let provider = if ssh {
+                "ssh"
+            } else if kind == EnvProviderKind::Vercel {
+                "vercel"
+            } else {
+                "sprites"
+            };
+            let ledger = if ssh { Vec::new() } else { ledger_names_for(records, provider) };
             let count = |state: &str| ledger.iter().filter(|(_, s, _)| s == state).count();
             let pool_spares = match db {
                 Some(db) => ledger
@@ -283,7 +296,9 @@ pub(crate) fn json_with(
             };
             let sandbox = env_sandbox(cfg, env);
             let placement = env.placement.as_str();
-            let placement_warning = if env.placement
+            let placement_warning = if ssh {
+                String::new()
+            } else if env.placement
                 != thegn_core::config::PlacementMode::Provider
             {
                 format!(
@@ -292,7 +307,7 @@ pub(crate) fn json_with(
             } else {
                 String::new()
             };
-            let credential_free = kind.credential_free();
+            let credential_free = ssh || kind.credential_free();
             let implicit =
                 kind == EnvProviderKind::Sprites && !pc.model_credentials_is_explicit();
             let mode = if implicit {
@@ -364,7 +379,9 @@ pub(crate) fn json_with(
                 "sandbox_agents": sandbox_agents(cfg, env),
                 "max_instances": pc.max_instances,
                 "max_lifetime_secs": pc.max_lifetime_secs,
-                "token_resolves": crate::secret::resolve_present_cached(&crate::env_ui::effective_token_env(pc)),
+                // SSH credentials are supplied by the user's ssh configuration or agent;
+                // there is no provider token for the live harness to forward.
+                "token_resolves": ssh || crate::secret::resolve_present_cached(&crate::env_ui::effective_token_env(pc)),
                 "controller_id": controller,
                 "ledger": {
                     "ready": count("ready"),
@@ -587,6 +604,7 @@ mod tests {
             warm_pool_report_line("vercel", 0, 0, 0, 0),
             Some("  warm pool: not used for vercel".into())
         );
+        assert_eq!(warm_pool_report_line("ssh", 0, 0, 0, 0), None);
     }
 
     #[test]
@@ -628,6 +646,26 @@ mod tests {
             remote["placement_warning"],
             "[env.remote] has a provider table but placement = \"ssh\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\""
         );
+    }
+
+    #[test]
+    fn ssh_env_gets_remote_live_row_without_provider_token_or_ledger() {
+        let mut cfg = Config::default();
+        let env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
+        cfg.env.insert("ssh_remote".into(), env);
+
+        let rows = json_with(&cfg, None, &[], 0, &[]);
+        let row = &rows.as_array().unwrap()[0];
+        assert_eq!(row["env"], "ssh_remote");
+        assert_eq!(row["provider"], "ssh");
+        assert_eq!(row["placement"], "ssh");
+        assert_eq!(row["placement_warning"], "");
+        assert!(row["token_resolves"].as_bool().unwrap_or(false));
+        assert_eq!(row["ledger"]["ready"], 0);
+        assert_eq!(row["review"], "");
     }
 
     #[test]
