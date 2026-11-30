@@ -20,8 +20,8 @@ See [[sandboxing]] and [[getting-started]].
 - **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
   Homebrew installs `thegn` and the `tg` alias.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
-  and put `thegn` on your `PATH`. The commands are under
-  [Release archive](#release-archive) below. Use the musl archive on older
+  and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
+  under [Release archive](#release-archive) below. Use the musl archive on older
   distributions.
 - **Nix:** `nix profile install github:blakeashleyjr/thegn`, or
   `nix run github:blakeashleyjr/thegn` to try it with nothing installed.
@@ -35,10 +35,10 @@ package gives you, and the first run compiles the workspace instead of
 downloading it. Add `#dev` for the dev channel, or a `v<version>` tag after the
 repository to pin a published release.
 
-The macOS release tarball also works, but it is not signed or notarized. A copy
-downloaded in a browser is quarantined by Gatekeeper; run
-`xattr -d com.apple.quarantine ./thegn` once before the first launch. Homebrew
-downloads are not quarantined.
+The macOS release tarball also works, but it is not signed or notarized. Copies
+downloaded in a browser are quarantined by Gatekeeper; run
+`xattr -d com.apple.quarantine ./thegn ./thegn-musl` once before the first
+launch. Keep both binaries side by side. Homebrew downloads are not quarantined.
 
 Windows has no published binary. On Windows, install the Linux archive inside
 WSL2 instead; [[wsl2]] has the steps. Run `thegn doctor` after installing to
@@ -102,22 +102,38 @@ Then follow [Finish the upgrade](#finish-the-upgrade).
 
 ### Release archive
 
-Download the GNU or musl archive for Linux x86_64 and its `.sha256` sidecar.
-Verify both the checksum and the build attestation before installing:
+Download the GNU or musl archive for Linux x86_64 and its `.sha256` sidecar
+with `curl -LO`, using the published tag and matching asset names. Replace
+the tag placeholder with the release tag shown on the releases page:
 
 ```sh
-sha256sum -c thegn-<tag>-<target>.sha256
-gh attestation verify thegn-<tag>-<target>.tar.gz --repo blakeashleyjr/thegn
-tar -xzf thegn-<tag>-<target>.tar.gz thegn
+TAG=vREPLACE_WITH_RELEASE_TAG
+TARGET=x86_64-unknown-linux-gnu
+ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
+CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+sha256sum -c "$CHECKSUM"
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 if [ -x "$HOME/.local/bin/thegn" ]; then
   cp "$HOME/.local/bin/thegn" "$HOME/.local/bin/thegn.prev"
 fi
+if [ -x "$HOME/.local/bin/thegn-musl" ]; then
+  cp "$HOME/.local/bin/thegn-musl" "$HOME/.local/bin/thegn-musl.prev"
+fi
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
-The archive contains `thegn` at its root. The commands above keep a copy of
-the previous binary when one exists.
+On macOS, use `TARGET=aarch64-apple-darwin` and verify with
+`shasum -a 256 -c "$CHECKSUM"`. Keep the installed binaries together.
+
+The archive also contains `README.md` and licence files. Keep `thegn-musl`
+beside `thegn`; the host looks for that sibling when starting the remote
+bridge used by Sprites and Vercel environments. The commands above keep a copy
+of the previous binaries when they exist. Optionally, verify build provenance
+with `gh attestation verify` (requires GitHub CLI authentication).
 
 ### Nix
 
