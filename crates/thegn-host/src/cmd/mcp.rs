@@ -1159,12 +1159,16 @@ async fn fetch_state(
             c.kill(session).await.map_err(|e| e.to_string())?;
             Ok(json!({ "killed": session }))
         }
-        // Reversible writes routed generically through the control catalog,
-        // under the same `write` scope the HTTP and plugin paths require (no
-        // extra interlock: neither sends input nor creates anything on disk).
+        // Writes routed generically through the control catalog, preserving
+        // each verb's catalog scope and the HTTP authorization check. Git
+        // staging and commits require `git`; the remaining writes require
+        // `write` and need no MCP-specific interlock.
         // The dispatch-roster writes need `write`, as `POST /v1/dispatches`
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
-        "sessions.resize"
+        "git.stage"
+        | "git.commit"
+        | "calendar.ingest"
+        | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
         | "dispatches.put"
@@ -1610,6 +1614,9 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
+        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
+        assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
+        assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");
         assert!(!allowed.contains(&"tools.run"), "{allowed:?}");
         // read-scope tools are still covered (write implies read).
@@ -1619,9 +1626,12 @@ mod tests {
     }
 
     #[test]
-    fn read_plus_git_adds_exactly_folder_assignment_merge_and_worktree_create() {
-        // `git` grants merge enqueue and worktree creation alongside folder assignment.
+    fn read_plus_git_adds_git_actions_and_worktree_tools() {
+        // `git` grants commit/stage, merge enqueue and worktree operations,
+        // alongside folder assignment.
         let mut expected = READ_CAPS.to_vec();
+        expected.push("git.stage");
+        expected.push("git.commit");
         expected.push("folders.assign");
         expected.push("merge.add");
         expected.push("merge.drain");

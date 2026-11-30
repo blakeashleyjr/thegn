@@ -21,16 +21,13 @@
 #             carries no excuse at all.
 #   grpc    — the control.proto mirror lags HTTP: each row is a proto message +
 #             handler addition, no new logic.
-#   mcp     — the state tools are not landed yet (the MCP write-tools branch
-#             retires these).
+#   mcp     — session detach has no MCP-owned client id; clearing a whole
+#             repository merge queue stays an operator recovery action.
 #   http    — the CLI-first operator families (`secret.*`, `project.*`,
 #             `doctor.bundle`) run against
 #             local custody today; a remote-operator route is future work.
 
-calendar.ingest	mcp	MCP state tools land in the client-API phase
-git.commit	mcp	MCP state tools land in the client-API phase
-git.stage	mcp	MCP state tools land in the client-API phase
-merge.clear	mcp	MCP state tools land in the client-API phase
+merge.clear	mcp	Clearing a repository merge queue is an operator recovery action
 project.assign	grpc	control-API route deferred; CLI-only for now
 project.assign	http	control-API route deferred; CLI-only for now
 program.assign	grpc	control-API route deferred; CLI-only for now
@@ -67,4 +64,4 @@ secret.set	grpc	control-API route deferred; CLI-only for now
 secret.set	http	control-API route deferred; CLI-only for now
 secret.ssh.rotate	grpc	control-API route deferred; CLI-only for now
 secret.ssh.rotate	http	control-API route deferred; CLI-only for now
-sessions.detach	mcp	MCP state tools land in the client-API phase
+sessions.detach	mcp	MCP owns no client id; detaching could interrupt another attached client

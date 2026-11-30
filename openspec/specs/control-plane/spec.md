@@ -240,7 +240,8 @@ rejected with a JSON-RPC "Invalid params" error before any daemon call is
 made. Mutating state tools (`required_scope` above `Read`) MUST log an
 audit event naming the capability and a redacted view of the call's
 arguments; a tool's argument redaction MUST replace any value that can carry
-a secret (terminal input bytes, launch environment variables) with a
+a secret (terminal input bytes, launch environment variables, calendar event
+payloads) with a
 non-reversible size descriptor rather than omitting the field, so the audit
 trail still shows _that_ a value was present and roughly how large it was.
 `thegn mcp serve` MAY require an additional, tool-specific opt-in beyond
@@ -256,12 +257,36 @@ the owner's `[mcp.serve] allowed_envs` list; the empty default permits no
 explicit environment selection. A successful create or dispatch MUST leave
 the selected environment pinned to the worktree.
 
+MCP SHALL expose `git.stage` and `git.commit` with the same `git` scope and
+control-route authorization used by the control socket. It SHALL expose
+`calendar.ingest` under `write` scope, with a required account id and an array
+of calendar event objects. The MCP schema and router MUST reject malformed
+argument shapes before forwarding them to the daemon.
+
+MCP SHALL leave `sessions.detach` and `merge.clear` unexposed while their
+capabilities remain cataloged: MCP does not own a session client id to detach,
+and clearing a repository's entire merge queue is an operator recovery action.
+Each retained gap MUST have a one-line reason in the surface-gap ratchet.
+
 #### Scenario: A scope-excluded tool is refused
 
 - **WHEN** the server runs with `--scopes` that exclude a tool's required
   scope and a client calls it
 - **THEN** the reply is a JSON-RPC error naming the missing scope, and
   `tools/list` did not advertise it
+
+#### Scenario: Git operations use the Git control grant
+
+- **WHEN** an MCP client calls `git.stage` or `git.commit` with `--scopes git`
+- **THEN** the request uses the matching control route and is authorized by the
+  control socket's Git scope check
+
+#### Scenario: Calendar ingestion uses the write control grant
+
+- **WHEN** an MCP client calls `calendar.ingest` with a valid account and event
+  array under `--scopes write`
+- **THEN** the request uses the matching control route and is authorized by the
+  control socket's write scope check
 
 #### Scenario: Malformed arguments are rejected before the daemon is called
 
