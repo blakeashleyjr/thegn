@@ -7,6 +7,8 @@ package thegn.control.v1;
 
 service Control {
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsReply);
+  // Search the daemon's bounded, rendered terminal history.
+  rpc SearchSessions(SearchSessionsRequest) returns (SessionSearchReply);
   // Warm-attach: the stream's first frame is the screen snapshot, then live
   // deltas. Ends with a SessionExit frame when the process terminates.
   rpc Attach(AttachRequest) returns (stream Event);
@@ -79,6 +81,25 @@ message Empty {}
 
 message ListSessionsRequest {}
 message ListSessionsReply { repeated SessionInfo sessions = 1; }
+message SearchSessionsRequest {
+  string query = 1;
+  // Empty means workspace; otherwise `worktree` or `workspace`.
+  string scope = 2;
+  string worktree = 3;
+  bool regex = 4;
+}
+message SessionSearchReply {
+  repeated SessionSearchHit hits = 1;
+  bool truncated = 2;
+}
+message SessionSearchHit {
+  string session_id = 1;
+  string worktree = 2; // empty = none
+  string pane = 3;
+  string line = 4;
+  uint64 captured_at_ms = 5;
+  bool has_captured_at_ms = 6;
+}
 
 message SessionInfo {
   string id = 1;

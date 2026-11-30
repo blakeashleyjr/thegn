@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn mcp_terminal_search_is_opt_in_and_round_trips() {
+    let defaults = Config::default();
+    assert!(!defaults.mcp.terminal_search);
+
+    let enabled: Config = toml::from_str("[mcp]\nterminal_search = true\n").unwrap();
+    assert!(enabled.mcp.terminal_search);
+
+    let encoded = toml::to_string(&enabled).unwrap();
+    assert!(encoded.contains("terminal_search = true"));
+}
+
+#[test]
 fn agent_backends_parse_in_order_without_changing_single_backend_defaults() {
     let legacy: Config = toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
     assert!(legacy.agents[0].backends.is_empty());

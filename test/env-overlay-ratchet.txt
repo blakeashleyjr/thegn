@@ -22,6 +22,8 @@
 # runner; a reviewed file choice, never an ambient launcher switch.
 # mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
 # run; a reviewed file choice, never an ambient launcher switch.
+# mcp.terminal_search — terminal output can contain private text; enabling
+# MCP access requires a reviewed config-file opt-in, never an ambient env knob.
 # agents/tools.{harness,model,permissions} — per-ENTRY launch settings of a
 # list item, like `provider`; an env knob cannot address one entry of a list.
 # agents.drawer_* — structured per-entry drawer metadata; list entries have no
@@ -257,6 +259,7 @@ lsp.enabled
 lsp.hover
 lsp.require_containment
 mcp.serve.allowed_envs
+mcp.terminal_search
 mcp_proxy.cooldown_secs
 mcp_proxy.enabled
 mcp_proxy.failure_threshold

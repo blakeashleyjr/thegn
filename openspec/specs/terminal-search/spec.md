@@ -13,12 +13,14 @@ explains empty or capped result sets.
 The capability `sessions.search` SHALL search retained terminal output in the
 daemon using the same matcher as the in-app terminal search. The CLI SHALL
 provide `thegn session search <query>` with `worktree|workspace` scope, regex
-mode, and JSON output. The local control API SHALL expose the same operation.
+mode, and JSON output. The local HTTP and gRPC control APIs SHALL expose the
+same operation.
 Replies SHALL include session id, worktree, pane, matching line and capture
 time; result count and serialized output bytes SHALL be bounded, and replies
-SHALL indicate truncation. This capability SHALL be exposed only to the CLI
-and local control API. MCP exposure awaits an explicit security decision
-because terminal output can contain secrets.
+SHALL indicate truncation. Matching SHALL use rendered terminal history and
+the same core matcher as the overlay. Output lines SHALL pass through the
+existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
+true` and a client with `read` scope; it is disabled by default.
 
 #### Scenario: Worktree search excludes other sessions
 

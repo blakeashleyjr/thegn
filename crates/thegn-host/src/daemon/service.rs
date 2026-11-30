@@ -2307,7 +2307,7 @@ impl ControlApi for DaemonService {
                         session_id: session_id.clone(),
                         worktree: worktree.clone(),
                         pane: session_id.clone(),
-                        line: matched.line.clone(),
+                        line: redact_session_search_line(&matched.line),
                         captured_at_ms,
                     };
                     if !admit_session_search_hit(&mut hits, &mut bytes, hit)
@@ -4708,6 +4708,10 @@ fn merge_queue_control_error(error: anyhow::Error) -> ControlError {
     }
 }
 
+fn redact_session_search_line(line: &str) -> String {
+    thegn_core::log_redact::redact_text_line(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4726,6 +4730,13 @@ mod tests {
             Some("/one-other")
         ));
         assert!(!session_search_scope_matches(Some("/one"), None));
+    }
+
+    #[test]
+    fn session_search_redacts_secret_shaped_text() {
+        let line = redact_session_search_line("Authorization: Bearer ghp_123456789012345678901234");
+        assert!(line.contains(thegn_core::log_redact::REDACTED));
+        assert!(!line.contains("ghp_123456789012345678901234"));
     }
 
     #[test]

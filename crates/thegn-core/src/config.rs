@@ -1980,6 +1980,11 @@ impl McpServeConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfig {
+    /// Explicitly allow the `sessions_search` tool to return redacted terminal
+    /// history to MCP clients with `read` scope. Defaults to false because
+    /// pane output can contain private text.
+    #[serde(default)]
+    pub terminal_search: bool,
     /// `[mcp.serve]` — the global scope ceiling for `thegn mcp serve`.
     #[serde(skip_serializing_if = "McpServeConfig::is_default")]
     pub serve: McpServeConfig,
@@ -1987,7 +1992,7 @@ pub struct McpConfig {
 
 impl McpConfig {
     fn is_default(&self) -> bool {
-        self.serve.is_default()
+        !self.terminal_search && self.serve.is_default()
     }
 }
 

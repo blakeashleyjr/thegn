@@ -194,8 +194,8 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "sessions.search",
         Verb::SearchSessions,
-        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
-        "Search retained terminal output; MCP exposure awaits an owner decision",
+        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli, Surface::Mcp]),
+        "Search retained terminal output (MCP requires [mcp] terminal_search = true)",
     ),
     cap(
         "fleet.list",
@@ -1798,12 +1798,16 @@ mod tests {
     }
 
     #[test]
-    fn session_search_is_operator_only_until_mcp_posture_is_decided() {
+    fn session_search_is_read_scoped_and_mcp_catalogued() {
         let search = lookup("sessions.search").expect("session search capability");
         assert!(search.surfaces.contains(Surface::Cli));
         assert!(search.surfaces.contains(Surface::Http));
-        assert!(!search.surfaces.contains(Surface::Mcp));
+        assert!(search.surfaces.contains(Surface::Mcp));
         assert!(!search.surfaces.contains(Surface::Plugin));
+        assert_eq!(
+            crate::control::required_scope(search.verb),
+            crate::control::Scope::Read
+        );
     }
 
     #[test]
@@ -2062,7 +2066,7 @@ mod tests {
         assert_eq!(l.gaps.len(), http_gaps);
         assert_eq!(l.declared, for_surface(Surface::Http).count());
         // MCP retains only actions without a useful agent-call contract.
-        let mcp = ledger(Surface::Mcp, &["sessions.list"]);
+        let mcp = ledger(Surface::Mcp, &["sessions.list", "sessions.search"]);
         assert_eq!(mcp.excused, 2);
         assert!(mcp.gaps.iter().any(|(id, _)| *id == "merge.clear"));
         assert!(mcp.gaps.iter().any(|(id, _)| *id == "sessions.detach"));

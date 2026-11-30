@@ -1496,8 +1496,13 @@ command = "aider --model sonnet"
 # servers among them, at least one fully local & offline): `thegn mcp preset
 # list | show <name> [--write]`.
 
-# ── thegn's own MCP endpoint ([mcp.serve]) ──────────────────────────────────
+# ── thegn's own MCP endpoint ([mcp] + [mcp.serve]) ──────────────────────────
 # `thegn mcp serve` exposes thegn's docs + live-state tools to a coding agent.
+# Searching terminal history can reveal private text; this reviewed file-only
+# opt-in exposes `sessions_search` to clients that also have `read` scope.
+# [mcp]
+# terminal_search = false
+#
 # `[mcp.serve] scopes` is the GLOBAL ceiling on what those state tools may do,
 # resolved clamp-only: this ceiling, narrowed by the active profile overlay
 # (`[profiles.<p>.mcp_serve] scopes`), narrowed by the project overlay
