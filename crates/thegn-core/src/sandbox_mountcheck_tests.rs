@@ -309,18 +309,20 @@ fn reattest_dir_swapped_for_symlink_is_drift() {
 
 #[test]
 #[cfg(unix)]
-fn reattest_does_not_detect_source_restored_after_backend_consumed_replacement() {
+fn reattest_does_not_detect_source_replaced_and_restored_between_observations() {
     let (root, source) = reattest_source();
     let (_target_root, target) = reattest_source();
     let s = reattest_mount_spec(source.clone());
     let admitted = admitted_identities(&s).expect("Unix source identity is available");
     let held = root.path().join("source-held");
 
-    // The backend resolves the mutable pathname while it names a replacement.
+    // Model a backend pathname lookup while the source names a replacement.
+    // This unit test does not launch a backend or verify its effective mount.
     std::fs::rename(&source, &held).unwrap();
     std::os::unix::fs::symlink(&target, &source).unwrap();
-    let backend_consumed = mount_identity(&source).expect("replacement has an identity");
-    assert_eq!(backend_consumed.kind, MountKind::Symlink);
+    let replacement_observed = mount_identity(&source).expect("replacement has an identity");
+    assert_eq!(replacement_observed.kind, MountKind::Symlink);
+    assert_ne!(replacement_observed, admitted[0].1);
 
     // Restore the admitted directory before the post-create pathname check.
     std::fs::remove_file(&source).unwrap();
