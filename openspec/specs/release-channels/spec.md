@@ -40,6 +40,11 @@ viewing MUST remain available in both channels, and the `[[agents]]` launcher
 list (which includes the plain-shell entry) MUST NOT be cleared. In the `dev`
 channel the clamp MUST be a no-op.
 
+SSH placements are stable. When a stable config has `[env.<name>] placement =
+"ssh"` and `host = "<alias>"` referencing an SSH `[host.<alias>]` table, the
+clamp SHALL copy that table's SSH connection settings into the env before
+dropping the managed host pool, so env resolution retains a non-empty target.
+
 #### Scenario: Stable clamps experimental toggles
 
 - **WHEN** a stable binary loads a config with `[llm_proxy] enabled = true`,

@@ -1641,6 +1641,37 @@ mod tests {
     }
 
     #[test]
+    fn agent_run_resolves_stable_host_pinned_ssh_target_after_env_pin() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let state = IsolatedState::new();
+        let (wt, root) = worktree_fixture(&state);
+        let db = Db::open_memory().expect("db");
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let pinned = pin_env_for_run(&cfg, &db, &wt, &root, Some("box"))
+            .expect("agent run pins selected env");
+        assert_eq!(pinned.as_deref(), Some("box"));
+        let selection = db
+            .effective_env_selection(&wt, &root.to_string_lossy())
+            .expect("read env selection written by agent run");
+        let resolved = cfg.resolve_env(
+            &root,
+            &thegn_core::remote::GitLoc::Local(root.clone()),
+            std::path::Path::new(&wt),
+            &selection,
+        );
+        assert!(
+            matches!(resolved.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
+    }
+
+    #[test]
     fn pin_env_leaves_a_bound_worktree_untouched() {
         let state = IsolatedState::new();
         let (wt, root) = worktree_fixture(&state);

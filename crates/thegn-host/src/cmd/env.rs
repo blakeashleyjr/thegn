@@ -2731,6 +2731,33 @@ mod selection_tests {
     }
 
     #[test]
+    fn env_up_resolution_keeps_stable_host_pinned_ssh_target() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let actual = resolve_with_selection(
+            &cfg,
+            &wt,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            Ok(Some("box".into())),
+        )
+        .expect("env up resolves selected environment");
+        assert!(
+            matches!(actual.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
+    }
+
+    #[test]
     fn resolve_for_refuses_an_unrecognised_worktree_location() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();

@@ -2334,6 +2334,18 @@
       "delivered_at": "2026-11-24"
     },
     {
+      "change": "stable-ssh-env-host-resolution",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2789",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Stable host-pinned SSH envs retain their SSH target after the managed host pool is clamped."
+    },
+    {
       "change": "strengthen-hibernation-generation-identity",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "residual-split",

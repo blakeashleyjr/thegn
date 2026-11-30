@@ -1532,6 +1532,23 @@ pub(super) fn rm(cfg: &Config, target: &str, delete_branch: bool, force: bool) -
     rm_with(cfg, target, delete_branch, force, true)
 }
 
+fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
+    !force && !local_hit
+}
+
+fn recorded_remote_branch_matches(
+    row: &thegn_core::models::WorktreeRow,
+    target: &str,
+    prefixed_target: &str,
+    live_branch: Option<&str>,
+    force: bool,
+) -> bool {
+    live_branch == Some(target)
+        || (force
+            && live_branch.is_none()
+            && (row.branch == target || row.branch == prefixed_target))
+}
+
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
 /// keeps stdout to a single JSON object).
 pub(super) fn rm_with(
@@ -1545,7 +1562,8 @@ pub(super) fn rm_with(
     let rows = db.worktrees()?;
 
     // Resolve by exact path first, then by Git's current worktree snapshot.
-    // `WorktreeRow.branch` is creation metadata and must not select a target.
+    // `WorktreeRow.branch` is creation metadata; it selects a remote target only
+    // under `--force`, when a live branch read is deliberately skipped.
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
@@ -1611,7 +1629,7 @@ pub(super) fn rm_with(
             !is_remote(row)
                 && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
         });
-    if !local_hit && !remote_rows.is_empty() {
+    if should_observe_remote_rows(force, local_hit) && !remote_rows.is_empty() {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
             &remote_rows,
@@ -1624,9 +1642,18 @@ pub(super) fn rm_with(
             .and_then(|observation| observation.branch().map(str::to_owned))
     };
     let matches: Vec<_> = path_match.map(|row| vec![row]).unwrap_or_else(|| {
+        let prefixed_target = worktree::human_base(target, cfg);
         let exact: Vec<_> = rows
             .iter()
-            .filter(|row| live_branch(row).as_deref() == Some(target))
+            .filter(|row| {
+                recorded_remote_branch_matches(
+                    row,
+                    target,
+                    &prefixed_target,
+                    live_branch(row).as_deref(),
+                    force && is_remote(row),
+                )
+            })
             .collect();
         if !exact.is_empty() {
             return exact;
@@ -1862,6 +1889,58 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn forced_remote_removal_uses_recorded_branch_without_live_probe() {
+        let row = thegn_core::models::WorktreeRow {
+            worktree: "/tmp/worktree".into(),
+            branch: "tg/feature".into(),
+            agent: String::new(),
+            created_at: 0,
+            repo_root: "/tmp/repo".into(),
+            tab_name: String::new(),
+            session_name: String::new(),
+            location: thegn_core::remote::GitLoc::remote_db_string(
+                "user@unreachable.invalid",
+                22,
+                false,
+                "/tmp/worktree",
+            ),
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: None,
+            sandbox_profile: None,
+        };
+
+        assert!(
+            thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote()
+        );
+        assert!(!should_observe_remote_rows(true, false));
+        assert!(should_observe_remote_rows(false, false));
+        assert!(recorded_remote_branch_matches(
+            &row,
+            "feature",
+            "tg/feature",
+            None,
+            true
+        ));
+        assert!(!recorded_remote_branch_matches(
+            &row,
+            "tg/feature",
+            "tg/feature",
+            None,
+            false
+        ));
+        assert!(recorded_remote_branch_matches(
+            &row,
+            "tg/feature",
+            "tg/feature",
+            Some("tg/feature"),
+            false
+        ));
+    }
 
     #[test]
     fn delete_branch_refuses_when_live_branch_differs_from_recorded() {

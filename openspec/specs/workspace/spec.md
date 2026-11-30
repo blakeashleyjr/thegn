@@ -139,7 +139,9 @@ completes.
 After removing a local worktree registered at a remote or provider location,
 thegn SHALL attempt to remove that checkout remotely with a finite deadline of
 10 seconds. A failed or timed-out remote cleanup MUST warn and leave the local
-worktree removal successful, including when `--force` is used.
+worktree removal successful, including when `--force` is used. Forced removal
+MUST NOT require a live remote branch read to resolve a registered worktree;
+it MAY use the recorded branch when the caller supplied a branch name.
 
 #### Scenario: An unreachable remote does not hold up forced removal
 
@@ -147,6 +149,13 @@ worktree removal successful, including when `--force` is used.
   hangs or fails
 - **THEN** local removal completes after the bounded remote attempt and the
   cleanup problem is reported as a warning
+
+#### Scenario: Forced removal resolves a registered remote while it is offline
+
+- **WHEN** `thegn wt rm <recorded-branch> --force` removes a registered remote
+  worktree whose host cannot be reached
+- **THEN** the command uses the recorded branch to identify the worktree and
+  completes local removal without a live branch probe
 
 ### Requirement: Hook failure semantics are per-event with safe defaults
 
