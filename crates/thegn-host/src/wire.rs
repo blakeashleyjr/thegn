@@ -557,9 +557,10 @@ mod tests {
             !hidden_pane.snapshot_cursor_visible(),
             "pane hid its cursor"
         );
-        let hidden_pane_cursor = hidden_pane
-            .snapshot_cursor_visible()
-            .then_some(hidden_pane.snapshot_cursor());
+        let hidden_pane_cursor = hidden_pane.snapshot_cursor_visible().then(|| {
+            let (x, y) = hidden_pane.snapshot_cursor();
+            (usize::from(x), usize::from(y))
+        });
         let frame =
             rendered_cursor_frame(hidden_pane_cursor, termwiz::surface::CursorShape::Default);
         let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");

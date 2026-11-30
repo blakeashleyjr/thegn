@@ -112,6 +112,7 @@ pub(crate) fn covered_at(x: usize, y: usize) -> bool {
 }
 
 /// Resolve this frame's caret against a pane caret, using the recorded state.
+#[cfg(test)]
 pub fn resolve_frame(pane: Option<(usize, usize)>) -> Option<(usize, usize)> {
     resolve_frame_with_owner(pane).0
 }
