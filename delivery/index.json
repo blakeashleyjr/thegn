@@ -904,6 +904,18 @@
       "summary": "Bind own-PR automation to fresh selected PR author, authenticated viewer, repository, head and verified local route."
     },
     {
+      "change": "bare-lane-owner-marker",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2599",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Bare target lanes can be reclaimed from verified owner markers; marker production and worktree-store verification remain open."
+    },
+    {
       "change": "bind-identity-commit-signing",
       "lifecycle": "active",
       "disposition": "residual-split",

@@ -327,7 +327,7 @@ fn lane_verdict(
         )
     } else if kind == LaneKind::BuildDir {
         // A bare target dir is reclaimed whole only on a proof from its owner
-        // marker ([`bare_owner_proof`]); anything less stays unknown.
+        // marker (`bare_owner_proof`); anything less stays unknown.
         match bare {
             Some(Ok(proof)) if activity == "idle" => {
                 let idle_secs = now.saturating_sub(newest_mtime);
@@ -423,6 +423,9 @@ fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> 
     };
     if owner.creator_path.is_empty() {
         return Err("owner marker names no creator path; retained".to_string());
+    }
+    if owner.worktree_id.trim().is_empty() {
+        return Err("owner marker names no worktree id; retained".to_string());
     }
     if lane_holds_sources(lane) {
         return Err("bare target dir holds .git or source files; never removed whole".to_string());
@@ -1603,6 +1606,33 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("still exists"), "{}", bare.reason);
+        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marked_bare_lane_without_a_worktree_id_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let owner = thegn_core::disk::LaneOwner {
+            creator_path: temp
+                .path()
+                .join("deleted-worktree")
+                .to_string_lossy()
+                .into_owned(),
+            worktree_id: "  ".to_string(),
+            created_at: 1,
+            last_used_at: 1,
+        };
+        thegn_core::disk::write_lane_owner(&lane, &owner).unwrap();
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_eq!(bare.eligibility, "unknown");
+        assert!(bare.reason.contains("no worktree id"), "{}", bare.reason);
         assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
         assert!(lane.join("debug/artifact.bin").is_file());
     }
