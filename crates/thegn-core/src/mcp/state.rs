@@ -3121,9 +3121,15 @@ mod tests {
             "automations.enable",
             "approvals.request",
             "automations.pause",
+            "calendar.ingest",
         ];
         // Folder assignment is a repo-local worktree metadata mutation: Git.
-        let git = ["folders.assign", "worktrees.create"];
+        let git = [
+            "folders.assign",
+            "worktrees.create",
+            "git.stage",
+            "git.commit",
+        ];
         // Merge enqueue has its own single-verb scope (which `git` implies).
         let merge_add = ["merge.add", "merge.drain"];
         let exec = ["tools.run"];
