@@ -2272,7 +2272,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_git_worktree_seed_commit_pull_and_cleanup_replay() {
+    fn bundle_seed_and_pull_round_trip_in_a_git_worktree() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         let host = root.path().join("host worktree");
@@ -2301,8 +2301,27 @@ mod tests {
         assert_eq!(git(&vm, &["symbolic-ref", "--short", "HEAD"]), "lane");
         assert_eq!(git(&vm, &["remote"]), "", "the bundle origin is removed");
         assert_eq!(std::fs::read_to_string(vm.join("a.txt")).unwrap(), "one\n");
+        // Seeding an already provisioned sandbox is idempotent.
+        seed_from_bundle_with(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            vm.to_str().unwrap(),
+            "lane",
+        )
+        .unwrap();
+        assert_eq!(git(&vm, &["rev-parse", "HEAD"]), tip);
 
-        // Replay an agent process making a commit inside its Sprites worktree.
+        // No sandbox commits means the pull script emits no bundle.
+        let out_path = root.path().join("pull.bundle");
+        let pull_script = thegn_core::syncstate::pull_back_script(
+            vm.to_str().unwrap(),
+            &tip,
+            out_path.to_str().unwrap(),
+        );
+        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&pull_script)).unwrap();
+        assert_eq!(markers.bundle_bytes, None);
+
+        // Simulate the agent's commit inside its Sprites worktree.
         git(&vm, &["config", "user.name", "Lane Agent"]);
         git(&vm, &["config", "user.email", "agent@example.invalid"]);
         std::fs::write(vm.join("a.txt"), "agent result\n").unwrap();
@@ -2311,15 +2330,7 @@ mod tests {
 
         // The sandbox's pull script creates the same bundle the provider file
         // API returns; apply it through the production fast-forward path.
-        let out_path = root.path().join("pull.bundle");
-        let markers = thegn_core::syncstate::parse_pull_markers(&sh(
-            &thegn_core::syncstate::pull_back_script(
-                vm.to_str().unwrap(),
-                &tip,
-                out_path.to_str().unwrap(),
-            ),
-        ))
-        .unwrap();
+        let markers = thegn_core::syncstate::parse_pull_markers(&sh(&pull_script)).unwrap();
         assert_eq!(markers.head, vm_head);
         let size = markers.bundle_bytes.expect("a bundle");
         assert_eq!(std::fs::metadata(&out_path).unwrap().len(), size);
@@ -2344,14 +2355,6 @@ mod tests {
             "",
             "the scratch ref is dropped after a fast-forward"
         );
-
-        // Replay the final cleanup state after the pull has made the result
-        // durable on the host. Provider destruction itself is covered by the
-        // Sprites API fixtures and lifecycle guard tests.
-        git(&repo, &["worktree", "remove", "--force", &host_path]);
-        std::fs::remove_dir_all(&vm).unwrap();
-        assert!(!host.exists(), "the agent worktree is deleted");
-        assert!(!vm.exists(), "the Sprite sandbox is reaped");
     }
 
     #[test]
