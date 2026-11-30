@@ -2347,9 +2347,15 @@ fn local_main_env_for_remote_workspace<'a>(cfg: &'a Config, name: &str) -> Optio
 }
 
 fn workspace_affected_message(repo_root: &str, name: &str, affected: usize) -> String {
-    format!(
-        "project {repo_root} → env {name}; this affects {affected} existing worktree(s) without a worktree env selection"
-    )
+    if name.is_empty() {
+        format!(
+            "clearing project env for {repo_root}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    } else {
+        format!(
+            "project {repo_root} → env {name}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    }
 }
 
 fn workspace_affected_count(
@@ -2444,6 +2450,10 @@ mod workspace_set_tests {
         assert_eq!(
             workspace_affected_message("/repo", "remote", 1),
             "project /repo → env remote; this affects 1 existing worktree(s) without a worktree env selection"
+        );
+        assert_eq!(
+            workspace_affected_message("/repo", "", 1),
+            "clearing project env for /repo; this affects 1 existing worktree(s) without a worktree env selection"
         );
     }
 }
