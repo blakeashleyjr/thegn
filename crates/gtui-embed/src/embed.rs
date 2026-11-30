@@ -124,6 +124,16 @@ impl ObserveTile {
         let from = to - chrono::Duration::seconds(secs);
         self.app.set_time_range(TimeRange { from, to });
     }
+
+    fn move_panel_focus(&mut self, delta: isize) {
+        let count = self.app.dashboard.panels.len();
+        if count == 0 {
+            self.app.selected_panel = 0;
+            return;
+        }
+        let selected = self.app.selected_panel.min(count - 1) as isize;
+        self.app.selected_panel = (selected + delta).rem_euclid(count as isize) as usize;
+    }
 }
 
 /// Compact humanized duration ("45s", "15m", "2h") for the status line.
@@ -213,6 +223,17 @@ impl AppTile for ObserveTile {
             Key::Escape => return InputResult::Exit,
             // Manual refresh — non-blocking nudge to the engine.
             Key::Char('r') | Key::Char('R') => self.app.request_requery(),
+            // Move keyboard focus through the panels in dashboard order.
+            Key::Tab | Key::Right | Key::Down | Key::Char('j') | Key::Char('l') => {
+                self.move_panel_focus(1)
+            }
+            Key::BackTab | Key::Left | Key::Up | Key::Char('k') | Key::Char('h') => {
+                self.move_panel_focus(-1)
+            }
+            Key::Home => self.app.selected_panel = 0,
+            Key::End => {
+                self.app.selected_panel = self.app.dashboard.panels.len().saturating_sub(1);
+            }
             // Narrow / widen the query window (re-queries immediately).
             Key::Char('[') => self.adjust_window(0.5),
             Key::Char(']') => self.adjust_window(2.0),
@@ -229,8 +250,15 @@ impl AppTile for ObserveTile {
         let secs = (self.app.time_range.to - self.app.time_range.from)
             .num_seconds()
             .max(0);
+        let focus = self
+            .app
+            .dashboard
+            .panels
+            .get(self.app.selected_panel)
+            .map(|panel| format!(" · panel {}", panel.title))
+            .unwrap_or_default();
         Some(format!(
-            "observe · window {} · [r] refresh  [ [ / ] ] window  [esc] back",
+            "observe · window {}{focus} · [tab/arrows] panel  [r] refresh  [ [ / ] ] window  [esc] back",
             fmt_dur(secs)
         ))
     }
@@ -601,7 +629,8 @@ fn render_dashboard(
         return;
     }
     let rows = gtui_render::layout::grid_rows(panels);
-    for panel in panels {
+    let selected = app.selected_panel.min(panels.len() - 1);
+    for (index, panel) in panels.iter().enumerate() {
         let rect = gtui_render::layout::panel_rect(area, &panel.grid_pos, rows);
         if rect.width < 2 || rect.height < 2 {
             continue;
@@ -628,8 +657,32 @@ fn render_dashboard(
                 cache: &mut *cache,
             },
         );
+        if index == selected {
+            highlight_border(rect, buf, theme);
+        }
     }
     cache.finish_pass();
+}
+
+/// Recolor the selected panel border so keyboard focus is visible in the grid.
+fn highlight_border(rect: Rect, buf: &mut Buffer, theme: &Theme) {
+    let color = theme.color(Tok::Focus);
+    let right = rect.x.saturating_add(rect.width.saturating_sub(1));
+    let bottom = rect.y.saturating_add(rect.height.saturating_sub(1));
+    for x in rect.x..=right {
+        for y in [rect.y, bottom] {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_fg(color);
+            }
+        }
+    }
+    for y in rect.y..=bottom {
+        for x in [rect.x, right] {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_fg(color);
+            }
+        }
+    }
 }
 
 /// Draw one panel: its renderer when data is `Ready`, else a loading/error/empty
@@ -922,6 +975,25 @@ mod tests {
             dashboard_path: path,
             ..ObserveConfig::default()
         }
+    }
+
+    fn panel_focus_snapshot(tile: &ObserveTile, buf: &Buffer) -> String {
+        let rows = gtui_render::layout::grid_rows(&tile.app.dashboard.panels);
+        tile.app
+            .dashboard
+            .panels
+            .iter()
+            .map(|panel| {
+                let rect = gtui_render::layout::panel_rect(buf.area, &panel.grid_pos, rows);
+                let focused = rect.width >= 2
+                    && rect.height >= 2
+                    && buf
+                        .cell((rect.x, rect.y))
+                        .is_some_and(|cell| cell.fg == tile.theme.color(Tok::Focus));
+                format!("{}{}", panel.title, if focused { " [focused]" } else { "" })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn valid_toml(id: u32, datasource: &str) -> String {
@@ -1423,6 +1495,94 @@ mod tests {
                 )
                 .is_ok()
             );
+        });
+    }
+
+    #[test]
+    fn observe_keyboard_focus_snapshot_and_navigation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut tile = ObserveTile::new(
+                Arc::new(|| {}),
+                &ObserveConfig::default(),
+                tokio::runtime::Handle::current(),
+                Theme::prism(),
+                HostSourceInit::Fed(HostFeed::new()),
+            )
+            .unwrap();
+            assert!(
+                tile.status_line()
+                    .as_deref()
+                    .unwrap()
+                    .contains("panel CPU %")
+            );
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::Tab)),
+                InputResult::Consumed
+            );
+            assert!(
+                tile.status_line()
+                    .as_deref()
+                    .unwrap()
+                    .contains("panel CPU now")
+            );
+
+            let area = Rect::new(0, 0, 80, 12);
+            let mut buf = Buffer::empty(area);
+            tile.render(area, &mut buf);
+            assert_eq!(
+                panel_focus_snapshot(&tile, &buf),
+                "CPU %\nCPU now [focused]\nMem used (GiB)\nLoad (1m)"
+            );
+            let focused = gtui_render::layout::panel_rect(
+                area,
+                &tile.app.dashboard.panels[1].grid_pos,
+                gtui_render::layout::grid_rows(&tile.app.dashboard.panels),
+            );
+            assert_eq!(
+                buf.cell((focused.x, focused.y)).unwrap().fg,
+                tile.theme.color(Tok::Focus),
+                "selected panel border should use the focus color"
+            );
+
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::End)),
+                InputResult::Consumed
+            );
+            assert!(
+                tile.status_line()
+                    .as_deref()
+                    .unwrap()
+                    .contains("panel Load (1m)")
+            );
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::Char('l'))),
+                InputResult::Consumed
+            );
+            assert!(
+                tile.status_line()
+                    .as_deref()
+                    .unwrap()
+                    .contains("panel CPU %")
+            );
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::Home)),
+                InputResult::Consumed
+            );
+            assert_eq!(tile.app.selected_panel, 0);
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::BackTab)),
+                InputResult::Consumed
+            );
+            assert_eq!(tile.app.selected_panel, 3);
+            assert_eq!(
+                tile.handle_input(InputEvent::key(Key::Up)),
+                InputResult::Consumed
+            );
+            assert_eq!(tile.app.selected_panel, 2);
         });
     }
 
