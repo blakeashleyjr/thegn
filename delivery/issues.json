@@ -1029,6 +1029,13 @@
       "changes": [
         "bound-daemon-fallback-probes"
       ]
+    },
+    {
+      "issue": "THE-2789",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "stable-ssh-env-host-resolution"
+      ]
     }
   ]
 }
