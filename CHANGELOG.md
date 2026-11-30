@@ -17,15 +17,17 @@ All notable changes to **thegn** are documented here. The format follows
 ### Security
 
 - Plugins without `trusted_native = true` now run in a bwrap sandbox on Linux
-  or a generated `sandbox-exec` profile on macOS, and load without that flag:
-  Linux keeps the host read-only and hides your home, thegn's own directories
-  and runtime/control-socket directories. macOS denies file access by default,
-  allowing only the plugin directory, state directory, declared `fs:` paths
-  and startup system paths. Both deny network by default and keep child
-  processes inside; `network:any` enables networking. When the platform
-  sandbox is missing or a capability cannot be enforced, thegn refuses the
-  plugin and names the missing piece and the `trusted_native = true` escape
-  hatch.
+  or under a `sandbox-exec` profile generated per plugin on macOS, and load
+  without that flag. Your home directory, thegn's own directories and the
+  runtime and control-socket directories are hidden. A plugin sees its own
+  directory, its state directory, and only the paths its `fs:` capabilities
+  name; on Linux the rest of the host is read-only, on macOS only read-only
+  system paths (`/usr`, `/System/Library`, `/bin` and package-manager stores)
+  are visible. The network is off and child processes stay inside;
+  `network:any` turns the network on (IP only on macOS, never Unix sockets).
+  When the platform sandbox is missing or a capability cannot be enforced,
+  thegn refuses the plugin and names the missing piece and the
+  `trusted_native = true` escape hatch.
 
 ## [0.1.0-alpha.152] — 2026-11-30
 

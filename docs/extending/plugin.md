@@ -146,16 +146,21 @@ Plugin scopes and `control:<verb>` capabilities constrain calls made through
 the host. The process itself is contained by the plugin sandbox
 (`thegn_svc::plugin::sandbox`): on Linux every plugin without
 `trusted_native = true` is launched through bwrap using the Lead's mount plan
-(`thegn_core::lead_sandbox`); on macOS it runs under a generated
-`sandbox-exec` profile. The macOS profile denies file access by default, with
-the plugin's own directory and program readable and its state directory
-writable. On Linux the process also gets a private PID namespace and session;
-the host filesystem stays read-only. `fs:/abs/path` and `fs:rw:/abs/path`
-capabilities grant more paths, and `network:any` enables networking.
-Admission (`loader::native_trust_refusal`)
-and launch (`sandbox::resolve_launch`) both refuse, naming the missing piece
-and the `trusted_native = true` escape hatch, when the platform backend is
-unavailable, or for a
+(`thegn_core::lead_sandbox`); on macOS it runs under `sandbox-exec -p` with a
+Seatbelt profile generated per plugin (`sandbox::sandbox_exec_profile`) from
+the same mount plan. Both hide `$HOME`, thegn's own dirs, the harness homes and
+the runtime/control dirs; the plugin's own directory and program come back
+read-only and its state directory read-write. On Linux the rest of the host is
+read-only and the plugin gets a private network namespace, PID namespace and
+session. On macOS the profile denies by default and grants only those paths
+plus read-only system paths (`sandbox::SANDBOX_EXEC_SYSTEM_PATHS`), keeps
+signals inside the sandbox, and denies sockets. `fs:/abs/path` and
+`fs:rw:/abs/path` capabilities grant more paths, and `network:any` enables
+networking (IP only on macOS). Admission (`loader::native_trust_refusal`) and
+launch (`sandbox::resolve_launch`) both refuse, naming the missing piece and
+the `trusted_native = true` escape hatch, when the platform backend is
+unavailable (bwrap missing or without namespaces, or a platform other than
+Linux and macOS), or for a
 capability the sandbox cannot enforce (`network:<host>`, `process:*`, or any
 kind other than `surface`, `control`, `host`, `background`, `fs` and
 `network`). A launch never falls back to an unsandboxed process.

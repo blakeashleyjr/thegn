@@ -289,30 +289,36 @@ undelivered. Dispatcher pressure is warned once per plugin per drain.
 
 ## The plugin sandbox
 
-Every plugin without `trusted_native = true` runs under bubblewrap (`bwrap`)
-on Linux or a generated Seatbelt profile through `sandbox-exec` on macOS. The
-macOS profile denies file access by default and allows only the plugin paths,
-declared `fs:` paths and system startup paths:
+Every plugin without `trusted_native = true` runs sandboxed: under
+bubblewrap (`bwrap`), the same sandbox the Lead agent uses, on Linux, and
+under a Seatbelt profile thegn generates for that plugin and runs through
+`sandbox-exec` on macOS.
 
-- **Filesystem.** On Linux, the host is read-only. On macOS, the profile denies
-  file access by default. Your home directory, thegn's own
-  config, state, data and cache directories, the agent harness homes
-  (`~/.claude`, `~/.codex`, `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's
-  control-socket directory are hidden, and `/tmp` is private. The plugin sees
-  its own directory (or configured `cwd`) and its program read-only, and its
-  `THEGN_PLUGIN_STATE_DIR` read-write. Anything else needs an `fs` capability
-  naming an absolute path: `fs:/srv/notes` (read-only) or `fs:rw:/srv/out`
-  (read-write). A grant that is `/`, contains your home directory, or reaches
-  into or contains one of the hidden thegn, harness or control directories is
-  refused.
-- **Network.** Denied by default. Linux gives the plugin a private network
-  namespace with only its own loopback; macOS denies network access through
-  Seatbelt. Declare `network:any` to share the host network. The sandbox cannot
-  filter destinations, so a `network:<host>` capability is refused rather
-  than silently widened.
-- **Processes.** On Linux the plugin runs in its own PID namespace and session
-  and dies with its launcher. On macOS, process execution is limited to allowed
-  paths. Children stay inside the same sandbox; `process:` is refused.
+- **Filesystem.** Your home directory, thegn's own config, state, data and
+  cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
+  `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
+  hidden. The plugin sees its own directory (or configured `cwd`) and its
+  program read-only, and its `THEGN_PLUGIN_STATE_DIR` read-write. Anything
+  else needs an `fs` capability naming an absolute path: `fs:/srv/notes`
+  (read-only) or `fs:rw:/srv/out` (read-write). A grant that is `/`, contains
+  your home directory, or reaches into or contains one of the hidden thegn,
+  harness or control directories is refused. On Linux the rest of the host is
+  read-only and `/tmp` is private. On macOS every other path is denied except
+  the read-only system paths a process needs to start and run system tools:
+  `/bin`, `/sbin`, `/usr` (`bin`, `sbin`, `lib`, `libexec`, `share`,
+  `local`), `/opt/homebrew`, `/nix/store`, `/System/Library`, the system
+  cryptex and the dyld cache, plus `/dev/null`, `/dev/zero` and the random
+  devices.
+- **Network.** Denied by default: on Linux the plugin gets a private network
+  namespace with only its own loopback; on macOS the profile denies every
+  socket connection, loopback included. Declare `network:any` to share the
+  host network (on macOS: IP traffic and name resolution; Unix-domain sockets
+  stay denied). The sandbox cannot filter destinations, so a `network:<host>`
+  capability is refused rather than silently widened.
+- **Processes.** Children stay inside the same sandbox, and the plugin cannot
+  signal host processes or run a binary outside the paths above. On Linux it
+  also runs in its own PID namespace and session and dies with its launcher.
+  A `process:` capability is refused.
 - **Control.** Its `control:<verb>` capabilities and `scopes` still bound what
   it may ask the host for.
 

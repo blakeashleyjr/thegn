@@ -42,6 +42,8 @@ pub const PROTOCOL_CAPABILITIES: &[&str] = &["surface", "control", "host", "back
 
 /// The `containment` label of a sandboxed plugin.
 pub const CONTAINMENT_BWRAP: &str = "bwrap";
+/// The macOS Seatbelt launcher.
+pub const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 /// The `containment` label of a macOS sandboxed plugin.
 pub const CONTAINMENT_SANDBOX_EXEC: &str = "sandbox-exec";
 /// The `containment` label of an unsandboxed (trusted-native or refused)
@@ -94,9 +96,13 @@ pub fn detect_backend() -> Backend {
         );
     }
     if cfg!(target_os = "macos") {
-        return match thegn_core::util::which_path("sandbox-exec") {
-            Some(path) => Backend::SandboxExec(PathBuf::from(path)),
-            None => Backend::Missing("sandbox-exec is not installed or is not on PATH".to_string()),
+        // The SIP-protected system binary, never a `PATH` lookup: a
+        // look-alike earlier on `PATH` would run every plugin unconfined.
+        let path = Path::new(SANDBOX_EXEC_PATH);
+        return if path.is_file() {
+            Backend::SandboxExec(path.to_path_buf())
+        } else {
+            Backend::Missing(format!("{SANDBOX_EXEC_PATH} is not present"))
         };
     }
     Backend::Missing("this platform has no plugin sandbox backend".to_string())
@@ -449,7 +455,7 @@ fn sbpl_quote(path: &Path) -> Result<String, String> {
     Ok(quoted)
 }
 
-fn sbpl_paths(operation: &str, paths: &[PathBuf]) -> Result<String, String> {
+fn sbpl_paths(operations: &str, paths: &[PathBuf]) -> Result<String, String> {
     let entries = paths
         .iter()
         .map(|path| Ok(format!("    (subpath {})", sbpl_quote(path)?)))
@@ -457,62 +463,133 @@ fn sbpl_paths(operation: &str, paths: &[PathBuf]) -> Result<String, String> {
     if entries.is_empty() {
         Ok(String::new())
     } else {
-        Ok(format!("(allow {operation}\n{}\n)", entries.join("\n")))
+        Ok(format!("(allow {operations}\n{}\n)\n", entries.join("\n")))
     }
 }
 
-/// Generate a Seatbelt profile from already-validated plugin paths.
+/// Read-only, executable system paths of a macOS plugin sandbox: what a
+/// process needs to start (libraries, the dyld cache, cryptexes) and the
+/// SIP-protected system and package-manager binaries a script plugin runs.
+/// The Linux sandbox shows the whole host read-only; macOS shows only these,
+/// none of which holds user data. `/System/Volumes` as a whole is never
+/// listed: the writable Data volume, user homes included, lives under it.
+pub const SANDBOX_EXEC_SYSTEM_PATHS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/local",
+    "/opt/homebrew",
+    "/nix/store",
+    "/System/Library",
+    "/System/Cryptexes/OS",
+    "/System/Volumes/Preboot/Cryptexes/OS",
+    "/private/var/db/dyld",
+];
+
+/// The fixed part of every macOS plugin profile: deny by default, keep
+/// signals and process inspection inside the sandbox, and allow the device
+/// nodes and the `/bin/sh` selector a process needs.
+const SANDBOX_EXEC_BASE: &str = r#"(version 1)
+(deny default)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow file-read* file-write-data
+    (literal "/dev/null")
+    (literal "/dev/zero")
+)
+(allow file-read*
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/private/var/select/sh")
+)
+"#;
+
+/// The network part of a `network:any` profile: IP traffic and name
+/// resolution only. Unix-domain sockets stay denied, so the daemon control
+/// socket is unreachable even with network access.
+const SANDBOX_EXEC_NETWORK: &str = r#"(allow network-outbound (remote ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+(allow network-bind (local ip "*:*"))
+(allow system-socket)
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup (global-name "com.apple.dnssd.service"))
+"#;
+
+/// Generate the Seatbelt (`sandbox-exec`) profile of one plugin from its
+/// already-validated mount plan paths: `readable` (its own paths and `fs:`
+/// grants) may be read and executed, `writable` (its state directory and
+/// `fs:rw:` grants) also written; everything else outside
+/// [`SANDBOX_EXEC_SYSTEM_PATHS`] is denied, and so is the network unless
+/// `network`.
 ///
-/// This is pure so profile policy can be tested on every build platform.
+/// Pure, so the profile policy is tested on every build platform.
 pub fn sandbox_exec_profile(
     readable: &[PathBuf],
     writable: &[PathBuf],
     network: bool,
 ) -> Result<String, String> {
-    let mut exec_paths = readable.to_vec();
-    exec_paths.extend(writable.iter().cloned());
-    exec_paths.sort();
-    exec_paths.dedup();
-    let mut read_paths = exec_paths.clone();
-    read_paths.extend(writable.iter().cloned());
-    read_paths.extend(
-        [
-            "/usr/lib",
-            "/System/Library",
-            "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
-            "/private/var/db/dyld",
-            "/dev/null",
-            "/dev/urandom",
-        ]
-        .into_iter()
-        .map(PathBuf::from),
-    );
-    read_paths.sort();
-    read_paths.dedup();
-
-    let mut profile = String::from("(version 1)\n(deny default)\n(allow process-fork)\n");
-    profile.push_str(&sbpl_paths("file-read*", &read_paths)?);
-    profile.push('\n');
+    let mut granted: Vec<PathBuf> = SANDBOX_EXEC_SYSTEM_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .chain(readable.iter().cloned())
+        .chain(writable.iter().cloned())
+        .collect();
+    granted.sort();
+    granted.dedup();
+    let mut profile = String::from(SANDBOX_EXEC_BASE);
+    profile.push_str(&sbpl_paths(
+        "file-read* file-map-executable process-exec",
+        &granted,
+    )?);
     profile.push_str(&sbpl_paths("file-write*", writable)?);
-    profile.push('\n');
-    profile.push_str(&sbpl_paths("file-map-executable", &read_paths)?);
-    profile.push('\n');
-    profile.push_str(&sbpl_paths("process-exec", &exec_paths)?);
-    profile.push_str("\n(allow sysctl-read)\n");
     if network {
-        profile.push_str("(allow network-outbound)\n(allow network-inbound)\n");
+        profile.push_str(SANDBOX_EXEC_NETWORK);
     }
     Ok(profile)
 }
 
-fn sandbox_exec_argv(executable: &Path, profile: &str, inner: &[String]) -> Vec<String> {
+/// The `sandbox-exec` argv: the profile inline and the plugin program by
+/// absolute path (`program`, when it resolved), so the launcher never has to
+/// search `PATH` from inside the sandbox.
+fn sandbox_exec_argv(
+    executable: &Path,
+    profile: &str,
+    program: Option<&Path>,
+    inner: &[String],
+) -> Vec<String> {
     let mut argv = vec![
         executable.display().to_string(),
         "-p".to_string(),
         profile.to_string(),
     ];
-    argv.extend(inner.iter().cloned());
+    let mut inner = inner.iter().cloned();
+    if let Some(given) = inner.next() {
+        argv.push(program.map_or(given, |path| path.display().to_string()));
+    }
+    argv.extend(inner);
     argv
+}
+
+/// The plugin program as an absolute path: as given when it contains a `/`
+/// (relative to the effective cwd), otherwise resolved on `PATH`.
+fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf> {
+    let program = plugin.spec.command.first()?;
+    let candidate = PathBuf::from(program);
+    if program.contains('/') {
+        if candidate.is_absolute() {
+            Some(candidate)
+        } else {
+            cwd.map(|cwd| cwd.join(candidate))
+        }
+    } else {
+        thegn_core::util::which_path(program).map(PathBuf::from)
+    }
 }
 
 /// The plugin's own paths: its directory or effective cwd, and its program
@@ -528,20 +605,8 @@ fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
     {
         own.push(cwd.clone());
     }
-    if let Some(program) = plugin.spec.command.first() {
-        let candidate = PathBuf::from(program);
-        let resolved = if program.contains('/') {
-            if candidate.is_absolute() {
-                Some(candidate)
-            } else {
-                cwd.as_ref().map(|cwd| cwd.join(candidate))
-            }
-        } else {
-            thegn_core::util::which_path(program).map(PathBuf::from)
-        };
-        if let Some(path) = resolved {
-            own.push(path);
-        }
+    if let Some(path) = resolve_program(plugin, cwd.as_deref()) {
+        own.push(path);
     }
     own
 }
@@ -612,6 +677,7 @@ pub fn resolve_launch_in(
                 launcher,
                 &sandbox_exec_profile(&plan.readable, &plan.writable, needs.network)
                     .map_err(refuse)?,
+                resolve_program(plugin, cwd.as_deref()).as_deref(),
                 &plugin.spec.command,
             ),
             CONTAINMENT_SANDBOX_EXEC,

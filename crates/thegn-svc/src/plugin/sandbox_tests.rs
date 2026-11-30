@@ -69,8 +69,8 @@ fn fixture() -> Fixture {
     }
 }
 
-/// The live bwrap backend, or `None` (the live tests then return early:
-/// macOS and hosts without user namespaces have no plugin sandbox).
+/// The live backend (bwrap, or sandbox-exec on macOS), or `None` (the live
+/// tests then return early on Linux hosts without user namespaces).
 fn live_backend() -> Option<Backend> {
     let backend = detect_backend();
     backend.is_available().then_some(backend)
@@ -102,6 +102,16 @@ fn run(fx: &Fixture, backend: &Backend, plugin: &LoadedPlugin) -> (bool, String,
     )
 }
 
+/// The `(allow <operations> ...)` block of `profile` that starts with
+/// `operations`, or "" when it has none.
+fn profile_block<'a>(profile: &'a str, operations: &str) -> &'a str {
+    let head = format!("(allow {operations}\n");
+    profile.find(&head).map_or("", |start| {
+        let rest = &profile[start..];
+        &rest[..rest.find("\n)\n").map_or(rest.len(), |end| end + 3)]
+    })
+}
+
 #[test]
 fn sandbox_exec_profile_limits_paths_exec_and_network() {
     let profile = sandbox_exec_profile(
@@ -113,37 +123,111 @@ fn sandbox_exec_profile_limits_paths_exec_and_network() {
         false,
     )
     .unwrap();
-    assert!(profile.contains("(deny default)"));
-    assert!(profile.contains("(subpath \"/opt/plugin\")"));
-    assert!(profile.contains("(subpath \"/srv/read\")"));
-    assert!(profile.contains("(subpath \"/var/state/plugin\")"));
-    assert!(profile.contains("(subpath \"/usr/lib\")"));
-    assert!(profile.contains("(subpath \"/System/Library\")"));
-    assert!(profile.contains("(subpath \"/private/var/db/dyld\")"));
-    assert!(!profile.contains("(subpath \"/System\")"));
-    assert!(profile.contains("(allow process-exec"));
-    assert!(profile.contains("(allow file-map-executable"));
-    assert!(!profile.contains("(allow network-outbound)"));
     assert!(
-        !profile
-            .lines()
-            .any(|line| line.trim() == "(allow file-write*)")
+        profile.starts_with("(version 1)\n(deny default)\n"),
+        "{profile}"
     );
+    let granted = profile_block(&profile, "file-read* file-map-executable process-exec");
+    for path in [
+        "/opt/plugin",
+        "/srv/read",
+        "/var/state/plugin",
+        "/srv/write",
+    ]
+    .into_iter()
+    .chain(SANDBOX_EXEC_SYSTEM_PATHS.iter().copied())
+    {
+        assert!(
+            granted.contains(&format!("(subpath \"{path}\")")),
+            "{path}: {profile}"
+        );
+    }
+    // The Data volume (user homes) under /System/Volumes is never granted.
+    assert!(!granted.contains("(subpath \"/System\")"), "{profile}");
+    assert!(
+        !granted.contains("(subpath \"/System/Volumes\")"),
+        "{profile}"
+    );
+    assert!(!granted.contains("/Users"), "{profile}");
+    let writes = profile_block(&profile, "file-write*");
+    assert!(
+        writes.contains("(subpath \"/var/state/plugin\")"),
+        "{profile}"
+    );
+    assert!(writes.contains("(subpath \"/srv/write\")"), "{profile}");
+    assert!(
+        !writes.contains("/srv/read") && !writes.contains("/opt/plugin"),
+        "{profile}"
+    );
+    assert!(!profile.contains("network-outbound"), "{profile}");
+    assert!(!profile.contains("network-inbound"), "{profile}");
+    // Signals never reach a host process.
+    assert!(
+        profile.contains("(allow signal (target same-sandbox))"),
+        "{profile}"
+    );
+    assert!(!profile.contains("(allow signal)"), "{profile}");
 
     let network = sandbox_exec_profile(&[], &[], true).unwrap();
-    assert!(network.contains("(allow network-outbound)"));
-    assert!(network.contains("(allow network-inbound)"));
-    assert!(!network.contains("(allow file-write*"));
-    assert!(!network.contains("(allow process-exec"));
+    assert!(
+        network.contains("(allow network-outbound (remote ip \"*:*\"))"),
+        "{network}"
+    );
+    assert!(
+        network.contains("(allow network-inbound (local ip \"*:*\"))"),
+        "{network}"
+    );
+    // network:any is IP only: no blanket grant that would reach the daemon's
+    // unix control socket.
+    assert!(!network.contains("(allow network-outbound)"), "{network}");
+    assert!(!network.contains("(allow network*)"), "{network}");
+    assert_eq!(profile_block(&network, "file-write*"), "", "{network}");
 }
 
 #[test]
 fn sandbox_exec_profile_escapes_profile_string_literals() {
-    let profile = sandbox_exec_profile(&[PathBuf::from("/tmp/a\"b\\c")], &[], false);
-    let profile = profile.unwrap();
-    assert!(profile.contains("(subpath \"/tmp/a\\\"b\\\\c\")"));
-    assert!(!profile.contains("(allow file-write*"));
-    assert!(sandbox_exec_profile(&[PathBuf::from("/tmp/bad\npath")], &[], false).is_err());
+    let profile = sandbox_exec_profile(&[PathBuf::from("/tmp/a\"b\\c")], &[], false).unwrap();
+    assert!(
+        profile.contains("(subpath \"/tmp/a\\\"b\\\\c\")"),
+        "{profile}"
+    );
+    assert_eq!(profile_block(&profile, "file-write*"), "", "{profile}");
+    let bad = sandbox_exec_profile(&[PathBuf::from("/tmp/bad\npath")], &[], false).unwrap_err();
+    assert!(bad.contains("control character"), "{bad}");
+}
+
+#[test]
+fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
+    let fx = fixture();
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let plugin = loaded(spec("p", &["/bin/sh", "-c", "true"], &[]));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    assert_eq!(launch.containment, CONTAINMENT_SANDBOX_EXEC);
+    assert_eq!(launch.argv[0], "/usr/bin/sandbox-exec");
+    assert_eq!(launch.argv[1], "-p");
+    assert!(
+        launch.argv[2].contains("(deny default)"),
+        "{}",
+        launch.argv[2]
+    );
+    assert_eq!(&launch.argv[3..], ["/bin/sh", "-c", "true"]);
+    // The plugin starts in its state directory, which the profile grants.
+    let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
+    assert!(cwd.ends_with("plugins/p"), "{}", cwd.display());
+    let canonical = std::fs::canonicalize(&cwd).unwrap();
+    assert!(
+        launch.argv[2].contains(&format!("(subpath \"{}\")", canonical.display())),
+        "{}",
+        launch.argv[2]
+    );
+    // An unenforceable grant is refused with the escape hatch, as on Linux.
+    let refused = loaded(spec("q", &["/bin/sh"], &["network:api.example.com"]));
+    let why = resolve_launch_in(&refused, &fx.state, &backend, &fx.host).unwrap_err();
+    assert!(
+        why.problem.contains("trusted_native = true"),
+        "{}",
+        why.problem
+    );
 }
 
 #[test]
@@ -435,44 +519,14 @@ fn sandboxed_plugin_writes_only_its_state_dir() {
     );
 }
 
+/// macOS always has `sandbox-exec`, so the shared live tests above run there
+/// instead of returning early.
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_sandbox_exec_plugin_cannot_read_home_secret() {
-    let backend = live_backend().expect("macOS sandbox-exec backend");
-    assert!(matches!(backend, Backend::SandboxExec(_)));
-    let fx = fixture();
-    let secret = fx.home.join("secret.txt");
-    std::fs::write(&secret, "MACOS-PLUGIN-SECRET").unwrap();
-    let secret_arg = secret.display().to_string();
-    let argv = [
-        "/bin/sh",
-        "-c",
-        "if IFS= read -r value < \"$1\"; then echo \"$value\"; else echo DENIED; fi",
-        "plugin",
-        secret_arg.as_str(),
-    ];
-    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
-    assert!(out.contains("DENIED"), "stdout={out} stderr={err}");
-    assert!(!out.contains("MACOS-PLUGIN-SECRET"), "{out}");
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_sandbox_exec_plugin_cannot_connect_to_local_listener() {
-    let backend = live_backend().expect("macOS sandbox-exec backend");
-    assert!(matches!(backend, Backend::SandboxExec(_)));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let script = format!(
-        "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo CONNECTED; else echo DENIED; fi"
-    );
-    let argv = ["/bin/bash", "-c", script.as_str()];
-    let fx = fixture();
-    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
-    assert!(out.contains("DENIED"), "stdout={out} stderr={err}");
+fn macos_plugin_sandbox_backend_is_sandbox_exec() {
     assert!(
-        listener.accept().is_err(),
-        "nothing reached the host listener"
+        matches!(detect_backend(), Backend::SandboxExec(_)),
+        "{:?}",
+        detect_backend()
     );
 }

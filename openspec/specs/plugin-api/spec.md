@@ -162,12 +162,14 @@ MUST NOT receive a success-shaped `null` for a value the host never provides.
 
 An enabled plugin whose user-owned `[[plugins]]` configuration does not set
 `trusted_native = true` SHALL launch only inside the plugin sandbox: on Linux,
-bwrap; on macOS, a generated `sandbox-exec` profile. On macOS the profile
-denies file reads and writes outside the plugin directory, its state directory,
-declared `fs:` paths and required system startup paths, and denies process
-execution outside allowed paths. Both platforms deny network unless
-`network:any`. On Linux bwrap presents the host read-only; `$HOME`, thegn's own
-config, state, data and
+bwrap; on macOS, `sandbox-exec` with a Seatbelt profile generated for that
+plugin. The macOS profile SHALL deny by default: file reads, mapping and
+process execution only under the plugin's own paths, its state directory,
+declared `fs:` paths and read-only system paths that hold no user data; file
+writes only under its state directory and `fs:rw:` paths; signals only within
+the sandbox; and no sockets unless `network:any`, which grants IP traffic and
+name resolution but never Unix-domain sockets. On Linux bwrap presents the
+host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
 control-socket dirs hidden; only the plugin's own directory and program
 (read-only), its private state directory (read-write) and the paths named by
