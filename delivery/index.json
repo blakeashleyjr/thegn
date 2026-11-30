@@ -1858,6 +1858,18 @@
       "summary": "Prove local bwrap user namespace support with a bounded probe, classify failures, and explain Ubuntu AppArmor remediation."
     },
     {
+      "change": "provider-exec-owner-disambiguation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2788",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "vercel-exec picks the Vercel env that owns the worktree's sandbox instead of refusing when several Vercel envs exist."
+    },
+    {
       "change": "provider-native-pane-admission",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1928,6 +1940,31 @@
       ],
       "summary": "Existing parked process sampler, relevant monitor invalidation cache, stable Processes columns and render allocation repair; current-source native/UI and measured-cost evidence recorded with explicit tail and inherited-warning qualifications; native queue receipt supplies final gate/landing status.",
       "archive_path": "openspec/changes/archive/2026-09-30-reduce-process-monitor-idle-work/"
+    },
+    {
+      "change": "refuse-logged-out-headless-agent",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2790",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Headless remote agent runs refuse to start logged out and say how to provide model credentials.",
+      "delivered_at": "2026-11-30"
+    },
+    {
+      "change": "reject-control-config-inputs",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2798",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Config validation rejects control characters in paths and SSH destinations, and SSH usernames starting with '-'."
     },
     {
       "change": "remote-daily-loop",
@@ -2419,6 +2456,67 @@
         }
       ],
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
+    },
+    {
+      "change": "the-250c-compose-runtime-attestation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-250",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
+    },
+    {
+      "change": "the-2612-docs-help-audit",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2612",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Help pages audited against the current CLI, keys and config keys for launch."
+    },
+    {
+      "change": "the-2797-sprites-cost-fleet-list",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2797",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Sprites cost keeps the listed price when usage is unavailable; fleet list hides never-provisioned rows."
+    },
+    {
+      "change": "the-2800-provider-provision-failure",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2800",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Failed provider env up destroys the sandbox it created and explains blocked Nix egress.",
+      "delivered_at": "2026-11-30"
+    },
+    {
+      "change": "the-305b-bind-mount-inode",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-305",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Sandbox mount policy is bound to the inode the backend mounts."
     },
     {
       "change": "theme-identity-collision-safety",
