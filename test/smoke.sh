@@ -1290,7 +1290,10 @@ echo hi >"$GP/smoke-gate.txt"
 git -C "$GP" add -A && git -C "$GP" commit -q -m "smoke gate change"
 "$SZ" merge add "$GP" >/dev/null 2>&1
 AGENT_MARK="$XDG_STATE_HOME/agent-fired"
+# gate_sandbox=off: this checks the host gate's spawn error; the sealed default
+# would hold the row when no container runtime is present.
 GATE_DRAIN_OUTPUT="$("$SZ" --set merge_queue.gate_on=true \
+  --set merge_queue.gate_sandbox=off \
   --set merge_queue.gate_command=definitely-not-a-real-binary \
   --set merge_queue.conflict_handoff=agent \
   --set "merge_queue.agent_command=touch $AGENT_MARK" \
