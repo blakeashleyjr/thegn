@@ -3613,9 +3613,10 @@ pub struct DiskConfig {
     /// `SCCACHE_DIR` for the shared cache. Empty = sccache's own default.
     /// `~` expands to home; a relative path resolves against the repo root.
     pub sccache_dir: String,
-    /// Share one `CARGO_TARGET_DIR` across all worktrees of a repo (injected
-    /// into interactive panes). Biggest disk win, but cargo's per-target build
-    /// lock serializes concurrent builds across worktrees — opt-in. Empty = off.
+    /// Shared target root for interactive panes. Each worktree receives a
+    /// stable private subdirectory so Cargo cannot reuse local crates compiled
+    /// from another checkout; sccache can share compatible compiler results.
+    /// Empty = off.
     /// `~` expands to home; a relative path resolves against the repo root.
     pub shared_target_dir: String,
 }

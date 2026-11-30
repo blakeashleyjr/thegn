@@ -1625,6 +1625,10 @@ cargo-provenance *args:
 test-cargo-provenance:
     python3 -B test/cargo_provenance_test.py
 
+# Real Cargo A→B→A worktree provenance probe. Run through the Mac build bridge.
+cargo-worktree-provenance:
+    python3 -B test/cargo_worktree_provenance.py
+
 # --- release artifacts -------------------------------------------------------
 
 # Render every currently active package-manager input from synthetic, local
