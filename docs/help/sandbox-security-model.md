@@ -116,9 +116,10 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
   registry and git caches) may contain artifacts your host later executes.
 - ⚠ A shared `.git` that stays writable in some launches (see Git and landing).
 - ⚠ Local bind admission is not bound to the inode consumed by the backend.
-  bwrap and systemd resolve source pathnames during launch. Podman and Docker
-  compare host identities before and after creation, but a same-UID process can
-  swap a path while the engine resolves it and restore it before that check.
+  bwrap and systemd resolve source pathnames during launch. OCI runtimes
+  refuse writable sources whose final component is a symlink and compare host
+  identities before and after creation, but a same-UID process can still swap a
+  non-symlink path while the engine resolves it and restore it before that check.
   A writable mount containing another mount's source increases exposure; the
   default plan has no such overlap. Do not treat these binds as race-safe.
 
@@ -131,9 +132,10 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
 - ⚠ In linked mode a sandbox can rewrite the shared object store.
 - ⚠ There is no private copy of the workspace yet.
 - ⚠ Local bind admission is not bound to the inode consumed by the backend.
-  bwrap and systemd resolve source pathnames during launch. Podman and Docker
-  compare host identities before and after creation, but a same-UID process can
-  swap a path while the engine resolves it and restore it before that check.
+  bwrap and systemd resolve source pathnames during launch. OCI runtimes
+  refuse writable sources whose final component is a symlink and compare host
+  identities before and after creation, but a same-UID process can still swap a
+  non-symlink path while the engine resolves it and restore it before that check.
   A writable mount containing another mount's source increases exposure; the
   default plan has no such overlap. Do not treat these binds as race-safe.
 

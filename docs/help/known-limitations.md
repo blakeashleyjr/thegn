@@ -97,7 +97,8 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **Native plugins run unsandboxed as your user.** Enable only plugins you
   trust; see [[plugins]].
 - **Local bind sources are not bound to the inode the backend consumes.**
-  bwrap and systemd resolve source pathnames during launch. Docker and Podman
+  bwrap and systemd resolve source pathnames during launch. OCI runtimes
+  refuse local writable sources whose final component is a symlink, then
   compare host-side identities before and after creation and remove a
   container if the pathname still differs, but that check cannot detect a
   source swapped while the engine resolves it and restored before re-attestation.

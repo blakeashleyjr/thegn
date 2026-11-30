@@ -25,6 +25,29 @@ fn local_mount_attestation_fails_closed_when_identity_unavailable() {
 
 #[cfg(unix)]
 #[test]
+fn local_writable_symlink_mount_is_refused_before_backend_creation() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().expect("create fixture directory");
+    let target = root.path().join("target");
+    let source = root.path().join("source");
+    std::fs::create_dir(&target).expect("create target directory");
+    symlink(&target, &source).expect("create source symlink");
+
+    let source_text = source.to_string_lossy().into_owned();
+    let mut s = spec(Backend::Docker);
+    s.mounts = vec![Mount {
+        host: source_text.clone(),
+        dest: "/mnt/source".into(),
+        ro: false,
+        cache: false,
+    }];
+
+    assert_eq!(admitted_identities(&s), Err(source_text));
+}
+
+#[cfg(unix)]
+#[test]
 fn post_create_mount_attestation_detects_source_swap_after_admission() {
     use std::os::unix::fs::symlink;
 
