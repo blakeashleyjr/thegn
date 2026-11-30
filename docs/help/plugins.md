@@ -255,7 +255,7 @@ fields. A listing over 1000 rows is reported as partial, and a reply naming
 one issue id twice is refused.
 
 The standalone `thegn doctor` does not start resident plugins, but it lists
-the native-trust state of each enabled plugin. Use `thegn plugin list` and
+the trust and containment state of each enabled plugin. Use `thegn plugin list` and
 `thegn plugin check` to inspect and validate plugin declarations.
 
 Plugin issue providers are served only by the running UI; the standalone
@@ -267,8 +267,8 @@ the issue because no tracker is configured or the fetch fails.
 ## Capabilities and host calls
 
 The manifest's capabilities and the plugin's `scopes` gate what the host does for
-it over the protocol; they do not contain the plugin process, which runs
-unsandboxed as your user. Surfaces require their capability (e.g. `surface:statusbar`),
+it over the protocol; the plugin sandbox (below) is what contains the process.
+Surfaces require their capability (e.g. `surface:statusbar`),
 and `host.call` requests (invoking a host capability like `worktrees.list` by
 catalog id) are checked against the plugin's `scopes` — the same `read`/`write`/`git`/
 `merge_add`/`exec`/`admin` lattice as control-API tokens. `merge_add` is the
@@ -287,19 +287,50 @@ the plugin exits before its reply can be delivered, the reply is dropped and
 counted as abandoned. Full or oversized reply frames are counted as
 undelivered. Dispatcher pressure is warned once per plugin per drain.
 
-The host does not yet isolate plugin subprocesses from filesystem, network, or
-process access. An enabled plugin is refused unless its user's `[[plugins]]`
-entry sets `trusted_native = true`, including plugins that declare only a
-surface capability. That setting explicitly opts into full user authority. A
-directory plugin cannot trust itself: a
-`trusted_native` value in its `plugin.toml` is ignored and reported as
-`trusted_native in plugin.toml ignored`.
-`thegn plugin list` shows `refused-untrusted` until the user's config explicitly
-opts into native execution; `thegn plugin check` prints the isolation refusal.
-The
-`Plugins (native code; capabilities are not a sandbox)` section in
-`thegn doctor` lists each enabled plugin's id, source, trust state, and
-`gated_by` capabilities; its JSON report includes the same rows.
+## The plugin sandbox
+
+On Linux, every plugin without `trusted_native = true` runs under bubblewrap
+(`bwrap`), the same sandbox the Lead agent uses:
+
+- **Filesystem.** The host is read-only. Your home directory, thegn's own
+  config, state, data and cache directories, the agent harness homes
+  (`~/.claude`, `~/.codex`, `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's
+  control-socket directory are hidden, and `/tmp` is private. The plugin sees
+  its own directory (or configured `cwd`) and its program read-only, and its
+  `THEGN_PLUGIN_STATE_DIR` read-write. Anything else needs an `fs` capability
+  naming an absolute path: `fs:/srv/notes` (read-only) or `fs:rw:/srv/out`
+  (read-write). A grant that is `/`, contains your home directory, or reaches
+  into or contains one of the hidden thegn, harness or control directories is
+  refused.
+- **Network.** Denied: the plugin gets a private network namespace with only
+  its own loopback. Declare `network:any` to share the host network. The
+  sandbox cannot filter destinations, so a `network:<host>` capability is
+  refused rather than silently widened.
+- **Processes.** The plugin runs in its own PID namespace and session and dies
+  with its launcher. Its children stay inside the same sandbox; it cannot see
+  or signal host processes or run a host binary the sandbox hides. A
+  `process:` capability is refused.
+- **Control.** Its `control:<verb>` capabilities and `scopes` still bound what
+  it may ask the host for.
+
+A plugin loads sandboxed without `trusted_native` only when every capability
+it declares can be enforced: `surface:`, `control:`, `host:` and
+`background:` (protocol permissions), `fs:` and `network:any`. thegn refuses
+the plugin with a message naming the missing piece when bwrap is missing or
+cannot create namespaces, when a capability cannot be enforced, and on macOS
+and other platforms, which have no plugin sandbox backend yet (no
+`sandbox-exec` profile exists in this build). The message also names the escape hatch:
+`trusted_native = true` in the user's `[[plugins]]` entry runs the plugin
+unsandboxed with your full user authority, as before. A directory plugin
+cannot trust itself: a `trusted_native` value in its `plugin.toml` is ignored
+and reported as `trusted_native in plugin.toml ignored`.
+
+`thegn plugin list` shows `sandboxed`, `trusted-native` or `refused-untrusted`
+for each enabled plugin, with `containment` `bwrap` or `none`;
+`thegn plugin check` prints the refusal. The `Plugins` section in
+`thegn doctor` lists each enabled plugin's id, source, trust state,
+containment, admission status and `gated_by` capabilities; its JSON report
+includes the same rows.
 
 Crashed resident plugins restart with backoff (three attempts, then disabled
 until a config reload that changes `[[plugins]]` or a read-on-use key). A pending restart is cancelled when the plugin is
@@ -326,14 +357,11 @@ and excess lines are suppressed. thegn keeps the last 8 KiB and line counts
 internally; no command shows them yet. On Linux, stopping or timing out a
 resident plugin also kills descendant processes it started in a new session,
 such as with `setsid`, while they remain its descendants.
-Plugin processes are _not sandboxed_ yet: Linux bwrap and macOS
-`sandbox-exec` plugin launch integration is not wired. Treat a plugin like any
-program you choose to run. Every enabled plugin is refused unless its
-`[[plugins]]` entry sets `trusted_native = true`; the refusal names the missing
-platform backend. For a non-empty list, `thegn plugin list` ends with a note
-that capabilities are not containment (its `--json` rows carry
-`"containment": "none"`), and `thegn plugin check` prints `containment: none`
-for every plugin.
+A `trusted_native` plugin is _not sandboxed_: treat it like any program you
+choose to run. For a non-empty list, `thegn plugin list` ends with a note that
+capabilities are not containment; its `--json` rows carry `"containment"`
+(`bwrap` or `none`), and `thegn plugin check` prints a `containment:` line for
+every plugin.
 
 ## Writing one
 

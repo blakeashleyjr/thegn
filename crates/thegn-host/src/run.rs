@@ -14953,6 +14953,7 @@ async fn event_loop<T: Terminal>(
                         let host = crate::plugins::spawn_plugins_host(
                             resident_supervisor.clone(),
                             current_config.plugins.clone(),
+                            current_config.daemon.clone(),
                             plugin_config_dir,
                             plugin_tx.clone(),
                             waker.clone(),
@@ -17964,6 +17965,7 @@ async fn event_loop<T: Terminal>(
                     let host = crate::plugins::spawn_plugins_host(
                         resident_supervisor.clone(),
                         current_config.plugins.clone(),
+                        current_config.daemon.clone(),
                         config_dir,
                         plugin_tx.clone(),
                         waker.clone(),

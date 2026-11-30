@@ -4,10 +4,13 @@
 
 This walkthrough creates a one-shot plugin that puts “hello from a plugin” in
 the status bar. Optionally, you can also preview a resident app-tab plugin
-without opening the full UI. Plugin processes are native and **unsandboxed**:
-they run as you, with normal OS access, so install only plugins you would run
-in a terminal. `thegn plugin check` validates a manifest; it does not contain
-the process.
+without opening the full UI. On Linux a plugin without `trusted_native = true`
+runs in the plugin sandbox (bwrap): it sees its own directory and its state
+directory, and no network, unless its `fs:` and `network:any` capabilities say
+otherwise. A `trusted_native` plugin, and any plugin on macOS (which has no
+plugin sandbox yet and refuses plugins without the flag), runs as you with
+normal OS access, so install only plugins you would run in a terminal. See
+[Plugins](../help/plugins.md).
 
 ## Step 1: create the directory
 

@@ -1,0 +1,380 @@
+use std::net::TcpListener;
+use std::process::Command;
+use std::time::Duration;
+
+use thegn_core::plugin_api::{Capability, PluginSpec};
+
+use super::*;
+use crate::plugin::loader::{PluginDecision, admit_with_backend, native_trust_refusal_with};
+
+fn spec(id: &str, command: &[&str], capabilities: &[&str]) -> PluginSpec {
+    let mut spec: PluginSpec = toml::from_str(&format!(
+        "id = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\napi = \"0.6.0\"\ncommand = [\"true\"]\nmode = \"one_shot\""
+    ))
+    .unwrap();
+    spec.command = command.iter().map(ToString::to_string).collect();
+    spec.manifest.capabilities = capabilities
+        .iter()
+        .map(|cap| Capability::parse(cap).unwrap())
+        .collect();
+    spec
+}
+
+fn loaded(spec: PluginSpec) -> LoadedPlugin {
+    LoadedPlugin {
+        spec,
+        dir: None,
+        trusted_native_ignored: false,
+    }
+}
+
+fn missing() -> Backend {
+    Backend::Missing("bwrap (bubblewrap) is not installed".to_string())
+}
+
+/// A scratch root outside `/tmp`: the sandbox always gives a private `/tmp`,
+/// so a fixture there would be hidden whatever the plan says.
+fn scratch() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(".plugin-sandbox-test")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    host: SandboxHost,
+}
+
+fn fixture() -> Fixture {
+    let root = scratch();
+    let home = root.path().join("home");
+    let private = home.join(".local/state/thegn");
+    std::fs::create_dir_all(&private).unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let host = SandboxHost {
+        home: home.clone(),
+        control: Vec::new(),
+        private: vec![private],
+        masked_files: Vec::new(),
+    };
+    Fixture {
+        _root: root,
+        home,
+        state,
+        host,
+    }
+}
+
+/// The live bwrap backend, or `None` (the live tests then return early:
+/// macOS and hosts without user namespaces have no plugin sandbox).
+fn live_backend() -> Option<Backend> {
+    let backend = detect_backend();
+    backend.is_available().then_some(backend)
+}
+
+/// Launch `plugin` through the real sandbox and return (success, stdout,
+/// stderr).
+fn run(fx: &Fixture, backend: &Backend, plugin: &LoadedPlugin) -> (bool, String, String) {
+    let launch = resolve_launch_in(plugin, &fx.state, backend, &fx.host).unwrap();
+    assert_eq!(launch.containment, CONTAINMENT_BWRAP);
+    let (program, args) = launch.argv.split_first().unwrap();
+    let out = Command::new(program)
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(&launch.env)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn fs_targets_parse_read_only_and_rw_absolute_paths() {
+    assert_eq!(
+        parse_fs_target("/srv/notes").unwrap(),
+        FsGrant {
+            path: PathBuf::from("/srv/notes"),
+            writable: false
+        }
+    );
+    assert_eq!(
+        parse_fs_target("rw:/srv/out").unwrap(),
+        FsGrant {
+            path: PathBuf::from("/srv/out"),
+            writable: true
+        }
+    );
+    for bad in ["/", "rw:/", "notes", "rw:notes", "/srv/../etc", "./srv"] {
+        assert!(parse_fs_target(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn needs_map_fs_and_network_any_and_refuse_what_the_sandbox_cannot_enforce() {
+    let needs = sandbox_needs(&loaded(spec(
+        "p",
+        &["true"],
+        &[
+            "surface:statusbar",
+            "fs:/srv/a",
+            "fs:rw:/srv/b",
+            "network:any",
+        ],
+    )))
+    .unwrap();
+    assert!(needs.network);
+    assert_eq!(needs.fs.len(), 2);
+    assert!(
+        !sandbox_needs(&loaded(spec("p", &["true"], &["surface:statusbar"])))
+            .unwrap()
+            .network
+    );
+    for (cap, says) in [
+        ("network:api.example.com", "network:any"),
+        ("process:spawn", "keeps every child process inside it"),
+        ("run:git", "does not know how to enforce capability run:git"),
+        ("fs:relative", "absolute path"),
+    ] {
+        let why = sandbox_needs(&loaded(spec("p", &["true"], &[cap]))).unwrap_err();
+        assert!(why.contains(says), "{cap}: {why}");
+    }
+}
+
+#[test]
+fn missing_backend_refuses_admission_and_launch_naming_bwrap_and_the_escape_hatch() {
+    let plugin = loaded(spec("p", &["true"], &["surface:statusbar"]));
+    let problem = native_trust_refusal_with(&plugin, &missing()).expect("refused");
+    assert!(problem.problem.contains("plugin sandbox is unavailable"));
+    assert!(
+        problem
+            .problem
+            .contains("bwrap (bubblewrap) is not installed")
+    );
+    assert!(problem.problem.contains("trusted_native = true"));
+
+    let fx = fixture();
+    let refused = resolve_launch_in(&plugin, &fx.state, &missing(), &fx.host).unwrap_err();
+    assert!(refused.problem.contains("bwrap (bubblewrap)"), "{refused}");
+    assert!(
+        refused.problem.contains("trusted_native = true"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn sandboxed_plugin_is_admitted_without_trusted_native() {
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let plugin = loaded(spec("p", &["true"], &["surface:statusbar", "network:any"]));
+    assert!(native_trust_refusal_with(&plugin, &backend).is_none());
+
+    let cfg = thegn_core::config::Config {
+        plugins: vec![plugin.spec.clone()],
+        ..Default::default()
+    };
+    let root = scratch();
+    let admitted = admit_with_backend(&cfg, root.path(), &backend);
+    assert!(
+        matches!(admitted.plugins[0].decision, PluginDecision::Admitted(_)),
+        "{:?}",
+        admitted.plugins[0].decision
+    );
+    assert_eq!(
+        crate::plugin::loader::containment(&admitted.plugins[0]),
+        CONTAINMENT_BWRAP
+    );
+    // An unenforceable grant is still refused with the escape hatch.
+    let refused = loaded(spec("q", &["true"], &["network:api.example.com"]));
+    let problem = native_trust_refusal_with(&refused, &backend).expect("refused");
+    assert!(problem.problem.contains("trusted_native = true"));
+}
+
+#[test]
+fn trusted_native_keeps_the_unsandboxed_launch() {
+    let fx = fixture();
+    let mut plugin = loaded(spec("p", &["true", "x"], &["run:git"]));
+    plugin.spec.trusted_native = true;
+    let launch = resolve_launch_in(&plugin, &fx.state, &missing(), &fx.host).unwrap();
+    assert_eq!(launch.argv, ["true", "x"]);
+    assert_eq!(launch.containment, CONTAINMENT_NONE);
+}
+
+#[test]
+fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
+    let fx = fixture();
+    let own = fx.home.join("plugin");
+    std::fs::create_dir_all(&own).unwrap();
+    let plan = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&own),
+        &fx.state,
+        &own,
+    )
+    .unwrap();
+    let home = std::fs::canonicalize(&fx.home).unwrap();
+    assert!(plan.state_masked.contains(&home));
+    assert!(
+        plan.readable
+            .contains(&std::fs::canonicalize(&own).unwrap())
+    );
+    assert!(
+        plan.writable
+            .contains(&std::fs::canonicalize(&fx.state).unwrap())
+    );
+    assert!(plan.isolate_net && plan.new_session && plan.die_with_parent);
+    let argv = wrap_argv(Path::new("/opt/bwrap"), &plan, &["true".to_string()]);
+    assert_eq!(argv[0], "/opt/bwrap");
+    assert!(!argv.iter().any(|a| a == "--share-net"));
+    assert!(argv.iter().any(|a| a == "--new-session"));
+}
+
+#[test]
+fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
+    let fx = fixture();
+    let private = fx.home.join(".local/state/thegn");
+    for path in [private.clone(), private.join("x"), fx.home.clone()] {
+        std::fs::create_dir_all(&path).unwrap();
+        let needs = SandboxNeeds {
+            fs: vec![FsGrant {
+                path: path.clone(),
+                writable: false,
+            }],
+            network: false,
+        };
+        let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+        assert!(why.contains("always hides"), "{}: {why}", path.display());
+    }
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&fx.home),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
+fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
+    let Some(backend) = live_backend() else {
+        return;
+    };
+    let fx = fixture();
+    let data = fx.home.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let secret = data.join("secret.txt");
+    std::fs::write(&secret, "TOP-SECRET").unwrap();
+    let script = r#"if cat "$1"; then echo READ; else echo DENIED; fi"#;
+    let secret_arg = secret.display().to_string();
+    let argv = ["sh", "-c", script, "plugin", secret_arg.as_str()];
+
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("DENIED"), "stdout={out} stderr={err}");
+    assert!(!out.contains("TOP-SECRET"), "{out}");
+
+    // Positive control: an fs grant re-exposes that path inside the still
+    // hidden home.
+    let grant = format!("fs:{}", data.display());
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[grant.as_str()])));
+    assert!(
+        out.contains("TOP-SECRET") && out.contains("READ"),
+        "stdout={out} stderr={err}"
+    );
+}
+
+#[test]
+fn sandboxed_plugin_without_network_cannot_connect_to_a_local_listener() {
+    let Some(backend) = live_backend() else {
+        return;
+    };
+    if thegn_core::util::which_path("bash").is_none() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo CONNECTED; else echo REFUSED; fi"
+    );
+    let argv = ["bash", "-c", script.as_str()];
+    let fx = fixture();
+
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("REFUSED"), "stdout={out} stderr={err}");
+    assert!(
+        listener.accept().is_err(),
+        "nothing reached the host listener"
+    );
+
+    // Positive control: network:any shares the host network.
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &["network:any"])));
+    assert!(out.contains("CONNECTED"), "stdout={out} stderr={err}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while listener.accept().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "listener never saw it"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn sandboxed_plugin_cannot_exec_a_host_binary_outside_its_sandbox() {
+    let Some(backend) = live_backend() else {
+        return;
+    };
+    let fx = fixture();
+    let bin = fx.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("host-tool");
+    std::fs::write(&tool, "#!/bin/sh\necho HOST-EXEC\n").unwrap();
+    crate::plugin::platform::set_mode_for_test(&tool, 0o755).unwrap();
+    let tool_arg = tool.display().to_string();
+    let host_pid = std::process::id().to_string();
+    // The host binary is not visible, and no host process (this test) is
+    // reachable from the plugin's PID namespace.
+    let script =
+        r#""$1" || echo NO-EXEC; kill -0 "$2" 2>/dev/null && echo SAW-HOST || echo NO-HOST"#;
+    let argv = [
+        "sh",
+        "-c",
+        script,
+        "plugin",
+        tool_arg.as_str(),
+        host_pid.as_str(),
+    ];
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("NO-EXEC"), "stdout={out} stderr={err}");
+    assert!(!out.contains("HOST-EXEC"), "{out}");
+    assert!(out.contains("NO-HOST"), "stdout={out} stderr={err}");
+}
+
+#[test]
+fn sandboxed_plugin_writes_only_its_state_dir() {
+    let Some(backend) = live_backend() else {
+        return;
+    };
+    let fx = fixture();
+    let script = r#"echo kept > "$THEGN_PLUGIN_STATE_DIR/out" && echo STATE-OK; (echo x > "$1") 2>/dev/null && echo WROTE-ELSEWHERE"#;
+    let elsewhere = fx.state.parent().unwrap().join("outside");
+    let elsewhere_arg = elsewhere.display().to_string();
+    let argv = ["sh", "-c", script, "plugin", elsewhere_arg.as_str()];
+    let (_, out, err) = run(&fx, &backend, &loaded(spec("p", &argv, &[])));
+    assert!(out.contains("STATE-OK"), "stdout={out} stderr={err}");
+    assert!(!out.contains("WROTE-ELSEWHERE"), "{out}");
+    assert!(!elsewhere.exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.state.join("plugins/p/out")).unwrap(),
+        "kept\n"
+    );
+}

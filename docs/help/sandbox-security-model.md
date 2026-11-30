@@ -222,7 +222,7 @@ flips the defaults. Until then each class below runs as the W1 column says.
 | `HeadlessTool` (headless configured tools)            | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
 | `Lsp` (language servers)                              | ⚠ Runs on the host under a CPU and memory slice only.                        | Sealed, private copy, private home, `offline`.      |
 | `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                           | Sealed, private copy, private home, `offline`.      |
-| `Plugin` (untrusted plugins)                          | ⚠ Native, unsandboxed process.                                               | Sealed, private copy, private home, `offline`.      |
+| `Plugin` (untrusted plugins)                          | Linux: bwrap plugin sandbox. Elsewhere refused unless `trusted_native`.      | Sealed, private copy, private home, `offline`.      |
 
 These host-trust exceptions run on the host as explicit user-owned trust, by
 design:

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use thegn_core::config::Config;
 use thegn_core::config_lead::LeadNetwork;
-use thegn_core::lead_sandbox::{self, LeadMountPlan};
+use thegn_core::lead_sandbox::{self, HOST_SOCKETS, LeadMountPlan};
 
 /// The refusal when bwrap is missing. Fixed text: the docs and tests cite it.
 const NO_BWRAP: &str = "the Lead needs bwrap (Linux); not available here";
@@ -41,20 +41,6 @@ const HOST_NETWORK_REFUSED: &str = concat!(
 /// `$XDG_STATE_HOME`.
 const NET_DIR_REL: &str = "thegn/lead-net";
 const RESOLV_CONF_FILE: &str = "resolv.conf";
-
-/// Host sockets outside `$XDG_RUNTIME_DIR` that grant host command authority
-/// (a rootful docker/podman socket is root on the host for a member of its
-/// group). Masked with `/dev/null` when present.
-const HOST_SOCKETS: &[&str] = &[
-    "/run/docker.sock",
-    "/var/run/docker.sock",
-    "/run/podman/podman.sock",
-    // The system bus: a unix path socket is not scoped to a network
-    // namespace, and polkit `allow_active` actions (udisks mount, logind
-    // power, NetworkManager) are reachable through it.
-    "/run/dbus/system_bus_socket",
-    "/var/run/dbus/system_bus_socket",
-];
 
 /// The impure inputs of a Lead launch, injected so tests stay hermetic and can
 /// force the fail-closed branches.
@@ -428,6 +414,8 @@ fn launch_spec_with(
             LeadNetwork::Host => None,
         },
         unset_env,
+        isolate_net: false,
+        new_session: false,
     };
     lead_sandbox::validate(&plan, &guarded)
         .map_err(|why| anyhow::anyhow!("the Lead sandbox was refused: {why}"))?;
@@ -986,7 +974,7 @@ pub(crate) fn mcp_dir_env(dir: &Path) -> Vec<(String, String)> {
 /// Every control-socket location: the daemon socket dir, the state run dir,
 /// the parent of every control-socket candidate, and `$XDG_RUNTIME_DIR` as a
 /// whole (it also holds the user bus and the podman/systemd sockets).
-fn control_dirs(cfg: &Config) -> Vec<PathBuf> {
+pub(crate) fn control_dirs(cfg: &Config) -> Vec<PathBuf> {
     let state_dir = thegn_core::util::xdg_state_home().join("thegn");
     let mut dirs = Vec::new();
     if let Some(dir) =

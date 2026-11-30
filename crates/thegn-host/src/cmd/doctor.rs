@@ -2592,16 +2592,50 @@ fn harness_report(cfg: &Config) {
 }
 
 fn plugin_trust_rows(cfg: &Config, config_path: &std::path::Path) -> Vec<serde_json::Value> {
+    plugin_trust_rows_with(
+        cfg,
+        config_path,
+        &thegn_svc::plugin::sandbox::detect_backend(),
+    )
+}
+
+/// One row per enabled plugin from the admission decision (THE-536C): a
+/// plugin admitted without `trusted_native` is `sandboxed` (containment
+/// `bwrap`); one the host cannot sandbox is `refused-untrusted` and its
+/// `status` carries the refusal.
+fn plugin_trust_rows_with(
+    cfg: &Config,
+    config_path: &std::path::Path,
+    backend: &thegn_svc::plugin::sandbox::Backend,
+) -> Vec<serde_json::Value> {
+    use thegn_svc::plugin::loader::PluginDecision;
     let config_dir = config_path
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
-    let (plugins, _) = thegn_svc::plugin::discover(cfg, &config_dir);
-    plugins
-        .into_iter()
-        .filter(|plugin| plugin.spec.enabled)
-        .map(|plugin| {
-            let trust = plugin.spec.native_trust().status_token();
+    let admitted = thegn_svc::plugin::loader::admit_with_backend(cfg, &config_dir, backend);
+    admitted
+        .plugins
+        .iter()
+        .filter(|entry| entry.plugin.spec.enabled)
+        .map(|entry| {
+            let plugin = &entry.plugin;
+            let status = match &entry.decision {
+                PluginDecision::Admitted(_) => "ok".to_string(),
+                PluginDecision::RefusedUntrusted(problem) => problem.problem.clone(),
+                PluginDecision::Invalid(problems) => problems.first().map_or_else(
+                    || "refused: invalid plugin specification".to_string(),
+                    |problem| format!("refused: {}", problem.problem),
+                ),
+                PluginDecision::Disabled => "disabled".to_string(),
+            };
+            let trust = if plugin.spec.trusted_native {
+                "trusted-native"
+            } else if matches!(entry.decision, PluginDecision::Admitted(_)) {
+                "sandboxed"
+            } else {
+                "refused-untrusted"
+            };
             let source = if let Some(dir) = &plugin.dir {
                 let mut source = dir.display().to_string();
                 if plugin.trusted_native_ignored {
@@ -2615,6 +2649,8 @@ fn plugin_trust_rows(cfg: &Config, config_path: &std::path::Path) -> Vec<serde_j
                 "id": plugin.spec.manifest.id.as_str(),
                 "source": source,
                 "trust": trust,
+                "containment": thegn_svc::plugin::loader::containment(entry),
+                "status": status,
                 "gated_by": plugin.spec.gated_by(),
             })
         })
@@ -2626,7 +2662,7 @@ fn plugins_trust_json(cfg: &Config, config_path: &std::path::Path) -> serde_json
 }
 
 fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
-    outln!("Plugins (native code; capabilities are not a sandbox)");
+    outln!("Plugins (capabilities are not a sandbox; containment bwrap is)");
     let rows = plugin_trust_rows(cfg, config_path);
     if rows.is_empty() {
         let config_dir = config_path
@@ -2651,7 +2687,7 @@ fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
             None => String::new(),
         };
         let trust = if row["trust"] == "refused-untrusted" {
-            "refused-untrusted (needs trusted_native = true)"
+            "refused-untrusted (cannot be sandboxed here; see `thegn plugin check`)"
         } else {
             row["trust"].as_str().unwrap_or("")
         };
@@ -2683,8 +2719,14 @@ fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
         ..Default::default()
     };
     let tmp = tempfile::tempdir().unwrap();
-    let rows = plugins_trust_json(&cfg, &tmp.path().join("config.toml"));
+    let missing = thegn_svc::plugin::sandbox::Backend::Missing("test: no backend".into());
+    let rows = serde_json::Value::Array(plugin_trust_rows_with(
+        &cfg,
+        &tmp.path().join("config.toml"),
+        &missing,
+    ));
     assert_eq!(rows[0]["trust"], "trusted-native");
+    assert_eq!(rows[0]["containment"], "none");
     assert_eq!(rows[1]["trust"], "refused-untrusted");
     assert_eq!(rows[2]["trust"], "refused-untrusted");
     assert!(
@@ -2697,6 +2739,15 @@ fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
         rows[1]["gated_by"],
         serde_json::json!(["network:example.com"])
     );
+
+    // With a sandbox backend the surface-only plugin loads sandboxed, while
+    // a per-destination network grant stays refused.
+    let bwrap = thegn_svc::plugin::sandbox::Backend::Bwrap("/usr/bin/bwrap".into());
+    let rows = plugin_trust_rows_with(&cfg, &tmp.path().join("config.toml"), &bwrap);
+    assert_eq!(rows[1]["trust"], "refused-untrusted");
+    assert!(rows[1]["status"].as_str().unwrap().contains("network:any"));
+    assert_eq!(rows[2]["trust"], "sandboxed");
+    assert_eq!(rows[2]["containment"], "bwrap");
 }
 
 /// The effective launch view of every `[[agents]]` entry (harness, model, env
