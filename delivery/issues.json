@@ -1102,6 +1102,13 @@
       ]
     },
     {
+      "issue": "THE-2810",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "defer-usage-token-rollup"
+      ]
+    },
+    {
       "issue": "THE-2811",
       "project": "Distribution & Release Readiness",
       "changes": [

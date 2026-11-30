@@ -16,11 +16,11 @@ The usage feature's defaults are unchanged.
 
 ## Remaining work
 
-The rollup still rescans transcript files when it runs. A persistent incremental
-cache is deferred because totals deduplicate response identifiers across files;
-an additive per-file cache would double-count resumed sessions. The cache should
-store enough per-response identity to preserve that behavior, and skip unchanged
-files using path, mtime, and size metadata.
+The rollup still rescans transcript files when it runs and does not yield between
+files. A persistent incremental cache is deferred because totals deduplicate
+response identifiers across files; an additive per-file cache would double-count
+resumed sessions. The cache should store enough per-response identity to preserve
+that behavior, and skip unchanged files using path, mtime, and size metadata.
 
 ## Verification
 
@@ -28,10 +28,11 @@ files using path, mtime, and size metadata.
 - `bash -n test/perf/lib/env.sh test/perf/lib/test_env.sh`: passed.
 - `shellcheck test/perf/lib/env.sh test/perf/lib/test_env.sh`: passed.
 - `git diff --check`: passed.
-- Mac bridge attempts for the perf environment test, targeted usage rollup
-  tests, and `thegn-host` clippy all failed before shipping changes. `macrun.sh`
-  reported `Bad owner or permissions on /home/blake/.ssh/config` and could not
-  read the remote repository. No local cargo command was run.
+- The Mac bridge could not ship this worktree: OpenSSH rejected the permissive
+  `/home/blake/.ssh/config`; a private temporary config retry then failed to
+  connect to the Mac host because the sandbox could not resolve its hostname.
+  Targeted Rust tests and `thegn-host` clippy therefore remain unverified. No
+  local cargo command was run.
 
 AgentMemory and the Linear issue handoff tools are not available in this
 session. This file records the implementation decision, verification limits,
