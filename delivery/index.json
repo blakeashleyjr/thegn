@@ -131,6 +131,18 @@
       "summary": "Redacted CI-log caching, failure windows, guarded autofix, PR-queue log excerpts, retention docs and cache-first CLI smoke are delivered; archived in batch 72 with the pre-PR gate superseded."
     },
     {
+      "change": "add-command-authority",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2336",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Pure shared command admission and receipt identity are specified; MCP/native wiring, durable receipts, cost accounting and service leasing remain open."
+    },
+    {
       "change": "add-crash-reporting-and-traceability",
       "lifecycle": "active",
       "disposition": "residual-split",
