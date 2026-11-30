@@ -11,10 +11,9 @@
 //! own PID namespace and session and dies with its launcher, so every child it
 //! starts stays inside the sandbox and no host process is reachable.
 //!
-//! No other platform has a plugin sandbox backend yet (macOS has no
-//! `sandbox-exec` profile in this build), so there a plugin still needs
-//! `trusted_native = true`. A trusted-native plugin keeps today's unsandboxed
-//! launch.
+//! macOS uses a generated Seatbelt (`sandbox-exec`) profile with the same
+//! declared-path and network contract. A trusted-native plugin keeps today's
+//! unsandboxed launch.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -43,6 +42,10 @@ pub const PROTOCOL_CAPABILITIES: &[&str] = &["surface", "control", "host", "back
 
 /// The `containment` label of a sandboxed plugin.
 pub const CONTAINMENT_BWRAP: &str = "bwrap";
+/// The macOS Seatbelt launcher.
+pub const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+/// The `containment` label of a macOS sandboxed plugin.
+pub const CONTAINMENT_SANDBOX_EXEC: &str = "sandbox-exec";
 /// The `containment` label of an unsandboxed (trusted-native or refused)
 /// plugin.
 pub const CONTAINMENT_NONE: &str = "none";
@@ -66,18 +69,20 @@ pub struct SandboxNeeds {
 pub enum Backend {
     /// bwrap is installed and can create namespaces; the absolute binary.
     Bwrap(PathBuf),
+    /// macOS Seatbelt launcher; the profile is generated for each plugin.
+    SandboxExec(PathBuf),
     /// No usable backend; names the missing piece.
     Missing(String),
 }
 
 impl Backend {
     pub fn is_available(&self) -> bool {
-        matches!(self, Self::Bwrap(_))
+        matches!(self, Self::Bwrap(_) | Self::SandboxExec(_))
     }
 }
 
 /// Probe the plugin sandbox backend: bwrap on Linux (the same memoized probe
-/// the worktree and Lead sandboxes use), nothing elsewhere.
+/// the worktree and Lead sandboxes use) or sandbox-exec on macOS.
 pub fn detect_backend() -> Backend {
     if cfg!(target_os = "linux") {
         if lead_sandbox::bwrap_available()
@@ -91,9 +96,14 @@ pub fn detect_backend() -> Backend {
         );
     }
     if cfg!(target_os = "macos") {
-        return Backend::Missing(
-            "the macOS sandbox-exec plugin profile is not implemented in this build".to_string(),
-        );
+        // The SIP-protected system binary, never a `PATH` lookup: a
+        // look-alike earlier on `PATH` would run every plugin unconfined.
+        let path = Path::new(SANDBOX_EXEC_PATH);
+        return if path.is_file() {
+            Backend::SandboxExec(path.to_path_buf())
+        } else {
+            Backend::Missing(format!("{SANDBOX_EXEC_PATH} is not present"))
+        };
     }
     Backend::Missing("this platform has no plugin sandbox backend".to_string())
 }
@@ -247,7 +257,7 @@ pub struct PluginLaunch {
     /// The resolved environment; values may be resolved secrets.
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
-    /// [`CONTAINMENT_BWRAP`] or [`CONTAINMENT_NONE`].
+    /// [`CONTAINMENT_BWRAP`], [`CONTAINMENT_SANDBOX_EXEC`] or [`CONTAINMENT_NONE`].
     pub containment: &'static str,
 }
 
@@ -420,6 +430,168 @@ pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<St
     argv
 }
 
+fn sbpl_quote(path: &Path) -> Result<String, String> {
+    let Some(path_str) = path.to_str() else {
+        return Err(format!(
+            "plugin sandbox path is not valid UTF-8: {}",
+            path.display()
+        ));
+    };
+    let mut quoted = String::from("\"");
+    for ch in path_str.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            c if c.is_control() => {
+                return Err(format!(
+                    "plugin sandbox path contains a control character: {}",
+                    path.display()
+                ));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+fn sbpl_paths(operations: &str, paths: &[PathBuf]) -> Result<String, String> {
+    let entries = paths
+        .iter()
+        .map(|path| Ok(format!("    (subpath {})", sbpl_quote(path)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    if entries.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("(allow {operations}\n{}\n)\n", entries.join("\n")))
+    }
+}
+
+/// Read-only, executable system paths of a macOS plugin sandbox: what a
+/// process needs to start (libraries, the dyld cache, cryptexes) and the
+/// SIP-protected system and package-manager binaries a script plugin runs.
+/// The Linux sandbox shows the whole host read-only; macOS shows only these,
+/// none of which holds user data. `/System/Volumes` as a whole is never
+/// listed: the writable Data volume, user homes included, lives under it.
+pub const SANDBOX_EXEC_SYSTEM_PATHS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/local",
+    "/opt/homebrew",
+    "/nix/store",
+    "/System/Library",
+    "/System/Cryptexes/OS",
+    "/System/Volumes/Preboot/Cryptexes/OS",
+    "/private/var/db/dyld",
+];
+
+/// The fixed part of every macOS plugin profile: deny by default, keep
+/// signals and process inspection inside the sandbox, and allow the device
+/// nodes and the `/bin/sh` selector a process needs.
+const SANDBOX_EXEC_BASE: &str = r#"(version 1)
+(deny default)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow file-read* file-write-data
+    (literal "/dev/null")
+    (literal "/dev/zero")
+)
+(allow file-read*
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/private/var/select/sh")
+)
+"#;
+
+/// The network part of a `network:any` profile: IP traffic and name
+/// resolution only. Unix-domain sockets stay denied, so the daemon control
+/// socket is unreachable even with network access.
+const SANDBOX_EXEC_NETWORK: &str = r#"(allow network-outbound (remote ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+(allow network-bind (local ip "*:*"))
+(allow system-socket)
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup (global-name "com.apple.dnssd.service"))
+"#;
+
+/// Generate the Seatbelt (`sandbox-exec`) profile of one plugin from its
+/// already-validated mount plan paths: `readable` (its own paths and `fs:`
+/// grants) may be read and executed, `writable` (its state directory and
+/// `fs:rw:` grants) also written; everything else outside
+/// [`SANDBOX_EXEC_SYSTEM_PATHS`] is denied, and so is the network unless
+/// `network`.
+///
+/// Pure, so the profile policy is tested on every build platform.
+pub fn sandbox_exec_profile(
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+    network: bool,
+) -> Result<String, String> {
+    let mut granted: Vec<PathBuf> = SANDBOX_EXEC_SYSTEM_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .chain(readable.iter().cloned())
+        .chain(writable.iter().cloned())
+        .collect();
+    granted.sort();
+    granted.dedup();
+    let mut profile = String::from(SANDBOX_EXEC_BASE);
+    profile.push_str(&sbpl_paths(
+        "file-read* file-map-executable process-exec",
+        &granted,
+    )?);
+    profile.push_str(&sbpl_paths("file-write*", writable)?);
+    if network {
+        profile.push_str(SANDBOX_EXEC_NETWORK);
+    }
+    Ok(profile)
+}
+
+/// The `sandbox-exec` argv: the profile inline and the plugin program by
+/// absolute path (`program`, when it resolved), so the launcher never has to
+/// search `PATH` from inside the sandbox.
+fn sandbox_exec_argv(
+    executable: &Path,
+    profile: &str,
+    program: Option<&Path>,
+    inner: &[String],
+) -> Vec<String> {
+    let mut argv = vec![
+        executable.display().to_string(),
+        "-p".to_string(),
+        profile.to_string(),
+    ];
+    let mut inner = inner.iter().cloned();
+    if let Some(given) = inner.next() {
+        argv.push(program.map_or(given, |path| path.display().to_string()));
+    }
+    argv.extend(inner);
+    argv
+}
+
+/// The plugin program as an absolute path: as given when it contains a `/`
+/// (relative to the effective cwd), otherwise resolved on `PATH`.
+fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf> {
+    let program = plugin.spec.command.first()?;
+    let candidate = PathBuf::from(program);
+    if program.contains('/') {
+        if candidate.is_absolute() {
+            Some(candidate)
+        } else {
+            cwd.map(|cwd| cwd.join(candidate))
+        }
+    } else {
+        thegn_core::util::which_path(program).map(PathBuf::from)
+    }
+}
+
 /// The plugin's own paths: its directory or effective cwd, and its program
 /// when that is a path or resolves on `PATH`.
 fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
@@ -433,20 +605,8 @@ fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
     {
         own.push(cwd.clone());
     }
-    if let Some(program) = plugin.spec.command.first() {
-        let candidate = PathBuf::from(program);
-        let resolved = if program.contains('/') {
-            if candidate.is_absolute() {
-                Some(candidate)
-            } else {
-                cwd.as_ref().map(|cwd| cwd.join(candidate))
-            }
-        } else {
-            thegn_core::util::which_path(program).map(PathBuf::from)
-        };
-        if let Some(path) = resolved {
-            own.push(path);
-        }
+    if let Some(path) = resolve_program(plugin, cwd.as_deref()) {
+        own.push(path);
     }
     own
 }
@@ -491,8 +651,8 @@ pub fn resolve_launch_in(
              entry to run it unsandboxed with your full user authority)"
         ),
     };
-    let bwrap = match backend {
-        Backend::Bwrap(path) => path,
+    let launcher = match backend {
+        Backend::Bwrap(path) | Backend::SandboxExec(path) => path,
         Backend::Missing(why) => {
             return Err(refuse(format!("the plugin sandbox is unavailable: {why}")));
         }
@@ -507,11 +667,33 @@ pub fn resolve_launch_in(
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
     let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let (argv, containment) = match backend {
+        Backend::Bwrap(_) => (
+            wrap_argv(launcher, &plan, &plugin.spec.command),
+            CONTAINMENT_BWRAP,
+        ),
+        Backend::SandboxExec(_) => (
+            sandbox_exec_argv(
+                launcher,
+                &sandbox_exec_profile(&plan.readable, &plan.writable, needs.network)
+                    .map_err(refuse)?,
+                resolve_program(plugin, cwd.as_deref()).as_deref(),
+                &plugin.spec.command,
+            ),
+            CONTAINMENT_SANDBOX_EXEC,
+        ),
+        Backend::Missing(_) => unreachable!("missing backend returned above"),
+    };
+    let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
+        Some(chdir)
+    } else {
+        cwd
+    };
     Ok(PluginLaunch {
-        argv: wrap_argv(bwrap, &plan, &plugin.spec.command),
+        argv,
         env,
-        cwd,
-        containment: CONTAINMENT_BWRAP,
+        cwd: launch_cwd,
+        containment,
     })
 }
 

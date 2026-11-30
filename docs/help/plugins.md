@@ -289,44 +289,52 @@ undelivered. Dispatcher pressure is warned once per plugin per drain.
 
 ## The plugin sandbox
 
-On Linux, every plugin without `trusted_native = true` runs under bubblewrap
-(`bwrap`), the same sandbox the Lead agent uses:
+Every plugin without `trusted_native = true` runs sandboxed: under
+bubblewrap (`bwrap`), the same sandbox the Lead agent uses, on Linux, and
+under a Seatbelt profile thegn generates for that plugin and runs through
+`sandbox-exec` on macOS.
 
-- **Filesystem.** The host is read-only. Your home directory, thegn's own
-  config, state, data and cache directories, the agent harness homes
-  (`~/.claude`, `~/.codex`, `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's
-  control-socket directory are hidden, and `/tmp` is private. The plugin sees
-  its own directory (or configured `cwd`) and its program read-only, and its
-  `THEGN_PLUGIN_STATE_DIR` read-write. Anything else needs an `fs` capability
-  naming an absolute path: `fs:/srv/notes` (read-only) or `fs:rw:/srv/out`
-  (read-write). A grant that is `/`, contains your home directory, or reaches
-  into or contains one of the hidden thegn, harness or control directories is
-  refused.
-- **Network.** Denied: the plugin gets a private network namespace with only
-  its own loopback. Declare `network:any` to share the host network. The
-  sandbox cannot filter destinations, so a `network:<host>` capability is
-  refused rather than silently widened.
-- **Processes.** The plugin runs in its own PID namespace and session and dies
-  with its launcher. Its children stay inside the same sandbox; it cannot see
-  or signal host processes or run a host binary the sandbox hides. A
-  `process:` capability is refused.
+- **Filesystem.** Your home directory, thegn's own config, state, data and
+  cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
+  `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
+  hidden. The plugin sees its own directory (or configured `cwd`) and its
+  program read-only, and its `THEGN_PLUGIN_STATE_DIR` read-write. Anything
+  else needs an `fs` capability naming an absolute path: `fs:/srv/notes`
+  (read-only) or `fs:rw:/srv/out` (read-write). A grant that is `/`, contains
+  your home directory, or reaches into or contains one of the hidden thegn,
+  harness or control directories is refused. On Linux the rest of the host is
+  read-only and `/tmp` is private. On macOS every other path is denied except
+  the read-only system paths a process needs to start and run system tools:
+  `/bin`, `/sbin`, `/usr` (`bin`, `sbin`, `lib`, `libexec`, `share`,
+  `local`), `/opt/homebrew`, `/nix/store`, `/System/Library`, the system
+  cryptex and the dyld cache, plus `/dev/null`, `/dev/zero` and the random
+  devices.
+- **Network.** Denied by default: on Linux the plugin gets a private network
+  namespace with only its own loopback; on macOS the profile denies every
+  socket connection, loopback included. Declare `network:any` to share the
+  host network (on macOS: IP traffic and name resolution; Unix-domain sockets
+  stay denied). The sandbox cannot filter destinations, so a `network:<host>`
+  capability is refused rather than silently widened.
+- **Processes.** Children stay inside the same sandbox, and the plugin cannot
+  signal host processes or run a binary outside the paths above. On Linux it
+  also runs in its own PID namespace and session and dies with its launcher.
+  A `process:` capability is refused.
 - **Control.** Its `control:<verb>` capabilities and `scopes` still bound what
   it may ask the host for.
 
 A plugin loads sandboxed without `trusted_native` only when every capability
 it declares can be enforced: `surface:`, `control:`, `host:` and
 `background:` (protocol permissions), `fs:` and `network:any`. thegn refuses
-the plugin with a message naming the missing piece when bwrap is missing or
-cannot create namespaces, when a capability cannot be enforced, and on macOS
-and other platforms, which have no plugin sandbox backend yet (no
-`sandbox-exec` profile exists in this build). The message also names the escape hatch:
+the plugin with a message naming the missing piece when the platform sandbox
+is missing or cannot start, or when a capability cannot be enforced. The
+message also names the escape hatch:
 `trusted_native = true` in the user's `[[plugins]]` entry runs the plugin
 unsandboxed with your full user authority, as before. A directory plugin
 cannot trust itself: a `trusted_native` value in its `plugin.toml` is ignored
 and reported as `trusted_native in plugin.toml ignored`.
 
 `thegn plugin list` shows `sandboxed`, `trusted-native` or `refused-untrusted`
-for each enabled plugin, with `containment` `bwrap` or `none`;
+for each enabled plugin, with `containment` `bwrap`, `sandbox-exec` or `none`;
 `thegn plugin check` prints the refusal. The `Plugins` section in
 `thegn doctor` lists each enabled plugin's id, source, trust state,
 containment, admission status and `gated_by` capabilities; its JSON report

@@ -811,16 +811,19 @@ pub fn native_trust_refusal_with(
     })
 }
 
-/// The `containment` label for one admitted plugin: `bwrap` when it is
-/// enabled, admitted and not trusted-native (so it launches sandboxed),
-/// `none` otherwise.
+/// The `containment` label for one admitted plugin: the platform sandbox when
+/// it is enabled, admitted and not trusted-native, `none` otherwise.
 pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
     let plugin = &admitted.plugin;
     if plugin.spec.enabled
         && !plugin.spec.trusted_native
         && matches!(admitted.decision, PluginDecision::Admitted(_))
     {
-        super::sandbox::CONTAINMENT_BWRAP
+        if cfg!(target_os = "macos") {
+            super::sandbox::CONTAINMENT_SANDBOX_EXEC
+        } else {
+            super::sandbox::CONTAINMENT_BWRAP
+        }
     } else {
         super::sandbox::CONTAINMENT_NONE
     }
