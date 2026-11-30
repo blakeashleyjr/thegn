@@ -270,6 +270,7 @@ mod refresh_schedule;
 mod remote_enqueue_auth;
 mod remote_health_sampler;
 mod remote_poll;
+mod remote_session_reaper;
 mod remote_sync;
 mod remote_term;
 mod render_plan;

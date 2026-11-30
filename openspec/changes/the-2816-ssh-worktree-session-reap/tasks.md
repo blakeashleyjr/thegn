@@ -1,0 +1,4 @@
+- [x] Add bounded best-effort remote dtach/mosh cleanup to SSH worktree teardown.
+- [x] Add unit coverage for the per-worktree reap command and fake-SSH invocation.
+- [ ] Run scoped Mac check, clippy, and targeted tests; record results in handoff.
+- [ ] Update the issue handoff with decisions, evidence, and remaining questions.
