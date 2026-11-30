@@ -1211,9 +1211,7 @@ fn runtime_inspect_covers_ids(ids: &[String], inspect: &str) -> bool {
         let candidates = inspected_ids
             .iter()
             .enumerate()
-            .filter(|(_, inspected)| {
-                inspected.starts_with(listed.as_str()) || listed.starts_with(**inspected)
-            })
+            .filter(|(_, inspected)| inspected.starts_with(listed.as_str()))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let [index] = candidates.as_slice() else {
@@ -2971,6 +2969,14 @@ mod tests {
             runtime_attestation(
                 Some("container-id".into()),
                 Some(r#"[{"Id":"different-container"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("container-id-full".into()),
+                Some(r#"[{"Id":"container-id"}]"#.into()),
                 &guard
             ),
             RuntimeAttestation::Unverified(_)
