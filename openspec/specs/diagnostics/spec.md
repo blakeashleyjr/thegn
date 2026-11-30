@@ -9,6 +9,34 @@ keep their existing behavior.
 
 ## Requirements
 
+### Requirement: Doctor makes stable Vercel status and recovery steps clear
+
+Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When
+Vercel results remain unpulled, its report SHALL name a command that pulls or
+preserves those results: `thegn env pull --worktree <path>` or
+`thegn env down --worktree <path>`.
+
+#### Scenario: Vercel has unpulled results
+
+- **WHEN** Doctor reports a nonzero Vercel unpulled-results count
+- **THEN** the report SHALL include both supported recovery commands
+
+#### Scenario: Stable Vercel lifecycle has not been live-verified
+
+- **WHEN** Doctor reports Vercel lifecycle verification status
+- **THEN** it SHALL state the verification limitation without calling Vercel experimental
+
+### Requirement: Doctor flags path settings with control characters
+
+Doctor SHALL flag configured filesystem path settings containing control
+characters, including newlines, and identify the affected setting. The displayed
+value SHALL escape control characters so they cannot create extra terminal lines.
+
+#### Scenario: Worktrees path contains shell text and a newline
+
+- **WHEN** `worktrees_dir` contains shell text and a newline
+- **THEN** Doctor SHALL name `worktrees_dir`, show the newline escaped, and recommend removing control characters
+
 ### Requirement: Plain diagnostic fields obey the selected color policy
 
 The diagnostic formatter SHALL suppress formatter-generated ANSI styling in

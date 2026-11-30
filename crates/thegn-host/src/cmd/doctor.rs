@@ -893,7 +893,8 @@ fn vercel_lines(report: &serde_json::Value) -> Vec<String> {
         ));
     }
     lines.push(format!(
-        "  results not pulled: {}",
+        "  results not pulled: {} (run `thegn env pull --worktree <path>` \
+         or `thegn env down --worktree <path>`)",
         report["unpulled"].as_u64().unwrap_or(0)
     ));
     lines
@@ -3442,6 +3443,7 @@ fn doctor_json_with_health_and_overrides_and_legacy(
             "undercurl": cfg.theme.undercurl.as_str(),
         },
         "config_health": health.json(),
+        "path_setting_warnings": path_setting_warnings_json(cfg),
         "detected": caps_json(&detected),
         "resolved": caps_json(&resolved),
         "probe": probe.as_ref().map(|p| serde_json::json!({
@@ -4040,6 +4042,7 @@ pub fn run(
             .as_deref()
             .map_or("(none)".to_string(), |path| path.display().to_string()),
     );
+    path_setting_warnings_report(cfg);
     for line in reserved_backend_lines(health.findings().map(|finding| finding.message.as_str())) {
         outln!("  {line}");
     }
@@ -4865,9 +4868,53 @@ fn ignored_cli_bridge(pc: &thegn_core::config::EnvProviderConfig) -> Option<&'st
 }
 
 fn provider_cache_lifecycle_note(provider: &str) -> Option<&'static str> {
-    EnvProviderKind::of(provider)
-        .live_unverified()
-        .then_some("               experimental: lifecycle not verified on a live account")
+    let kind = EnvProviderKind::of(provider);
+    if kind == EnvProviderKind::Vercel {
+        Some("               lifecycle not verified on a live account")
+    } else {
+        kind.live_unverified()
+            .then_some("               experimental: lifecycle not verified on a live account")
+    }
+}
+
+/// Path settings are eventually passed to filesystem and subprocess APIs. Keep
+/// control characters visible as escaped text and name the key that needs repair.
+fn path_setting_warnings(cfg: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut check = |key: &str, value: &str| {
+        if value.chars().any(char::is_control) {
+            warnings.push(format!(
+                "{key} = {value:?} contains control characters; remove them from the path"
+            ));
+        }
+    };
+    check("worktrees_dir", &cfg.worktrees_dir);
+    check("projects_dir", &cfg.workspaces_dir);
+    check("stats.disk_path", &cfg.stats.disk_path);
+    for (index, path) in cfg.repo_roots.iter().enumerate() {
+        check(&format!("repo_roots[{index}]"), path);
+    }
+    warnings
+}
+
+fn path_setting_warnings_json(cfg: &Config) -> serde_json::Value {
+    serde_json::Value::Array(
+        path_setting_warnings(cfg)
+            .into_iter()
+            .map(serde_json::Value::String)
+            .collect(),
+    )
+}
+
+fn path_setting_warnings_report(cfg: &Config) {
+    let warnings = path_setting_warnings(cfg);
+    if warnings.is_empty() {
+        return;
+    }
+    outln!("Path settings");
+    for warning in warnings {
+        outln!("  WARNING: {warning}");
+    }
 }
 
 /// The upstream-maintenance line for a provider kind, printed after the
@@ -9174,6 +9221,19 @@ args = ["--verbose"]
     }
 
     #[test]
+    fn provider_cache_lifecycle_note_does_not_call_stable_vercel_experimental() {
+        let note = provider_cache_lifecycle_note("vercel").expect("live verification note");
+        assert!(note.contains("lifecycle not verified"));
+        assert!(!note.contains("experimental"));
+        assert_eq!(provider_cache_lifecycle_note("sprites"), None);
+        assert!(
+            provider_cache_lifecycle_note("daytona")
+                .unwrap()
+                .contains("experimental")
+        );
+    }
+
+    #[test]
     fn doctor_prints_reserved_backend_finding() {
         let errors = thegn_core::config_validate::validate_str("[sandbox]\nbackend = \"smol\"\n");
         let lines = reserved_backend_lines(errors.iter().map(String::as_str));
@@ -9843,6 +9903,8 @@ args = ["--verbose"]
         assert!(!rendered.contains("c2lnLXNlY3JldC1ib2R5"));
         assert!(rendered.contains("model credentials upload"));
         assert!(rendered.contains("results not pulled: 2"));
+        assert!(rendered.contains("thegn env pull --worktree <path>"));
+        assert!(rendered.contains("thegn env down --worktree <path>"));
         // No token resolved: reported as such, still no failure.
         let none = vercel_row("vx", &pc, None, 0);
         assert!(none["token_kind"].is_null());
@@ -9853,5 +9915,27 @@ args = ["--verbose"]
         let report = vercel_json(&Config::default());
         assert_eq!(report["unpulled"], 0);
         assert!(vercel_lines(&report).is_empty());
+    }
+
+    #[test]
+    fn doctor_flags_control_characters_in_path_settings() {
+        let mut cfg = Config::default();
+        cfg.worktrees_dir = "/tmp/$(touch marker)\nnext".into();
+        cfg.workspaces_dir = "/tmp/projects\r".into();
+        cfg.stats.disk_path = "/tmp/disk\u{001b}".into();
+        cfg.repo_roots = vec!["/tmp/repo\troot".into(), "/tmp/clean".into()];
+
+        let warnings = path_setting_warnings(&cfg);
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings[0].contains("worktrees_dir"));
+        assert!(warnings[0].contains("\\n"));
+        assert!(warnings[0].contains("remove them from the path"));
+        assert!(warnings[1].contains("projects_dir"));
+        assert!(warnings[2].contains("stats.disk_path"));
+        assert!(warnings[3].contains("repo_roots[0]"));
+        assert!(path_setting_warnings_json(&cfg).is_array());
+
+        let clean = path_setting_warnings(&Config::default());
+        assert!(clean.is_empty());
     }
 }

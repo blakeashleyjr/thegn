@@ -426,7 +426,9 @@ The security suite (`just security-e2e`) needs bwrap user namespaces, which a
 Vercel sandbox does not provide. That is expected, not a thegn bug: run it on a
 host with user namespaces.
 
-The kind is experimental (`thegn doctor` says so).
+The kind is stable. `thegn doctor` may still report that Vercel's lifecycle has
+not been verified on a live account; that verification note does not make the
+provider dev-only.
 
 ## Unverified
 
