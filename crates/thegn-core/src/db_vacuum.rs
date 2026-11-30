@@ -20,9 +20,12 @@ pub const INCREMENTAL_STEPS_PER_PASS: u32 = 16;
 pub(crate) const DISPATCH_TERMINAL_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
 const MIN_RECLAIM_BYTES: u64 = 8 * 1024 * 1024;
 const CHECKPOINT_BUSY: Duration = Duration::from_millis(100);
-const TERMINAL_DISPATCH_STATUSES: [AgentDispatchStatus; 4] = [
+const TERMINAL_DISPATCH_STATUSES: [AgentDispatchStatus; 7] = [
     AgentDispatchStatus::Merged,
+    AgentDispatchStatus::Landed,
+    AgentDispatchStatus::Superseded,
     AgentDispatchStatus::Abandoned,
+    AgentDispatchStatus::Keep,
     AgentDispatchStatus::Done,
     AgentDispatchStatus::Failed,
 ];
@@ -1349,7 +1352,18 @@ mod tests {
     #[test]
     fn terminal_dispatch_status_coverage_is_exhaustive() {
         let statuses = TERMINAL_DISPATCH_STATUSES.map(AgentDispatchStatus::as_str);
-        assert_eq!(statuses, ["merged", "abandoned", "done", "failed"]);
+        assert_eq!(
+            statuses,
+            [
+                "merged",
+                "landed",
+                "superseded",
+                "abandoned",
+                "keep",
+                "done",
+                "failed"
+            ]
+        );
         let all_statuses = [
             AgentDispatchStatus::Queued,
             AgentDispatchStatus::Spawning,
@@ -1357,7 +1371,10 @@ mod tests {
             AgentDispatchStatus::WaitingHuman,
             AgentDispatchStatus::PrOpen,
             AgentDispatchStatus::Merged,
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
             AgentDispatchStatus::Abandoned,
+            AgentDispatchStatus::Keep,
             AgentDispatchStatus::Done,
             AgentDispatchStatus::Failed,
             AgentDispatchStatus::Unknown,
@@ -1370,7 +1387,10 @@ mod tests {
         for status in all_statuses {
             let exhaustive_terminal = match status {
                 AgentDispatchStatus::Merged
+                | AgentDispatchStatus::Landed
+                | AgentDispatchStatus::Superseded
                 | AgentDispatchStatus::Abandoned
+                | AgentDispatchStatus::Keep
                 | AgentDispatchStatus::Done
                 | AgentDispatchStatus::Failed => true,
                 AgentDispatchStatus::Queued

@@ -866,9 +866,10 @@ Merge-queue admission consumes the same trusted gate attestation for the enqueue
 commit.
 
 `dispatch set-status` follows a transition table: `merged` is reachable only
-from `done` or `pr_open`; `done` only from `running`, `spawning`,
-`waiting_human` or `failed`; and `queued` is never a target. Terminal rows move
-only `done` → `merged` or `abandoned`, and `failed` → `done` or `abandoned`.
+from `done` or `pr_open`; `landed` from `running`, `done`, `pr_open` or `merged`; `done`
+only from `running`, `spawning`, `waiting_human` or `failed`; and `queued` is
+never a target. `superseded` and `keep` close an active, `done`, `failed` or
+`merged` row. Terminal rows cannot be reactivated.
 With `--json`, a classified refusal prints `{"error": ..., "id": ..., "message":
 ...}` with an error kind of `illegal_transition`, `stale`, `missing_evidence` or
 `missing_row` before the command fails.

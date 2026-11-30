@@ -1007,6 +1007,13 @@
       ]
     },
     {
+      "issue": "THE-2772",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "terminal-lane-dispositions"
+      ]
+    },
+    {
       "issue": "THE-2773",
       "project": "Workspace Product & Observability",
       "changes": [

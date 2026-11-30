@@ -5,11 +5,10 @@
 //! teardown `wt rm --delete-branch --force` uses.
 //!
 //! Limitations: the live-process check scans `/proc` (Linux only; elsewhere it
-//! sees nothing), and a worktree open in a running instance is not detected —
-//! there is no cheap CLI-side answer for it, so the live-process scan and the
-//! dirty check are the guards. Merge-queue rows are not consulted either. Facts
-//! are re-checked per worktree immediately before its removal, and a branch
-//! whose tip moved since planning is left alone.
+//! sees nothing), and a worktree open in a running instance is not detected.
+//! Active dispatches and explicit `keep` dispositions are checked, but merge
+//! queue rows are not. Facts are re-checked per worktree immediately before its
+//! removal, and a branch whose tip moved since planning is left alone.
 
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
@@ -17,8 +16,9 @@ use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::git_run::{GitOutcome, GitTextError};
 use thegn_core::remote::GitLoc;
+use thegn_core::store::NotificationStore;
 use thegn_core::wt_prune::{self, PruneDecision, PruneFacts};
-use thegn_core::{outln, util};
+use thegn_core::{Db, outln, util};
 
 /// Args for `wt prune`.
 #[derive(clap::Args, Clone)]
@@ -36,9 +36,8 @@ pub struct PruneArgs {
     #[arg(long)]
     pub target: Option<String>,
     /// Actually remove them. Without this the command is a dry run that lists
-    /// what would be removed and why each other worktree is kept. Live
-    /// sessions and merge-queue-held rows are NOT checked; only dirty trees
-    /// and processes running inside a worktree are.
+    /// what would be removed and why each other worktree is kept. Active
+    /// dispatches and `keep` dispositions also hold their worktrees.
     #[arg(long)]
     pub apply: bool,
     /// Emit one JSON object instead of the human summary.
@@ -240,6 +239,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         None => crate::integrate::resolve_target(&cfg.repo_merge_queue(&root), &root),
     };
     let root_s = root.to_string_lossy().into_owned();
+    let db = Db::open()?;
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
     let mut classes: HashMap<String, MergeClass> = HashMap::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -259,7 +259,8 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 Ok(crate::provider_git::OfflineBinding::Unbound)
             );
             let class = classify_branch(Path::new(&worktree.path), &worktree.branch, &target);
-            let facts = facts_for_classified(
+            let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
+            let mut facts = facts_for_classified(
                 &worktree.path,
                 &worktree.branch,
                 &target,
@@ -268,6 +269,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 args.cherry,
                 class,
             )?;
+            facts.held_by_session = held_by_session;
             Ok::<_, anyhow::Error>((tip, facts, class))
         });
         match gathered {
@@ -308,6 +310,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             cfg,
             &target,
             &root,
+            &db,
             args.cherry,
             &mut |path, del| super::wt::rm_with(cfg, path, del, true, !args.json),
         );
@@ -400,6 +403,7 @@ fn apply_plan(
     cfg: &Config,
     target: &str,
     root: &Path,
+    db: &Db,
     cherry_enabled: bool,
     remove: &mut dyn FnMut(&str, bool) -> Result<()>,
 ) -> Applied {
@@ -417,6 +421,23 @@ fn apply_plan(
             crate::provider_git::bound_offline(cfg, path),
             Ok(crate::provider_git::OfflineBinding::Unbound)
         );
+        match db.has_cleanup_dispatch(path) {
+            Ok(true) => {
+                out.skipped.push((
+                    path.clone(),
+                    "held by a live session or dispatch".to_string(),
+                ));
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                out.skipped.push((
+                    path.clone(),
+                    format!("could not recheck dispatch hold: {error:#}"),
+                ));
+                continue;
+            }
+        }
         let fresh = match facts_for(path, branch, target, root, provider_sandbox, cherry_enabled) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -479,6 +500,7 @@ fn apply_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
 
     fn git(dir: &Path, args: &[&str]) {
         assert!(
@@ -874,6 +896,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            &Db::open_memory().unwrap(),
             false,
             &mut |p, d| {
                 seen.push((p.to_string(), d));
@@ -882,6 +905,53 @@ mod tests {
         );
         assert_eq!(out.removed, 1);
         assert_eq!(seen, vec![(wt.to_str().unwrap().to_string(), true)]);
+    }
+
+    #[test]
+    fn keep_dispatch_is_rechecked_as_a_lane_pin_before_removal() {
+        let _state = crate::testenv::IsolatedState::new();
+        let main = repo();
+        let wt = merged_lane(main.path(), "pinned");
+        let (plan, tips, branch) = one(main.path(), &wt, "pinned");
+        let branch_of = HashMap::from([(wt.to_str().unwrap(), branch.as_str())]);
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch::new(
+                "linear:THE-1",
+                wt.to_str().unwrap(),
+                "fixture",
+            ))
+            .unwrap();
+        db.set_dispatch_status_checked(
+            id,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Keep,
+            None,
+        )
+        .unwrap();
+        let mut called = false;
+        let out = apply_plan(
+            &plan,
+            &tips,
+            &branch_of,
+            &Config::default(),
+            "main",
+            main.path(),
+            &db,
+            false,
+            &mut |_, _| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called && out.removed == 0);
+        assert_eq!(
+            out.skipped,
+            vec![(
+                wt.to_string_lossy().into_owned(),
+                "held by a live session or dispatch".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -901,6 +971,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            &Db::open_memory().unwrap(),
             false,
             &mut |_, _| {
                 called = true;
@@ -926,6 +997,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            &Db::open_memory().unwrap(),
             false,
             &mut |_, _| {
                 called = true;
@@ -958,6 +1030,7 @@ mod tests {
             &Config::default(),
             "main",
             Path::new("/nonexistent"),
+            &Db::open_memory().unwrap(),
             false,
             &mut |_, _| {
                 called = true;
@@ -984,6 +1057,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            &Db::open_memory().unwrap(),
             false,
             &mut |path, _| {
                 std::fs::remove_dir_all(path)?;
@@ -1021,6 +1095,7 @@ mod tests {
             &Config::default(),
             "main",
             main.path(),
+            &Db::open_memory().unwrap(),
             false,
             &mut |p, _| {
                 if p == first {

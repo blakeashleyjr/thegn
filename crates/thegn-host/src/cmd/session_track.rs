@@ -87,7 +87,7 @@ pub(crate) fn track_integration(
     }
 
     let target = match outcome {
-        IntegrationOutcome::Landed => AgentDispatchStatus::Done,
+        IntegrationOutcome::Landed => AgentDispatchStatus::Landed,
         IntegrationOutcome::RefusedGate => AgentDispatchStatus::Failed,
     };
     if existing_plain
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn track_integration_moves_running_to_done() {
+    fn track_integration_moves_running_to_landed() {
         let state = crate::testenv::IsolatedState::new();
         let (_repo_dir, worktree) = git_repo();
         let db = db(&state);
@@ -415,7 +415,7 @@ mod tests {
         let rows = db.list_dispatches().expect("roster list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].issue_id, "local:tracked");
-        assert_eq!(rows[0].status, AgentDispatchStatus::Done);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
         assert_eq!(rows[0].agent_name, "land");
     }
 
@@ -490,12 +490,12 @@ mod tests {
             .expect("successful land row");
         let rows = db.list_dispatches().expect("roster list");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].status, AgentDispatchStatus::Done);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
         assert_eq!(rows[1].status, AgentDispatchStatus::Failed);
     }
 
     #[test]
-    fn track_integration_records_an_integrate_row_as_done() {
+    fn track_integration_records_an_integrate_row_as_landed() {
         let state = crate::testenv::IsolatedState::new();
         let (_repo_dir, worktree) = git_repo();
         let db = db(&state);
@@ -509,7 +509,7 @@ mod tests {
         .expect("integrate row");
         let rows = db.list_dispatches().expect("roster list");
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, AgentDispatchStatus::Done);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
         assert_eq!(rows[0].agent_name, "integrate");
         assert!(
             rows[0]

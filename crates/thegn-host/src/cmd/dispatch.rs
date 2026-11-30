@@ -243,7 +243,8 @@ pub enum Action {
         /// The dispatch row id (see `dispatch list`).
         id: i64,
         /// A member of the closed set: queued | spawning | running |
-        /// waiting_human | pr_open | merged | abandoned | done | failed.
+        /// waiting_human | pr_open | merged | landed | superseded | abandoned |
+        /// keep | done | failed.
         status: String,
         /// Record `done` even when the artifact gate refuses it. Requires
         /// --why; the reason is stored on the row and shown by list/status.
@@ -1847,7 +1848,7 @@ fn set_status(
     if parsed == AgentDispatchStatus::Unknown {
         anyhow::bail!(
             "unknown dispatch status {status:?} (expected one of: queued, spawning, running, \
-             waiting_human, pr_open, merged, abandoned, done, failed)"
+             waiting_human, pr_open, merged, landed, superseded, abandoned, keep, done, failed)"
         );
     }
     let db = Db::open()?;

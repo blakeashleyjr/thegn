@@ -117,8 +117,10 @@ impl NotificationStore for Db {
         while let Some(row) = rows.next()? {
             let status: String = row.get(0)?;
             let pending: Option<String> = row.get(1)?;
+            let status = crate::issue::AgentDispatchStatus::parse(&status);
             if pending.as_deref() == Some(worktree_path)
-                || !crate::issue::AgentDispatchStatus::parse(&status).is_terminal()
+                || status == crate::issue::AgentDispatchStatus::Keep
+                || !status.is_terminal()
             {
                 return Ok(true);
             }

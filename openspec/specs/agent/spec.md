@@ -636,8 +636,9 @@ the reason(s) printed verbatim otherwise — an untracked artifact is not a
 handoff (git is the source of truth). A row with no artifact MUST NOT be gated
 (plain dispatches predate stages; gating them breaks every non-pipeline user
 while catching nothing). Uncommitted changes in the worktree MUST be reported
-but MUST never block. Every non-`done` outcome (`failed`, `abandoned`,
-`merged`) MUST remain ungated so a supervisor can always record a bad outcome.
+but MUST never block. Every non-`done` outcome (`failed`, `merged`, `landed`,
+`superseded`, `abandoned`, `keep`) MUST remain ungated so a
+supervisor can always record a lane disposition or bad outcome.
 
 #### Scenario: A written-but-uncommitted artifact is refused and named
 

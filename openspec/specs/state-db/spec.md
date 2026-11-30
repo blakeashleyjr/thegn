@@ -183,6 +183,27 @@ rows; the change MUST NOT add a per-PR thread fingerprint or agent override to
 - **THEN** only that matching row becomes done and its forge retry bookkeeping
   is cleared
 
+### Requirement: Dispatch rows record terminal lane dispositions
+
+The durable dispatch status SHALL support `landed`, `superseded`, `abandoned`,
+and `keep` as terminal lane dispositions. Reads and writes SHALL round-trip
+these values through the typed status model. `landed` MAY follow `running`,
+`done`, `pr_open`, or legacy `merged`; `superseded` and `keep` MAY close an
+active, `done`, `failed`, or `merged` row. These statuses SHALL not be treated
+as active or eligible for redispatch. A `keep` row SHALL hold its worktree from
+pruning and cleanup.
+
+#### Scenario: A landed lane remains identifiable after restart
+
+- **WHEN** a dispatch is marked `landed` and the roster is reopened
+- **THEN** the same durable row reads as terminal `landed`
+
+#### Scenario: A lane can be retained or closed as superseded
+
+- **WHEN** an active or completed dispatch is marked `keep` or `superseded`
+- **THEN** the durable row records that terminal disposition, prevents
+  redispatch, and `keep` prevents worktree pruning
+
 ### Requirement: Calendar events are cached in the state database
 
 The state database SHALL carry a `calendar_events` table holding one row per

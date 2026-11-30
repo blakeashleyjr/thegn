@@ -437,9 +437,11 @@ const SUPERSEDED_DISPATCH_NOTE: &str = "superseded by a --resume-work finisher d
 /// and `Queued` is never a target. Active states may move to
 /// `Spawning|Running|WaitingHuman|PrOpen|Abandoned|Failed`; `Done` is reachable
 /// only from `Running|Spawning|WaitingHuman|Failed`; and `Merged` only from
-/// `Done|PrOpen`. Terminal transitions also include `Done -> Abandoned`,
-/// `Failed -> Abandoned`, and `Unknown -> Failed|Abandoned`. All other
-/// transitions, including resurrection to an active state, are refused.
+/// `Done|PrOpen`. `Landed` is reachable from `Running|Done|PrOpen|Merged`; `Superseded`
+/// and `Keep` may close any recognized active or completed row. Terminal
+/// transitions also include `Done -> Abandoned`, `Failed -> Abandoned`, and
+/// `Unknown -> Failed|Abandoned`. All other transitions, including
+/// resurrection to an active state, are refused.
 pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatchStatus) -> bool {
     use AgentDispatchStatus::*;
     if to == Unknown || to == Queued {
@@ -450,6 +452,8 @@ pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatc
     }
     match to {
         Merged => matches!(from, Done | PrOpen),
+        Landed => matches!(from, Running | Done | PrOpen | Merged),
+        Superseded | Keep => from.is_active() || matches!(from, Done | Failed | Merged),
         Done => matches!(from, Running | Spawning | WaitingHuman | Failed),
         _ => {
             from.is_active()
@@ -774,7 +778,26 @@ impl Db {
                 }
             }
             let changed = if expected == AgentDispatchStatus::Unknown {
-                conn.execute("UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN (?3,?4,?5,?6,?7,?8,?9,?10,?11)", rusqlite::params![to.as_str(), id, AgentDispatchStatus::Queued.as_str(), AgentDispatchStatus::Spawning.as_str(), AgentDispatchStatus::Running.as_str(), AgentDispatchStatus::WaitingHuman.as_str(), AgentDispatchStatus::PrOpen.as_str(), AgentDispatchStatus::Merged.as_str(), AgentDispatchStatus::Abandoned.as_str(), AgentDispatchStatus::Done.as_str(), AgentDispatchStatus::Failed.as_str()])?
+                conn.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
+                     (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    rusqlite::params![
+                        to.as_str(),
+                        id,
+                        AgentDispatchStatus::Queued.as_str(),
+                        AgentDispatchStatus::Spawning.as_str(),
+                        AgentDispatchStatus::Running.as_str(),
+                        AgentDispatchStatus::WaitingHuman.as_str(),
+                        AgentDispatchStatus::PrOpen.as_str(),
+                        AgentDispatchStatus::Merged.as_str(),
+                        AgentDispatchStatus::Landed.as_str(),
+                        AgentDispatchStatus::Superseded.as_str(),
+                        AgentDispatchStatus::Keep.as_str(),
+                        AgentDispatchStatus::Abandoned.as_str(),
+                        AgentDispatchStatus::Done.as_str(),
+                        AgentDispatchStatus::Failed.as_str(),
+                    ],
+                )?
             } else {
                 conn.execute(
                     "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
@@ -1282,7 +1305,7 @@ impl Db {
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
-                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1292,6 +1315,9 @@ impl Db {
                     AgentDispatchStatus::WaitingHuman.as_str(),
                     AgentDispatchStatus::PrOpen.as_str(),
                     AgentDispatchStatus::Merged.as_str(),
+                    AgentDispatchStatus::Landed.as_str(),
+                    AgentDispatchStatus::Superseded.as_str(),
+                    AgentDispatchStatus::Keep.as_str(),
                     AgentDispatchStatus::Abandoned.as_str(),
                     AgentDispatchStatus::Done.as_str(),
                     AgentDispatchStatus::Failed.as_str(),
@@ -5595,7 +5621,10 @@ mod tests {
             WaitingHuman,
             PrOpen,
             Merged,
+            Landed,
+            Superseded,
             Abandoned,
+            Keep,
             Done,
             Failed,
             Unknown,
@@ -5606,23 +5635,68 @@ mod tests {
                     (from, to),
                     (
                         Queued,
-                        Spawning | Running | WaitingHuman | PrOpen | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Spawning,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Running,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         WaitingHuman,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         PrOpen,
-                        Spawning | Running | WaitingHuman | PrOpen | Merged | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Merged
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (Merged, Merged)
+                        | (Merged, Landed | Superseded | Keep)
                         | (Abandoned, Abandoned)
-                        | (Done, Done | Merged | Abandoned)
-                        | (Failed, Failed | Done | Abandoned)
+                        | (Done, Done | Merged | Landed | Superseded | Abandoned | Keep)
+                        | (Failed, Failed | Done | Superseded | Abandoned | Keep)
+                        | (Landed, Landed)
+                        | (Superseded, Superseded)
+                        | (Keep, Keep)
                         | (Unknown, Failed | Abandoned)
                 );
                 assert_eq!(
@@ -5910,6 +5984,42 @@ mod tests {
             db.get_dispatch(unknown).unwrap().unwrap().status,
             AgentDispatchStatus::Abandoned
         );
+    }
+
+    #[test]
+    fn unknown_reconciliation_does_not_overwrite_new_terminal_lane_statuses() {
+        for (index, status) in [
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
+            AgentDispatchStatus::Keep,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = Db::open_memory().unwrap();
+            let id = put_row(&db, &format!("linear:TERMINAL-{index}"), "/wt/terminal");
+            db.update_dispatch_status(id, status).unwrap();
+
+            let checked = db.set_dispatch_status_checked(
+                id,
+                AgentDispatchStatus::Unknown,
+                AgentDispatchStatus::Failed,
+                None,
+            );
+            assert!(checked.is_err(), "checked update overwrote {status}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+
+            let changed = db
+                .compare_and_set_dispatch_status(
+                    id,
+                    AgentDispatchStatus::Unknown,
+                    AgentDispatchStatus::Failed,
+                    None,
+                )
+                .unwrap();
+            assert!(!changed, "CAS update overwrote {status}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+        }
     }
 
     #[test]

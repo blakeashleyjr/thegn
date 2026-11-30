@@ -2127,13 +2127,19 @@ async fn publish_opened_dispatch(
 fn resume_row_checks(row_id: i64, row: Option<&thegn_core::issue::AgentDispatch>) -> Result<&str> {
     let row = row.ok_or_else(|| anyhow::anyhow!("no dispatch with id {row_id}"))?;
     // A finished or retired verdict is not a resume point: the Lead already
-    // closed the stage (done/merged) or walked away from it (abandoned), and
+    // closed the stage (done/merged/landed) or retired it (superseded, keep,
+    // abandoned), and
     // re-driving it would spawn a second worker over closed work. `failed` —
     // the resume feature's whole point — and eligible parked/exited states
     // stay resumable after their source row is reconciled deliberately.
     if matches!(
         row.status,
-        AgentDispatchStatus::Done | AgentDispatchStatus::Merged | AgentDispatchStatus::Abandoned
+        AgentDispatchStatus::Done
+            | AgentDispatchStatus::Merged
+            | AgentDispatchStatus::Landed
+            | AgentDispatchStatus::Superseded
+            | AgentDispatchStatus::Abandoned
+            | AgentDispatchStatus::Keep
     ) {
         anyhow::bail!(
             "dispatch {row_id} is {} — a finished or retired verdict is not a resume \
@@ -3379,8 +3385,14 @@ mod resume_work_tests {
     }
 
     #[test]
-    fn merged_and_abandoned_rows_are_refused_too() {
-        for status in [AgentDispatchStatus::Merged, AgentDispatchStatus::Abandoned] {
+    fn lane_terminal_rows_are_refused_too() {
+        for status in [
+            AgentDispatchStatus::Merged,
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
+            AgentDispatchStatus::Abandoned,
+            AgentDispatchStatus::Keep,
+        ] {
             let mut r = row(Some("code"));
             r.status = status;
             let msg = resume_row_checks(7, Some(&r)).unwrap_err().to_string();
