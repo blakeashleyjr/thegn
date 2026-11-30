@@ -180,6 +180,15 @@ not destroy them on its own. `thegn doctor --json` includes the same report in
 A repo's `env =` setting is only a hint; if that environment would weaken
 user policy, it is ignored with a warning.
 
+Environment selections resolve in this order: worktree, workspace, repo
+`.thegn.toml`, then the configured default. When `sandbox.main_env` names a
+local environment, `thegn env set <remote> --workspace` records that environment
+for the main checkout if it has no worktree selection, while linked worktrees
+inherit the workspace's remote environment. The command reports how many
+registered existing worktrees will inherit the workspace selection and asks
+for confirmation; use `--yes` to confirm in scripts. Worktrees with their own
+selection are not counted or changed.
+
 ### Worktree toolchains
 
 When a worktree declares a mise or asdf toolchain, thegn adds its safe shims to

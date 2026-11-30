@@ -2,7 +2,7 @@
 //! (`[env.<name>]`). An environment bundles a *placement* (where a worktree's
 //! processes run — local / ssh / k8s / provider), a sandbox *isolation* overlay,
 //! and a *data* mode. Selection layers worktree → workspace → repo `.thegn.*`
-//! → global `[sandbox] default_env` → the implicit `default`.
+//! → branch-aware `[sandbox] main_env`/`default_env` → implicit `default`.
 
 use crate::agent::{ProvisionState, ProvisionStepView};
 use crate::egress_admit::EgressSteps;
@@ -47,6 +47,9 @@ pub enum Action {
         /// Apply to the whole workspace (repo) instead of just this worktree.
         #[arg(long)]
         workspace: bool,
+        /// Skip the confirmation when a workspace selection affects existing worktrees.
+        #[arg(long, requires = "workspace")]
+        yes: bool,
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
@@ -54,6 +57,9 @@ pub enum Action {
     Clear {
         #[arg(long)]
         workspace: bool,
+        /// Skip the confirmation when a workspace selection affects existing worktrees.
+        #[arg(long, requires = "workspace")]
+        yes: bool,
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
@@ -238,9 +244,14 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Set {
             name,
             workspace,
+            yes,
             target,
-        } => set(cfg, &name, target.get(), workspace),
-        Action::Clear { workspace, target } => set(cfg, "", target.get(), workspace),
+        } => set(cfg, &name, target.get(), workspace, yes),
+        Action::Clear {
+            workspace,
+            yes,
+            target,
+        } => set(cfg, "", target.get(), workspace, yes),
         Action::Up {
             target,
             shell_ready,
@@ -2298,7 +2309,13 @@ fn env_isolation(
     }
 }
 
-fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> Result<()> {
+fn set(
+    cfg: &Config,
+    name: &str,
+    worktree: Option<String>,
+    workspace: bool,
+    yes: bool,
+) -> Result<()> {
     let name = name.trim();
     if !name.is_empty() && name != "default" && !cfg.env.contains_key(name) {
         msg::warn(&format!(
@@ -2315,7 +2332,26 @@ fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> R
     if workspace {
         let repo_root = repo_root_for(&wt);
         let repo_s = repo_root.to_string_lossy().into_owned();
+        let rows = db.worktrees()?;
+        let main_env = local_main_env_for_remote_workspace(cfg, name);
+        let main_has_explicit_selection = db.worktree_env(&repo_s)?.is_some();
+        let main_stays_local = main_env.is_some() && !main_has_explicit_selection;
+        let affected = workspace_affected_count(&rows, &repo_s, main_stays_local);
+        let message = workspace_affected_message(&repo_s, name, affected);
+        outln!("{message}");
+        if affected > 0 && !yes {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("{message}; refusing without a TTY — pass --yes to confirm");
+            }
+            if !super::confirm(&format!("{message}. Continue?")) {
+                anyhow::bail!("workspace environment selection cancelled");
+            }
+        }
         db.set_workspace_env(&repo_s, name)?;
+        if let Some(main_env) = main_env.filter(|_| !main_has_explicit_selection) {
+            db.set_worktree_env(&repo_s, main_env)?;
+        }
         if name.is_empty() {
             outln!("cleared project env for {repo_s}");
         } else {
@@ -2387,6 +2423,135 @@ fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> R
         reconcile_location_after_set(cfg, &db, &wt, old_env.as_ref().ok())?;
     }
     Ok(())
+}
+
+fn local_main_env_for_remote_workspace<'a>(cfg: &'a Config, name: &str) -> Option<&'a str> {
+    let workspace_env = cfg.env.get(name.trim())?;
+    if matches!(
+        workspace_env.placement,
+        thegn_core::config::PlacementMode::Local
+    ) {
+        return None;
+    }
+    let main_env = cfg.sandbox.main_env.trim();
+    let main_config = cfg.env.get(main_env)?;
+    matches!(
+        main_config.placement,
+        thegn_core::config::PlacementMode::Local
+    )
+    .then_some(main_env)
+}
+
+fn workspace_affected_message(repo_root: &str, name: &str, affected: usize) -> String {
+    if name.is_empty() {
+        format!(
+            "clearing project env for {repo_root}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    } else {
+        format!(
+            "project {repo_root} → env {name}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    }
+}
+
+fn workspace_affected_count(
+    rows: &[thegn_core::models::WorktreeRow],
+    repo_root: &str,
+    main_stays_local: bool,
+) -> usize {
+    rows.iter()
+        .filter(|row| row.repo_root == repo_root && row.env_name.is_none())
+        .filter(|row| !(main_stays_local && row.worktree == repo_root))
+        .count()
+}
+
+#[cfg(test)]
+mod workspace_set_tests {
+    use super::{
+        local_main_env_for_remote_workspace, workspace_affected_count, workspace_affected_message,
+    };
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
+    use thegn_core::db::Db;
+    use thegn_core::models::WorktreeRow;
+    use thegn_core::store::WorkspaceStore;
+
+    fn row(worktree: &str, repo_root: &str, env_name: Option<&str>) -> WorktreeRow {
+        WorktreeRow {
+            worktree: worktree.into(),
+            branch: String::new(),
+            agent: String::new(),
+            created_at: 0,
+            repo_root: repo_root.into(),
+            tab_name: String::new(),
+            session_name: String::new(),
+            location: String::new(),
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: env_name.map(str::to_string),
+            sandbox_profile: None,
+        }
+    }
+
+    #[test]
+    fn remote_workspace_keeps_configured_main_checkout_local() {
+        let mut cfg = Config::default();
+        cfg.sandbox.main_env = "host".into();
+        cfg.env.insert(
+            "host".into(),
+            EnvConfig {
+                placement: PlacementMode::Local,
+                ..EnvConfig::default()
+            },
+        );
+        cfg.env.insert(
+            "remote".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                ..EnvConfig::default()
+            },
+        );
+        let main_env = local_main_env_for_remote_workspace(&cfg, "remote").unwrap();
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.set_workspace_env("/repo", "remote").unwrap();
+        db.set_worktree_env("/repo", main_env).unwrap();
+
+        assert_eq!(
+            db.effective_env_checked("/repo", "/repo")
+                .unwrap()
+                .as_deref(),
+            Some("host")
+        );
+        assert_eq!(
+            db.effective_env_checked("/repo/wt", "/repo")
+                .unwrap()
+                .as_deref(),
+            Some("remote")
+        );
+    }
+
+    #[test]
+    fn workspace_set_reports_only_existing_worktrees_it_changes() {
+        let rows = [
+            row("/repo", "/repo", None),
+            row("/repo/a", "/repo", None),
+            row("/repo/b", "/repo", Some("pinned")),
+            row("/other/wt", "/other", None),
+        ];
+
+        assert_eq!(workspace_affected_count(&rows, "/repo", true), 1);
+        assert_eq!(
+            workspace_affected_message("/repo", "remote", 1),
+            "project /repo → env remote; this affects 1 existing worktree(s) without a worktree env selection"
+        );
+        assert_eq!(
+            workspace_affected_message("/repo", "", 1),
+            "clearing project env for /repo; this affects 1 existing worktree(s) without a worktree env selection"
+        );
+    }
 }
 
 fn set_notice(

@@ -1774,3 +1774,17 @@ leave the worktree unbound so the caller can provision a fresh sandbox.
 - **WHEN** local parity cannot be applied to a claimed spare
 - **THEN** the spare is quarantined, the claim is not published, and the caller
   falls back to fresh provisioning
+
+### Requirement: Workspace env selection preserves an explicitly configured local main env
+
+Environment selection precedence SHALL be worktree > workspace > repo `.thegn.toml` > configured default. When `sandbox.main_env` names a local env and the main checkout has no worktree env selection, `thegn env set <remote> --workspace` SHALL record `main_env` for the main checkout while linked worktrees inherit the workspace env. The command SHALL report the count of registered existing worktrees without their own env selection and require confirmation when that count is nonzero; `--yes` SHALL allow non-interactive confirmation.
+
+#### Scenario: Remote workspace selection keeps the main checkout local
+
+- **WHEN** `sandbox.main_env` names a local env and the user selects a remote env for the workspace
+- **THEN** the main checkout resolves to `main_env` and a linked worktree without an explicit selection resolves to the remote workspace env
+
+#### Scenario: Workspace selection reports affected worktrees
+
+- **WHEN** `thegn env set <remote> --workspace` has registered worktrees without their own env selection
+- **THEN** it prints how many existing worktrees will inherit the selection and asks for confirmation before saving it
