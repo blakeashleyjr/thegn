@@ -888,6 +888,14 @@ blocking the pane).
 - **THEN** the agents' host config/credential files are present in the
   container home and the shell uses the user's dotfiles per strategy
 
+#### Scenario: Remote agent settings do not advertise an unusable thegn MCP
+
+- **WHEN** a Sprites or Vercel environment syncs agent settings during
+  provisioning
+- **THEN** thegn removes only its marked MCP entries because the in-environment
+  agent has no scoped control endpoint; the host remains responsible for
+  dispatch and reporting, and user-owned MCP entries are preserved
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite

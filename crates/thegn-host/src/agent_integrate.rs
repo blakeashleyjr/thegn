@@ -5,12 +5,11 @@
 //! does on the host, and seeds the everyday `thegn` skill into the agent's
 //! user-level skill folder:
 //!
-//! * **MCP.** Each agent's settings file in the sandbox `$HOME` gets thegn's two
-//!   marked, argv-only entries (`thegn`, `thegn-serve`). The command is the
-//!   in-sandbox resolver (`wire::SANDBOX_COMMAND`), never the host's path: the
-//!   settings carried up from the host name a path that does not exist there,
-//!   and the pass rewrites exactly the entries thegn marked. A foreign entry of
-//!   the same name, or a file that does not parse, is left untouched.
+//! * **MCP.** Remove thegn's marked entries from each agent's settings in the
+//!   sandbox. The resident bridge is host-managed and has no scoped control
+//!   endpoint for an in-sandbox agent, so wiring it would advertise tools that
+//!   cannot report back or dispatch. A foreign entry of the same name, or a
+//!   file that does not parse, is left untouched.
 //! * **Skill.** `<agent home>/skills/thegn/SKILL.md`, written only when absent
 //!   or an intact managed copy (the same proof `plan_seed` uses); a file the
 //!   user wrote or edited is never replaced.
@@ -78,22 +77,15 @@ fn layout(agent: &str) -> Option<RemoteLayout> {
     })
 }
 
-/// The new text of a sandbox settings file after wiring, or `None` when it is
-/// already wired exactly so (nothing to write). `Err` for a foreign entry or
-/// unparseable text.
-fn merged_settings(
+/// The new text of a sandbox settings file after removing thegn-managed MCP
+/// entries, or `None` when there is nothing to remove. `Err` for a foreign
+/// entry or unparseable text.
+fn without_thegn_settings(
     format: WireFormat,
     container: &[&str],
     body: &str,
 ) -> Result<Option<String>, String> {
-    let (text, outcomes) = wire::apply_all(
-        format,
-        body,
-        container,
-        wire::SANDBOX_COMMAND,
-        wire::SANDBOX_PREFIX,
-        false,
-    )?;
+    let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true)?;
     let changed = outcomes
         .iter()
         .any(|(_, o)| !matches!(o, wire::WireOutcome::Unchanged));
@@ -164,7 +156,7 @@ fn mkdir_parent(provider: &Provider, id: &str, path: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-fn wire_settings(
+fn remove_managed_settings(
     provider: &Provider,
     id: &str,
     path: &str,
@@ -176,8 +168,9 @@ fn wire_settings(
         .map(|b| String::from_utf8(b).map_err(|_| anyhow::anyhow!("{path} is not UTF-8")))
         .transpose()?
         .unwrap_or_default();
-    let merged = merged_settings(format, container, &body).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if let Some(text) = merged {
+    let cleaned =
+        without_thegn_settings(format, container, &body).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(text) = cleaned {
         mkdir_parent(provider, id, path)?;
         // Private like the login files beside it: a settings file may hold
         // account state, and an unchanged file never reaches here.
@@ -213,9 +206,11 @@ fn seed_skill(
     Ok(())
 }
 
-/// Wire MCP and seed the `thegn` skill for every known agent in `agents`
-/// inside the sandbox whose `$HOME` is `home`. `seed_skills` mirrors
-/// `[skills] enabled`. Best-effort: failures are warned, never returned.
+/// Remove stale thegn MCP wiring and seed the `thegn` skill for every known
+/// agent in `agents` inside the sandbox whose `$HOME` is `home`. Remote agents
+/// have no scoped control endpoint, so MCP wiring is intentionally omitted.
+/// `seed_skills` mirrors `[skills] enabled`. Best-effort: failures are warned,
+/// never returned.
 pub(crate) fn integrate_sandbox_agents(
     provider: &Provider,
     id: &str,
@@ -238,10 +233,11 @@ pub(crate) fn integrate_sandbox_agents(
             continue;
         }
         if let Some((rel, format, container)) = lay.mcp
-            && let Err(e) = wire_settings(provider, id, &format!("{home}/{rel}"), format, container)
+            && let Err(e) =
+                remove_managed_settings(provider, id, &format!("{home}/{rel}"), format, container)
         {
             thegn_core::msg::warn(&format!(
-                "agent integration ({agent}): mcp wire skipped: {e}"
+                "agent integration ({agent}): managed mcp cleanup skipped: {e}"
             ));
         }
         if let Some((rel, kind)) = lay.hooks
@@ -289,29 +285,53 @@ mod tests {
     }
 
     #[test]
-    fn settings_merge_is_idempotent_and_never_names_a_host_path() {
-        for (format, container, host) in [
+    fn managed_mcp_entries_are_removed_and_user_settings_are_preserved() {
+        for (format, container, host, user_setting) in [
             (
                 WireFormat::Json,
                 &["mcpServers"][..],
                 "{\"theme\":\"dark\"}",
+                "\"theme\": \"dark\"",
             ),
-            (WireFormat::Toml, &["mcp_servers"][..], "model = \"x\"\n"),
-            (WireFormat::Yaml, &["mcp_servers"][..], "model: x\n"),
+            (
+                WireFormat::Toml,
+                &["mcp_servers"][..],
+                "model = \"x\"\n",
+                "model = \"x\"",
+            ),
+            (
+                WireFormat::Yaml,
+                &["mcp_servers"][..],
+                "model: x\n",
+                "model: x",
+            ),
         ] {
-            let first = merged_settings(format, container, host).unwrap().unwrap();
-            assert!(first.contains("/bin/sh"), "{first}");
-            assert!(!first.contains("/home/"), "{first}");
+            let first = wire::apply_all(
+                format,
+                host,
+                container,
+                wire::SANDBOX_COMMAND,
+                wire::SANDBOX_PREFIX,
+                false,
+            )
+            .unwrap()
+            .0;
+            let cleaned = without_thegn_settings(format, container, &first)
+                .unwrap()
+                .unwrap();
+            assert!(!cleaned.contains("thegn-serve"), "{cleaned}");
+            assert!(!cleaned.contains("x-thegn-managed"), "{cleaned}");
             assert_eq!(
-                merged_settings(format, container, &first).unwrap(),
+                without_thegn_settings(format, container, &cleaned).unwrap(),
                 None,
-                "second pass is a no-op ({format:?})"
+                "second cleanup is a no-op ({format:?})"
             );
+            assert!(cleaned.contains(user_setting), "{cleaned}");
         }
     }
 
     #[test]
-    fn host_wired_entries_are_rewritten_and_foreign_ones_refused() {
+    fn remote_cleanup_removes_host_entries_and_refuses_foreign_ones() {
         let (host, _) = wire::apply_all(
             WireFormat::Json,
             "{}",
@@ -321,13 +341,13 @@ mod tests {
             false,
         )
         .unwrap();
-        let fixed = merged_settings(WireFormat::Json, &["mcpServers"], &host)
+        let fixed = without_thegn_settings(WireFormat::Json, &["mcpServers"], &host)
             .unwrap()
             .unwrap();
-        assert!(!fixed.contains("/home/u"), "{fixed}");
+        assert!(!fixed.contains("thegn"), "{fixed}");
         let foreign = "{\"mcpServers\":{\"thegn\":{\"command\":\"mine\"}}}";
-        assert!(merged_settings(WireFormat::Json, &["mcpServers"], foreign).is_err());
-        assert!(merged_settings(WireFormat::Json, &["mcpServers"], "{ nope").is_err());
+        assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], foreign).is_err());
+        assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], "{ nope").is_err());
     }
 
     #[test]
