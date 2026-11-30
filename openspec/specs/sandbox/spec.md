@@ -436,6 +436,38 @@ provisioning env rides the ssh transport's stdin.
 - **WHEN** the attach bridge finds no usable ledger record for an instance
 - **THEN** it re-resolves the IP via the vendor API and re-persists the record
 
+### Requirement: Provider exec resolves the worktree's configured environment
+
+`vercel-exec` SHALL resolve a sandbox to the Vercel environment selected by
+the worktree that owns its ledger record. The environment name, rather than a
+token fingerprint, SHALL select the provider configuration so projects that
+share a team and token remain distinct. `sprite-exec` SHALL use that worktree
+environment to disambiguate multiple environments matching the sandbox's
+ledger account. If ownership cannot be resolved, the bridge SHALL refuse and
+name `thegn env set <name> --worktree <path>` as the fix.
+
+#### Scenario: Two Vercel projects share a token
+
+- **WHEN** two Vercel environments use the same team and API token but have
+  different project IDs, and each sandbox is ledger-bound to its worktree
+- **THEN** each `vercel-exec` call uses the environment selected by its owning
+  worktree
+
+#### Scenario: Vercel sandbox owner is unknown
+
+- **WHEN** multiple Vercel environments are configured and the sandbox's
+  ledger owner cannot be mapped to a selected environment
+- **THEN** `vercel-exec` refuses and tells the user to bind the worktree with
+  `thegn env set <name> --worktree <path>`
+
+#### Scenario: Sprites environments share an account
+
+- **WHEN** multiple Sprites environments match a sandbox's ledger account
+  and the owning worktree has a selected Sprites environment
+- **THEN** `sprite-exec` uses that environment; when the worktree selection
+  cannot disambiguate the matching environments, it refuses and names the
+  worktree binding command
+
 ### Requirement: VPS instances are leak-safe by construction
 
 thegn SHALL write an intent record to the local instance ledger **before**
