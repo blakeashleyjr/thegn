@@ -96,6 +96,50 @@ impl SshSeed {
         Ok(run.stdout.bytes)
     }
 
+    /// Remove a recorded remote worktree directory after its commits were
+    /// pulled back. Returns `false` when the directory was already absent.
+    pub(crate) fn remove_worktree(&self, path: &str) -> anyhow::Result<bool> {
+        let remote_path = Path::new(path);
+        anyhow::ensure!(
+            remote_path.is_absolute()
+                && remote_path.components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                })
+                && remote_path.components().count() > 1,
+            "refusing to remove unsafe SSH worktree path {path:?}"
+        );
+        let quoted = sh_quote(path);
+        let script = format!(
+            "if [ -e {quoted} ] || [ -L {quoted} ]; then rm -rf -- {quoted} || exit $?; printf '%s\\n' TG-SSH-WORKTREE-REMOVED; else printf '%s\\n' TG-SSH-WORKTREE-ABSENT; fi"
+        );
+        let (code, output) = self.sh(&script)?;
+        anyhow::ensure!(
+            code == 0,
+            "removing SSH worktree {path} on {} failed (exit {code}): {}",
+            self.host(),
+            crate::provision_recover::stderr_gist(&output)
+        );
+        if output
+            .lines()
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-REMOVED")
+        {
+            Ok(true)
+        } else if output
+            .lines()
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-ABSENT")
+        {
+            Ok(false)
+        } else {
+            anyhow::bail!(
+                "removing SSH worktree {path} on {} returned no status marker",
+                self.host()
+            )
+        }
+    }
+
     /// Run `script` remotely with `input` on stdin, bounded by the
     /// `bundle_seed` step timeout. Returns the run and whether stdin was
     /// fully delivered.

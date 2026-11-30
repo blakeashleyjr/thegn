@@ -875,13 +875,15 @@ pub(crate) fn pull_back_ssh(
     env_name: &str,
     ssh: &thegn_core::remote::SshTarget,
     workdir: &str,
-) -> anyhow::Result<PullReport> {
+) -> anyhow::Result<CountedPull> {
     let _lock = pull_lock(worktree)?;
     let wt = Path::new(worktree);
     let branch = git_read(wt, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .ok()
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{worktree} is not on a branch; nothing to pull into"))?;
+        .context("read the local branch for SSH pull-back")?;
+    anyhow::ensure!(
+        !branch.is_empty(),
+        "{worktree} is not on a branch; nothing to pull into"
+    );
     let default_branch = thegn_core::worktree::default_branch_checked(wt);
     let merge_target = crate::integrate::main_checkout(wt)
         .map(|root| cfg.repo_merge_queue(&root).target_branch)
@@ -892,7 +894,10 @@ pub(crate) fn pull_back_ssh(
         &merge_target,
     )
     .map_err(anyhow::Error::msg)?;
-    let known_default = default_branch.as_deref().ok();
+    let known_default = match &default_branch {
+        Ok(branch) => Some(branch.as_str()),
+        Err(_) => None,
+    };
     let git = env_git_policy(cfg, env_name);
     check_pull_policy(&git, &branch, known_default, &merge_target).map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
@@ -942,7 +947,7 @@ pub(crate) fn pull_back_ssh(
         }
     })();
     remove_stage_dir_with(&transport, &dir);
-    let (outcome, _) = result?;
+    let (outcome, dirty) = result?;
     let push = match (
         &outcome,
         push_decision(&git, &branch, known_default, &merge_target),
@@ -953,11 +958,14 @@ pub(crate) fn pull_back_ssh(
         }
         _ => None,
     };
-    Ok(PullReport {
-        branch,
-        outcome,
-        push,
-    })
+    Ok((
+        PullReport {
+            branch,
+            outcome,
+            push,
+        },
+        dirty,
+    ))
 }
 
 /// Whether a stored `location` value is a managed-provider location. Ssh
@@ -1989,7 +1997,7 @@ mod tests {
         git(&remote, &["add", "remote.txt"]);
         git(&remote, &["commit", "-q", "-m", "remote commit"]);
         let remote_head = git(&remote, &["rev-parse", "HEAD"]);
-        let report = pull_back_ssh(
+        let (report, dirty) = pull_back_ssh(
             &thegn_core::config::Config::default(),
             local.to_str().unwrap(),
             "ssh-test",
@@ -1997,6 +2005,7 @@ mod tests {
             remote.to_str().unwrap(),
         )
         .expect("SSH worktree pull succeeds");
+        assert_eq!(dirty, Some(0));
         assert!(
             matches!(report.outcome, PullOutcome::FastForwarded { .. }),
             "{report:?}"
@@ -2022,7 +2031,7 @@ mod tests {
         std::fs::write(remote.join("remote.txt"), "remote commit\n").unwrap();
         git(&remote, &["add", "remote.txt"]);
         git(&remote, &["commit", "-q", "-m", "remote commit"]);
-        let report = pull_back_ssh(
+        let (report, dirty) = pull_back_ssh(
             &thegn_core::config::Config::default(),
             local.to_str().unwrap(),
             "ssh-test",
@@ -2030,9 +2039,28 @@ mod tests {
             remote.to_str().unwrap(),
         )
         .expect("divergence is reported without moving the lane branch");
+        assert_eq!(dirty, Some(0));
         assert!(matches!(report.outcome, PullOutcome::Diverged { .. }));
         assert!(report.summary().contains("not a descendant"));
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_worktree_removal_reports_removed_and_absent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = root.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("work.txt"), "preserve until pull\n").unwrap();
+        let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
+        let transport = crate::ssh_seed::SshSeed::new(ssh);
+
+        assert!(transport.remove_worktree(remote.to_str().unwrap()).unwrap());
+        assert!(!remote.exists());
+        assert!(!transport.remove_worktree(remote.to_str().unwrap()).unwrap());
+        assert!(transport.remove_worktree("/").is_err());
     }
 
     #[test]

@@ -809,6 +809,36 @@ via an implicit anonymous host whose install consent is `never`.
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
 
+### Requirement: SSH worktree commits can be pulled back and cleaned up
+
+For an SSH env whose worktree is recorded at a remote path, `thegn env pull`
+SHALL fetch the remote branch and fast-forward the local lane branch only when
+the remote head is a descendant and the local checkout is clean. A divergent
+or locally dirty checkout SHALL be retained in a scratch ref and reported
+without moving the lane branch. `thegn env down` SHALL use the same pull gates,
+retain the remote directory when the pull cannot safely advance the local
+branch, and otherwise remove the remote directory and clear its recorded
+location so a later `env up` can seed it again.
+
+#### Scenario: Pull commits from an SSH worktree
+
+- **WHEN** an SSH worktree has a commit absent from its local lane branch and
+  that commit descends from the local tip
+- **THEN** `thegn env pull` fast-forwards the local lane branch to that commit
+
+#### Scenario: SSH teardown preserves a divergent worktree
+
+- **WHEN** the remote SSH worktree has diverged from the local lane branch
+- **THEN** `thegn env down` reports the divergence and keeps the remote
+  directory for reconciliation
+
+#### Scenario: SSH teardown removes a pulled worktree
+
+- **WHEN** the remote SSH worktree is up to date or fast-forwards the local
+  lane branch
+- **THEN** `thegn env down` reports the pull result and whether the remote
+  directory was removed, and clears the recorded remote location
+
 ### Requirement: Host state is inspectable and failures are actionable
 
 thegn SHALL surface each host's state (state-machine position, runtime info,
