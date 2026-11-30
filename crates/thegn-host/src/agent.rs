@@ -3392,6 +3392,68 @@ fn provision_provider_env_inner(
     mode: ProvisionMode,
     progress: &mut impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
+    let mut created_sandbox = None;
+    let result = provision_provider_env_inner_run(
+        cfg,
+        worktree,
+        env_name,
+        name_override,
+        mode,
+        progress,
+        &mut created_sandbox,
+    );
+    finish_provisioning_with_rollback(result, created_sandbox)
+}
+
+fn finish_provisioning_with_rollback(
+    result: anyhow::Result<ProvisionOutcome>,
+    created_sandbox: Option<ProvisionedSandbox>,
+) -> anyhow::Result<ProvisionOutcome> {
+    match result {
+        Ok(outcome) if outcome.provisioned => {
+            if let Some(sandbox) = created_sandbox {
+                sandbox.commit();
+            }
+            Ok(outcome)
+        }
+        Ok(outcome) => match created_sandbox {
+            Some(mut sandbox) => match sandbox.rollback() {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "provider provisioning did not complete; newly created sandbox {} was destroyed",
+                    sandbox.name
+                )),
+                Err(destroy_error) => Err(anyhow::anyhow!(
+                    "provider provisioning did not complete; newly created sandbox {} could not be destroyed: {destroy_error:#}",
+                    sandbox.name
+                )),
+            },
+            None => Ok(outcome),
+        },
+        Err(error) => match created_sandbox {
+            Some(mut sandbox) => match sandbox.rollback() {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "{error:#}; newly created sandbox {} was destroyed after provisioning failed",
+                    sandbox.name
+                )),
+                Err(destroy_error) => Err(anyhow::anyhow!(
+                    "{error:#}; newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
+                    sandbox.name
+                )),
+            },
+            None => Err(error),
+        },
+    }
+}
+
+fn provision_provider_env_inner_run(
+    cfg: &Config,
+    worktree: &str,
+    env_name: &str,
+    name_override: Option<&str>,
+    mode: ProvisionMode,
+    progress: &mut impl FnMut(&[ProvisionStepView]),
+    created_sandbox: &mut Option<ProvisionedSandbox>,
+) -> anyhow::Result<ProvisionOutcome> {
     use thegn_core::envplan::{self, EnvPlan, PlanOpts, StepKind};
     use thegn_core::model_credential_consent::Launch;
     use thegn_core::provision_journal::{self as journal, Phase};
@@ -3607,6 +3669,20 @@ fn provision_provider_env_inner(
         }
     };
     tracing::debug!(target: "thegn::startup", %id, created, "sandbox ensured");
+    if created {
+        let destroy_config = pc.clone();
+        let provisioned_name = id.clone();
+        *created_sandbox = provision_guard_for_ensure_result(
+            true,
+            id.clone(),
+            Box::new(move |sandbox_name| {
+                let destroy_provider = provider_for_named(&destroy_config, sandbox_name)
+                    .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
+                block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })
+            }),
+        );
+        tracing::debug!(target: "thegn::startup", %provisioned_name, "registered new sandbox rollback guard");
+    }
 
     // A freshly created sprite cold-boots (Firecracker) for a few seconds; gate the
     // first fs/exec on a bounded readiness probe so we don't race the boot — the
@@ -4046,6 +4122,10 @@ fn provision_provider_env_inner(
                 "credential-free provider: stripped credential-bearing provision steps"
             );
         }
+    }
+
+    if let Some(hint) = nix_egress_hint(kind, pc, &plan) {
+        anyhow::bail!("{hint}");
     }
 
     // Host-parity (Phase 2): push the host's home-shell closure to the configured
@@ -5328,6 +5408,13 @@ impl ProvisionedSandbox {
     fn commit(mut self) {
         self.destroy = None;
     }
+
+    fn rollback(&mut self) -> anyhow::Result<()> {
+        match self.destroy.take() {
+            Some(destroy) => destroy(&self.name),
+            None => Ok(()),
+        }
+    }
 }
 
 fn provision_guard_for_ensure_result(
@@ -5347,10 +5434,48 @@ impl Drop for ProvisionedSandbox {
                 target: "thegn::sandbox",
                 %error,
                 name = %self.name,
-                "could not destroy a provider sandbox created by a refused launch"
+                "could not destroy a provider sandbox created by a failed operation"
             );
         }
     }
+}
+
+fn nix_egress_hint(
+    kind: thegn_core::config::EnvProviderKind,
+    pc: &thegn_core::config::EnvProviderConfig,
+    plan: &[thegn_core::envplan::ProvisionStep],
+) -> Option<String> {
+    if kind != thegn_core::config::EnvProviderKind::Vercel
+        || !plan.iter().any(|step| step.id == "nix")
+    {
+        return None;
+    }
+    let allowed = thegn_core::vercel::egress::resolve(pc.egress, &pc.egress_allow).ok()?;
+    let required = [
+        "nixos.org",
+        "cache.nixos.org",
+        "releases.nixos.org",
+        "github.com",
+    ];
+    if required.iter().all(|host| {
+        allowed.iter().any(|entry| {
+            entry == "*"
+                || entry == host
+                || entry
+                    .strip_prefix("*.")
+                    .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+        })
+    }) {
+        return None;
+    }
+    Some(
+        "Nix provisioning requires network egress to nixos.org, cache.nixos.org, \
+         releases.nixos.org, and github.com. The Vercel provider's `egress` policy blocks \
+         one or more of those hosts; add them to `egress_allow` in [env.<name>.provider]: \
+         egress_allow = [\"nixos.org\", \"cache.nixos.org\", \
+         \"releases.nixos.org\", \"github.com\"]"
+            .to_string(),
+    )
 }
 
 /// Warm-on-open (8-E): for a provider env with `auto_provision`, create the
