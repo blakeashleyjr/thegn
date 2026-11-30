@@ -1522,8 +1522,8 @@
       "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [],
-      "untracked_rationale": "Linear THE-2787 is outside the checked-in active issue inventory; the tracker daemon was unavailable during this review, so its project mapping could not be confirmed.",
-      "summary": "Capture inner cursor visibility with pane snapshots and hide the host cursor until each frame has painted its final caret."
+      "untracked_rationale": "Linear THE-2787 and THE-2780 are outside the checked-in active issue inventory; the tracker daemon was unavailable during this review, so their project mappings could not be confirmed.",
+      "summary": "Capture pane cursor visibility and DECSCUSR shape/blink with snapshots; hide the host cursor during frame painting and restore the resolved caret at frame end."
     },
     {
       "change": "hide-zero-fleet-meter",
