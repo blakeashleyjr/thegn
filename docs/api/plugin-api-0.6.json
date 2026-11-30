@@ -1,6 +1,7 @@
 {
   "definitions": {
     "Action": {
+      "description": "A command offered to the user, identified by `id`. `binding` gives the routing target and optional precondition for the event it produces. `disabled_reason` explains why `disabled` is set.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
@@ -422,6 +423,7 @@
       "type": "object"
     },
     "AppView": {
+      "description": "A complete app view sent by a plugin: one widget tree plus a status line.\n\n`revision` is a plugin-chosen counter for this view. `state_scope` names the state the view belongs to; it is capped at 256 bytes and must not contain control characters. Call `validate` before rendering a view from a plugin.",
       "properties": {
         "revision": {
           "format": "uint64",
@@ -506,6 +508,7 @@
       ]
     },
     "ChoiceOption": {
+      "description": "One option of a choice field. `value` is the raw form value; `id` is the routing identity.",
       "properties": {
         "disabled": {
           "default": false,
@@ -726,6 +729,7 @@
       ]
     },
     "Field": {
+      "description": "One input of a `Widget::Form`. `value` holds the current content; `error` and `helper` are display text. `choices` lists the options offered to the user.",
       "properties": {
         "choices": {
           "items": {
@@ -779,6 +783,7 @@
       "type": "object"
     },
     "FieldKind": {
+      "description": "The input type of a form `Field`. `Text` is the default.",
       "enum": [
         "text",
         "choice",
@@ -844,6 +849,7 @@
       "description": "One NDJSON line, either direction. A line with `method` is a message (request when it carries `id`, notification otherwise); a line with `result` or `error` is a response. A bare `{\"method\": …}` still decodes as a v0.1 message."
     },
     "GridCell": {
+      "description": "A cell of a `Widget::Grid` at position `x`, `y` with the given `span`.",
       "properties": {
         "span": {
           "$ref": "#/definitions/Span"
@@ -984,6 +990,7 @@
       ]
     },
     "Item": {
+      "description": "One row of a `Widget::List`. `depth` is the indentation level (0 for top level).",
       "properties": {
         "depth": {
           "default": 0,
@@ -1448,6 +1455,7 @@
       "type": "object"
     },
     "PresentationState": {
+      "description": "The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready.",
       "enum": [
         "loading",
         "empty",
@@ -1683,6 +1691,7 @@
       "type": "object"
     },
     "SplitChild": {
+      "description": "A child of a `Widget::WeightedSplit`. `weight` sets its share of the space and `min_size` its minimum size.",
       "properties": {
         "min_size": {
           "format": "uint16",
@@ -1750,6 +1759,7 @@
       "type": "object"
     },
     "TableColumn": {
+      "description": "A column of a `Widget::Table`. `sortable` marks whether the user may sort by it.",
       "properties": {
         "id": {
           "type": "string"
@@ -1777,6 +1787,7 @@
       "type": "object"
     },
     "TableRow": {
+      "description": "A row of a `Widget::Table`. `cells` holds the cell text in column order.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
@@ -1805,6 +1816,7 @@
       "type": "object"
     },
     "TreeItem": {
+      "description": "A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
@@ -1865,6 +1877,7 @@
       "type": "object"
     },
     "Widget": {
+      "description": "One node of an app view's widget tree, tagged by `kind` on the wire.\n\nEvery variant carries an `id` that must be unique within the view; see `AppView::validate`. `Split` and `WeightedSplit` hold child widgets; use `child_widgets` to walk both kinds.",
       "oneOf": [
         {
           "properties": {

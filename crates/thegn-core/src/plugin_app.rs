@@ -8,6 +8,11 @@ pub use events::*;
 #[cfg(test)]
 mod validation_tests;
 
+/// A complete app view sent by a plugin: one widget tree plus a status line.
+///
+/// `revision` is a plugin-chosen counter for this view. `state_scope` names the
+/// state the view belongs to; it is capped at 256 bytes and must not contain
+/// control characters. Call `validate` before rendering a view from a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppView {
     #[serde(default)]
@@ -18,6 +23,7 @@ pub struct AppView {
     pub status: String,
 }
 
+/// One row of a `Widget::List`. `depth` is the indentation level (0 for top level).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Item {
     pub id: String,
@@ -26,6 +32,8 @@ pub struct Item {
     pub depth: u16,
 }
 
+/// One input of a `Widget::Form`. `value` holds the current content; `error` and
+/// `helper` are display text. `choices` lists the options offered to the user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Field {
     #[serde(default)]
@@ -50,6 +58,9 @@ pub struct Field {
     pub choices: Vec<ChoiceOption>,
 }
 
+/// A command offered to the user, identified by `id`. `binding` gives the routing
+/// target and optional precondition for the event it produces. `disabled_reason`
+/// explains why `disabled` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Action {
     #[serde(default)]
@@ -63,6 +74,11 @@ pub struct Action {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// One node of an app view's widget tree, tagged by `kind` on the wire.
+///
+/// Every variant carries an `id` that must be unique within the view; see
+/// `AppView::validate`. `Split` and `WeightedSplit` hold child widgets; use
+/// `child_widgets` to walk both kinds.
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Widget {
     Split {
@@ -152,6 +168,7 @@ pub enum Widget {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// The input type of a form `Field`. `Text` is the default.
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     #[default]
@@ -163,6 +180,7 @@ pub enum FieldKind {
     DateTime,
 }
 
+/// One option of a choice field. `value` is the raw form value; `id` is the routing identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChoiceOption {
     pub id: String,
@@ -174,6 +192,8 @@ pub struct ChoiceOption {
     pub disabled: bool,
 }
 
+/// A child of a `Widget::WeightedSplit`. `weight` sets its share of the space
+/// and `min_size` its minimum size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SplitChild {
     pub widget: Box<Widget>,
@@ -181,6 +201,7 @@ pub struct SplitChild {
     pub min_size: u16,
 }
 
+/// A column of a `Widget::Table`. `sortable` marks whether the user may sort by it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TableColumn {
     pub id: String,
@@ -190,6 +211,7 @@ pub struct TableColumn {
     pub sortable: bool,
 }
 
+/// A row of a `Widget::Table`. `cells` holds the cell text in column order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TableRow {
     pub id: String,
@@ -200,6 +222,7 @@ pub struct TableRow {
     pub disabled: bool,
 }
 
+/// A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TreeItem {
     pub id: String,
@@ -213,6 +236,7 @@ pub struct TreeItem {
     pub expanded: bool,
 }
 
+/// The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PresentationState {
@@ -224,6 +248,7 @@ pub enum PresentationState {
     Ready,
 }
 
+/// A cell of a `Widget::Grid` at position `x`, `y` with the given `span`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GridCell {
     pub x: u16,
@@ -232,6 +257,7 @@ pub struct GridCell {
 }
 
 impl Widget {
+    /// Returns the id of this widget. Ids must be unique within one view.
     pub fn id(&self) -> &str {
         match self {
             Self::Split { id, .. }
@@ -248,7 +274,9 @@ impl Widget {
             | Self::Presentation { id, .. } => id,
         }
     }
-    /// Traverse both legacy and constrained splits without flattening ownership.
+    /// Iterates over the direct children of a `Split` or `WeightedSplit`, in order.
+    /// Children are borrowed, not copied, so the tree keeps ownership.
+    /// Other variants yield nothing.
     pub fn child_widgets(&self) -> impl Iterator<Item = &Widget> {
         let weighted = match self {
             Self::WeightedSplit { children, .. } => children.as_slice(),
@@ -258,6 +286,8 @@ impl Widget {
             .iter()
             .chain(weighted.iter().map(|c| c.widget.as_ref()))
     }
+    /// Returns the children of a `Split` only. A `WeightedSplit` is not included here;
+    /// use `child_widgets` to walk both kinds. Other variants return an empty slice.
     pub fn children(&self) -> &[Widget] {
         match self {
             Self::Split { children, .. } => children,
@@ -267,8 +297,11 @@ impl Widget {
 }
 
 impl AppView {
-    /// Bound the work performed by the synchronous host renderer. The transport
-    /// separately caps encoded messages at one MiB.
+    /// Checks the view before the host renders it. Returns `Err` with a short
+    /// message when the status or `state_scope` is unsafe, when widget ids are
+    /// empty or repeated, or when the tree exceeds the limits: depth 12, 2048
+    /// widgets, and 65536 entries in total. The transport separately caps
+    /// encoded messages at one MiB. Does not modify the view.
     pub fn validate(&self) -> Result<(), String> {
         if !safe_text(&self.status)
             || self.state_scope.len() > 256
