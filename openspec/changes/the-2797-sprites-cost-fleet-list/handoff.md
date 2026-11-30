@@ -45,5 +45,5 @@ Mac` (SSH says the repository could not be accessed). No local build or tests
 ## Remaining
 
 Run host clippy and the three focused tests through the Mac bridge once SSH
-access to `ws-mac-1` is available. Confirm whether the task's Linear handoff and
+access to the Mac build host is available. Confirm whether the task's Linear handoff and
 AgentMemory should be updated when the thegn daemon is reachable.

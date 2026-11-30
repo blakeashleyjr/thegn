@@ -11,7 +11,7 @@
 
 ## Verification
 
-`rustfmt --edition 2024` and `git diff --check` completed locally. Per the lane instructions, compile, clippy, and test commands were sent through the Mac bridge, but each stopped before execution: `macrun.sh` could not push base commit `b17ea2701fc2f37dfecce215cc8b31318b7f9288` to `ws-mac-1` and reported “Please make sure you have the correct access rights and the repository exists.” Commands attempted:
+`rustfmt --edition 2024` and `git diff --check` completed locally. Per the lane instructions, compile, clippy, and test commands were sent through the Mac bridge, but each stopped before execution: `macrun.sh` could not push base commit `b17ea2701fc2f37dfecce215cc8b31318b7f9288` to the Mac build host and reported “Please make sure you have the correct access rights and the repository exists.” Commands attempted:
 
 - `cargo nextest run -p thegn-core validate_rejects_control_characters_in_path_settings_and_ssh_host`
 - `cargo nextest run -p thegn-core config_writer_rejects_unsafe_path_and_host_values`
