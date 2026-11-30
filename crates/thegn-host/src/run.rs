@@ -510,50 +510,6 @@ fn since_process_ms() -> u64 {
         .map_or(0, |t| t.elapsed().as_millis() as u64)
 }
 
-/// Ask once per repo whether to install the merge-guard hook, and remember the
-/// answer in the repo's git dir. Silent when already answered, when a guard of
-/// ours is already installed, outside a git repo, or without an interactive
-/// terminal (the hook then stays uninstalled and nothing is modified).
-fn ask_merge_guard_consent() {
-    use std::io::{BufRead, IsTerminal, Write};
-    use thegn_core::merge_guard as mg;
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    let common = thegn_core::util::git_common_dir(&cwd);
-    if !common.is_dir() {
-        return;
-    }
-    let ask = mg::decide(
-        true,
-        mg::ours_present(&common.join("hooks")),
-        mg::consent(&common),
-    ) == mg::Decision::Ask;
-    if !ask || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return;
-    }
-    let mut out = std::io::stdout();
-    if write!(
-        out,
-        "thegn can install a `pre-merge-commit` hook in {}/hooks that refuses a raw \
-         `git merge` of the main checkout from inside a sandbox (it points at `thegn \
-         integrate`). Install it? [y/N] ",
-        common.display()
-    )
-    .is_err()
-        || out.flush().is_err()
-    {
-        return;
-    }
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line).is_err() {
-        return;
-    }
-    let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-    if let Err(e) = mg::record_consent(&common, yes) {
-        tracing::debug!(target: "thegn::startup", error = %e, "merge-guard consent not saved");
-    }
-}
-
 pub async fn main(
     cli: crate::Cli,
     admitted: std::sync::Arc<thegn_core::config_admission::AdmittedConfig>,
@@ -662,12 +618,6 @@ pub async fn main(
     // points at the log file.
     if let Some(g) = &_stderr_guard {
         g.register_crash_notice();
-    }
-
-    // Ask before touching a repo's hooks (cooked terminal, before the compositor
-    // owns the screen). The answer is remembered per repo; see `merge_guard`.
-    if admitted.config().git.merge_guard {
-        ask_merge_guard_consent();
     }
 
     let caps = Capabilities::new_from_env().context("term capabilities")?;

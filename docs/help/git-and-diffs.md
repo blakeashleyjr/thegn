@@ -297,12 +297,12 @@ launch.
 
 thegn can install a `pre-merge-commit` hook in the repo's shared hooks
 directory. It refuses a raw `git merge` of the main checkout from inside a
-sandbox and points at `thegn integrate`. thegn never installs it silently:
-on an interactive start in a repo it has not asked about, it asks once and
-remembers your answer in the git directory (`thegn-merge-guard`). A
-non-interactive start with no answer leaves your hooks untouched. To change
-your mind, edit that file (`yes` or `no`) or set `[git] merge_guard = false`.
-`thegn doctor` reports the hook's state.
+sandbox and points at `thegn integrate`. Startup never prompts on the raw
+terminal or installs the hook without recorded consent. Until consent is
+recorded, your hooks are left untouched. To enable it, write `yes` to
+`thegn-merge-guard` in the git directory; write `no` to record that choice, or
+set `[git] merge_guard = false` to disable the feature. `thegn doctor` reports
+the hook's state.
 
 ## Landing work
 
