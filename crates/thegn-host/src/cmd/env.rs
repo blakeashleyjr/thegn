@@ -4004,7 +4004,6 @@ mod set_location_tests {
 mod ssh_down_tests {
     use super::down_ssh;
     use std::path::Path;
-    use std::process::Command;
     use thegn_core::config::Config;
     use thegn_core::db::Db;
     use thegn_core::placement::{Placement, SshPlacement, TransportKind};
@@ -4013,9 +4012,8 @@ mod ssh_down_tests {
 
     #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = thegn_core::util::git_cmd(dir)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("run git");

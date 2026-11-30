@@ -26,7 +26,7 @@
 - `git diff --check`: passed.
 - Mac bridge targeted nextest and core Clippy could not run: the bridge failed
   to ship this worktree to the Mac (`Please make sure you have the correct
-  access rights and the repository exists`).
+access rights and the repository exists`).
 
 ## Open work
 

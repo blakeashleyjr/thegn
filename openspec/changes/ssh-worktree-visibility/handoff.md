@@ -18,7 +18,7 @@
 - `rustfmt` and `git diff --check` completed. The Mac bridge check, clippy,
   and nextest commands each stopped before compilation because the bridge could
   not push the base commit (`Please make sure you have the correct access
-  rights and the repository exists`). No local Cargo command was run.
+rights and the repository exists`). No local Cargo command was run.
 - The OpenSpec change and delivery index remain active because last-attach time
   is not persisted by the current worktree or attach records. Persisting and
   reporting that timestamp remains open.

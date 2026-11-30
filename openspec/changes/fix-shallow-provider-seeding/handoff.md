@@ -24,7 +24,7 @@
 - `nix develop -c just quick thegn-host` could not enter the dev shell because
   Nix could not create its fetcher lock under the read-only cache filesystem.
 - `cargo fmt --all --check`, `git diff --check`, `python3
-  scripts/delivery_state.py validate`, and
+scripts/delivery_state.py validate`, and
   `openspec validate fix-shallow-provider-seeding --type change` passed.
 - Focused `cargo nextest` could not complete outside Nix: the default feature
   build hit the unavailable `sccache`/C headers; the no-default-feature retry
