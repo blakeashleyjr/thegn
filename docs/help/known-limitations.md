@@ -94,8 +94,10 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   elsewhere in home remain visible, and it is not a boundary against a hostile
   agent. The opt-in `sealed` profile hides all of `$HOME`. See [[sandboxing]]
   and [[sandbox-profiles]].
-- **Native plugins run unsandboxed as your user.** Enable only plugins you
-  trust; see [[plugins]].
+- **Plugins are sandboxed only on Linux.** There a plugin runs under bwrap
+  unless you set `trusted_native = true`; on macOS and other platforms a
+  plugin is refused unless you set it, and a `trusted_native` plugin runs
+  unsandboxed as your user. Enable only plugins you trust; see [[plugins]].
 - **Local bind sources are not bound to the inode the backend consumes.**
   bwrap and systemd resolve source pathnames during launch. For OCI launches,
   thegn refuses local writable sources whose final component is a symlink, then

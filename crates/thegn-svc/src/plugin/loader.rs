@@ -166,6 +166,15 @@ impl AdmittedPluginSet {
 /// Discover and admit a plugin set once. Every decision and digest refers to
 /// the same manifest bytes read during discovery.
 pub fn admit(cfg: &Config, config_dir: &Path) -> AdmittedPluginSet {
+    admit_with_backend(cfg, config_dir, &super::sandbox::detect_backend())
+}
+
+/// [`admit`] against an explicit plugin sandbox backend.
+pub fn admit_with_backend(
+    cfg: &Config,
+    config_dir: &Path,
+    backend: &super::sandbox::Backend,
+) -> AdmittedPluginSet {
     let (loaded, broken, source_digests) = discover_with_digests(cfg, config_dir);
     let mut set_problems = broken;
     set_problems.extend(duplicate_id_problems(
@@ -221,10 +230,11 @@ pub fn admit(cfg: &Config, config_dir: &Path) -> AdmittedPluginSet {
                 }
             };
             match validated {
-                PluginDecision::Admitted(manifest) => native_trust_refusal(&plugin).map_or(
-                    PluginDecision::Admitted(manifest),
-                    PluginDecision::RefusedUntrusted,
-                ),
+                PluginDecision::Admitted(manifest) => native_trust_refusal_with(&plugin, backend)
+                    .map_or(
+                        PluginDecision::Admitted(manifest),
+                        PluginDecision::RefusedUntrusted,
+                    ),
                 other => other,
             }
         };
@@ -749,11 +759,22 @@ pub fn check_loaded(loaded: &[LoadedPlugin], broken: Vec<SpecProblem>) -> Vec<Sp
     out
 }
 
-/// Refuse one enabled native plugin until subprocess isolation is available.
+/// Refuse one enabled, non-`trusted_native` plugin this host cannot sandbox
+/// (THE-536C): the backend is missing, or a declared capability is one the
+/// sandbox cannot enforce. `None` when it may load sandboxed (or is trusted).
 pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
+    native_trust_refusal_with(plugin, &super::sandbox::detect_backend())
+}
+
+/// [`native_trust_refusal`] against an explicit backend.
+pub fn native_trust_refusal_with(
+    plugin: &LoadedPlugin,
+    backend: &super::sandbox::Backend,
+) -> Option<SpecProblem> {
     if !plugin.spec.enabled || plugin.spec.trusted_native {
         return None;
     }
+    let why = super::sandbox::unenforceable(plugin, backend)?;
     let declared = plugin
         .spec
         .manifest
@@ -765,22 +786,23 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
     let problem = if plugin.dir.is_some() {
         format!(
             concat!(
-                "refused: this host does not enforce filesystem, network, or process ",
-                "restrictions for plugin capabilities [{}]; move this plugin directory ",
-                "out of plugins/ (or remove its plugin.toml), then declare it as a ",
+                "refused: {}, so filesystem, network, and process restrictions cannot be ",
+                "enforced on plugin subprocesses for capabilities [{}]; move this plugin ",
+                "directory out of plugins/ (or remove its plugin.toml), then declare it as a ",
                 "[[plugins]] entry with absolute command and cwd paths and ",
-                "trusted_native = true to run it with your full user authority"
+                "trusted_native = true to run it unsandboxed with your full user authority"
             ),
-            declared
+            why, declared
         )
     } else {
         format!(
             concat!(
-                "refused: this host does not enforce filesystem, network, or process ",
-                "restrictions for plugin capabilities [{}]; add trusted_native = true ",
-                "to the [[plugins]] entry to run it with your full user authority"
+                "refused: {}, so filesystem, network, and process restrictions cannot be ",
+                "enforced on plugin subprocesses for capabilities [{}]; add ",
+                "trusted_native = true to the [[plugins]] entry to run it unsandboxed with ",
+                "your full user authority"
             ),
-            declared
+            why, declared
         )
     };
     Some(SpecProblem {
@@ -789,11 +811,44 @@ pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
     })
 }
 
+/// The `containment` label for one admitted plugin: `bwrap` when it is
+/// enabled, admitted and not trusted-native (so it launches sandboxed),
+/// `none` otherwise.
+pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
+    let plugin = &admitted.plugin;
+    if plugin.spec.enabled
+        && !plugin.spec.trusted_native
+        && matches!(admitted.decision, PluginDecision::Admitted(_))
+    {
+        super::sandbox::CONTAINMENT_BWRAP
+    } else {
+        super::sandbox::CONTAINMENT_NONE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fmt::Write as _;
     use thegn_core::plugin_api::{ApiVersion, Contribution, ExtensionPoint, PluginManifest};
+
+    /// The missing-backend reason these tests admit against, so they behave
+    /// the same on a host with a working bwrap (THE-536C).
+    const MISSING_WHY: &str = "test: no plugin sandbox backend";
+
+    fn missing_backend() -> crate::plugin::sandbox::Backend {
+        crate::plugin::sandbox::Backend::Missing(MISSING_WHY.to_string())
+    }
+
+    /// Shadows the glob-imported `admit`: admission without a sandbox backend.
+    fn admit(cfg: &Config, config_dir: &Path) -> AdmittedPluginSet {
+        admit_with_backend(cfg, config_dir, &missing_backend())
+    }
+
+    /// Shadows the glob-imported `native_trust_refusal` the same way.
+    fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
+        native_trust_refusal_with(plugin, &missing_backend())
+    }
 
     fn spec(id: &str, command: Vec<String>) -> PluginSpec {
         PluginSpec {
@@ -1682,8 +1737,9 @@ cadence = { kind = "interval", millis = 250 }
         assert!(
             problem
                 .problem
-                .contains("does not enforce filesystem, network, or process")
+                .contains("filesystem, network, and process restrictions")
         );
+        assert!(problem.problem.contains(MISSING_WHY));
     }
 
     #[test]
@@ -1699,7 +1755,12 @@ cadence = { kind = "interval", millis = 250 }
         };
 
         let problem = native_trust_refusal(&plugin).expect("surface grants do not sandbox code");
-        assert!(problem.problem.contains("filesystem, network, or process"));
+        assert!(
+            problem
+                .problem
+                .contains("filesystem, network, and process restrictions")
+        );
+        assert!(problem.problem.contains(MISSING_WHY));
         assert!(problem.problem.contains("trusted_native = true"));
     }
 
@@ -1781,8 +1842,9 @@ cadence = { kind = "interval", millis = 250 }
             assert!(
                 problem
                     .problem
-                    .contains("does not enforce filesystem, network, or process")
+                    .contains("filesystem, network, and process restrictions")
             );
+            assert!(problem.problem.contains(MISSING_WHY));
             assert!(problem.problem.contains("plugin subprocesses"));
         }
     }

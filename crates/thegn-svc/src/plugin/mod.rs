@@ -20,6 +20,7 @@ pub mod loader;
 pub(crate) mod platform;
 pub mod proc;
 pub mod provider;
+pub mod sandbox;
 pub mod session;
 
 pub use ci_provider::PluginCiProvider;
@@ -29,4 +30,5 @@ pub use loader::{
 };
 pub use proc::{PluginError, PluginRun, spawn_ndjson, spawn_ndjson_cancellable};
 pub use provider::{BridgeError, BridgeStats, PluginIssueBackend, ProviderBridge};
+pub use sandbox::{PluginLaunch, resolve_launch};
 pub use session::{ResidentSession, ResidentSupervisor, SessionEvent, SessionWriter};

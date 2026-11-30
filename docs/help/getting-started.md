@@ -93,7 +93,8 @@ remain readable, as do `~/.ssh`, cloud credentials and the network, so
 `standard` is an accident guard, not a security boundary. `sealed` hides `$HOME`
 and the network but shares toolchain caches read-only. Only interactive panes
 are sandboxed: headless agent runs, the queue, the merge gate, tests and
-language servers run on the host. Native plugins run unsandboxed. If no
+language servers run on the host. Plugins run in the plugin sandbox on Linux
+and need `trusted_native = true` elsewhere (see [[plugins]]). If no
 sandbox backend is usable, the launch is refused; set `[sandbox] enabled = false`
 to opt out. On a clean Mac with no backend (Apple `container`, podman or docker),
 the refusal and `thegn doctor` name the missing backend and the fix, for example

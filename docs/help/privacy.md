@@ -124,8 +124,9 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   or built-in base image; a devcontainer build runs the Dockerfile you provide.
   The fetch is performed by your container engine.
 - **Plugins — plugin configuration:** plugins are ordinary programs running
-  unsandboxed as your account, so they may make their own network requests;
-  thegn cannot tell you what they send. See [[plugins]].
+  as your account. On Linux a plugin has no network unless it declares
+  `network:any` or is `trusted_native`; such a plugin may make its own network
+  requests, and thegn cannot tell you what it sends. See [[plugins]].
 - **Model proxy — `[model_proxy]`:** `tgproxy` is an opt-in component you
   configure with provider endpoints and secret references; it is not part of
   the stable shell.

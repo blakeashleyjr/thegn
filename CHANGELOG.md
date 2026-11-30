@@ -16,7 +16,15 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Security
 
-- Plugins are refused at launch unless their `[[plugins]]` entry sets `trusted_native = true`, because plugin filesystem, network and process isolation is not available yet. Add the flag to keep using a plugin you trust.
+- Plugins without `trusted_native = true` now run in a bwrap sandbox on Linux
+  and load without that flag: the host is read-only, your home directory,
+  thegn's own directories and the runtime and control-socket directories are
+  hidden, the network is off, and child processes stay inside. A plugin sees
+  its own directory, its state directory, and only the paths its `fs:`
+  capabilities name; `network:any` turns the network on. When bwrap is
+  missing, on macOS (no `sandbox-exec` plugin profile yet), or for a
+  capability the sandbox cannot enforce, thegn refuses the plugin and names
+  the missing piece and the `trusted_native = true` escape hatch.
 
 ## [0.1.0-alpha.152] — 2026-11-30
 

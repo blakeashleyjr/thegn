@@ -380,8 +380,8 @@ struct RespawnCtx {
 fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
     let id = plugin.spec.manifest.id.as_str().to_string();
     let mut session_gen = None;
-    let writer = match thegn_svc::plugin::resolve_launch_env(&plugin, &ctx.state_anchor) {
-        Ok(env) => match spawn_session(&ctx.supervisor, &plugin, &env, &ctx.tx, &ctx.waker) {
+    let writer = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
+        Ok(launch) => match spawn_session(&ctx.supervisor, &plugin, &launch, &ctx.tx, &ctx.waker) {
             Ok((session, generation)) => {
                 let writer = session.writer();
                 if let Err(session) =
@@ -561,6 +561,7 @@ pub(crate) struct PluginsHost {
 pub(crate) fn spawn_plugins_host(
     supervisor: ResidentSupervisor,
     specs: Vec<PluginSpec>,
+    daemon: thegn_core::config::DaemonConfig,
     config_dir: PathBuf,
     tx: PluginTx,
     waker: TerminalWaker,
@@ -589,6 +590,14 @@ pub(crate) fn spawn_plugins_host(
     let spawn = thegn_core::thread_name::try_spawn_named("thegn-plugins", move || {
         // Utility: resident plugin contributions render as visible UI content.
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        // The daemon's control-socket dirs, hidden from every sandboxed
+        // plugin (THE-536C) like they are from the Lead; resolved here, off
+        // the event loop, before any plugin launches.
+        let cfg = thegn_core::config::Config {
+            daemon,
+            ..Default::default()
+        };
+        thegn_svc::plugin::sandbox::publish_control_dirs(crate::lead::launch::control_dirs(&cfg));
         setup_and_schedule(
             supervisor,
             specs,
@@ -732,13 +741,13 @@ impl PluginsHost {
             // Utility: the user just invoked this one-shot and is waiting on its result.
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             let id = plugin.spec.manifest.id.as_str().to_string();
-            let run = match thegn_svc::plugin::resolve_launch_env(&plugin, &state_anchor) {
-                Ok(env) => {
+            let run = match thegn_svc::plugin::resolve_launch(&plugin, &state_anchor) {
+                Ok(launch) => {
                     let cancel = || late.drops(&id);
                     thegn_svc::plugin::spawn_ndjson_cancellable(
-                        &plugin.spec.command,
-                        &env,
-                        plugin.effective_cwd().as_deref(),
+                        &launch.argv,
+                        &launch.env,
+                        launch.cwd.as_deref(),
                         plugin.spec.run_timeout(),
                         &cancel,
                     )
@@ -833,7 +842,7 @@ fn admitted_plugins(
 fn spawn_session(
     supervisor: &ResidentSupervisor,
     plugin: &LoadedPlugin,
-    env: &BTreeMap<String, String>,
+    launch: &thegn_svc::plugin::PluginLaunch,
     tx: &PluginTx,
     waker: &TerminalWaker,
 ) -> Result<(ResidentSession, SessionGen), PluginError> {
@@ -845,9 +854,9 @@ fn spawn_session(
     ResidentSession::spawn(
         supervisor,
         &id.clone(),
-        &plugin.spec.command,
-        env,
-        plugin.effective_cwd().as_deref(),
+        &launch.argv,
+        &launch.env,
+        launch.cwd.as_deref(),
         move |event| {
             // best-effort: the loop may be gone during shutdown.
             let (_, should_wake) = tx.inbox.push_with_wake(id.clone(), generation, event);
@@ -1192,16 +1201,16 @@ fn setup_and_schedule_with_waker(
     }
     let mut loaded: Vec<LoadedState> = Vec::new();
     let mut registered: Vec<String> = Vec::new();
-    let mut resolved_envs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut resolved_launches: BTreeMap<String, thegn_svc::plugin::PluginLaunch> = BTreeMap::new();
     let now = Instant::now();
     for (plugin, negotiated) in discovered {
         let plugin = plugin.clone();
         let negotiated = negotiated.clone();
         let id = plugin.spec.manifest.id.as_str().to_string();
-        let env = match thegn_svc::plugin::resolve_launch_env(&plugin, &state_anchor) {
-            Ok(env) => env,
+        let launch = match thegn_svc::plugin::resolve_launch(&plugin, &state_anchor) {
+            Ok(launch) => launch,
             Err(problem) => {
-                tracing::warn!(target: "thegn::plugin", error = %problem, "plugin refused: env secret reference");
+                tracing::warn!(target: "thegn::plugin", error = %problem, "plugin refused at launch");
                 refusals.push(problem);
                 continue;
             }
@@ -1210,7 +1219,7 @@ fn setup_and_schedule_with_waker(
             PluginMode::Resident => match spawn_session(
                 &supervisor,
                 &plugin,
-                &env,
+                &launch,
                 &tx,
                 waker.as_ref().expect("runtime setup has a terminal waker"),
             ) {
@@ -1233,7 +1242,7 @@ fn setup_and_schedule_with_waker(
             },
             PluginMode::OneShot => (None, None),
         };
-        resolved_envs.insert(id.clone(), env);
+        resolved_launches.insert(id.clone(), launch);
         loaded.push(LoadedState {
             plugin,
             negotiated,
@@ -1243,10 +1252,18 @@ fn setup_and_schedule_with_waker(
     }
     let mut sched = build_schedule(&loaded, now);
     for entry in &mut sched {
-        match resolved_envs.get(&entry.plugin) {
-            Some(env) => entry.env.clone_from(env),
+        match resolved_launches.get(&entry.plugin) {
+            // The resolved launch is the sandboxed argv (THE-536C) unless the
+            // plugin is trusted-native.
+            Some(launch) => {
+                entry.env.clone_from(&launch.env);
+                entry.command.clone_from(&launch.argv);
+                entry.cwd.clone_from(&launch.cwd);
+            }
             None => {
-                tracing::warn!(target: "thegn::plugin", plugin = %entry.plugin, "scheduled plugin has no resolved environment; clearing child environment");
+                tracing::warn!(target: "thegn::plugin", plugin = %entry.plugin, "scheduled plugin has no resolved launch; clearing its command and environment");
+                // Never fall back to the unsandboxed spec command.
+                entry.command.clear();
                 entry.env.clear();
             }
         }
@@ -1259,12 +1276,12 @@ fn setup_and_schedule_with_waker(
     for st in &loaded {
         let id = st.plugin.spec.manifest.id.as_str();
         if initial_run_ids.contains(id) {
-            if let Some(env) = resolved_envs.get(id) {
+            if let Some(launch) = resolved_launches.get(id) {
                 pending.push(PollJob {
                     plugin: id.to_string(),
-                    command: st.plugin.spec.command.clone(),
-                    env: env.clone(),
-                    cwd: st.plugin.effective_cwd(),
+                    command: launch.argv.clone(),
+                    env: launch.env.clone(),
+                    cwd: launch.cwd.clone(),
                     timeout: st.plugin.spec.run_timeout(),
                 });
             } else {
@@ -1272,7 +1289,7 @@ fn setup_and_schedule_with_waker(
             }
         }
     }
-    drop(resolved_envs);
+    drop(resolved_launches);
 
     if let Err(error) = tx.send(PluginMsg::Loaded(loaded)) {
         tracing::warn!(target: "thegn::plugin", %error, closing = registered.len(), "plugin loop is gone before startup publish; closing the sessions this setup started");
@@ -1806,12 +1823,20 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// The hello example as the user's trusted-native `[[plugins]]` entry:
+    /// these tests exercise scheduling and launch plumbing, not admission or
+    /// the plugin sandbox (THE-536C), so they run the same on every host.
     fn example_spec() -> PluginSpec {
-        toml::from_str(include_str!("../../../examples/plugins/hello/plugin.toml")).unwrap()
+        let mut spec: PluginSpec =
+            toml::from_str(include_str!("../../../examples/plugins/hello/plugin.toml")).unwrap();
+        spec.trusted_native = true;
+        spec
     }
 
+    /// An untrusted plugin gated by one capability, for the refusal paths.
     fn capability_spec(id: &str, capability: &str) -> PluginSpec {
         let mut spec = example_spec();
+        spec.trusted_native = false;
         spec.manifest.id = PluginId::new(id);
         let (kind, target) = capability.split_once(':').expect("kind:target fixture");
         spec.manifest.capabilities = vec![thegn_core::plugin_api::Capability::new(kind, target)];

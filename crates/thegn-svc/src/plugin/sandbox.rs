@@ -1,0 +1,520 @@
+//! OS containment for plugins that do not opt into `trusted_native`
+//! (THE-536C).
+//!
+//! On Linux every such plugin process runs under bwrap through the Lead's
+//! mount plan ([`thegn_core::lead_sandbox`]): the host root is read-only,
+//! `$HOME`, thegn's own dirs, the agent harness homes and the runtime and
+//! control dirs are hidden behind empty tmpfs mounts, and only the plugin's
+//! own directory (read-only), its private state directory (writable) and the
+//! paths its `fs:` capabilities name are bound back. The network namespace is
+//! private unless the plugin declares `network:any`. The plugin runs in its
+//! own PID namespace and session and dies with its launcher, so every child it
+//! starts stays inside the sandbox and no host process is reachable.
+//!
+//! No other platform has a plugin sandbox backend yet (macOS has no
+//! `sandbox-exec` profile in this build), so there a plugin still needs
+//! `trusted_native = true`. A trusted-native plugin keeps today's unsandboxed
+//! launch.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
+
+use thegn_core::lead_sandbox::{self, LeadMountPlan};
+
+use super::{LoadedPlugin, PLUGIN_STATE_DIR_ENV, SpecProblem};
+
+/// Capability kind naming a host path the plugin may see:
+/// `fs:/abs/path` (read-only) or `fs:rw:/abs/path` (read-write).
+pub const FS_CAPABILITY: &str = "fs";
+/// Capability kind for network access. Only `network:any` is enforceable:
+/// the sandbox can allow or deny the network, not filter destinations.
+pub const NETWORK_CAPABILITY: &str = "network";
+/// The one enforceable `network:` target.
+pub const NETWORK_ANY: &str = "any";
+/// Capability kind for host process authority, which the sandbox never grants.
+pub const PROCESS_CAPABILITY: &str = "process";
+const FS_WRITABLE_PREFIX: &str = "rw:";
+/// Capability kinds the host enforces at the protocol (which surfaces,
+/// control verbs and host calls a plugin may use, and hidden-tab work); they
+/// need nothing from the OS sandbox. Any other kind is refused for a
+/// sandboxed plugin, because the sandbox cannot tell what it would allow.
+pub const PROTOCOL_CAPABILITIES: &[&str] = &["surface", "control", "host", "background"];
+
+/// The `containment` label of a sandboxed plugin.
+pub const CONTAINMENT_BWRAP: &str = "bwrap";
+/// The `containment` label of an unsandboxed (trusted-native or refused)
+/// plugin.
+pub const CONTAINMENT_NONE: &str = "none";
+
+/// One host path an `fs:` capability exposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsGrant {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// What a plugin's capabilities ask of the sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxNeeds {
+    pub fs: Vec<FsGrant>,
+    pub network: bool,
+}
+
+/// The plugin sandbox backend on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    /// bwrap is installed and can create namespaces; the absolute binary.
+    Bwrap(PathBuf),
+    /// No usable backend; names the missing piece.
+    Missing(String),
+}
+
+impl Backend {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Bwrap(_))
+    }
+}
+
+/// Probe the plugin sandbox backend: bwrap on Linux (the same memoized probe
+/// the worktree and Lead sandboxes use), nothing elsewhere.
+pub fn detect_backend() -> Backend {
+    if cfg!(target_os = "linux") {
+        if lead_sandbox::bwrap_available()
+            && let Some(path) = thegn_core::util::which_path("bwrap")
+        {
+            return Backend::Bwrap(PathBuf::from(path));
+        }
+        return Backend::Missing(
+            "bwrap (bubblewrap) is not installed or cannot create namespaces on this host"
+                .to_string(),
+        );
+    }
+    if cfg!(target_os = "macos") {
+        return Backend::Missing(
+            "the macOS sandbox-exec plugin profile is not implemented in this build".to_string(),
+        );
+    }
+    Backend::Missing("this platform has no plugin sandbox backend".to_string())
+}
+
+/// Parse one `fs:` capability target.
+pub fn parse_fs_target(target: &str) -> Result<FsGrant, String> {
+    let (writable, raw) = match target.strip_prefix(FS_WRITABLE_PREFIX) {
+        Some(rest) => (true, rest),
+        None => (false, target),
+    };
+    let path = Path::new(raw);
+    let normal = path.is_absolute()
+        && path.components().count() > 1
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    if !normal {
+        return Err(format!(
+            "capability fs:{target} must name an absolute path other than / without . or .. \
+             components (prefix rw: for write access)"
+        ));
+    }
+    Ok(FsGrant {
+        path: path.to_path_buf(),
+        writable,
+    })
+}
+
+/// What `plugin`'s capabilities ask of the sandbox, or why the sandbox cannot
+/// enforce one of them (a per-destination `network:` grant, a `process:`
+/// grant, or a kind outside [`PROTOCOL_CAPABILITIES`]).
+pub fn sandbox_needs(plugin: &LoadedPlugin) -> Result<SandboxNeeds, String> {
+    let mut needs = SandboxNeeds::default();
+    for cap in &plugin.spec.manifest.capabilities {
+        match cap.kind() {
+            FS_CAPABILITY => needs.fs.push(parse_fs_target(cap.target())?),
+            NETWORK_CAPABILITY if cap.target() == NETWORK_ANY => needs.network = true,
+            NETWORK_CAPABILITY => {
+                return Err(format!(
+                    "capability {cap} names a network destination, but the plugin sandbox can \
+                     only allow or deny all network access (declare network:{NETWORK_ANY})"
+                ));
+            }
+            PROCESS_CAPABILITY => {
+                return Err(format!(
+                    "capability {cap} asks for host process authority, but the plugin sandbox \
+                     keeps every child process inside it"
+                ));
+            }
+            kind if PROTOCOL_CAPABILITIES.contains(&kind) => {}
+            _ => {
+                return Err(format!(
+                    "the plugin sandbox does not know how to enforce capability {cap}"
+                ));
+            }
+        }
+    }
+    Ok(needs)
+}
+
+/// Why a non-trusted, enabled plugin cannot be sandboxed on this host, or
+/// `None` when it can.
+pub fn unenforceable(plugin: &LoadedPlugin, backend: &Backend) -> Option<String> {
+    if let Backend::Missing(why) = backend {
+        return Some(format!("the plugin sandbox is unavailable: {why}"));
+    }
+    sandbox_needs(plugin).err()
+}
+
+/// The host paths a plugin mount plan is built from.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxHost {
+    /// `$HOME`: hidden; only the plugin's own paths and `fs:` grants come back.
+    pub home: PathBuf,
+    /// Runtime and control-socket dirs: hidden, and nothing beneath them is
+    /// ever re-exposed.
+    pub control: Vec<PathBuf>,
+    /// thegn's own config, state, data and cache dirs and the agent harness
+    /// homes: hidden; an `fs:` grant may neither reach into nor contain them.
+    pub private: Vec<PathBuf>,
+    /// Sockets hidden behind `/dev/null`.
+    pub masked_files: Vec<PathBuf>,
+}
+
+/// Control-socket dirs the host publishes (the daemon socket may be
+/// configured outside `$HOME` and the runtime dir).
+static PUBLISHED_CONTROL_DIRS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// Record the daemon control-socket dirs every later plugin sandbox hides.
+pub fn publish_control_dirs(dirs: Vec<PathBuf>) {
+    match PUBLISHED_CONTROL_DIRS.write() {
+        Ok(mut guard) => *guard = dirs,
+        Err(poisoned) => *poisoned.into_inner() = dirs,
+    }
+}
+
+fn published_control_dirs() -> Vec<PathBuf> {
+    match PUBLISHED_CONTROL_DIRS.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
+}
+
+impl SandboxHost {
+    /// Resolve from this process's environment.
+    pub fn current() -> Self {
+        let home = thegn_core::util::home();
+        let state = thegn_core::util::xdg_state_home();
+        let data = xdg_dir("XDG_DATA_HOME", &home, ".local/share");
+        let cache = xdg_dir("XDG_CACHE_HOME", &home, ".cache");
+        let mut private =
+            lead_sandbox::state_masks(&state, &data, &cache, &home, &thegn_core::util::thegn_dir());
+        private.push(thegn_core::util::thegn_config_dir());
+        let mut control = published_control_dirs();
+        if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|r| !r.is_empty()) {
+            control.push(PathBuf::from(run));
+        }
+        // The daemon's short runtime-dir candidate, even when
+        // `$XDG_RUNTIME_DIR` is unset.
+        if cfg!(target_os = "linux")
+            && let Ok(meta) = std::fs::metadata("/proc/self")
+            && let (Some(uid), _) = super::platform::executable_identity_metadata(&meta)
+        {
+            control.push(PathBuf::from(format!("/run/user/{uid}")));
+        }
+        let mut masked_files: Vec<PathBuf> = lead_sandbox::HOST_SOCKETS
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        masked_files.extend(lead_sandbox::state_masked_files(&home));
+        Self {
+            home,
+            control,
+            private,
+            masked_files,
+        }
+    }
+}
+
+/// The resolved launch of one plugin process.
+#[derive(Clone)]
+pub struct PluginLaunch {
+    pub argv: Vec<String>,
+    /// The resolved environment; values may be resolved secrets.
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    /// [`CONTAINMENT_BWRAP`] or [`CONTAINMENT_NONE`].
+    pub containment: &'static str,
+}
+
+impl std::fmt::Debug for PluginLaunch {
+    /// Env values may be resolved secrets: only the keys are shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginLaunch")
+            .field("argv", &self.argv)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .field("containment", &self.containment)
+            .finish()
+    }
+}
+
+/// Canonicalize an existing path; `None` when it does not exist.
+fn existing(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+fn existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .filter_map(|p| existing(p.as_path()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `a` and `b` are the same path or one contains the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The paths to bind for `given`: its canonical target and, when it differs
+/// and lies under one of the sandbox's tmpfs mounts (`tmpfs_roots`), the path
+/// as configured, so a symlinked `$HOME` or profile path still resolves
+/// inside, where bwrap creates the mount point in the tmpfs. bwrap refuses
+/// to mount onto a symlink, so a configured path elsewhere (a host symlink on
+/// the read-only root) is never a bind target; it resolves to the canonical
+/// bind there.
+fn bind_paths(given: &Path, canonical: PathBuf, tmpfs_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let under_tmpfs = tmpfs_roots.iter().any(|root| given.starts_with(root));
+    let mut out = vec![canonical];
+    if given.is_absolute() && given != out[0] && under_tmpfs {
+        out.push(given.to_path_buf());
+    }
+    out
+}
+
+/// Build the bwrap mount plan for one plugin. `own` are the plugin's own
+/// paths (its directory or cwd and its program), bound read-only; `state_dir`
+/// is its private writable directory; `chdir` is where it starts. Every
+/// policy check runs on canonical paths.
+pub fn mount_plan(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+) -> Result<LeadMountPlan, String> {
+    let home = match existing(&host.home) {
+        Some(home) if home.parent().is_some() => home,
+        _ => {
+            return Err(format!(
+                "the plugin sandbox cannot locate a home directory to hide ({})",
+                host.home.display()
+            ));
+        }
+    };
+    let control = existing_dirs(&host.control);
+    let private = existing_dirs(&host.private);
+    let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
+    tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
+    tmpfs_roots.extend(control.iter().chain(&private).cloned());
+
+    let mut readable: Vec<PathBuf> = Vec::new();
+    for given in own {
+        let Some(path) = existing(given) else {
+            return Err(format!("plugin path {} does not exist", given.display()));
+        };
+        let hidden = control.iter().find(|c| path.starts_with(c)).or_else(|| {
+            control
+                .iter()
+                .chain(&private)
+                .chain(std::iter::once(&home))
+                .find(|c| c.starts_with(&path))
+        });
+        if let Some(hidden) = hidden {
+            return Err(format!(
+                "plugin path {} would expose {}, which the plugin sandbox hides",
+                given.display(),
+                hidden.display()
+            ));
+        }
+        readable.extend(bind_paths(given, path, &tmpfs_roots));
+    }
+    let Some(state) = existing(state_dir) else {
+        return Err(format!(
+            "plugin state directory {} does not exist",
+            state_dir.display()
+        ));
+    };
+    let mut writable = bind_paths(state_dir, state, &tmpfs_roots);
+    for grant in &needs.fs {
+        let Some(path) = existing(&grant.path) else {
+            return Err(format!(
+                "capability fs: path {} does not exist",
+                grant.path.display()
+            ));
+        };
+        let hidden = control
+            .iter()
+            .chain(&private)
+            .find(|c| overlaps(&path, c))
+            .or_else(|| home.starts_with(&path).then_some(&home));
+        if let Some(hidden) = hidden {
+            return Err(format!(
+                "capability fs: path {} would expose {}, which the plugin sandbox always hides",
+                grant.path.display(),
+                hidden.display()
+            ));
+        }
+        let paths = bind_paths(&grant.path, path, &tmpfs_roots);
+        if grant.writable {
+            writable.extend(paths);
+        } else {
+            readable.extend(paths);
+        }
+    }
+    readable.sort();
+    readable.dedup();
+    writable.sort();
+    writable.dedup();
+    let mut state_masked = vec![home];
+    state_masked.extend(private);
+    Ok(LeadMountPlan {
+        writable,
+        masked: control,
+        state_masked,
+        masked_files: host
+            .masked_files
+            .iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+            .cloned()
+            .collect(),
+        readable,
+        file_binds: Vec::new(),
+        chdir: chdir.to_path_buf(),
+        // `--new-session` puts the plugin outside the launcher's process
+        // group, so the host's group kill reaches only bwrap; dying with it
+        // takes the whole PID namespace down. The parent death signal is
+        // keyed to the forking thread: one-shots fork on a thread that waits
+        // for the run, residents on the plugin host's scheduler or respawn
+        // worker, which live until the host stops.
+        die_with_parent: true,
+        sandbox_ids: None,
+        unset_env: Vec::new(),
+        isolate_net: !needs.network,
+        new_session: true,
+    })
+}
+
+/// The bwrap argv for `plan`, launched through the probed absolute binary.
+pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
+    let mut argv = lead_sandbox::bwrap_argv(plan, inner);
+    argv[0] = bwrap.display().to_string();
+    argv
+}
+
+/// The plugin's own paths: its directory or effective cwd, and its program
+/// when that is a path or resolves on `PATH`.
+fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
+    let mut own = Vec::new();
+    let cwd = plugin.effective_cwd();
+    if let Some(dir) = &plugin.dir {
+        own.push(dir.clone());
+    }
+    if let Some(cwd) = &cwd
+        && cwd.is_absolute()
+    {
+        own.push(cwd.clone());
+    }
+    if let Some(program) = plugin.spec.command.first() {
+        let candidate = PathBuf::from(program);
+        let resolved = if program.contains('/') {
+            if candidate.is_absolute() {
+                Some(candidate)
+            } else {
+                cwd.as_ref().map(|cwd| cwd.join(candidate))
+            }
+        } else {
+            thegn_core::util::which_path(program).map(PathBuf::from)
+        };
+        if let Some(path) = resolved {
+            own.push(path);
+        }
+    }
+    own
+}
+
+/// Resolve a plugin's launch: its environment and private state directory
+/// ([`super::resolve_launch_env`]) and, unless it is `trusted_native`, the
+/// sandboxed argv. Refuses (never falls back to an unsandboxed launch) when
+/// the backend is missing or a capability cannot be enforced.
+pub fn resolve_launch(
+    plugin: &LoadedPlugin,
+    state_anchor: &Path,
+) -> Result<PluginLaunch, SpecProblem> {
+    resolve_launch_in(
+        plugin,
+        state_anchor,
+        &detect_backend(),
+        &SandboxHost::current(),
+    )
+}
+
+/// [`resolve_launch`] with the backend and host paths injected.
+pub fn resolve_launch_in(
+    plugin: &LoadedPlugin,
+    state_anchor: &Path,
+    backend: &Backend,
+    host: &SandboxHost,
+) -> Result<PluginLaunch, SpecProblem> {
+    let env = super::resolve_launch_env(plugin, state_anchor)?;
+    let cwd = plugin.effective_cwd();
+    if plugin.spec.trusted_native {
+        return Ok(PluginLaunch {
+            argv: plugin.spec.command.clone(),
+            env,
+            cwd,
+            containment: CONTAINMENT_NONE,
+        });
+    }
+    let refuse = |why: String| SpecProblem {
+        plugin: plugin.spec.manifest.id.as_str().to_string(),
+        problem: format!(
+            "refused: {why}; plugin not started (set trusted_native = true in its [[plugins]] \
+             entry to run it unsandboxed with your full user authority)"
+        ),
+    };
+    let bwrap = match backend {
+        Backend::Bwrap(path) => path,
+        Backend::Missing(why) => {
+            return Err(refuse(format!("the plugin sandbox is unavailable: {why}")));
+        }
+    };
+    let needs = sandbox_needs(plugin).map_err(refuse)?;
+    let state_dir = env
+        .get(PLUGIN_STATE_DIR_ENV)
+        .map(PathBuf::from)
+        .ok_or_else(|| refuse("the plugin state directory was not resolved".to_string()))?;
+    let chdir = cwd
+        .clone()
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .unwrap_or_else(|| state_dir.clone());
+    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    Ok(PluginLaunch {
+        argv: wrap_argv(bwrap, &plan, &plugin.spec.command),
+        env,
+        cwd,
+        containment: CONTAINMENT_BWRAP,
+    })
+}
+
+#[cfg(test)]
+#[path = "sandbox_tests.rs"]
+mod tests;

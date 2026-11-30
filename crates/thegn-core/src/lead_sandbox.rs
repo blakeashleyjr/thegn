@@ -55,7 +55,29 @@ pub struct LeadMountPlan {
     /// Extra env vars unset after [`UNSET_ENV`] (the push and inbox secrets'
     /// `env:` references).
     pub unset_env: Vec<String>,
+    /// Drop `--share-net`, so `--unshare-all` leaves the sandbox a private
+    /// network namespace with only its own loopback. The Lead keeps `false`;
+    /// plugins without a `network:any` capability (THE-536C) set it.
+    pub isolate_net: bool,
+    /// Add `--new-session`, so the sandbox cannot reach the caller's
+    /// controlling terminal (TIOCSTI). The Lead keeps `false` (a TUI needs its
+    /// tty); plugins, which never own a terminal, set it.
+    pub new_session: bool,
 }
+
+/// Host sockets outside `$XDG_RUNTIME_DIR` that grant host command authority
+/// (a rootful docker/podman socket is root on the host for a member of its
+/// group). Masked with `/dev/null` when present.
+pub const HOST_SOCKETS: &[&str] = &[
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    // The system bus: a unix path socket is not scoped to a network
+    // namespace, and polkit `allow_active` actions (udisks mount, logind
+    // power, NetworkManager) are reachable through it.
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+];
 
 /// Environment variables the sandbox unsets after entry: the control socket
 /// the daemon injects (its dir is masked; the Lead talks through its scoped
@@ -317,7 +339,8 @@ pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The full bwrap argv. Order matters and is fixed:
 /// 1. session flags (`--die-with-parent` only when the plan keeps it;
-///    `--unshare-all --share-net`: no `--new-session`, a TUI needs its
+///    `--unshare-all --share-net`, without `--share-net` when `isolate_net`;
+///    `--new-session` only when the plan asks, since a TUI needs its
 ///    controlling tty, matching the interactive terminal path;
 ///    `--cap-drop ALL`, then `--uid`/`--gid` when `sandbox_ids` is set);
 /// 2. `--ro-bind / /`, fresh `/dev`, `/proc` and a private `/tmp`;
@@ -340,17 +363,16 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
     if plan.die_with_parent {
         v.push("--die-with-parent".into());
     }
-    v.extend(
-        [
-            "--unshare-all",
-            "--share-net",
-            // Under pasta bwrap starts as uid 0 of pasta's user namespace and
-            // would keep CAP_SYS_ADMIN (umount the masks, remount `/` rw).
-            "--cap-drop",
-            "ALL",
-        ]
-        .map(String::from),
-    );
+    if plan.new_session {
+        v.push("--new-session".into());
+    }
+    v.push("--unshare-all".into());
+    if !plan.isolate_net {
+        v.push("--share-net".into());
+    }
+    // Under pasta bwrap starts as uid 0 of pasta's user namespace and would
+    // keep CAP_SYS_ADMIN (umount the masks, remount `/` rw).
+    v.extend(["--cap-drop".into(), "ALL".into()]);
     if let Some((uid, gid)) = plan.sandbox_ids {
         v.extend([
             "--uid".into(),
@@ -446,6 +468,8 @@ mod tests {
             die_with_parent: false,
             sandbox_ids: None,
             unset_env: vec![],
+            isolate_net: false,
+            new_session: false,
         }
     }
 
@@ -475,6 +499,8 @@ mod tests {
             die_with_parent: false,
             sandbox_ids: None,
             unset_env: vec![],
+            isolate_net: false,
+            new_session: false,
         }
     }
 
@@ -707,6 +733,24 @@ mod tests {
         let v = bwrap_argv(&pl, &[]);
         assert_eq!(v[1], "--die-with-parent");
         assert_eq!(v.last().map(String::as_str), Some("--"));
+    }
+
+    #[test]
+    fn bwrap_argv_shares_the_net_and_session_unless_the_plan_isolates_them() {
+        let v = bwrap_argv(&plan(), &[]);
+        pos(&v, &["--unshare-all", "--share-net"]);
+        assert!(!v.iter().any(|a| a == "--new-session"));
+
+        let mut pl = plan();
+        pl.isolate_net = true;
+        pl.new_session = true;
+        let v = bwrap_argv(&pl, &["inner".into()]);
+        assert!(!v.iter().any(|a| a == "--share-net"));
+        assert!(v.iter().any(|a| a == "--unshare-all"));
+        let session = v.iter().position(|a| a == "--new-session").unwrap();
+        let sep = v.iter().position(|a| a == "--").unwrap();
+        assert!(session < sep);
+        assert_eq!(v.last().map(String::as_str), Some("inner"));
     }
 
     #[test]

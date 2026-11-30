@@ -158,26 +158,42 @@ MUST NOT receive a success-shaped `null` for a value the host never provides.
 - **THEN** it receives an `unsupported` RPC error that names the verb as
   reserved
 
-### Requirement: Native plugin subprocesses require explicit trust without isolation
+### Requirement: Plugin subprocesses run sandboxed or with explicit trust
 
-Until the host enforces filesystem, network, and process restrictions on native
-plugin subprocesses, admission SHALL refuse every otherwise-valid enabled
-plugin unless its user-owned `[[plugins]]` configuration sets
-`trusted_native = true`. Invalid plugin specifications SHALL retain their
-validation diagnostics. A
-`trusted_native` value from a plugin directory manifest SHALL NOT grant trust.
-The refusal SHALL explain that subprocess isolation is unavailable and that
-the opt-in grants the plugin the user's full OS authority.
+An enabled plugin whose user-owned `[[plugins]]` configuration does not set
+`trusted_native = true` SHALL launch only inside the plugin sandbox: on Linux,
+bwrap with the host read-only; `$HOME`, thegn's own config, state, data and
+cache dirs, the agent harness homes, the runtime dir and the daemon
+control-socket dirs hidden; only the plugin's own directory and program
+(read-only), its private state directory (read-write) and the paths named by
+its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
+namespace unless it declares `network:any`; and its own PID namespace and
+session, dying with its launcher. Admission and launch SHALL refuse such a
+plugin, naming the missing piece and the `trusted_native = true` escape hatch,
+when no sandbox backend is usable on the host (including every platform other
+than Linux) or when it declares a capability the sandbox cannot enforce (a
+per-destination `network:` target, `process:`, or a kind other than `surface`,
+`control`, `host`, `background`, `fs` and `network`). A launch SHALL NOT fall
+back to an unsandboxed process. Invalid plugin specifications SHALL retain
+their validation diagnostics. A `trusted_native` value from a plugin directory
+manifest SHALL NOT grant trust.
 
-#### Scenario: A surface-only plugin is refused
+#### Scenario: A surface-only plugin loads sandboxed
 
-- **WHEN** an enabled plugin declares only `surface:*` capabilities and has no
-  user-owned native trust opt-in
-- **THEN** admission refuses it before any subprocess starts
-- **AND** the diagnostic explains that filesystem, network, and process
-  restrictions are not enforced
+- **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
+  user-owned native trust opt-in, and bwrap is usable
+- **THEN** admission accepts it and it launches under bwrap
+- **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
+  a host binary the sandbox hides
+
+#### Scenario: A missing backend refuses with the escape hatch
+
+- **WHEN** no plugin sandbox backend is usable
+- **THEN** admission refuses the plugin before any subprocess starts
+- **AND** the diagnostic names the missing backend and `trusted_native = true`
 
 #### Scenario: Explicit native trust permits launch
 
 - **WHEN** the user's `[[plugins]]` entry sets `trusted_native = true`
-- **THEN** admission may start the plugin with the user's full OS authority
+- **THEN** admission may start the plugin unsandboxed with the user's full OS
+  authority

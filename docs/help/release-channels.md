@@ -101,7 +101,7 @@ look like the dev-only features above.
 | `observe`     | the Observe dashboard and fleet-view app tab (off by default) | `[observe] enabled = true`; switch with `Alt-2`       |
 | `plugin_apps` | resident plugin app tabs                                      | `[apps]` (`default_tab`, `tab_order`), plugin app ids |
 
-Plugin processes are native and unsandboxed; see [[plugins]] and [[sandboxing]].
+On Linux, plugin processes run in the plugin sandbox unless marked `trusted_native`; elsewhere they need `trusted_native` and run unsandboxed. See [[plugins]] and [[sandboxing]].
 
 ## What stable guarantees
 

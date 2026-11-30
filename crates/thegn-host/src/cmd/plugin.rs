@@ -30,14 +30,33 @@ use thegn_svc::plugin::LoadedPlugin;
 use thegn_svc::plugin::loader::{AdmittedPlugin, PluginDecision};
 
 const LIVE_HEALTH_UNAVAILABLE: &str = "no attached compositor";
-const CONTAINMENT: &str = "none";
 const CONTAINMENT_NOTE: &str = concat!(
     "capabilities and scopes are protocol permissions, not containment: ",
-    "every plugin runs unsandboxed as your user"
+    "a plugin with containment none runs unsandboxed as your user; ",
+    "containment bwrap confines it to its own directory, its state directory ",
+    "and its declared fs and network grants"
 );
 
-fn containment_line() -> String {
-    format!("  containment: {CONTAINMENT} ({CONTAINMENT_NOTE})")
+fn containment_line(admitted: &AdmittedPlugin) -> String {
+    format!(
+        "  containment: {} ({CONTAINMENT_NOTE})",
+        thegn_svc::plugin::loader::containment(admitted)
+    )
+}
+
+/// The trust token for one plugin: `sandboxed` when it was admitted without
+/// `trusted_native` and so launches under the plugin sandbox (THE-536C).
+fn trust_token(admitted: &AdmittedPlugin) -> &'static str {
+    let plugin = &admitted.plugin;
+    if !plugin.spec.enabled {
+        plugin.spec.native_trust().status_token()
+    } else if plugin.spec.trusted_native {
+        "trusted-native"
+    } else if matches!(admitted.decision, PluginDecision::Admitted(_)) {
+        "sandboxed"
+    } else {
+        "refused-untrusted"
+    }
 }
 
 fn list_containment_note() -> String {
@@ -184,13 +203,7 @@ fn negotiation_status(decision: &PluginDecision) -> String {
 
 fn list_row(admitted: &AdmittedPlugin) -> PluginListRow {
     let plugin = &admitted.plugin;
-    let trust = if !plugin.spec.enabled {
-        plugin.spec.native_trust().status_token()
-    } else if plugin.spec.trusted_native {
-        "trusted-native"
-    } else {
-        "refused-untrusted"
-    };
+    let trust = trust_token(admitted);
     let status = negotiation_status(&admitted.decision);
     let status = if plugin.trusted_native_ignored {
         format!("{status}; trusted_native in plugin.toml ignored")
@@ -205,7 +218,7 @@ fn list_row(admitted: &AdmittedPlugin) -> PluginListRow {
         enabled: plugin.spec.enabled,
         source: plugin.dir.as_ref().map(|dir| dir.display().to_string()),
         trust,
-        containment: CONTAINMENT,
+        containment: thegn_svc::plugin::loader::containment(admitted),
         gated_by: plugin.spec.gated_by(),
         status,
         source_digest: admitted.source_digest.clone(),
@@ -265,13 +278,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
     let plugin = &admitted.plugin;
     let id = plugin.spec.manifest.id.as_str();
     let gated_by = plugin.spec.gated_by();
-    let verdict = if !plugin.spec.enabled {
-        plugin.spec.native_trust().status_token().to_string()
-    } else if plugin.spec.trusted_native {
-        "trusted-native".to_string()
-    } else {
-        "refused-untrusted".to_string()
-    };
+    let verdict = trust_token(admitted);
     let mut native_line = format!(
         "  native: trusted_native={}; gated by [{}]; {verdict}",
         plugin.spec.trusted_native,
@@ -285,7 +292,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
             return vec![
                 format!("plugin {id}: disabled (not negotiated)"),
                 native_line,
-                containment_line(),
+                containment_line(admitted),
             ];
         }
         PluginDecision::RefusedUntrusted(problem) => {
@@ -295,7 +302,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
                     return vec![
                         format!("plugin {id}: {}", problem.problem),
                         native_line,
-                        containment_line(),
+                        containment_line(admitted),
                     ];
                 }
             }
@@ -306,7 +313,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
                 .map(|problem| format!("plugin {id}: refused: {}", problem.problem))
                 .collect::<Vec<_>>();
             lines.push(native_line);
-            lines.push(containment_line());
+            lines.push(containment_line(admitted));
             return lines;
         }
         PluginDecision::Admitted(negotiated) => (negotiated.clone(), None),
@@ -331,7 +338,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
         scopes
     )];
     lines.push(native_line);
-    lines.push(containment_line());
+    lines.push(containment_line(admitted));
     lines.push(format!(
         "  capabilities: granted [{}]; missing [{}]",
         granted.join(","),
@@ -498,6 +505,7 @@ mod tests {
         API_VERSION, ApiVersion, CadenceHint, Contribution, ContributionId, ExtensionPoint,
         PluginId, PluginManifest, PluginMode, PluginSpec,
     };
+    use thegn_svc::plugin::sandbox::Backend;
 
     #[test]
     fn status_lines_render_header_rows_and_liveness() {
@@ -605,13 +613,22 @@ mod tests {
         }
     }
 
+    /// Admit against a missing sandbox backend, so these rows read the same
+    /// on every host.
     fn admitted_plugin(plugin: LoadedPlugin) -> AdmittedPlugin {
+        admitted_plugin_with(
+            plugin,
+            &Backend::Missing("test: no plugin sandbox backend".into()),
+        )
+    }
+
+    fn admitted_plugin_with(plugin: LoadedPlugin, backend: &Backend) -> AdmittedPlugin {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
             plugins: vec![plugin.spec.clone()],
             ..Default::default()
         };
-        let mut admitted = thegn_svc::plugin::loader::admit(&cfg, tmp.path());
+        let mut admitted = thegn_svc::plugin::loader::admit_with_backend(&cfg, tmp.path(), backend);
         let mut admitted_plugin = admitted.plugins.remove(0);
         admitted_plugin.plugin = plugin;
         admitted_plugin.source_digest = "test-source-digest".into();
@@ -790,6 +807,22 @@ mod tests {
             inspection_lines(&admitted.plugins[0])
                 .iter()
                 .any(|line| line == &format!("plugin inspect: {listed}"))
+        );
+    }
+
+    #[test]
+    fn sandboxed_plugin_lists_as_sandboxed_with_bwrap_containment() {
+        let mut plugin = inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
+        plugin.spec.scopes.clear();
+        let admitted =
+            admitted_plugin_with(plugin, &Backend::Bwrap(PathBuf::from("/usr/bin/bwrap")));
+        let row = list_row(&admitted);
+        assert_eq!(row.trust, "sandboxed");
+        assert_eq!(serde_json::to_value(&row).unwrap()["containment"], "bwrap");
+        assert!(
+            inspection_lines(&admitted)
+                .iter()
+                .any(|line| line.starts_with("  containment: bwrap"))
         );
     }
 

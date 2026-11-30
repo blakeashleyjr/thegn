@@ -143,15 +143,28 @@ and backed by the generic control route spine; event streams use the resident
 call, while the CLI-first `launch.preset` is excluded.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
-the host. This host does not yet enforce filesystem, network, or process
-restrictions on plugin subprocesses, so every enabled plugin is refused unless
-the user sets `trusted_native = true` in the `[[plugins]]` entry. That setting
-explicitly allows the plugin to run with the user's full OS authority.
+the host. The process itself is contained by the plugin sandbox
+(`thegn_svc::plugin::sandbox`, THE-536C): on Linux every plugin without
+`trusted_native = true` is launched through bwrap using the Lead's mount plan
+(`thegn_core::lead_sandbox`) with a private network namespace, PID namespace
+and session. The host is read-only; `$HOME`, thegn's own dirs, the harness
+homes and the runtime/control dirs are hidden; the plugin's own directory and
+program come back read-only and its state directory read-write. `fs:/abs/path`
+and `fs:rw:/abs/path` capabilities bind more paths, and `network:any` shares
+the host network. Admission (`loader::native_trust_refusal`) and launch
+(`sandbox::resolve_launch`) both refuse, naming the missing piece and the
+`trusted_native = true` escape hatch, when bwrap is unavailable, on platforms
+without a backend (macOS has no `sandbox-exec` plugin profile yet), or for a
+capability the sandbox cannot enforce (`network:<host>`, `process:*`, or any
+kind other than `surface`, `control`, `host`, `background`, `fs` and
+`network`). A launch never falls back to an unsandboxed process.
+`trusted_native = true` keeps the unsandboxed launch with the user's full OS
+authority.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)
 directory under thegn's state directory (`plugins/<id>`), created before
 launch; a plugin whose directory cannot be created safely is refused. Use this
 directory for persistent state instead of XDG paths, which untrusted plugins do
-not receive; it is not containment, and every plugin runs as the same user.
+not receive; it is the only writable path a sandboxed plugin has by default.
 
 `state.set` keys are limited to 256 bytes, values to 64 KiB and depth 32;
 each plugin can keep 256 keys and 1 MiB total state. `emit` payloads have the
