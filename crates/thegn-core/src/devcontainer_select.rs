@@ -144,6 +144,42 @@ pub struct SelectionResult {
     /// providers use this to make an immutable handoff instead of reopening a
     /// mutable repository path after trust has been decided.
     pub raw_content: Option<String>,
+    /// Filesystem identity of the selected file and every directory from the
+    /// worktree root to its parent, captured while reading the approved text.
+    pub identity: Option<SelectedIdentity>,
+}
+
+/// Filesystem identity snapshot for the selected config's path chain. Unix
+/// records device/inode pairs, fencing same-content replacements and topology
+/// swaps on Linux and macOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedIdentity(Vec<(u64, u64)>);
+
+#[cfg(unix)]
+fn identity_for_path(worktree: &Path, path: &Path) -> std::io::Result<SelectedIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
+    let relative = path.strip_prefix(worktree).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path outside worktree")
+    })?;
+    let mut identities = Vec::new();
+    let mut current = worktree.to_path_buf();
+    let root = std::fs::metadata(&current)?;
+    identities.push((root.dev(), root.ino()));
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            let metadata = std::fs::symlink_metadata(&current)?;
+            identities.push((metadata.dev(), metadata.ino()));
+        }
+    }
+    Ok(SelectedIdentity(identities))
+}
+
+#[cfg(not(unix))]
+fn identity_for_path(_worktree: &Path, path: &Path) -> std::io::Result<SelectedIdentity> {
+    let metadata = std::fs::metadata(path)?;
+    Ok(SelectedIdentity(vec![(metadata.len(), 0)]))
 }
 
 /// Why a devcontainer could not be selected or parsed.
@@ -203,6 +239,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
                 config: None,
                 error: Some(SelectionError::Discovery { error }),
                 raw_content: None,
+                identity: None,
             };
         }
     };
@@ -213,6 +250,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
             config: None,
             error: None,
             raw_content: None,
+            identity: None,
         };
     }
 
@@ -232,6 +270,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
             config: None,
             error: Some(SelectionError::Ambiguous(found)),
             raw_content: None,
+            identity: None,
         };
     };
 
@@ -245,10 +284,11 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
                 candidates: found,
             }),
             raw_content: None,
+            identity: None,
         };
     };
-    let read = match read_config(worktree, &path) {
-        Ok(text) => text,
+    let (read, identity) = match read_config(worktree, &path) {
+        Ok(selected) => selected,
         Err(error) => {
             return SelectionResult {
                 candidates: found,
@@ -259,6 +299,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
                     error: error.to_string(),
                 }),
                 raw_content: None,
+                identity: None,
             };
         }
     };
@@ -272,6 +313,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
                 config: Some(config),
                 error: None,
                 raw_content: Some(read),
+                identity,
             }
         }
         Err(error) => SelectionResult {
@@ -280,17 +322,19 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
             config: None,
             error: Some(SelectionError::Parse { path, error }),
             raw_content: None,
+            identity: None,
         },
     }
 }
 
-fn read_config(worktree: &Path, path: &Path) -> std::io::Result<String> {
+fn read_config(worktree: &Path, path: &Path) -> std::io::Result<(String, SelectedIdentity)> {
     if !safe_candidate(worktree, path) || !contained_parent(worktree, path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "unsafe devcontainer path",
         ));
     }
+    let identity_before = identity_for_path(worktree, path)?;
     let mut file = crate::fsperm::open_regular_file_nofollow(path)?;
     let before = file.metadata()?;
     let opened_handle = same_file::Handle::from_file(file.try_clone()?)?;
@@ -310,6 +354,7 @@ fn read_config(worktree: &Path, path: &Path) -> std::io::Result<String> {
     let current = std::fs::symlink_metadata(path)?;
     let current_handle = same_file::Handle::from_path(path)?;
     let parent_after = same_file::Handle::from_path(parent)?;
+    let identity_after = identity_for_path(worktree, path)?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES
         || !current.is_file()
         || current.file_type().is_symlink()
@@ -317,6 +362,7 @@ fn read_config(worktree: &Path, path: &Path) -> std::io::Result<String> {
         || after.len() != bytes.len() as u64
         || opened_handle != current_handle
         || parent_before != parent_after
+        || identity_before != identity_after
         || !contained_parent(worktree, path)
     {
         return Err(std::io::Error::new(
@@ -324,12 +370,13 @@ fn read_config(worktree: &Path, path: &Path) -> std::io::Result<String> {
             "devcontainer config changed during read or is oversized",
         ));
     }
-    String::from_utf8(bytes).map_err(|_| {
+    let text = String::from_utf8(bytes).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "devcontainer config is not UTF-8",
         )
-    })
+    })?;
+    Ok((text, identity_before))
 }
 
 fn contained_parent(worktree: &Path, path: &Path) -> bool {
@@ -353,6 +400,33 @@ pub fn revalidate_selected(worktree: &Path, path: &Path) -> std::io::Result<()> 
             "devcontainer config is no longer a regular file inside the worktree",
         ))
     }
+}
+
+/// Revalidate both containment and the exact file/path topology observed when
+/// the selected text was read. Linux and macOS use device/inode identities.
+pub fn revalidate_selected_identity(
+    worktree: &Path,
+    path: &Path,
+    expected: &SelectedIdentity,
+) -> std::io::Result<()> {
+    revalidate_selected(worktree, path)?;
+    if !identity_for_path(worktree, path).is_ok_and(|actual| actual == *expected) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "devcontainer config identity changed after selection",
+        ));
+    }
+    Ok(())
+}
+
+/// Capture the current selected-file and path-chain identity after the caller
+/// has selected the path. Used when constructing direct provider fixtures.
+pub fn capture_selected_identity(
+    worktree: &Path,
+    path: &Path,
+) -> std::io::Result<SelectedIdentity> {
+    revalidate_selected(worktree, path)?;
+    identity_for_path(worktree, path)
 }
 
 /// Return a config path relative to the repo root, using `/` separators.
@@ -668,6 +742,26 @@ mod tests {
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(outside_file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_identity_refuses_same_content_config_replacement() {
+        let root = temp();
+        std::fs::create_dir_all(root.join(".devcontainer")).unwrap();
+        let path = root.join(".devcontainer/devcontainer.json");
+        let content = b"{\"image\":\"same\"}";
+        std::fs::write(&path, content).unwrap();
+        let selected = select_and_parse(&root, None);
+        let identity = selected.identity.unwrap();
+        let retired = root.join(".devcontainer/devcontainer.retired");
+        std::fs::rename(&path, &retired).unwrap();
+        std::fs::write(&path, content).unwrap();
+
+        assert!(revalidate_selected_identity(&root, &path, &identity).is_err());
+
+        std::fs::remove_file(retired).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

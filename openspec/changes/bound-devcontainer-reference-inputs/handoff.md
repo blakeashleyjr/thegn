@@ -9,21 +9,32 @@ IDs, in-repository symlink containment, Compose-internal closure hashing, and
 bounded build-context hashing (`crates/thegn-core/src/sandbox_build.rs` and
 `devcontainer_overlay.rs`).
 
-This slice adds a 1 MiB config read cap, an 8 MiB per-reference cap, and a
-64 MiB aggregate cap in `crates/thegn-host/src/devcontainer_provider.rs`.
-The focused regressions accept an exactly-at-limit Dockerfile and aggregate
-closure, and refuse one-byte-over reference and config inputs. OpenSpec
-captures these limits in `specs/devcontainer/spec.md`.
+The slice adds 1 MiB config, 8 MiB per-reference, and 64 MiB aggregate read
+caps in `crates/thegn-host/src/devcontainer_provider.rs`. It also upgrades
+`${devcontainerId}` to hash the canonical repository root in
+`crates/thegn-core/src/devcontainer.rs`. `devcontainer_select.rs` captures the
+selected config's Unix device/inode chain while reading the approved bytes;
+`handlers/repo_trust.rs`, `devcontainer_startup.rs`, and
+`devcontainer_provider.rs` carry and revalidate that identity before provider
+preparation and session reuse. This rejects same-byte replacement and parent
+directory swaps before provider snapshot creation.
+
+Regression coverage includes exact/over read budgets, canonical root aliases,
+selected identity replacement, provider refusal before snapshot creation, and
+a same-content replacement at the startup pre-spawn barrier in
+`crates/thegn-core/src/devcontainer.rs`, `devcontainer_select.rs`,
+`crates/thegn-host/src/devcontainer_provider.rs`, and
+`platform/devcontainer_startup_tests.rs`. OpenSpec documents the bound identity
+behavior in the in-flight devcontainer change.
 
 ## Verification
 
-- `rustfmt --edition 2024 crates/thegn-host/src/devcontainer_provider.rs`:
-  passed.
+- `rustfmt --edition 2024` on changed Rust files: passed.
 - `git diff --check`: passed after review fixes.
-- Mac bridge `cargo check -p thegn-host`, `cargo clippy -p thegn-host
---all-targets -- -D warnings`, and focused nextest: each exited 3 before
-  shipping or compilation because SSH rejected `~/.ssh/config` for
-  bad owner or permissions.
+- Mac bridge `cargo check -p thegn-core`: exited 3 before shipping or
+  compilation because SSH rejected `/home/blake/.ssh/config` for bad owner or
+  permissions. Check, clippy, and focused nextest for both changed crates remain
+  required and could not be completed through the bridge.
 - Delivery index registers this verification-gated slice. THE-520 remains
   outside the reviewed active issue inventory; its tracker lookup failed
   because the local daemon was unavailable, so the index records that
@@ -31,18 +42,22 @@ captures these limits in `specs/devcontainer/spec.md`.
 
 ## Remaining THE-520 work
 
-- Bind source identity to canonical repository/worktree generation from
-  THE-516, and include that identity in the effective trust snapshot.
-- Pin and revalidate the exact inode/topology of configs and referenced files
-  across approval and immediately before provider effects; current closure
-  digests detect content changes but do not eliminate replacement races.
+- Bind source identity to the canonical repository/worktree generation from
+  THE-516 and include that identity in the effective trust snapshot. This slice
+  canonicalizes the ID root but does not yet bind Git worktree generation.
+- Pin and revalidate exact inode/topology for referenced Dockerfile, Compose,
+  and context inputs. This slice fences the selected config and its path chain;
+  referenced closure members remain content-digest checked.
 - Carry typed root-relative path authority through Dockerfile, context,
   Compose, mount, and workspace lowering, including effective substitutions.
 - Persist an exclusive owner record for every ID-derived volume/resource,
   require exact owner/policy/image agreement on reuse, generation-fence
-  deletion, and define safe migration for legacy IDs.
-- Complete cross-platform concurrent edit/approval/launch, crash/restart,
-  migration, and container-volume isolation tests.
+  deletion, and define safe migration for legacy IDs. This needs a coordinated
+  DB schema migration and provider cleanup/reuse contract beyond this slice;
+  no migration was added without the full ownership protocol.
+- Add concurrent edit/approval/launch, crash/restart, migration, and
+  container-volume isolation tests. The bridge was unavailable for compile and
+  runtime evidence.
 
 The tracker daemon reports THE-520 outside the reviewed active inventory, and
 `issues_get` could not reach the daemon. AgentMemory is not exposed in this

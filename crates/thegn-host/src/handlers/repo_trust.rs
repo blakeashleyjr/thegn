@@ -40,6 +40,7 @@ pub(crate) struct TrustedEnvironment {
 #[derive(Debug, Clone)]
 pub(crate) struct TrustedDevcontainer {
     pub config_path: std::path::PathBuf,
+    pub config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     /// Digest of the parsed config content. The provider rechecks this before
     /// every use so a later repo-file replacement cannot bypass this trust
     /// decision while preserving config-relative path resolution.
@@ -240,6 +241,7 @@ fn overlay_devcontainer(
             return None;
         }
     };
+    let config_identity = selected.identity.clone()?;
     let Ok(db) = Db::open() else { return None };
     let root_s = repo_root.to_string_lossy().to_string();
     let approvals = approvals_for(&db, &root_s);
@@ -313,6 +315,7 @@ fn overlay_devcontainer(
     };
     Some(TrustedDevcontainer {
         config_path,
+        config_identity,
         config_digest,
         config_content: config_content.as_bytes().to_vec(),
         provider_eligible,

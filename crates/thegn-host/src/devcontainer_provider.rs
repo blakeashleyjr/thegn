@@ -152,6 +152,7 @@ pub(crate) struct DevcontainerHandle {
     executable: PathBuf,
     workspace_folder: PathBuf,
     config_path: PathBuf,
+    config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     config_digest: [u8; 32],
     /// Keeps the immutable provider config alive for the lifetime of the
     /// session. It is created beside the original config so relative paths in
@@ -180,6 +181,7 @@ pub(crate) trait DevcontainerProvider: Send + Sync {
         &self,
         workspace_folder: &Path,
         config_path: &Path,
+        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
         config_digest: &[u8; 32],
         config_content: &[u8],
         env: &[(String, String)],
@@ -215,7 +217,11 @@ impl DevcontainerSession {
     }
 
     fn verify_config(&self) -> anyhow::Result<()> {
-        ensure_config_contained(&self.handle.workspace_folder, &self.handle.config_path)?;
+        ensure_config_identity(
+            &self.handle.workspace_folder,
+            &self.handle.config_path,
+            &self.handle.config_identity,
+        )?;
         ensure_config_contained(
             &self.handle.workspace_folder,
             self.handle.config_snapshot.path(),
@@ -291,6 +297,7 @@ pub(crate) fn install_failing_test_session(
             &self,
             _workspace_folder: &Path,
             _config_path: &Path,
+            _config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
             _config_digest: &[u8; 32],
             _config_content: &[u8],
             _env: &[(String, String)],
@@ -314,6 +321,10 @@ pub(crate) fn install_failing_test_session(
         executable: "fake-devcontainer".into(),
         workspace_folder: worktree.into(),
         config_path: config_path.to_path_buf(),
+        config_identity: thegn_core::devcontainer_select::capture_selected_identity(
+            Path::new(worktree),
+            config_path,
+        )?,
         config_digest: digest,
         config_snapshot: snapshot,
         env: Vec::new(),
@@ -555,12 +566,13 @@ impl DevcontainerProvider for CliProvider {
         &self,
         workspace_folder: &Path,
         config_path: &Path,
+        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
         config_digest: &[u8; 32],
         config_content: &[u8],
         env: &[(String, String)],
     ) -> anyhow::Result<PreparedStartup> {
         let executable = self.executable()?.to_path_buf();
-        ensure_config_contained(workspace_folder, config_path)?;
+        ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
         let mut command = Command::new(&executable);
@@ -589,7 +601,7 @@ impl DevcontainerProvider for CliProvider {
         // The child receives the immutable snapshot, so a repository edit
         // after this check cannot change what the provider parses. Keep the
         // check for the expected stale-session behavior.
-        ensure_config_contained(workspace_folder, config_path)?;
+        ensure_config_identity(workspace_folder, config_path, config_identity)?;
         verify_config_digest(config_path, config_digest)?;
         Ok(PreparedStartup {
             command,
@@ -597,6 +609,7 @@ impl DevcontainerProvider for CliProvider {
                 executable,
                 workspace_folder: workspace_folder.to_path_buf(),
                 config_path: config_path.to_path_buf(),
+                config_identity: config_identity.clone(),
                 config_digest: *config_digest,
                 config_snapshot: snapshot,
                 env: allowlisted_env,
@@ -605,7 +618,11 @@ impl DevcontainerProvider for CliProvider {
     }
 
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>> {
-        ensure_config_contained(&handle.workspace_folder, &handle.config_path)?;
+        ensure_config_identity(
+            &handle.workspace_folder,
+            &handle.config_path,
+            &handle.config_identity,
+        )?;
         ensure_config_contained(&handle.workspace_folder, handle.config_snapshot.path())?;
         verify_config_digest(&handle.config_path, &handle.config_digest)?;
         // The CLI accepts the command after the workspace/config options. Keep
@@ -635,6 +652,24 @@ fn ensure_config_contained(workspace_folder: &Path, config_path: &Path) -> anyho
             )
         },
     )
+}
+
+fn ensure_config_identity(
+    workspace_folder: &Path,
+    config_path: &Path,
+    identity: &thegn_core::devcontainer_select::SelectedIdentity,
+) -> anyhow::Result<()> {
+    thegn_core::devcontainer_select::revalidate_selected_identity(
+        workspace_folder,
+        config_path,
+        identity,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "devcontainer config identity changed ({:?}): {error}",
+            error.kind()
+        )
+    })
 }
 
 /// Hash the selected config and its referenced files for the provider trust
@@ -952,6 +987,13 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
+    fn identity(
+        workspace: &Path,
+        config: &Path,
+    ) -> thegn_core::devcontainer_select::SelectedIdentity {
+        thegn_core::devcontainer_select::capture_selected_identity(workspace, config).unwrap()
+    }
+
     #[test]
     fn cli_exec_argv_keeps_provider_flags_inside_the_seam_for_verified_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -965,6 +1007,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
+            config_identity: identity(dir.path(), &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -992,13 +1035,49 @@ mod tests {
         let content = b"{\"image\":\"approved\"}";
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(dir.path(), &config_path);
         std::fs::write(&config_path, "{\"image\":\"changed\"}").unwrap();
 
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let error = provider
-            .prepare_start(dir.path(), &config_path, &digest, content, &[])
+            .prepare_start(
+                dir.path(),
+                &config_path,
+                &config_identity,
+                &digest,
+                content,
+                &[],
+            )
             .expect_err("changed config must not reach the provider");
         assert!(error.to_string().contains("changed after trust approval"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_refuses_same_content_config_replacement_after_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let selection = thegn_core::devcontainer_select::select_and_parse(dir.path(), None);
+        let identity = selection.identity.unwrap();
+        let retired = dir.path().join(".devcontainer.retired");
+        std::fs::rename(&config_path, &retired).unwrap();
+        std::fs::write(&config_path, content).unwrap();
+
+        let error = CliProvider::with_executable("/bin/devcontainer")
+            .prepare_start(dir.path(), &config_path, &identity, &digest, content, &[])
+            .expect_err("same-content replacement must not reach provider preparation");
+        assert!(error.to_string().contains("identity changed"));
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".thegn-devcontainer-")
+        }));
+        std::fs::remove_file(retired).unwrap();
     }
 
     #[cfg(unix)]
@@ -1013,12 +1092,13 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&ws, &config_path);
         let outside = dir.path().join("outside");
         std::fs::rename(ws.join(".devcontainer"), &outside).unwrap();
         symlink(&outside, ws.join(".devcontainer")).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(&ws, &config_path, &digest, content, &[])
+            .prepare_start(&ws, &config_path, &config_identity, &digest, content, &[])
             .expect_err("a replaced config directory must refuse provider use");
         assert!(error.to_string().contains("InvalidInput"));
         assert!(!std::fs::read_dir(&outside).unwrap().any(|entry| {
@@ -1040,10 +1120,12 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&ws, &config_path);
 
         let prepared = CliProvider::with_executable("/bin/devcontainer").prepare_start(
             &ws,
             &config_path,
+            &config_identity,
             &digest,
             content,
             &[],
@@ -1064,6 +1146,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
+            config_identity: identity(dir.path(), &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -1093,6 +1176,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -1124,6 +1208,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: ws,
             config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),

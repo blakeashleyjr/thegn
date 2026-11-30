@@ -376,12 +376,17 @@ fn collection_budget_field(key: &str) -> &'static str {
     }
 }
 
-/// Versioned, collision-resistant identifier for a repo/config pair, suitable
-/// for `${devcontainerId}` and deterministic volume names. Exact encoded path
-/// bytes are used so non-UTF-8 names remain distinct; file contents are not
-/// included, so edits keep the same id.
+/// Versioned, collision-resistant identifier for a canonical repo/config pair,
+/// suitable for `${devcontainerId}` and deterministic volume names. Exact
+/// encoded path bytes are used so non-UTF-8 names remain distinct; file contents
+/// are not included, so edits keep the same id. The hash domain stays `v2`:
+/// already-canonical roots keep the id that labels their existing volumes, and
+/// only symlink-aliased roots converge on the canonical id.
 pub fn devcontainer_id(repo_root: &Path, config_relative_path: &Path) -> String {
-    let repo_bytes = repo_root.as_os_str().as_encoded_bytes();
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let repo_bytes = canonical_root.as_os_str().as_encoded_bytes();
     let config_bytes = config_relative_path.as_os_str().as_encoded_bytes();
     devcontainer_id_from_bytes(repo_bytes, config_bytes)
 }
@@ -1178,6 +1183,23 @@ mod tests {
         assert_ne!(
             devcontainer_id_from_bytes(b"ab", b"c"),
             devcontainer_id_from_bytes(b"a", b"bc")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devcontainer_id_uses_canonical_repository_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("repo");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        let relative = Path::new(".devcontainer/devcontainer.json");
+        assert_eq!(
+            devcontainer_id(&real, relative),
+            devcontainer_id(&alias, relative)
         );
     }
 
