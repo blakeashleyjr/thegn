@@ -482,6 +482,26 @@ env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
 
+### Requirement: Vercel capacity refusals identify their holders
+
+When a Vercel `max_instances` cap is full, the refusal SHALL list each known
+holding sandbox by name, worktree, recorded state, and age, and SHALL give the
+command `thegn env down --worktree <path>` to free a slot. Stopped or parked
+sandboxes SHALL continue to count toward the cap until their ledger records are
+removed. A worktree that is unavailable from local or remote inventory SHALL be
+identified as unknown rather than guessed.
+
+#### Scenario: A full Vercel cap names its holders
+
+- **WHEN** the managed sandbox ledger already holds `max_instances` records
+- **THEN** a further create is refused with the holder details and exact
+  worktree-scoped teardown command
+
+#### Scenario: Parked Vercel sandboxes retain their slots
+
+- **WHEN** a managed Vercel sandbox is stopped or parked
+- **THEN** it continues to count toward `max_instances` until destroyed
+
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
 Because a stopped VPS still bills, thegn SHALL NOT expose

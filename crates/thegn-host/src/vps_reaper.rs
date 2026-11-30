@@ -720,6 +720,7 @@ mod tests {
             created_at,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         }
     }
 

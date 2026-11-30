@@ -554,6 +554,7 @@ mod tests {
             created_at,
             owner: "ctl-a".into(),
             account: "acct1-a".into(),
+            worktree: String::new(),
         }
     }
 

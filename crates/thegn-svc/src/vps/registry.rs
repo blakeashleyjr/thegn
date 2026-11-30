@@ -149,6 +149,9 @@ pub struct VpsRecord {
     /// Credential-free provider-account fingerprint; empty means legacy/unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account: String,
+    /// Local worktree path associated with this sandbox, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree: String,
 }
 
 /// Whether `name` is a bake source name: the fixed prefix and exactly sixteen
@@ -853,6 +856,7 @@ mod tests {
             created_at: 1_700_000_000,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         }
     }
 
@@ -1561,13 +1565,15 @@ mod tests {
         let existing = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-a"),
             ..rec("tg-a-x1", "creating")
-        };
+                    worktree: String::new(),
+};
         reserve_new_at(tmp.path(), &existing, 5, ReserveScope::All).unwrap();
 
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-        };
+                    worktree: String::new(),
+};
         assert!(matches!(
             reserve_new_at(tmp.path(), &candidate, 5, ReserveScope::All),
             Err(ReserveError::OwnedByOther { name }) if name == "tg-a-x1"
@@ -1742,7 +1748,8 @@ mod tests {
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-        };
+                    worktree: String::new(),
+};
 
         assert!(matches!(
             reserve_at(dir, &candidate, 0, ReserveScope::All),
@@ -1759,7 +1766,8 @@ mod tests {
         let candidate = VpsRecord {
             owner: worktree_owner(b"/worktree/owner-b"),
             ..rec("tg-a-x1", "creating")
-        };
+                    worktree: String::new(),
+};
 
         reserve_at(dir, &candidate, 5, ReserveScope::All).unwrap();
 

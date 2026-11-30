@@ -62,6 +62,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
         created_at,
         owner: scope.owner.clone(),
         account: scope.account.clone(),
+        worktree: String::new(),
     }
 }
 

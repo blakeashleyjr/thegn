@@ -705,8 +705,9 @@ fn provider_target(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("env {env_name} has no sandbox for {worktree}"))?;
     let owner = crate::provider_factory::provider_sandbox_owner(cfg, worktree, env_name);
-    let provider = crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("env {env_name}: the provider API token is not set"))?;
+    let provider =
+        crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref(), worktree)
+            .ok_or_else(|| anyhow::anyhow!("env {env_name}: the provider API token is not set"))?;
     anyhow::ensure!(
         provider.caps().files,
         "env {env_name}: the provider has no files API to download a bundle with"
@@ -1081,7 +1082,7 @@ impl PreLandOps for LivePreLand<'_> {
         }
         let owner = crate::provider_factory::provider_sandbox_owner(self.cfg, worktree, &env.name);
         let provider =
-            crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref())?;
+            crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref(), worktree)?;
         let report = block_on_provider(|| async { provider.inventory().await }).ok()?;
         sandbox_in_inventory(&report, &id)
     }

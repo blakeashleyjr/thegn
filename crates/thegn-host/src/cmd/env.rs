@@ -750,6 +750,7 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
 /// worktree's resolved env, or explain why not.
 fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::provider::Provider> {
     use thegn_svc::provider::{DaytonaProvider, Provider, SpritesProvider};
+    let diagnostic_worktree = worktree.clone();
     let env = resolve_for(cfg, worktree)?;
     let envc = cfg
         .env
@@ -855,7 +856,11 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
                 _ => String::new(),
             };
             crate::provider_factory::vercel_provider_for(pc, &id)
-                .map(Provider::Vercel)
+                .map(|provider| {
+                    Provider::Vercel(
+                        provider.with_worktree(diagnostic_worktree.clone().unwrap_or_default()),
+                    )
+                })
                 .ok_or_else(|| vercel_token_error(pc))
         }
         other => anyhow::bail!(

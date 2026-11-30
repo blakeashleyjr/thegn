@@ -1096,6 +1096,7 @@ impl VpsProvider {
                 created_at: inst.created.unwrap_or_else(thegn_core::util::now),
                 owner: String::new(),
                 account: account.clone(),
+                worktree: String::new(),
             })
         {
             tracing::debug!(
@@ -1475,6 +1476,7 @@ impl RemoteProvider for VpsProvider {
                 created_at: thegn_core::util::now(),
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
+                worktree: String::new(),
             };
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
@@ -1561,6 +1563,7 @@ impl RemoteProvider for VpsProvider {
                 created_at,
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
+                worktree: String::new(),
             })?;
             if !ip.is_empty() {
                 *self.ip.lock().unwrap() = Some(ip.clone());
@@ -1737,6 +1740,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: "acct1-other".into(),
+            worktree: String::new(),
         };
 
         assert!(!may_write_resolve_cache(Some(&existing), "acct1-current"));
@@ -2555,6 +2559,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let spec_key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
@@ -2606,6 +2611,7 @@ mod tests {
             created_at: 1,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let provider = VpsProvider::new(VpsSpec {
@@ -2722,6 +2728,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
     }
