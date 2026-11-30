@@ -4179,6 +4179,13 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
         let cfg = self.config.clone();
         Box::pin(async move {
+            if let Some(env_name) = req.env_name.as_deref()
+                && !cfg.env.contains_key(env_name)
+            {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown execution env `{env_name}`"
+                )));
+            }
             // Resolve the branch to link/create up front: an issue id needs the
             // provider's `branch_hint`, which is an async router read, so it
             // cannot happen inside `spawn_blocking`.
@@ -4382,6 +4389,16 @@ impl ControlApi for DaemonService {
             .await
             .map_err(join)?
             .map_err(ControlError::Internal)?;
+            if let Some(env_name) = req.env_name.as_deref() {
+                let path = wt_str.clone();
+                let env_name = env_name.to_string();
+                self.with_db(move |db| {
+                    use thegn_core::store::WorkspaceStore;
+                    db.set_worktree_env(&path, &env_name)?;
+                    Ok(())
+                })
+                .await?;
+            }
             Ok(thegn_svc::control::WorktreeInfo {
                 path: wt_str,
                 branch,

@@ -50,6 +50,7 @@ pub(crate) async fn run(
                 repo: Some(source_wt.to_string()),
                 issue: None,
                 branch: Some(branch),
+                env_name: None,
             })
             .await
             .context("create fork worktree")?;

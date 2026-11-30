@@ -853,6 +853,9 @@ pub struct WorktreeCreateReq {
     /// Explicit branch name. Overrides issue-hint derivation when set.
     #[serde(default)]
     pub branch: Option<String>,
+    /// Optional `[env.<name>]` selection recorded on the created worktree.
+    #[serde(default)]
+    pub env_name: Option<String>,
 }
 
 /// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).

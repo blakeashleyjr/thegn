@@ -135,10 +135,11 @@ pub enum Action {
         /// `agent_sessions`, `sessions_wait`, `sessions_snapshot`, `semantic_map`,
         /// `semantic_blast_radius`); the mutating tools (`sessions_open`,
         /// `sessions_input`, `sessions_kill`, `sessions_resize`, `sessions_split`,
-        /// `worktrees_open`, `notify_push`, `dispatches_put`,
+        /// `worktrees_open`, `worktrees_create`, `agent_dispatch`, `notify_push`, `dispatches_put`,
         /// `dispatches_set_status`, `issues_update`, `issues_comment`) additionally need
         /// `write`, `folders_assign` needs `git`, and `merge_add` and
-        /// `merge_drain` need `git`. Pass
+        /// `merge_drain` and `worktrees_create` need `git`. Explicit env
+        /// selection additionally requires `[mcp.serve] allowed_envs`. Pass
         /// `none` (or any empty/unknown set) to serve docs tools only.
         #[arg(long, value_delimiter = ',')]
         scopes: Option<Vec<String>>,
@@ -492,7 +493,17 @@ fn agent_dispatch_admit<'a>(
     cfg: &Config,
     args: &'a serde_json::Value,
     token_addressed: bool,
-) -> Result<(&'a str, &'a str, &'a str, &'a str, Option<&'a str>), String> {
+) -> Result<
+    (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+    ),
+    String,
+> {
     if token_addressed {
         return Err(
             "agent.dispatch is not available over a scoped control token; \
@@ -508,6 +519,10 @@ fn agent_dispatch_admit<'a>(
     let issue_id = str_arg(args, "issue_id").ok_or("missing `issue_id`")?;
     let prompt = str_arg(args, "prompt").ok_or("missing `prompt`")?;
     let stage = str_arg(args, "stage");
+    let exec_env = str_arg(args, "exec_env");
+    if let Some(env_name) = exec_env {
+        admit_exec_env(cfg, env_name)?;
+    }
     super::session::open_preflight(
         cfg,
         stage,
@@ -521,7 +536,25 @@ fn agent_dispatch_admit<'a>(
     if let Some(stage) = stage {
         super::session::policy_admission(cfg, agent, stage).map_err(|e| e.to_string())?;
     }
-    Ok((agent, worktree, issue_id, prompt, stage))
+    Ok((agent, worktree, issue_id, prompt, stage, exec_env))
+}
+
+fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
+    if !cfg.env.contains_key(env_name) {
+        return Err(format!("unknown execution env `{env_name}`"));
+    }
+    if !cfg
+        .mcp
+        .serve
+        .allowed_envs
+        .iter()
+        .any(|allowed| allowed == env_name)
+    {
+        return Err(format!(
+            "execution env `{env_name}` is not allowed for MCP; add it to `[mcp.serve] allowed_envs`"
+        ));
+    }
+    Ok(())
 }
 
 /// The control call for an issue write. The route reads `repo` and `account`
@@ -748,6 +781,16 @@ async fn fetch_state(
     } else {
         None
     };
+    let create_env = if cap == "worktrees.create" {
+        str_arg(args, "env")
+            .map(|env_name| {
+                admit_exec_env(cfg, env_name)?;
+                Ok::<_, String>(env_name)
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let client = super::session::connect(cfg).await;
     match cap {
         "fleet.list" => {
@@ -960,8 +1003,19 @@ async fn fetch_state(
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
         "agent.dispatch" => {
-            let (agent, worktree, issue_id, prompt, stage) =
+            let (agent, worktree, issue_id, prompt, stage, exec_env) =
                 dispatch.ok_or("agent.dispatch was not admitted")?;
+            if let Some(env_name) = exec_env {
+                let path = worktree.to_string();
+                let env = env_name.to_string();
+                tokio::task::spawn_blocking(move || {
+                    use thegn_core::store::WorkspaceStore;
+                    thegn_core::db::Db::open()?.set_worktree_env(&path, &env)
+                })
+                .await
+                .map_err(|error| format!("could not pin execution env: {error}"))?
+                .map_err(|error| format!("could not pin execution env: {error}"))?;
+            }
             let started = std::time::Instant::now();
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let (info, dispatch_id) = super::session::open_plain(
@@ -993,7 +1047,19 @@ async fn fetch_state(
                 "final_message": null,
                 "duration_ms": thegn_core::time_policy::saturating_i64(elapsed_ms),
                 "exit_status": null,
+                "exec_env": exec_env,
             }))
+        }
+        "worktrees.create" => {
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let request = thegn_svc::control::WorktreeCreateReq {
+                repo: str_arg(args, "repo").map(str::to_string),
+                issue: str_arg(args, "issue").map(str::to_string),
+                branch: str_arg(args, "branch").map(str::to_string),
+                env_name: create_env.map(str::to_string),
+            };
+            let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
+            serde_json::to_value(&info).map_err(|e| e.to_string())
         }
         "sessions.fork" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -2099,6 +2165,18 @@ api_key = "mcp-token-sentinel-9e0"
         // A scoped-token caller (the Lead) is refused before anything else.
         let err = super::agent_dispatch_admit(&cfg, &ok, true).expect_err("token");
         assert!(err.contains("scoped control token"), "got {err}");
+    }
+
+    #[test]
+    fn selected_execution_env_requires_owner_allowlist_and_known_env() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.env.insert("build".into(), Default::default());
+        let denied = super::admit_exec_env(&cfg, "build").expect_err("empty allowlist");
+        assert!(denied.contains("not allowed"), "{denied}");
+        cfg.mcp.serve.allowed_envs.push("build".into());
+        super::admit_exec_env(&cfg, "build").expect("allowed env");
+        let unknown = super::admit_exec_env(&cfg, "missing").expect_err("unknown env");
+        assert!(unknown.contains("unknown execution env"), "{unknown}");
     }
 
     #[test]

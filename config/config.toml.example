@@ -1509,6 +1509,7 @@ command = "aider --model sonnet"
 # [mcp.serve]
 # scopes = ["read"]     # read | write | git | exec | admin (read = listing/observing
 #                       #   tools; write adds session open/kill)
+# allowed_envs = []      # named [env.<name>] choices MCP may pin; empty = none
 
 [[agents]]
 name = "shell"

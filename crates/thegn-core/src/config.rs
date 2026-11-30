@@ -1954,11 +1954,15 @@ pub struct McpServeConfig {
     /// set rather than widening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    /// Named `[env.*]` environments that MCP callers may select for a
+    /// worktree or agent dispatch. Empty is default-deny.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_envs: Vec<String>,
 }
 
 impl McpServeConfig {
     fn is_default(&self) -> bool {
-        self.scopes.is_none()
+        self.scopes.is_none() && self.allowed_envs.is_empty()
     }
 
     /// This level's contribution to scope resolution: `None` when absent (does
