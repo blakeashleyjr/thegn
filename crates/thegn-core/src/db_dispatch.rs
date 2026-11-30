@@ -778,7 +778,26 @@ impl Db {
                 }
             }
             let changed = if expected == AgentDispatchStatus::Unknown {
-                conn.execute("UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN (?3,?4,?5,?6,?7,?8,?9,?10,?11)", rusqlite::params![to.as_str(), id, AgentDispatchStatus::Queued.as_str(), AgentDispatchStatus::Spawning.as_str(), AgentDispatchStatus::Running.as_str(), AgentDispatchStatus::WaitingHuman.as_str(), AgentDispatchStatus::PrOpen.as_str(), AgentDispatchStatus::Merged.as_str(), AgentDispatchStatus::Abandoned.as_str(), AgentDispatchStatus::Done.as_str(), AgentDispatchStatus::Failed.as_str()])?
+                conn.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
+                     (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    rusqlite::params![
+                        to.as_str(),
+                        id,
+                        AgentDispatchStatus::Queued.as_str(),
+                        AgentDispatchStatus::Spawning.as_str(),
+                        AgentDispatchStatus::Running.as_str(),
+                        AgentDispatchStatus::WaitingHuman.as_str(),
+                        AgentDispatchStatus::PrOpen.as_str(),
+                        AgentDispatchStatus::Merged.as_str(),
+                        AgentDispatchStatus::Landed.as_str(),
+                        AgentDispatchStatus::Superseded.as_str(),
+                        AgentDispatchStatus::Keep.as_str(),
+                        AgentDispatchStatus::Abandoned.as_str(),
+                        AgentDispatchStatus::Done.as_str(),
+                        AgentDispatchStatus::Failed.as_str(),
+                    ],
+                )?
             } else {
                 conn.execute(
                     "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
@@ -1286,7 +1305,7 @@ impl Db {
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
-                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1296,6 +1315,9 @@ impl Db {
                     AgentDispatchStatus::WaitingHuman.as_str(),
                     AgentDispatchStatus::PrOpen.as_str(),
                     AgentDispatchStatus::Merged.as_str(),
+                    AgentDispatchStatus::Landed.as_str(),
+                    AgentDispatchStatus::Superseded.as_str(),
+                    AgentDispatchStatus::Keep.as_str(),
                     AgentDispatchStatus::Abandoned.as_str(),
                     AgentDispatchStatus::Done.as_str(),
                     AgentDispatchStatus::Failed.as_str(),
@@ -5962,6 +5984,42 @@ mod tests {
             db.get_dispatch(unknown).unwrap().unwrap().status,
             AgentDispatchStatus::Abandoned
         );
+    }
+
+    #[test]
+    fn unknown_reconciliation_does_not_overwrite_new_terminal_lane_statuses() {
+        for (index, status) in [
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
+            AgentDispatchStatus::Keep,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = Db::open_memory().unwrap();
+            let id = put_row(&db, &format!("linear:TERMINAL-{index}"), "/wt/terminal");
+            db.update_dispatch_status(id, status).unwrap();
+
+            let checked = db.set_dispatch_status_checked(
+                id,
+                AgentDispatchStatus::Unknown,
+                AgentDispatchStatus::Failed,
+                None,
+            );
+            assert!(checked.is_err(), "checked update overwrote {status}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+
+            let changed = db
+                .compare_and_set_dispatch_status(
+                    id,
+                    AgentDispatchStatus::Unknown,
+                    AgentDispatchStatus::Failed,
+                    None,
+                )
+                .unwrap();
+            assert!(!changed, "CAS update overwrote {status}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+        }
     }
 
     #[test]
