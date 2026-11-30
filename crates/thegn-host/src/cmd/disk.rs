@@ -146,8 +146,13 @@ impl LaneKind {
 pub fn lanes(worktree_arg: Option<String>, json: bool, apply: bool) -> Result<()> {
     let started = std::time::Instant::now();
     let root = resolve_worktree(worktree_arg).join("target").join("lanes");
+    let live_worktrees = Db::open()?
+        .worktrees()?
+        .into_iter()
+        .map(|row| row.worktree)
+        .collect::<std::collections::HashSet<_>>();
     let now = u64::try_from(thegn_core::util::now()).unwrap_or(0);
-    let lanes = lane_report(&root, now)?;
+    let lanes = lane_report(&root, now, &live_worktrees)?;
 
     let total_bytes = lanes.iter().map(|lane| lane.bytes).sum();
     let build_bytes = lanes.iter().map(|lane| lane.build_bytes).sum();
@@ -215,7 +220,11 @@ pub fn lanes(worktree_arg: Option<String>, json: bool, apply: bool) -> Result<()
 ///
 /// A missing `target/lanes/` is an empty inventory, not an error: most
 /// checkouts never coordinate a build lane.
-fn lane_report(root: &std::path::Path, now: u64) -> Result<Vec<LaneRow>> {
+fn lane_report(
+    root: &std::path::Path,
+    now: u64,
+    live_worktrees: &std::collections::HashSet<String>,
+) -> Result<Vec<LaneRow>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -256,7 +265,7 @@ fn lane_report(root: &std::path::Path, now: u64) -> Result<Vec<LaneRow>> {
         let kind = lane_kind(&path);
         let (owner, branch) = lane_checkout(&path);
         let (activity, activity_evidence) = lane_activity(&path, kind, usage.newest_mtime, now);
-        let bare = bare_owner_proof(&path, kind, now);
+        let bare = bare_owner_proof(&path, kind, now, live_worktrees);
 
         let (eligibility, reason) = lane_verdict(
             kind,
@@ -402,14 +411,19 @@ fn bare_owner_proof(
     lane: &std::path::Path,
     kind: LaneKind,
     now: u64,
+    live_worktrees: &std::collections::HashSet<String>,
 ) -> Option<Result<String, String>> {
-    (kind == LaneKind::BuildDir).then(|| prove_bare_owner(lane, now))
+    (kind == LaneKind::BuildDir).then(|| prove_bare_owner(lane, now, live_worktrees))
 }
 
 /// Prove a bare target lane is orphaned: its marker names a creator that no
 /// longer exists, the marker shows no recent use, and the lane holds no
 /// checkout or source files. Any doubt is an `Err` naming why.
-fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> {
+fn prove_bare_owner(
+    lane: &std::path::Path,
+    now: u64,
+    live_worktrees: &std::collections::HashSet<String>,
+) -> Result<String, String> {
     let owner = match disk::read_lane_owner(lane) {
         Ok(Some(owner)) => owner,
         Ok(None) => {
@@ -427,8 +441,8 @@ fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> 
     if owner.worktree_id.trim().is_empty() {
         return Err("owner marker names no worktree id; retained".to_string());
     }
-    if lane_holds_sources(lane) {
-        return Err("bare target dir holds .git or source files; never removed whole".to_string());
+    if owner.worktree_id != owner.creator_path {
+        return Err("owner marker worktree id does not match its creator path; retained".into());
     }
     let creator = std::path::Path::new(&owner.creator_path);
     if !creator.is_absolute() {
@@ -445,7 +459,13 @@ fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> 
             owner.creator_path
         ));
     }
-    match std::fs::symlink_metadata(&owner.creator_path) {
+    if !live_worktrees.contains(&owner.worktree_id) {
+        return Err(format!(
+            "owner marker worktree {} is not registered; retained",
+            owner.worktree_id
+        ));
+    }
+    match std::fs::symlink_metadata(creator) {
         Ok(_) => {
             return Err(format!(
                 "owner {} still exists; retained",
@@ -459,6 +479,9 @@ fn prove_bare_owner(lane: &std::path::Path, now: u64) -> Result<String, String> 
             ));
         }
         Err(_) => {}
+    }
+    if lane_holds_sources(lane) {
+        return Err("bare target dir holds .git or source files; never removed whole".to_string());
     }
     let used_secs = now.saturating_sub(owner.last_used_at);
     if used_secs <= disk_reclaim::LOW_DISK_MIN_IDLE_SECS {
@@ -503,6 +526,7 @@ fn verified_reclaim_target(
     row: &LaneRow,
     root: &std::path::Path,
     now: u64,
+    live_worktrees: &std::collections::HashSet<String>,
 ) -> std::result::Result<(std::path::PathBuf, u64, Vec<std::fs::File>), String> {
     let lane = std::path::Path::new(&row.path);
     if lane.parent() != Some(root) {
@@ -531,7 +555,7 @@ fn verified_reclaim_target(
     // the Cargo lock probe is the only guard that can see a build starting.
     let usage = disk::measure_tree(lane);
     let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
-    let bare = bare_owner_proof(lane, kind, now);
+    let bare = bare_owner_proof(lane, kind, now, live_worktrees);
     let (eligibility, reason) = lane_verdict(
         kind,
         owner.as_deref(),
@@ -568,7 +592,12 @@ fn verified_reclaim_target(
 /// is re-measured and re-probed immediately before its output is removed, and
 /// any change keeps the lane. Removal is per lane, so a partial pass is
 /// retryable — the lanes it could not remove stay eligible for a later apply.
-fn apply_lane_plan(root: &std::path::Path, report: &LaneReport, now: u64) -> LaneApplyReport {
+fn apply_lane_plan(
+    root: &std::path::Path,
+    report: &LaneReport,
+    now: u64,
+    live_worktrees: &std::collections::HashSet<String>,
+) -> LaneApplyReport {
     let started = std::time::Instant::now();
     let mut reclaimed_bytes = 0u64;
     let mut removed: Vec<LaneRemoval> = Vec::new();
@@ -590,7 +619,8 @@ fn apply_lane_plan(root: &std::path::Path, report: &LaneReport, now: u64) -> Lan
             );
             continue;
         }
-        let (target, bytes, guards) = match verified_reclaim_target(row, root, now) {
+        let (target, bytes, guards) = match verified_reclaim_target(row, root, now, live_worktrees)
+        {
             Ok(verified) => verified,
             Err(reason) => {
                 skip_details.insert(
@@ -669,7 +699,14 @@ fn apply_lane_plan(root: &std::path::Path, report: &LaneReport, now: u64) -> Lan
 
 /// Run the plan and print (or emit) the apply report.
 fn run_lane_apply(root: &std::path::Path, report: &LaneReport, now: u64, json: bool) -> Result<()> {
-    let applied = apply_lane_plan(root, report, now);
+    let live_worktrees = Db::open()
+        .context("open the worktree store to verify bare-lane owners")?
+        .worktrees()
+        .context("read the worktree store to verify bare-lane owners")?
+        .into_iter()
+        .map(|row| row.worktree)
+        .collect::<std::collections::HashSet<_>>();
+    let applied = apply_lane_plan(root, report, now, &live_worktrees);
     let failed = applied
         .skipped
         .iter()
@@ -1175,7 +1212,15 @@ mod lane_tests {
     /// The dry-run report for `root`, exactly as `lanes()` builds it before an
     /// apply pass.
     fn report_for(root: &std::path::Path, now: u64) -> LaneReport {
-        let lanes = lane_report(root, now).unwrap();
+        report_for_with_worktrees(root, now, &std::collections::HashSet::new())
+    }
+
+    fn report_for_with_worktrees(
+        root: &std::path::Path,
+        now: u64,
+        live_worktrees: &std::collections::HashSet<String>,
+    ) -> LaneReport {
+        let lanes = lane_report(root, now, live_worktrees).unwrap();
         let total_bytes = lanes.iter().map(|lane| lane.bytes).sum();
         let build_bytes = lanes.iter().map(|lane| lane.build_bytes).sum();
         let eligible_bytes = lanes
@@ -1226,7 +1271,7 @@ mod lane_tests {
             "both lanes are eligible build output"
         );
 
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
         let mut reclaimed_lanes = removed_names(&applied);
         reclaimed_lanes.sort_unstable();
         assert_eq!(reclaimed_lanes, ["first", "second"]);
@@ -1257,7 +1302,7 @@ mod lane_tests {
 
         // A build starts in `first` between the report and the apply.
         fs::write(root.join("first/target/debug/fresh.bin"), [2u8; 5]).unwrap();
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
 
         assert!(root.join("first/target/debug/artifact.bin").exists());
         assert_eq!(removed_names(&applied), ["second"]);
@@ -1289,7 +1334,7 @@ mod lane_tests {
             .unwrap();
         held.try_lock().unwrap();
 
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
         assert!(root.join("first/target/debug/artifact.bin").exists());
         assert_eq!(removed_names(&applied), ["second"]);
         let skipped = applied
@@ -1313,7 +1358,7 @@ mod lane_tests {
         // The checkout now belongs to a different branch: the reported owner no
         // longer describes what is on disk.
         fs::write(root.join("first/.git/HEAD"), b"ref: refs/heads/other\n").unwrap();
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
 
         assert!(root.join("first/target/debug/artifact.bin").exists());
         assert_eq!(removed_names(&applied), ["second"]);
@@ -1348,7 +1393,7 @@ mod lane_tests {
         held.try_lock().unwrap();
         backdate(&root.join("second"), old);
 
-        let first_pass = apply_lane_plan(&root, &report, now);
+        let first_pass = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
         assert_eq!(removed_names(&first_pass), ["first"]);
         assert_eq!(first_pass.reclaimed_bytes, 17);
         assert!(!root.join("first/target").exists());
@@ -1359,7 +1404,7 @@ mod lane_tests {
         // re-planning: removal is per lane and the first pass left no partial
         // state behind.
         drop(held);
-        let retry = apply_lane_plan(&root, &report, now);
+        let retry = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
         assert_eq!(removed_names(&retry), ["second"]);
         assert_eq!(retry.reclaimed_bytes, 17);
         assert!(!root.join("second/target").exists());
@@ -1397,7 +1442,7 @@ mod lane_tests {
             .unwrap();
         held.try_lock().unwrap();
 
-        let lanes = lane_report(&root, now).unwrap();
+        let lanes = lane_report(&root, now, &std::collections::HashSet::new()).unwrap();
 
         assert_eq!(lanes.len(), 5, "every lane directory is reported");
 
@@ -1467,7 +1512,7 @@ mod lane_tests {
         backdate(&root, old);
 
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        let lanes = lane_report(&root, now).unwrap();
+        let lanes = lane_report(&root, now, &std::collections::HashSet::new()).unwrap();
         for name in ["orphan", "headless"] {
             let lane = row(&lanes, name);
             assert!(lane.owner.is_none(), "{name} has no resolvable checkout");
@@ -1493,7 +1538,7 @@ mod lane_tests {
         let report = report_for(&root, now);
         assert_eq!(report.eligible_bytes, 0);
         assert_eq!(row(&report.lanes, "rehearsal").eligibility, "unknown");
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
         assert!(applied.removed.is_empty(), "{:?}", applied.removed);
         assert!(lane.join(".git/HEAD").is_file());
         assert!(lane.join("debug/artifact.bin").is_file());
@@ -1517,7 +1562,11 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_eq!(bare.eligibility, "unknown");
         assert!(bare.reason.contains("no owner marker"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(lane.join("debug/artifact.bin").is_file());
     }
 
@@ -1539,6 +1588,8 @@ mod lane_tests {
             created_at: 1,
             last_used_at,
         };
+        let mut owner = owner;
+        owner.worktree_id = owner.creator_path.clone();
         thegn_core::disk::write_lane_owner(lane, &owner).unwrap();
     }
 
@@ -1552,13 +1603,17 @@ mod lane_tests {
         let root = temp.path().join("target").join("lanes");
         let lane = bare_lane(&root, "bare");
         // The creator path is never created: the owner is provably gone.
-        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, 1);
         backdate(&root, three_days_ago());
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        let report = report_for(&root, now);
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
+        let report = report_for_with_worktrees(&root, now, &worktrees);
         let bare = row(&report.lanes, "bare");
         assert_eq!(bare.eligibility, "eligible", "{}", bare.reason);
-        let applied = apply_lane_plan(&root, &report, now);
+        let applied = apply_lane_plan(&root, &report, now, &worktrees);
         assert_eq!(
             removed_names(&applied),
             vec!["bare"],
@@ -1587,7 +1642,11 @@ mod lane_tests {
         for name in ["relative", "unrooted"] {
             assert_ne!(row(&report.lanes, name).eligibility, "eligible", "{name}");
         }
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(relative.join("debug/artifact.bin").is_file());
         assert!(unrooted.join("debug/artifact.bin").is_file());
     }
@@ -1602,12 +1661,67 @@ mod lane_tests {
         write_marker(&lane, &creator, 1);
         backdate(&root, three_days_ago());
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        let report = report_for(&root, now);
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
+        let report = report_for_with_worktrees(&root, now, &worktrees);
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("still exists"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &worktrees)
+                .removed
+                .is_empty()
+        );
         assert!(lane.join("debug/artifact.bin").is_file());
+    }
+
+    #[test]
+    fn a_marker_for_an_unregistered_or_mismatched_worktree_is_not_trusted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let stale = bare_lane(&root, "stale");
+        let stale_creator = temp.path().join("removed-worktree");
+        write_marker(&stale, &stale_creator, 1);
+
+        let forged = bare_lane(&root, "forged");
+        write_marker(&forged, &temp.path().join("removed-worktree"), 1);
+        let forged_owner = thegn_core::disk::LaneOwner {
+            creator_path: temp
+                .path()
+                .join("removed-worktree")
+                .to_string_lossy()
+                .into_owned(),
+            worktree_id: "different-worktree".into(),
+            created_at: 1,
+            last_used_at: 1,
+        };
+        thegn_core::disk::write_lane_owner(&forged, &forged_owner).unwrap();
+
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let stale_row = row(&report.lanes, "stale");
+        assert_eq!(stale_row.eligibility, "unknown");
+        assert!(
+            stale_row.reason.contains("not registered"),
+            "{}",
+            stale_row.reason
+        );
+        let forged_row = row(&report.lanes, "forged");
+        assert_eq!(forged_row.eligibility, "unknown");
+        assert!(
+            forged_row.reason.contains("does not match"),
+            "{}",
+            forged_row.reason
+        );
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
+        assert!(stale.join("debug/artifact.bin").is_file());
+        assert!(forged.join("debug/artifact.bin").is_file());
     }
 
     #[test]
@@ -1633,7 +1747,11 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_eq!(bare.eligibility, "unknown");
         assert!(bare.reason.contains("no worktree id"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(lane.join("debug/artifact.bin").is_file());
     }
 
@@ -1651,7 +1769,11 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains(".git"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(lane.join(".git/HEAD").is_file());
         assert!(lane.join("debug/artifact.bin").is_file());
     }
@@ -1670,7 +1792,11 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("source files"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(lane.join("src/main.rs").is_file());
         assert!(lane.join("debug/artifact.bin").is_file());
     }
@@ -1687,7 +1813,11 @@ mod lane_tests {
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("shows use"), "{}", bare.reason);
-        assert!(apply_lane_plan(&root, &report, now).removed.is_empty());
+        assert!(
+            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+                .removed
+                .is_empty()
+        );
         assert!(lane.join("debug/artifact.bin").is_file());
     }
 

@@ -11,5 +11,6 @@
 ## 2. Follow-up (not in this change)
 
 - [ ] 2.1 Lane creators write the marker (job or worktree id, creator path, creation and last-used times)
-- [ ] 2.2 Verify `worktree_id` against the worktree store, not only the creator path
+- [x] 2.2 Verify `worktree_id` against the worktree store, not only the creator path
 - [ ] 2.3 Measure rebuild cost of a reclaimed lane (manual operator step, as before)
+- [ ] 2.4 Add a production writer at the actual bare-lane directory creation path; no such creator exists in this branch yet
