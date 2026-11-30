@@ -775,6 +775,42 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 required: false,
                 description: "Name of a configured `[[pipeline.stages]]` entry supplying model, environment and permission policy",
             },
+            ArgSpec {
+                name: "exec_env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted `[env.<name>]` to pin for this worktree before launch",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "worktrees.create",
+        description: "Create a worktree through the daemon. Selecting an env requires the owner allow list in `[mcp.serve] allowed_envs` and Git scope.",
+        args: &[
+            ArgSpec {
+                name: "repo",
+                kind: ArgKind::String,
+                required: false,
+                description: "Path inside the repository (defaults to the daemon's repo)",
+            },
+            ArgSpec {
+                name: "branch",
+                kind: ArgKind::String,
+                required: false,
+                description: "New branch name; required unless `issue` is supplied",
+            },
+            ArgSpec {
+                name: "issue",
+                kind: ArgKind::String,
+                required: false,
+                description: "Tracker issue id (`provider:key`); may derive the branch",
+            },
+            ArgSpec {
+                name: "env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted `[env.<name>]` to pin on the created worktree",
+            },
         ],
     },
     StateToolSpec {
@@ -1381,6 +1417,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "sessions.wait",
     "sessions.open",
     "agent.dispatch",
+    "worktrees.create",
     "sessions.fork",
     "sessions.input",
     "sessions.kill",
@@ -2114,6 +2151,30 @@ mod tests {
         assert_eq!(open["properties"]["repo"]["type"], "string");
         assert_eq!(open["properties"]["branch"]["type"], "string");
         assert_eq!(open["properties"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn worktrees_create_is_git_scoped_advertised_and_routes_arguments() {
+        let r = StateRouter::new(vec!["worktrees.create"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let tool = r
+            .tool_entries()
+            .into_iter()
+            .find(|entry| entry["name"] == "worktrees_create")
+            .expect("worktrees.create is advertised");
+        assert_eq!(tool["inputSchema"]["properties"]["env"]["type"], "string");
+        let reply = r
+            .call(
+                "worktrees_create",
+                &json!({ "repo": "/repo", "branch": "feature-x", "env": "build" }),
+            )
+            .unwrap()
+            .unwrap();
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("worktrees.create"), "{text}");
+        assert!(text.contains("feature-x"), "{text}");
+        assert_eq!(scope_of(lookup("worktrees.create").unwrap()), Scope::Git);
     }
 
     #[test]
@@ -2864,7 +2925,7 @@ mod tests {
             "automations.pause",
         ];
         // Folder assignment is a repo-local worktree metadata mutation: Git.
-        let git = ["folders.assign"];
+        let git = ["folders.assign", "worktrees.create"];
         // Merge enqueue has its own single-verb scope (which `git` implies).
         let merge_add = ["merge.add", "merge.drain"];
         let exec = ["tools.run"];

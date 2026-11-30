@@ -249,6 +249,13 @@ members; such an opt-in MUST be an explicit flag or config key checked
 alongside (never instead of) the scope check, and MUST still deny both
 listing and calling the tool when scope is granted but the opt-in is not.
 
+`worktrees.create` SHALL be available through the MCP state surface under Git
+scope. If its `env` argument is supplied, or `agent.dispatch` receives
+`exec_env`, the name MUST refer to a configured `[env.<name>]` and MUST be in
+the owner's `[mcp.serve] allowed_envs` list; the empty default permits no
+explicit environment selection. A successful create or dispatch MUST leave
+the selected environment pinned to the worktree.
+
 #### Scenario: A scope-excluded tool is refused
 
 - **WHEN** the server runs with `--scopes` that exclude a tool's required

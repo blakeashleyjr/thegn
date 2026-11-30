@@ -913,7 +913,13 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "worktrees.create",
         Verb::WorktreeCreate,
-        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli, Surface::Plugin]),
+        SurfaceSet::of(&[
+            Surface::Http,
+            Surface::Grpc,
+            Surface::Cli,
+            Surface::Plugin,
+            Surface::Mcp,
+        ]),
         "Create a worktree, optionally from an issue (branch from its hint, link it)",
     ),
     cap(
@@ -2040,9 +2046,15 @@ mod tests {
         let create = lookup("worktrees.create").unwrap();
         assert_eq!(
             create.surfaces,
-            SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli, Surface::Plugin])
+            SurfaceSet::of(&[
+                Surface::Http,
+                Surface::Grpc,
+                Surface::Cli,
+                Surface::Plugin,
+                Surface::Mcp
+            ])
         );
-        assert!(!create.surfaces.contains(Surface::Mcp));
+        assert!(create.surfaces.contains(Surface::Mcp));
         assert!(!is_gap("worktrees.create", Surface::Mcp));
     }
 

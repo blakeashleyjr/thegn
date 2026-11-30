@@ -59,6 +59,25 @@ free-text arguments, while the identifying fields survive unchanged.
   never its text, while `agent`, `worktree`, `issue_id` and `stage` are logged
   unchanged
 
+### Requirement: MCP env selection is owner-allowlisted
+
+When `agent.dispatch` receives `exec_env`, the MCP server SHALL require that
+the name identify a configured `[env.<name>]` and appear in the owner's
+`[mcp.serve] allowed_envs` list, then pin that env to the worktree before
+launch. An empty `allowed_envs` list SHALL allow no explicit env selection.
+
+#### Scenario: Allowed env is selected for dispatch
+
+- **WHEN** a write-scoped caller supplies an `exec_env` present in both
+  `[env.<name>]` and `[mcp.serve] allowed_envs`
+- **THEN** the worktree is pinned to that env before the daemon launches the
+  session
+
+#### Scenario: Disallowed env is refused
+
+- **WHEN** a caller supplies an env absent from the owner allow list
+- **THEN** MCP returns a clear refusal before daemon contact or launch
+
 ### Requirement: A roster row distinguishes a live worker from an exited one
 
 thegn SHALL record a dispatch row's worker exit — the exit code when it was

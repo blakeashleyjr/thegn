@@ -1248,6 +1248,7 @@ impl Control for GrpcControl {
                 repo: bounded_optional(request.repo, "repo")?,
                 issue: bounded_optional(request.issue, "issue")?,
                 branch: bounded_optional(request.branch, "branch")?,
+                env_name: None,
             })
             .await
             .map_err(Status::from)?;

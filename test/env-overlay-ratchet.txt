@@ -20,6 +20,8 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
+# run; a reviewed file choice, never an ambient launcher switch.
 # agents/tools.{harness,model,permissions} — per-ENTRY launch settings of a
 # list item, like `provider`; an env knob cannot address one entry of a list.
 # agents.drawer_* — structured per-entry drawer metadata; list entries have no
@@ -254,6 +256,7 @@ limits.test_timeout_secs
 lsp.enabled
 lsp.hover
 lsp.require_containment
+mcp.serve.allowed_envs
 mcp_proxy.cooldown_secs
 mcp_proxy.enabled
 mcp_proxy.failure_threshold

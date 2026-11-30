@@ -25,7 +25,10 @@ writes two entries into the MCP settings of every agent you configured in
 - `thegn-serve` runs `thegn mcp serve`: the agent can search thegn's help
   pages, read your configuration with secrets masked, and list sessions,
   worktrees and the merge queue. Its scopes come from `[mcp.serve] scopes`
-  (read-only when unset) each time the agent starts it.
+  (read-only when unset) each time the agent starts it. With `git` scope it
+  can create worktrees; with `write` scope it can dispatch a configured agent
+  to a worktree. An explicit `env` or `exec_env` is accepted only when its
+  `[env.<name>]` is listed in `[mcp.serve] allowed_envs`; the default is empty.
 - `thegn` runs `thegn mcp proxy`, the hub for the third-party servers you opt
   in under `[mcp_servers.<name>.proxy]`. See [[cli]].
 
