@@ -847,6 +847,54 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         ],
     },
     StateToolSpec {
+        cap: "agents.run",
+        description: "Launch one configured agent headlessly in an isolated worktree and \
+                      durably track it against a real issue identity. Uses the native session \
+                      open path for sandbox, environment, credentials and roster settings. \
+                      No caller argv or environment. Not offered over a scoped control token. \
+                      Write-scoped (`--scopes write`); requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "agent",
+                kind: ArgKind::String,
+                required: true,
+                description: "Configured [[agents]] entry or registered harness id",
+            },
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the isolated worktree to launch in",
+            },
+            ArgSpec {
+                name: "issue_id",
+                kind: ArgKind::String,
+                required: true,
+                description: "Tracker identity such as linear:THE-123 for the dispatch row",
+            },
+            ArgSpec {
+                name: "prompt",
+                kind: ArgKind::String,
+                required: true,
+                description: "Non-empty first-turn task",
+            },
+            ArgSpec {
+                name: "stage",
+                kind: ArgKind::String,
+                required: false,
+                description: "Configured pipeline stage supplying model, environment and \
+                              permission policy",
+            },
+            ArgSpec {
+                name: "exec_env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted [env.<name>] to pin for this worktree \
+                              before launch",
+            },
+        ],
+    },
+    StateToolSpec {
         cap: "worktrees.create",
         description: "Create a worktree through the daemon. Selecting an env requires the owner allow list in `[mcp.serve] allowed_envs` and Git scope.",
         args: &[
@@ -1483,6 +1531,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "sessions.wait",
     "sessions.open",
     "agent.dispatch",
+    "agents.run",
     "worktrees.create",
     "sessions.fork",
     "sessions.input",
@@ -1815,7 +1864,7 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
                 ));
             }
         }
-        "agent.dispatch" => {
+        "agent.dispatch" | "agents.run" => {
             let worktree = args.get("worktree").and_then(Value::as_str).unwrap_or("");
             if !std::path::Path::new(worktree).is_absolute() {
                 return Err("`worktree` must be an absolute path".into());
@@ -1875,7 +1924,7 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
                 out.insert("body".to_string(), json!(digest));
             }
         }
-        "agent.dispatch" => {
+        "agent.dispatch" | "agents.run" => {
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
@@ -2734,6 +2783,10 @@ mod tests {
         assert_eq!(code, -32001);
         assert!(message.contains("--scopes write"), "{message}");
         assert_eq!(scope_of(lookup("agent.dispatch").unwrap()), Scope::Write);
+        assert_eq!(scope_of(lookup("agents.run").unwrap()), Scope::Write);
+        let (code, message) = denied.call("agents_run", &args).unwrap().unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(message.contains("--scopes write"), "{message}");
 
         let redacted = redact_for_audit("agent.dispatch", &args);
         let task = redacted["prompt"].as_str().unwrap();
@@ -2741,6 +2794,8 @@ mod tests {
         assert!(!task.contains("private task text"), "{task}");
         assert_eq!(redacted["agent"], args["agent"]);
         assert_eq!(redacted["stage"], args["stage"]);
+        let run_redacted = redact_for_audit("agents.run", &args);
+        assert_eq!(run_redacted["prompt"], text_digest("private task text"));
     }
 
     #[test]
