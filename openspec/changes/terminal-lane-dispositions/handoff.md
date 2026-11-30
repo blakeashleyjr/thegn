@@ -30,7 +30,7 @@
 - `git diff --check` and JSON parsing of both delivery files — passed.
 - Mac bridge `cargo check`, `cargo clippy`, and targeted `cargo nextest` for
   `thegn-core` and `thegn-host` could not start: SSH rejected
-  `/home/blake/.ssh/config` ownership/permissions while shipping the base commit.
+  `~/.ssh/config` ownership/permissions while shipping the base commit.
   No local Cargo, just, or Nix build was run.
 - Git could not create the requested review commit because the worktree's
   common Git directory is read-only (`index.lock`: read-only file system).

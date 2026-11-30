@@ -12,7 +12,7 @@ composed after a one-cell update.
 The required remote Mac validation remains open. The bridge attempts for
 `cargo check -p thegn-host`, the targeted `cargo nextest` test above, and
 `cargo clippy -p thegn-host --all-targets -- -D warnings` all failed before
-shipping the worktree because SSH rejected `/home/blake/.ssh/config`
+shipping the worktree because SSH rejected `~/.ssh/config`
 permissions (mode 777). A private temporary config copy passed that check but
 the configured host name did not resolve in this environment. No local build
 or test was run. Retry all three commands through the Mac bridge from a machine

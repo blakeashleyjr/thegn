@@ -19,7 +19,7 @@ network or `on_missing` defaults changed.
 - `git diff --check`: passed.
 - `cargo check -p thegn-core`, `cargo clippy -p thegn-core --all-targets -- -D warnings`, and
   `cargo nextest run -p thegn-core command_authority` were attempted through `macrun.sh`; all
-  stopped before building because SSH rejected `/home/blake/.ssh/config` permissions while trying
+  stopped before building because SSH rejected `~/.ssh/config` permissions while trying
   to ship the worktree.
 - The regression `receipt_key_covers_execution_lifetime_and_service_ports` is present but remains
   unrun because the bridge could not ship the worktree. No local Cargo build was run.

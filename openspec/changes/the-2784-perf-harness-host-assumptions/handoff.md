@@ -25,7 +25,7 @@
 
 - `git diff --check`: passed.
 - Required Mac bridge commands for shell syntax and focused tests could not
-  ship: `macrun.sh` reported `Bad owner or permissions on /home/blake/.ssh/config`
+  ship: `macrun.sh` reported `Bad owner or permissions on ~/.ssh/config`
   and could not read the remote repository. Per lane instructions, tests were
   not run locally. No Rust source or crate changed, so Cargo check/clippy are
   not applicable.

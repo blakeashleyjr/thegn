@@ -80,7 +80,7 @@
 - `rustfmt --edition 2024 --check`, `git diff --check`, and
   `openspec validate extend-localization-surfaces --strict` passed. Targeted
   nextest and host clippy were attempted through `macrun.sh`, but could not
-  start: SSH rejected `/home/blake/.ssh/config` for bad owner/permissions
+  start: SSH rejected `~/.ssh/config` for bad owner/permissions
   while shipping the base commit. Both checks remain unverified until the Mac
   bridge can connect.
 - Remaining: full native chrome catalog coverage and ratchet cleanup, shared

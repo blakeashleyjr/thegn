@@ -22,7 +22,7 @@ captures these limits in `specs/devcontainer/spec.md`.
 - `git diff --check`: passed after review fixes.
 - Mac bridge `cargo check -p thegn-host`, `cargo clippy -p thegn-host
 --all-targets -- -D warnings`, and focused nextest: each exited 3 before
-  shipping or compilation because SSH rejected `/home/blake/.ssh/config` for
+  shipping or compilation because SSH rejected `~/.ssh/config` for
   bad owner or permissions.
 - Delivery index registers this verification-gated slice. THE-520 remains
   outside the reviewed active issue inventory; its tracker lookup failed

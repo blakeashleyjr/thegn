@@ -37,7 +37,7 @@ and [Git files ref backend](https://github.com/git/git/blob/master/refs/files-ba
 - `cargo check -p thegn-host`, host clippy, and the targeted
   `report_lines_keep_every_existing_message_text` nextest run were each
   attempted through `lanes/macrun.sh`. All three stopped before shipping
-  because SSH rejected `/home/blake/.ssh/config` permissions.
+  because SSH rejected `~/.ssh/config` permissions.
 
 ## Remaining
 

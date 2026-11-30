@@ -17,7 +17,7 @@
 - `git diff --check`: passed.
 - Mac bridge formatting, clippy and targeted tests: blocked before the bridge
   could ship the base. The configured SSH config was rejected for permissions;
-  a temporary secure config then failed to resolve `ws-mac-1`. No Cargo command
+  a temporary secure config then failed to resolve `the Mac build host`. No Cargo command
   was run locally.
 - Review commit: blocked because the shared Git metadata is read-only
   (`fatal: Unable to create .../.git/worktrees/b334-the-2599/index.lock`). The

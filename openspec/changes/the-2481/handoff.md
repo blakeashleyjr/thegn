@@ -11,7 +11,7 @@
 
 - `rustfmt --edition 2024 --check crates/gtui-embed/src/embed.rs`: passed.
 - `git diff --check`: passed.
-- `cargo check -p gtui-embed`, `cargo clippy -p gtui-embed --all-targets -- -D warnings`, and `cargo nextest run -p gtui-embed observe_keyboard_focus_snapshot_and_navigation` were each attempted through `macrun.sh`. They could not ship the base commit: the default SSH config has invalid permissions, and a private-permission config copy then failed to resolve `ws-mac-1`. No Cargo command was run locally.
+- `cargo check -p gtui-embed`, `cargo clippy -p gtui-embed --all-targets -- -D warnings`, and `cargo nextest run -p gtui-embed observe_keyboard_focus_snapshot_and_navigation` were each attempted through `macrun.sh`. They could not ship the base commit: the default SSH config has invalid permissions, and a private-permission config copy then failed to resolve `the Mac build host`. No Cargo command was run locally.
 - `just agent-context THE-2481` reported the issue is outside the reviewed active inventory. The Linear issue lookup failed because the thegn daemon is not reachable. AgentMemory is not exposed in this session, so this handoff retains the review record.
 - The requested review commit could not be created: Git reports the shared worktree index is on a read-only filesystem. The review fix and this handoff remain in the worktree.
 
