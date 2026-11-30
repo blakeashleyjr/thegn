@@ -3,67 +3,108 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Routing metadata attached to an interaction. The host interprets `target`
+/// and checks `precondition` according to the receiving plugin's contract.
 pub struct InteractionBinding {
+    /// String-valued routing parameters supplied with the interaction.
     #[serde(default)]
     pub target: BTreeMap<String, String>,
+    /// Optional plugin-defined condition that must still hold for the interaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precondition: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Envelope for one event sent to a resident app plugin. Call `validate` before
+/// dispatch when constructing an event directly.
 pub struct AppEventParams {
+    /// Identity of the app surface receiving this event.
     pub surface: String,
+    /// Host session associated with the event, or empty when not session-scoped.
     #[serde(default)]
     pub session: String,
+    /// State namespace associated with the displayed view.
     #[serde(default)]
     pub state_scope: String,
+    /// Revision of the view that produced the event; this is not a mutation lock.
     #[serde(default)]
     pub revision: u64,
+    /// Optional focus correlation token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_ticket: Option<String>,
+    /// Event-specific payload, flattened into the wire object.
     #[serde(flatten)]
     pub event: AppEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// An input or lifecycle notification delivered to an app surface.
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum AppEvent {
+    /// An action was selected.
     Action(Interaction),
+    /// A list, row, or tree item was activated.
     Activate(Interaction),
+    /// A form was submitted.
     Submit(Submission),
+    /// Editing of a form instance was cancelled.
     Cancel(FormIdentity),
+    /// A form's draft values changed.
     Change(FormEdit),
+    /// Selection changed in a list, table, or tree.
     Select(Selection),
+    /// A key was pressed while the widget had input focus.
     Key(KeyInput),
+    /// Text was pasted into a widget.
     Paste {
+        /// Target widget identity.
         widget: String,
+        /// Pasted text.
         text: String,
     },
+    /// The widget's available dimensions changed.
     Resize {
+        /// Target widget identity.
         widget: String,
+        /// New width in cells.
         width: u16,
+        /// New height in cells.
         height: u16,
     },
+    /// Focus entered or left the app surface.
     Focus {
+        /// Whether the surface now has focus.
         focused: bool,
     },
+    /// The app surface became visible or hidden.
     Visibility {
+        /// Whether the surface is visible.
         visible: bool,
+        /// Whether the surface remains mounted in the background.
         #[serde(default)]
         background: bool,
     },
+    /// An app-defined invocation was requested.
     Invoke {
+        /// Identity of the requested invocation.
         id: String,
     },
+    /// The user changed table sort order.
     Sort {
+        /// Target table identity.
         widget: String,
+        /// Identity of the sorted column.
         column: String,
+        /// Whether sorting is descending.
         descending: bool,
     },
+    /// The app surface was closed.
     Closed,
 }
 
 impl AppEvent {
+    /// Returns whether this event represents a reliable user action rather
+    /// than transient input or lifecycle state.
     pub fn reliable(&self) -> bool {
         matches!(
             self,
@@ -78,71 +119,113 @@ impl AppEvent {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Identity of a selected action, row, or tree item.
 pub struct Interaction {
+    /// Identity of the widget receiving the interaction.
     pub widget: String,
     /// Stable action/row/node identity, never a display label.
     pub id: String,
+    /// Routing target and optional precondition supplied by the view.
     #[serde(default)]
     pub binding: InteractionBinding,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Identity of a form instance for submit, change, and cancel events.
 pub struct FormIdentity {
+    /// Identity of the form widget.
     pub widget: String,
+    /// Identity distinguishing this instance of the form.
     pub instance: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Values accepted from a form submission.
 pub struct Submission {
+    /// Identity of the form widget.
     pub widget: String,
+    /// Identity distinguishing this instance of the form.
     pub instance: String,
+    /// Submitted values keyed by field identity.
     pub values: BTreeMap<String, String>,
+    /// Version of the submitted draft.
     pub draft_version: u64,
+    /// Routing target and optional precondition for submission.
     #[serde(default)]
     pub binding: InteractionBinding,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Updated draft values from an in-progress form edit.
 pub struct FormEdit {
+    /// Identity of the form widget.
     pub widget: String,
+    /// Identity distinguishing this instance of the form.
     pub instance: String,
+    /// Current draft values keyed by field identity.
     pub values: BTreeMap<String, String>,
+    /// Version of the updated draft.
     pub draft_version: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Current selected item identities in a list, table, or tree.
 pub struct Selection {
+    /// Identity of the widget whose selection changed.
     pub widget: String,
+    /// Selected item identities.
     pub items: Vec<String>,
+    /// Current item identity, when the widget has a current item.
     pub current: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Key input delivered to a focused widget.
 pub struct KeyInput {
+    /// Identity of the widget receiving the key.
     pub widget: String,
+    /// Pressed key.
     pub key: NamedKey,
+    /// Modifier keys pressed with the key.
     #[serde(default)]
     pub modifiers: KeyModifiers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// A named key or textual key input.
 #[serde(tag = "name", content = "value", rename_all = "snake_case")]
 pub enum NamedKey {
+    /// A character key, represented by its text.
     Character(String),
+    /// Enter key.
     Enter,
+    /// Escape key.
     Escape,
+    /// Tab key.
     Tab,
+    /// Reverse tab key.
     BackTab,
+    /// Backspace key.
     Backspace,
+    /// Delete key.
     Delete,
+    /// Left arrow key.
     Left,
+    /// Right arrow key.
     Right,
+    /// Up arrow key.
     Up,
+    /// Down arrow key.
     Down,
+    /// Home key.
     Home,
+    /// End key.
     End,
+    /// Page up key.
     PageUp,
+    /// Page down key.
     PageDown,
+    /// Function key numbered from 1 through 35.
     Function(u8),
 }
 
@@ -150,9 +233,13 @@ pub enum NamedKey {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 pub struct KeyModifiers {
+    /// Control modifier is pressed.
     pub control: bool,
+    /// Alt modifier is pressed.
     pub alt: bool,
+    /// Shift modifier is pressed.
     pub shift: bool,
+    /// Super modifier is pressed.
     pub super_key: bool,
 }
 
@@ -160,14 +247,20 @@ pub struct KeyModifiers {
 /// errors preserve the caller's submitted snapshot and do not acknowledge a save.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppEventResult {
+    /// Field-specific validation errors keyed by field identity.
     #[serde(default)]
     pub field_errors: BTreeMap<String, String>,
+    /// Optional message displayed after local acceptance.
     #[serde(default)]
     pub message: String,
 }
 
 impl AppEventParams {
-    /// Reject expensive or ambiguous input before dispatching application logic.
+    /// Validates the envelope and event payload before dispatch.
+    ///
+    /// Rejects invalid identifiers, unsafe or oversized text, excessive form
+    /// values or selections, and encoded events at or above one MiB. Returns a
+    /// short error message on failure and does not modify the event.
     pub fn validate(&self) -> Result<(), String> {
         if !super::valid_id(&self.surface)
             || self.session.len() > 256

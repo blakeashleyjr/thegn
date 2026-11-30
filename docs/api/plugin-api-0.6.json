@@ -1,25 +1,31 @@
 {
   "definitions": {
     "Action": {
+      "description": "A command offered to the user, identified by `id`. `binding` gives the routing target and optional precondition for the event it produces. `disabled_reason` explains why `disabled` is set.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
           "default": {
             "target": {}
-          }
+          },
+          "description": "Routing target and optional precondition for the resulting event."
         },
         "disabled": {
           "default": false,
+          "description": "Whether the action is unavailable for selection.",
           "type": "boolean"
         },
         "disabled_reason": {
           "default": "",
+          "description": "Displayed explanation when the action is disabled.",
           "type": "string"
         },
         "id": {
+          "description": "Stable action identity within the widget.",
           "type": "string"
         },
         "label": {
+          "description": "User-facing action label.",
           "type": "string"
         }
       },
@@ -48,6 +54,7 @@
       "type": "string"
     },
     "AppEventParams": {
+      "description": "Envelope for one event sent to a resident app plugin. Call `validate` before dispatch when constructing an event directly.",
       "oneOf": [
         {
           "properties": {
@@ -376,6 +383,7 @@
       ],
       "properties": {
         "focus_ticket": {
+          "description": "Optional focus correlation token.",
           "type": [
             "string",
             "null"
@@ -383,19 +391,23 @@
         },
         "revision": {
           "default": 0,
+          "description": "Revision of the view that produced the event; this is not a mutation lock.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "session": {
           "default": "",
+          "description": "Host session associated with the event, or empty when not session-scoped.",
           "type": "string"
         },
         "state_scope": {
           "default": "",
+          "description": "State namespace associated with the displayed view.",
           "type": "string"
         },
         "surface": {
+          "description": "Identity of the app surface receiving this event.",
           "type": "string"
         }
       },
@@ -412,31 +424,38 @@
             "type": "string"
           },
           "default": {},
+          "description": "Field-specific validation errors keyed by field identity.",
           "type": "object"
         },
         "message": {
           "default": "",
+          "description": "Optional message displayed after local acceptance.",
           "type": "string"
         }
       },
       "type": "object"
     },
     "AppView": {
+      "description": "A complete app view sent by a plugin: one widget tree plus a status line.\n\n`revision` is a plugin-chosen counter for this view. `state_scope` names the state the view belongs to; it is capped at 256 bytes and must not contain control characters. Call `validate` before rendering a view from a plugin.",
       "properties": {
         "revision": {
+          "description": "Plugin-chosen view revision, used to identify the displayed snapshot.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "root": {
-          "$ref": "#/definitions/Widget"
+          "$ref": "#/definitions/Widget",
+          "description": "Root of the rendered widget tree."
         },
         "state_scope": {
           "default": "",
+          "description": "Plugin-defined namespace for state attached to this view; at most 256 bytes.",
           "type": "string"
         },
         "status": {
           "default": "",
+          "description": "Optional status-line text displayed with the view.",
           "type": "string"
         }
       },
@@ -506,15 +525,18 @@
       ]
     },
     "ChoiceOption": {
+      "description": "One option of a choice field. `value` is the raw form value; `id` is the routing identity.",
       "properties": {
         "disabled": {
           "default": false,
           "type": "boolean"
         },
         "id": {
+          "description": "Stable choice identity used for routing.",
           "type": "string"
         },
         "label": {
+          "description": "User-facing choice label.",
           "type": "string"
         },
         "value": {
@@ -726,8 +748,10 @@
       ]
     },
     "Field": {
+      "description": "One input of a `Widget::Form`. `value` holds the current content; `error` and `helper` are display text. `choices` lists the options offered to the user.",
       "properties": {
         "choices": {
+          "description": "Choices offered when `kind` is `Choice`.",
           "items": {
             "$ref": "#/definitions/ChoiceOption"
           },
@@ -735,40 +759,50 @@
         },
         "disabled": {
           "default": false,
+          "description": "Whether the field is currently unavailable for editing.",
           "type": "boolean"
         },
         "error": {
           "default": "",
+          "description": "Validation message displayed with the field.",
           "type": "string"
         },
         "helper": {
           "default": "",
+          "description": "Supporting text displayed with the field.",
           "type": "string"
         },
         "id": {
+          "description": "Stable field identity used in form submissions.",
           "type": "string"
         },
         "kind": {
           "$ref": "#/definitions/FieldKind",
-          "default": "text"
+          "default": "text",
+          "description": "Controls the input widget used to edit this field."
         },
         "label": {
+          "description": "User-facing field label.",
           "type": "string"
         },
         "multiline": {
           "default": false,
+          "description": "Whether a text field accepts multiple lines.",
           "type": "boolean"
         },
         "read_only": {
           "default": false,
+          "description": "Whether the field's current value can be edited.",
           "type": "boolean"
         },
         "required": {
           "default": false,
+          "description": "Whether the form requires a value for this field.",
           "type": "boolean"
         },
         "value": {
           "default": "",
+          "description": "Current field contents.",
           "type": "string"
         }
       },
@@ -779,6 +813,7 @@
       "type": "object"
     },
     "FieldKind": {
+      "description": "The input type of a form `Field`. `Text` is the default.",
       "enum": [
         "text",
         "choice",
@@ -790,22 +825,27 @@
       "type": "string"
     },
     "FormEdit": {
+      "description": "Updated draft values from an in-progress form edit.",
       "properties": {
         "draft_version": {
+          "description": "Version of the updated draft.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "instance": {
+          "description": "Identity distinguishing this instance of the form.",
           "type": "string"
         },
         "values": {
           "additionalProperties": {
             "type": "string"
           },
+          "description": "Current draft values keyed by field identity.",
           "type": "object"
         },
         "widget": {
+          "description": "Identity of the form widget.",
           "type": "string"
         }
       },
@@ -818,11 +858,14 @@
       "type": "object"
     },
     "FormIdentity": {
+      "description": "Identity of a form instance for submit, change, and cancel events.",
       "properties": {
         "instance": {
+          "description": "Identity distinguishing this instance of the form.",
           "type": "string"
         },
         "widget": {
+          "description": "Identity of the form widget.",
           "type": "string"
         }
       },
@@ -844,16 +887,20 @@
       "description": "One NDJSON line, either direction. A line with `method` is a message (request when it carries `id`, notification otherwise); a line with `result` or `error` is a response. A bare `{\"method\": …}` still decodes as a v0.1 message."
     },
     "GridCell": {
+      "description": "A cell of a `Widget::Grid` at position `x`, `y` with the given `span`.",
       "properties": {
         "span": {
-          "$ref": "#/definitions/Span"
+          "$ref": "#/definitions/Span",
+          "description": "Display style for this cell."
         },
         "x": {
+          "description": "Horizontal grid coordinate.",
           "format": "uint16",
           "minimum": 0.0,
           "type": "integer"
         },
         "y": {
+          "description": "Vertical grid coordinate.",
           "format": "uint16",
           "minimum": 0.0,
           "type": "integer"
@@ -893,18 +940,21 @@
       ]
     },
     "Interaction": {
+      "description": "Identity of a selected action, row, or tree item.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
           "default": {
             "target": {}
-          }
+          },
+          "description": "Routing target and optional precondition supplied by the view."
         },
         "id": {
           "description": "Stable action/row/node identity, never a display label.",
           "type": "string"
         },
         "widget": {
+          "description": "Identity of the widget receiving the interaction.",
           "type": "string"
         }
       },
@@ -915,8 +965,10 @@
       "type": "object"
     },
     "InteractionBinding": {
+      "description": "Routing metadata attached to an interaction. The host interprets `target` and checks `precondition` according to the receiving plugin's contract.",
       "properties": {
         "precondition": {
+          "description": "Optional plugin-defined condition that must still hold for the interaction.",
           "type": [
             "string",
             "null"
@@ -927,6 +979,7 @@
             "type": "string"
           },
           "default": {},
+          "description": "String-valued routing parameters supplied with the interaction.",
           "type": "object"
         }
       },
@@ -984,17 +1037,21 @@
       ]
     },
     "Item": {
+      "description": "One row of a `Widget::List`. `depth` is the indentation level (0 for top level).",
       "properties": {
         "depth": {
           "default": 0,
+          "description": "Indentation level, with zero at the top level.",
           "format": "uint16",
           "minimum": 0.0,
           "type": "integer"
         },
         "id": {
+          "description": "Stable item identity within the widget.",
           "type": "string"
         },
         "label": {
+          "description": "Text displayed for the item.",
           "type": "string"
         }
       },
@@ -1005,9 +1062,11 @@
       "type": "object"
     },
     "KeyInput": {
+      "description": "Key input delivered to a focused widget.",
       "properties": {
         "key": {
-          "$ref": "#/definitions/NamedKey"
+          "$ref": "#/definitions/NamedKey",
+          "description": "Pressed key."
         },
         "modifiers": {
           "$ref": "#/definitions/KeyModifiers",
@@ -1016,9 +1075,11 @@
             "control": false,
             "shift": false,
             "super_key": false
-          }
+          },
+          "description": "Modifier keys pressed with the key."
         },
         "widget": {
+          "description": "Identity of the widget receiving the key.",
           "type": "string"
         }
       },
@@ -1031,15 +1092,19 @@
     "KeyModifiers": {
       "properties": {
         "alt": {
+          "description": "Alt modifier is pressed.",
           "type": "boolean"
         },
         "control": {
+          "description": "Control modifier is pressed.",
           "type": "boolean"
         },
         "shift": {
+          "description": "Shift modifier is pressed.",
           "type": "boolean"
         },
         "super_key": {
+          "description": "Super modifier is pressed.",
           "type": "boolean"
         }
       },
@@ -1052,8 +1117,10 @@
       "type": "object"
     },
     "NamedKey": {
+      "description": "A named key or a Unicode character key.",
       "oneOf": [
         {
+          "description": "A character key, represented by its text.",
           "properties": {
             "name": {
               "enum": [
@@ -1072,6 +1139,7 @@
           "type": "object"
         },
         {
+          "description": "Enter key.",
           "properties": {
             "name": {
               "enum": [
@@ -1086,6 +1154,7 @@
           "type": "object"
         },
         {
+          "description": "Escape key.",
           "properties": {
             "name": {
               "enum": [
@@ -1100,6 +1169,7 @@
           "type": "object"
         },
         {
+          "description": "Tab key.",
           "properties": {
             "name": {
               "enum": [
@@ -1114,6 +1184,7 @@
           "type": "object"
         },
         {
+          "description": "Reverse tab key.",
           "properties": {
             "name": {
               "enum": [
@@ -1128,6 +1199,7 @@
           "type": "object"
         },
         {
+          "description": "Backspace key.",
           "properties": {
             "name": {
               "enum": [
@@ -1142,6 +1214,7 @@
           "type": "object"
         },
         {
+          "description": "Delete key.",
           "properties": {
             "name": {
               "enum": [
@@ -1156,6 +1229,7 @@
           "type": "object"
         },
         {
+          "description": "Left arrow key.",
           "properties": {
             "name": {
               "enum": [
@@ -1170,6 +1244,7 @@
           "type": "object"
         },
         {
+          "description": "Right arrow key.",
           "properties": {
             "name": {
               "enum": [
@@ -1184,6 +1259,7 @@
           "type": "object"
         },
         {
+          "description": "Up arrow key.",
           "properties": {
             "name": {
               "enum": [
@@ -1198,6 +1274,7 @@
           "type": "object"
         },
         {
+          "description": "Down arrow key.",
           "properties": {
             "name": {
               "enum": [
@@ -1212,6 +1289,7 @@
           "type": "object"
         },
         {
+          "description": "Home key.",
           "properties": {
             "name": {
               "enum": [
@@ -1226,6 +1304,7 @@
           "type": "object"
         },
         {
+          "description": "End key.",
           "properties": {
             "name": {
               "enum": [
@@ -1240,6 +1319,7 @@
           "type": "object"
         },
         {
+          "description": "Page up key.",
           "properties": {
             "name": {
               "enum": [
@@ -1254,6 +1334,7 @@
           "type": "object"
         },
         {
+          "description": "Page down key.",
           "properties": {
             "name": {
               "enum": [
@@ -1268,6 +1349,7 @@
           "type": "object"
         },
         {
+          "description": "Function key numbered from 1 through 35.",
           "properties": {
             "name": {
               "enum": [
@@ -1448,6 +1530,7 @@
       "type": "object"
     },
     "PresentationState": {
+      "description": "The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready.",
       "enum": [
         "loading",
         "empty",
@@ -1637,20 +1720,24 @@
       ]
     },
     "Selection": {
+      "description": "Current selected item identities in a list, table, or tree.",
       "properties": {
         "current": {
+          "description": "Current item identity, when the widget has a current item.",
           "type": [
             "string",
             "null"
           ]
         },
         "items": {
+          "description": "Selected item identities.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "widget": {
+          "description": "Identity of the widget whose selection changed.",
           "type": "string"
         }
       },
@@ -1683,19 +1770,23 @@
       "type": "object"
     },
     "SplitChild": {
+      "description": "A child of a `Widget::WeightedSplit`. `weight` sets its share of the space and `min_size` its minimum size.",
       "properties": {
         "min_size": {
+          "description": "Minimum size requested for the child.",
           "format": "uint16",
           "minimum": 0.0,
           "type": "integer"
         },
         "weight": {
+          "description": "Relative share of available space; interpretation is renderer-defined.",
           "format": "uint16",
           "minimum": 0.0,
           "type": "integer"
         },
         "widget": {
-          "$ref": "#/definitions/Widget"
+          "$ref": "#/definitions/Widget",
+          "description": "Child widget."
         }
       },
       "required": [
@@ -1716,28 +1807,34 @@
       "type": "string"
     },
     "Submission": {
+      "description": "Values accepted from a form submission.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
           "default": {
             "target": {}
-          }
+          },
+          "description": "Routing target and optional precondition for submission."
         },
         "draft_version": {
+          "description": "Version of the submitted draft.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "instance": {
+          "description": "Identity distinguishing this instance of the form.",
           "type": "string"
         },
         "values": {
           "additionalProperties": {
             "type": "string"
           },
+          "description": "Submitted values keyed by field identity.",
           "type": "object"
         },
         "widget": {
+          "description": "Identity of the form widget.",
           "type": "string"
         }
       },
@@ -1750,11 +1847,14 @@
       "type": "object"
     },
     "TableColumn": {
+      "description": "A column of a `Widget::Table`. `sortable` marks whether the user may sort by it.",
       "properties": {
         "id": {
+          "description": "Stable column identity, used by sort events.",
           "type": "string"
         },
         "label": {
+          "description": "User-facing column label.",
           "type": "string"
         },
         "sortable": {
@@ -1762,6 +1862,7 @@
           "type": "boolean"
         },
         "width": {
+          "description": "Optional requested column width.",
           "format": "uint16",
           "minimum": 0.0,
           "type": [
@@ -1777,14 +1878,17 @@
       "type": "object"
     },
     "TableRow": {
+      "description": "A row of a `Widget::Table`. `cells` holds the cell text in column order.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
           "default": {
             "target": {}
-          }
+          },
+          "description": "Routing target and optional precondition for row activation."
         },
         "cells": {
+          "description": "Cell text in the same order as the table's columns.",
           "items": {
             "type": "string"
           },
@@ -1792,9 +1896,11 @@
         },
         "disabled": {
           "default": false,
+          "description": "Whether the row is unavailable for selection or activation.",
           "type": "boolean"
         },
         "id": {
+          "description": "Stable row identity used in selection and interaction events.",
           "type": "string"
         }
       },
@@ -1805,28 +1911,35 @@
       "type": "object"
     },
     "TreeItem": {
+      "description": "A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level.",
       "properties": {
         "binding": {
           "$ref": "#/definitions/InteractionBinding",
           "default": {
             "target": {}
-          }
+          },
+          "description": "Routing target and optional precondition for node activation."
         },
         "disabled": {
           "default": false,
+          "description": "Whether the node is unavailable for selection or activation.",
           "type": "boolean"
         },
         "expanded": {
           "default": false,
+          "description": "Whether this node's children are initially shown.",
           "type": "boolean"
         },
         "id": {
+          "description": "Stable node identity used in selection and interaction events.",
           "type": "string"
         },
         "label": {
+          "description": "User-facing node label.",
           "type": "string"
         },
         "parent": {
+          "description": "Parent node identity, or `None` for a root node.",
           "type": [
             "string",
             "null"
@@ -1865,16 +1978,20 @@
       "type": "object"
     },
     "Widget": {
+      "description": "One node of an app view's widget tree, tagged by `kind` on the wire.\n\nEvery variant carries an `id` that must be unique within the view; see `AppView::validate`. `Split` and `WeightedSplit` hold child widgets; use `child_widgets` to walk both kinds.",
       "oneOf": [
         {
+          "description": "A split of child widgets without explicit per-child size constraints.",
           "properties": {
             "children": {
+              "description": "Child widgets, in display order.",
               "items": {
                 "$ref": "#/definitions/Widget"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -1885,6 +2002,7 @@
             },
             "vertical": {
               "default": false,
+              "description": "Whether the children are arranged vertically rather than horizontally.",
               "type": "boolean"
             }
           },
@@ -1896,11 +2014,14 @@
           "type": "object"
         },
         {
+          "description": "A list of labeled items.",
           "properties": {
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "items": {
+              "description": "List entries in display order.",
               "items": {
                 "$ref": "#/definitions/Item"
               },
@@ -1913,6 +2034,7 @@
               "type": "string"
             },
             "title": {
+              "description": "Optional title displayed above the list.",
               "type": "string"
             }
           },
@@ -1925,8 +2047,10 @@
           "type": "object"
         },
         {
+          "description": "Read-only text content.",
           "properties": {
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -1936,9 +2060,11 @@
               "type": "string"
             },
             "text": {
+              "description": "Text displayed by the widget.",
               "type": "string"
             },
             "title": {
+              "description": "Optional title displayed above the text.",
               "type": "string"
             }
           },
@@ -1951,24 +2077,29 @@
           "type": "object"
         },
         {
+          "description": "A form that submits values through its configured binding.",
           "properties": {
             "binding": {
               "$ref": "#/definitions/InteractionBinding",
               "default": {
                 "target": {}
-              }
+              },
+              "description": "Routing target and optional precondition for form events."
             },
             "fields": {
+              "description": "Form inputs in display order.",
               "items": {
                 "$ref": "#/definitions/Field"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "instance": {
               "default": "",
+              "description": "Optional identity for distinguishing repeated form instances.",
               "type": "string"
             },
             "kind": {
@@ -1978,9 +2109,11 @@
               "type": "string"
             },
             "submit": {
+              "description": "Label for the form's submit action.",
               "type": "string"
             },
             "title": {
+              "description": "Form title.",
               "type": "string"
             }
           },
@@ -1994,14 +2127,17 @@
           "type": "object"
         },
         {
+          "description": "A group of actions offered by the widget.",
           "properties": {
             "actions": {
+              "description": "Available actions in display order.",
               "items": {
                 "$ref": "#/definitions/Action"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2019,17 +2155,21 @@
           "type": "object"
         },
         {
+          "description": "A confirmation prompt that emits an activation event when accepted.",
           "properties": {
             "accept": {
+              "description": "Label for the accept action.",
               "type": "string"
             },
             "binding": {
               "$ref": "#/definitions/InteractionBinding",
               "default": {
                 "target": {}
-              }
+              },
+              "description": "Routing target and optional precondition for confirmation events."
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2039,6 +2179,7 @@
               "type": "string"
             },
             "message": {
+              "description": "Confirmation message.",
               "type": "string"
             }
           },
@@ -2051,14 +2192,17 @@
           "type": "object"
         },
         {
+          "description": "A split whose children specify relative weights and minimum sizes.",
           "properties": {
             "children": {
+              "description": "Child widgets with layout constraints, in display order.",
               "items": {
                 "$ref": "#/definitions/SplitChild"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2069,6 +2213,7 @@
             },
             "vertical": {
               "default": false,
+              "description": "Whether the children are arranged vertically rather than horizontally.",
               "type": "boolean"
             }
           },
@@ -2080,21 +2225,25 @@
           "type": "object"
         },
         {
+          "description": "Tabular data with optional selection and row actions.",
           "properties": {
             "actions": {
               "default": [],
+              "description": "Actions available for the table.",
               "items": {
                 "$ref": "#/definitions/Action"
               },
               "type": "array"
             },
             "columns": {
+              "description": "Columns in the order used by each row's `cells`.",
               "items": {
                 "$ref": "#/definitions/TableColumn"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2105,15 +2254,18 @@
             },
             "multiple": {
               "default": false,
+              "description": "Whether the user may select multiple rows.",
               "type": "boolean"
             },
             "rows": {
+              "description": "Table rows in display order.",
               "items": {
                 "$ref": "#/definitions/TableRow"
               },
               "type": "array"
             },
             "title": {
+              "description": "Optional title displayed above the table.",
               "type": "string"
             }
           },
@@ -2127,18 +2279,22 @@
           "type": "object"
         },
         {
+          "description": "Hierarchical items with optional selection and node actions.",
           "properties": {
             "actions": {
               "default": [],
+              "description": "Actions available for the tree.",
               "items": {
                 "$ref": "#/definitions/Action"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "items": {
+              "description": "Tree nodes; each node names its parent by identity.",
               "items": {
                 "$ref": "#/definitions/TreeItem"
               },
@@ -2152,9 +2308,11 @@
             },
             "multiple": {
               "default": false,
+              "description": "Whether the user may select multiple nodes.",
               "type": "boolean"
             },
             "title": {
+              "description": "Optional title displayed above the tree.",
               "type": "string"
             }
           },
@@ -2167,6 +2325,7 @@
           "type": "object"
         },
         {
+          "description": "Progress information with an optional cancellation action.",
           "properties": {
             "cancel": {
               "anyOf": [
@@ -2176,9 +2335,11 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Optional cancellation action."
             },
             "current": {
+              "description": "Completed work, if known.",
               "format": "uint64",
               "minimum": 0.0,
               "type": [
@@ -2187,6 +2348,7 @@
               ]
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2196,9 +2358,11 @@
               "type": "string"
             },
             "label": {
+              "description": "Text describing the operation.",
               "type": "string"
             },
             "total": {
+              "description": "Total work, if known.",
               "format": "uint64",
               "minimum": 0.0,
               "type": [
@@ -2215,15 +2379,18 @@
           "type": "object"
         },
         {
+          "description": "A status message with a semantic state and optional actions.",
           "properties": {
             "actions": {
               "default": [],
+              "description": "Actions available with the message.",
               "items": {
                 "$ref": "#/definitions/Action"
               },
               "type": "array"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2233,12 +2400,15 @@
               "type": "string"
             },
             "message": {
+              "description": "Message text.",
               "type": "string"
             },
             "state": {
-              "$ref": "#/definitions/PresentationState"
+              "$ref": "#/definitions/PresentationState",
+              "description": "Semantic state associated with the message."
             },
             "title": {
+              "description": "Optional title displayed above the message.",
               "type": "string"
             }
           },
@@ -2252,14 +2422,17 @@
           "type": "object"
         },
         {
+          "description": "A fixed-size grid of positioned cells.",
           "properties": {
             "cells": {
+              "description": "Cells placed in the grid.",
               "items": {
                 "$ref": "#/definitions/GridCell"
               },
               "type": "array"
             },
             "cursor": {
+              "description": "Optional cursor position as `(x, y)`.",
               "items": [
                 {
                   "format": "uint16",
@@ -2280,11 +2453,13 @@
               ]
             },
             "height": {
+              "description": "Grid height in cells.",
               "format": "uint16",
               "minimum": 0.0,
               "type": "integer"
             },
             "id": {
+              "description": "Stable widget identity within the view.",
               "type": "string"
             },
             "kind": {
@@ -2294,6 +2469,7 @@
               "type": "string"
             },
             "width": {
+              "description": "Grid width in cells.",
               "format": "uint16",
               "minimum": 0.0,
               "type": "integer"
