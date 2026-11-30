@@ -126,6 +126,17 @@ fn sprites_usage_cost(
     })
 }
 
+fn sprites_usage_cost_or_listed(
+    reading: Option<&thegn_svc::sprites::usage::UsageReading>,
+    listed: Option<CostView>,
+    created_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<CostView> {
+    reading
+        .and_then(|reading| sprites_usage_cost(reading, created_ms, now_ms))
+        .or(listed)
+}
+
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
@@ -222,10 +233,12 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             sprites
                 .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
                 .await
-        })
-        .ok()
-        .flatten()?;
-        sprites_usage_cost(&reading, i.created_at_ms, now_ms).or(listed)
+        });
+        let reading = match reading {
+            Ok(reading) => reading,
+            Err(_) => None,
+        };
+        sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
     });
     Ok(EnvStatusReport {
         generated_ms: now_ms,
@@ -408,6 +421,18 @@ mod tests {
         let expected = fleet_cost::sprites_usd(1.0, 2.0);
         assert!((cost.burn_usd_per_hour.unwrap() - expected).abs() < 1e-9);
         assert!((cost.accrued_usd.unwrap() - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_sprites_usage_keeps_the_listed_cost() {
+        let listed = CostView {
+            burn_usd_per_hour: None,
+            accrued_usd: None,
+        };
+        assert_eq!(
+            sprites_usage_cost_or_listed(None, Some(listed.clone()), Some(0), 3_600_000),
+            Some(listed)
+        );
     }
 
     #[test]
