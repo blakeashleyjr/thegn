@@ -229,6 +229,7 @@ pub enum NamedKey {
     Function(u8),
 }
 
+/// Modifier keys held during a key event.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]

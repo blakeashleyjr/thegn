@@ -3672,6 +3672,7 @@ fn provision_provider_env_inner_run(
     if created {
         let destroy_config = pc.clone();
         let destroy_owner = owner.clone();
+        let destroy_worktree = worktree.to_string();
         let provisioned_name = id.clone();
         *created_sandbox = provision_guard_for_ensure_result(
             true,
@@ -3681,6 +3682,7 @@ fn provision_provider_env_inner_run(
                     &destroy_config,
                     sandbox_name,
                     destroy_owner.as_deref(),
+                    &destroy_worktree,
                 )
                 .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
                 block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })

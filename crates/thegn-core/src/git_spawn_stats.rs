@@ -207,7 +207,7 @@ mod tests {
             e.0.starts_with("git_spawn_stats.rs:")
                 && e.0
                     .split_once(':')
-                    .is_some_and(|(_, line)| matches!(line.parse::<u32>(), Ok(_)))
+                    .is_some_and(|(_, line)| line.parse::<u32>().is_ok())
                 && e.1 == "thegn-glyph-scan"
                 && e.2 == "status"
                 && e.3 == 1

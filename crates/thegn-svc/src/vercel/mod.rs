@@ -596,6 +596,7 @@ impl VercelProvider {
     }
 
     /// Bind capacity diagnostics and ledger records to the originating worktree.
+    #[must_use]
     pub fn with_worktree(mut self, worktree: String) -> Self {
         self.worktree = Some(worktree);
         self

@@ -784,8 +784,9 @@ impl AgentDispatchStatus {
             Self::Running => (gl.dot_filled, Hue::Teal),
             Self::WaitingHuman => (gl.attention, Hue::Amber),
             Self::PrOpen => (gl.hex, Hue::Blue),
-            Self::Merged | Self::Done => (gl.check, Hue::Green),
-            Self::Abandoned | Self::Failed => (gl.cross, Hue::Red),
+            Self::Merged | Self::Landed | Self::Done => (gl.check, Hue::Green),
+            Self::Abandoned | Self::Superseded | Self::Failed => (gl.cross, Hue::Red),
+            Self::Keep => (gl.dot_hollow, Hue::Blue),
         }
     }
 }

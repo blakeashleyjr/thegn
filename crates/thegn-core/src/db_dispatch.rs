@@ -4170,6 +4170,9 @@ mod tests {
                 | AgentDispatchStatus::WaitingHuman
                 | AgentDispatchStatus::PrOpen
                 | AgentDispatchStatus::Merged
+                | AgentDispatchStatus::Landed
+                | AgentDispatchStatus::Superseded
+                | AgentDispatchStatus::Keep
                 | AgentDispatchStatus::Done => true,
                 AgentDispatchStatus::Abandoned
                 | AgentDispatchStatus::Failed
@@ -6006,7 +6009,7 @@ mod tests {
                 AgentDispatchStatus::Failed,
                 None,
             );
-            assert!(checked.is_err(), "checked update overwrote {status}");
+            assert!(checked.is_err(), "checked update overwrote {status:?}");
             assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
 
             let changed = db
@@ -6017,7 +6020,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(!changed, "CAS update overwrote {status}");
+            assert!(!changed, "CAS update overwrote {status:?}");
             assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
         }
     }

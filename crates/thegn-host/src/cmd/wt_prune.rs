@@ -14,11 +14,12 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::path::Path;
 use thegn_core::config::Config;
+use thegn_core::db::Db;
 use thegn_core::git_run::{GitOutcome, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::wt_prune::{self, PruneDecision, PruneFacts};
-use thegn_core::{Db, outln, util};
+use thegn_core::{outln, util};
 
 /// Args for `wt prune`.
 #[derive(clap::Args, Clone)]

@@ -283,6 +283,7 @@ pub struct ChoiceOption {
     /// Raw form value; routing identity remains separate from stored content.
     #[serde(default)]
     pub value: String,
+    /// The choice is shown but cannot be selected.
     #[serde(default)]
     pub disabled: bool,
 }
@@ -308,6 +309,7 @@ pub struct TableColumn {
     pub label: String,
     /// Optional requested column width.
     pub width: Option<u16>,
+    /// The user can sort the table by this column.
     #[serde(default)]
     pub sortable: bool,
 }

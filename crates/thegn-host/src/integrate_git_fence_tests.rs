@@ -196,6 +196,10 @@ fn fenced_worktree_add_does_not_fire_hooks() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fence test runs fenced git synchronously in an isolated fixture repo"
+)]
 fn fenced_checkout_commit_and_rebase_do_not_fire_hooks() {
     let Some(fixture) = Fixture::new() else {
         return;

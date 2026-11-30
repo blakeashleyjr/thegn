@@ -283,6 +283,13 @@ pub struct MergeOutcomeObservation {
 }
 
 impl MergeOutcomeObservation {
+    /// Whether the observed merge-queue row recorded an isolated (sandboxed) gate.
+    pub fn queue_isolated(&self) -> bool {
+        self.queue.as_ref().is_some_and(|row| row.isolated)
+    }
+}
+
+impl MergeOutcomeObservation {
     /// Borrow the exact captured routing facts without fabricating a fresh guard.
     /// This is metadata, not a lease or authority to access a remote filesystem.
     pub fn registry_identity(&self) -> Option<&MergeRegistryIdentity> {

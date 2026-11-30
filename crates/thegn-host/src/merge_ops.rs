@@ -521,11 +521,7 @@ pub(crate) fn record_ready_land(
         result_oid: Some(record.result_oid),
         conflict_paths: None,
         error_detail: record.up_to_date.then_some("already merged"),
-        isolated: admission
-            .observed
-            .queue
-            .as_ref()
-            .is_some_and(|row| row.isolated),
+        isolated: admission.observed.queue_isolated(),
         provenance: Some(LandedProvenance {
             source_oid: &admission.candidate_oid,
             target_base_oid: None,
