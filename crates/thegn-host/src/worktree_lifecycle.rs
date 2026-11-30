@@ -1277,6 +1277,18 @@ fn teardown_runtime(
         if let Err(error) = crate::remote_enqueue_auth::revoke_for_ssh(&target, &path) {
             failures.push(format!("SSH route credential: {error:#}"));
         }
+        if let thegn_core::remote::GitLoc::Remote {
+            ssh: remote_ssh,
+            path: remote_path,
+            ..
+        } = loc
+        {
+            if let Err(error) = reap_ssh_worktree_sessions(remote_ssh, remote_path) {
+                let note = format!("could not reap remote SSH sessions for {remote_path}: {error}");
+                thegn_core::msg::warn(&note);
+                guard_notes.push(note);
+            }
+        }
     }
     let sync_succeeded = match crate::agent::deprovision_sync(&path) {
         Ok(()) => true,
@@ -1323,6 +1335,85 @@ fn teardown_runtime(
         Ok(guard_notes)
     } else {
         Err(failures.join("; "))
+    }
+}
+
+/// Stop dtach/mosh masters whose command tree belongs to this remote worktree.
+/// This is intentionally bounded: a dead host must not hold up local removal.
+fn reap_ssh_worktree_sessions(
+    target: &thegn_core::remote::SshTarget,
+    remote_path: &str,
+) -> Result<(), String> {
+    reap_ssh_worktree_sessions_with_program(target, remote_path, "ssh")
+}
+
+fn reap_ssh_worktree_sessions_with_program(
+    target: &thegn_core::remote::SshTarget,
+    remote_path: &str,
+    program: &str,
+) -> Result<(), String> {
+    let mut command =
+        crate::remote_session_reaper::ssh_command_with_program(target, remote_path, program);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("ssh exited with {status}")),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                child
+                    .kill()
+                    .map_err(|error| format!("ssh timed out and could not be stopped: {error}"))?;
+                child
+                    .wait()
+                    .map_err(|error| format!("ssh timed out and could not be reaped: {error}"))?;
+                return Err("ssh timed out after 3 seconds".into());
+            }
+            Err(error) => return Err(format!("could not check ssh status: {error}")),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod remote_session_reaper_tests {
+    use super::reap_ssh_worktree_sessions_with_program;
+    use std::os::unix::fs::PermissionsExt;
+    use thegn_core::remote::SshTarget;
+
+    #[test]
+    fn wt_rm_reaper_invokes_fake_ssh_for_the_remote_worktree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("ssh.log");
+        let fake_ssh = scratch.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+                thegn_core::util::sh_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        let target = SshTarget::plain("test-host.invalid".into(), 22, false);
+        reap_ssh_worktree_sessions_with_program(
+            &target,
+            "/srv/work/feature",
+            fake_ssh.to_str().unwrap(),
+        )
+        .unwrap();
+
+        let arguments = std::fs::read_to_string(log).unwrap();
+        assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
+        assert!(arguments.contains("/srv/work/feature"), "{arguments}");
+        assert!(arguments.contains("mosh-server"), "{arguments}");
     }
 }
 

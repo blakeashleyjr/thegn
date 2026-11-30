@@ -917,10 +917,14 @@ pub(crate) fn revoke_for_ssh(target: &SshTarget, worktree: &str) -> Result<usize
     let at_ms = now_ms();
     let mut revoked = revoke_worktree_grants(&db, worktree, None, at_ms)?;
     revoked += revoke_owner_label(&db, &owner, None, None, at_ms)?;
-    // Removal is independently idempotent. Always retry it: a prior teardown
-    // may have committed revocation and then lost the SSH connection, leaving
-    // zero live grants but a bearer string on disk.
-    remove_ssh_credential(target, worktree)?;
+    // Local grant revocation is authoritative. Remote file removal is
+    // independently idempotent, but an unreachable host must not block
+    // worktree removal after the grants have already been revoked.
+    if let Err(error) = remove_ssh_credential(target, worktree) {
+        thegn_core::msg::warn(&format!(
+            "could not remove the revoked SSH route credential from the remote host: {error:#}"
+        ));
+    }
     Ok(revoked)
 }
 
