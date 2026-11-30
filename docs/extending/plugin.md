@@ -118,9 +118,9 @@ call, while the CLI-first `launch.preset` is excluded.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
 the host. This host does not yet enforce filesystem, network, or process
-capabilities on plugin subprocesses. Capability-gated plugins are refused
-unless the user sets `trusted_native = true` in the `[[plugins]]` entry; that
-setting explicitly allows the plugin to run with the user's full OS authority.
+restrictions on plugin subprocesses, so every enabled plugin is refused unless
+the user sets `trusted_native = true` in the `[[plugins]]` entry. That setting
+explicitly allows the plugin to run with the user's full OS authority.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)
 directory under thegn's state directory (`plugins/<id>`), created before
 launch; a plugin whose directory cannot be created safely is refused. Use this

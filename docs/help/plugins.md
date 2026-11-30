@@ -287,14 +287,16 @@ the plugin exits before its reply can be delivered, the reply is dropped and
 counted as abandoned. Full or oversized reply frames are counted as
 undelivered. Dispatcher pressure is warned once per plugin per drain.
 
-A plugin is gated when it declares any non-surface capability or any scope.
-An enabled gated plugin is refused unless its user's `[[plugins]]` entry sets
-`trusted_native = true`. A directory plugin cannot trust itself: a
+The host does not yet isolate plugin subprocesses from filesystem, network, or
+process access. An enabled plugin is refused unless its user's `[[plugins]]`
+entry sets `trusted_native = true`, including plugins that declare only a
+surface capability. That setting explicitly opts into full user authority. A
+directory plugin cannot trust itself: a
 `trusted_native` value in its `plugin.toml` is ignored and reported as
 `trusted_native in plugin.toml ignored`.
-`thegn plugin list` shows `ungated`, `trusted-native`, or
-`refused-untrusted` for each plugin's trust state. `thegn plugin check` prints
-`native: trusted_native=<bool>; gated by [...]; <verdict>`. The
+`thegn plugin list` shows `refused-untrusted` until the user's config explicitly
+opts into native execution; `thegn plugin check` prints the isolation refusal.
+The
 `Plugins (native code; capabilities are not a sandbox)` section in
 `thegn doctor` lists each enabled plugin's id, source, trust state, and
 `gated_by` capabilities; its JSON report includes the same rows.

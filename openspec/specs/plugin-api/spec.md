@@ -157,3 +157,27 @@ MUST NOT receive a success-shaped `null` for a value the host never provides.
 - **WHEN** a resident plugin sends a `host.value` request for any key
 - **THEN** it receives an `unsupported` RPC error that names the verb as
   reserved
+
+### Requirement: Native plugin subprocesses require explicit trust without isolation
+
+Until the host enforces filesystem, network, and process restrictions on native
+plugin subprocesses, admission SHALL refuse every otherwise-valid enabled
+plugin unless its user-owned `[[plugins]]` configuration sets
+`trusted_native = true`. Invalid plugin specifications SHALL retain their
+validation diagnostics. A
+`trusted_native` value from a plugin directory manifest SHALL NOT grant trust.
+The refusal SHALL explain that subprocess isolation is unavailable and that
+the opt-in grants the plugin the user's full OS authority.
+
+#### Scenario: A surface-only plugin is refused
+
+- **WHEN** an enabled plugin declares only `surface:*` capabilities and has no
+  user-owned native trust opt-in
+- **THEN** admission refuses it before any subprocess starts
+- **AND** the diagnostic explains that filesystem, network, and process
+  restrictions are not enforced
+
+#### Scenario: Explicit native trust permits launch
+
+- **WHEN** the user's `[[plugins]]` entry sets `trusted_native = true`
+- **THEN** admission may start the plugin with the user's full OS authority
