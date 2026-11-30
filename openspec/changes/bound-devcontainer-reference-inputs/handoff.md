@@ -11,20 +11,23 @@ bounded build-context hashing (`crates/thegn-core/src/sandbox_build.rs` and
 
 This slice adds a 1 MiB config read cap, an 8 MiB per-reference cap, and a
 64 MiB aggregate cap in `crates/thegn-host/src/devcontainer_provider.rs`.
-The focused regression `closure_digest_bounds_referenced_file_bytes` accepts an
-exactly-at-limit Dockerfile and refuses a one-byte-over file. OpenSpec captures
-these limits in `specs/devcontainer/spec.md`.
+The focused regressions accept an exactly-at-limit Dockerfile and aggregate
+closure, and refuse one-byte-over reference and config inputs. OpenSpec
+captures these limits in `specs/devcontainer/spec.md`.
 
 ## Verification
 
 - `rustfmt --edition 2024 crates/thegn-host/src/devcontainer_provider.rs`:
   passed.
-- `git diff --check`: passed.
-- Mac bridge `cargo check -p thegn-host`: not run; bridge exit 3 while shipping
-  base `58cfb657700299b2711337cb7449f6921f82e65b`, because SSH rejected
-  `/home/blake/.ssh/config` for bad owner or permissions.
-- Mac bridge clippy and focused nextest commands failed at the same shipping
-  step, before compilation or test execution.
+- `git diff --check`: passed after review fixes.
+- Mac bridge `cargo check -p thegn-host`, `cargo clippy -p thegn-host
+  --all-targets -- -D warnings`, and focused nextest: each exited 3 before
+  shipping or compilation because SSH rejected `/home/blake/.ssh/config` for
+  bad owner or permissions.
+- Delivery index registers this verification-gated slice. THE-520 remains
+  outside the reviewed active issue inventory; its tracker lookup failed
+  because the local daemon was unavailable, so the index records that
+  ownership-reconciliation blocker rather than guessing a project.
 
 ## Remaining THE-520 work
 

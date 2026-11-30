@@ -1374,6 +1374,37 @@ mod tests {
     }
 
     #[test]
+    fn closure_digest_bounds_config_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("devcontainer.json");
+        let mut config = br#"{"image":"repo"}"#.to_vec();
+        config.resize(MAX_DEVCONTAINER_CONFIG_BYTES as usize, b' ');
+        std::fs::write(&config_path, &config).unwrap();
+        assert!(config_digest(&config_path).is_ok());
+
+        config.push(b' ');
+        std::fs::write(&config_path, config).unwrap();
+        let error = config_digest(&config_path).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
+    fn closure_digest_bounds_aggregate_reference_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        std::fs::write(&reference, b"x").unwrap();
+        let mut total = MAX_DEVCONTAINER_CLOSURE_BYTES - 1;
+        assert_eq!(
+            read_closure_reference(&reference, &mut total).unwrap(),
+            b"x"
+        );
+        assert_eq!(total, MAX_DEVCONTAINER_CLOSURE_BYTES);
+
+        let error = read_closure_reference(&reference, &mut total).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
     fn closure_digest_changes_when_a_compose_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join(".devcontainer");

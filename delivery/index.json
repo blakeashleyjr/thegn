@@ -940,6 +940,14 @@
       "summary": "Bounded nonblocking fallback socket probes remove an unbounded allocator-lock wait; native macOS first-launch race verification remains open."
     },
     {
+      "change": "bound-devcontainer-reference-inputs",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [],
+      "untracked_rationale": "THE-520 is outside the reviewed active issue inventory and the tracker daemon is unreachable, so no verified project owner can be recorded yet.",
+      "summary": "Bounded input-read slice for THE-520; Mac bridge verification and issue-project ownership reconciliation remain open."
+    },
+    {
       "change": "bound-duration-and-refresh-policy",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
