@@ -219,8 +219,9 @@ pub struct WorktreeRow {
     pub session_name: String,
     /// Remote-location descriptor (JSON) for a remote worktree; empty = local.
     pub location: String,
-    /// Persistent sort key for the sidebar (creation order by default,
-    /// user-reorderable via Shift+Alt+↑/↓). Lower sorts first.
+    /// Persistent sort key for the sidebar (new worktrees insert first within
+    /// their workspace, below its anchored home row; user-reorderable). Lower
+    /// sorts first.
     pub position: i64,
     /// The sandbox **pick** for this worktree — a deliberate override that
     /// drives re-resolution. Intent, not achievement: never display it.

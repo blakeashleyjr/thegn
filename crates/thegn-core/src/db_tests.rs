@@ -2950,11 +2950,10 @@ fn rename_worktree_rekeys_path_tab_and_branch() {
 }
 
 #[test]
-fn worktree_position_default_is_creation_order() {
+fn worktree_position_default_is_newest_first_and_upserts_preserve_order() {
     let db = db();
-    // Inserted a, b, c — `worktrees()` returns them in that creation order
-    // regardless of branch name (no alphabetizing), and positions are the
-    // dense 0,1,2 the appending MAX+1 insert assigns.
+    // New worktrees are prepended within their workspace, regardless of branch
+    // name. The sidebar pins home before this sequence separately.
     db.put_worktree("app/c", "/x/app", "/wt/c", "tg/c", None, None)
         .unwrap();
     db.put_worktree("app/a", "/x/app", "/wt/a", "tg/a", None, None)
@@ -2970,10 +2969,42 @@ fn worktree_position_default_is_creation_order() {
     assert_eq!(
         order,
         vec![
-            ("/wt/c".into(), 0),
-            ("/wt/a".into(), 1),
-            ("/wt/b".into(), 2),
+            ("/wt/b".into(), -3),
+            ("/wt/a".into(), -2),
+            ("/wt/c".into(), -1),
         ]
+    );
+
+    let manual_order = vec![
+        "/wt/c".to_string(),
+        "/wt/a".to_string(),
+        "/wt/b".to_string(),
+    ];
+    db.set_worktree_order(&manual_order).unwrap();
+
+    // An insertion into another workspace must not affect this workspace's
+    // positions or order.
+    db.put_worktree("other/one", "/x/other", "/wt/other", "one", None, None)
+        .unwrap();
+    db.put_worktree("app/d", "/x/app", "/wt/d", "tg/d", None, None)
+        .unwrap();
+    db.set_worktree_env("/wt/early", "python").unwrap();
+    db.put_worktree("app/early", "/x/app", "/wt/early", "tg/early", None, None)
+        .unwrap();
+    let app_order: Vec<_> = db
+        .worktrees()
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.repo_root == "/x/app")
+        .map(|w| w.worktree)
+        .collect();
+    assert_eq!(
+        app_order,
+        vec!["/wt/early", "/wt/d", "/wt/c", "/wt/a", "/wt/b"]
+    );
+    assert_eq!(
+        db.worktree_env("/wt/early").unwrap().as_deref(),
+        Some("python")
     );
 
     // Re-registering an existing worktree (upsert) keeps its position — a
