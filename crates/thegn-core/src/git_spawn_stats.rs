@@ -217,6 +217,17 @@ mod tests {
     }
 
     #[test]
+    fn direct_spawn_counter_records_its_callsite() {
+        let _g = guard();
+        let site_line = line!() + 1;
+        crate::util::note_core_git_spawn_at_site();
+        let window = take_window();
+        assert!(window.iter().any(|entry| {
+            entry.0 == format!("git_spawn_stats.rs:{site_line}") && entry.2 == "?" && entry.3 == 1
+        }));
+    }
+
+    #[test]
     fn thread_prefix_cases() {
         assert_eq!(thread_prefix(None), "?");
         assert_eq!(thread_prefix(Some("")), "?");

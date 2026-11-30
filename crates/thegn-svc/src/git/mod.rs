@@ -1105,6 +1105,7 @@ fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// output can't deadlock the wait; the exit is polled with a short adaptive
 /// backoff. This always runs on a background worker (hydration / diff watcher),
 /// never the compositor loop, so the poll costs nothing the UI can feel.
+#[track_caller]
 fn output_bounded(cmd: std::process::Command, args: &[&str]) -> Result<std::process::Output> {
     output_bounded_with(cmd, args, git_read_timeout())
 }
@@ -1132,6 +1133,7 @@ pub fn git_spawn_count() -> u64 {
 
 /// [`output_bounded`] with the timeout injected — the seam the unit tests drive
 /// so they don't have to mutate the process-global `THEGN_GIT_READ_TIMEOUT_SECS`.
+#[track_caller]
 fn output_bounded_with(
     cmd: std::process::Command,
     args: &[&str],
@@ -1159,6 +1161,7 @@ const GIT_OPT_OUT_CEILING: std::time::Duration = std::time::Duration::from_secs(
 /// returns a named "output exceeded" error. `timeout == None` (the explicit
 /// `THEGN_GIT_WRITE_TIMEOUT_SECS=0` opt-out) removes the deadline only — it
 /// runs under [`GIT_OPT_OUT_CEILING`] — and the output caps still apply.
+#[track_caller]
 pub(super) fn output_bounded_with_input(
     cmd: std::process::Command,
     args: &[&str],
@@ -1184,6 +1187,7 @@ fn describe_output_cap(cap: usize) -> String {
 /// the run (the cap itself is allowed). The caps apply whether or not a
 /// `timeout` is given; `None` only swaps the deadline for
 /// [`GIT_OPT_OUT_CEILING`].
+#[track_caller]
 fn output_bounded_with_input_caps(
     mut cmd: std::process::Command,
     args: &[&str],
@@ -2591,6 +2595,7 @@ pub struct GlyphReads {
 /// The write-op runner: like [`run`] but with extra env, a null stdin, and
 /// `GIT_TERMINAL_PROMPT=0` — a credential/gpg prompt must fail fast, never
 /// hang the background thread that mutations run on.
+#[track_caller]
 pub(crate) fn run_w(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     // Route mutations through the resident bridge when connected (it runs in the
     // env, which owns its own locking — the local lock below is for local locs).
@@ -2617,6 +2622,7 @@ pub(crate) fn run_w(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Resul
 
 /// Run the write subprocess after the caller has selected the locking policy,
 /// bounded by [`git_write_timeout`].
+#[track_caller]
 fn run_w_unlocked(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     run_w_unlocked_with(loc, envs, args, git_write_timeout(args))
 }
@@ -2624,6 +2630,7 @@ fn run_w_unlocked(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<
 /// [`run_w_unlocked`] with the timeout injected — the test seam. On expiry the
 /// child's whole process group is killed (via [`output_bounded_with`]) and the
 /// error names the timeout; `None` lifts the deadline (the output caps stay).
+#[track_caller]
 fn run_w_unlocked_with(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2664,6 +2671,7 @@ fn run_w_unlocked_with(
 /// update a local branch must use the locked runner for that update, and
 /// deleting thegn-private scratch refs (`refs/thegn/*`), which Git's ref
 /// locking protects.
+#[track_caller]
 pub(crate) fn run_w_network(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     if let Some(b) = crate::bridge::for_loc(loc) {
         let mut env: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
@@ -2675,6 +2683,7 @@ pub(crate) fn run_w_network(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) 
 
 /// [`run_w`] for a local mutation whose caller already holds the repository
 /// mutation lock. The guard is required as proof and must outlive this call.
+#[track_caller]
 pub(crate) fn run_w_locked(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2691,6 +2700,7 @@ pub(crate) fn run_w_locked(
 /// of [`output_bounded_with_input`] apply. `THEGN_GIT_WRITE_TIMEOUT_SECS=0`
 /// lifts the deadline only; the output caps always apply. Automated commit
 /// creation uses [`run_background_commit_stdin`] instead.
+#[track_caller]
 pub(crate) fn run_stdin(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2701,6 +2711,7 @@ pub(crate) fn run_stdin(
 }
 
 /// [`run_stdin`] with the timeout injected — the test seam.
+#[track_caller]
 fn run_stdin_with(
     loc: &GitLoc,
     envs: &[(&str, &str)],

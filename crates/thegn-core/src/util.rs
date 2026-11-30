@@ -296,6 +296,7 @@ pub(crate) fn immutable_sqlite_uri(path: &std::path::Path) -> String {
 /// be able to make a probe allocate without limit. Stderr is intentionally
 /// redirected away: callers only use the typed probe result, not unbounded Git
 /// diagnostics.
+#[track_caller]
 pub(crate) fn git_stdout_bounded(
     dir: &Path,
     args: &[&str],
@@ -1828,6 +1829,15 @@ pub fn core_git_spawn_count() -> u64 {
 /// Record a git subprocess spawned outside the core's direct Git helpers.
 pub fn note_core_git_spawn() {
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count and attribute a Git spawn at a direct host callsite that doesn't use
+/// the bounded Git runner. The command label is intentionally unknown when the
+/// caller only has a prepared `Command`.
+#[track_caller]
+pub fn note_core_git_spawn_at_site() {
+    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    crate::git_spawn_stats::record_at(&[], std::panic::Location::caller());
 }
 
 /// Run `git -C <dir> <args...>`, returning trimmed stdout on success — including

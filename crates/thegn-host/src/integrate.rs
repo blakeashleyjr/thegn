@@ -100,7 +100,7 @@ fn configured_merge_drivers(dir: &Path) -> Result<RefusedDrivers> {
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match (&result.end, &result.leader) {
         (End::LeaderExited, Leader::Reaped(status)) if status.success() => {
@@ -638,7 +638,7 @@ fn configured_conflict_drivers(
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     anyhow::ensure!(
         matches!((&result.end, &result.leader), (End::LeaderExited, Leader::Reaped(status)) if status.success()),
@@ -861,7 +861,7 @@ fn run_driver_merge(dir: &Path, args: &[&str], timeout: Duration) -> DriverRun {
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     run_driver_command(command, timeout)
 }
 
@@ -1006,7 +1006,7 @@ fn regenerate_merge(
         // (not conflict-marked), then the regen command reconciles it.
         for p in conflict_paths {
             scratch.verify().ok()?;
-            thegn_core::util::note_core_git_spawn();
+            thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
                 .args(["checkout", "--theirs", "--", p])
                 .output();
@@ -1015,7 +1015,7 @@ fn regenerate_merge(
         // merge baseline before running the configured command.
         let mut add_args = vec!["--literal-pathspecs", "add", "--"];
         add_args.extend(conflict_paths.iter().map(String::as_str));
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1096,7 +1096,7 @@ fn regenerate_merge(
             return None;
         }
         scratch.verify().ok()?;
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1107,7 +1107,7 @@ fn regenerate_merge(
         scratch.verify().ok()?;
         // With -z, rename records include a second NUL field containing only
         // the old path. Disable rename detection so every field has a status.
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let status = git_fence::cmd(&tmp)
             .args([
                 "status",
@@ -1177,7 +1177,7 @@ fn regenerate_merge(
 /// failed Git probe rejects the result.
 #[expect(clippy::disallowed_methods)]
 fn tree_changes_confined(dir: &Path, baseline_tree: &str, tree: &str, approved: &[String]) -> bool {
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let diff = git_fence::cmd(dir)
         .args([
             "diff-tree",
