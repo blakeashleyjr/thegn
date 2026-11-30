@@ -99,24 +99,29 @@ below the 300 ms launch target in `DEVELOPMENT.md`.
 
 ### Idle CPU (cores) and host RSS, `idle` scenario (no daemon, `THEGN_NO_DAEMON=1`)
 
-| Platform     | Worktrees | Cores (8 s window)                    | Host RSS (KiB) |
-| ------------ | --------- | ------------------------------------- | -------------- |
-| Linux x86_64 | 1         | 0.800; extra runs 0.845, 0.799, 0.918 | 185,508        |
-| Linux x86_64 | 8         | 0.980                                 | 302,232        |
-| Linux x86_64 | 32        | 0.840                                 | 329,540        |
-| macOS arm64  | 1         | 0.020; extra runs 0.007, 0.008, 0.007 | 88,704         |
-| macOS arm64  | 8         | 0.019                                 | 88,752         |
-| macOS arm64  | 32        | 0.032                                 | 90,640         |
+| Platform     | Worktrees | Cores (8 s window)                      | Host RSS (KiB) |
+| ------------ | --------- | --------------------------------------- | -------------- |
+| Linux x86_64 | 1         | 0.800; extra runs 0.845, 0.799, 0.918 † | 185,508        |
+| Linux x86_64 | 8         | 0.980 †                                 | 302,232        |
+| Linux x86_64 | 32        | 0.840 †                                 | 329,540        |
+| macOS arm64  | 1         | 0.020; extra runs 0.007, 0.008, 0.007   | 88,704         |
+| macOS arm64  | 8         | 0.019                                   | 88,752         |
+| macOS arm64  | 32        | 0.032                                   | 90,640         |
 
-All seven Linux idle runs (the three table rows, three extra runs and the aborted
-attempt's 0.7725) exceeded the 0.12-core harness ceiling by 6x to 8x. The cost is a single
-`thegn-rt` thread at about 0.7 to 0.9 cores (about 500 reads/s) in the
-in-process, no-daemon configuration. It reproduced in 7 of 7 Linux idle runs
-and in none of the macOS runs, so it is unlikely to be machine load alone, but
-no cause was investigated here. The repository's recorded baseline for the
-same scenario on x86_64 is 0.0488 cores. With the daemon enabled (next table)
-the same host idles at 0.012 to 0.024 cores. This is a candidate performance bug
-to file; it is a measured fact, not a conclusion about the cause.
+† These Linux values include the first usage token transcript rollup, which was
+triggered during the 8 s sample window. Profiling traced the burst to a scan of
+Claude transcript JSONL files; it is not steady idle CPU. Mark these rows for
+rerun with the perf harness's default `[usage] token_rollups = false`, and use
+`TG_PERF_TOKEN_ROLLUPS=1` only for a separate opt-in rollup measurement:
+
+```sh
+TG_PERF_TOKEN_ROLLUPS=1 test/perf/cpu-sample.sh --scenario idle \
+  --settle-ms 65000 --window-ms 15000
+```
+
+The published figures remain raw evidence, not a valid steady-idle comparison.
+The repository's recorded baseline for this scenario on x86_64 is 0.0488 cores.
+With the daemon enabled (next table) the same host idles at 0.012 to 0.024 cores.
 
 ### Host and daemon RSS, `soak-daemon` scenario (daemon enabled, 60 s window)
 
