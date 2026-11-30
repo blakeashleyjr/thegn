@@ -1043,6 +1043,13 @@
       "changes": [
         "ssh-worktree-visibility"
       ]
+    },
+    {
+      "issue": "THE-2801",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-shallow-provider-seeding"
+      ]
     }
   ]
 }

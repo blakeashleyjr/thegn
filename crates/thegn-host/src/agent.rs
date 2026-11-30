@@ -3671,13 +3671,18 @@ fn provision_provider_env_inner_run(
     tracing::debug!(target: "thegn::startup", %id, created, "sandbox ensured");
     if created {
         let destroy_config = pc.clone();
+        let destroy_owner = owner.clone();
         let provisioned_name = id.clone();
         *created_sandbox = provision_guard_for_ensure_result(
             true,
             id.clone(),
             Box::new(move |sandbox_name| {
-                let destroy_provider = provider_for_named(&destroy_config, sandbox_name)
-                    .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
+                let destroy_provider = crate::provider_factory::provider_for_named_owned(
+                    &destroy_config,
+                    sandbox_name,
+                    destroy_owner.as_deref(),
+                )
+                .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
                 block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })
             }),
         );
@@ -5434,7 +5439,7 @@ impl Drop for ProvisionedSandbox {
                 target: "thegn::sandbox",
                 %error,
                 name = %self.name,
-                "could not destroy a provider sandbox created by a failed operation"
+                "could not destroy a provider sandbox whose provisioning did not complete"
             );
         }
     }

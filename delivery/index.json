@@ -1253,6 +1253,18 @@
       "summary": "THE-2683 restores each recorded daemon session exactly once on relaunch: the drain drops attach targets a live-leaf daemon record names in both the materialize and prewarm-skip paths, so a quit-relaunch tab keeps its pane shape while headless targets still land; coordinator build and live repro remain unchecked."
     },
     {
+      "change": "fix-shallow-provider-seeding",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2801",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Seed provider sandboxes from shallow clones with their shallow boundary and destroy newly created sandboxes when provisioning fails."
+    },
+    {
       "change": "fix-static-cli-startup",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

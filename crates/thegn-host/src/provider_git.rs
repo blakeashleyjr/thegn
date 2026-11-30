@@ -385,6 +385,51 @@ fn bundle_branch(worktree: &Path, branch: &str, out: &Path) -> anyhow::Result<()
     .map(|_| ())
 }
 
+/// Write a shallow repository's reachable objects as a fetchable pack. Bundles
+/// omit the repository's shallow boundary, so consumers try to read parents
+/// that were never present in the source clone.
+fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let shallow_path = git_read(worktree, &["rev-parse", "--git-path", "shallow"])?;
+    let shallow_path = Path::new(&shallow_path);
+    let shallow_path = if shallow_path.is_absolute() {
+        shallow_path.to_path_buf()
+    } else {
+        worktree.join(shallow_path)
+    };
+    let boundaries = std::fs::read(&shallow_path)
+        .with_context(|| format!("read shallow boundary {}", shallow_path.display()))?;
+    let mut child = thegn_core::util::git_cmd(worktree)
+        .args(["pack-objects", "--stdout", "--revs", "--shallow"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("git pack-objects: could not run git")?;
+    let mut input = child
+        .stdin
+        .take()
+        .context("git pack-objects: missing stdin")?;
+    let write_result = input.write_all(format!("{tip}\n").as_bytes());
+    drop(input);
+    let output = child
+        .wait_with_output()
+        .context("git pack-objects: could not wait for git")?;
+    write_result.context("git pack-objects: could not provide the branch tip")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git pack-objects failed ({}): {}",
+            output.status,
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&output.stderr))
+        );
+    }
+    std::fs::write(out, &output.stdout)
+        .with_context(|| format!("write shallow seed pack {}", out.display()))?;
+    Ok(boundaries)
+}
+
 /// Run one `/bin/sh` script in the sandbox (login PATH, stderr folded).
 fn sandbox_sh(
     provider: &Provider,
@@ -531,6 +576,59 @@ pub(crate) fn seed_from_bundle_with(
         check_branch_name(wt, branch)?;
         tip = branch_tip(wt, branch)?;
         let tmp = tempfile::Builder::new().prefix("tg-seed-").tempdir()?;
+        let shallow_path = git_read(wt, &["rev-parse", "--git-path", "shallow"])?;
+        let shallow_path = Path::new(&shallow_path);
+        let shallow_path = if shallow_path.is_absolute() {
+            shallow_path.to_path_buf()
+        } else {
+            wt.join(shallow_path)
+        };
+        if shallow_path.is_file() {
+            let pack = tmp.path().join("seed.pack");
+            let boundaries = shallow_pack(wt, &tip, &pack)?;
+            let bytes = std::fs::read(&pack).with_context(|| format!("read {}", pack.display()))?;
+            if bytes.len() as u64 > MAX_SEED_BUNDLE_BYTES {
+                anyhow::bail!(seed_cap_message(bytes.len() as u64));
+            }
+            let dir = stage_dir_with(t)?;
+            let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
+            let staged_shallow = syncstate::staged_artifact_path(&dir, "seed.shallow");
+            t.write(&staged_pack, &bytes)
+                .with_context(|| format!("upload the repository pack to {staged_pack}"))?;
+            t.write(&staged_shallow, &boundaries)
+                .with_context(|| format!("upload the shallow boundary to {staged_shallow}"))?;
+            let script = syncstate::shallow_seed_script(
+                workdir,
+                &staged_pack,
+                &staged_shallow,
+                branch,
+                &tip,
+            );
+            let (code, out) = t
+                .sh(&script)
+                .with_context(|| format!("seed {} repository from the shallow pack", t.label()))?;
+            if code != 0 {
+                let marker = out
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| line.starts_with("TG-SEED-ERROR:"))
+                    .unwrap_or("TG-SEED-ERROR:exec");
+                anyhow::bail!(
+                    "seeding {workdir} from the shallow pack failed ({marker}, exit {code}): {}; staged pack retained in {dir}",
+                    crate::provision_recover::stderr_gist(&out)
+                );
+            }
+            tracing::info!(
+                target: "thegn::git_audit",
+                worktree,
+                branch,
+                to = %tip,
+                bytes = bytes.len(),
+                outcome = "seeded",
+                "sandbox repository seeded from a shallow git pack"
+            );
+            return Ok(());
+        }
         let bundle = tmp.path().join("seed.bundle");
         bundle_branch(wt, branch, &bundle)?;
         let size = std::fs::metadata(&bundle)
@@ -1784,6 +1882,83 @@ mod tests {
         fn label(&self) -> String {
             "fake transport".to_string()
         }
+    }
+
+    struct LocalSeedTransport;
+
+    impl SeedTransport for LocalSeedTransport {
+        fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok((output.status.code().unwrap_or(1), text))
+        }
+
+        fn write(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            std::fs::write(path, bytes)?;
+            Ok(())
+        }
+
+        fn label(&self) -> String {
+            "local seed test".to_string()
+        }
+    }
+
+    #[test]
+    fn shallow_clone_seeds_with_its_missing_parent_boundary() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "lane"]);
+        git(&origin, &["config", "user.name", "Seed Test"]);
+        git(&origin, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n", "third\n"] {
+            std::fs::write(origin.join("seed.txt"), content).unwrap();
+            git(&origin, &["add", "seed.txt"]);
+            git(&origin, &["commit", "-q", "-m", content.trim()]);
+        }
+
+        let shallow = root.path().join("shallow");
+        let mut clone = thegn_core::util::git_cmd(&origin);
+        clone.args([
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            "lane",
+            &format!("file://{}", origin.display()),
+            shallow.to_str().unwrap(),
+        ]);
+        run(&mut clone);
+        assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "1");
+        let tip = branch_tip(&shallow, "lane").unwrap();
+
+        let sandbox = root.path().join("sandbox");
+        seed_from_bundle_with(
+            &LocalSeedTransport,
+            shallow.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+        )
+        .unwrap();
+
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&sandbox, &["rev-list", "--count", "HEAD"]), "1");
+        assert!(
+            git(&sandbox, &["rev-parse", "--is-shallow-repository"]).contains("true"),
+            "the sandbox keeps the source shallow boundary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
+            "third\n"
+        );
     }
 
     #[test]
