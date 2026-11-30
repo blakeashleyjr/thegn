@@ -519,6 +519,9 @@ pub struct SidebarStatus {
     /// The Lead indicator's facts (batch 180), gathered off-loop by `lead::status::gather`. None without `[lead]`, on stable, or under the e2e freeze. In `PartialEq`, so a change repaints (model_eq.rs:123).
     pub lead: Option<thegn_core::lead_bar::LeadBar>,
     pub git: std::collections::BTreeMap<String, GitGlyphs>,
+    /// Remote placement details used by the worktree delete confirmation.
+    /// Hydrated off-loop alongside the worktree registry.
+    pub delete_placements: std::collections::BTreeMap<String, RemoteDeletePlacement>,
     pub branch_meta: std::collections::BTreeMap<String, BranchMeta>,
     /// The worktree's LIVE `HEAD` branch, keyed by path — read by the same git
     /// scan that produces `git`. The row's `{slug}/{branch}` tab name is only a
@@ -613,6 +616,13 @@ pub struct SidebarStatus {
     /// `workspace_attention` above stay global regardless — every workspace's
     /// sidebar row still shows its own tier.
     pub repo_scope: Option<std::collections::BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDeletePlacement {
+    pub display: String,
+    pub unpulled: bool,
+    pub provider: bool,
 }
 
 /// Persisted + transient view state that shapes the tree (collapse/sort/pins/

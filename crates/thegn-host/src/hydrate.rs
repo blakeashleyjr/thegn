@@ -1814,6 +1814,51 @@ fn collect_sidebar_status(
                 continue;
             }
         };
+        let git_loc = thegn_core::remote::GitLoc::from_db(
+            &wt.worktree,
+            (!wt.location.is_empty()).then_some(wt.location.as_str()),
+        );
+        let delete_placement = match (&environment.placement, git_loc) {
+            (thegn_core::placement::Placement::Provider(provider), _) => {
+                let sandbox = crate::provider_factory::provider_sandbox_name_checked(
+                    app_cfg,
+                    &wt.worktree,
+                    &environment.name,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| provider.id.clone());
+                let provider_name = app_cfg
+                    .env
+                    .get(&environment.name)
+                    .map(|env| env.provider.provider.trim())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("provider");
+                Some(crate::sidebar::RemoteDeletePlacement {
+                    display: format!("{provider_name} sandbox {sandbox}"),
+                    unpulled: provider_name == "vercel"
+                        && crate::vercel_pull_marker::is_marked_for_worktree(
+                            app_cfg,
+                            &wt.worktree,
+                            &environment.name,
+                        ),
+                    provider: true,
+                })
+            }
+            (_, thegn_core::remote::GitLoc::Remote { ssh, path }) => {
+                Some(crate::sidebar::RemoteDeletePlacement {
+                    display: format!("SSH {}:{path}", ssh.host),
+                    unpulled: false,
+                    provider: false,
+                })
+            }
+            _ => None,
+        };
+        if let Some(placement) = delete_placement {
+            status
+                .delete_placements
+                .insert(wt.worktree.clone(), placement);
+        }
         if let Some(devcontainer) = crate::devcontainer_provider::status_for_worktree(
             app_cfg,
             std::path::Path::new(&wt.repo_root),

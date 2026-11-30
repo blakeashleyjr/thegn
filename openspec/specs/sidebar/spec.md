@@ -647,6 +647,13 @@ and an unprompted workspace removal MUST NOT delete files from disk. Deleting
 a folder MUST move its worktrees back to the workspace root without touching
 disk.
 
+Deleting a remote worktree MUST identify its provider sandbox or SSH host and
+path. The confirmation MUST explain that the normal delete pulls back sandbox
+commits before destroying the sandbox, while the keep-running choice cancels
+the delete and leaves the sandbox in place. If provider results are marked as
+not pulled back, the dialog MUST warn about those commits; the force choice
+MUST say that it skips the pull-back.
+
 #### Scenario: d on a clean worktree defaults to the safe close
 
 - **WHEN** the user presses `d` on a clean worktree row and hits Enter
