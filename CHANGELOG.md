@@ -7,6 +7,29 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.149] — 2026-11-29
+
+The pane cursor no longer flashes while an app redraws, daemon first launch can no longer hang, and polling and CI caches are shared per repo and bound to the signed-in account.
+
+### Fixed
+
+- The terminal pane cursor no longer jumps around while a full-screen app redraws. thegn hides it during each frame and shows it only at the app's final position.
+- Several thegn processes launching at once no longer leave one of them hanging on the daemon's first launch.
+- Builder status rows wrap at word boundaries, and jobs have their own row.
+- A GitLab detail page that drops malformed job rows no longer counts as a complete scan.
+
+### Changed
+
+- Issue and CI polling run once per repo and branch and are shared across that repo's worktrees.
+- CI caches are bound to the signed-in GitHub or GitLab account, so switching accounts never shows the other account's runs.
+- Builder status appears in the Hosts and Environments panels, the status bar and notifications.
+- The main loop counts its wakeups by source, and the 1,000-worktree idle bench gates the wake rate.
+- System monitor paints reuse their buffers, cutting allocations per frame.
+
+### Security
+
+- Merge-queue enrollment validates the Lead lease proof in the same transaction that enrolls, and rejects requests that lack the required authorization.
+
 ## [0.1.0-alpha.148] — 2026-11-29
 
 Sandboxed agents can no longer create missing hook or settings files, injected messages wait while you type, and pruning no longer stops on a missing worktree.
