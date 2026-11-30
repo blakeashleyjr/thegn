@@ -100,9 +100,10 @@ fn remote_delete_description(
     session: &crate::session::Session,
     status: &crate::sidebar::SidebarStatus,
     targets: &[usize],
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     let mut placements = Vec::new();
     let mut unpulled = false;
+    let mut provider = false;
     for &index in targets {
         let group = session.worktrees.get(index)?;
         let Some(placement) = status.delete_placements.get(&group.path) else {
@@ -113,8 +114,9 @@ fn remote_delete_description(
             placements.push(display);
         }
         unpulled |= placement.unpulled;
+        provider |= placement.provider;
     }
-    (!placements.is_empty()).then(|| (placements.join(", "), unpulled))
+    (!placements.is_empty()).then(|| (placements.join(", "), unpulled, provider))
 }
 
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
@@ -136,17 +138,24 @@ pub(crate) fn request_close_or_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<us
     let (names, dirty_names) = target_names(&mut cx, &targets);
     let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
     *cx.active_menu = Some(if dirty_names.is_empty() {
-        if let Some((placement, unpulled)) = remote {
-            menu::close_or_delete_remote_menu(names.len(), &names.join(", "), &placement, unpulled)
+        if let Some((placement, unpulled, provider)) = remote {
+            menu::close_or_delete_remote_menu(
+                names.len(),
+                &names.join(", "),
+                &placement,
+                unpulled,
+                provider,
+            )
         } else {
             menu::close_or_delete_menu(names.len(), &names.join(", "))
         }
-    } else if let Some((placement, unpulled)) = remote {
+    } else if let Some((placement, unpulled, provider)) = remote {
         menu::close_or_delete_remote_menu_dirty(
             dirty_names.len(),
             &dirty_names.join(", "),
             &placement,
             unpulled,
+            provider,
         )
     } else {
         menu::close_or_delete_menu_dirty(dirty_names.len(), &dirty_names.join(", "))
@@ -486,18 +495,25 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
     // Dirty ALWAYS confirms (safety net); clean confirms only when configured.
     if any_dirty || cx.confirm_delete {
         *cx.active_menu = Some(if any_dirty {
-            if let Some((placement, unpulled)) = remote {
+            if let Some((placement, unpulled, provider)) = remote {
                 menu::delete_remote_worktree_menu_dirty(
                     dirty_names.len(),
                     &dirty_names.join(", "),
                     &placement,
                     unpulled,
+                    provider,
                 )
             } else {
                 menu::delete_worktree_menu_dirty(dirty_names.len(), &dirty_names.join(", "))
             }
-        } else if let Some((placement, unpulled)) = remote {
-            menu::delete_remote_worktree_menu(names.len(), &names.join(", "), &placement, unpulled)
+        } else if let Some((placement, unpulled, provider)) = remote {
+            menu::delete_remote_worktree_menu(
+                names.len(),
+                &names.join(", "),
+                &placement,
+                unpulled,
+                provider,
+            )
         } else {
             menu::delete_worktree_menu(names.len(), &names.join(", "))
         });

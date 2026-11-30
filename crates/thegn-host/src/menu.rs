@@ -466,7 +466,18 @@ pub fn delete_remote_worktree_menu(
     names_csv: &str,
     placements_csv: &str,
     unpulled: bool,
+    provider: bool,
 ) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
     let mut body = format!("{placements_csv}; the local branch is kept");
     if unpulled {
         body.push_str(" · WARNING: sandbox commits have not been pulled back");
@@ -477,7 +488,7 @@ pub fn delete_remote_worktree_menu(
         vec![
             item(
                 Some('y'),
-                "pull back commits, then destroy sandbox",
+                delete_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: false,
@@ -486,7 +497,7 @@ pub fn delete_remote_worktree_menu(
             .danger(),
             item(
                 Some('a'),
-                "delete anyway (skip pull-back; destroy sandbox)",
+                force_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: true,
@@ -510,7 +521,18 @@ pub fn delete_remote_worktree_menu_dirty(
     dirty_csv: &str,
     placements_csv: &str,
     unpulled: bool,
+    provider: bool,
 ) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
     let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
     if unpulled {
         body.push_str(" · WARNING: sandbox commits have not been pulled back");
@@ -521,7 +543,7 @@ pub fn delete_remote_worktree_menu_dirty(
         vec![
             item(
                 Some('y'),
-                "pull back commits, then destroy sandbox",
+                delete_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: false,
@@ -530,7 +552,7 @@ pub fn delete_remote_worktree_menu_dirty(
             .danger(),
             item(
                 Some('a'),
-                "delete anyway (skip pull-back; destroy sandbox)",
+                force_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: true,
@@ -598,7 +620,18 @@ pub fn close_or_delete_remote_menu(
     names_csv: &str,
     placements_csv: &str,
     unpulled: bool,
+    provider: bool,
 ) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
     let title = if targets == 1 {
         "Close or delete this worktree?".to_string()
     } else {
@@ -619,7 +652,7 @@ pub fn close_or_delete_remote_menu(
             ),
             item(
                 Some('y'),
-                "pull back commits, then destroy sandbox",
+                delete_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: false,
@@ -628,7 +661,7 @@ pub fn close_or_delete_remote_menu(
             .danger(),
             item(
                 Some('a'),
-                "delete anyway (skip pull-back; destroy sandbox)",
+                force_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: true,
@@ -647,7 +680,18 @@ pub fn close_or_delete_remote_menu_dirty(
     dirty_csv: &str,
     placements_csv: &str,
     unpulled: bool,
+    provider: bool,
 ) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
     let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
     if unpulled {
         body.push_str(" · WARNING: sandbox commits have not been pulled back");
@@ -663,7 +707,7 @@ pub fn close_or_delete_remote_menu_dirty(
             ),
             item(
                 Some('y'),
-                "pull back commits, then destroy sandbox",
+                delete_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: false,
@@ -672,7 +716,7 @@ pub fn close_or_delete_remote_menu_dirty(
             .danger(),
             item(
                 Some('a'),
-                "delete anyway (skip pull-back; destroy sandbox)",
+                force_label,
                 MenuChoice::ConfirmDeleteWorktrees {
                     keep_files: false,
                     force: true,
@@ -2172,10 +2216,10 @@ mod tests {
                 true,
             ),
             delete_worktree_menu(2, "a, b"),
-            delete_remote_worktree_menu(1, "a", "Vercel sandbox sandbox-test", false),
-            delete_remote_worktree_menu_dirty(1, "a", "SSH example.test:/workspace/a", true),
-            close_or_delete_remote_menu(1, "a", "Vercel sandbox sandbox-test", false),
-            close_or_delete_remote_menu_dirty(1, "a", "SSH example.test:/workspace/a", true),
+            delete_remote_worktree_menu(1, "a", "Vercel sandbox sandbox-test", false, true),
+            delete_remote_worktree_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
+            close_or_delete_remote_menu(1, "a", "Vercel sandbox sandbox-test", false, true),
+            close_or_delete_remote_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
             delete_worktree_menu_dirty(2, "a, b"),
             delete_workspace_menu("myrepo"),
         ];
@@ -2323,7 +2367,7 @@ mod tests {
     #[test]
     fn remote_delete_dialog_render_names_vercel_sandbox_and_pullback() {
         let menu =
-            delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", false);
+            delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", false, true);
         let mut surface = Surface::new(110, 24);
         menu.render(
             &mut surface,
@@ -2358,6 +2402,7 @@ mod tests {
             "app/feature",
             "SSH example.test:/workspace/app-feature",
             false,
+            false,
         );
         let mut surface = Surface::new(110, 24);
         menu.render(
@@ -2374,13 +2419,14 @@ mod tests {
             rendered.contains("SSH example.test:/workspace/app-feature"),
             "{rendered:?}"
         );
-        assert!(rendered.contains("pull back commits, then destroy sandbox"));
+        assert!(rendered.contains("delete remote checkout and sandbox"));
         assert!(rendered.contains("keep sandbox running (cancel delete)"));
     }
 
     #[test]
     fn remote_delete_dialog_warns_about_unpulled_sandbox_commits() {
-        let menu = delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", true);
+        let menu =
+            delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", true, true);
         let mut surface = Surface::new(110, 24);
         menu.render(
             &mut surface,

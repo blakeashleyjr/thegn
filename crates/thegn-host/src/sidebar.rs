@@ -622,6 +622,7 @@ pub struct SidebarStatus {
 pub struct RemoteDeletePlacement {
     pub display: String,
     pub unpulled: bool,
+    pub provider: bool,
 }
 
 /// Persisted + transient view state that shapes the tree (collapse/sort/pins/

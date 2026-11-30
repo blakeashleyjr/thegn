@@ -1842,12 +1842,14 @@ fn collect_sidebar_status(
                             &wt.worktree,
                             &environment.name,
                         ),
+                    provider: true,
                 })
             }
             (_, thegn_core::remote::GitLoc::Remote { ssh, path }) => {
                 Some(crate::sidebar::RemoteDeletePlacement {
                     display: format!("SSH {}:{path}", ssh.host),
                     unpulled: false,
+                    provider: false,
                 })
             }
             _ => None,
