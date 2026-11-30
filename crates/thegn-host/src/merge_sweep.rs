@@ -125,7 +125,7 @@ pub(crate) fn report_lines(report: &SweepReport) -> Vec<(Priority, String)> {
         lines.push((
             Priority::Info,
             format!(
-                "merge queue: worktree previously collected; branch {} and queue evidence retained for explicit cleanup (THE-596)",
+                "merge queue: worktree previously collected; branch {} and queue evidence retained for explicit cleanup because automatic cleanup cannot atomically prove direct ref identity (THE-596)",
                 safe_display(branch)
             ),
         ));
@@ -2783,7 +2783,7 @@ mod status_route_tests {
                 ),
                 (
                     Priority::Info,
-                    "merge queue: worktree previously collected; branch held and queue evidence retained for explicit cleanup (THE-596)".into()
+                    "merge queue: worktree previously collected; branch held and queue evidence retained for explicit cleanup because automatic cleanup cannot atomically prove direct ref identity (THE-596)".into()
                 ),
                 (
                     Priority::Info,
