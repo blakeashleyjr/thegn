@@ -25,8 +25,10 @@ a POSIX shell script with `printf` is enough.
    notifications on stdin; reply to `id`-bearing requests with
    `{"id":n,"result":…}` or `{"id":n,"error":{"code":…,"message":…}}`; send
    `update` / `notify` / `state.set` / `host.call` as you need.
-4. **Host calls** are checked against your `scopes` using the control scope
-   lattice — `sessions.list` needs `read`, `worktrees.open` needs `write`, and
+4. **Host calls** require both an exact `control:<verb>` capability declaration
+   and a matching `scopes` grant using the control scope lattice —
+   `control:sessions.list` plus `read` for `sessions.list`, or
+   `control:worktrees.open` plus `write` for `worktrees.open` — and
    exposed predeclared tools need `exec`. Plugin `merge.add` is currently
    refused for every scope because the daemon cannot bind the plugin session
    to a canonical worktree and branch at the queue mutation. `write`, `git`,
@@ -114,9 +116,10 @@ and backed by the generic control route spine; event streams use the resident
 `on_event` bridge. In particular, `tools.run` is the current `exec`-scoped
 call, while the CLI-first `launch.preset` is excluded.
 
-Plugin scopes constrain calls made through the host. They do not sandbox the
-plugin subprocess itself; installing a plugin grants that executable the same
-ambient OS access it would have when launched directly.
+Plugin scopes and `control:<verb>` capabilities constrain calls made through
+the host. They do not sandbox the plugin subprocess itself; installing a
+plugin grants that executable the same ambient OS access it would have when
+launched directly.
 Capability-gated plugins require `trusted_native = true` in the user's
 `[[plugins]]` entry.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)

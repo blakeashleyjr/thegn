@@ -334,24 +334,34 @@ pub(crate) fn host_call_check(spec: &PluginSpec, cap: &str) -> Result<(), RpcErr
         ));
     }
     let need = thegn_core::control::required_scope(row.verb);
-    if spec.scope_set().allows(need) {
-        if row.verb == thegn_core::control::Verb::MergeAdd {
-            // Plugin host.call dispatch uses the local control client, whose
-            // daemon credential is local-admin. Until the daemon accepts a
-            // non-forgeable plugin/session entitlement bound to a canonical
-            // worktree and branch, forwarding merge.add would widen this
-            // plugin grant to local-admin authority.
-            return Err(RpcError::new(
-                RpcErrorCode::Denied,
-                "plugin merge.add is disabled until the daemon can authorize a canonical worktree and branch for this plugin session",
-            ));
-        }
-        Ok(())
-    } else {
-        Err(RpcError::new(
+    if !spec.scope_set().allows(need) {
+        return Err(RpcError::new(
             RpcErrorCode::Denied,
             format!("{cap} requires the {need:?} scope, which this plugin was not granted"),
+        ));
+    }
+    if !spec
+        .manifest
+        .capabilities
+        .iter()
+        .any(|declared| declared.kind() == "control" && declared.target() == cap)
+    {
+        Err(RpcError::new(
+            RpcErrorCode::Denied,
+            format!("{cap} was not declared as a control capability by this plugin"),
         ))
+    } else if row.verb == thegn_core::control::Verb::MergeAdd {
+        // Plugin host.call dispatch uses the local control client, whose
+        // daemon credential is local-admin. Until the daemon accepts a
+        // non-forgeable plugin/session entitlement bound to a canonical
+        // worktree and branch, forwarding merge.add would widen this
+        // plugin grant to local-admin authority.
+        Err(RpcError::new(
+            RpcErrorCode::Denied,
+            "plugin merge.add is disabled until the daemon can authorize a canonical worktree and branch for this plugin session",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -3526,6 +3536,19 @@ mod tests {
                     .and_then(Capability::parse)
             })
             .collect::<Vec<_>>();
+        capabilities.extend(
+            thegn_core::capability::CATALOG
+                .iter()
+                .filter(|row| {
+                    row.surfaces
+                        .contains(thegn_core::capability::Surface::Plugin)
+                })
+                .filter(|row| {
+                    thegn_core::control::ScopeSet::of(&scopes)
+                        .allows(thegn_core::control::required_scope(row.verb))
+                })
+                .filter_map(|row| Capability::parse(&format!("control:{}", row.id))),
+        );
         capabilities.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         capabilities.dedup();
         PluginSpec {
@@ -5539,7 +5562,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_check_denies_dispatches_and_flags_unknown_caps() {
+    fn host_call_authorization_checks_scopes_capabilities_and_surfaces() {
         // No scopes → Denied.
         let bare = seg_spec("p");
         let err = host_call_check(&bare, "sessions.list").unwrap_err();
@@ -5566,6 +5589,23 @@ mod tests {
         // A write cap needs the write scope: denied for a read-only plugin.
         let err = host_call_check(&read, "sessions.kill").unwrap_err();
         assert_eq!(err.code, RpcErrorCode::Denied);
+        let mut undeclared = read.clone();
+        undeclared
+            .manifest
+            .capabilities
+            .retain(|cap| cap.as_str() != "control:sessions.list");
+        assert!(undeclared.scope_set().allows(Scope::Read));
+        let err = host_call_check(&undeclared, "sessions.list").unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Denied);
+        assert!(err.message.contains("was not declared"), "{err:?}");
+        let (mut entry, _) = build_entry(loaded_state(undeclared));
+        let err =
+            authorize_host_call(&mut entry, "sessions.list", &serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Denied);
+        assert_eq!(
+            entry.runtime.audit_log().last().unwrap().decision,
+            AuditDecision::Denied
+        );
         // Exec is independent from both write and surface capabilities.
         for scopes in [vec![Scope::Read], vec![Scope::Write], vec![Scope::Git]] {
             let without_exec = spec("p", Vec::new(), scopes);
