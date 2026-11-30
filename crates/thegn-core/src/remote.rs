@@ -1262,6 +1262,7 @@ impl GitLoc {
 
     /// Run a GitLoc command with bounded execution and typed outcomes, preserving
     /// successful empty output separately from exit, spawn, timeout and limit failures.
+    #[track_caller]
     pub fn git_run_env(
         &self,
         envs: &[(&str, &str)],
@@ -1270,11 +1271,12 @@ impl GitLoc {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::git_run::GitOutcome {
         crate::util::note_core_git_spawn();
-        crate::git_spawn_stats::record(args);
+        crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
         crate::git_run::run_command(&mut self.git_command_env(envs, args), policy, cancel)
     }
 
     /// Run a GitLoc command with bounded execution and typed outcomes.
+    #[track_caller]
     pub fn git_run(
         &self,
         args: &[&str],
@@ -1282,7 +1284,7 @@ impl GitLoc {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::git_run::GitOutcome {
         crate::util::note_core_git_spawn();
-        crate::git_spawn_stats::record(args);
+        crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
         crate::git_run::run_command(&mut self.git_command(args), policy, cancel)
     }
 

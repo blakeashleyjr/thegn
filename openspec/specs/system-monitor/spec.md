@@ -6,6 +6,19 @@ TBD - created by archiving change extend-system-monitoring. Update Purpose after
 
 ## Requirements
 
+### Requirement: Git spawn telemetry attributes source sites
+
+The live performance rollup SHALL attribute recorded Git spawns by source
+file and line, thread prefix, and Git subcommand. Source labels MUST omit
+absolute paths and argument values, and the attribution table MUST remain
+bounded.
+
+#### Scenario: Identify an idle Git producer
+
+- **WHEN** a Git spawn is included in the live performance rollup
+- **THEN** `git_spawn_top` identifies its source file and line, thread prefix,
+  and subcommand, without including a machine path or argument values
+
 ### Requirement: All system sampling runs off the event loop
 
 System metrics SHALL be sampled on background threads only — the periodic

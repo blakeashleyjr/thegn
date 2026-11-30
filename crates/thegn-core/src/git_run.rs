@@ -198,9 +198,10 @@ fn bounded_stderr_tail(bytes: &[u8], cap: usize) -> String {
 
 /// Run Git in `dir` using the core Git environment scrub and spawn counter.
 /// This is blocking; call it off the UI loop.
+#[track_caller]
 pub fn git_run(dir: &Path, args: &[&str], policy: &GitPolicy, cancel: &AtomicBool) -> GitOutcome {
     crate::util::note_core_git_spawn();
-    crate::git_spawn_stats::record(args);
+    crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
     let mut cmd = crate::util::git_cmd(dir);
     cmd.args(READ_FENCE);
     cmd.args(args);
@@ -217,6 +218,7 @@ pub fn fenced_git_cmd(dir: &Path) -> std::process::Command {
 
 /// Run host-automatic mutating Git with repository hooks and fsmonitor fenced.
 /// This is blocking; call it off the UI loop.
+#[track_caller]
 pub fn git_run_fenced(
     dir: &Path,
     args: &[&str],
@@ -224,7 +226,7 @@ pub fn git_run_fenced(
     cancel: &AtomicBool,
 ) -> GitOutcome {
     crate::util::note_core_git_spawn();
-    crate::git_spawn_stats::record(args);
+    crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
     let mut cmd = fenced_git_cmd(dir);
     cmd.args(args);
     run_command(&mut cmd, policy, cancel)
@@ -415,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn git_run_records_the_subcommand() {
+    fn git_run_records_callsite_and_subcommand() {
         let _g = crate::git_spawn_stats::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -424,6 +426,7 @@ mod tests {
         let before = util::core_git_spawn_count();
         // The outcome is irrelevant (the fixture has no commits); only the
         // recorded spawn is under test.
+        let site_line = line!() + 1;
         let _outcome = git_run(
             dir.path(),
             &["rev-parse", "HEAD"],
@@ -432,7 +435,9 @@ mod tests {
         );
         assert!(util::core_git_spawn_count() > before);
         let window = crate::git_spawn_stats::take_window();
-        assert!(window.iter().any(|e| e.1 == "rev-parse"));
+        assert!(window.iter().any(|e| {
+            e.0 == format!("git_run.rs:{site_line}") && e.2 == "rev-parse" && e.3 == 1
+        }));
     }
 
     #[test]

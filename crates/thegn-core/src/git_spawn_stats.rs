@@ -1,23 +1,24 @@
-//! Which thread and which git subcommand spawn git processes.
+//! Which source site, thread and git subcommand spawn git processes.
 //!
 //! The global spawn counter says how many git processes start per second, not
-//! who starts them. This module attributes spawns to `(thread-name prefix,
-//! subcommand)` in a small fixed table that the perf rollup drains on its own
-//! cadence. No thread, no timer: a spawn takes one short mutex.
+//! who starts them. This module attributes spawns to `(source site, thread-name
+//! prefix, subcommand)` in a small fixed table that the perf rollup drains on
+//! its own cadence. No thread, no timer: a spawn takes one short mutex.
 //!
 //! Labels never contain paths or values. The subcommand is kept only when it
 //! looks like a git subcommand name (`[a-z0-9-]{1,24}`), otherwise `other`.
 
-use std::sync::Mutex;
+use std::{panic::Location, sync::Mutex};
 
 const CAPACITY: usize = 16;
 const LABEL_CAP: usize = 24;
 
-/// `(thread prefix, subcommand, count)`.
-pub type SpawnEntry = (String, String, u64);
+/// `(source site, thread prefix, subcommand, count)`.
+pub type SpawnEntry = (String, String, String, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Slot {
+    site: String,
     thread: String,
     sub: String,
     count: u64,
@@ -34,16 +35,17 @@ impl Table {
         Self { slots: Vec::new() }
     }
 
-    fn record(&mut self, thread: &str, sub: &str) {
+    fn record(&mut self, site: &str, thread: &str, sub: &str) {
         if let Some(slot) = self
             .slots
             .iter_mut()
-            .find(|s| s.thread == thread && s.sub == sub)
+            .find(|s| s.site == site && s.thread == thread && s.sub == sub)
         {
             slot.count = slot.count.saturating_add(1);
             return;
         }
         let new = Slot {
+            site: site.to_string(),
             thread: thread.to_string(),
             sub: sub.to_string(),
             count: 1,
@@ -111,14 +113,22 @@ fn thread_prefix(name: Option<&str>) -> String {
     prefix.chars().take(LABEL_CAP).collect()
 }
 
-/// Attribute one git spawn to the calling thread and the argv's subcommand.
+/// Attribute one git spawn to its callsite, calling thread and argv's subcommand.
+#[track_caller]
 pub fn record(args: &[&str]) {
+    record_at(args, Location::caller());
+}
+
+/// Attribute one git spawn using a callsite captured by a `#[track_caller]` API.
+pub fn record_at(args: &[&str], caller: &'static Location<'static>) {
+    let file = caller.file().rsplit(['/', '\\']).next().unwrap_or("?");
+    let site = format!("{file}:{}", caller.line());
     let thread = thread_prefix(std::thread::current().name());
     let sub = subcommand_label(args);
     TABLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record(&thread, &sub);
+        .record(&site, &thread, &sub);
 }
 
 /// Swap the table out and return its entries, count descending (stable ties by
@@ -128,18 +138,18 @@ pub fn take_window() -> Vec<SpawnEntry> {
     let mut out: Vec<SpawnEntry> = table
         .slots
         .into_iter()
-        .map(|s| (s.thread, s.sub, s.count))
+        .map(|s| (s.site, s.thread, s.sub, s.count))
         .collect();
-    out.sort_by_key(|e| std::cmp::Reverse(e.2));
+    out.sort_by_key(|e| std::cmp::Reverse(e.3));
     out
 }
 
-/// `"thread:sub xN, ..."` for the top `n` entries; empty when none.
+/// `"thread:sub@file:line xN, ..."` for the top `n` entries; empty when none.
 pub fn top_text(entries: &[SpawnEntry], n: usize) -> String {
     entries
         .iter()
         .take(n)
-        .map(|(t, s, c)| format!("{t}:{s} x{c}"))
+        .map(|(site, thread, sub, count)| format!("{thread}:{sub}@{site} x{count}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -193,9 +203,17 @@ mod tests {
             .join()
             .unwrap();
         let w = take_window();
-        assert!(w.contains(&("thegn-glyph-scan".into(), "status".into(), 1)));
-        assert!(!w.iter().any(|e| e.0.ends_with("-3")));
-        assert!(take_window().iter().all(|e| e.0 != "thegn-glyph-scan"));
+        assert!(w.iter().any(|e| {
+            e.0.starts_with("git_spawn_stats.rs:")
+                && e.0
+                    .split_once(':')
+                    .is_some_and(|(_, line)| matches!(line.parse::<u32>(), Ok(_)))
+                && e.1 == "thegn-glyph-scan"
+                && e.2 == "status"
+                && e.3 == 1
+        }));
+        assert!(!w.iter().any(|e| e.1.ends_with("-3")));
+        assert!(take_window().iter().all(|e| e.1 != "thegn-glyph-scan"));
     }
 
     #[test]
@@ -211,10 +229,10 @@ mod tests {
     fn eviction_is_monotone_and_marks_overestimate() {
         let mut t = Table::new();
         for i in 0..CAPACITY {
-            t.record("t", &format!("s{i}"));
+            t.record("site", "t", &format!("s{i}"));
         }
-        t.record("t", "s0");
-        t.record("t", "new");
+        t.record("site", "t", "s0");
+        t.record("site", "t", "new");
         assert_eq!(t.slots.len(), CAPACITY);
         let new = t.slots.iter().find(|s| s.sub == "new").unwrap();
         assert_eq!(new.count, 2);
@@ -227,18 +245,18 @@ mod tests {
         let mut t = Table::new();
         for (sub, n) in [("b", 2), ("a", 1), ("c", 1), ("top", 3)] {
             for _ in 0..n {
-                t.record("t", sub);
+                t.record("site", "t", sub);
             }
         }
         let mut out: Vec<SpawnEntry> = t
             .slots
             .into_iter()
-            .map(|s| (s.thread, s.sub, s.count))
+            .map(|s| (s.site, s.thread, s.sub, s.count))
             .collect();
-        out.sort_by_key(|e| std::cmp::Reverse(e.2));
-        let names: Vec<_> = out.iter().map(|e| e.1.as_str()).collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.3));
+        let names: Vec<_> = out.iter().map(|e| e.2.as_str()).collect();
         assert_eq!(names, ["top", "b", "a", "c"]);
-        assert_eq!(top_text(&out, 2), "t:top x3, t:b x2");
+        assert_eq!(top_text(&out, 2), "t:top@site x3, t:b@site x2");
         assert_eq!(top_text(&[], 3), "");
     }
 }
