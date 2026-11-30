@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import agent_metrics
 import delivery_state
@@ -22,7 +23,7 @@ class AgentWorkflowTests(unittest.TestCase):
                 if not link.startswith(("https://", "#")):
                     self.assertTrue((path.parent / link.split("#")[0]).is_file(), link)
 
-    def test_issue_context_handles_historical_and_tracking_work(self):
+    def test_issue_context_reports_external_and_legacy_handoffs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "issues").write_text(json.dumps({"issues": [
@@ -33,15 +34,52 @@ class AgentWorkflowTests(unittest.TestCase):
                  "summary": "Historical behavior.", "archive_path": "openspec/changes/archive/old/"}
             ]}))
             (root / ".thegn/pipeline/THE-1").mkdir(parents=True)
+            legacy_change = root / "openspec/changes/archive/old/handoff.md"
+            legacy_change.parent.mkdir(parents=True)
+            legacy_change.write_text("old issue handoff\n")
+            state_home = root.parent / "state-home"
             for issue, expected in [("the-1", "openspec/changes/archive/old/"), ("THE-2", "Parent only."),
                                     ("THE-3", "Outside the reviewed active inventory")]:
                 args = argparse.Namespace(root=root, index="index", issues="issues", issue=issue)
                 out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    self.assertEqual(0, delivery_state.command_context(args))
+                with patch.dict("os.environ", {"XDG_STATE_HOME": str(state_home)}):
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(0, delivery_state.command_context(args))
                 self.assertIn(expected, out.getvalue())
                 if issue == "the-1":
-                    self.assertIn("Handoffs: .thegn/pipeline/THE-1/", out.getvalue())
+                    self.assertIn("Legacy handoffs: .thegn/pipeline/THE-1/", out.getvalue())
+                    self.assertIn(
+                        "Legacy handoff: openspec/changes/archive/old/handoff.md",
+                        out.getvalue(),
+                    )
+                    self.assertIn(
+                        f"Handoffs (per-worktree state; write new notes here): "
+                        f"{delivery_state.issue_handoff_dir(root, 'THE-1', state_home)}/",
+                        out.getvalue(),
+                    )
+                    self.assertFalse(
+                        delivery_state.issue_handoff_dir(root, "THE-1", state_home)
+                        .is_relative_to(root)
+                    )
+                    self.assertNotIn("Handoffs: .thegn/pipeline", out.getvalue())
+
+    def test_issue_handoff_directory_is_scoped_to_the_worktree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            state_home = base / "state"
+            first = delivery_state.issue_handoff_dir(base / "checkout-a", "THE-1", state_home)
+            second = delivery_state.issue_handoff_dir(base / "checkout-b", "THE-1", state_home)
+            self.assertTrue(first.is_relative_to(state_home / "thegn/worktrees"))
+            self.assertFalse(first.is_relative_to(base / "checkout-a"))
+            self.assertNotEqual(first, second)
+
+    def test_relative_xdg_state_home_does_not_put_handoffs_in_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.dict("os.environ", {"XDG_STATE_HOME": "relative/state"}, clear=True):
+                handoffs = delivery_state.issue_handoff_dir(root, "THE-1")
+            self.assertTrue(handoffs.is_absolute())
+            self.assertFalse(handoffs.is_relative_to(root))
 
     def test_counter_is_cumulative_and_counts_session_once(self):
         with tempfile.TemporaryDirectory() as temp:

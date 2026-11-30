@@ -4,7 +4,7 @@ Use the root [AGENTS.md](../AGENTS.md) for project instructions. In Claude Code,
 
 ## Find the evidence
 
-Start with one issue and one question. For example, `just agent-context THE-21` finds the automation change and its handoffs. `just agent-context THE-41` explains which children own an epic's specs. An issue outside the reviewed inventory may still have a committed review in `.thegn/pipeline/<issue>/`. The [delivery policy](delivery-governance.md) governs ownership and archive transitions.
+Start with one issue and one question. For example, `just agent-context THE-21` finds the automation change and prints the issue's handoff directory in thegn's per-worktree state area. Write new issue notes such as `handoff.md` there so they do not enter commits or merges. The command also reports any legacy handoffs it finds under `openspec/changes/*/handoff.md` or `.thegn/pipeline/<issue>/`; read those in place. `just agent-context THE-41` explains which children own an epic's specs. The [delivery policy](delivery-governance.md) governs ownership and archive transitions.
 
 Use `codegraph_explore` for cross-crate navigation. Pass the absolute worktree path and a symbol, with two or three files initially. A query for `TerminalWaker poll_input` finds host call sites and the waker spike. Use `rg -n 'poll_input' crates/thegn-host` for the literal sites. Graph edges are candidates. Check trait dispatch, macro expansions and feature-gated code in source when correctness depends on completeness.
 
@@ -15,11 +15,12 @@ just graph-find poll_input
 just agent-context THE-21
 ```
 
-For a past issue decision, use that issue's handoff directory and the specific OpenSpec change it cites. Search archived changes by adding their exact `openspec/changes/archive/<date>-<name>` path; keep the search scoped to the issue and cited contract:
+For a past issue decision, use that issue's printed handoff directory and the specific OpenSpec change it cites. The state directory is keyed by the resolved worktree path, so run `just agent-context` in that worktree. Search archived changes by adding their exact `openspec/changes/archive/<date>-<name>` path; keep the search scoped to the issue and cited contract:
 
 ```sh
 rg -n '## Decision|RepoConfigFile|AutomationEvent' \
-  .thegn/pipeline/THE-21 openspec/changes/add-automation-rules
+  "$(just agent-context THE-21 | sed -n 's/^Handoffs (per-worktree state; write new notes here): //p' | sed 's:/$::')" \
+  openspec/changes/add-automation-rules
 ```
 
 The handoff and OpenSpec files retain the decision and its evidence. `just agent-context` is the issue entry point, not a substitute for reading those sources.
