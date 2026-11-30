@@ -834,8 +834,11 @@ def issue_handoff_dir(root: Path, issue: str, state_home: Path | None = None) ->
         configured = os.environ.get("XDG_STATE_HOME")
         if not configured and os.name == "nt":
             configured = os.environ.get("LOCALAPPDATA")
-        state_home = Path(configured) if configured else Path.home() / (
-            "AppData/Local" if os.name == "nt" else ".local/state"
+        configured_path = Path(configured) if configured else None
+        state_home = (
+            configured_path
+            if configured_path is not None and configured_path.is_absolute()
+            else Path.home() / ("AppData/Local" if os.name == "nt" else ".local/state")
         )
     worktree_id = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
     return state_home / "thegn/worktrees" / worktree_id / "pipeline" / issue

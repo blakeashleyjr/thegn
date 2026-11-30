@@ -73,6 +73,14 @@ class AgentWorkflowTests(unittest.TestCase):
             self.assertFalse(first.is_relative_to(base / "checkout-a"))
             self.assertNotEqual(first, second)
 
+    def test_relative_xdg_state_home_does_not_put_handoffs_in_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.dict("os.environ", {"XDG_STATE_HOME": "relative/state"}, clear=True):
+                handoffs = delivery_state.issue_handoff_dir(root, "THE-1")
+            self.assertTrue(handoffs.is_absolute())
+            self.assertFalse(handoffs.is_relative_to(root))
+
     def test_counter_is_cumulative_and_counts_session_once(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "session.jsonl"
