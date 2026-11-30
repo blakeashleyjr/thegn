@@ -1890,6 +1890,7 @@ command = "git diff"
 # [[pipeline.stages]]
 # name = "architect"
 # agent = "architect"
+# exec_env = "sprites"        # optional; overrides [pipeline].exec_env for this stage
 # prompt = """
 # Design the change for issue {issue_number} ({issue_title}) on branch {branch}.
 # Write the plan to {artifact} and one chunk file per coder beside it

@@ -57,6 +57,11 @@ fn fresh_repo_first_launch_emits_no_merge_guard_prompt_before_first_frame() {
         std::env::var_os("PATH").expect("PATH is required for the launch child"),
     );
     command.env("XDG_RUNTIME_DIR", &runtime);
+    // env_clear drops NEXTEST; without it the child's THE-744 guard treats the
+    // temp XDG_STATE_HOME as the real state root and refuses to open the DB.
+    if let Some(nextest) = std::env::var_os("NEXTEST") {
+        command.env("NEXTEST", nextest);
+    }
     command.env("TERM", "xterm-256color");
     command.env("THEGN_DIR", state.root().join(".thegn"));
     command.env(thegn_core::util::THEGN_CONFIG_DIR_ENV, "");

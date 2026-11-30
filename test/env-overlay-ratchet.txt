@@ -362,6 +362,7 @@ pins.scope
 pins.singleton
 pins.start
 pins.workspace
+pipeline.exec_env
 placement.enabled
 placement.headroom_ttl_secs
 placement.independent_safety_pct
