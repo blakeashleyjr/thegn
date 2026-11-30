@@ -48,6 +48,32 @@ a POSIX shell script with `printf` is enough.
    `label` becomes the account name in the panel. See the complete
    [tracker-provider recipe](tracker-provider.md).
 
+## Plugin-visible text and localization (API 0.6)
+
+API 0.6 treats plugin-provided labels and content as plain text. This includes
+manifest contribution labels, statusbar and palette views, app and row fields,
+notification messages, and provider error messages. Plugins are responsible
+for choosing and localizing that text before sending it. The host displays the
+provided text as text; it does not look plugin strings up in the host's Fluent
+catalog or change them when the host UI locale changes. Stable error codes,
+IDs, and protocol fields remain machine vocabulary and are not translated.
+
+API 0.6 does not negotiate a locale with a plugin and has no locale-keyed
+bundle, key namespace, or host-side translation fallback. A plugin should send
+useful default-language text when it has no translation for its own active
+locale. Missing optional content remains absent; required labels should always
+have a readable default. This behavior preserves the existing string fields
+and wire schema. A future locale-bundle contract must use a new negotiated API
+version, namespaced keys, an explicit default-text fallback, bounded bundles,
+and compatibility behavior for hosts that do not support it; API 0.6 plugins
+continue sending plain text unchanged.
+
+The host still applies each surface's existing limits and safety rules. For
+example, worktree row fields are sanitized to one line and at most 48 display
+columns, while notification text is capped at 1 KiB at the host boundary.
+Plugins should keep strings concise because the host lays them out in terminal
+cells and may clip them to fit.
+
 ## Current host support (API 0.6)
 
 The checked-in JSON schema carries this same table as

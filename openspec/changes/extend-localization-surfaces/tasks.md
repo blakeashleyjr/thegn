@@ -48,6 +48,8 @@
 
 ## Milestone 6 — plugin strings
 
+- [x] Decide and document API 0.6's plain-text plugin localization behavior;
+      add a host projection fixture proving supplied text remains literal.
 - [ ] Specify versioned namespaced keys, fallback text, locale selection,
       sanitization, size/budget limits, and compatibility behavior.
 - [ ] Implement registration/render integration and contract tests without
@@ -55,5 +57,25 @@
 
 ## Validation
 
-- [ ] Run focused core/host tests, literal/help ratchets, schema checks, strict
-      OpenSpec validation, and the full repository gate for each milestone.
+- [ ] Run focused core/host tests, literal/help ratchets, schema checks, and
+      the full repository gate for each milestone.
+- [x] Run strict OpenSpec validation for this change.
+
+## Handoff — 2026-11-30
+
+- Decision and source: API 0.6 carries plugin-selected plain text without host
+  locale negotiation or catalog lookup; see `docs/extending/plugin.md` and the
+  API 0.6 requirement above. Future locale bundles require a negotiated API
+  version.
+- Added host projection fixture:
+  `api_06_plugin_text_is_preserved_verbatim_by_the_host_projection` in
+  `crates/thegn-host/src/plugin_row_sync.rs`.
+- `rustfmt --edition 2024 --check`, `git diff --check`, and
+  `openspec validate extend-localization-surfaces --strict` passed. Targeted
+  nextest and host clippy could not start: `macrun.sh` rejected
+  `/home/blake/.ssh/config` for bad owner/permissions while shipping the base
+  commit. Both still need Mac bridge execution after SSH access is repaired.
+- Remaining: full native chrome catalog coverage and ratchet cleanup, shared
+  locale-aware time/date, RTL/restart guidance and end-to-end coverage,
+  localized help, CLI locale invariance, plugin schema/negotiation coverage,
+  pseudolocale visual e2e and full workspace CI.
