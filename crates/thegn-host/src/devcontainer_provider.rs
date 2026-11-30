@@ -5,7 +5,7 @@
 //! discovery, bounded version probing, `up`, and `exec` argv construction.
 //! Callers receive an opaque session and never need to know CLI-specific flags.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,6 +16,9 @@ use sha2::{Digest as Sha2Digest, Sha256};
 const CLI_NAME: &str = "devcontainer";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_DEVCONTAINER_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_DEVCONTAINER_REFERENCE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DEVCONTAINER_CLOSURE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[path = "devcontainer_startup.rs"]
 pub(crate) mod startup;
@@ -639,7 +642,7 @@ fn ensure_config_contained(workspace_folder: &Path, config_path: &Path) -> anyho
 /// devcontainer CLI resolves Dockerfile, Compose, and mount paths relative to
 /// the same directory.
 pub(crate) fn config_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded(path, MAX_DEVCONTAINER_CONFIG_BYTES)
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", path.display()))?;
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -653,6 +656,12 @@ pub(crate) fn config_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
 fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
     const MAX_COMPOSE_REFERENCE_DEPTH: usize = 4;
     const MAX_COMPOSE_REFERENCES: usize = 256;
+
+    anyhow::ensure!(
+        config_bytes.len() as u64 <= MAX_DEVCONTAINER_CONFIG_BYTES,
+        "devcontainer config exceeds the 1 MiB limit"
+    );
+    let mut closure_bytes = config_bytes.len() as u64;
 
     let text = std::str::from_utf8(config_bytes)
         .map_err(|error| anyhow::anyhow!("devcontainer config is not UTF-8: {error}"))?;
@@ -680,7 +689,7 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
                 reference.display()
             )
         })?;
-        let bytes = std::fs::read(&reference).map_err(|error| {
+        let bytes = read_closure_reference(&reference, &mut closure_bytes).map_err(|error| {
             anyhow::anyhow!("cannot read devcontainer reference `{relative}`: {error}")
         })?;
         hasher.update(relative.as_bytes());
@@ -725,7 +734,7 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
             let compose_bytes = if let Some(bytes) = original_bytes.get(&compose_path) {
                 bytes.clone()
             } else {
-                std::fs::read(&compose_path).map_err(|error| {
+                read_closure_reference(&compose_path, &mut closure_bytes).map_err(|error| {
                     anyhow::anyhow!(
                         "cannot read devcontainer reference `{}`: {error}",
                         compose_path.display()
@@ -780,11 +789,12 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
                 hasher.update([0]);
                 let exists = match std::fs::symlink_metadata(&reference.path) {
                     Ok(_) => {
-                        let bytes = std::fs::read(&reference.path).map_err(|error| {
-                            anyhow::anyhow!(
-                                "cannot read devcontainer reference `{relative}`: {error}"
-                            )
-                        })?;
+                        let bytes = read_closure_reference(&reference.path, &mut closure_bytes)
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "cannot read devcontainer reference `{relative}`: {error}"
+                                )
+                            })?;
                         hasher.update((bytes.len() as u64).to_le_bytes());
                         hasher.update(&bytes);
                         original_bytes.insert(reference.path.clone(), bytes);
@@ -819,6 +829,34 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
         }
     }
     Ok(hasher.finalize().into())
+}
+
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit or is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_closure_reference(path: &Path, total: &mut u64) -> anyhow::Result<Vec<u8>> {
+    let remaining = MAX_DEVCONTAINER_CLOSURE_BYTES.saturating_sub(*total);
+    let bytes = read_bounded(path, MAX_DEVCONTAINER_REFERENCE_BYTES.min(remaining))?;
+    let next = (*total).saturating_add(bytes.len() as u64);
+    *total = next;
+    Ok(bytes)
 }
 
 fn snapshot_config(
@@ -1309,6 +1347,30 @@ mod tests {
         std::fs::write(&dockerfile, "FROM alpine:3\n").unwrap();
         let error = verify_config_digest(&config_path, &digest).unwrap_err();
         assert!(error.to_string().contains("refusing provider use"));
+    }
+
+    #[test]
+    fn closure_digest_bounds_referenced_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = br#"{"build":{"dockerfile":"Dockerfile"}}"#;
+        let dockerfile = config_dir.join("Dockerfile");
+
+        std::fs::write(
+            &dockerfile,
+            vec![b'F'; MAX_DEVCONTAINER_REFERENCE_BYTES as usize],
+        )
+        .unwrap();
+        assert!(closure_digest(&config_dir, config).is_ok());
+
+        std::fs::write(
+            &dockerfile,
+            vec![b'F'; MAX_DEVCONTAINER_REFERENCE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let error = closure_digest(&config_dir, config).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
     }
 
     #[test]
