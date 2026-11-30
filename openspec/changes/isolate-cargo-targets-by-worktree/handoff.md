@@ -1,7 +1,9 @@
 # THE-609 handoff
 
-Source reviewed at base `b88bde2bb8ff32347d4804dadbb53836438cd7d1`
-(`origin/main`); this worktree is at `4c6d867335f84aff9dcffe8b56fcc26a2fb10a07`.
+Source reviewed against base `b88bde2bb8ff32347d4804dadbb53836438cd7d1`
+(`origin/main`); the implementation source is at
+`6510297c42cfd7c31a4796c246e03b1fe36fb92f` (parent
+`4c6d867335f84aff9dcffe8b56fcc26a2fb10a07`).
 The base already contains the read-only provenance report
 (`test/cargo-provenance.sh`) and hermetic report tests
 (`test/cargo_provenance_test.py`), but `build_cache::build_env_vars` still
@@ -39,6 +41,10 @@ exposes the probe; it must run through the Mac bridge.
   A→B→A probe, the targeted `cargo nextest run`, and `cargo clippy`. Each stopped
   while shipping the base commit with exit status 3 at the same control-socket /
   host-resolution boundary.
+- Review found the first probe version hashed the newest matching executable,
+  which did not prove that Cargo ran that binary or that its dep-info belonged
+  to that executable. It now extracts Cargo's reported test executable and
+  checks that executable's sibling dep-info for the active checkout source.
 - Therefore the A→B→A Cargo result, the failure's underlying Cargo fingerprint
   cause, the targeted host test, and host clippy remain unverified. Do not report
   the exact-source THE-592 rerun as passing based on this work.

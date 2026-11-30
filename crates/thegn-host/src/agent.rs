@@ -7260,9 +7260,10 @@ pub fn launch_spec_full(
     }
 
     // Shared build env (sccache / CARGO_TARGET_DIR) from `[disk]`, so an
-    // interactive `cargo build` dedups compilation / shares a target across
-    // worktrees. Inside a sandbox it must ride the container env (overrides +
-    // unblock); on the host it rides the pane env below.
+    // interactive `cargo build` can share compatible compiler results while
+    // keeping local Cargo outputs separate by worktree. Inside a sandbox it
+    // must ride the container env (overrides + unblock); on the host it rides
+    // the pane env below.
     let build_env = crate::build_cache::build_env_vars(cfg, &repo_root);
 
     if let Some(spec) = outcome.spec.as_mut() {

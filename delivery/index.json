@@ -1538,6 +1538,14 @@
       "delivered_at": "2026-11-28"
     },
     {
+      "change": "isolate-cargo-targets-by-worktree",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "THE-609 owns this active developer-workflow change; issue-side delivery inventory reconciliation remains pending.",
+      "summary": "Partition configured shared Cargo target roots by checkout so local crate artifacts cannot cross worktrees."
+    },
+    {
       "change": "isolate-maintenance-regression-fixtures",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

@@ -9,6 +9,7 @@ hash plus the dep-info source path used by each passing test invocation.
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -71,28 +72,29 @@ def exercise(worktree, label, target):
     if expected not in output or "1 passed; 0 failed" not in output:
         raise AssertionError(f"expected one named canary test to pass:\n{output}")
 
+    running = re.findall(r"Running .*? \(([^)]+)\)", output)
     executables = [
-        path
-        for path in (target / "debug" / "deps").glob("cargo_worktree_canary-*")
-        if path.is_file() and os.access(path, os.X_OK)
+        Path(path)
+        for path in running
+        if Path(path).name.startswith("cargo_worktree_canary-")
     ]
-    if not executables:
-        raise AssertionError(f"Cargo produced no executable test binary under {target}")
-    executable = max(executables, key=lambda path: path.stat().st_mtime_ns)
+    if len(executables) != 1:
+        raise AssertionError(f"expected one Cargo test executable in output:\n{output}")
+    executable = executables[0]
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise AssertionError(
+            f"Cargo-reported test executable is missing or not executable: {executable}"
+        )
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    depinfos = sorted(
-        (target / "debug" / "deps").glob("cargo_worktree_canary-*.d"),
-        key=lambda path: path.stat().st_mtime_ns,
-        reverse=True,
-    )
+    depinfo = executable.with_name(f"{executable.name}.d")
+    if not depinfo.is_file():
+        raise AssertionError(f"no dep-info accompanies Cargo's test executable: {depinfo}")
     expected_source = os.fsencode(worktree / "src" / "lib.rs")
-    matching = [path for path in depinfos if expected_source in path.read_bytes()]
-    if not matching:
+    if expected_source not in depinfo.read_bytes():
         raise AssertionError(
-            f"no crate dep-info under {target} names {worktree / 'src/lib.rs'}"
+            f"Cargo's test executable dep-info does not name {worktree / 'src/lib.rs'}: {depinfo}"
         )
-    depinfo = matching[0]
     print(f"{label}.test: {expected}")
     print(f"{label}.test_binary: {executable}")
     print(f"{label}.test_binary_sha256: {digest}")
