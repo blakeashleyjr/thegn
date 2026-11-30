@@ -84,6 +84,7 @@ pub enum Refusal {
     BadOutput(String),
     ZeroDeadline,
     NoPorts,
+    InvalidPort(u16),
     /// Explicit unsupported capability (not a silent downgrade).
     Unsupported(&'static str),
 }
@@ -96,6 +97,9 @@ impl fmt::Display for Refusal {
             Refusal::BadOutput(p) => write!(f, "output `{p}` must be workspace-relative (no `..`)"),
             Refusal::ZeroDeadline => f.write_str("deadline must be greater than zero"),
             Refusal::NoPorts => f.write_str("a service must declare at least one port"),
+            Refusal::InvalidPort(port) => {
+                write!(f, "service port {port} must be between 1 and 65535")
+            }
             Refusal::Unsupported(what) => write!(f, "unsupported capability: {what}"),
         }
     }
@@ -162,12 +166,26 @@ fn field(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// Stable idempotency key over the normalised spec and lifetime kind. The
-/// route hint is a preference, so it is deliberately not part of the key.
+/// Stable idempotency key over the normalised spec, admitted lifetime and
+/// service ports. The route hint is a preference, so it is deliberately not
+/// part of the key.
 #[must_use]
-pub fn receipt_key(spec: &CommandSpec, service: bool) -> String {
+pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> String {
     let mut h = Sha256::new();
-    h.update([u8::from(service)]);
+    match lifetime {
+        Lifetime::Finite { deadline_secs } => {
+            h.update(b"finite");
+            h.update(deadline_secs.to_le_bytes());
+        }
+        Lifetime::Service {
+            ready_secs,
+            ttl_secs,
+        } => {
+            h.update(b"service");
+            h.update(ready_secs.to_le_bytes());
+            h.update(ttl_secs.to_le_bytes());
+        }
+    }
     match &spec.shape {
         Shape::Argv(a) => {
             h.update(b"argv");
@@ -185,6 +203,13 @@ pub fn receipt_key(spec: &CommandSpec, service: bool) -> String {
     h.update((spec.outputs.len() as u64).to_le_bytes());
     for o in &spec.outputs {
         field(&mut h, o);
+    }
+    let mut normalized_ports = ports.to_vec();
+    normalized_ports.sort_unstable();
+    normalized_ports.dedup();
+    h.update((normalized_ports.len() as u64).to_le_bytes());
+    for port in normalized_ports {
+        h.update(port.to_le_bytes());
     }
     h.finalize()
         .iter()
@@ -222,7 +247,13 @@ pub fn admit_command(
         .unwrap_or(DEFAULT_DEADLINE_SECS)
         .min(MAX_DEADLINE_SECS);
     Ok(Receipt {
-        key: receipt_key(spec, false),
+        key: receipt_key(
+            spec,
+            Lifetime::Finite {
+                deadline_secs: deadline,
+            },
+            &[],
+        ),
         source,
         lifetime: Lifetime::Finite {
             deadline_secs: deadline,
@@ -246,22 +277,26 @@ pub fn admit_service(
     if ports.is_empty() {
         return Err(Refusal::NoPorts);
     }
+    if let Some(port) = ports.iter().find(|port| **port == 0) {
+        return Err(Refusal::InvalidPort(*port));
+    }
     if !caps.live_leasing {
         return Err(Refusal::Unsupported(
             "start_service (live environment leasing)",
         ));
     }
+    let lifetime = Lifetime::Service {
+        ready_secs: ready_secs
+            .unwrap_or(DEFAULT_READY_SECS)
+            .clamp(1, MAX_READY_SECS),
+        ttl_secs: ttl_secs
+            .unwrap_or(DEFAULT_SERVICE_TTL_SECS)
+            .clamp(1, MAX_SERVICE_TTL_SECS),
+    };
     Ok(Receipt {
-        key: receipt_key(spec, true),
+        key: receipt_key(spec, lifetime, ports),
         source,
-        lifetime: Lifetime::Service {
-            ready_secs: ready_secs
-                .unwrap_or(DEFAULT_READY_SECS)
-                .clamp(1, MAX_READY_SECS),
-            ttl_secs: ttl_secs
-                .unwrap_or(DEFAULT_SERVICE_TTL_SECS)
-                .clamp(1, MAX_SERVICE_TTL_SECS),
-        },
+        lifetime,
         route: RouteChoice {
             requested: spec.hint,
             actual: RouteHint::Remote,
@@ -336,7 +371,13 @@ mod tests {
             shape: Shape::Argv(vec!["a".into(), "|".into(), "b".into()]),
             ..shell("")
         };
-        assert_ne!(receipt_key(&a, false), receipt_key(&b, false));
+        let lifetime = Lifetime::Finite {
+            deadline_secs: DEFAULT_DEADLINE_SECS,
+        };
+        assert_ne!(
+            receipt_key(&a, lifetime, &[]),
+            receipt_key(&b, lifetime, &[])
+        );
     }
 
     #[test]
@@ -344,8 +385,8 @@ mod tests {
         let mut hinted = shell("ls");
         hinted.hint = Some(RouteHint::Remote);
         assert_eq!(
-            receipt_key(&hinted, false),
-            receipt_key(&shell("ls"), false)
+            receipt_key(&hinted, Lifetime::Finite { deadline_secs: 30 }, &[]),
+            receipt_key(&shell("ls"), Lifetime::Finite { deadline_secs: 30 }, &[])
         );
         // Unprefixed, these two hashed to the same bytes.
         let a = CommandSpec {
@@ -356,7 +397,11 @@ mod tests {
             cwd: "y\0cwd\0".into(),
             ..shell("x")
         };
-        assert_ne!(receipt_key(&a, false), receipt_key(&b, false));
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        assert_ne!(
+            receipt_key(&a, lifetime, &[]),
+            receipt_key(&b, lifetime, &[])
+        );
     }
 
     #[test]
@@ -389,7 +434,60 @@ mod tests {
                 ttl_secs: DEFAULT_SERVICE_TTL_SECS
             }
         );
-        assert_ne!(s.key, receipt_key(&shell("npm run dev"), false));
+        assert_ne!(
+            s.key,
+            receipt_key(
+                &shell("npm run dev"),
+                Lifetime::Finite {
+                    deadline_secs: DEFAULT_DEADLINE_SECS
+                },
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn receipt_key_covers_execution_lifetime_and_service_ports() {
+        let spec = shell("npm run dev");
+        let service = Lifetime::Service {
+            ready_secs: DEFAULT_READY_SECS,
+            ttl_secs: DEFAULT_SERVICE_TTL_SECS,
+        };
+        assert_eq!(
+            receipt_key(&spec, service, &[3000, 8080]),
+            receipt_key(&spec, service, &[8080, 3000, 3000])
+        );
+        assert_ne!(
+            receipt_key(&spec, service, &[3000]),
+            receipt_key(&spec, service, &[8080])
+        );
+        assert_ne!(
+            receipt_key(&spec, service, &[3000]),
+            receipt_key(
+                &spec,
+                Lifetime::Service {
+                    ready_secs: DEFAULT_READY_SECS,
+                    ttl_secs: DEFAULT_SERVICE_TTL_SECS + 1,
+                },
+                &[3000]
+            )
+        );
+        assert_ne!(
+            receipt_key(
+                &spec,
+                Lifetime::Finite {
+                    deadline_secs: DEFAULT_DEADLINE_SECS,
+                },
+                &[]
+            ),
+            receipt_key(
+                &spec,
+                Lifetime::Finite {
+                    deadline_secs: DEFAULT_DEADLINE_SECS + 1,
+                },
+                &[]
+            )
+        );
     }
 
     #[test]
@@ -459,6 +557,10 @@ mod tests {
         assert_eq!(
             admit_service(Source::Mcp, &shell("x"), &[], None, None, live),
             Err(Refusal::NoPorts)
+        );
+        assert_eq!(
+            admit_service(Source::Mcp, &shell("x"), &[0], None, None, live),
+            Err(Refusal::InvalidPort(0))
         );
     }
 

@@ -16,6 +16,8 @@ receive the same receipt key, lifetime and route decision. A shell program MUST 
 
 A finite command SHALL be admitted with a deadline (default 30 minutes, at most 6 hours). A service SHALL be
 admitted with a readiness window (default 2 minutes) and a TTL (default 1 hour, at most 8 hours).
+The receipt key MUST include the admitted lifetime and normalized service ports, so requests that produce
+different execution lifetimes or expose different ports cannot alias the same receipt.
 
 #### Scenario: Bounded long build
 
@@ -26,6 +28,12 @@ admitted with a readiness window (default 2 minutes) and a TTL (default 1 hour, 
 
 - **WHEN** `npm run dev` is started as a service with no readiness window or TTL and leasing is available
 - **THEN** it is admitted with a 2 minute readiness window and a 1 hour TTL
+
+#### Scenario: Distinct service requests have distinct receipt keys
+
+- **WHEN** the same service command is requested with different ports or lease bounds
+- **THEN** the requests receive different receipt keys; equivalent port sets in a different order receive
+  the same key
 
 #### Scenario: Unsupported service
 
