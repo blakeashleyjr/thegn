@@ -324,14 +324,14 @@ checkout lane keeps its `.git`, `Cargo.toml` and sources.
 A bare Cargo target lane (no `Cargo.toml`, no `.git`) is removed whole only when
 it carries an owner marker, `.thegn-lane-owner`: a small JSON file with
 `creator_path`, `worktree_id`, `created_at` and `last_used_at` (Unix seconds).
-The lane is reclaimable only when the marker's absolute creator path no longer
-exists and its parent directory exists, the marker shows no use inside the
-recent-activity window, the lane holds no `.git`, `Cargo.toml`, `src/` or `.rs`
-file, and its Cargo locks are free. A lane
-without a marker, or whose owner still exists, is reported `unknown` or `held`
-and kept. A failed removal exits non-zero, and measuring rebuild cost is a
-manual step. Review the dry run first. Cleanup only happens when you pass
-`--apply`.
+The `worktree_id` must equal the absolute `creator_path` and match a row in the
+worktree store. The lane is reclaimable only when that registered creator path
+no longer exists and its parent directory exists, the marker shows no use
+inside the recent-activity window, the lane holds no `.git`, `Cargo.toml`, `src/`
+or `.rs` file, and its Cargo locks are free. A lane without a marker, or with an
+unregistered or mismatched marker, is reported `unknown` and kept. A failed
+removal exits non-zero, and measuring rebuild cost is a manual step. Review the
+dry run first. Cleanup only happens when you pass `--apply`.
 
 `thegn wt new --batch FILE` creates one lane for each non-comment, non-blank
 line in the file. Each line is `<name>` or `<name> <base>`; a per-line base

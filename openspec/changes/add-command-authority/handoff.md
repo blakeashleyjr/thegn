@@ -38,7 +38,7 @@ overrides.
 
 - The required bridge attempts for core/host `cargo check`, both crates' `cargo clippy --all-targets
 -- -D warnings`, and targeted nextest for `command_authority`, MCP override refusal, and
-  `configured_tool_launch` all stopped before shipping: SSH rejected `/home/blake/.ssh/config`
+  `configured_tool_launch` all stopped before shipping: SSH rejected `~/.ssh/config`
   permissions (`macrun: could not ship base`). No Cargo command ran.
 - `rustfmt --edition 2024 --check` on all three changed Rust files and `git diff --check`: passed.
 

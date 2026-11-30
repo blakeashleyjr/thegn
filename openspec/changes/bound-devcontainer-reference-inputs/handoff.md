@@ -32,7 +32,7 @@ behavior in the in-flight devcontainer change.
 - `rustfmt --edition 2024` on changed Rust files: passed.
 - `git diff --check`: passed after review fixes.
 - Mac bridge `cargo check -p thegn-core`: exited 3 before shipping or
-  compilation because SSH rejected `/home/blake/.ssh/config` for bad owner or
+  compilation because SSH rejected `~/.ssh/config` for bad owner or
   permissions. Check, clippy, and focused nextest for both changed crates remain
   required and could not be completed through the bridge.
 - Delivery index registers this verification-gated slice. THE-520 remains

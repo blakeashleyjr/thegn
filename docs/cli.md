@@ -260,9 +260,10 @@ touched and the new reason is printed. Ambiguous lanes are never reclaimed.
 
 Removal takes only regenerable output. A checkout lane keeps its `.git`,
 `Cargo.toml` and sources; only its `target/` subtree goes. A bare target lane is
-removed whole only with a verified owner marker proving its creator is gone,
-the lane is idle, and it contains no checkout or source files. Unmarked lanes
-and lanes with a live or unverifiable owner remain unknown or held. The Cargo
+removed whole only with a verified owner marker whose worktree ID matches an
+absolute creator path registered in the worktree store, proving its creator is
+gone while the lane is idle and contains no checkout or source files. Unmarked
+lanes and lanes with a live or unverifiable owner remain unknown or held. The Cargo
 build locks are held across each removal, and any failed or partial removal
 makes the command exit non-zero. Measuring the next comparable build time is a
 manual operator step; nothing measures rebuild cost. Nothing outside the

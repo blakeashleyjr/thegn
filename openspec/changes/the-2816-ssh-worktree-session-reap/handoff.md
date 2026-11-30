@@ -37,9 +37,9 @@
 - `rustfmt --edition 2024` and `git diff --check` completed locally.
 - No Cargo command was run locally, as required.
 - Mac bridge `cargo check -p thegn-host`, `cargo clippy -p thegn-host
-  --all-targets -- -D warnings`, and focused `cargo nextest run -p thegn-host
-  reaper` were attempted. All failed before reaching Cargo because SSH rejected
-  `/home/blake/.ssh/config` with “Bad owner or permissions”.
+--all-targets -- -D warnings`, and focused `cargo nextest run -p thegn-host
+reaper` were attempted. All failed before reaching Cargo because SSH rejected
+  `~/.ssh/config` with “Bad owner or permissions”.
 - `just agent-context THE-2816` reported the issue outside the reviewed active
   inventory and instructed a Linear lookup. `thegn/issues_get` could not read
   Linear because the local thegn daemon was unreachable.

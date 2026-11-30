@@ -49,7 +49,7 @@ under `/System/Volumes`.
 
 - `rustfmt --edition 2024 --check` and `git diff --check` pass.
 - The Mac bridge was unreachable from the review sandbox too (no tailnet,
-  `ws-mac-1` does not resolve), so nothing has been compiled or run.
+  `the Mac build host` does not resolve), so nothing has been compiled or run.
 - Required follow-up: `cargo clippy -p thegn-svc -p thegn-host --all-targets
 -- -D warnings`, and on macOS
   `cargo nextest run -p thegn-svc plugin::sandbox` plus
