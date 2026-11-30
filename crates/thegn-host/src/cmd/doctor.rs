@@ -4328,6 +4328,16 @@ fn remote_ssh_placements(cfg: &Config) -> Vec<(String, Placement)> {
     names
         .into_iter()
         .filter_map(|name| {
+            let configured = cfg.host.get(name)?;
+            if configured.reach == thegn_core::host_config::HostReach::Ssh
+                && thegn_core::config_validate::validate_ssh_host_setting(
+                    &format!("host.{name}.ssh.host"),
+                    &configured.ssh.host,
+                )
+                .is_err()
+            {
+                return None;
+            }
             let binding = cfg.host_binding(name)?;
             match binding.reach {
                 thegn_core::host::Reach::Ssh(p) => Some((name.clone(), Placement::Ssh(p))),
@@ -5122,15 +5132,28 @@ fn paths_report(cfg: &Config) {
             "gate",
             thegn_core::util::xdg_state_home().join("thegn/gate"),
         ),
-        ("worktrees", std::path::PathBuf::from(&cfg.worktrees_dir)),
-        ("workspaces", std::path::PathBuf::from(&cfg.workspaces_dir)),
     ] {
         outln!("  {label:<15} {}{}", path.display(), mark(&path));
+    }
+    for (key, value) in [
+        ("worktrees_dir", cfg.worktrees_dir.as_str()),
+        ("workspaces_dir", cfg.workspaces_dir.as_str()),
+    ] {
+        if thegn_core::config_validate::validate_path_setting(key, value).is_err() {
+            outln!("  {key:<15} <invalid: control characters>");
+            continue;
+        }
+        let path = std::path::PathBuf::from(value);
+        outln!("  {key:<15} {}{}", path.display(), mark(&path));
     }
     if cfg.repo_roots.is_empty() {
         outln!("  {:<15} (none configured)", "repo_roots");
     }
     for (i, r) in cfg.repo_roots.iter().enumerate() {
+        if thegn_core::config_validate::validate_path_setting("repo_roots", r).is_err() {
+            outln!("  repo_roots[{i}] <invalid: control characters>");
+            continue;
+        }
         let p = std::path::PathBuf::from(r);
         let label = if i == 0 { "repo_roots" } else { "" };
         outln!("  {label:<15} {}{}", p.display(), mark(&p));

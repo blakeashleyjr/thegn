@@ -593,6 +593,26 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             }
         };
     }
+    if let Err(error) = validate_path_setting("worktrees_dir", &cfg.worktrees_dir) {
+        errs.push(error);
+        stop!();
+    }
+    for root in &cfg.repo_roots {
+        if let Err(error) = validate_path_setting("repo_roots", root) {
+            errs.push(error);
+            stop!();
+        }
+    }
+    for (name, host) in &cfg.host {
+        if host.ssh.host.is_empty() {
+            continue;
+        }
+        let key = format!("host.{name}.ssh.host");
+        if let Err(error) = validate_ssh_host_setting(&key, &host.ssh.host) {
+            errs.push(error);
+            stop!();
+        }
+    }
     macro_rules! batch {
         ($errors:expr $(,)?) => {{
             errs.extend($errors);
@@ -744,6 +764,48 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // negative or non-finite limit (warnings ride `validate_diagnostics`).
     batch!(cfg.placement.fleet_budget_errors());
     errs
+}
+
+/// Reject control characters in config paths before they reach shell-facing
+/// tools, diagnostics, or path display code.
+pub fn validate_path_setting(key: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        Err(format!("{key} must not contain control characters"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate an SSH destination as `[user@]host`. Restricting both components
+/// to SSH alias/DNS characters prevents option injection and shell text.
+pub fn validate_ssh_host_setting(key: &str, value: &str) -> Result<(), String> {
+    let invalid = || format!("{key} must be a host or user@host name");
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (user, host) = match value.split_once('@') {
+        Some((user, host)) if !user.is_empty() && !host.is_empty() && !host.contains('@') => {
+            (Some(user), host)
+        }
+        Some(_) => return Err(invalid()),
+        None => (None, value),
+    };
+    let valid_user = |user: &str| {
+        user.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    let valid_host = host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    });
+    if user.is_some_and(|user| !valid_user(user)) || !valid_host {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Inclusive ranges for float keys whose schema carries no `maximum` (a schema
@@ -1553,6 +1615,37 @@ fn join_key(path: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_rejects_control_characters_in_path_settings_and_ssh_host() {
+        let cases = [
+            (
+                "worktrees_dir",
+                "worktrees_dir = \"/tmp/ok\\nprintf '%s%s\\n' RP TUIREADY\"\n",
+            ),
+            (
+                "repo_roots",
+                "repo_roots = [\"/tmp/ok\\nprintf '%s%s\\n' RP TUIREADY\"]\n",
+            ),
+            (
+                "host.sample.ssh.host",
+                "[host.sample.ssh]\nhost = \"example.invalid\\nprintf '%s%s\\n' RP TUIREADY\"\n",
+            ),
+        ];
+        for (key, body) in cases {
+            let errors = validate_str(body);
+            assert!(errors.iter().any(|error| error.contains(key)), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn validate_ssh_host_accepts_host_and_user_host_grammar_only() {
+        assert!(validate_ssh_host_setting("host.sample.ssh.host", "example.invalid").is_ok());
+        assert!(
+            validate_ssh_host_setting("host.sample.ssh.host", "deploy@example.invalid").is_ok()
+        );
+        assert!(validate_ssh_host_setting("host.sample.ssh.host", "printf;id").is_err());
+    }
 
     fn audit_cfg(backend: crate::config::SandboxBackend, chain: &[&str]) -> Config {
         let mut cfg = Config::default();

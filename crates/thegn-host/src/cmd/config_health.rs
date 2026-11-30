@@ -307,6 +307,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn doctor_reports_control_characters_in_path_and_host_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let payload = "printf '%s%s\\n' RP TUIREADY";
+        std::fs::write(
+            &path,
+            format!(
+                "worktrees_dir = \"/tmp/wt\\n{payload}\"\nrepo_roots = [\"/tmp/repos\\n{payload}\"]\n\
+                 [host.sample.ssh]\nhost = \"example.invalid\\n{payload}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let health = collect(&path, Some(dir.path()));
+        assert_eq!(health.main_problems, 3, "{:?}", health.findings);
+        for key in ["worktrees_dir", "repo_roots", "host.sample.ssh.host"] {
+            assert!(
+                health
+                    .findings()
+                    .any(|finding| finding.message.contains(key)),
+                "{key} missing from {:?}",
+                health.findings
+            );
+        }
+    }
+
+    #[test]
     fn headless_queue_settings_warn_on_unsupported_platform() {
         let _unsupported = crate::agent_run::force_headless_unsupported();
         let dir = tempfile::tempdir().unwrap();
