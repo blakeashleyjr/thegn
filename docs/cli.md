@@ -283,6 +283,17 @@ passing `--apply`. After a real apply, record the `reclaimed_bytes` and skipped
 lanes from the report together with the elapsed time of the next comparable
 build in the issue handoff, so rebuild cost sits beside the recovered bytes.
 
+## Environment selection
+
+`thegn env set <env> [--worktree <path>]` selects an environment for one
+worktree. `thegn env set <env> --workspace [--yes]` selects it for the workspace;
+the command prints the number of registered existing worktrees without their
+own env selection that will inherit it, and asks for confirmation when that
+count is nonzero. `--yes` confirms for non-interactive use. If
+`sandbox.main_env` names a local env, the main checkout stays on it unless the
+main checkout already has an explicit worktree env selection. Selection
+precedence is worktree > workspace > repo `.thegn.toml` > configured default.
+
 ## Vercel orphan reap (`env reap`)
 
 `thegn env reap --provider vercel [--apply] [--yes] [--json]` finds Vercel

@@ -2937,10 +2937,14 @@ default_env = ""
 # checkout locally while feature branches go to a remote provider, e.g.:
 #   main_env    = "host"        # `[env.host]`     placement = "local"
 #   default_env = "machine0"    # `[env.machine0]` placement = "provider"
-# Applies below explicit worktree/workspace/repo selections. A repo `.thegn.toml`
-# `env =` is only a hint: a repo env that would weaken user policy is ignored
-# with a warning. A repo may NOT set `main_env` (or `default_env`) directly; it
-# picks its env via the top-level `env = "…"` key instead.
+# Applies when no explicit worktree/workspace/repo selection exists. Selection
+# precedence is worktree > workspace > repo `.thegn.toml` env = > main/default.
+# `thegn env set <remote> --workspace` keeps the root checkout on this local
+# `main_env` by recording it as a worktree selection when no explicit root
+# selection exists; linked worktrees inherit the workspace env. A repo
+# `.thegn.toml` `env =` is only a hint: a repo env that would weaken user policy
+# is ignored with a warning. A repo may NOT set `main_env` (or `default_env`)
+# directly; it picks its env via the top-level `env = "…"` key instead.
 main_env = ""
 
 # Probe order for "auto". First backend that is installed and usable wins.
