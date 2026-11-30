@@ -978,6 +978,25 @@ check "merge drain lands the clean branch" \
 # No pipe into `grep -q` here: under pipefail it can exit at the first match and fail the check through git's SIGPIPE.
 check "drain advanced the target to include the branch's commit" \
   "[[ -n \"\$(git -C '$R' log --oneline --grep='smoke merge change')\" ]]"
+# Prove the shipped defaults can queue and land a branch without any config
+# file or gate command. Use separate config/state roots so the earlier seeded
+# smoke config and merge rows cannot affect this acceptance case.
+DEFAULT_CONFIG="$TMP/default-config"
+DEFAULT_STATE="$TMP/default-state"
+DEFAULT_WT="$TMP/default-merge-wt"
+default_config_thegn() {
+  env XDG_CONFIG_HOME="$DEFAULT_CONFIG" XDG_STATE_HOME="$DEFAULT_STATE" "$@"
+}
+git -C "$R" worktree add -qb smoke-default-merge "$DEFAULT_WT" main
+echo default >"$DEFAULT_WT/default-merge.txt"
+git -C "$DEFAULT_WT" add default-merge.txt
+git -C "$DEFAULT_WT" commit -q -m "smoke default merge"
+check "default-config merge add queues without a config file" \
+  "default_config_thegn '$SZ' merge add '$DEFAULT_WT' | grep -q 'queued'"
+check "default-config integrate lands without a gate command" \
+  "default_config_thegn '$SZ' integrate --yes | grep 'landed' >/dev/null"
+check "default-config integrate advanced the target" \
+  "[[ -n \"\$(git -C '$R' log --oneline --grep='smoke default merge')\" ]]"
 # organize_folders + on_landed = "expire" are on by default: a clean land KEEPS
 # the merged worktree and its branch, filed into merged_folder, until the
 # merged_ttl_secs grace period is up. The worktree directory holds gitignored
