@@ -31,7 +31,7 @@ changed.
 - `git diff --check`: passed.
 - Mac bridge `bash test/perf/lib/test_claim_run_failure.sh`: blocked before
   shipping changes. `macrun.sh` reported `Bad owner or permissions on
-  /home/blake/.ssh/config` and could not read the Mac remote repository. No
+/home/blake/.ssh/config` and could not read the Mac remote repository. No
   cargo command was run locally; this change modifies shell scripts and OpenSpec
   only.
 - The issue's `just agent-context THE-2811` lookup reported that the issue was

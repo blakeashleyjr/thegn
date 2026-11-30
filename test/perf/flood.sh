@@ -491,7 +491,8 @@ if [ "$QUIET_DELIVERY_OK" = 1 ] && [ -f "$QUIET_LOG" ] && cmp -s "$QUIET_LOG" "$
   QUIET_OK=1
 fi
 if [ "$QUIET_OK" != 1 ] && [ -z "$FAILED_MARKER" ]; then
-  FAILED_MARKER="$(python3 - "$QUIET_LOG" "$QUIET_EXPECTED" <<'PY'
+  FAILED_MARKER="$(
+    python3 - "$QUIET_LOG" "$QUIET_EXPECTED" <<'PY'
 import sys
 from pathlib import Path
 
@@ -505,7 +506,7 @@ for index, marker in enumerate(expected):
 else:
     print("extra-or-truncated-history")
 PY
-)"
+  )"
 fi
 # The echo marker must reach the rendered output stream: the quiet pane's
 # bytes still arrive under flood. The marker text is plain cells, so grep the

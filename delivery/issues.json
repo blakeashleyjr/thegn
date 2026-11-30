@@ -1100,6 +1100,13 @@
       "changes": [
         "fix-shallow-provider-seeding"
       ]
+    },
+    {
+      "issue": "THE-2811",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "fix-launch-perf-harness"
+      ]
     }
   ]
 }
