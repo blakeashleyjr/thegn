@@ -50,6 +50,59 @@ pub(crate) struct RunArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelCredentialsRequired {
+    agent: String,
+    env: String,
+}
+
+impl std::fmt::Display for ModelCredentialsRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            concat!(
+                "agent run: {} credentials are not forwarded to remote env {}; the headless agent ",
+                "would start logged out. Set model_credentials = \"upload\" in ",
+                "[env.{}.provider] to forward them (security: agent login files and model API ",
+                "keys become available in the remote sandbox); set login_homes.{} = ",
+                "\"/path/to/dedicated/home\" alongside upload to use a dedicated account"
+            ),
+            self.agent, self.env, self.env, self.agent
+        )
+    }
+}
+
+impl std::error::Error for ModelCredentialsRequired {}
+
+impl ModelCredentialsRequired {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": "model_credentials_required",
+            "message": self.to_string(),
+        })
+    }
+}
+
+fn model_credentials_required(
+    env: &str,
+    agent: &str,
+    provider: &thegn_core::config::EnvProviderConfig,
+) -> Option<ModelCredentialsRequired> {
+    let agent = match agent.trim() {
+        "claude" | "claude-code" => "claude",
+        "codex" => "codex",
+        _ => return None,
+    };
+    let kind = EnvProviderKind::of(&provider.provider);
+    (kind == EnvProviderKind::Sprites
+        && provider.model_credentials == thegn_core::config::ModelCredentials::None
+        && !provider.model_credentials_is_explicit())
+    .then(|| ModelCredentialsRequired {
+        agent: agent.to_string(),
+        env: env.to_string(),
+    })
+}
+
 /// How a `--wait` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStatus {
@@ -530,15 +583,6 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         &prompt,
         true,
     )?;
-    let client = match crate::cmd::session::connect(cfg).await {
-        Ok(c) => c,
-        Err(e) => {
-            if json {
-                crate::cmd::emit_json(&serde_json::json!({ "error": "no_daemon" }))?;
-            }
-            return Err(e);
-        }
-    };
     // A headless open onto an unprovisioned provider worktree: provision it
     // first, exactly as `session open` does for a prompted open.
     let wt = crate::cmd::resolve_worktree(Some(worktree.clone()))
@@ -552,6 +596,26 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
             .await
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
+    };
+    let target = crate::provision_gate::provider_target(cfg, &wt)?;
+    if let Some((env_name, _)) = target {
+        if let Some(env_cfg) = cfg.env.get(&env_name) {
+            if let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider) {
+                if json {
+                    crate::cmd::emit_json(&error.json())?;
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    let client = match crate::cmd::session::connect(cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                crate::cmd::emit_json(&serde_json::json!({ "error": "no_daemon" }))?;
+            }
+            return Err(e);
+        }
     };
     let provision = crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await?;
     let warn = {
@@ -1450,17 +1514,67 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, other_live_sessions, output_tail, pin_env_for_run, process_exit_code,
-        progress_line, pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        exit_hint, model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
+        process_exit_code, progress_line, pull_result, should_stop_after_run, stop_result,
+        strip_ansi, tail_lines, tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
     use thegn_core::config::EnvProviderKind;
+    use thegn_core::config::{EnvProviderConfig, ModelCredentials};
     use thegn_core::db::Db;
     use thegn_core::issue::AgentDispatchStatus;
     use thegn_core::store::WorkspaceStore;
     use thegn_core::testenv::IsolatedState;
+
+    #[test]
+    fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        let error = model_credentials_required("remote", "claude", &provider)
+            .expect("unset Sprites credentials must refuse headless Claude runs");
+        let json = error.json();
+        assert_eq!(json["error"], "model_credentials_required");
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("model_credentials = \"upload\"")
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("login_homes.claude")
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("security:")
+        );
+    }
+
+    #[test]
+    fn agent_run_credentials_refusal_preserves_explicit_and_other_choices() {
+        let mut provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        provider.model_credentials = ModelCredentials::None;
+        provider.mark_model_credentials_explicit();
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.model_credentials = ModelCredentials::Upload;
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.provider = "ssh".into();
+        provider.model_credentials = ModelCredentials::None;
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.provider = "sprites".into();
+        provider.model_credentials_explicit = false;
+        assert!(model_credentials_required("remote", "pi", &provider).is_none());
+    }
 
     #[test]
     fn env_choice_table() {
