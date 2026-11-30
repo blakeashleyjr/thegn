@@ -17729,9 +17729,12 @@ async fn event_loop<T: Terminal>(
             // gets it is decided below by `caret::resolve_frame`, against what
             // this frame actually painted — not against a list of modals, which
             // is what drifted and let the caret blink on top of the help box.
-            let pane_caret = if app_tile_active {
+            let (pane_caret, pane_cursor_shape) = if app_tile_active {
                 let top = chrome.divider.y + chrome.divider.rows;
-                app_host.active_cursor_in_band(top, cols, chrome.statusbar.y)
+                (
+                    app_host.active_cursor_in_band(top, cols, chrome.statusbar.y),
+                    termwiz::surface::CursorShape::Default,
+                )
             } else {
                 // The hardware cursor sits in the focused pane's CONTENT rect
                 // (inside its frame ring). When the drawer owns focus it follows
@@ -17771,16 +17774,24 @@ async fn event_loop<T: Terminal>(
                         // momentarily taller than its rect (shrunk layout, PTY
                         // resize not yet applied) must not park the caret outside.
                         let row = (cur_row as usize).min(rect.rows.saturating_sub(1));
-                        Some((rect.x + col, rect.y + row))
+                        (
+                            Some((rect.x + col, rect.y + row)),
+                            p.emulator().snapshot_cursor_shape(),
+                        )
                     }
-                    _ => None,
+                    _ => (None, termwiz::surface::CursorShape::Default),
                 }
             };
             // An input field's claim wins; otherwise the pane keeps its caret
             // unless something painted over the cell it would land on.
-            pending.extend(crate::wire::cursor_changes(crate::caret::resolve_frame(
-                pane_caret,
-            )));
+            let (resolved_caret, pane_owns_caret) =
+                crate::caret::resolve_frame_with_owner(pane_caret);
+            let cursor_shape = if pane_owns_caret {
+                pane_cursor_shape
+            } else {
+                termwiz::surface::CursorShape::Default
+            };
+            pending.extend(crate::wire::cursor_changes(resolved_caret, cursor_shape));
             // Keep `front` exactly in sync with what goes on the wire, and
             // trim both change logs (Surface retains them indefinitely).
             let seq = front.add_changes(pending.clone());

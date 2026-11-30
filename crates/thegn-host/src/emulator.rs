@@ -16,7 +16,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One styled cell, renderer-agnostic.
@@ -199,6 +199,10 @@ pub trait PaneEmulator: Send {
     fn snapshot_cursor_visible(&self) -> bool {
         true
     }
+    /// Cursor shape and blink mode as of the last grid snapshot.
+    fn snapshot_cursor_shape(&self) -> termwiz::surface::CursorShape {
+        termwiz::surface::CursorShape::Default
+    }
     /// Scroll the viewport up into history by `n` rows (copy-mode / scrollback).
     fn scroll_up(&mut self, _n: usize) {}
     /// Scroll the viewport back down toward the live tail by `n` rows.
@@ -339,6 +343,7 @@ pub struct AlacrittyEmulator {
     /// atomic in `seg.rs` and the caps atomics in `caps.rs`.
     snap_cursor: AtomicU32,
     snap_cursor_visible: AtomicBool,
+    snap_cursor_shape: AtomicU8,
 }
 
 /// `snap_cursor` sentinel: no snapshot has been taken yet, so
@@ -352,6 +357,32 @@ fn pack_cursor(row: u16, col: u16) -> u32 {
 
 fn unpack_cursor(v: u32) -> (u16, u16) {
     ((v >> 16) as u16, (v & 0xffff) as u16)
+}
+
+fn pack_cursor_shape(style: alacritty_terminal::vte::ansi::CursorStyle) -> u8 {
+    use alacritty_terminal::vte::ansi::CursorShape;
+    match (style.shape, style.blinking) {
+        (CursorShape::Block, true) => 1,
+        (CursorShape::Block, false) => 2,
+        (CursorShape::Underline, true) => 3,
+        (CursorShape::Underline, false) => 4,
+        (CursorShape::Beam, true) => 5,
+        (CursorShape::Beam, false) => 6,
+        (CursorShape::HollowBlock | CursorShape::Hidden, _) => 0,
+    }
+}
+
+fn unpack_cursor_shape(value: u8) -> termwiz::surface::CursorShape {
+    use termwiz::surface::CursorShape;
+    match value {
+        1 => CursorShape::BlinkingBlock,
+        2 => CursorShape::SteadyBlock,
+        3 => CursorShape::BlinkingUnderline,
+        4 => CursorShape::SteadyUnderline,
+        5 => CursorShape::BlinkingBar,
+        6 => CursorShape::SteadyBar,
+        _ => CursorShape::Default,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -392,6 +423,7 @@ impl AlacrittyEmulator {
             title,
             snap_cursor: AtomicU32::new(NO_SNAP_CURSOR),
             snap_cursor_visible: AtomicBool::new(true),
+            snap_cursor_shape: AtomicU8::new(0),
         }
     }
 }
@@ -528,6 +560,8 @@ impl PaneEmulator for AlacrittyEmulator {
             term.mode().contains(TermMode::SHOW_CURSOR),
             Ordering::Relaxed,
         );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         let mut out = Vec::with_capacity(rows);
         for row in 0..rows {
             let mut line = Vec::with_capacity(cols);
@@ -562,6 +596,8 @@ impl PaneEmulator for AlacrittyEmulator {
             term.mode().contains(TermMode::SHOW_CURSOR),
             Ordering::Relaxed,
         );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         out.rows = rows;
         out.cols = cols;
         out.cells.clear();
@@ -618,6 +654,8 @@ impl PaneEmulator for AlacrittyEmulator {
             term.mode().contains(TermMode::SHOW_CURSOR),
             Ordering::Relaxed,
         );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         for &(row, left, right) in &out.damaged_rows {
             if row >= rows || left >= cols || right < left {
                 continue;
@@ -669,6 +707,11 @@ impl PaneEmulator for AlacrittyEmulator {
 
     fn snapshot_cursor_visible(&self) -> bool {
         self.snap_cursor_visible.load(Ordering::Relaxed)
+    }
+
+    fn snapshot_cursor_shape(&self) -> termwiz::surface::CursorShape {
+        let value = self.snap_cursor_shape.load(Ordering::Relaxed);
+        unpack_cursor_shape(value)
     }
 
     fn scroll_up(&mut self, n: usize) {

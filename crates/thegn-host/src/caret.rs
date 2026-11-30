@@ -113,10 +113,22 @@ pub(crate) fn covered_at(x: usize, y: usize) -> bool {
 
 /// Resolve this frame's caret against a pane caret, using the recorded state.
 pub fn resolve_frame(pane: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    resolve_frame_with_owner(pane).0
+}
+
+/// Resolve the frame caret and report whether the focused pane owns it.
+pub(crate) fn resolve_frame_with_owner(
+    pane: Option<(usize, usize)>,
+) -> (Option<(usize, usize)>, bool) {
     FRAME.with(|f| {
         let f = f.borrow();
+        if let Some(claim) = f.claim {
+            return (Some(claim), false);
+        }
         let pane = pane.filter(|(x, y)| !f.corner.is_some_and(|r| contains(&r, *x, *y)));
-        resolve(f.claim, &f.covers, pane)
+        let resolved = resolve(None, &f.covers, pane);
+        let pane_owns_caret = resolved.is_some() && resolved == pane;
+        (resolved, pane_owns_caret)
     })
 }
 
@@ -231,6 +243,16 @@ mod tests {
     #[test]
     fn no_pane_caret_and_no_claim_hides() {
         assert_eq!(resolve(None, &[], None), None);
+    }
+
+    #[test]
+    fn a_claim_at_the_pane_cell_is_still_owned_by_the_claim() {
+        begin_frame();
+        claim(4, 9);
+        assert_eq!(
+            resolve_frame_with_owner(Some((4, 9))),
+            (Some((4, 9)), false)
+        );
     }
 
     #[test]

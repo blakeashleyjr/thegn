@@ -60,13 +60,26 @@ the pane cells, then emits the final visibility after the content.
 
 This follow-up factors the final host cursor changes into
 `crates/thegn-host/src/wire.rs::cursor_changes` and adds rendered-byte tests
-for a visible pane cursor, a DECTCEM-hidden pane cursor, and no focused pane.
-The rendering OpenSpec now records the final frame ordering and visibility
-rule. DECSCUSR shape/blink is still not copied from the pane into the host
-cursor; it remains open.
+for a visible pane cursor, a DECTCEM-hidden pane cursor, no focused pane, and
+DECSCUSR shape/blink preservation. The emulator latches the active shape with
+the grid snapshot, and the host uses it only when the resolved caret belongs to
+the pane. Caret resolution reports ownership explicitly so a chrome claim at
+the same coordinates as the pane caret still receives the default chrome
+cursor style. The rendering OpenSpec records final frame ordering, visibility,
+and shape behavior.
 
-Verification: `rustfmt --edition 2024` and `git diff --check` pass. Mac bridge
-check, clippy, and nextest attempts all stop before shipping because SSH rejects
-`/home/blake/.ssh/config` permissions. The Linear daemon is unavailable, and
-AgentMemory is not exposed in this session, so the tracker handoff and memory
-entry could not be updated.
+## Review verification
+
+- `rustfmt --edition 2024` and `git diff --check` — passed.
+- Strict OpenSpec validation of `rendering` and
+  `hide-cursor-during-pane-frames`, plus delivery-state validation — passed.
+- Workspace `just openspec-validate` — 218 passed, 19 unrelated existing
+  failures.
+- Mac bridge `cargo check`, clippy, and targeted nextest — blocked before
+  shipping the worktree: SSH rejects `/home/blake/.ssh/config` permissions.
+  None of these commands reached the Mac build host.
+- The requested review commit could not be created because the shared Git
+  metadata is read-only (`fatal: Unable to create .../.git/worktrees/b334-the-2780/index.lock`).
+- Linear issue lookup failed because the local thegn daemon is unavailable.
+  AgentMemory is not exposed in this session, so its commit/source citation
+  could not be written.

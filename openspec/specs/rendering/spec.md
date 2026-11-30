@@ -1,25 +1,5 @@
 # Rendering
 
-### Requirement: The host cursor follows the focused pane at frame end
-
-The host SHALL hide its hardware cursor while writing a frame, then position
-and show it at the focused pane's snapshot cursor when that pane reports the
-cursor visible. It SHALL leave the cursor hidden when the pane hides it or no
-pane owns focus. The final visibility and position controls SHALL be serialized
-after cell and chrome changes so incremental and overlay rendering cannot leave
-the cursor hidden or expose an intermediate pane cursor position.
-
-#### Scenario: A focused pane shows its cursor
-
-- **WHEN** the focused pane's cursor is visible in the frame snapshot
-- **THEN** the frame bytes end with the pane cursor position followed by cursor
-  show
-
-#### Scenario: The pane hides its cursor or no pane is focused
-
-- **WHEN** the pane reports its cursor hidden, or no pane owns focus
-- **THEN** the frame ends with cursor hide and contains no cursor show
-
 ## Purpose
 
 thegn composites its entire UI (PTY panes plus in-process chrome) to the
@@ -30,6 +10,28 @@ pure function so it can be exhaustively unit-tested and locked as a regression
 gate.
 
 ## Requirements
+
+### Requirement: The host cursor follows the focused pane at frame end
+
+The host SHALL hide its hardware cursor while writing a frame, then position
+and show it at the focused pane's snapshot cursor when that pane reports the
+cursor visible. It SHALL preserve the pane's requested cursor shape and blink
+mode when the pane owns the host cursor. It SHALL leave the cursor hidden when
+the pane hides it or no pane owns focus. The final visibility, position, and
+shape controls SHALL be serialized after cell and chrome changes so incremental
+and overlay rendering cannot leave the cursor hidden or expose an intermediate
+pane cursor position.
+
+#### Scenario: A focused pane shows its cursor
+
+- **WHEN** the focused pane's cursor is visible in the frame snapshot
+- **THEN** the frame bytes end with the pane cursor position followed by cursor
+  show, and preserve its requested shape and blink mode
+
+#### Scenario: The pane hides its cursor or no pane is focused
+
+- **WHEN** the pane reports its cursor hidden, or no pane owns focus
+- **THEN** the frame ends with cursor hide and contains no cursor show
 
 ### Requirement: Pure render-decision function
 
@@ -65,6 +67,11 @@ The render decision SHALL be computed by a pure function (`render_plan::plan`) f
 ### Requirement: Render-decision invariants are CI-enforced
 
 The Skip/Panes/Full work-shape SHALL be covered by exhaustive unit tests that run in `just ci`, and a change that reintroduces a full recompose on pane-only output MUST fail those tests.
+
+#### Scenario: CI rejects a render-plan regression
+
+- **WHEN** `just ci` runs the exhaustive render-plan tests
+- **THEN** a changed Skip/Panes/Full mapping fails the gate
 
 ### Requirement: Pane output composition follows emulator damage
 
