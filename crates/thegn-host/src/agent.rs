@@ -4278,7 +4278,7 @@ fn provision_provider_env_inner(
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
                 };
-                // Same agents, in the sandbox: wire MCP + seed the skill.
+                // Same agents in the sandbox: remove unusable MCP entries and seed the skill.
                 crate::agent_integrate::integrate_sandbox_agents(
                     &provider,
                     &id,

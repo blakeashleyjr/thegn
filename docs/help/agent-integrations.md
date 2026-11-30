@@ -92,14 +92,15 @@ helper agent (`thegn agent run`), and what the sandbox will refuse. See
 
 A Sprites or Vercel environment installs Claude Code, Codex, pi and Hermes and
 carries their logins and settings from this machine, so an agent there starts
-signed in. Once the agents are installed and synced, thegn wires the same two
-MCP entries inside the environment and seeds the `thegn` skill into each
-agent's own skill folder (`[skills] enabled = true`). The entries do not use
-this machine's `thegn` path: they run `thegn` from the environment's `PATH`,
-or the `thegn` that the connection pushes there, and report plainly when
-neither exists. Re-provisioning or restoring a snapshot changes nothing that is
-already in place, and an entry or skill you wrote yourself is never replaced.
-See [[environments]].
+signed in. Provisioning removes thegn-managed MCP entries from the synced agent
+settings and seeds the `thegn` skill into each agent's own skill folder
+(`[skills] enabled = true`). The resident bridge is managed by the host and
+does not give an in-environment agent an authenticated control endpoint, so
+those agents cannot use thegn MCP to report back or dispatch. The host remains
+the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
+other host controls to start and track remote work. A user-owned MCP entry is
+left untouched. Re-provisioning or restoring a snapshot preserves user-owned
+settings and skills. See [[environments]].
 
 ## Ordered backends
 
