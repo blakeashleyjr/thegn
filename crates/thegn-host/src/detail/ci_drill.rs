@@ -35,6 +35,9 @@ pub struct CiDetailPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CiPending {
     pub(crate) run_id: String,
+    pub(crate) branch: String,
+    pub(crate) head_sha: String,
+    pub(crate) attempt: Option<u64>,
     pub(crate) origin: Option<std::path::PathBuf>,
 }
 
@@ -145,6 +148,9 @@ impl DetailOverlay {
         self.sel = 0;
         self.pending_ci = Some(CiPending {
             run_id: run.id.clone(),
+            branch: run.branch.clone(),
+            head_sha: run.sha.clone(),
+            attempt: run.attempt,
             origin: None,
         });
         self.live_ci = None;
@@ -174,6 +180,9 @@ impl DetailOverlay {
         let live = self.live_ci.clone()?;
         self.pending_ci = Some(CiPending {
             run_id: live.run.id.clone(),
+            branch: live.run.branch.clone(),
+            head_sha: live.run.sha.clone(),
+            attempt: live.run.attempt,
             origin: Some(live.origin.clone()),
         });
         Some((live.run, live.origin))
@@ -365,6 +374,9 @@ pub fn apply_ci_detail(slot: &mut Option<DetailOverlay>, payload: CiDetailPayloa
     if let Some(ov) = slot.as_mut()
         && ov.pending_ci.as_ref().is_some_and(|pending| {
             pending.run_id == payload.run.id
+                && pending.branch == payload.run.branch
+                && pending.head_sha == payload.run.sha
+                && pending.attempt == payload.run.attempt
                 && pending.origin.as_deref() == Some(payload.origin.as_path())
         })
     {
@@ -409,6 +421,7 @@ mod tests {
             title: "fix: DNS".into(),
             event: "push".into(),
             branch: "main".into(),
+            sha: "abc123".into(),
             run_number: Some(128),
             state: CiState::Fail,
             url: "https://example/42".into(),
@@ -635,6 +648,85 @@ mod tests {
             "foreign-origin detail leaves the drill pending"
         );
         assert!(apply_ci_detail(&mut slot, payload("/wt/b")));
+    }
+
+    #[test]
+    fn late_detail_for_another_head_or_attempt_is_dropped() {
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            branch: "topic".into(),
+            sha: "head-a".into(),
+            attempt: Some(2),
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/a")));
+        let mut slot = Some(overlay);
+
+        let other_branch = CiDetailPayload {
+            run: thegn_core::ci::CiRun {
+                branch: "other-topic".into(),
+                ..run.clone()
+            },
+            origin: "/wt/a".into(),
+            discarded_jobs: 0,
+            incomplete: None,
+            detail_error: None,
+            log_tail: Vec::new(),
+            log_entries: Vec::new(),
+        };
+        assert!(!apply_ci_detail(&mut slot, other_branch));
+
+        let other_head = CiDetailPayload {
+            run: thegn_core::ci::CiRun {
+                sha: "head-b".into(),
+                ..run.clone()
+            },
+            origin: "/wt/a".into(),
+            discarded_jobs: 0,
+            incomplete: None,
+            detail_error: None,
+            log_tail: Vec::new(),
+            log_entries: Vec::new(),
+        };
+        assert!(!apply_ci_detail(&mut slot, other_head));
+
+        let other_attempt = CiDetailPayload {
+            run: thegn_core::ci::CiRun {
+                attempt: Some(3),
+                ..run.clone()
+            },
+            origin: "/wt/a".into(),
+            discarded_jobs: 0,
+            incomplete: None,
+            detail_error: None,
+            log_tail: Vec::new(),
+            log_entries: Vec::new(),
+        };
+        assert!(!apply_ci_detail(&mut slot, other_attempt));
+        assert_eq!(
+            slot.as_ref()
+                .and_then(|overlay| overlay.pending_ci.as_ref()),
+            Some(&CiPending {
+                run_id: "42".into(),
+                branch: "topic".into(),
+                head_sha: "head-a".into(),
+                attempt: Some(2),
+                origin: Some(Path::new("/wt/a").to_path_buf()),
+            }),
+            "mismatched context leaves the original drill pending"
+        );
+
+        let matching = CiDetailPayload {
+            run,
+            origin: "/wt/a".into(),
+            discarded_jobs: 0,
+            incomplete: None,
+            detail_error: None,
+            log_tail: Vec::new(),
+            log_entries: Vec::new(),
+        };
+        assert!(apply_ci_detail(&mut slot, matching));
     }
 
     #[test]

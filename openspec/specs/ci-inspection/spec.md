@@ -158,6 +158,25 @@ cache-first API reads, or count as current failure evidence.
   provider host and project
 - **THEN** cached run and log data from the previous account are not current
 
+### Requirement: Asynchronous CI detail fills match the selected run identity
+
+An asynchronous run-detail response SHALL fill a drill only when its worktree,
+run id, branch, head SHA, and provider run attempt match the identity captured
+when that drill was opened or repolled. A response for another head or rerun
+attempt SHALL leave the current drill pending rather than replacing its data.
+
+#### Scenario: The run head changes while detail is in flight
+
+- **WHEN** a detail response has the selected run id and worktree but a
+  different branch or head SHA
+- **THEN** the response is discarded and the selected drill remains pending
+
+#### Scenario: A rerun finishes while detail is in flight
+
+- **WHEN** a detail response has the selected run id, worktree, branch, and
+  head SHA but a different provider attempt
+- **THEN** the response is discarded and the selected drill remains pending
+
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
 CI log text SHALL pass through a single pure redaction chokepoint
