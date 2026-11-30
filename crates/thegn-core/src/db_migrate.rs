@@ -301,8 +301,8 @@ pub(crate) fn additive_schema(conn: &Connection) {
     );
     // Backfill any unset positions deterministically by creation order
     // (path as the tie-breaker), giving pre-v8 worktrees a stable,
-    // collision-free order on first launch after upgrade. Runs once: after
-    // this every row has a position, and `put_worktree` assigns MAX+1.
+    // stable order on first launch after upgrade. New registrations are then
+    // inserted before the existing workspace sequence.
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "UPDATE worktrees SET position = (

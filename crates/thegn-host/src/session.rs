@@ -706,7 +706,7 @@ impl Session {
         //   1. legacy/unregistered branches — predate position tracking, so
         //      they're the oldest; a stable sort preserves their prior order.
         //   2. registered worktrees, by their persistent registry `position`
-        //      (creation order by default, user-reorderable via Shift+Alt+↑/↓).
+        //      (newest-first insertion by default, user-reorderable).
         worktrees.sort_by_key(|g| {
             if g.kind == GroupKind::Home {
                 (0, 0)
@@ -904,11 +904,28 @@ impl Session {
         self.worktrees.get_mut(gi).and_then(|g| g.tabs.get_mut(ti))
     }
 
-    /// Append a worktree group and focus it (its first tab); returns its index.
+    /// Append a group and focus it (its first tab); returns its index.
     pub fn add_group(&mut self, group: WorktreeGroup) -> usize {
         self.worktrees.push(group);
         self.active = self.worktrees.len() - 1;
         self.active
+    }
+
+    /// Insert a newly created branch worktree directly after its workspace's
+    /// home group, ahead of older branches, and focus it. If the workspace has
+    /// no home group in this session, append it.
+    pub fn add_new_worktree_group(&mut self, group: WorktreeGroup) -> usize {
+        let insert_at = crate::sidebar::split_tab(&group.name)
+            .map(|(slug, _)| thegn_core::repo::home_tab(&slug))
+            .and_then(|home| {
+                self.worktrees
+                    .iter()
+                    .position(|existing| existing.name == home)
+            })
+            .map_or(self.worktrees.len(), |home| home + 1);
+        self.worktrees.insert(insert_at, group);
+        self.active = insert_at;
+        insert_at
     }
 
     /// A clone for handing to background hydration / CI workers, WITHOUT the

@@ -217,10 +217,8 @@ pub trait WorkspaceStore {
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>>;
 
     /// Swap the persisted sort positions of two worktrees (by path). Used by
-    /// the sidebar's manual reorder (Shift+Alt+↑/↓): the caller picks the two
-    /// adjacent siblings, this exchanges their `position` so the new order
-    /// survives restart. Positions are globally unique (migration + MAX+1
-    /// inserts), so a swap can never create a collision.
+    /// older reorder paths; sidebar manual ordering persists the full workspace
+    /// sequence through [`Self::set_worktree_order`].
     fn swap_worktree_positions(&self, a: &str, b: &str) -> Result<()>;
 
     /// Set one worktree's persisted sort position (path key). The session-layout

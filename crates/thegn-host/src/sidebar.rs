@@ -170,10 +170,11 @@ pub struct GitGlyphs {
 pub enum SortMode {
     /// The default: user-controlled order that trusts the underlying sequence
     /// (the session's group order when loaded, the persisted `position` order
-    /// when not), "home" first. Defaults to creation order and is what
-    /// Shift+↑/↓ rearranges. Worktrees never reshuffle on their own — the
-    /// explorer contract users expect; urgency still surfaces through the
-    /// activity dots, the statusbar needs-you chip, and `Alt a`.
+    /// when not), "home" first. New worktrees insert newest-first after home;
+    /// existing manual order remains stable. Shift+↑/↓ rearranges this order.
+    /// Worktrees never reshuffle on their own — the explorer contract users
+    /// expect. Urgency still surfaces through activity dots, the statusbar
+    /// needs-you chip, and `Alt a`.
     #[default]
     Manual,
     /// Case-insensitive label order, "home" first. Stable — a worktree keeps
@@ -3062,13 +3063,14 @@ mod tests {
     }
 
     #[test]
-    fn new_worktree_renders_below_current_under_manual_sort() {
-        // home(gi0), feat-a(gi1, current), then add feat-b(gi2) at the end.
+    fn new_worktree_renders_below_home_under_manual_sort() {
+        // home(gi0), feat-a(gi1, current), then add feat-b at the front of the
+        // non-home run. Existing rows retain their relative order.
         let mut s = session(
             vec![tab("app/home", "/wt/home"), tab("app/feat-a", "/wt/a")],
             1,
         );
-        s.add_group(tab("app/feat-b", "/wt/b"));
+        s.add_new_worktree_group(tab("app/feat-b", "/wt/b"));
         let ws = vec![(
             "app".to_string(),
             "app".to_string(),
@@ -3090,7 +3092,7 @@ mod tests {
             .take_while(|r| r.kind != RowKind::SectionHeading)
             .map(|r| r.label.as_str())
             .collect();
-        assert_eq!(labels, vec!["app", "home", "feat-a", "feat-b"]);
+        assert_eq!(labels, vec!["app", "home", "feat-b", "feat-a"]);
     }
 
     #[test]
@@ -3759,6 +3761,39 @@ mod tests {
         assert_eq!(
             labels_of(&build_rows(&live, &ws, &view, &status, &dbw, &[], &[])),
             vec!["home", "a", "b", "c"],
+        );
+    }
+
+    #[test]
+    fn persisted_manual_order_survives_live_and_dormant_refresh() {
+        let (ws, original_dbw, status) = manual_fixture();
+        // Simulate a DB reload after moving c above a and b. The live session
+        // still carries its prior order, as it can during hydration.
+        let dbw = vec![
+            original_dbw[0].clone(),
+            original_dbw[3].clone(),
+            original_dbw[1].clone(),
+            original_dbw[2].clone(),
+        ];
+        let view = ViewState::default();
+        let live = session(
+            vec![
+                tab("app/home", "/wt/home"),
+                tab("app/a", "/wt/a"),
+                tab("app/b", "/wt/b"),
+                tab("app/c", "/wt/c"),
+            ],
+            0,
+        );
+        let dormant = session(vec![], 0);
+        let expected = vec!["home", "c", "a", "b"];
+        assert_eq!(
+            labels_of(&build_rows(&live, &ws, &view, &status, &dbw, &[], &[])),
+            expected,
+        );
+        assert_eq!(
+            labels_of(&build_rows(&dormant, &ws, &view, &status, &dbw, &[], &[])),
+            expected,
         );
     }
 
