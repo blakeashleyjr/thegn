@@ -354,6 +354,7 @@ config_enum! {
     } default = Auto;
 }
 // `FailoverMode` + its deserializers live in `config_placement` (re-exported).
+pub use crate::config_placement::AgentFailover;
 pub use crate::config_placement::FailoverMode;
 // The remote/data-placement enums + `MergeRemoteMode` live in `config_remote`
 // (re-exported), keeping `config.rs` under the god-file ratchet.
@@ -4074,6 +4075,10 @@ pub struct EnvConfig {
         deserialize_with = "de_failover_opt"
     )]
     pub failover: Option<FailoverMode>,
+    /// Opt-in fallback for headless agent launches when this env cannot start.
+    /// `local` retries in the configured local sandbox; unset preserves halt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_failover: Option<AgentFailover>,
     /// Requested placement class (`None` ⇒ inherit `[placement] mode`); clamped by the resolved mode floor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_mode: Option<PlacementModePref>,

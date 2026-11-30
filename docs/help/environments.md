@@ -59,6 +59,16 @@ is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 
+Headless agent launches stop when their selected remote env cannot start by
+default. To opt `agent run` into a sandboxed local retry for one remote env,
+set `agent_failover = "local"` in that env's `[env.<name>]` table. Thegn picks
+a configured local placement (or the default local sandbox), reports the
+remote failure and chosen local env on stderr and in `agent run --json`, and
+adds the reason to a tracked dispatch record. The fallback still uses the
+resolved local sandbox profile; it never runs directly in a host shell. This
+setting currently applies to `agent run`; pipeline stages and Lead dispatches
+keep their existing failure behavior.
+
 If the spare ledger cannot be read, reconciliation warns and makes no pool
 changes rather than treating the pool as empty.
 When a worktree opens and its spare ledger cannot be read, a warning appears on

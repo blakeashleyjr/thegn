@@ -812,3 +812,25 @@ that recorded backend for the dispatch row.
 - WHEN `agent run --wait --track` completes after automatic selection or
   failover
 - THEN the dispatch history records the backend that ultimately ran
+
+### Requirement: Headless agent env fallback is explicit and sandboxed
+
+An `[env.<name>] agent_failover = "local"` setting MAY authorize a headless
+`agent run` to retry in a configured local placement when its selected remote
+environment cannot be brought up. The retry MUST use the resolved local
+sandbox and MUST preserve the configured sandbox profile and security defaults.
+Without this key, the launch MUST retain its existing failure behavior. A
+successful retry MUST expose the fallback reason in CLI output and JSON, and in
+the tracked dispatch history.
+
+#### Scenario: Opted-in remote agent launch falls back locally
+
+- GIVEN a remote env has `agent_failover = "local"` and a configured local env
+- WHEN a headless `agent run --env <remote>` cannot bring up the remote env
+- THEN the agent runs in the local sandbox and the fallback reason is visible
+
+#### Scenario: No implicit local fallback
+
+- GIVEN a remote env has no `agent_failover` setting
+- WHEN a headless agent launch cannot bring up that env
+- THEN the launch fails without selecting a local env

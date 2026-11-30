@@ -1676,6 +1676,31 @@ fn env_notify_ready_is_opt_in_per_env() {
 }
 
 #[test]
+fn agent_failover_is_opt_in_and_parses_local() {
+    use crate::config::AgentFailover;
+
+    let mut default = Config::default();
+    default.env.insert("remote".into(), EnvConfig::default());
+    assert_eq!(default.env["remote"].agent_failover, None);
+    let configured: Config =
+        toml::from_str("[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n")
+            .expect("agent failover config parses");
+    assert_eq!(
+        configured.env["remote"].agent_failover,
+        Some(AgentFailover::Local)
+    );
+    assert_eq!(
+        configured.env["remote"].placement,
+        crate::config::PlacementMode::Ssh
+    );
+    let serialized = toml::to_string(&configured).expect("config serializes");
+    assert!(
+        serialized.contains("agent_failover = \"local\""),
+        "{serialized}"
+    );
+}
+
+#[test]
 fn failover_parses_legacy_bool_and_modern_string() {
     use crate::config::FailoverMode;
     // Legacy booleans still parse: true ⇒ auto, false ⇒ halt.
