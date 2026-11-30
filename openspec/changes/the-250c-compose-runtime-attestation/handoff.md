@@ -20,3 +20,19 @@ Review of source commit `17292b360a` found that ID matching also accepted an ins
 - Confirm on supported Compose engines that inspect IDs are full IDs or unambiguous prefixes of the IDs returned by `compose ps --quiet`.
 - Broaden runtime attestation to verify all isolation settings that can be expressed for an allowed lower-trust Compose launch, and exercise stale-project recreation against supported engine variants.
 - Remote Compose remains host-process isolation because local inspection cannot attest its runtime.
+
+## THE-250D audit and follow-up
+
+The inherited Compose refusal gate covered per-pane CPU and memory maxima but
+missed the per-pane `memory_high` and `memory_swap` controls. OCI Compose
+launches do not apply these controls. `compose_cannot_enforce` now refuses a
+Compose launch when either resolved value is set, and
+`compose_refusal_tracks_unenforced_policy_and_requested_features` covers both
+fields. The OpenSpec requirement now names them explicitly.
+
+Source: `crates/thegn-core/src/sandbox.rs` and
+`crates/thegn-core/src/sandbox_tests.rs`, based on `7e91e4a26d`.
+`rustfmt --edition 2024` and `git diff --check` passed. Mac bridge clippy and
+targeted nextest were attempted, but could not ship the worktree: SSH rejected
+`/home/blake/.ssh/config` permissions and could not read the configured remote
+repository. No local build was run. These compile/test gates remain open.
