@@ -101,7 +101,7 @@ chrono = { version = "0.4", default-features = false, features = [
 # or tera moves (tera 2 / tokei 16), or by 2027-03-01. Do NOT enable
 # `filter-by-regex`: it would silently break "any IANA zone", which is the whole
 # point of the feature.
-chrono-tz = "0.9"
+chrono-tz = "0.10"
 # Reads the system's IANA zone name (already in the lock via chrono's `clock`
 # feature). Needed because `chrono::Local` exposes an offset, not a zone, and a
 # world clock has to name the zone to get DST rules and abbreviations right.
