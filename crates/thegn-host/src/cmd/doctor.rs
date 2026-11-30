@@ -7581,6 +7581,7 @@ mod tests {
             created_at: 0,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         };
         let rows = [
             rec("vercel", "expired"),

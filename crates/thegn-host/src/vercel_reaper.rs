@@ -623,6 +623,7 @@ mod tests {
             created_at: NOW - 3600,
             owner: String::new(),
             account: account.to_string(),
+            worktree: String::new(),
         }
     }
 

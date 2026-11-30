@@ -267,6 +267,7 @@ async fn sprites_passes_the_conformance_suite() {
             created_at: 1_700_000_000,
             owner: scope.owner.clone(),
             account: scope.account.clone(),
+            worktree: String::new(),
         },
     )
     .unwrap();

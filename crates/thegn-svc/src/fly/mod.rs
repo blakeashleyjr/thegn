@@ -884,6 +884,7 @@ impl RemoteProvider for FlyProvider {
                 created_at: thegn_core::util::now(),
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
+                worktree: String::new(),
             };
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
@@ -979,6 +980,7 @@ impl RemoteProvider for FlyProvider {
                 created_at: thegn_core::util::now(),
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
+                worktree: String::new(),
             })?;
             self.ips.lock().unwrap().insert(name.clone(), ip.clone());
             thegn_core::managed_ssh::record_authorized(
@@ -1220,6 +1222,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
 
@@ -1241,6 +1244,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1367,6 +1371,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
 
@@ -1902,6 +1907,7 @@ mod tests {
             created_at: 1,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));

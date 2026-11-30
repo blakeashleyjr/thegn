@@ -3103,6 +3103,7 @@ mod tests {
                 created_at: 1,
                 owner: String::new(),
                 account: String::new(),
+                worktree: String::new(),
             },
         )
         .unwrap();

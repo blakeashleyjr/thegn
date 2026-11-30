@@ -3507,7 +3507,7 @@ fn provision_provider_env_inner_run(
         None
     };
     let Some(provider) =
-        crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref(), worktree)
     else {
         return Ok(ProvisionOutcome::not_provisioned());
     };
@@ -5545,7 +5545,7 @@ fn auto_provision_sandbox(
     // notification instead of silently opening a host/bwrap shell.
     let owner = crate::provider_factory::provider_sandbox_owner(cfg, worktree, env_name);
     let Some(provider) =
-        crate::provider_factory::provider_for_named_owned(pc, &name, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, &name, owner.as_deref(), worktree)
     else {
         anyhow::bail!(
             "env '{env_name}' provider '{}' could not be built (token or managed keypair unresolved)",
@@ -5687,7 +5687,7 @@ fn provision_provider_repo(
     let provider = id.as_deref().and_then(|id| {
         let pc = &cfg.env.get(env_name)?.provider;
         let owner = crate::provider_factory::provider_sandbox_owner(cfg, worktree, env_name);
-        crate::provider_factory::provider_for_named_owned(pc, id, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, id, owner.as_deref(), worktree)
             .map(|provider| (provider, id.to_string()))
     });
     let Some((provider, id)) = provider else {

@@ -1419,6 +1419,7 @@ mod sprites {
                 created_at: created_secs,
                 owner: owner.into(),
                 account: "acct1-a".into(),
+                worktree: String::new(),
             })
             .unwrap();
         }
@@ -1734,6 +1735,7 @@ mod sprites {
                 created_at: 1,
                 owner: "ctl-a".into(),
                 account: "acct1-a".into(),
+                worktree: String::new(),
             })
             .unwrap();
             let fake = fake(Listing::Complete(Vec::new()));
@@ -1996,6 +1998,7 @@ mod tests {
             created_at: thegn_core::util::now(),
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         }
     }
 

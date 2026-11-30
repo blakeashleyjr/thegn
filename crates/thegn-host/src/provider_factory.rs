@@ -157,6 +157,7 @@ pub(crate) fn provider_for_named_owned(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
     owner: Option<&str>,
+    worktree: &str,
 ) -> Option<Provider> {
     let provider = provider_for_named(pc, name)?;
     Some(match (provider, owner) {
@@ -166,8 +167,13 @@ pub(crate) fn provider_for_named_owned(
         (Provider::Fly(provider), Some(owner)) => {
             Provider::Fly(provider.with_owner(owner.to_owned()))
         }
-        (Provider::Vercel(provider), Some(owner)) => {
-            Provider::Vercel(provider.with_owner(owner.to_owned()))
+        (Provider::Vercel(provider), Some(owner)) => Provider::Vercel(
+            provider
+                .with_owner(owner.to_owned())
+                .with_worktree(worktree.to_owned()),
+        ),
+        (Provider::Vercel(provider), None) => {
+            Provider::Vercel(provider.with_worktree(worktree.to_owned()))
         }
         (provider, _) => provider,
     })

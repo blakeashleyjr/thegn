@@ -517,6 +517,7 @@ pub struct VercelProvider {
     spec: VercelSpec,
     client: client::VercelClient,
     owner: Option<String>,
+    worktree: Option<String>,
     /// name -> current session id (in-process cache only).
     sessions: Mutex<HashMap<String, String>>,
     /// name -> (session id, estimated expiry in unix ms). Sessions this process
@@ -548,6 +549,7 @@ impl VercelProvider {
             spec,
             client,
             owner: None,
+            worktree: None,
             sessions: Mutex::new(HashMap::new()),
             expiry: Mutex::new(HashMap::new()),
             policies: Mutex::new(HashMap::new()),
@@ -590,6 +592,12 @@ impl VercelProvider {
     #[must_use]
     pub fn with_owner(mut self, owner: String) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// Bind capacity diagnostics and ledger records to the originating worktree.
+    pub fn with_worktree(mut self, worktree: String) -> Self {
+        self.worktree = Some(worktree);
         self
     }
 
@@ -1066,8 +1074,8 @@ impl VercelProvider {
         self.api().get(name, false).await
     }
 
-    /// Ledger names of vercel records counting against this account.
-    async fn ledger_vercel_names(&self, account: &str) -> Result<Vec<String>> {
+    /// Ledger records of vercel sandboxes counting against this account.
+    async fn ledger_vercel_records(&self, account: &str) -> Result<Vec<registry::VpsRecord>> {
         let dir = self.ledger_dir();
         let account = account.to_string();
         tokio::task::spawn_blocking(move || {
@@ -1075,8 +1083,7 @@ impl VercelProvider {
                 .into_iter()
                 .filter(|r| r.provider == LEDGER_PROVIDER)
                 .filter(|r| r.account.is_empty() || account.is_empty() || r.account == account)
-                .map(|r| r.name)
-                .collect::<Vec<String>>()
+                .collect::<Vec<_>>()
         })
         .await
         .context("vercel: ledger worker failed")
@@ -1095,11 +1102,56 @@ impl VercelProvider {
         }
     }
 
-    fn at_cap(occupied: usize, cap: usize) -> anyhow::Error {
+    fn at_cap(
+        occupied: usize,
+        cap: usize,
+        holders: impl IntoIterator<Item = registry::VpsRecord>,
+    ) -> anyhow::Error {
+        let holders = holders
+            .into_iter()
+            .map(|record| {
+                let worktree = if record.worktree.is_empty() {
+                    "unknown worktree"
+                } else {
+                    &record.worktree
+                };
+                format!(
+                    "  - {} — worktree: {}; state: {}; age: {}",
+                    record.name,
+                    worktree,
+                    record.state,
+                    age_display(record.created_at)
+                )
+            })
+            .collect::<Vec<_>>();
+        let holders = if holders.is_empty() {
+            "  - holder details unavailable".to_string()
+        } else {
+            holders.join("\n")
+        };
         anyhow!(
             "vercel: {occupied} managed sandboxes already exist (max_instances = {cap}); \
-             destroy one or raise `[env.<name>.provider] max_instances`"
+             stopped or parked sandboxes still count. Holders:\n{holders}\
+             \nfree a slot with `thegn env down --worktree <path>`, or raise \
+             `[env.<name>.provider] max_instances`"
         )
+    }
+}
+
+fn age_display(created_at: i64) -> String {
+    if created_at <= 0 {
+        return "unknown".to_string();
+    }
+    let age = thegn_core::util::now().saturating_sub(created_at).max(0);
+    let days = age / 86_400;
+    let hours = (age % 86_400) / 3_600;
+    let minutes = (age % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
     }
 }
 
@@ -1169,9 +1221,9 @@ impl VercelProvider {
         // all when it is already full), then the union with the
         // controller-tagged sandboxes Vercel lists, which also sees
         // sandboxes another host created.
-        let ledger = self.ledger_vercel_names(&account).await?;
+        let ledger = self.ledger_vercel_records(&account).await?;
         if ledger.len() >= cap {
-            return Err(Self::at_cap(ledger.len(), cap));
+            return Err(Self::at_cap(ledger.len(), cap, ledger));
         }
         let remote = match self.listed(&controller).await {
             crate::vps::Inventory::Complete(rows) => rows,
@@ -1185,12 +1237,31 @@ impl VercelProvider {
                 bail!("vercel: cannot count existing sandboxes ({reason}); refusing to create");
             }
         };
+        let remote_holders = remote
+            .iter()
+            .map(|view| registry::VpsRecord {
+                name: view.name.clone(),
+                provider: LEDGER_PROVIDER.into(),
+                state: status_text(view.status),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: created_at_secs(view.created_at_ms),
+                owner: String::new(),
+                account: account.clone(),
+                worktree: String::new(),
+            })
+            .collect::<Vec<_>>();
         let occupied: BTreeSet<String> = ledger
-            .into_iter()
+            .iter()
+            .map(|record| record.name.clone())
             .chain(remote.into_iter().map(|view| view.name))
             .collect();
         if occupied.len() >= cap {
-            return Err(Self::at_cap(occupied.len(), cap));
+            let mut holders = ledger;
+            holders.extend(remote_holders);
+            holders.sort_by(|left, right| left.name.cmp(&right.name));
+            holders.dedup_by(|left, right| left.name == right.name);
+            return Err(Self::at_cap(occupied.len(), cap, holders));
         }
 
         // 3. Reserve capacity and publish the intent.
@@ -1204,6 +1275,7 @@ impl VercelProvider {
             created_at: thegn_core::util::now(),
             owner: owner.clone(),
             account: account.clone(),
+            worktree: self.worktree.clone().unwrap_or_default(),
         };
         let reserve_dir = dir.clone();
         let reserve_result = tokio::task::spawn_blocking(move || {
@@ -1219,7 +1291,8 @@ impl VercelProvider {
         match reserve_result {
             Ok(()) => {}
             Err(registry::ReserveError::AtCap { occupied, cap }) => {
-                return Err(Self::at_cap(occupied, cap));
+                let holders = self.ledger_vercel_records(&account).await?;
+                return Err(Self::at_cap(occupied, cap, holders));
             }
             Err(error @ registry::ReserveError::OwnedByOther { .. }) => {
                 return Err(anyhow!(error));
@@ -1273,6 +1346,7 @@ impl VercelProvider {
             created_at: created_at_secs(created.created_at_ms),
             owner,
             account,
+            worktree: self.worktree.clone().unwrap_or_default(),
         };
         let write_dir = dir.clone();
         let written = tokio::task::spawn_blocking(move || registry::write_at(&write_dir, &ready))

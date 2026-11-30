@@ -304,6 +304,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: account.to_string(),
+            worktree: String::new(),
         }
     }
 
