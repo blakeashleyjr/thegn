@@ -1,7 +1,8 @@
 //! The sidebar's derived pipeline **folders**: under each workspace, one
 //! `Pipelines` folder holding one folder per pipeline the dispatch roster
 //! knows — named from the roster's canonical issue identity — with every
-//! worktree that pipeline's roster rows reference inside it. Unprefixed ids
+//! worktree that pipeline's roster rows reference inside it. A settled leaf
+//! can be omitted later when it has no sidebar target. Unprefixed ids
 //! join a matching provider lane only when that key identifies one provider.
 //!
 //! Pure — a fold over roster rows already in memory. It runs on the hydration
@@ -9,14 +10,12 @@
 //! (`monitor_pipeline::{stage_badges, summary, stage_blocked}`), so it opens no
 //! DB, spawns nothing and adds no wake source.
 //!
-//! The one structural rule worth stating up front: **every roster row
-//! participates, whatever its status**. The roster is SQLite state that
-//! outlives the sessions and the UI process, so the folders survive a restart
-//! and a finished lane stays until its rows are removed — the point of the
-//! fold is that a pipeline's worktrees are findable by default, not only while
-//! its agents are live. (A lane with no rows does not exist; there is nothing
-//! to reap and nothing persisted — the lanes are a view of the roster, never
-//! state of their own.)
+//! **Every roster row participates, whatever its status**. The roster is
+//! SQLite state that outlives the sessions and UI process, so the folders
+//! survive a restart. The sidebar can hide a settled leaf whose worktree no
+//! longer resolves, while unresolved leaves with active or unknown rows stay
+//! visible. (A lane with no rows does not exist; the lanes are a view of the
+//! roster, never state of their own.)
 
 use thegn_core::issue::AgentDispatch;
 
@@ -79,6 +78,8 @@ pub(crate) struct LaneWorktree {
     /// The earliest dispatch in this lane referencing the worktree (ms): the
     /// leaf order is the order work arrived in it.
     pub at_ms: i64,
+    /// True when every roster row in this lane that names this path is terminal.
+    pub settled: bool,
 }
 
 /// Fold the roster into the sidebar's lane folders.
@@ -185,11 +186,10 @@ pub(crate) fn lanes_with_persisted_paths(
                 if path.is_empty() {
                     continue;
                 }
-                if let Some(w) = seen
-                    .iter_mut()
-                    .find(|w| path_identity(&w.path) == path_identity(path))
-                {
+                let path_key = path_identity(path);
+                if let Some(w) = seen.iter_mut().find(|w| path_identity(&w.path) == path_key) {
                     w.at_ms = w.at_ms.min(d.dispatched_at_ms);
+                    w.settled &= d.status.is_terminal();
                 } else {
                     seen.push(LaneWorktree {
                         path: path.to_string(),
@@ -197,6 +197,7 @@ pub(crate) fn lanes_with_persisted_paths(
                             thegn_core::util::basename(path),
                         ),
                         at_ms: d.dispatched_at_ms,
+                        settled: d.status.is_terminal(),
                     });
                 }
             }
@@ -246,6 +247,7 @@ pub(crate) fn lanes_with_persisted_paths(
             path: path.to_string(),
             name: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
             at_ms: i64::MAX,
+            settled: false,
         }],
     }));
     lanes
@@ -434,12 +436,14 @@ mod tests {
             dispatch(2, "THE-1", "/wt/a", AgentDispatchStatus::Failed, 20),
         ]);
         assert!(both[0].finished);
+        assert!(both[0].worktrees[0].settled);
         assert_eq!(both[0].last_ms, 20);
         let mixed = lanes(&[
             dispatch(1, "THE-2", "/wt/b", AgentDispatchStatus::Merged, 10),
             dispatch(2, "THE-2", "/wt/b", AgentDispatchStatus::Running, 20),
         ]);
         assert!(!mixed[0].finished);
+        assert!(!mixed[0].worktrees[0].settled);
     }
 
     #[test]
@@ -597,6 +601,7 @@ mod tests {
         let out = lanes(&rows);
         assert_eq!(out[0].worktrees.len(), 1);
         assert_eq!(out[0].worktrees[0].at_ms, 1_000);
+        assert!(out[0].worktrees[0].settled);
     }
 
     #[test]

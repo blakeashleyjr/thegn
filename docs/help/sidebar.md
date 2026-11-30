@@ -360,7 +360,9 @@ another one.
 
 These folders are **derived, not real folders**. They come from the dispatch
 roster — its rows of **any** status, not only the live ones — so they survive a
-restart and a finished lane stays until its rows are removed from the roster.
+restart. A worktree leaf with no sidebar target stays while any dispatch row
+naming it is nonterminal or unknown; once every such row is terminal, that
+unresolved leaf is hidden. Empty lane and `Pipelines` headers are hidden too.
 Every active roster row is retained, along with the newest 2048 finished rows.
 Older finished lanes drop out of the sidebar. A worktree no roster row references
 stays exactly where it was. Finished roster rows (not review tasks) are deleted
