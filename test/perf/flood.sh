@@ -91,8 +91,8 @@ MODE="${TG_PERF_MODE:-seq}"
 PANES=16
 PANES_GIVEN=0
 FLOODS=3        # how many panes/shells run a flood
-SWITCHES=30     # Alt+Down burst size, fired mid-flood
-TAB_SWITCHES=30 # Alt+Right burst size, fired after the worktree burst
+SWITCHES=60     # Alt+Down burst size, fired mid-flood
+TAB_SWITCHES=60 # Alt+Right burst size, fired after the worktree burst
 JSON_ONLY=0
 
 while [ $# -gt 0 ]; do
@@ -208,8 +208,8 @@ if [ "$MODE" != seq ]; then
   BIG_BYTES="$(wc -c <"$BIG" | tr -d ' ')"
 fi
 case "$MODE" in
-seq) FLOOD_KEYS='seq 1 100000000\r' ;;
-*) FLOOD_KEYS="while :; do cat '$BIG'; done\r" ;;
+seq) FLOOD_COMMAND='seq 1 100000000' ;;
+*) FLOOD_COMMAND="while :; do cat '$BIG'; done" ;;
 esac
 
 PIDFILE="$PERF_TMP/thegn.pid"
@@ -225,6 +225,7 @@ MARKER_ACK_MS=5000
 SPLIT_MS="${TG_PERF_SPLIT_MS:-600}" # settle after each Alt+p/Alt+t key
 PANES_PER_TAB=16
 BURST_GAP_MS=120
+FLOOD_READY_TIMEOUT_S="${TG_PERF_FLOOD_READY_TIMEOUT_S:-30}"
 # The marker phase's initial settle; per-marker acknowledgments are budgeted
 # separately below.
 MARKER_MS=500
@@ -240,7 +241,7 @@ else
   BUILD_MS=0
   FLOOD_PHASE_MS=$((FLOODS * 800))
 fi
-RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
+RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + FLOODS * FLOOD_READY_TIMEOUT_S * 1000 + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
 DEADLINE_S=$(((RUN_MS / 1000) + 15))
 # Precomputed second-valued sleeps: the key loops below fire up to ~64 of them,
 # and a fresh awk per sleep would put harness noise inside the measurement.
@@ -290,6 +291,21 @@ keys() { # write raw bytes to the outer pty master via script's stdin
   printf '%b' "$1" >&3 2>/dev/null || true
 }
 
+flood_start() { # pane label, unique readiness filename
+  local pane="$1" ready_name="$2" expected="$PERF_TMP/flood-ready.expected"
+  printf 'TG-FLOOD-READY-%s' "$ready_name" >"$expected"
+  for _ in $(seq 1 "$FLOOD_READY_TIMEOUT_S"); do
+    keys "printf '%s' 'TG-FLOOD-READY-$ready_name' > \"\$HOME/$ready_name\"\r"
+    if perf_wait_for_file_match "$HOME/$ready_name" "$expected" 10 0.1; then
+      keys "$FLOOD_COMMAND\r"
+      sleep 0.4
+      return 0
+    fi
+  done
+  echo "flood: $pane did not acknowledge shell readiness within ${FLOOD_READY_TIMEOUT_S}s" >&2
+  return 1
+}
+
 sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
 
 # Dismiss the first-launch setup wizard (fresh XDG state every run) so the
@@ -324,7 +340,7 @@ if [ "$MODE" = many-panes ]; then
       sleep "$SPLIT_S"
       built=$((built + 1))
       if [ "$built" -le "$FLOODS" ]; then
-        keys "$FLOOD_KEYS"
+        flood_start "pane $built" "pane-$built" || exit 1
       fi
     done
     remaining=$((remaining - count))
@@ -334,9 +350,8 @@ else
   # command, Enter, then Alt+Down to the next worktree. The flood keeps
   # producing in the background after we switch away. The LAST Alt+Down
   # lands on a worktree that never floods — the quiet pane.
-  for _ in $(seq 1 "$FLOODS"); do
-    keys "$FLOOD_KEYS"
-    sleep 0.4
+  for i in $(seq 1 "$FLOODS"); do
+    flood_start "worktree $i" "worktree-$i" || exit 1
     keys '\x1b[1;3B' # Alt+Down → nav-down (focus down; next worktree at the edge)
     sleep 0.4
   done
@@ -462,6 +477,18 @@ QUIET_OK=0
 if [ "$QUIET_DELIVERY_OK" = 1 ] && [ -f "$QUIET_LOG" ] && cmp -s "$QUIET_LOG" "$QUIET_EXPECTED"; then
   QUIET_OK=1
 fi
+QUIET_PANE="worktree-$((FLOODS + 1))"
+if [ "$MODE" = many-panes ]; then QUIET_PANE="pane-$PANES"; fi
+FAILED_MARKER=""
+if [ "$QUIET_DELIVERY_OK" != 1 ]; then
+  for i in $(seq 0 "$MARKERS"); do
+    expected_prefix="$(head -n $((i + 1)) "$QUIET_EXPECTED")"
+    if ! perf_wait_for_file_match "$QUIET_LOG" <(printf '%s\n' "$expected_prefix") 1 0; then
+      FAILED_MARKER="TG-QUIET-$i"
+      break
+    fi
+  done
+fi
 # The echo marker must reach the rendered output stream: the quiet pane's
 # bytes still arrive under flood. The marker text is plain cells, so grep the
 # typescript directly — no strip and no `grep -q` (it exits at the first
@@ -470,6 +497,9 @@ fi
 ECHO_OK=0
 if [ -f "$TSCRIPT" ] && grep -a 'TG-QUIET-' "$TSCRIPT" >/dev/null; then
   ECHO_OK=1
+fi
+if [ "$ECHO_OK" != 1 ] && [ -z "$FAILED_MARKER" ]; then
+  FAILED_MARKER=rendered-echo
 fi
 
 # Proposed budgets (docs/performance-benchmark-protocol.md): advisory gates on
@@ -501,7 +531,15 @@ else
   if [ "$QUIET_OK" = 1 ]; then
     echo "  quiet pane: $QUIET_LINES/$QUIET_TOTAL lines, byte-exact, in order"
   else
-    echo "  quiet pane: $QUIET_LINES/$QUIET_TOTAL lines (want byte-exact, in order)"
+    echo "  quiet pane: $QUIET_LINES/$QUIET_TOTAL lines (want byte-exact, in order); target=$QUIET_PANE failed=${FAILED_MARKER:-history-mismatch}"
+    if [ -f "$QUIET_LOG" ]; then
+      echo "  quiet pane actual:"
+      sed -n '1,12p' "$QUIET_LOG" | sed 's/^/    /'
+    else
+      echo "  quiet pane actual: marker file missing ($QUIET_LOG)"
+    fi
+    echo "  quiet pane expected:"
+    sed -n '1,12p' "$QUIET_EXPECTED" | sed 's/^/    /'
   fi
   if [ "$ECHO_OK" = 1 ]; then
     echo "  quiet-pane echo reached the rendered stream: yes"
@@ -516,6 +554,16 @@ else
 fi
 
 if [ "$QUIET_OK" != 1 ] || [ "$ECHO_OK" != 1 ]; then
-  echo "flood: correctness checks FAILED (dropped keys / ordering / quiet-pane echo)" >&2
+  {
+    echo "flood: correctness checks FAILED; target=$QUIET_PANE failed=${FAILED_MARKER:-history-mismatch}"
+    if [ -f "$QUIET_LOG" ]; then
+      echo "flood: actual marker history:"
+      sed -n '1,12p' "$QUIET_LOG" | sed 's/^/  /'
+    else
+      echo "flood: actual marker history: file missing ($QUIET_LOG)"
+    fi
+    echo "flood: expected marker history:"
+    sed -n '1,12p' "$QUIET_EXPECTED" | sed 's/^/  /'
+  } >&2
   exit 1
 fi

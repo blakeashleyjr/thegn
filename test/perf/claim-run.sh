@@ -21,6 +21,7 @@ cd "$ROOT"
 
 CURRENT_STAGE=preflight
 SCRATCH=""
+STATE=""
 claim_run_exit() {
   local status=$?
   trap - EXIT
@@ -28,6 +29,10 @@ claim_run_exit() {
     python3 "$HERE/lib/claim_failure.py" "$OUTDIR" "$CURRENT_STAGE" "$status" "$BINARY" \
       "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" ||
       echo 'claim-run: could not write failure artifacts' >&2
+  fi
+  if [ -n "$STATE" ] && [ -x "$BINARY" ]; then
+    XDG_STATE_HOME="$STATE" XDG_RUNTIME_DIR="$SCRATCH/runtime" THEGN_NO_MIGRATE=1 \
+      "$BINARY" daemon stop >/dev/null 2>&1 || true
   fi
   [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
   exit "$status"
@@ -115,9 +120,12 @@ record_exit() {
 
 SCRATCH="$(mktemp -d "/tmp/thegn-claim.XXXXXX")"
 STATE="$SCRATCH/state"
+RUNTIME="$SCRATCH/runtime"
 LAUNCH="$SCRATCH/launch.sh"
 PREPARE="$SCRATCH/prepare.sh"
-printf '#!/usr/bin/env bash\nset -euo pipefail\nexport XDG_STATE_HOME=%q\nexport THEGN_NO_MIGRATE=1 THEGN_BENCH_FIRST_FRAME_EXIT=1\nexec %q\n' "$STATE" "$BINARY" >"$LAUNCH"
+mkdir -p "$STATE" "$RUNTIME"
+chmod 700 "$RUNTIME"
+printf '#!/usr/bin/env bash\nset -euo pipefail\nexport XDG_STATE_HOME=%q XDG_RUNTIME_DIR=%q\nexport THEGN_NO_MIGRATE=1 THEGN_BENCH_FIRST_FRAME_EXIT=1\nexec %q\n' "$STATE" "$RUNTIME" "$BINARY" >"$LAUNCH"
 printf '#!/usr/bin/env bash\nset -euo pipefail\nrm -rf %q\n' "$STATE" >"$PREPARE"
 chmod +x "$LAUNCH" "$PREPARE"
 
@@ -169,8 +177,26 @@ done
 
 CURRENT_STAGE=flood
 echo "claim-run: flood switch and input latency"
+FLOOD_EXIT=0
 bounded 360 "$HERE/flood.sh" --bin "$BINARY" --json \
-  >"$OUTDIR/flood.json" 2>"$OUTDIR/flood.log"
+  >"$OUTDIR/flood.json" 2>"$OUTDIR/flood.log" || FLOOD_EXIT=$?
+printf '%s\n' "$FLOOD_EXIT" >"$OUTDIR/flood.exit"
+if ! python3 - "$OUTDIR/flood.json" <<'PY'; then
+import json
+import sys
+from pathlib import Path
+
+try:
+    with Path(sys.argv[1]).open(encoding="utf-8") as stream:
+        value = json.load(stream)
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(1)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+PY
+  printf '{"scenario":"flood","quiet_ok":0,"echo_ok":0,"switch_samples_total":0,"input_samples_total":0,"rollups":0}\n' \
+    >"$OUTDIR/flood.json"
+fi
 
 CURRENT_STAGE=report-generation
 OS_NAME="$(uname -s)"
@@ -221,6 +247,7 @@ def load(name):
 idle = {n: load(f"idle-{n}.json") for n in (1, 8, 32)}
 soak = {n: load(f"soak-daemon-{n}.json") for n in (1, 8, 32)}
 flood = load("flood.json")
+flood_exit = int((out / "flood.exit").read_text(encoding="utf-8").strip())
 def hyperfine_result(name):
     """Normalise hyperfine 1.x (times/mean/median) and 2.x (measurements/summary) exports."""
     result = load(name)["results"][0]
@@ -253,7 +280,7 @@ manifest = {
     "idle_measurements_per_worktree_count": 1,
     "idle": {str(n): {"worktrees": idle[n].get("worktrees"), "window_ms": idle[n].get("window_ms"), "cores_total": idle[n].get("cores_total")} for n in idle},
     "rss": {str(n): {"host_kb": soak[n].get("rss_host_kb"), "daemon_kb": soak[n].get("rss_daemon_kb"), "window_ms": soak[n].get("window_ms")} for n in soak},
-    "flood": {"rollups": flood.get("rollups"), "switch_samples": flood.get("switch_samples_total"), "input_samples": flood.get("input_samples_total")},
+    "flood": {"exit": flood_exit, "rollups": flood.get("rollups"), "switch_samples": flood.get("switch_samples_total"), "input_samples": flood.get("input_samples_total"), "quiet_ok": flood.get("quiet_ok"), "echo_ok": flood.get("echo_ok")},
     "percentile_note": "Histogram percentiles are lower bucket edges; fewer than 100 samples are insufficient for p99 claims.",
 }
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -302,6 +329,7 @@ for metric, prefix, count_key in (("Switch → frame", "switch", "switch_samples
     lines.append(f"| {metric} p50 / p95 / p99 | {' / '.join(vals)} | {count} samples; {flood.get('rollups', 0)} rollups |")
 lines.extend([
     f"| PTY throughput | {flood.get('pty_bytes_per_s', 'not reported')} bytes/s | {flood.get('rollups', 0)} rollups |",
+    f"| Flood correctness gate | {'pass' if flood_exit == 0 and flood.get('quiet_ok') == 1 and flood.get('echo_ok') == 1 else f'fail (exit {flood_exit})'} | quiet_ok={flood.get('quiet_ok', 'not reported')}, echo_ok={flood.get('echo_ok', 'not reported')} |",
     "",
     "Percentiles from runtime histograms are bucket lower edges, not exact elapsed times. See raw JSON and logs in this directory for every run.",
     "",
@@ -310,4 +338,7 @@ lines.extend([
 PY
 
 echo "claim-run: results written to $OUTDIR/summary.md"
+if [ "$FLOOD_EXIT" -ne 0 ]; then
+  echo "claim-run: flood failed (exit $FLOOD_EXIT); failure recorded and summary completed" >&2
+fi
 CURRENT_STAGE=complete
