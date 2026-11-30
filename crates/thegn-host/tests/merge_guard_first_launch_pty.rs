@@ -2,7 +2,6 @@
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,10 +25,9 @@ fn fresh_repo_first_launch_emits_no_merge_guard_prompt_before_first_frame() {
     std::fs::create_dir(&runtime).expect("create private runtime directory");
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
         .expect("restrict runtime directory permissions");
-    let init = Command::new("git")
+    let init = thegn_core::util::git_cmd(&repo)
         .args(["init", "--quiet", "--template"])
         .arg(&template)
-        .current_dir(&repo)
         .output()
         .expect("initialize fresh repository");
     assert!(
