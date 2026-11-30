@@ -52,6 +52,11 @@ Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or 
 - **WHEN** a manifest names an extension point this host does not know
 - **THEN** the manifest parses with that contribution marked unknown and negotiation rejects only that contribution
 
+#### Scenario: A host call needs its exact declared control capability
+
+- **WHEN** a plugin has the scope required by a host verb but omits the matching `control:<verb>` capability
+- **THEN** the host refuses that call before dispatch and records a denied host-call decision
+
 ### Requirement: The runtime honours the wire contract
 
 The shipped runtime SHALL speak exactly the v0.2 wire shapes (`RpcMessage`, `RpcResponse`, `RpcError`, callback method names) pinned by the schema snapshot, and the bundled example plugin (`examples/plugins/hello.sh`) SHALL load and register through the real loader + apply path in a test.
