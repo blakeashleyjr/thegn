@@ -309,6 +309,7 @@ fn conflict_fields(
         result_oid: None,
         conflict_paths: (!paths.is_empty()).then(|| paths.join("\n")),
         error_detail: (!context.is_empty()).then_some(context),
+        isolated: false,
     }
 }
 
@@ -1102,6 +1103,10 @@ fn drive_queue_with(
                 result_oid: oid.map(str::to_owned),
                 conflict_paths: None,
                 error_detail: detail.map(str::to_owned),
+                isolated: matches!(status.as_str(), "ready" | "gate_failed")
+                    && cfg.gate_on
+                    && !cfg.gate_command.trim().is_empty()
+                    && integrate::gate_isolated(cfg.gate_sandbox),
             };
             write_fields(db, status, &fields);
             fields
@@ -1114,6 +1119,9 @@ fn drive_queue_with(
                     && cfg.gate_on
                     && !cfg.gate_command.trim().is_empty())
                 .then(|| integrate::UNTRUSTED_GATE_LABEL.to_owned()),
+                isolated: cfg.gate_on
+                    && !cfg.gate_command.trim().is_empty()
+                    && integrate::gate_isolated(cfg.gate_sandbox),
             };
             let result = if let Some(claim) = claim.borrow().as_ref() {
                 claim.write_landed(db, &fields, target_base_oid)

@@ -56,6 +56,7 @@ fn merge_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueRow> {
         // NULL (pre-v44 / unregistered worktree) = local / same store.
         location: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
         agent_attempts: row.get::<_, Option<u32>>(10)?.unwrap_or_default(),
+        isolated: row.get::<_, bool>(11)?,
     })
 }
 
@@ -397,12 +398,13 @@ fn write_merge_status_claimed(
         };
     let changed = tx.execute(
         "UPDATE merge_queue SET status=?1,updated_at=?2,result_oid=?3,conflict_paths=?4,error_detail=?5, \
-         landed_source_oid=?10,landed_target_base_oid=?11 \
+         landed_source_oid=?10,landed_target_base_oid=?11,isolated=?12 \
          WHERE worktree=?6 AND claim_owner=?7 AND claim_generation=?8 \
          AND (claim_phase='settled' OR \
               (claim_phase='claimed_no_child' AND claim_lease_until_ms>=?9))",
         params![status, util::now(), fields.result_oid, fields.conflict_paths, fields.error_detail,
-            claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base],
+            claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base,
+            fields.isolated],
     )?;
     anyhow::ensure!(changed == 1, MERGE_CLAIM_LOST);
     if let Some((old_status, old_updated_at, candidate_oid)) = prior
@@ -580,6 +582,7 @@ impl Db {
                      branch=?2, target_branch=?3, status='queued',
                      queued_at=?4, updated_at=?4,
                      result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
+                     isolated=0,
                      landed_source_oid=NULL, landed_target_base_oid=NULL,
                      agent_attempts=CASE WHEN merge_queue.status IN
                        ('queued','folding','verifying','agent_running')
@@ -639,6 +642,7 @@ fn enqueue_merge_row(
              branch=?2, target_branch=?3, status='queued',
              queued_at=?4, updated_at=?4,
              result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
+             isolated=0,
              landed_source_oid=NULL, landed_target_base_oid=NULL,
              agent_attempts=CASE WHEN merge_queue.status IN
                    ('queued','folding','verifying','agent_running')
@@ -1147,29 +1151,31 @@ impl WorktreeAuxStore for Db {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
                      result_oid,conflict_paths,landed_source_oid,landed_target_base_oid,\
-                     error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0) \
+                     error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0,?12) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=excluded.landed_source_oid,\
                     landed_target_base_oid=excluded.landed_target_base_oid,\
-                    error_detail=excluded.error_detail,location=excluded.location \
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated \
                  WHERE merge_queue.claim_owner IS NULL"
             } else {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
                      result_oid,conflict_paths,landed_source_oid,landed_target_base_oid,\
-                     error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0) \
+                     error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0,?12) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=excluded.landed_source_oid,\
                     landed_target_base_oid=excluded.landed_target_base_oid,\
-                    error_detail=excluded.error_detail,location=excluded.location"
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated"
             };
             tx.execute(
                 upsert,
@@ -1185,32 +1191,35 @@ impl WorktreeAuxStore for Db {
                     landed_target_base_oid,
                     outcome.error_detail,
                     location,
+                    outcome.isolated,
                 ],
             )?
         } else {
             let upsert = if has_claim_owner {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
-                     result_oid,conflict_paths,error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0) \
+                     result_oid,conflict_paths,error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0,?10) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=NULL,landed_target_base_oid=NULL,\
-                    error_detail=excluded.error_detail,location=excluded.location \
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated \
                  WHERE merge_queue.claim_owner IS NULL"
             } else {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
-                     result_oid,conflict_paths,error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0) \
+                     result_oid,conflict_paths,error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0,?10) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=NULL,landed_target_base_oid=NULL,\
-                    error_detail=excluded.error_detail,location=excluded.location"
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated"
             };
             tx.execute(
                 upsert,
@@ -1224,6 +1233,7 @@ impl WorktreeAuxStore for Db {
                     outcome.conflict_paths,
                     outcome.error_detail,
                     location,
+                    outcome.isolated,
                 ],
             )?
         };
@@ -1281,7 +1291,7 @@ impl WorktreeAuxStore for Db {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE merge_queue SET status=?2, updated_at=?3, result_oid=?4, \
-             conflict_paths=?5, error_detail=?6, landed_source_oid=NULL, \
+             conflict_paths=?5, error_detail=?6, isolated=?7, landed_source_oid=NULL, \
              landed_target_base_oid=NULL WHERE worktree=?1 AND claim_owner IS NULL",
             params![
                 worktree,
@@ -1289,7 +1299,8 @@ impl WorktreeAuxStore for Db {
                 util::now(),
                 fields.result_oid,
                 fields.conflict_paths,
-                fields.error_detail
+                fields.error_detail,
+                fields.isolated
             ],
         )?;
         if changed == 0 {
@@ -1345,6 +1356,7 @@ impl WorktreeAuxStore for Db {
             r#"UPDATE merge_queue SET
                  status=?2, updated_at=?3,
                  result_oid=COALESCE(?4, result_oid),
+                 isolated=0,
                  landed_source_oid=CASE WHEN ?2='landed' THEN landed_source_oid ELSE NULL END,
                  landed_target_base_oid=CASE WHEN ?2='landed' THEN landed_target_base_oid ELSE NULL END,
                  conflict_paths=COALESCE(?5, conflict_paths),
@@ -1502,7 +1514,7 @@ impl WorktreeAuxStore for Db {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "UPDATE merge_queue SET status='queued', agent_attempts=0, updated_at=?2, \
+            "UPDATE merge_queue SET status='queued', agent_attempts=0, isolated=0, updated_at=?2, \
              result_oid=NULL, conflict_paths=NULL, error_detail=NULL, \
              landed_source_oid=NULL, landed_target_base_oid=NULL \
              WHERE worktree=?1 AND claim_owner IS NULL AND status IN ({held})"
@@ -1742,7 +1754,7 @@ impl WorktreeAuxStore for Db {
     fn list_merge_queue(&self) -> Result<Vec<MergeQueueRow>> {
         let mut stmt = self.conn().prepare(
             r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
-                      result_oid,conflict_paths,error_detail,location,agent_attempts
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], merge_queue_row)?;

@@ -208,7 +208,7 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// pre-existing DB in place (every statement idempotent / ignored when
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
-pub(crate) fn additive_schema(conn: &Connection) {
+pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
     // worktree history survives — no full migration/reset needed.
@@ -484,6 +484,14 @@ pub(crate) fn additive_schema(conn: &Connection) {
         "ALTER TABLE merge_queue ADD COLUMN agent_attempts INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // v122: persist whether the gate result used the sealed runner. Older
+    // rows predate the explicit runner record and remain false.
+    if !has_column(conn, "merge_queue", "isolated") {
+        conn.execute(
+            "ALTER TABLE merge_queue ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     // v50: `attention_acks` is re-keyed (worktree_path) → (worktree_path, reason)
     // and gains `episode`. SQLite cannot ALTER a primary key, and the base
     // `CREATE TABLE IF NOT EXISTS` is a no-op against the old-shaped table, so
@@ -751,6 +759,7 @@ pub(crate) fn additive_schema(conn: &Connection) {
             [],
         );
     }
+    Ok(())
 }
 
 /// v63 companion: the monitor-ownership lease.
@@ -6160,8 +6169,8 @@ mod tests {
             ..Default::default()
         };
         crate::store::CacheStore::put_pr_review_cache(&db, &snapshot).unwrap();
-        super::additive_schema(db.conn());
-        super::additive_schema(db.conn());
+        super::additive_schema(db.conn()).unwrap();
+        super::additive_schema(db.conn()).unwrap();
         let got = crate::store::CacheStore::get_pr_review_cache(&db, "/wt/a")
             .unwrap()
             .unwrap();

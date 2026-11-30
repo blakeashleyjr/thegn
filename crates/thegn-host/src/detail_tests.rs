@@ -2436,6 +2436,7 @@ fn mq_test_row(status: &str) -> thegn_core::db::MergeQueueRow {
         error_detail: None,
         location: String::new(),
         agent_attempts: 0,
+        isolated: false,
     }
 }
 

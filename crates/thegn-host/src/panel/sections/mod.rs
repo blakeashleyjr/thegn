@@ -1546,6 +1546,7 @@ mod spec {
                 error_detail: None,
                 location: String::new(),
                 agent_attempts: 0,
+                isolated: false,
             },
             thegn_core::db::MergeQueueRow {
                 worktree: "/repo/fix-panel".into(),
@@ -1559,6 +1560,7 @@ mod spec {
                 error_detail: Some("test flaky::case failed\nassertion left == right".into()),
                 location: String::new(),
                 agent_attempts: 1,
+                isolated: false,
             },
         ];
         m.panel.across = thegn_core::aggregate::Aggregation::from_excerpts(vec![
@@ -1790,6 +1792,7 @@ mod spec {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         };
 
         model.panel.merge_queue = vec![row("needs_human")];

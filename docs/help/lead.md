@@ -195,10 +195,10 @@ pipeline at `propose`. They are bounded by the `[automations]` budgets, and
 started. `thegn lead resume` and `thegn lead status` are described in
 [[automations]]. The Lead can pause, but only you can resume.
 
-`merge` autonomy lands unattended only when `[merge_queue] gate_sandbox =
-"sealed"` is set and the sealed gate resolves for the repo; otherwise it
-behaves like `review` and every land stops for your approval. The key is off by
-default. A gate that needs the network or the Nix daemon cannot run sealed, so
+`merge` autonomy lands unattended only when the sealed gate resolves for the
+repo; the gate is sealed by default. Otherwise it behaves like `review` and
+every land stops for your approval. Set `[merge_queue] gate_sandbox = "off"` to opt
+out. A gate that needs the network or the Nix daemon cannot run sealed, so
 those lands still ask. See [[sandboxing]]. `thegn lead pause` also stops
 daemon-driven PR queue work.
 

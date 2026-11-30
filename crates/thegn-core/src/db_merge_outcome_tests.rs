@@ -22,6 +22,7 @@ fn outcome(status: MergeFinalStatus) -> MergeFinalOutcome<'static> {
         result_oid: (status == MergeFinalStatus::Landed).then_some("verified-commit"),
         conflict_paths: None,
         error_detail: None,
+        isolated: false,
         provenance: None,
     }
 }

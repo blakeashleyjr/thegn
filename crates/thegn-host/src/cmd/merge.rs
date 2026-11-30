@@ -2052,6 +2052,7 @@ mod list_claim_tests {
             error_detail: None,
             location: "local".to_owned(),
             agent_attempts: 3,
+            isolated: false,
         }
     }
 
@@ -2077,8 +2078,10 @@ mod list_claim_tests {
                 .contains(crate::integrate::UNTRUSTED_GATE_LABEL)
         );
 
-        let sealed_json = serde_json::to_value(row()).unwrap();
-        assert!(sealed_json["isolated"].is_null());
+        let mut sealed = row();
+        sealed.isolated = true;
+        let sealed_json = serde_json::to_value(sealed).unwrap();
+        assert_eq!(sealed_json["isolated"], true);
         assert!(sealed_json["error_detail"].is_null());
     }
 

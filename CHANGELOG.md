@@ -7,6 +7,13 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Merge gates and candidate-derived setup/regeneration commands now run in the sealed sandbox by
+  default when a supported local runtime is available. If it cannot start, the gate is held with
+  guidance to install Podman or Docker, or explicitly set `[merge_queue] gate_sandbox = "off"` to
+  run on the host. Merge queue JSON records isolation as a boolean.
+
 ## [0.1.0-alpha.151] — 2026-11-30
 
 Sandbox and plugin hardening, more agent controls over MCP, and the first published performance numbers.

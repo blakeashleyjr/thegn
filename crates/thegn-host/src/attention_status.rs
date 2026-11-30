@@ -1382,6 +1382,7 @@ mod tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         };
         let facts = mq_facts(&row);
         assert_eq!(facts.status, MqStatus::NeedsHuman);

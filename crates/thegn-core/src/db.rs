@@ -251,7 +251,8 @@ mod db_open_memo;
 /// v120: drops legacy undo marks whose key is not a registered host-side
 /// worktree key; ambiguous sandbox paths cannot be safely migrated.
 /// v121: stores the claim-time Lead holder and lease generation on dispatches.
-pub const SCHEMA_VERSION: i64 = 121;
+/// v122: stores whether the merge-gate result used the sealed runner.
+pub const SCHEMA_VERSION: i64 = 122;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1197,6 +1198,8 @@ pub struct MergeQueueRow {
     /// Persisted (v49) so `agent_max_attempts` is a budget for the branch, not
     /// for one invocation of the drain.
     pub agent_attempts: u32,
+    /// Whether the recorded gate result ran in the sealed sandbox.
+    pub isolated: bool,
 }
 
 impl MergeQueueRow {
@@ -1227,12 +1230,7 @@ impl serde::Serialize for MergeQueueRow {
         state.serialize_field("error_detail", &self.error_detail)?;
         state.serialize_field("location", &self.location)?;
         state.serialize_field("agent_attempts", &self.agent_attempts)?;
-        let isolated = self.error_detail.as_deref().and_then(|detail| {
-            detail
-                .contains("untrusted: ran on host, not isolated")
-                .then_some(false)
-        });
-        state.serialize_field("isolated", &isolated)?;
+        state.serialize_field("isolated", &self.isolated)?;
         let drift = self
             .identity_drift()
             .map(|reason| crate::merge_identity_drift::IdentityDrift { reason });
@@ -2459,7 +2457,8 @@ impl Db {
               -- survives the drain that spent it. It used to be a per-call local,
               -- so a `needs_human` row that had already exhausted
               -- `agent_max_attempts` got the full budget again on every drain.
-              agent_attempts INTEGER NOT NULL DEFAULT 0
+              agent_attempts INTEGER NOT NULL DEFAULT 0,
+              isolated       INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_merge_queue_status
               ON merge_queue (status, queued_at);
@@ -2617,7 +2616,7 @@ impl Db {
             COMMIT;
             "#,
         )?;
-        crate::db_migrate::additive_schema(&conn);
+        crate::db_migrate::additive_schema(&conn)?;
         // v6: flat v4/v5 `tab_layout` → worktree groups (idempotent).
         migrate_tab_layout_v6(&conn);
         crate::host_db::migrate_v30(&conn)?;
