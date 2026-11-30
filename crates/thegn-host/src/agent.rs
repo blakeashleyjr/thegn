@@ -625,6 +625,7 @@ pub fn prepare_sandbox_env_with_selection(
             crate::devcontainer_provider::startup::StartInputs {
                 workspace: Path::new(worktree),
                 config_path: &dc.config_path,
+                config_identity: &dc.config_identity,
                 digest: &dc.config_digest,
                 content: &dc.config_content,
                 env: &sb.passthrough_env(),

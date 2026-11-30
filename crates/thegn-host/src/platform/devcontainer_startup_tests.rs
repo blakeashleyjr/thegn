@@ -119,11 +119,13 @@ impl DevcontainerProvider for ReadyCli {
         &self,
         workspace: &Path,
         path: &Path,
+        identity: &thegn_core::devcontainer_select::SelectedIdentity,
         digest: &[u8; 32],
         content: &[u8],
         env: &[(String, String)],
     ) -> anyhow::Result<PreparedStartup> {
-        self.0.prepare_start(workspace, path, digest, content, env)
+        self.0
+            .prepare_start(workspace, path, identity, digest, content, env)
     }
     fn exec_argv(
         &self,
@@ -140,6 +142,7 @@ pub(crate) struct OwnedFixture {
     sessions: Arc<SessionMap>,
     workspace: PathBuf,
     config_path: PathBuf,
+    config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     digest: [u8; 32],
     content: Vec<u8>,
     env: Vec<(String, String)>,
@@ -187,6 +190,11 @@ impl OwnedFixture {
             sessions,
             workspace: workspace.to_owned(),
             config_path: config_path.to_owned(),
+            config_identity: thegn_core::devcontainer_select::capture_selected_identity(
+                workspace,
+                config_path,
+            )
+            .unwrap(),
             digest,
             content: content.to_vec(),
             env: env.to_vec(),
@@ -198,6 +206,7 @@ impl OwnedFixture {
         StartInputs {
             workspace: &self.workspace,
             config_path: &self.config_path,
+            config_identity: &self.config_identity,
             digest: &self.digest,
             content: &self.content,
             env: &self.env,
@@ -453,6 +462,12 @@ impl OwnedFixture {
 
 #[test]
 fn zero_timeout_refuses_before_provider_factory() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("devcontainer.json");
+    std::fs::write(&config_path, b"{}").unwrap();
+    let identity =
+        thegn_core::devcontainer_select::capture_selected_identity(dir.path(), &config_path)
+            .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
     let controller = StartupController::new(Arc::new(move || {
@@ -462,7 +477,8 @@ fn zero_timeout_refuses_before_provider_factory() {
     let result = controller.start(
         StartInputs {
             workspace: Path::new("unused"),
-            config_path: Path::new("unused"),
+            config_path: &config_path,
+            config_identity: &identity,
             digest: &[0; 32],
             content: b"{}",
             env: &[],
@@ -578,12 +594,13 @@ mod unix {
             &self,
             workspace: &Path,
             path: &Path,
+            identity: &thegn_core::devcontainer_select::SelectedIdentity,
             digest: &[u8; 32],
             content: &[u8],
             env: &[(String, String)],
         ) -> anyhow::Result<PreparedStartup> {
             self.inner
-                .prepare_start(workspace, path, digest, content, env)
+                .prepare_start(workspace, path, identity, digest, content, env)
         }
         fn exec_argv(
             &self,
@@ -1187,6 +1204,29 @@ mod unix {
             }
         }
     }
+
+    #[test]
+    fn same_content_config_replacement_before_spawn_claim_refuses_child() {
+        let h = harness("exit 0");
+        let config_path = h.fixture.config_path.clone();
+        let retired = config_path.with_extension("retired");
+        let content = h.fixture.content.clone();
+        *h.fixture.controller.hooks.callback.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == Point::BeforeSpawnClaim {
+                std::fs::rename(&config_path, &retired).unwrap();
+                std::fs::write(&config_path, &content).unwrap();
+            }
+        }));
+
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::Preparation))
+        ));
+        assert!(!h.directory.path().join("starts").exists());
+        assert!(retired.exists());
+        std::fs::remove_file(retired).unwrap();
+    }
+
     #[test]
     fn fixture_timeout_retains_real_directory_and_unfinished_handles_until_explicit_settlement() {
         let mut h = harness("exit 0");

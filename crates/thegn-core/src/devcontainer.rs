@@ -376,19 +376,22 @@ fn collection_budget_field(key: &str) -> &'static str {
     }
 }
 
-/// Versioned, collision-resistant identifier for a repo/config pair, suitable
-/// for `${devcontainerId}` and deterministic volume names. Exact encoded path
-/// bytes are used so non-UTF-8 names remain distinct; file contents are not
-/// included, so edits keep the same id.
+/// Versioned, collision-resistant identifier for a canonical repo/config pair,
+/// suitable for `${devcontainerId}` and deterministic volume names. Exact
+/// encoded path bytes are used so non-UTF-8 names remain distinct; file contents
+/// are not included, so edits keep the same id.
 pub fn devcontainer_id(repo_root: &Path, config_relative_path: &Path) -> String {
-    let repo_bytes = repo_root.as_os_str().as_encoded_bytes();
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let repo_bytes = canonical_root.as_os_str().as_encoded_bytes();
     let config_bytes = config_relative_path.as_os_str().as_encoded_bytes();
     devcontainer_id_from_bytes(repo_bytes, config_bytes)
 }
 
 fn devcontainer_id_from_bytes(repo_bytes: &[u8], config_bytes: &[u8]) -> String {
     let digest = crate::identity::digest_parts(
-        "thegn.devcontainer-id.v2",
+        "thegn.devcontainer-id.v3",
         &[
             crate::identity::BytePart::new(repo_bytes),
             crate::identity::BytePart::new(config_bytes),
@@ -399,7 +402,7 @@ fn devcontainer_id_from_bytes(repo_bytes: &[u8], config_bytes: &[u8]) -> String 
         // exact components directly under a distinct overflow domain rather
         // than truncating, lossy-converting, or reverting to FNV.
         let mut hasher = Sha256::new();
-        hasher.update(b"thegn.devcontainer-id.v2.overflow\0");
+        hasher.update(b"thegn.devcontainer-id.v3.overflow\0");
         hasher.update((repo_bytes.len() as u64).to_be_bytes());
         hasher.update(repo_bytes);
         hasher.update((config_bytes.len() as u64).to_be_bytes());
@@ -1178,6 +1181,23 @@ mod tests {
         assert_ne!(
             devcontainer_id_from_bytes(b"ab", b"c"),
             devcontainer_id_from_bytes(b"a", b"bc")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devcontainer_id_uses_canonical_repository_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("repo");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        let relative = Path::new(".devcontainer/devcontainer.json");
+        assert_eq!(
+            devcontainer_id(&real, relative),
+            devcontainer_id(&alias, relative)
         );
     }
 

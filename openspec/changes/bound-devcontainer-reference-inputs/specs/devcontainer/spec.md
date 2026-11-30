@@ -1,5 +1,32 @@
 ## ADDED Requirements
 
+### Requirement: Canonical devcontainer identity and selected-file fencing
+
+The devcontainer identifier SHALL use the canonical repository root when it
+exists, so aliases to the same repository produce the same identifier. A
+selected config's approval snapshot SHALL retain the Unix device/inode identity
+of the config and each path component from the worktree root through its
+parent. Provider preparation and later session use SHALL refuse when that
+identity changes, even if replacement bytes are identical.
+
+#### Scenario: Repository aliases share one devcontainer identifier
+
+- **WHEN** the same repository is addressed through its real path and a symlink
+  alias
+- **THEN** both paths produce the same devcontainer identifier
+
+#### Scenario: Same-content selected file replacement is refused
+
+- **WHEN** the selected config is replaced after selection with a different
+  file containing identical bytes
+- **THEN** provider preparation refuses before creating its config snapshot
+
+#### Scenario: Selected path topology changes
+
+- **WHEN** a parent directory of the selected config is replaced after
+  selection
+- **THEN** provider preparation or session reuse refuses the stale identity
+
 ### Requirement: Bound provider trust closure reads
 
 The devcontainer provider SHALL refuse a selected config larger than 1 MiB,
