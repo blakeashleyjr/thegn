@@ -67,6 +67,18 @@ fn attributes_reject_lengths_shorter_than_the_header() {
 }
 
 #[test]
+fn iterator_debug_redacts_private_payload_bytes() {
+    let payload = b"private netlink payload";
+    let message = format!("{:?}", MessageIter::new(payload));
+    let attributes = format!("{:?}", AttributeIter::new(payload));
+
+    assert_eq!(message, "MessageIter { .. }");
+    assert_eq!(attributes, "AttributeIter { .. }");
+    assert!(!message.contains("private"));
+    assert!(!attributes.contains("private"));
+}
+
+#[test]
 fn live_sock_diag_dump_completes_within_deadline_when_available() {
     let mut socket = match NetlinkSocket::sock_diag() {
         Ok(socket) => socket,
