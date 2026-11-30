@@ -249,9 +249,10 @@ not admitted by thegn. The event row carries the same values.
 `on_landed` decides what happens to a worktree whose branch just landed.
 The default is **`expire`**: the worktree is filed into the _Merged_
 folder and kept there for `merged_ttl_secs` (7 days out of the box),
-then the worktree is swept away. Automatic cleanup keeps the branch ref (it
-does not delete branches yet); `thegn merge sweep` reports each retained branch
-as a THE-596 branch hold.
+then the worktree is swept away. Automatic cleanup keeps the branch ref because
+it cannot atomically prove that both source and target refs are direct refs.
+`thegn merge sweep` reports this limitation and retains the queue evidence for
+explicit cleanup.
 
 The grace period exists because the two halves of a land are not equally
 recoverable. The branch ref is the merge commit's second parent, so it
