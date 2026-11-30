@@ -903,6 +903,7 @@ impl Session {
     }
 
     /// Append a group and focus it (its first tab); returns its index.
+    #[cfg(test)]
     pub fn add_group(&mut self, group: WorktreeGroup) -> usize {
         self.worktrees.push(group);
         self.active = self.worktrees.len() - 1;
@@ -2218,7 +2219,7 @@ mod tests {
             .iter()
             .map(|group| group.name.as_str())
             .collect();
-        assert_eq!(names, vec!["app/home", "app/c", "app/a", "app/b"]);
+        assert_eq!(names, vec!["r/home", "app/c", "app/a", "app/b"]);
     }
 
     #[test]

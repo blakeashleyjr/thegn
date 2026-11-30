@@ -488,7 +488,7 @@ fn local_fallback_env(cfg: &Config, failed_env: &str) -> Option<String> {
     })
 }
 
-fn fallback_json(fallback: &Option<(String, String, String)>) -> serde_json::Value {
+fn fallback_json(fallback: Option<&(String, String, String)>) -> serde_json::Value {
     match fallback {
         Some((from, to, reason)) => serde_json::json!({
             "from": from,
@@ -669,15 +669,14 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
     };
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
-    if let Some((env_name, _)) = target {
-        if let Some(env_cfg) = cfg.env.get(&env_name) {
-            if let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider) {
-                if json {
-                    crate::cmd::emit_json(&error.json())?;
-                }
-                return Err(error.into());
-            }
+    if let Some((env_name, _)) = target
+        && let Some(env_cfg) = cfg.env.get(&env_name)
+        && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
+    {
+        if json {
+            crate::cmd::emit_json(&error.json())?;
         }
+        return Err(error.into());
     }
     let client = match crate::cmd::session::connect(cfg).await {
         Ok(c) => c,
@@ -733,7 +732,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         crate::cmd::emit_json(&serde_json::json!({
                             "error": "local_fallback_unavailable",
                             "message": format!("{local_error:#}"),
-                            "fallback": fallback_json(&fallback_notice),
+                            "fallback": fallback_json(fallback_notice.as_ref()),
                         }))?;
                     }
                     return Err(local_error);
@@ -776,7 +775,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 crate::cmd::emit_json(&serde_json::json!({
                     "error": "agent_open_failed",
                     "message": format!("{error:#}"),
-                    "fallback": fallback_json(&fallback_notice),
+                    "fallback": fallback_json(fallback_notice.as_ref()),
                 }))?;
             }
             return Err(error);
@@ -809,7 +808,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "env": pinned,
                 "provision": provision.as_str(),
                 "backend": backend,
-                "fallback": fallback_json(&fallback_notice),
+                "fallback": fallback_json(fallback_notice.as_ref()),
             }))?;
         } else {
             outln!("{}", display_cell(&info.id));
@@ -989,7 +988,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             "output_tail": tail,
             "duration_ms": duration_ms,
             "backend": backend,
-            "fallback": fallback_json(&fallback_notice),
+            "fallback": fallback_json(fallback_notice.as_ref()),
         });
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
@@ -1782,9 +1781,9 @@ mod tests {
         .expect("config parses");
         assert_eq!(no_opt_in.env["remote"].agent_failover, None);
         assert_eq!(local_fallback_env(&no_opt_in, "remote"), None);
-        assert_eq!(fallback_json(&None), serde_json::Value::Null);
+        assert_eq!(fallback_json(None), serde_json::Value::Null);
         assert_eq!(
-            fallback_json(&Some((
+            fallback_json(Some(&(
                 "remote".into(),
                 "local".into(),
                 "unreachable".into()

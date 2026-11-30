@@ -4129,7 +4129,7 @@ fn provision_provider_env_inner_run(
         }
     }
 
-    if let Some(hint) = nix_egress_hint(kind, pc, &plan) {
+    if let Some(hint) = nix_egress_hint(kind, pc, &plan.steps) {
         anyhow::bail!("{hint}");
     }
 

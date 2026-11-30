@@ -447,7 +447,6 @@ sandbox.devenv
 sandbox.devshell
 sandbox.env_passthrough
 sandbox.failover
-env.agent_failover  # agent launches opt in per environment; runtime key, no environment override
 sandbox.file_access
 sandbox.gpu
 sandbox.init_script

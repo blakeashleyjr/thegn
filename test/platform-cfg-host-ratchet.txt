@@ -27,6 +27,9 @@ cmd/debug.rs
 # (a read-only parent) to make `remove_dir_all` fail midway; reclaim itself is
 # platform-free.
 cmd/disk.rs
+# TEST-ONLY cfg: `ssh_down_tests` drive `env down` through a fake `ssh` shell script
+# on PATH (POSIX sh + Unix mode bits). Production env-down is platform-free.
+cmd/env.rs
 # LINT-ONLY cfg, not per-OS behaviour (THE-505): the only platform predicates
 # here are `cfg_attr(…, allow(dead_code))` on `ConfigFileReadError` variants and
 # `FinalLinkResolvingReader`, which exist identically on every platform — only
@@ -106,6 +109,9 @@ parity.rs
 # does not belong behind src/platform/. This is explicit shrink-only debt.
 profile.rs
 probe.rs
+# TEST-ONLY cfg: the ssh pull-back / worktree-removal regressions run a fake `ssh`
+# POSIX shell script on PATH. The provider-git production code is platform-free.
+provider_git.rs
 # TEST-ONLY cfg: the remote enqueue credential installer regression executes a
 # real POSIX shell and inspects Unix permission bits to prove the streamed
 # secret never lands in argv and is published owner-only. Production credential

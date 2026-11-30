@@ -150,12 +150,13 @@ fn fleet_list_json(
     agents: std::collections::BTreeMap<String, FleetAgent>,
     ssh_worktrees: Vec<SshFleetWorktree>,
 ) -> Result<serde_json::Value> {
-    fleet_list_json_with_all(snapshot, agents, false)
+    fleet_list_json_with_all(snapshot, agents, ssh_worktrees, false)
 }
 
 fn fleet_list_json_with_all(
     snapshot: &crate::fleet_read::FleetSnapshot,
     agents: std::collections::BTreeMap<String, FleetAgent>,
+    ssh_worktrees: Vec<SshFleetWorktree>,
     all: bool,
 ) -> Result<serde_json::Value> {
     let (view, hidden_down) = list_view(&snapshot.view, all);
@@ -1325,10 +1326,12 @@ mod tests {
             view: view.clone(),
             ..crate::fleet_read::FleetSnapshot::default()
         };
-        let default_json = fleet_list_json_with_all(&snapshot, Default::default(), false).unwrap();
+        let default_json =
+            fleet_list_json_with_all(&snapshot, Default::default(), Vec::new(), false).unwrap();
         assert_eq!(default_json["view"]["down"].as_array().unwrap().len(), 0);
         assert_eq!(default_json["hidden_down"], 1);
-        let all_json = fleet_list_json_with_all(&snapshot, Default::default(), true).unwrap();
+        let all_json =
+            fleet_list_json_with_all(&snapshot, Default::default(), Vec::new(), true).unwrap();
         assert_eq!(all_json["view"]["down"].as_array().unwrap().len(), 1);
         assert!(all_json.get("hidden_down").is_none());
         let text = render_list(

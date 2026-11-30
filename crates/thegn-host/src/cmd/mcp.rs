@@ -485,6 +485,16 @@ fn without_local_orchestration(
     caps
 }
 
+/// `(agent, worktree, issue_id, prompt, stage, exec_env)` admitted by `agent.dispatch`.
+type AgentDispatchAdmit<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 /// Admission for `agent.dispatch`, before any daemon contact: refuses a
 /// token-addressed caller, a non-absolute worktree, a bad identity, an unknown
 /// stage or a blank task. Returns `(agent, worktree, issue_id, prompt, stage, exec_env)`.
@@ -493,17 +503,7 @@ fn agent_dispatch_admit<'a>(
     cfg: &Config,
     args: &'a serde_json::Value,
     token_addressed: bool,
-) -> Result<
-    (
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-        Option<&'a str>,
-        Option<&'a str>,
-    ),
-    String,
-> {
+) -> Result<AgentDispatchAdmit<'a>, String> {
     if token_addressed {
         return Err(
             "agent.dispatch is not available over a scoped control token; \
@@ -1619,12 +1619,13 @@ mod tests {
     }
 
     #[test]
-    fn read_plus_git_adds_exactly_folder_assignment_and_merge_add() {
-        // `git` grants merge enqueue alongside folder assignment.
+    fn read_plus_git_adds_exactly_folder_assignment_merge_and_worktree_create() {
+        // `git` grants merge enqueue and worktree creation alongside folder assignment.
         let mut expected = READ_CAPS.to_vec();
         expected.push("folders.assign");
         expected.push("merge.add");
         expected.push("merge.drain");
+        expected.push("worktrees.create");
         assert_eq!(
             sorted(allowed_state_caps(ScopeSet::parse("read,git"), false)),
             sorted(expected),
@@ -2178,9 +2179,13 @@ api_key = "mcp-token-sentinel-9e0"
         let unknown = super::admit_exec_env(&cfg, "missing").expect_err("unknown env");
         assert!(unknown.contains("unknown execution env"), "{unknown}");
 
+        // Admission resolves the worktree root, so it must be a real git checkout.
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(repo.path()).expect("canonical repo root");
+        assert!(thegn_core::util::git_ok(&root, &["init", "-q"]));
         let args = serde_json::json!({
             "agent": "worker",
-            "worktree": "/tmp/worktree",
+            "worktree": root.to_str().expect("utf-8 path"),
             "issue_id": "linear:THE-2586",
             "prompt": "task",
             "exec_env": "build"

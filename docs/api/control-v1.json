@@ -2366,6 +2366,14 @@
             "null"
           ]
         },
+        "env_name": {
+          "default": null,
+          "description": "Optional `[env.<name>]` selection recorded on the created worktree.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "issue": {
           "default": null,
           "description": "Tracker issue id (`\"<provider>:<key>\"`). When given and `branch` is empty, the branch derives from the issue's `branch_hint` (naming fallback otherwise) and the issue is linked to the new worktree.",

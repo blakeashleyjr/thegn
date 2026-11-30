@@ -9961,9 +9961,11 @@ args = ["--verbose"]
 
     #[test]
     fn doctor_flags_control_characters_in_path_settings() {
-        let mut cfg = Config::default();
-        cfg.worktrees_dir = "/tmp/$(touch marker)\nnext".into();
-        cfg.workspaces_dir = "/tmp/projects\r".into();
+        let mut cfg = Config {
+            worktrees_dir: "/tmp/$(touch marker)\nnext".into(),
+            workspaces_dir: "/tmp/projects\r".into(),
+            ..Config::default()
+        };
         cfg.stats.disk_path = "/tmp/disk\u{001b}".into();
         cfg.repo_roots = vec!["/tmp/repo\troot".into(), "/tmp/clean".into()];
 

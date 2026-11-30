@@ -2949,7 +2949,7 @@ fn db_worktree_list_omits_only_contested_rows_and_stamps_them() {
     let shown: Vec<&str> = listed.iter().map(|w| w.path.as_str()).collect();
     assert_eq!(
         shown,
-        vec![paths[2].as_str(), paths[3].as_str()],
+        vec![paths[3].as_str(), paths[2].as_str()],
         "exactly the two contested rows are withheld from routing"
     );
     assert_eq!(

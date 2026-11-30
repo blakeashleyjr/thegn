@@ -522,6 +522,7 @@ impl Db {
 
     /// Remotely enqueue a prepared worktree while atomically validating the
     /// pipeline lane identity and its generation-fenced Lead proof.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_merge_if_worktree_matches_with_lead(
         &self,
         worktree: &str,

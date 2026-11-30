@@ -3031,7 +3031,8 @@ fn swap_worktree_positions_reorders() {
     db.put_worktree("app/c", "/x/app", "/wt/c", "tg/c", None, None)
         .unwrap();
 
-    // Swap the first two: order becomes b, a, c.
+    // New worktrees insert newest-first (c, b, a); swapping the last two
+    // adjacent rows makes the order c, a, b.
     db.swap_worktree_positions("/wt/a", "/wt/b").unwrap();
     let order: Vec<String> = db
         .worktrees()
@@ -3039,13 +3040,13 @@ fn swap_worktree_positions_reorders() {
         .into_iter()
         .map(|w| w.worktree)
         .collect();
-    assert_eq!(order, vec!["/wt/b", "/wt/a", "/wt/c"]);
+    assert_eq!(order, vec!["/wt/c", "/wt/a", "/wt/b"]);
 
-    // set_worktree_position is the persist-side primitive; moving c to the
+    // set_worktree_position is the persist-side primitive; moving b to the
     // front (a fresh min) floats it above the rest.
-    db.set_worktree_position("/wt/c", -1).unwrap();
+    db.set_worktree_position("/wt/b", -100).unwrap();
     let first = db.worktrees().unwrap().into_iter().next().unwrap().worktree;
-    assert_eq!(first, "/wt/c");
+    assert_eq!(first, "/wt/b");
 }
 
 #[test]

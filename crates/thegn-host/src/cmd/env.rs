@@ -4011,6 +4011,7 @@ mod ssh_down_tests {
     use thegn_core::remote::{GitLoc, SshTarget};
     use thegn_core::store::WorkspaceStore;
 
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -4055,7 +4056,7 @@ mod ssh_down_tests {
                 remote.to_str().unwrap(),
             ],
         );
-        git(&remote, &["checkout", "-q", "-b", "lane", "origin/lane"]);
+        // The clone already checked out `lane` (the source repo's HEAD), tracking origin/lane.
         git(&remote, &["config", "user.name", "SSH Down Test"]);
         git(
             &remote,

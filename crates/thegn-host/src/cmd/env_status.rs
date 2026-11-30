@@ -252,10 +252,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
                 .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
                 .await
         });
-        let reading = match reading {
-            Ok(reading) => reading,
-            Err(_) => None,
-        };
+        let reading = reading.unwrap_or_default();
         sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
     });
     Ok(EnvStatusReport {

@@ -253,16 +253,22 @@ pub struct IsolatedState {
 #[cfg(any(test, feature = "test-utils"))]
 impl IsolatedState {
     pub fn new() -> Self {
-        Self::build(false)
+        Self::build(false, &[])
+    }
+
+    /// Like [`IsolatedState::new`], additionally setting `extra` env vars under the same
+    /// guard (`ENV_LOCK` is not reentrant, so a second guard would deadlock).
+    pub fn with_env(extra: &[(&str, &str)]) -> Self {
+        Self::build(false, extra)
     }
 
     /// Like [`IsolatedState::new`], but with XDG state at `$HOME/.local/state` — the layout the
     /// THE-744 guard treats as the user's real state. Only for tests of that guard.
     pub fn with_real_home_layout() -> Self {
-        Self::build(true)
+        Self::build(true, &[])
     }
 
-    fn build(real_home_layout: bool) -> Self {
+    fn build(real_home_layout: bool, extra: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().expect("private isolated state dir");
         crate::fsperm::restrict_dir_to_owner(temp.path()).expect("restrict isolated state dir");
         let mut vars = state_env_all(temp.path());
@@ -281,6 +287,8 @@ impl IsolatedState {
             .iter()
             .map(|(key, value)| (*key, value.to_str().expect("state path is UTF-8")))
             .collect();
+        let mut strings = strings;
+        strings.extend(extra.iter().copied());
         let env = EnvGuard::set(&strings);
         Self { _env: env, temp }
     }

@@ -89,6 +89,7 @@ impl crate::provider_git::SeedTransport for FailingSeedTransport {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture command")]
 fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let root = tempfile::tempdir().unwrap();
@@ -174,9 +175,11 @@ fn provision_failure_rollback_destroys_the_new_sandbox_once() {
     )
     .expect("the sandbox was created by this attempt");
 
-    let error =
+    let Err(error) =
         finish_provisioning_with_rollback(Err(anyhow::anyhow!("Install Nix failed")), Some(guard))
-            .expect_err("failed provisioning remains an error");
+    else {
+        panic!("failed provisioning remains an error");
+    };
 
     assert!(format!("{error:#}").contains("was destroyed"));
     assert!(format!("{error:#}").contains("Install Nix failed"));

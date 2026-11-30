@@ -414,6 +414,10 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
         .context("git pack-objects: missing stdin")?;
     let write_result = input.write_all(format!("{tip}\n").as_bytes());
     drop(input);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking provider-git path runs off the UI loop; git pack-objects ends when its stdin closes"
+    )]
     let output = child
         .wait_with_output()
         .context("git pack-objects: could not wait for git")?;
@@ -1887,6 +1891,7 @@ mod tests {
     struct LocalSeedTransport;
 
     impl SeedTransport for LocalSeedTransport {
+        #[expect(clippy::disallowed_methods, reason = "test fixture command")]
         fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
             let output = std::process::Command::new("sh")
                 .arg("-c")
@@ -2152,7 +2157,7 @@ mod tests {
                 remote.to_str().unwrap(),
             ],
         );
-        git(&remote, &["checkout", "-q", "-b", "lane", "origin/lane"]);
+        // The clone already checked out `lane` (the source repo's HEAD), tracking origin/lane.
         (local, remote)
     }
 

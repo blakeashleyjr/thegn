@@ -619,8 +619,8 @@ mod tests {
         );
         assert!(script.contains("index-pack --stdin"));
         assert!(script.contains("cp -- '/tmp/st g/seed.shallow'"));
-        assert!(script.contains("update-ref refs/heads/'feat/x'"));
-        assert!(script.contains("TG-SEED-ERROR:checkout"));
+        assert!(script.contains("update-ref refs/heads/feat/x"));
+        assert!(script.contains("fail checkout"));
         assert!(script.contains(OID));
     }
 

@@ -6329,6 +6329,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
     async fn worktree_create_persists_the_selected_execution_env() {
         use thegn_core::store::WorkspaceStore;
 

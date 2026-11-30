@@ -528,12 +528,12 @@ pub fn set_key_checked(
     if dotted == "worktrees_dir" {
         crate::config_validate::validate_path_setting(&dotted, val).map_err(anyhow::Error::msg)?;
     }
-    if dotted == "repo_roots" {
-        if let Some(items) = new_value.as_array() {
-            for item in items.iter().filter_map(toml_edit::Value::as_str) {
-                crate::config_validate::validate_path_setting(&dotted, item)
-                    .map_err(anyhow::Error::msg)?;
-            }
+    if dotted == "repo_roots"
+        && let Some(items) = new_value.as_array()
+    {
+        for item in items.iter().filter_map(toml_edit::Value::as_str) {
+            crate::config_validate::validate_path_setting(&dotted, item)
+                .map_err(anyhow::Error::msg)?;
         }
     }
     if parts.len() == 4 && parts[0] == "host" && parts[2..] == ["ssh", "host"] {
@@ -911,10 +911,13 @@ mod tests {
         let error =
             set_string_array(&path, "repo_roots", &[format!("/tmp/repos\n{payload}")]).unwrap_err();
         assert!(error.to_string().contains("repo_roots"));
+        // TOML basic strings cannot hold a raw newline, so spell the payload's newlines as
+        // escapes: the array parses, and its decoded item carries the control characters.
+        let escaped_payload = payload.replace('\n', "\\n");
         let error = set_key(
             &path,
             "repo_roots",
-            &format!("[\"/tmp/repos\\n{payload}\"]"),
+            &format!("[\"/tmp/repos\\n{escaped_payload}\"]"),
         )
         .unwrap_err();
         assert!(error.to_string().contains("repo_roots"));

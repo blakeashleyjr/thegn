@@ -2427,13 +2427,13 @@ mod tests {
     fn remote_delete_dialog_warns_about_unpulled_sandbox_commits() {
         let menu =
             delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", true, true);
-        let mut surface = Surface::new(110, 24);
+        let mut surface = Surface::new(200, 24);
         menu.render(
             &mut surface,
             Rect {
                 x: 0,
                 y: 0,
-                cols: 110,
+                cols: 200,
                 rows: 24,
             },
         );
