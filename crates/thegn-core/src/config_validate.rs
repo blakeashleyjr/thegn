@@ -791,8 +791,10 @@ pub fn validate_ssh_host_setting(key: &str, value: &str) -> Result<(), String> {
         None => (None, value),
     };
     let valid_user = |user: &str| {
-        user.bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        !user.starts_with('-')
+            && user
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     };
     let valid_host = host.split('.').all(|label| {
         !label.is_empty()
@@ -1645,6 +1647,10 @@ mod tests {
             validate_ssh_host_setting("host.sample.ssh.host", "deploy@example.invalid").is_ok()
         );
         assert!(validate_ssh_host_setting("host.sample.ssh.host", "printf;id").is_err());
+        assert!(
+            validate_ssh_host_setting("host.sample.ssh.host", "-oProxyCommand=id@example.invalid")
+                .is_err()
+        );
     }
 
     fn audit_cfg(backend: crate::config::SandboxBackend, chain: &[&str]) -> Config {

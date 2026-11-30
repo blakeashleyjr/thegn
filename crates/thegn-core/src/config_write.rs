@@ -575,13 +575,17 @@ pub fn set_string_array(config_path: &Path, dotted: &str, items: &[String]) -> R
 }
 
 /// Create or update a `[host.<name>]` ssh host (+ its `.ssh` subtable) in the
-/// global config, preserving comments. `ssh` is the `[user@]host` form the
-/// env/terminal wizards use; untouched sibling keys are kept on re-upsert.
+/// global config, preserving comments. `ssh` is the `[user@]host[:port]` form
+/// the env/terminal wizards use; an explicit port is stored separately, and
+/// untouched sibling keys are kept on re-upsert.
 pub fn upsert_host(config_path: &Path, name: &str, ssh: &str) -> Result<()> {
     anyhow::ensure!(!name.trim().is_empty(), "host name is empty");
     anyhow::ensure!(!ssh.trim().is_empty(), "ssh target is empty");
     let key = format!("host.{}.ssh.host", name.trim());
-    crate::config_validate::validate_ssh_host_setting(&key, ssh).map_err(anyhow::Error::msg)?;
+    let (host, port) = parse_ssh_target(ssh).map_err(|()| {
+        anyhow::anyhow!("{key} must be a host or user@host, optionally followed by :port")
+    })?;
+    crate::config_validate::validate_ssh_host_setting(&key, host).map_err(anyhow::Error::msg)?;
     let (mut doc, expected) = read_doc(config_path)?;
     let root = doc.as_table_mut();
     let hosts = subtable(root, "host");
@@ -589,8 +593,28 @@ pub fn upsert_host(config_path: &Path, name: &str, ssh: &str) -> Result<()> {
     let ht = subtable(hosts, name.trim());
     ht.insert("reach", value("ssh"));
     let st = subtable(ht, "ssh");
-    st.insert("host", value(ssh.trim()));
+    st.insert("host", value(host));
+    if let Some(port) = port {
+        st.insert("port", value(i64::from(port)));
+    }
     write_doc(config_path, &doc, expected.as_deref())
+}
+
+/// Split the legacy writer's optional `:port` suffix before validating the
+/// stored host field. SSH host names themselves remain `[user@]host` only.
+fn parse_ssh_target(value: &str) -> std::result::Result<(&str, Option<u16>), ()> {
+    let value = value.trim();
+    let Some((host, candidate)) = value.rsplit_once(':') else {
+        return Ok((value, None));
+    };
+    if candidate.is_empty() || !candidate.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok((value, None));
+    }
+    let port = candidate.parse::<u16>().map_err(|_| ())?;
+    if port == 0 || host.is_empty() {
+        return Err(());
+    }
+    Ok((host, Some(port)))
 }
 
 /// Insert `key = "<v>"` only when `v` is non-blank (trimmed).
@@ -1289,7 +1313,11 @@ mod tests {
         assert_eq!(doc["host"]["build-box"]["reach"].as_str(), Some("ssh"));
         assert_eq!(
             doc["host"]["build-box"]["ssh"]["host"].as_str(),
-            Some("me@build.example.com:2222")
+            Some("me@build.example.com")
+        );
+        assert_eq!(
+            doc["host"]["build-box"]["ssh"]["port"].as_integer(),
+            Some(2222)
         );
         assert_eq!(
             doc["host"]["other"]["ssh"]["host"].as_str(),
