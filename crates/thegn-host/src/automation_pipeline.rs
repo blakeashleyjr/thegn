@@ -427,6 +427,19 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
         linked,
     } = target;
     let exec_env = pipeline_exec_env(&cfg, &stage)?;
+    if let Some(env) = exec_env {
+        if !cfg.env.contains_key(env) {
+            anyhow::bail!(
+                "pipeline.start refused: [env.{env}] is not configured or is unavailable on this channel"
+            );
+        }
+        let cfg = Arc::clone(&cfg);
+        let env = env.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::cmd::wt::refuse_dev_env_on_stable_daemon(&cfg, Some(&env))
+        })
+        .await??;
+    }
     if let Some(reason) = crate::agent_run::headless_unsupported() {
         anyhow::bail!("pipeline.start held: {reason}");
     }
@@ -450,22 +463,9 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
             let cfg = Arc::clone(&cfg);
             let issue = issue_id.clone();
             let root = repo_root.clone();
+            let env = exec_env.map(str::to_string);
             tokio::task::spawn_blocking(move || -> Result<String> {
-                let config_path = Config::path();
-                let config_dir = config_path.parent().unwrap_or(Path::new(""));
-                let (created, filing_error) = crate::cmd::wt::new_core(
-                    &cfg,
-                    new_lane_options(root, issue, exec_env),
-                    config_dir,
-                )?;
-                if let Some(error) = filing_error {
-                    tracing::warn!(
-                        target: "thegn::automation",
-                        error = %format!("{error:#}"),
-                        "pipeline.start: worktree created but not filed"
-                    );
-                }
-                Ok(created.path)
+                create_pipeline_lane(&cfg, root, Some(issue), env.as_deref())
             })
             .await??
         }
@@ -555,7 +555,7 @@ fn pipeline_exec_env<'a>(cfg: &'a Config, stage_name: &str) -> Result<Option<&'a
 
 fn new_lane_options(
     repo_root: String,
-    issue_id: String,
+    issue_id: Option<String>,
     exec_env: Option<&str>,
 ) -> crate::cmd::wt::NewOptions {
     crate::cmd::wt::NewOptions {
@@ -564,10 +564,33 @@ fn new_lane_options(
         base: None,
         env: exec_env.map(str::to_string),
         profile: None,
-        from_issue: Some(issue_id),
+        from_issue: issue_id,
         exact_branch: false,
         folder: None,
     }
+}
+
+fn create_pipeline_lane(
+    cfg: &Config,
+    repo_root: String,
+    issue_id: Option<String>,
+    exec_env: Option<&str>,
+) -> Result<String> {
+    let config_path = Config::path();
+    let config_dir = config_path.parent().unwrap_or(Path::new(""));
+    let (created, filing_error) = crate::cmd::wt::new_core(
+        cfg,
+        new_lane_options(repo_root, issue_id, exec_env),
+        config_dir,
+    )?;
+    if let Some(error) = filing_error {
+        tracing::warn!(
+            target: "thegn::automation",
+            error = %format!("{error:#}"),
+            "pipeline.start: worktree created but not filed"
+        );
+    }
+    Ok(created.path)
 }
 
 /// Map the floor gate to a refusal. Only a runnable, sandboxed dispatch that
@@ -624,10 +647,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipeline_start_uses_stage_exec_env_for_new_lane_and_pipeline_fallback() {
+    fn pipeline_start_creates_new_lane_with_the_stage_exec_env() {
         use thegn_core::config_pipeline::PipelineStage;
+        use thegn_core::store::WorkspaceStore;
 
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "test"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(thegn_core::util::git_ok(repo.path(), args));
+        }
         let mut cfg = Config::default();
+        cfg.env.insert(
+            "stage-remote".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Local,
+                ..Default::default()
+            },
+        );
+        cfg.env.insert(
+            "default-remote".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Local,
+                ..Default::default()
+            },
+        );
         cfg.pipeline.exec_env = Some("default-remote".into());
         cfg.pipeline.stages = vec![
             PipelineStage {
@@ -653,14 +709,19 @@ mod tests {
             pipeline_exec_env(&cfg, "missing").unwrap_err().to_string(),
             "unknown pipeline stage \"missing\""
         );
-        let options = new_lane_options(
-            "/repo".into(),
-            "linear:THE-7".into(),
+        let path = create_pipeline_lane(
+            &cfg,
+            repo.path().to_string_lossy().into_owned(),
+            None,
             pipeline_exec_env(&cfg, "code").unwrap(),
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(
+            db.worktree_env(&path).unwrap().as_deref(),
+            Some("stage-remote")
         );
-        assert_eq!(options.repo.as_deref(), Some("/repo"));
-        assert_eq!(options.from_issue.as_deref(), Some("linear:THE-7"));
-        assert_eq!(options.env.as_deref(), Some("stage-remote"));
+        assert!(std::path::Path::new(&path).is_dir());
     }
 
     fn cfg_with_stages(names: &[&str]) -> Config {
