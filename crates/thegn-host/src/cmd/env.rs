@@ -1138,6 +1138,23 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 return down_provider(cfg, &env, &p.id, &wt, opts);
             }
+            if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
+                if opts.mode == DownMode::Stop {
+                    anyhow::bail!(
+                        "env down --stop cannot park SSH worktrees; {} is {}",
+                        env.name,
+                        env.placement.label()
+                    );
+                }
+                let wt = super::resolve_worktree(worktree)
+                    .to_string_lossy()
+                    .into_owned();
+                let loc = GitLoc::for_worktree_op(Path::new(&wt), "env down")
+                    .map_err(anyhow::Error::msg)?;
+                if let GitLoc::Remote { path, .. } = loc {
+                    return down_ssh(cfg, &env, &wt, ssh, &path);
+                }
+            }
             if opts.mode == DownMode::Stop {
                 anyhow::bail!(
                     "env down --stop parks provider sandboxes; {} is {}",
@@ -1151,6 +1168,60 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
             outln!("env {} is down", env.name);
         }
     }
+    Ok(())
+}
+
+/// Pull an SSH worktree's commits back, then remove its remote directory and
+/// clear the recorded location so the next `env up` can seed it again.
+fn down_ssh(
+    cfg: &Config,
+    env: &thegn_core::env::Environment,
+    wt: &str,
+    ssh: &thegn_core::placement::SshPlacement,
+    path: &str,
+) -> Result<()> {
+    let (report, dirty) = crate::provider_git::pull_back_ssh(
+        cfg,
+        wt,
+        &env.name,
+        &crate::ssh_seed::ssh_target(ssh),
+        path,
+    )?;
+    outln!("pull-back: {}", report.summary());
+    if dirty != Some(0) {
+        let reason = match dirty {
+            Some(count) => format!("it has {count} uncommitted or untracked path(s)"),
+            None => "its uncommitted state could not be checked".to_string(),
+        };
+        anyhow::bail!(
+            "env down: remote worktree kept at {path}; {reason}. Commit or remove the changes before retrying"
+        );
+    }
+    match report.outcome {
+        crate::provider_git::PullOutcome::UpToDate
+        | crate::provider_git::PullOutcome::FastForwarded { .. } => {}
+        crate::provider_git::PullOutcome::Diverged { .. }
+        | crate::provider_git::PullOutcome::LocalDirty { .. } => {
+            anyhow::bail!(
+                "env down: remote worktree kept at {path}; resolve the pull-back before retrying"
+            )
+        }
+    }
+    let transport = crate::ssh_seed::SshSeed::new(crate::ssh_seed::ssh_target(ssh));
+    let removed = transport.remove_worktree(path)?;
+    let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
+    db.set_worktree_location(wt, "local")
+        .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
+    let recorded = db.location_for(wt)?;
+    anyhow::ensure!(
+        recorded.as_deref() == Some("local"),
+        "env down: removed {path}, but could not record {wt} as local"
+    );
+    outln!(
+        "env {} is down; remote worktree directory {}",
+        env.name,
+        if removed { "removed" } else { "already absent" }
+    );
     Ok(())
 }
 
@@ -1911,6 +1982,31 @@ fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
                 == thegn_core::config::EnvProviderKind::Vercel
             {
                 crate::vercel_pull_marker::clear_for_worktree(cfg, &wt);
+            }
+            Ok(())
+        }
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let loc = thegn_core::remote::GitLoc::for_worktree_op(Path::new(&wt), "env pull")
+                .map_err(anyhow::Error::msg)?;
+            let thegn_core::remote::GitLoc::Remote { path, .. } = loc else {
+                outln!(
+                    "nothing to pull: {} has no recorded remote worktree",
+                    env.name
+                );
+                return Ok(());
+            };
+            let (report, dirty) = crate::provider_git::pull_back_ssh(
+                cfg,
+                &wt,
+                &env.name,
+                &crate::ssh_seed::ssh_target(ssh),
+                &path,
+            )?;
+            outln!("{}", report.summary());
+            if let Some(count) = dirty.filter(|count| *count > 0) {
+                msg::warn(&format!(
+                    "SSH worktree has {count} uncommitted or untracked path(s); they remain on the remote"
+                ));
             }
             Ok(())
         }
@@ -3736,6 +3832,168 @@ mod set_location_tests {
             .expect("reconcile succeeds");
         let stored = db.location_for(&wt).expect("read location");
         assert!(stored.as_deref().unwrap_or("").is_empty(), "{stored:?}");
+    }
+}
+
+#[cfg(test)]
+mod ssh_down_tests {
+    use super::down_ssh;
+    use std::path::Path;
+    use std::process::Command;
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
+    use thegn_core::placement::{Placement, SshPlacement, TransportKind};
+    use thegn_core::remote::{GitLoc, SshTarget};
+    use thegn_core::store::WorkspaceStore;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn prepare(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        git(&local, &["init", "-q", "-b", "main"]);
+        git(&local, &["config", "user.name", "SSH Down Test"]);
+        git(
+            &local,
+            &["config", "user.email", "ssh-down@example.invalid"],
+        );
+        std::fs::write(local.join("base"), "base\n").unwrap();
+        git(&local, &["add", "base"]);
+        git(&local, &["commit", "-q", "-m", "base"]);
+        let main = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["update-ref", "refs/remotes/origin/main", &main]);
+        git(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&local, &["checkout", "-q", "-b", "lane"]);
+        git(
+            &local,
+            &[
+                "clone",
+                "--quiet",
+                local.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(&remote, &["checkout", "-q", "-b", "lane", "origin/lane"]);
+        git(&remote, &["config", "user.name", "SSH Down Test"]);
+        git(
+            &remote,
+            &["config", "user.email", "ssh-down@example.invalid"],
+        );
+        let target = SshTarget::plain("127.0.0.1".into(), 22, false);
+        let location = GitLoc::remote_db_string_for(&target, remote.to_str().unwrap());
+        Db::open()
+            .unwrap()
+            .put_worktree(
+                "test",
+                local.to_str().unwrap(),
+                local.to_str().unwrap(),
+                "lane",
+                Some(&location),
+                None,
+            )
+            .unwrap();
+        (local, remote)
+    }
+
+    fn fake_ssh(root: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor arg do remote=$arg; done\nexec /bin/sh -c \"$remote\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn placement() -> SshPlacement {
+        SshPlacement::plain("127.0.0.1".into(), 22, false, TransportKind::Ssh)
+    }
+
+    fn environment() -> thegn_core::env::Environment {
+        thegn_core::env::Environment {
+            name: "ssh-test".into(),
+            placement: Placement::Ssh(placement()),
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_pulls_then_removes_and_divergence_keeps_remote_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = prepare(root.path());
+        std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &placement(),
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
+        assert!(!remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+
+        let diverged = root.path().join("diverged");
+        let (local, remote) = prepare(&diverged);
+        std::fs::write(local.join("local"), "local commit\n").unwrap();
+        git(&local, &["add", "local"]);
+        git(&local, &["commit", "-q", "-m", "local commit"]);
+        let local_head = git(&local, &["rev-parse", "HEAD"]);
+        std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let error = down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &placement(),
+            remote.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("remote worktree kept at"));
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
+        assert!(remote.exists());
     }
 }
 

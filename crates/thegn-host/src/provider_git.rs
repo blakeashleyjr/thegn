@@ -867,6 +867,107 @@ pub(crate) fn pull_back(
     pull_back_counted(cfg, worktree, env_name).map(|(report, _)| report)
 }
 
+/// Pull commits from a plain SSH worktree using the same branch, policy, and
+/// fast-forward gates as a provider pull-back.
+pub(crate) fn pull_back_ssh(
+    cfg: &Config,
+    worktree: &str,
+    env_name: &str,
+    ssh: &thegn_core::remote::SshTarget,
+    workdir: &str,
+) -> anyhow::Result<CountedPull> {
+    let _lock = pull_lock(worktree)?;
+    let wt = Path::new(worktree);
+    let branch = git_read(wt, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .context("read the local branch for SSH pull-back")?;
+    anyhow::ensure!(
+        !branch.is_empty(),
+        "{worktree} is not on a branch; nothing to pull into"
+    );
+    let default_branch = thegn_core::worktree::default_branch_checked(wt);
+    let merge_target = crate::integrate::main_checkout(wt)
+        .map(|root| cfg.repo_merge_queue(&root).target_branch)
+        .unwrap_or_else(|| cfg.merge_queue.target_branch.clone());
+    check_pull_target(
+        &branch,
+        default_branch.as_deref().map_err(String::as_str),
+        &merge_target,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let known_default = match &default_branch {
+        Ok(branch) => Some(branch.as_str()),
+        Err(_) => None,
+    };
+    let git = env_git_policy(cfg, env_name);
+    check_pull_policy(&git, &branch, known_default, &merge_target).map_err(anyhow::Error::msg)?;
+    let local_tip = branch_tip(wt, &branch)?;
+    let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
+    let dir = stage_dir_with(&transport)?;
+    let out_path = syncstate::staged_artifact_path(&dir, "pull.bundle");
+    let script = syncstate::pull_back_script(workdir, &local_tip, &out_path);
+    let result = (|| {
+        let (code, output) = transport
+            .sh(&script)
+            .context("bundle the SSH worktree commits")?;
+        let markers = syncstate::parse_pull_markers(&output).map_err(|reason| {
+            anyhow::anyhow!(
+                "{reason} (exit {code}): {}",
+                crate::provision_recover::stderr_gist(&output)
+            )
+        })?;
+        anyhow::ensure!(
+            code == 0,
+            "the SSH pull-back script exited {code}: {}",
+            crate::provision_recover::stderr_gist(&output)
+        );
+        match markers.bundle_bytes {
+            None => Ok((PullOutcome::UpToDate, markers.dirty)),
+            Some(size) => {
+                anyhow::ensure!(
+                    size <= MAX_PULL_BUNDLE_BYTES,
+                    "the SSH worktree bundle is {} MiB, over the {} MiB pull cap",
+                    size.div_ceil(MIB),
+                    MAX_PULL_BUNDLE_BYTES / MIB
+                );
+                let bytes = transport
+                    .read(&out_path, MAX_PULL_BUNDLE_BYTES as usize)
+                    .with_context(|| format!("download {out_path} from the SSH worktree"))?;
+                anyhow::ensure!(
+                    bytes.len() as u64 == size,
+                    "the downloaded SSH bundle is {} bytes, the remote reported {size}",
+                    bytes.len()
+                );
+                let tmp = tempfile::Builder::new().prefix("tg-pull-").tempdir()?;
+                let local_bundle = tmp.path().join("pull.bundle");
+                std::fs::write(&local_bundle, &bytes)
+                    .with_context(|| format!("write {}", local_bundle.display()))?;
+                apply_pulled_bundle(wt, &branch, &local_tip, &local_bundle, &markers.head)
+                    .map(|outcome| (outcome, markers.dirty))
+            }
+        }
+    })();
+    remove_stage_dir_with(&transport, &dir);
+    let (outcome, dirty) = result?;
+    let push = match (
+        &outcome,
+        push_decision(&git, &branch, known_default, &merge_target),
+    ) {
+        (PullOutcome::FastForwarded { .. }, Some(Ok(()))) => Some(push_lane_branch(wt, &branch)),
+        (PullOutcome::FastForwarded { .. }, Some(Err(refusal))) => {
+            Some(format!("not pushed: {refusal}"))
+        }
+        _ => None,
+    };
+    Ok((
+        PullReport {
+            branch,
+            outcome,
+            push,
+        },
+        dirty,
+    ))
+}
+
 /// Whether a stored `location` value is a managed-provider location. Ssh
 /// locations are not: their worktree path lives on the remote, so there is no
 /// local checkout to fall back to.
@@ -1469,8 +1570,8 @@ mod tests {
     use super::{
         MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome, PullReport, SeedTransport,
         apply_pulled_bundle, branch_tip, bundle_branch, check_pull_policy, check_pull_target,
-        classify_pull, is_protected_branch, land_binding, no_exec_channel_message, pull_ref_for,
-        push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
+        classify_pull, is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh,
+        pull_ref_for, push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
         try_begin_pull,
     };
     use std::path::Path;
@@ -1822,6 +1923,144 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(script);
         run(&mut cmd)
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh(scratch: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = scratch.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor arg do remote=$arg; done\nexec /bin/sh -c \"$remote\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn ssh_pull_repos(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        git(&local, &["init", "-q", "-b", "main"]);
+        git(&local, &["config", "user.name", "SSH Pull Test"]);
+        git(
+            &local,
+            &["config", "user.email", "ssh-pull@example.invalid"],
+        );
+        std::fs::write(local.join("base.txt"), "base\n").unwrap();
+        git(&local, &["add", "base.txt"]);
+        git(&local, &["commit", "-q", "-m", "base"]);
+        let main = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["update-ref", "refs/remotes/origin/main", &main]);
+        git(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&local, &["checkout", "-q", "-b", "lane"]);
+        git(
+            &local,
+            &[
+                "clone",
+                "--quiet",
+                local.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(&remote, &["checkout", "-q", "-b", "lane", "origin/lane"]);
+        (local, remote)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_pull_back_fast_forwards_a_remote_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        git(&remote, &["config", "user.name", "SSH Pull Test"]);
+        git(
+            &remote,
+            &["config", "user.email", "ssh-pull@example.invalid"],
+        );
+        std::fs::write(remote.join("remote.txt"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote.txt"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        let (report, dirty) = pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .expect("SSH worktree pull succeeds");
+        assert_eq!(dirty, Some(0));
+        assert!(
+            matches!(report.outcome, PullOutcome::FastForwarded { .. }),
+            "{report:?}"
+        );
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_pull_back_keeps_a_diverged_remote_head_out_of_the_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        for repo in [&local, &remote] {
+            git(repo, &["config", "user.name", "SSH Pull Test"]);
+            git(repo, &["config", "user.email", "ssh-pull@example.invalid"]);
+        }
+        std::fs::write(local.join("local.txt"), "local commit\n").unwrap();
+        git(&local, &["add", "local.txt"]);
+        git(&local, &["commit", "-q", "-m", "local commit"]);
+        let local_head = git(&local, &["rev-parse", "HEAD"]);
+        std::fs::write(remote.join("remote.txt"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote.txt"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let (report, dirty) = pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .expect("divergence is reported without moving the lane branch");
+        assert_eq!(dirty, Some(0));
+        assert!(matches!(report.outcome, PullOutcome::Diverged { .. }));
+        assert!(report.summary().contains("not a descendant"));
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_worktree_removal_reports_removed_and_absent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = root.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("work.txt"), "preserve until pull\n").unwrap();
+        let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
+        let transport = crate::ssh_seed::SshSeed::new(ssh);
+
+        assert!(transport.remove_worktree(remote.to_str().unwrap()).unwrap());
+        assert!(!remote.exists());
+        assert!(!transport.remove_worktree(remote.to_str().unwrap()).unwrap());
+        assert!(transport.remove_worktree("/").is_err());
     }
 
     #[test]
