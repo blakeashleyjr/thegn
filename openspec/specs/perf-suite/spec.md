@@ -109,6 +109,7 @@ when fewer than 100 samples were collected.
 - **WHEN** a preflight or bounded measurement stage exits nonzero
 - **THEN** the harness writes `manifest.json` and `summary.md` before exiting
 - **AND** both artifacts name the failed stage and preserve the original exit status
+- **AND** a completed run marks every nonzero recorded stage as failed in both artifacts
 
 ### Requirement: The perf harness isolates agent homes and disables token scans
 
@@ -138,7 +139,9 @@ An opt-in token-rollup run MAY enable them explicitly with
 
 The flood harness SHALL wait for each quiet-pane marker's exact file append
 before sending the next marker, while retaining the byte-exact history and
-rendered-stream correctness gates. A failed marker gate SHALL identify the
+rendered-stream correctness gates. It SHALL allow a bounded delay for the
+rendered echo to reach the captured PTY transcript after the command is
+acknowledged. A failed marker gate SHALL identify the
 target pane and first missing or corrupted marker, and include expected and
 observed marker history.
 
@@ -147,19 +150,22 @@ observed marker history.
 - **WHEN** a marker command is delayed but eventually appends its expected line
 - **THEN** the harness waits for that append before sending the next marker
 - **AND** it still fails if the final history is missing, reordered, or not rendered
+- **AND** a delayed transcript echo inside the bounded wait passes
 
 ### Requirement: Daemon thread growth excludes initial lazy worker startup
 
 For `soak-daemon`, the daemon thread-growth baseline SHALL be taken after its
 live thread count is stable for five one-second samples, with a bounded wait.
-The measured soak window SHALL continue to fail when thread growth exceeds the
-fixed ceiling.
+The daemon-only growth ceiling SHALL default to the host's online CPU count,
+allowing for lazy Tokio worker creation, and an explicit ceiling MAY override
+it. The UI host's thread growth SHALL not be used for this daemon scenario.
 
 #### Scenario: Tokio workers start lazily on initial pane traffic
 
 - **WHEN** the daemon adds workers during initial pane traffic and then stabilizes
 - **THEN** those startup workers are included in the baseline, not counted as soak growth
 - **AND** any growth during the subsequent measurement window remains gated
+- **AND** the gate counts daemon threads only, against the online-CPU ceiling
 
 ### Requirement: Input and CPU accounting preserve observed work
 

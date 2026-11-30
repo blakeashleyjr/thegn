@@ -2585,6 +2585,19 @@
       "summary": "Help pages audited against the current CLI, keys and config keys for launch."
     },
     {
+      "change": "the-2784-perf-harness-host-assumptions",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2784",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "THE-2784 lane change.",
+      "delivered_at": "2026-11-30"
+    },
+    {
       "change": "the-2797-sprites-cost-fleet-list",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

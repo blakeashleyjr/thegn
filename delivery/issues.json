@@ -1067,6 +1067,13 @@
       ]
     },
     {
+      "issue": "THE-2784",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-2784-perf-harness-host-assumptions"
+      ]
+    },
+    {
       "issue": "THE-2785",
       "project": "Host Lifecycle & Reliability",
       "changes": [

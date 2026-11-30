@@ -40,6 +40,8 @@
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test/perf/lib/thread-growth-ceiling.sh disable=SC1091
+source "$HERE/lib/thread-growth-ceiling.sh"
 
 # Two sampling backends, because the 0%-idle invariant is the hardest contract
 # this project has and "unmeasured on that platform" is not a state it should be
@@ -103,6 +105,9 @@ CHILD_GROWTH_CEILING=4
 # Measured on a 14-worktree fixture: +2 over an 8s window, +1 over 45s — churn,
 # not accumulation (a real leak would scale with the window, not shrink).
 FD_GROWTH_CEILING=8
+# General host growth is small and remains fixed. The daemon's Tokio pool can
+# lazily add one worker per available CPU as pane traffic reaches it, so its
+# ceiling is derived from the online CPU count below.
 THREAD_GROWTH_CEILING=2
 # Absolute ceilings across the window (the incident: 74 descriptors on thegn.db
 # and its WAL, threads 53 -> 71 in 10 s). Measured on 2026-10-20 (release,
@@ -147,6 +152,7 @@ SPAWN_STRACE_FLAGS="-f -qq --seccomp-bpf -ttt -s 4096 -e signal=none -e trace=ex
 RECORD=0
 JSON_ONLY=0
 BASELINE_DIR="$HERE/baselines"
+THREAD_GROWTH_CEILING_GIVEN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -196,6 +202,7 @@ while [ $# -gt 0 ]; do
     ;;
   --thread-growth-ceiling)
     THREAD_GROWTH_CEILING="$2"
+    THREAD_GROWTH_CEILING_GIVEN=1
     shift 2
     ;;
   --syscr-rate-ceiling)
@@ -237,6 +244,12 @@ while [ $# -gt 0 ]; do
     ;;
   esac
 done
+
+# A Tokio worker can be created lazily for each available CPU. Use the host's
+# online CPU count as the daemon growth ceiling unless a caller explicitly
+# supplies one. This is intentionally scoped to the daemon gate below.
+THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
+  "$THREAD_GROWTH_CEILING_GIVEN" "$THREAD_GROWTH_CEILING")"
 
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
@@ -1278,8 +1291,10 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     "children accumulating across a settled window"
   res_check fd_growth "$FD_GROWTH" "$FD_GROWTH_CEILING" \
     "descriptors accumulating across a settled window (db $FDDB0->$FDDB1, procfs $FDPR0->$FDPR1, sock $FDSK0->$FDSK1, pipe $FDPI0->$FDPI1)"
-  res_check thread_growth "$THREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
-    "threads accumulating across a settled window (THE-448 leaks one per launch)"
+  if [ "$SCENARIO" != soak-daemon ]; then
+    res_check thread_growth "$THREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
+      "host threads accumulating across a settled window (THE-448 leaks one per launch)"
+  fi
   res_check db_fds "$((FDDB0 > FDDB1 ? FDDB0 : FDDB1))" "$DB_FD_CEILING" \
     "thegn.db descriptors (main + WAL + shm) over the absolute ceiling (THE-700: 74 in the incident)"
   res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
@@ -1310,7 +1325,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
       "daemon descriptors accumulating across a settled window"
     res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$THREAD_GROWTH_CEILING" \
-      "daemon threads accumulating across a settled window"
+      "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
   elif [ "$SCENARIO" = soak-daemon ]; then
     # A gate that silently measures nothing is worse than no gate: this scenario
     # exists ONLY to watch the daemon, so not finding one is a failure of the

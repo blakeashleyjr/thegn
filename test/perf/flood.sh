@@ -84,6 +84,8 @@ source "$HERE/lib/fixture.sh"
 source "$HERE/../lib/pty.sh"
 # shellcheck source=test/perf/lib/marker-ack.sh disable=SC1091
 source "$HERE/lib/marker-ack.sh"
+# shellcheck source=test/perf/lib/wait-for-text.sh disable=SC1091
+source "$HERE/lib/wait-for-text.sh"
 
 BIN="${TG_PERF_BIN:-target/release/thegn}"
 WORKTREES="${TG_PERF_WORKTREES:-8}"
@@ -418,6 +420,14 @@ for _ in $(seq 1 "$TAB_SWITCHES"); do
   sleep "$(awk "BEGIN{print $BURST_GAP_MS/1000}")"
 done
 
+# Give the transcript a bounded chance to catch up while the PTY session is
+# still open. Command acknowledgment precedes rendering, especially while the
+# flooders have filled the reader backlog.
+ECHO_OK=0
+if perf_wait_for_text "$TSCRIPT" 'TG-QUIET-' "$((MARKER_ACK_MS / 100))" 0.1; then
+  ECHO_OK=1
+fi
+
 exec 3>&- # close the key channel; thegn exits on its bench window
 wait "$LAUNCHER" 2>/dev/null || true
 
@@ -513,10 +523,6 @@ fi
 # typescript directly — no strip and no `grep -q` (it exits at the first
 # match, the upstream pipe dies of SIGPIPE, and pipefail turns a PASS into
 # a fail).
-ECHO_OK=0
-if [ -f "$TSCRIPT" ] && grep -a 'TG-QUIET-' "$TSCRIPT" >/dev/null; then
-  ECHO_OK=1
-fi
 if [ "$ECHO_OK" != 1 ] && [ -z "$FAILED_MARKER" ]; then
   FAILED_MARKER=rendered-echo
 fi

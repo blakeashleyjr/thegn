@@ -248,6 +248,11 @@ idle = {n: load(f"idle-{n}.json") for n in (1, 8, 32)}
 soak = {n: load(f"soak-daemon-{n}.json") for n in (1, 8, 32)}
 flood = load("flood.json")
 flood_exit = int((out / "flood.exit").read_text(encoding="utf-8").strip())
+stage_results = {
+    path.name[:-5]: int(path.read_text(encoding="utf-8").strip())
+    for path in sorted(out.glob("*.exit"))
+}
+failed_stages = [name for name, status in stage_results.items() if status != 0]
 def hyperfine_result(name):
     """Normalise hyperfine 1.x (times/mean/median) and 2.x (measurements/summary) exports."""
     result = load(name)["results"][0]
@@ -261,6 +266,7 @@ def hyperfine_result(name):
 cold = hyperfine_result("launch-cold.json")
 warm = hyperfine_result("launch-warm.json")
 manifest = {
+    "run_status": "failed" if failed_stages else "passed",
     "run_date_utc": os.environ["THEGN_RUN_DATE"],
     "binary": os.environ["THEGN_BINARY"],
     "binary_version": os.environ["THEGN_VERSION_TEXT"].strip(),
@@ -274,6 +280,9 @@ manifest = {
     "terminal": os.environ["THEGN_TERMINAL"],
     "geometry": os.environ["THEGN_GEOMETRY"],
     "worktree_counts": [1, 8, 32],
+    "stages": {name: {"status": "passed" if status == 0 else "failed", "exit_code": status}
+               for name, status in stage_results.items()},
+    "failed_stages": failed_stages,
     "cache_state": {"launch_cold": "fresh XDG_STATE_HOME before each run", "launch_warm": "reused XDG_STATE_HOME"},
     "launch_runs": 30,
     "launch_warmups": 3,
@@ -292,6 +301,15 @@ def percentile(value, count):
 
 lines = [
     "# Release performance claim run",
+    "",
+    f"- Status: **{manifest['run_status']}**",
+    "",
+    "| Stage | Status | Exit |",
+    "| --- | --- | ---: |",
+]
+for name, status in stage_results.items():
+    lines.append(f"| {name} | {'passed' if status == 0 else 'failed'} | {status} |")
+lines.extend([
     "",
     f"- Binary version: `{manifest['binary_version']}`",
     f"- Run date: `{manifest['run_date_utc']}`",
