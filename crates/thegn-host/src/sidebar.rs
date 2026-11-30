@@ -1877,6 +1877,22 @@ fn push_pipeline_group(
     lanes: &[crate::sidebar_pipeline::Lane],
     context: PipelineGroupContext<'_>,
 ) {
+    // Preserve unresolved leaves while any roster row for the path is
+    // unsettled. Once every row is terminal, an unresolved leaf is only stale
+    // history; remove it before computing headers and child counts.
+    let lanes: Vec<_> = lanes
+        .iter()
+        .filter_map(|lane| {
+            let mut lane = lane.clone();
+            lane.worktrees.retain(|worktree| {
+                !worktree.settled
+                    || context
+                        .lane_targets
+                        .contains_key(&crate::sidebar_pipeline::path_identity(&worktree.path))
+            });
+            (!lane.worktrees.is_empty()).then_some(lane)
+        })
+        .collect();
     if lanes.is_empty() {
         return;
     }
@@ -5499,6 +5515,7 @@ mod tests {
                     path: (*wt).into(),
                     name: thegn_core::util::basename(wt).to_string(),
                     at_ms: 1_000 + i as i64,
+                    settled: false,
                 })
                 .collect(),
         }
@@ -5966,6 +5983,59 @@ mod tests {
             .find(|r| r.kind == RowKind::PipelineWorktree && r.label == "tg-gone")
             .expect("row is still emitted");
         assert!(mirror.tab_target.is_none());
+    }
+
+    #[test]
+    fn a_finished_lane_leaf_with_no_target_is_not_rendered() {
+        let s = session(vec![tab("app/home", "/wt/home")], 0);
+        let mut finished = lane("THE-74", &["/wt/tg-gone"]);
+        finished.finished = true;
+        finished.worktrees[0].settled = true;
+        let rows = build_rows(
+            &s,
+            &app_workspace(),
+            &ViewState::default(),
+            &lane_status(vec![finished]),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(
+            rows.iter().all(|row| {
+                !matches!(
+                    row.kind,
+                    RowKind::PipelineGroup | RowKind::PipelineLane | RowKind::PipelineWorktree
+                )
+            }),
+            "the settled unresolved leaf and its now-empty headers are omitted"
+        );
+    }
+
+    #[test]
+    fn hiding_a_settled_leaf_keeps_pipeline_child_counts_accurate() {
+        let s = session(vec![tab("app/home", "/wt/home")], 0);
+        let mut lane = lane("THE-74", &["/wt/home", "/wt/tg-gone"]);
+        lane.worktrees[1].settled = true;
+        let rows = build_rows(
+            &s,
+            &app_workspace(),
+            &ViewState::default(),
+            &lane_status(vec![lane]),
+            &[],
+            &[],
+            &[],
+        );
+        let group = rows
+            .iter()
+            .find(|row| row.kind == RowKind::PipelineGroup)
+            .expect("the resolved worktree keeps the Pipelines group");
+        let lane = rows
+            .iter()
+            .find(|row| row.kind == RowKind::PipelineLane)
+            .expect("the resolved worktree keeps the lane");
+        assert_eq!(group.child_count, 1);
+        assert_eq!(lane.child_count, 1);
+        assert!(rows.iter().all(|row| row.label != "tg-gone"));
     }
 
     #[test]

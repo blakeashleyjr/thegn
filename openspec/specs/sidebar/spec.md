@@ -491,6 +491,13 @@ ambiguous and ignored. A lane that resolves to no project SHALL contribute no
 rows to the tree; it remains on the pipeline board, which is the complete view
 of the roster.
 
+Within an attributed lane, a worktree leaf with no live-session or registered
+worktree target SHALL be omitted when every dispatch row in that lane naming
+the path has a terminal status. An unresolved leaf with any nonterminal or
+unknown row SHALL remain visible and inert. Empty lane and `Pipelines` headers
+left by omitted leaves SHALL also be omitted, with child counts reflecting the
+remaining rows.
+
 The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
@@ -508,6 +515,19 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 - **WHEN** a lane's only worktree is not in the session or the database, but
   sits in the directory holding that project's registered worktrees
 - **THEN** the lane files under that project
+
+#### Scenario: A finished unresolved worktree is hidden
+
+- **WHEN** a lane's worktree has no live-session or registered target and all
+  dispatch rows naming that path are terminal
+- **THEN** its leaf is omitted, along with any now-empty lane or `Pipelines`
+  headers
+
+#### Scenario: An unsettled unresolved worktree stays visible
+
+- **WHEN** a lane's worktree has no live-session or registered target and at
+  least one dispatch row naming that path is nonterminal or unknown
+- **THEN** its inert leaf remains visible
 
 #### Scenario: An unattributable lane is left out of the tree
 
