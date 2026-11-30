@@ -846,6 +846,13 @@
       "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
     },
     {
+      "issue": "THE-2481",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2481"
+      ]
+    },
+    {
       "issue": "THE-2486",
       "project": "Client API & Remote Access",
       "changes": [
@@ -878,6 +885,13 @@
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
         "restore-darwin-pinned-directory-listing"
+      ]
+    },
+    {
+      "issue": "THE-2599",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bare-lane-owner-marker"
       ]
     },
     {

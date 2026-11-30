@@ -2548,6 +2548,19 @@
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
     },
     {
+      "change": "the-2481",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2481",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-2481 lane change.",
+      "delivered_at": "2026-11-30"
+    },
+    {
       "change": "the-250c-compose-runtime-attestation",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
