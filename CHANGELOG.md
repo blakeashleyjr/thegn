@@ -9,9 +9,27 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Security
 
-- Plugins are refused before launch unless the user explicitly opts into
-  unrestricted native execution; subprocess filesystem, network, and process
-  isolation is not yet available.
+- Plugins are refused at launch unless their `[[plugins]]` entry sets `trusted_native = true`, because plugin filesystem, network and process isolation is not available yet. Add the flag to keep using a plugin you trust.
+
+## [0.1.0-alpha.152] — 2026-11-30
+
+A quieter launch, a correct cursor, clearer install steps, and pipeline lanes that can run on a remote environment.
+
+### Added
+
+- Pipeline lanes can pick an execution environment: `[pipeline].exec_env` sets the default and a stage's `exec_env` overrides it, using the same placement path as `thegn wt new --env`.
+
+### Changed
+
+- The usage token rollup starts at least 60 seconds after launch instead of scanning agent transcripts during startup.
+- With a shared Cargo target root, each worktree builds into its own subdirectory, so artifacts from one checkout never satisfy a build of another; sccache still shares compiler results.
+
+### Fixed
+
+- The focused pane's cursor shows at its real position again, with its shape and blink, and is hidden while a frame is painted.
+- A first launch in a fresh repository no longer stops at a raw merge-guard hook prompt before the first frame.
+- Install docs cover the bundled `thegn-musl` bridge, checksum verification with curl and sha256sum (no `gh` required), and removing the bridge on uninstall.
+- The performance harness isolates agent homes and disables token rollups, and the Linux idle row in the results file is corrected.
 
 ## [0.1.0-alpha.151] — 2026-11-30
 
