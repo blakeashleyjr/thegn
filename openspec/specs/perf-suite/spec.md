@@ -94,6 +94,7 @@ when fewer than 100 samples were collected.
 
 - **WHEN** the flood harness launches each flood command
 - **THEN** it waits for that pane's command acknowledgment before navigating away
+- **AND** it waits for the quiet pane's shell acknowledgment before sending markers
 - **AND** it does not report a low-throughput run when a flood command never started
 
 #### Scenario: Flood correctness fails during a claim run

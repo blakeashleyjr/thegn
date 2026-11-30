@@ -3,7 +3,8 @@
 ## Changes
 
 - `test/perf/flood.sh` now waits for a per-pane shell readiness file before
-  starting each flood command. The alpha.150 Linux 32-worktree runs recorded
+  starting each flood command and before sending markers to the quiet pane.
+  The alpha.150 Linux 32-worktree runs recorded
   exactly 14,212 bytes while all 25 rollups reported only about 2.6 KB/s; this
   is consistent with typing flood commands before pane shells were ready. The
   readiness probe makes startup ordering explicit and prevents an idle run from
@@ -28,11 +29,11 @@ changed.
 - `shellcheck test/perf/claim-run.sh test/perf/flood.sh test/perf/cpu-sample.sh`:
   passed.
 - `git diff --check`: passed.
-- Mac bridge `cargo clippy -p thegn-host --all-targets -- -D warnings` and
-  `cargo nextest run -p thegn-host --lib rollup`: both blocked before shipping
-  changes. `macrun.sh` reported `Bad owner or permissions on
-/home/blake/.ssh/config` and could not read the Mac remote repository. No
-  cargo command was run locally.
+- Mac bridge `bash test/perf/lib/test_claim_run_failure.sh`: blocked before
+  shipping changes. `macrun.sh` reported `Bad owner or permissions on
+  /home/blake/.ssh/config` and could not read the Mac remote repository. No
+  cargo command was run locally; this change modifies shell scripts and OpenSpec
+  only.
 - The issue's `just agent-context THE-2811` lookup reported that the issue was
   outside its active inventory and could not be loaded from Linear. AgentMemory
   tools are not exposed in this session; this handoff records the evidence.

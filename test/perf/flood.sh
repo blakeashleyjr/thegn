@@ -241,7 +241,7 @@ else
   BUILD_MS=0
   FLOOD_PHASE_MS=$((FLOODS * 800))
 fi
-RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + FLOODS * FLOOD_READY_TIMEOUT_S * 1000 + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
+RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + (FLOODS + 1) * FLOOD_READY_TIMEOUT_S * 1000 + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
 DEADLINE_S=$(((RUN_MS / 1000) + 15))
 # Precomputed second-valued sleeps: the key loops below fire up to ~64 of them,
 # and a fresh awk per sleep would put harness noise inside the measurement.
@@ -291,19 +291,23 @@ keys() { # write raw bytes to the outer pty master via script's stdin
   printf '%b' "$1" >&3 2>/dev/null || true
 }
 
-flood_start() { # pane label, unique readiness filename
+shell_ready() { # pane label, unique readiness filename
   local pane="$1" ready_name="$2" expected="$PERF_TMP/flood-ready.expected"
   printf 'TG-FLOOD-READY-%s' "$ready_name" >"$expected"
   for _ in $(seq 1 "$FLOOD_READY_TIMEOUT_S"); do
     keys "printf '%s' 'TG-FLOOD-READY-$ready_name' > \"\$HOME/$ready_name\"\r"
     if perf_wait_for_file_match "$HOME/$ready_name" "$expected" 10 0.1; then
-      keys "$FLOOD_COMMAND\r"
-      sleep 0.4
       return 0
     fi
   done
   echo "flood: $pane did not acknowledge shell readiness within ${FLOOD_READY_TIMEOUT_S}s" >&2
   return 1
+}
+
+flood_start() { # pane label, unique readiness filename
+  shell_ready "$1" "$2" || return 1
+  keys "$FLOOD_COMMAND\r"
+  sleep 0.4
 }
 
 sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
@@ -371,14 +375,22 @@ fi
 # near this file: it exits at the first match, the upstream pipe dies of
 # SIGPIPE, and pipefail turns a PASS into a fail.
 sleep 0.5
+if [ "$MODE" = many-panes ]; then
+  QUIET_PANE="pane-$PANES"
+else
+  QUIET_PANE="worktree-$((FLOODS + 1))"
+fi
+shell_ready "$QUIET_PANE" "quiet-pane" || exit 1
 QUIET_LOG="$HOME/quiet.log"
 QUIET_EXPECTED="$PERF_TMP/quiet.expected"
 : >"$QUIET_EXPECTED"
 printf 'TG-QUIET-0\n' >>"$QUIET_EXPECTED"
 QUIET_DELIVERY_OK=1
+FAILED_MARKER=""
 keys "echo \"TG-QUIET-0\">>\"\$HOME/quiet.log\"; echo TG-QUIET-0\r"
 if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
   QUIET_DELIVERY_OK=0
+  FAILED_MARKER=TG-QUIET-0
 fi
 for i in $(seq 1 "$MARKERS"); do
   [ "$QUIET_DELIVERY_OK" = 1 ] || break
@@ -386,6 +398,7 @@ for i in $(seq 1 "$MARKERS"); do
   keys "echo \"TG-QUIET-$i\">>\"\$HOME/quiet.log\"; echo TG-QUIET-$i\r"
   if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
     QUIET_DELIVERY_OK=0
+    FAILED_MARKER="TG-QUIET-$i"
   fi
 done
 
@@ -477,17 +490,22 @@ QUIET_OK=0
 if [ "$QUIET_DELIVERY_OK" = 1 ] && [ -f "$QUIET_LOG" ] && cmp -s "$QUIET_LOG" "$QUIET_EXPECTED"; then
   QUIET_OK=1
 fi
-QUIET_PANE="worktree-$((FLOODS + 1))"
-if [ "$MODE" = many-panes ]; then QUIET_PANE="pane-$PANES"; fi
-FAILED_MARKER=""
-if [ "$QUIET_DELIVERY_OK" != 1 ]; then
-  for i in $(seq 0 "$MARKERS"); do
-    expected_prefix="$(head -n $((i + 1)) "$QUIET_EXPECTED")"
-    if ! perf_wait_for_file_match "$QUIET_LOG" <(printf '%s\n' "$expected_prefix") 1 0; then
-      FAILED_MARKER="TG-QUIET-$i"
-      break
-    fi
-  done
+if [ "$QUIET_OK" != 1 ] && [ -z "$FAILED_MARKER" ]; then
+  FAILED_MARKER="$(python3 - "$QUIET_LOG" "$QUIET_EXPECTED" <<'PY'
+import sys
+from pathlib import Path
+
+actual_path, expected_path = map(Path, sys.argv[1:])
+actual = actual_path.read_text(encoding="utf-8").splitlines() if actual_path.exists() else []
+expected = expected_path.read_text(encoding="utf-8").splitlines()
+for index, marker in enumerate(expected):
+    if index >= len(actual) or actual[index] != marker:
+        print(marker)
+        break
+else:
+    print("extra-or-truncated-history")
+PY
+)"
 fi
 # The echo marker must reach the rendered output stream: the quiet pane's
 # bytes still arrive under flood. The marker text is plain cells, so grep the
