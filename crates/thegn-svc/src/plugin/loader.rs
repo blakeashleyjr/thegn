@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::plugin_api::{
     API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT, HostContract,
-    NativeTrust, NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
+    NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
 };
 
 pub use thegn_core::plugin_api::MAX_PLUGIN_TIMEOUT_SECS;
@@ -191,12 +191,10 @@ pub fn admit(cfg: &Config, config_dir: &Path) -> AdmittedPluginSet {
         }
         let decision = if !plugin.spec.enabled {
             PluginDecision::Disabled
-        } else if let Some(problem) = native_trust_refusal(&plugin) {
-            PluginDecision::RefusedUntrusted(problem)
         } else {
             let negotiated = negotiate(&plugin.spec);
             let mut problems = check_spec_fields(&plugin);
-            match negotiated {
+            let validated = match negotiated {
                 Ok(manifest) => {
                     problems.extend(manifest.rejected_contributions.iter().map(|rejected| {
                         SpecProblem {
@@ -221,6 +219,13 @@ pub fn admit(cfg: &Config, config_dir: &Path) -> AdmittedPluginSet {
                     });
                     PluginDecision::Invalid(problems)
                 }
+            };
+            match validated {
+                PluginDecision::Admitted(manifest) => native_trust_refusal(&plugin).map_or(
+                    PluginDecision::Admitted(manifest),
+                    PluginDecision::RefusedUntrusted,
+                ),
+                other => other,
             }
         };
         plugins.push(AdmittedPlugin {
@@ -744,23 +749,38 @@ pub fn check_loaded(loaded: &[LoadedPlugin], broken: Vec<SpecProblem>) -> Vec<Sp
     out
 }
 
-/// Refuse one enabled capability-gated plugin without rejecting its peers.
+/// Refuse one enabled native plugin until subprocess isolation is available.
 pub fn native_trust_refusal(plugin: &LoadedPlugin) -> Option<SpecProblem> {
-    if !plugin.spec.enabled {
+    if !plugin.spec.enabled || plugin.spec.trusted_native {
         return None;
     }
-    let NativeTrust::Refused { gated_by } = plugin.spec.native_trust() else {
-        return None;
-    };
+    let declared = plugin
+        .spec
+        .manifest
+        .capabilities
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     let problem = if plugin.dir.is_some() {
         format!(
-            "refused: declares {} but capabilities do not sandbox native plugin code; move this plugin directory out of plugins/ (or remove its plugin.toml), then declare it as a [[plugins]] entry with absolute command and cwd paths and trusted_native = true to run it with your full user authority",
-            gated_by.join(", ")
+            concat!(
+                "refused: this host does not enforce filesystem, network, or process ",
+                "restrictions for plugin capabilities [{}]; move this plugin directory ",
+                "out of plugins/ (or remove its plugin.toml), then declare it as a ",
+                "[[plugins]] entry with absolute command and cwd paths and ",
+                "trusted_native = true to run it with your full user authority"
+            ),
+            declared
         )
     } else {
         format!(
-            "refused: declares {} but capabilities do not sandbox native plugin code; add trusted_native = true to its [[plugins]] entry to run it with your full user authority",
-            gated_by.join(", ")
+            concat!(
+                "refused: this host does not enforce filesystem, network, or process ",
+                "restrictions for plugin capabilities [{}]; add trusted_native = true ",
+                "to the [[plugins]] entry to run it with your full user authority"
+            ),
+            declared
         )
     };
     Some(SpecProblem {
@@ -1137,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn admit_and_check_clamp_pretty_and_inline_interval_manifests() {
+    fn admit_refuses_untrusted_and_clamps_pretty_and_inline_interval_manifests() {
         let tmp = tempfile::tempdir().unwrap();
         let manifests = [
             toml::to_string(&interval_spec("pretty", 250, true)).unwrap(),
@@ -1166,14 +1186,10 @@ cadence = { kind = "interval", millis = 250 }
             let admitted = admit(&Config::default(), tmp.path());
             assert_eq!(admitted.plugins.len(), 1, "manifest {index}");
             let admitted_plugin = &admitted.plugins[0];
-            let PluginDecision::Admitted(manifest) = &admitted_plugin.decision else {
-                panic!("interval manifest {index} should be admitted");
-            };
-            assert_eq!(manifest.accepted_contributions.len(), 1);
-            assert_eq!(
-                manifest.accepted_contributions[0].cadence,
-                CadenceHint::Interval { millis: 1_000 }
-            );
+            assert!(matches!(
+                &admitted_plugin.decision,
+                PluginDecision::RefusedUntrusted(_)
+            ));
             assert_eq!(
                 admitted_plugin.plugin.spec.manifest.contributions[0].cadence,
                 CadenceHint::Interval { millis: 1_000 }
@@ -1260,7 +1276,7 @@ cadence = { kind = "interval", millis = 250 }
 
         for capability in [
             Capability::new("surface", "statusbar"),
-            Capability::new("network", "example.com"),
+            Capability::new("network", "203.0.113.2"),
             Capability::new("run", "tools/helper-v2"),
             Capability::new("run", "/usr/bin/git"),
             Capability::new("run", "./bin/helper"),
@@ -1652,7 +1668,7 @@ cadence = { kind = "interval", millis = 250 }
         plugin_spec
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         let plugin = LoadedPlugin {
             spec: plugin_spec,
             dir: None,
@@ -1660,9 +1676,115 @@ cadence = { kind = "interval", millis = 250 }
         };
         let problem = native_trust_refusal(&plugin).expect("gated plugin is refused");
         assert!(problem.to_string().contains("untrusted"));
-        assert!(problem.problem.contains("network:example.com"));
+        assert!(problem.problem.contains("network:203.0.113.2"));
         assert!(problem.problem.contains("trusted_native = true"));
-        assert!(problem.problem.contains("its [[plugins]] entry"));
+        assert!(problem.problem.contains("the [[plugins]] entry"));
+        assert!(
+            problem
+                .problem
+                .contains("does not enforce filesystem, network, or process")
+        );
+    }
+
+    #[test]
+    fn untrusted_surface_only_plugin_is_refused_until_native_isolation_exists() {
+        let plugin_spec: PluginSpec = toml::from_str(include_str!(
+            "../../../../examples/plugins/hello/plugin.toml"
+        ))
+        .unwrap();
+        let plugin = LoadedPlugin {
+            spec: plugin_spec,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+
+        let problem = native_trust_refusal(&plugin).expect("surface grants do not sandbox code");
+        assert!(problem.problem.contains("filesystem, network, or process"));
+        assert!(problem.problem.contains("trusted_native = true"));
+    }
+
+    #[test]
+    fn admission_blocks_a_surface_only_plugin_before_startup() {
+        let plugin_spec: PluginSpec = toml::from_str(include_str!(
+            "../../../../examples/plugins/hello/plugin.toml"
+        ))
+        .unwrap();
+        let cfg = Config {
+            plugins: vec![plugin_spec],
+            ..Default::default()
+        };
+        let admitted = admit(&cfg, Path::new("/unused-plugin-config"));
+
+        assert!(matches!(
+            &admitted.plugins[0].decision,
+            PluginDecision::RefusedUntrusted(_)
+        ));
+        assert!(admitted.startable().is_err());
+    }
+
+    #[test]
+    fn user_trusted_native_plugin_is_not_refused_for_missing_isolation() {
+        let mut plugin_spec: PluginSpec = toml::from_str(include_str!(
+            "../../../../examples/plugins/hello/plugin.toml"
+        ))
+        .unwrap();
+        plugin_spec.trusted_native = true;
+        let plugin = LoadedPlugin {
+            spec: plugin_spec,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+
+        assert!(native_trust_refusal(&plugin).is_none());
+    }
+
+    #[test]
+    fn admission_allows_an_explicitly_trusted_native_plugin() {
+        let mut plugin_spec = spec("trusted", vec!["true".into()]);
+        plugin_spec.trusted_native = true;
+        let admitted = admit(
+            &Config {
+                plugins: vec![plugin_spec],
+                ..Default::default()
+            },
+            Path::new("/unused-plugin-config"),
+        );
+
+        assert!(matches!(
+            &admitted.plugins[0].decision,
+            PluginDecision::Admitted(_)
+        ));
+        assert!(admitted.startable().is_ok());
+    }
+
+    #[test]
+    fn capability_sandbox_refusal_names_filesystem_network_and_process_grants() {
+        for (kind, target) in [
+            ("fs", "read"),
+            ("network", "203.0.113.1:443"),
+            ("process", "spawn"),
+        ] {
+            let mut plugin_spec = spec("untrusted", vec!["true".into()]);
+            plugin_spec
+                .manifest
+                .capabilities
+                .push(Capability::new(kind, target));
+            let plugin = LoadedPlugin {
+                spec: plugin_spec,
+                dir: None,
+                trusted_native_ignored: false,
+            };
+
+            let problem = native_trust_refusal(&plugin)
+                .unwrap_or_else(|| panic!("{kind} grant must be refused without enforcement"));
+            assert!(problem.problem.contains(&format!("{kind}:{target}")));
+            assert!(
+                problem
+                    .problem
+                    .contains("does not enforce filesystem, network, or process")
+            );
+            assert!(problem.problem.contains("plugin subprocesses"));
+        }
     }
 
     #[test]
@@ -1674,7 +1796,7 @@ cadence = { kind = "interval", millis = 250 }
         plugin_spec
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         plugin_spec.trusted_native = true;
         std::fs::write(
             dir.join("plugin.toml"),
@@ -1697,12 +1819,12 @@ cadence = { kind = "interval", millis = 250 }
     }
 
     #[test]
-    fn refusal_does_not_reject_the_rest_of_the_set() {
+    fn admission_refuses_each_untrusted_plugin_in_the_set() {
         let mut gated = spec("untrusted", vec!["true".into()]);
         gated
             .manifest
             .capabilities
-            .push(Capability::new("network", "example.com"));
+            .push(Capability::new("network", "203.0.113.2"));
         let surface: PluginSpec = toml::from_str(include_str!(
             "../../../../examples/plugins/hello/plugin.toml"
         ))
@@ -1721,7 +1843,7 @@ cadence = { kind = "interval", millis = 250 }
         ];
         assert!(check_loaded(&loaded, Vec::new()).is_empty());
         assert!(native_trust_refusal(&loaded[0]).is_some());
-        assert!(native_trust_refusal(&loaded[1]).is_none());
+        assert!(native_trust_refusal(&loaded[1]).is_some());
     }
 
     #[test]

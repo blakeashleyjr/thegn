@@ -184,11 +184,14 @@ fn negotiation_status(decision: &PluginDecision) -> String {
 
 fn list_row(admitted: &AdmittedPlugin) -> PluginListRow {
     let plugin = &admitted.plugin;
-    let native_trust = plugin.spec.native_trust();
-    let trust = native_trust.status_token();
-    let status = thegn_svc::plugin::loader::native_trust_refusal(plugin)
-        .map(|problem| problem.problem)
-        .unwrap_or_else(|| negotiation_status(&admitted.decision));
+    let trust = if !plugin.spec.enabled {
+        plugin.spec.native_trust().status_token()
+    } else if plugin.spec.trusted_native {
+        "trusted-native"
+    } else {
+        "refused-untrusted"
+    };
+    let status = negotiation_status(&admitted.decision);
     let status = if plugin.trusted_native_ignored {
         format!("{status}; trusted_native in plugin.toml ignored")
     } else {
@@ -262,10 +265,12 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
     let plugin = &admitted.plugin;
     let id = plugin.spec.manifest.id.as_str();
     let gated_by = plugin.spec.gated_by();
-    let verdict = match plugin.spec.native_trust() {
-        thegn_core::plugin_api::NativeTrust::Ungated => "ungated".to_string(),
-        thegn_core::plugin_api::NativeTrust::Trusted => "trusted-native".to_string(),
-        thegn_core::plugin_api::NativeTrust::Refused { .. } => "refused-untrusted".to_string(),
+    let verdict = if !plugin.spec.enabled {
+        plugin.spec.native_trust().status_token().to_string()
+    } else if plugin.spec.trusted_native {
+        "trusted-native".to_string()
+    } else {
+        "refused-untrusted".to_string()
     };
     let mut native_line = format!(
         "  native: trusted_native={}; gated by [{}]; {verdict}",
@@ -645,22 +650,20 @@ mod tests {
         trusted.spec.trusted_native = true;
         let mut refused = inspected_plugin(ExtensionPoint::PaletteAction, &["network:example.com"]);
         refused.spec.scopes.clear();
-        let mut ungated = inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
-        ungated.spec.scopes.clear();
+        let mut surface_only =
+            inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
+        surface_only.spec.scopes.clear();
 
         let rows = [
             list_row(&admitted_plugin(trusted)),
             list_row(&admitted_plugin(refused)),
-            list_row(&admitted_plugin(ungated)),
+            list_row(&admitted_plugin(surface_only)),
         ];
         assert_eq!(rows[0].trust, "trusted-native");
         assert_eq!(rows[1].trust, "refused-untrusted");
-        assert!(
-            rows[1]
-                .status
-                .contains("refused: declares network:example.com")
-        );
-        assert_eq!(rows[2].trust, "ungated");
+        assert!(rows[1].status.contains("network:example.com"));
+        assert_eq!(rows[2].trust, "refused-untrusted");
+        assert!(rows[2].status.contains("surface:palette"));
         let json = serde_json::to_value(&rows[1]).unwrap();
         assert_eq!(json["trust"], "refused-untrusted");
         assert_eq!(json["gated_by"], serde_json::json!(["network:example.com"]));

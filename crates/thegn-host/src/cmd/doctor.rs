@@ -2667,7 +2667,7 @@ fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
 
 #[cfg(test)]
 #[test]
-fn plugins_trust_json_reports_trusted_refused_and_ungated() {
+fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
     let spec = |id: &str, capability: &str, trusted_native: bool| {
         toml::from_str::<thegn_core::plugin_api::PluginSpec>(&format!(
             "id = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\napi = \"0.3.0\"\ncapabilities = [\"{capability}\"]\ncommand = [\"true\"]\ntrusted_native = {trusted_native}"
@@ -2678,7 +2678,7 @@ fn plugins_trust_json_reports_trusted_refused_and_ungated() {
         plugins: vec![
             spec("trusted", "network:example.com", true),
             spec("refused", "network:example.com", false),
-            spec("ungated", "surface:statusbar", false),
+            spec("surface-only", "surface:statusbar", false),
         ],
         ..Default::default()
     };
@@ -2686,7 +2686,13 @@ fn plugins_trust_json_reports_trusted_refused_and_ungated() {
     let rows = plugins_trust_json(&cfg, &tmp.path().join("config.toml"));
     assert_eq!(rows[0]["trust"], "trusted-native");
     assert_eq!(rows[1]["trust"], "refused-untrusted");
-    assert_eq!(rows[2]["trust"], "ungated");
+    assert_eq!(rows[2]["trust"], "refused-untrusted");
+    assert!(
+        rows[2]["status"]
+            .as_str()
+            .unwrap()
+            .contains("surface:statusbar")
+    );
     assert_eq!(
         rows[1]["gated_by"],
         serde_json::json!(["network:example.com"])

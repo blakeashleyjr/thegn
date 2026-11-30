@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Plugins are refused before launch unless the user explicitly opts into
+  unrestricted native execution; subprocess filesystem, network, and process
+  isolation is not yet available.
+
 ## [0.1.0-alpha.151] — 2026-11-30
 
 Sandbox and plugin hardening, more agent controls over MCP, and the first published performance numbers.

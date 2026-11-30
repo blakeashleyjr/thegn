@@ -117,11 +117,10 @@ and backed by the generic control route spine; event streams use the resident
 call, while the CLI-first `launch.preset` is excluded.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
-the host. They do not sandbox the plugin subprocess itself; installing a
-plugin grants that executable the same ambient OS access it would have when
-launched directly.
-Capability-gated plugins require `trusted_native = true` in the user's
-`[[plugins]]` entry.
+the host. This host does not yet enforce filesystem, network, or process
+restrictions on plugin subprocesses, so every enabled plugin is refused unless
+the user sets `trusted_native = true` in the `[[plugins]]` entry. That setting
+explicitly allows the plugin to run with the user's full OS authority.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)
 directory under thegn's state directory (`plugins/<id>`), created before
 launch; a plugin whose directory cannot be created safely is refused. Use this
