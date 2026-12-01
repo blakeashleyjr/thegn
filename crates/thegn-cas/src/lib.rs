@@ -1,5 +1,9 @@
 //! SHA-256 CAS identities and canonical REAPI Directory encoding.
 
+mod capture;
+
+pub use capture::{CapturePolicy, CapturedRoot, capture_worktree};
+
 use anyhow::{Result, ensure};
 use prost::Message;
 use schemars::JsonSchema;
