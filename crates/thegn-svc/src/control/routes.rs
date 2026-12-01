@@ -48,6 +48,11 @@ pub static ROUTES: &[Route] = &[
     route("/v1/sessions/{s}/snapshot", &["sessions.snapshot"], || {
         get(http::snapshot)
     }),
+    route(
+        "/v1/sessions/{s}/layout",
+        &["sessions.layout", "sessions.layout_update"],
+        || get(http::shared_layout).post(http::apply_shared_layout),
+    ),
     route("/v1/sessions/{s}/input", &["sessions.input"], || {
         post(http::send_input)
     }),
@@ -261,6 +266,8 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("sessions.open", "POST", "/v1/sessions"),
     ("sessions.fork", "POST", "/v1/sessions/fork"),
     ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),
+    ("sessions.layout", "GET", "/v1/sessions/{s}/layout"),
+    ("sessions.layout_update", "POST", "/v1/sessions/{s}/layout"),
     ("sessions.input", "POST", "/v1/sessions/{s}/input"),
     ("sessions.resize", "POST", "/v1/sessions/{s}/resize"),
     ("sessions.wait", "POST", "/v1/sessions/{s}/wait"),

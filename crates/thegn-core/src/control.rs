@@ -334,6 +334,8 @@ pub enum Verb {
     SendInput,
     Resize,
     Snapshot,
+    LayoutRead,
+    LayoutWrite,
     KillSession,
     OpenWorktree,
     /// Queue a validated worktree/file target for the owning compositor to
@@ -577,6 +579,8 @@ impl Verb {
         Verb::SendInput,
         Verb::Resize,
         Verb::Snapshot,
+        Verb::LayoutRead,
+        Verb::LayoutWrite,
         Verb::KillSession,
         Verb::OpenWorktree,
         Verb::OpenEditor,
@@ -702,6 +706,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::WorktreeSandboxProfile
         | Verb::ZonesList
         | Verb::Snapshot
+        | Verb::LayoutRead
         | Verb::Events
         | Verb::LeaseStatus
         | Verb::GitStatus
@@ -758,6 +763,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::Attach
         | Verb::Detach
         | Verb::SendInput
+        | Verb::LayoutWrite
         | Verb::Resize
         | Verb::KillSession
         | Verb::OpenWorktree
