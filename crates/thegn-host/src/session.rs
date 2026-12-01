@@ -218,6 +218,29 @@ impl Tab {
         }
     }
 
+    /// Apply a layout or focus operation through the host's typed session
+    /// boundary. Clients may translate their input into these operations while
+    /// the pane processes remain owned by the host.
+    pub(crate) fn apply_op(&mut self, op: &SessionOp) -> bool {
+        match *op {
+            SessionOp::SplitPane { pane, dir, new } => {
+                if self.center.pane_ids().contains(&new) || !self.center.split(pane, dir, new) {
+                    return false;
+                }
+                self.focus_pane(new);
+                true
+            }
+            SessionOp::FocusPane { pane } => {
+                if !self.center.pane_ids().contains(&pane) {
+                    return false;
+                }
+                self.center.activate_stack_member(pane);
+                self.focus_pane(pane);
+                true
+            }
+        }
+    }
+
     /// Remove `pane` from the tree and move focus per `after_pane_closed`. The
     /// single entry point for every close path (explicit close, pane exit).
     /// Returns whether the tree dropped the pane.
@@ -324,6 +347,21 @@ impl Tab {
             },
         }
     }
+}
+
+/// Structural operations accepted by the session model. This intentionally
+/// covers the split/focus slice; tab, group, close, and remote operations can
+/// extend the enum as their clients move onto this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOp {
+    SplitPane {
+        pane: u32,
+        dir: crate::center::Dir,
+        new: u32,
+    },
+    FocusPane {
+        pane: u32,
+    },
 }
 
 /// One worktree in the session: what the sidebar lists and what the tabbar
@@ -1476,6 +1514,36 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(p.parent().unwrap()); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
         Db::open_at(&p).unwrap()
+    }
+
+    #[test]
+    fn split_session_op_updates_layout_and_focus_atomically() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+        let op = SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: 2,
+        };
+
+        assert!(tab.apply_op(&op));
+        assert_eq!(tab.center.pane_ids(), vec![1, 2]);
+        assert_eq!(tab.focused_pane, 2);
+        assert!(!tab.apply_op(&op), "reusing a pane id must be rejected");
+    }
+
+    #[test]
+    fn focus_session_op_activates_stack_member() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 0,
+        };
+
+        assert!(tab.apply_op(&SessionOp::FocusPane { pane: 2 }));
+        assert_eq!(tab.focused_pane, 2);
+        assert!(matches!(tab.center, CenterTree::Stack { active: 1, .. }));
+        assert!(!tab.apply_op(&SessionOp::FocusPane { pane: 99 }));
     }
 
     #[test]

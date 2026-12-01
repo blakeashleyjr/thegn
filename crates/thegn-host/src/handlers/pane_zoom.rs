@@ -284,8 +284,10 @@ pub(crate) fn activate_stack_member(
     pane: PaneId,
 ) {
     if let Some(tab) = session.active_tab_mut() {
-        tab.focus_pane(pane);
-        tab.center.activate_stack_member(pane);
+        let op = crate::session::SessionOp::FocusPane { pane };
+        if !tab.apply_op(&op) {
+            tracing::debug!(pane, "session model rejected focus for a missing pane");
+        }
     }
     focus.zone = Zone::Center;
 }
