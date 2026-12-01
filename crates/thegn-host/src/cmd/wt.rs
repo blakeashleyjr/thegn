@@ -1843,7 +1843,10 @@ pub(super) fn rm_with(
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
-    thegn_core::repo::repo_slug_with_checked(db, root)
+    db.repo_slug_lookup(&root.to_string_lossy())?
+        .ok_or_else(|| {
+            anyhow::anyhow!("repository identity is not registered; refusing worktree removal")
+        })
         .context("cannot resolve the repository identity; refusing worktree removal")
 }
 
@@ -1917,6 +1920,18 @@ mod rm_tests {
             .to_string();
 
         assert!(error.contains("refusing worktree removal"), "{error}");
+    }
+
+    #[test]
+    fn removal_identity_does_not_claim_an_unregistered_slug() {
+        let db = Db::open_memory().unwrap();
+
+        let error = removal_workspace_slug(&db, std::path::Path::new("/r/app"))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("refusing worktree removal"), "{error}");
+        assert_eq!(db.repo_slug_lookup("/r/app").unwrap(), None);
     }
 
     #[test]
