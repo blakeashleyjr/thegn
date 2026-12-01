@@ -17,7 +17,7 @@ Base checked first: `HEAD == origin/main == 51f84e5d2a502e623eb67be2fef4f3d5c99a
   - `cargo check -p thegn-host`
   - `cargo nextest run -p thegn-host image_baseline::tests`
   - `cargo clippy -p thegn-host --all-targets -- -D warnings`
-- All three were blocked before source shipment: `ssh: Could not resolve hostname ws-mac-1: Temporary failure in name resolution`. No local Cargo/Just/Nix build was run, per task instruction. Compilation and tests remain unverified until the bridge resolves.
+- All three were blocked before source shipment: `ssh: Could not resolve hostname the Mac build host: Temporary failure in name resolution`. No local Cargo/Just/Nix build was run, per task instruction. Compilation and tests remain unverified until the bridge resolves.
 
 ## Precise follow-ups
 
@@ -35,5 +35,5 @@ The configured per-worktree state directory printed by `just agent-context THE-2
 - Base `51f84e5d2a502e623eb67be2fef4f3d5c99a8629` is `origin/main`; it has no image-comparison implementation.
 - Review changed `trim_line` to use an explicit character predicate and added a test for a repository with no commits (unavailable history).
 - Added the active OpenSpec delivery entry. `delivery_state.py validate` now reports only the pre-existing expired `add-egress-policy-core` archive window.
-- Required Mac bridge check, clippy, and targeted nextest were each attempted; each failed before shipment because `ws-mac-1` did not resolve. Compilation and tests remain unverified.
+- Required Mac bridge check, clippy, and targeted nextest were each attempted; each failed before shipment because `the Mac build host` did not resolve. Compilation and tests remain unverified.
 - The delivered reader is still unconnected to a comparison action. Follow-ups above remain required for full acceptance.

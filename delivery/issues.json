@@ -370,9 +370,17 @@
       ]
     },
     {
+      "issue": "THE-397",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "gate-workspace-inputs"
+      ]
+    },
+    {
       "issue": "THE-413",
       "project": "Distribution & Release Readiness",
       "changes": [
+        "harden-local-act-boundary",
         "pin-ci-bootstrap-inputs"
       ]
     },
@@ -395,6 +403,13 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "harden-nix-copy-proxy-lifecycle"
+      ]
+    },
+    {
+      "issue": "THE-438",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "provider-id-migration-marker"
       ]
     },
     {
@@ -804,6 +819,13 @@
       ]
     },
     {
+      "issue": "THE-2317",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "capture-local-input-roots"
+      ]
+    },
+    {
       "issue": "THE-2332",
       "project": "Thegn hosted execution — pools and recovery",
       "changes": [
@@ -857,6 +879,13 @@
       ]
     },
     {
+      "issue": "THE-2436",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-bridge-range-reads"
+      ]
+    },
+    {
       "issue": "THE-2467",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -900,6 +929,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "file-pipeline-worktrees-by-default"
+      ]
+    },
+    {
+      "issue": "THE-2525",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "expose-repo-map-ui"
       ]
     },
     {

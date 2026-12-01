@@ -95,6 +95,18 @@
       "summary": "Resumable, transaction-safe release creation and multi-target publication, with break-glass retirement of a bad release."
     },
     {
+      "change": "add-bridge-range-reads",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2436",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "THE-2436 lane change."
+    },
+    {
       "change": "add-bridge-remote-git-owner",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -169,12 +181,12 @@
     },
     {
       "change": "add-egress-policy-core",
-      "lifecycle": "delivered-awaiting-archive",
+      "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Linear THE-2112 (Sandbox & Remote 04) owns the one host-pattern grammar requirement, but that project is outside the checked-in delivery inventory, so it is not mapped here.",
       "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered; archive once the egress policy-core programme folds it.",
-      "delivered_at": "2026-11-23"
+      "archive_path": "openspec/changes/archive/2026-12-01-add-egress-policy-core/"
     },
     {
       "change": "add-first-run-tour",
@@ -1065,6 +1077,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-cache-demanded-devcontainer-probes/"
     },
     {
+      "change": "capture-local-input-roots",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2317",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "THE-2317 lane change."
+    },
+    {
       "change": "centralize-tracker-http-policy",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
@@ -1232,6 +1256,19 @@
         }
       ],
       "summary": "The stale overlay and cava draft must be rewritten around the accepted docked media panel."
+    },
+    {
+      "change": "expose-repo-map-ui",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2525",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-2525 lane change.",
+      "delivered_at": "2026-12-01"
     },
     {
       "change": "extend-localization-surfaces",
@@ -1440,6 +1477,18 @@
       "summary": "Hide MediaRemote skip controls until the selected session reports capability evidence; native Darwin contract verification remains open."
     },
     {
+      "change": "gate-workspace-inputs",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-397",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "THE-397 lane change."
+    },
+    {
       "change": "harden-git-control-pins",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1500,6 +1549,18 @@
       ],
       "summary": "Retired harden-live-upgrades as superseded by the batch 174 dev-instance `just live` (scripts/dev_live.py).",
       "archive_path": "openspec/changes/archive/2026-11-20-harden-live-upgrades/"
+    },
+    {
+      "change": "harden-local-act-boundary",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-413",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "THE-413 lane change."
     },
     {
       "change": "harden-nix-copy-proxy-lifecycle",
@@ -2015,6 +2076,18 @@
         }
       ],
       "summary": "vercel-exec picks the Vercel env that owns the worktree's sandbox instead of refusing when several Vercel envs exist."
+    },
+    {
+      "change": "provider-id-migration-marker",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-438",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "THE-438 lane change."
     },
     {
       "change": "provider-native-pane-admission",
