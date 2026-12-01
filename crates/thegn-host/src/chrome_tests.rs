@@ -1877,10 +1877,11 @@ fn plugin_view_is_host_rendered_with_semantic_roles() {
 fn plugin_span_slots_resolve_through_palette_with_role_fallback() {
     use thegn_core::plugin_api::{SPAN_SLOTS, Span, StyleRole};
 
-    // Every advertised slot name resolves on the host, so the schema list and
-    // the runtime cannot drift apart.
+    // Every advertised slot name resolves through the shared core vocabulary,
+    // so the schema list and frontend adapter cannot drift apart.
     for name in SPAN_SLOTS {
-        assert!(plugin_span_slot(name).is_some(), "unmapped slot {name}");
+        let slot = plugin_span_slot(name).expect("advertised slot maps");
+        assert_eq!(slot.label(), name, "shared slot label {name}");
     }
     // A known slot takes the palette color, not the role color.
     let dim = Span::slotted("x", StyleRole::Default, "dim");

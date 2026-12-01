@@ -14,6 +14,8 @@
 use std::fmt::Write as _;
 mod roles;
 pub use roles::{Band, OwnerRole, RampId, SeriesRole, StateRole, band_of};
+mod style;
+pub use style::{PaletteSlot, StyleToken};
 
 // ---- legacy storm surfaces (the pre-prism default, kept as a preset) ----
 pub const BG0: &str = "20;22;31"; // deepest background
