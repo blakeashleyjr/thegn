@@ -1113,7 +1113,7 @@ mod tests {
 
         let ram_ok = crate::host_probe::Headroom {
             mem_available_kb: 4096 * 1024,
-            ..sample.clone()
+            ..sample
         };
         assert!(limits.refusal(&ram_ok).unwrap().contains("free disk"));
 

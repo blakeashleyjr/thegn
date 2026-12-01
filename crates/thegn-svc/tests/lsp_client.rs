@@ -117,7 +117,7 @@ fn requests_return_mapped_results() {
         )
         .expect("references");
     assert_eq!(refs.len(), 2);
-    assert_eq!(refs[1].path, "/proj/src/main.rs");
+    assert_eq!(refs[1].path, std::path::Path::new("/proj/src/main.rs"));
     assert_eq!(refs[1].line_1based(), 10);
 
     let hover = client
@@ -253,9 +253,8 @@ fn fake_server_unique_document_flood_is_bounded_and_accounted() {
     }
     assert!(drained.len() >= limits::MAX_QUEUE_DOCUMENTS);
     assert!(
-        drained
-            .iter()
-            .any(|pd| pd.path == std::path::PathBuf::from(format!("/proj/flood/{}.rs", flood - 1))),
+        drained.iter().any(|pd| pd.path.as_path()
+            == std::path::Path::new(&format!("/proj/flood/{}.rs", flood - 1))),
         "the newest document is retained, the oldest were evicted"
     );
     let f = rx.footprint();

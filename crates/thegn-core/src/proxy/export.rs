@@ -134,7 +134,10 @@ mod tests {
     fn jsonl_v1_round_trips_canonical_id_and_metadata_without_content() {
         let mut row = row();
         row.id = Some(42);
-        let jsonl = AnalyticsRowV1::from_request(&row).to_jsonl().unwrap();
+        let jsonl = AnalyticsRowV1::from_request(&row)
+            .unwrap()
+            .to_jsonl()
+            .unwrap();
         let value: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
         assert_eq!(value["schema_version"], JSONL_SCHEMA_VERSION);
         assert_eq!(value["request_id"], 42);

@@ -111,7 +111,7 @@ fn git_capture(
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Git returned invalid metadata")?;
-    Ok(text.trim_end_matches(|character| character == '\r' || character == '\n'))
+    Ok(text.trim_end_matches(['\r', '\n']))
 }
 
 fn validate_oid(oid: &str) -> Result<(), String> {
@@ -179,6 +179,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs git in a private temp repository"
+    )]
     fn git(repo: &tempfile::TempDir, args: &[&str]) {
         let status = Command::new("git")
             .arg("-C")

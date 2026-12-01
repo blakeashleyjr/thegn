@@ -681,7 +681,7 @@ pub struct BranchRow {
 
 /// One row of the commits section (structured, parents included for the
 /// graph).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitRow {
     pub sha: String,
     pub short: String,

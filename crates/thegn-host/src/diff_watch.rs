@@ -1186,14 +1186,11 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                         "private Git refs watch registration failed during reconciliation"
                     );
                 } else {
-                    private_refs_watched = true;
                     // Adding this watch may restart a Darwin FSEvents stream;
                     // verify that the directory still exists afterward.
                     match std::fs::metadata(&refs) {
                         Ok(metadata) if metadata.is_dir() => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            private_refs_watched = false;
-                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
                             external_ok = false;
                             tracing::debug!(
@@ -1217,9 +1214,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 }
             }
             Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                private_refs_watched = false;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 external_ok = false;
                 tracing::debug!(

@@ -5596,7 +5596,7 @@ mod tests {
                 crate::seg::Line::SplitMinLeft { l, r, .. } => {
                     l.iter().chain(r).map(|seg| seg.text.as_str()).collect()
                 }
-                crate::seg::Line::Blank => String::new(),
+                crate::seg::Line::Blank | crate::seg::Line::Fill { .. } => String::new(),
             }
         };
         let dirty_glyph = crate::caps::active_glyphs().dot_filled;

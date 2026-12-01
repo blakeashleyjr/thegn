@@ -118,10 +118,10 @@ pub(crate) fn open_command_pane(
     let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
         return;
     };
-    if let Some(tab) = session.active_tab_mut() {
-        if tab.split_focused(crate::center::Dir::Row, id) {
-            return;
-        }
+    if let Some(tab) = session.active_tab_mut()
+        && tab.split_focused(crate::center::Dir::Row, id)
+    {
+        return;
     }
     panes.table.remove(&id);
 }
@@ -138,10 +138,10 @@ pub(crate) fn open_argv_pane(
     let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
         return false;
     };
-    if let Some(tab) = session.active_tab_mut() {
-        if split_pane_at(tab, focused, id) {
-            return true;
-        }
+    if let Some(tab) = session.active_tab_mut()
+        && split_pane_at(tab, focused, id)
+    {
+        return true;
     }
     panes.table.remove(&id);
     false

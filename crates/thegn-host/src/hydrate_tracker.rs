@@ -1142,7 +1142,7 @@ mod tests {
         prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
-    use super::{PickupArgs, RefreshSite, RefreshSummary, route_pickup, should_fetch};
+    use super::{RefreshSite, RefreshSummary, should_fetch};
 
     #[test]
     #[expect(

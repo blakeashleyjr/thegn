@@ -2501,7 +2501,7 @@ mod tests {
 
         let error = result_status_with(
             "session-a",
-            || pending(),
+            pending,
             Duration::from_millis(10),
             Duration::from_millis(1),
         )

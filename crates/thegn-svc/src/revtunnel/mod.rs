@@ -1911,7 +1911,7 @@ mod tests {
         peer_b.read_exact(&mut sync).await.unwrap();
         assert_eq!(sync, SYNC_MAGIC);
 
-        let (sandbox_socket, mut client_a) = tokio::io::duplex(1024);
+        let (sandbox_socket, client_a) = tokio::io::duplex(1024);
         accept_a.send(sandbox_socket).unwrap();
         let mut decoder_a = FrameDecoder::new();
         assert_eq!(

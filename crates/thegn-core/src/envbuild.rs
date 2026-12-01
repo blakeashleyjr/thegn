@@ -540,7 +540,11 @@ mod tests {
             Some("a-very-long-repo-name"),
         );
         assert!(long.ends_with(&util::short_hash(&deep.to_string_lossy(), 12)));
-        assert!(legacy.ends_with(&util::short_hash(&deep.to_string_lossy(), 6)));
+        assert!(
+            legacy
+                .as_str()
+                .ends_with(&util::short_hash(&deep.to_string_lossy(), 6))
+        );
     }
 
     #[test]

@@ -71,10 +71,6 @@ impl Drop for Daemon {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the fixture owns and polls its daemon child"
-)]
 fn start_daemon(fixture: &Fixture) -> Daemon {
     let child = fixture
         .command()
@@ -141,7 +137,7 @@ fn mcp(fixture: &Fixture, requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn result<'a>(responses: &'a [Value], id: u64) -> &'a Value {
+fn result(responses: &[Value], id: u64) -> &Value {
     responses
         .iter()
         .find(|response| response["id"] == id)

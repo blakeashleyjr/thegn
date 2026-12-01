@@ -2755,21 +2755,23 @@ mod tests {
 
     #[test]
     fn selected_commit_subjects_follow_the_visible_selection() {
-        let mut data = crate::panel::PanelData::default();
-        data.commits = vec![
-            crate::panel::CommitRow {
-                subject: "newest".into(),
-                ..Default::default()
-            },
-            crate::panel::CommitRow {
-                subject: "middle".into(),
-                ..Default::default()
-            },
-            crate::panel::CommitRow {
-                subject: "oldest".into(),
-                ..Default::default()
-            },
-        ];
+        let data = crate::panel::PanelData {
+            commits: vec![
+                crate::panel::CommitRow {
+                    subject: "newest".into(),
+                    ..Default::default()
+                },
+                crate::panel::CommitRow {
+                    subject: "middle".into(),
+                    ..Default::default()
+                },
+                crate::panel::CommitRow {
+                    subject: "oldest".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         let mut ui = GitUi {
             focus: GitView::Commits,
             ..Default::default()

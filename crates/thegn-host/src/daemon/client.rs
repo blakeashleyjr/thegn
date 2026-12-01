@@ -2247,10 +2247,7 @@ mod tests {
             last_client: Default::default(),
         };
 
-        assert_eq!(
-            source.session_absent("not-present").await.unwrap(),
-            Some(true)
-        );
+        assert!(source.session_absent("not-present").await.unwrap());
         assert!(scoped_token_seen.load(Ordering::SeqCst));
         assert!(
             !local_socket.exists(),

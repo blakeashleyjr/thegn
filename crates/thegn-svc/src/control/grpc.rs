@@ -964,7 +964,7 @@ impl Control for GrpcControl {
             .iter()
             .map(|status| super::http::parse_issue_statuses(status))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Status::invalid_argument(error))?
+            .map_err(Status::invalid_argument)?
             .into_iter()
             .flatten()
             .collect();

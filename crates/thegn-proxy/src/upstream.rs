@@ -641,8 +641,7 @@ mod tests {
             "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
             b"{}",
         )
-        .err()
-        .expect("unresolved Azure credentials must fail closed");
+        .expect_err("unresolved Azure credentials must fail closed");
         assert!(error.to_string().contains("API key could not be resolved"));
     }
 

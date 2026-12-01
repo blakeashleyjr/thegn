@@ -1922,8 +1922,13 @@ mod rm_tests {
 
     #[test]
     fn removal_identity_fails_closed_when_slug_store_is_unavailable() {
-        let db = Db::open_memory().unwrap();
-        db.conn().execute_batch("DROP TABLE repo_slugs").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slugs.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE repo_slugs")
+            .unwrap();
 
         let error = removal_workspace_slug(&db, std::path::Path::new("/r/app"))
             .unwrap_err()
@@ -2223,7 +2228,7 @@ mod folder_tests {
     use super::{
         FolderSource, WorktreeCreateOptions, check_folder_fileable, clear_folder_if_registered,
         create_and_register, effective_folder, exact_branch_name, file_registered_worktree,
-        register_and_file_worktree, validate_folder_name,
+        register_and_file_worktree, retry_creation_folder_filing, validate_folder_name,
     };
     use thegn_core::config::Config;
     use thegn_core::db::Db;

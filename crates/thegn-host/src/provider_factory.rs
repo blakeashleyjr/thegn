@@ -907,11 +907,13 @@ fn configured_provider_id<'a>(cfg: &'a thegn_core::config::Config, env_name: &st
         .unwrap_or("")
 }
 
+type ProviderEnv = (thegn_core::env::Environment, Option<String>, Option<String>);
+
 fn resolve_provider_env(
     cfg: &thegn_core::config::Config,
     worktree: &str,
     env_name: &str,
-) -> anyhow::Result<Option<(thegn_core::env::Environment, Option<String>, Option<String>)>> {
+) -> anyhow::Result<Option<ProviderEnv>> {
     use std::path::{Path, PathBuf};
     use thegn_core::store::{PoolStore, WorkspaceStore};
     let loc = match thegn_core::remote::GitLoc::for_worktree_op(

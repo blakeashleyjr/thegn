@@ -2136,6 +2136,7 @@ mod tests {
             &client,
             &thegn_core::config::MediaConfig::default(),
             &MediaOp::PlayPause,
+            0,
             &|| true,
             &outcome,
         )
@@ -2165,6 +2166,7 @@ mod tests {
             &client,
             &thegn_core::config::MediaConfig::default(),
             &MediaOp::PlayPause,
+            0,
             &|| true,
             &outcome,
         )
@@ -2195,6 +2197,7 @@ mod tests {
             &client,
             &thegn_core::config::MediaConfig::default(),
             &MediaOp::PlayPause,
+            0,
             &|| true,
             &outcome,
         )
@@ -2230,9 +2233,15 @@ mod tests {
             None,
             Some(&outcome),
             async move {
-                let read =
-                    run_transport_op(&client, &cfg, &MediaOp::PlayPause, &|| true, &task_outcome)
-                        .await;
+                let read = run_transport_op(
+                    &client,
+                    &cfg,
+                    &MediaOp::PlayPause,
+                    0,
+                    &|| true,
+                    &task_outcome,
+                )
+                .await;
                 if matches!(read, Some(Ok(Some(_)))) {
                     task_post_read_completed.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -2260,6 +2269,7 @@ mod tests {
             &client,
             &thegn_core::config::MediaConfig::default(),
             &MediaOp::PlayPause,
+            0,
             &|| true,
             &outcome,
         )

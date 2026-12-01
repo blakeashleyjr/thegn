@@ -16385,7 +16385,6 @@ async fn event_loop<T: Terminal>(
                                     "map unavailable; retry from the palette".into();
                             }
                         }
-                        dirty = true;
                     }
                 }
                 SymbolsFetch::Outline {
@@ -26700,7 +26699,7 @@ async fn event_loop<T: Terminal>(
                             }
                             true
                         }
-                        (Section::Symbols, KeyCode::Esc) if panel_ui.symbols_show_map => {
+                        (Section::Symbols, KeyCode::Escape) if panel_ui.symbols_show_map => {
                             panel_ui.symbols_show_map = false;
                             panel_ui.symbols_map_file = None;
                             panel_ui.symbols_cursor = 0;

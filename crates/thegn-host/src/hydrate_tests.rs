@@ -950,9 +950,14 @@ fn workspace_list_uses_home_prefix_when_db_slug_is_unavailable() {
 
 #[test]
 fn workspace_list_does_not_fabricate_slug_when_db_lookup_fails() {
-    let db = thegn_core::db::Db::open_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slugs.sqlite");
+    let db = thegn_core::db::Db::open_at(&path).unwrap();
     db.put_workspace("/r/app", "app", "repo").unwrap();
-    db.conn().execute_batch("DROP TABLE repo_slugs").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE repo_slugs")
+        .unwrap();
     let session = Session {
         id: "/r/app".into(),
         worktrees: vec![WorktreeGroup::new("app-2/home", GroupKind::Home, "/r/app")],

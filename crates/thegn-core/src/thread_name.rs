@@ -60,28 +60,28 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "name.starts_with")]
     fn try_spawn_named_rejects_overlong_names_in_debug_builds() {
         let _thread = try_spawn_named("thegn-123456789a", || ());
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "name.starts_with")]
     fn try_spawn_named_rejects_wrong_prefixes_in_debug_builds() {
         let _thread = try_spawn_named("invalid", || ());
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "name.starts_with")]
     fn spawn_named_rejects_overlong_names_in_debug_builds() {
         let _thread = spawn_named("thegn-123456789a", || ());
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "name.starts_with")]
     fn spawn_named_rejects_wrong_prefixes_in_debug_builds() {
         let _thread = spawn_named("invalid", || ());
     }

@@ -287,6 +287,24 @@ impl FrameWriter {
             && q.frames_queued < FRAME_QUEUE_DEPTH
     }
 
+    /// Queued (and deferred) message count and payload bytes, for the
+    /// contention workload's peak-occupancy report.
+    #[cfg(test)]
+    pub(crate) fn queue_occupancy_for_test(&self) -> (usize, usize) {
+        fn len(msg: &Msg) -> usize {
+            match msg {
+                Msg::Frame(bytes, ..) | Msg::Oob(_, bytes, _) | Msg::Clipboard(bytes, _) => {
+                    bytes.len()
+                }
+            }
+        }
+        let q = self.inner.q.lock().unwrap_or_else(|e| e.into_inner());
+        let messages = q.msgs.len() + q.deferred.len();
+        let bytes = q.msgs.iter().map(len).sum::<usize>()
+            + q.deferred.iter().map(|d| len(&d.msg)).sum::<usize>();
+        (messages, bytes)
+    }
+
     /// Submit a composed frame. Returns false when the queue is full (the
     /// caller deferred composing, so this only races a concurrent drain —
     /// never drops). Sync mode waits for worker completion up to its deadline.

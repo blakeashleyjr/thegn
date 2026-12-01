@@ -549,9 +549,11 @@ mod tests {
         model.panel.repo_map_has_indexable_files = true;
         model.panel.repo_map_worktree = "/repo/wt".into();
         model.panel.repo_map_budget = 20;
-        let mut ui = PanelUi::default();
-        ui.symbols_show_map = true;
-        ui.symbols_map_file = Some("src/b.rs".into());
+        let ui = PanelUi {
+            symbols_show_map: true,
+            symbols_map_file: Some("src/b.rs".into()),
+            ..Default::default()
+        };
         let view = content(&make_ctx(&model, &ui));
         assert_eq!(
             view.iter()
@@ -564,8 +566,10 @@ mod tests {
 
     #[test]
     fn repo_map_loading_view_does_not_advertise_copy_before_data_arrives() {
-        let mut ui = PanelUi::default();
-        ui.symbols_show_map = true;
+        let ui = PanelUi {
+            symbols_show_map: true,
+            ..Default::default()
+        };
         let rows = content(&make_ctx(&FrameModel::default(), &ui));
         let hint = rows.last().expect("map hints");
         let Line::Segs(segs) = &hint.line else {

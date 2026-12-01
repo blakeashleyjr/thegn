@@ -90,6 +90,7 @@ const ADMIN_ONLY: &str = "operator-only (admin scope); never reachable by the Le
 const EXEC_ONLY: &str =
     "runs a configured command on the host (exec scope); never reachable by the Lead";
 const NO_ATTACH: &str = "an interactive attach can type into the session; the Lead reads screens with sessions.snapshot";
+const NO_LAYOUT_WRITE: &str = "rewriting the operator's pane layout is an operator action (write scope); the Lead reads it with layout.read";
 const NO_FORK: &str = "a fork can re-run the source session's raw command; the Lead opens a configured agent with sessions.open instead";
 const NO_AGENT_DISPATCH: &str = "agent.dispatch and agents.run track their roster rows from the MCP process; the Lead opens a configured agent with sessions.open and the daemon binds rows itself";
 const NO_SPLIT: &str = "a split launches a caller-supplied argv or a login shell on the host";
@@ -154,6 +155,8 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ApprovalsList
         // b163: producer arming and scrubbed inbox account state.
         | Verb::ProducersStatus
+        | Verb::ZonesList
+        | Verb::LayoutRead
         | Verb::Me => Rule::Allow,
 
         // Data-only writes: thegn's own DB rows, tracker writes, owned
@@ -179,6 +182,7 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ApprovalsRequest
         | Verb::MergeClear
         | Verb::FolderAssign
+        | Verb::ZoneAssign
         // THE-2197: pausing only stops automations; it takes no arguments.
         | Verb::AutomationsPause => Rule::Allow,
 
@@ -204,6 +208,7 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
+        Verb::LayoutWrite => Rule::Refuse(NO_LAYOUT_WRITE),
         Verb::OpenWorktree | Verb::OpenEditor => Rule::Refuse(NO_HOST_UI),
         Verb::GitStage | Verb::GitCommit | Verb::WorktreeCreate => Rule::Refuse(NO_HOST_GIT),
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {

@@ -791,13 +791,13 @@ where
         };
         if limit > 0 && all.len() >= limit {
             all.truncate(limit);
-            if info.has_next_page {
-                if let Some(reason) = limit_reason {
-                    return Err(IssueError::PartialList {
-                        issues: all,
-                        reason,
-                    });
-                }
+            if info.has_next_page
+                && let Some(reason) = limit_reason
+            {
+                return Err(IssueError::PartialList {
+                    issues: all,
+                    reason,
+                });
             }
             return Ok(all);
         }

@@ -17,7 +17,6 @@ use termwiz::cell::{CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
 use unicode_width::UnicodeWidthChar;
-#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};

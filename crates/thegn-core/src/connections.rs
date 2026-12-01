@@ -36,11 +36,11 @@ pub struct PermissionScope {
 
 impl PermissionScope {
     pub fn new(
-        label: &str,
+        scope_label: &str,
         capabilities: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self, ActionError> {
         Ok(Self {
-            label: label(label, "permission scope")?,
+            label: label(scope_label, "permission scope")?,
             capabilities: capabilities
                 .into_iter()
                 .map(|capability| label(capability.as_ref(), "capability"))
@@ -386,7 +386,7 @@ mod tests {
             inventory.dispatch(&confirmation, Some(&provider), None),
             Err(ActionError::TargetNotFound)
         );
-        inventory.targets[0].identity = identity;
+        inventory.targets[0].identity = identity.clone();
         inventory.targets[0].scope.capabilities.pop();
         assert_eq!(
             inventory.dispatch(&confirmation, Some(&provider), None),

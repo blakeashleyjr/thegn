@@ -54,7 +54,7 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
         field(&mut encoded, "build.dockerfile", &build.dockerfile);
         field(&mut encoded, "build.context", &build.context);
         let mut args: Vec<_> = build.args.iter().collect();
-        args.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        args.sort_unstable_by_key(|(key, _)| *key);
         for (key, value) in args {
             field(&mut encoded, "build.arg.key", key);
             field(&mut encoded, "build.arg.value", value);

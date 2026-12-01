@@ -144,7 +144,7 @@ fn validate_png(bytes: &[u8]) -> Result<(), String> {
     const MAX_PIXELS: u64 = 64 * 1024 * 1024;
     const MAX_ALLOCATION: u64 = 256 * 1024 * 1024;
 
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| format!("clipboard PNG is invalid: {error}"))?;
     if reader.format() != Some(image::ImageFormat::Png) {

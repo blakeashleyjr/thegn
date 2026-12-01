@@ -6,12 +6,12 @@
 //!   `[pr_queue] agent_sandbox` is on and the agent passes the shared-kernel
 //!   (or stricter) floor with a fail-closed miss; otherwise the blocker is
 //!   reported, never fixed (the notify degrade).
+//!
 //! Both run on the producer owner's `spawn_blocking` worker: no new thread.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use thegn_core::config::Config;
 use thegn_core::db::Db;
 
 use super::{TickCtx, TickOutcome};
@@ -138,6 +138,7 @@ fn automation_paused() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::config::Config;
 
     #[test]
     fn pr_queue_tick_respects_automation_pause_fail_closed() {

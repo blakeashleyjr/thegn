@@ -1225,6 +1225,7 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
 /// recorded their automation rule; relaunches carry a `dispatch:` origin and
 /// must agree with the rule already stored on the row.
 fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
+    use anyhow::Context as _;
     let Some(agent) = spec.agent.as_ref() else {
         return Ok(());
     };
@@ -5131,8 +5132,6 @@ impl ControlApi for DaemonService {
                 }
                 other => other,
             })?;
-            self.views.poke(&thegn_core::view::TopicId::Sidebar);
-            self.views.poke(&thegn_core::view::TopicId::Worktrees);
             Ok(thegn_svc::control::ZoneAssignReply {
                 repo: reply_repo,
                 zone,
@@ -8724,6 +8723,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs git init in a private temp repository"
+    )]
     async fn zone_assign_matches_tui_state_and_requires_widening_confirmation() {
         use thegn_core::store::ZoneStore;
 

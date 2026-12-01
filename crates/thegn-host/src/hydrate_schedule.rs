@@ -320,6 +320,7 @@ impl ScheduleOwner {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
         self.reconfigure_after_reload(next, false);
     }

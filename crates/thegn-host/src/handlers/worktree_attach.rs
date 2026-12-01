@@ -511,7 +511,7 @@ mod tests {
         let started = std::time::Instant::now();
         let targets = rt.block_on(async move {
             tokio::task::spawn_blocking(move || {
-                handle.block_on(probe(&dcfg, &worktree, Vec::new()))
+                handle.block_on(probe(&dcfg, None, &worktree, Vec::new()))
             })
             .await
             .unwrap()

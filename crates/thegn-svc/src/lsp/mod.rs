@@ -1397,6 +1397,7 @@ fn parse_locations_limited_with_root(
                     let location = location_from_json(item, root)?;
                     let item_bytes = location
                         .path
+                        .as_os_str()
                         .len()
                         .saturating_add(std::mem::size_of::<Location>());
                     if bytes.saturating_add(item_bytes) > limits::MAX_PROJECTED_RESPONSE_BYTES {
@@ -2452,7 +2453,7 @@ impl LspClient {
             cancel,
         )?;
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&res, "", &mut health, Some(&self.root));
+        let symbols = project_symbols(&res, Path::new(""), &mut health, Some(&self.root));
         health.record(&self.diagnostics);
         Ok(symbols)
     }
@@ -5032,7 +5033,7 @@ mod tests {
             .collect();
         let tree = json!([chain, symbol("wide".into(), 0, wide)]);
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&tree, "/safe.rs", &mut health, None);
+        let symbols = project_symbols(&tree, Path::new("/safe.rs"), &mut health, None);
         assert_eq!(symbols.len(), limits::MAX_RESULT_ITEMS, "exact total cap");
         assert!(health.truncated, "cap + 1 is reported");
         // Stable pre-order prefix: the chain first, root to leaf, then `wide`.
@@ -5047,7 +5048,12 @@ mod tests {
             .map(|index| symbol(format!("e{index}"), index, vec![]))
             .collect();
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&Value::Array(exact), "/safe.rs", &mut health, None);
+        let symbols = project_symbols(
+            &Value::Array(exact),
+            Path::new("/safe.rs"),
+            &mut health,
+            None,
+        );
         assert_eq!(symbols.len(), limits::MAX_RESULT_ITEMS);
         assert!(!health.truncated);
     }
@@ -5065,7 +5071,7 @@ mod tests {
             }]
         }]);
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&tree, "/safe.rs", &mut health, None);
+        let symbols = project_symbols(&tree, Path::new("/safe.rs"), &mut health, None);
         assert!(symbols.is_empty());
         assert!(
             health.invalid,

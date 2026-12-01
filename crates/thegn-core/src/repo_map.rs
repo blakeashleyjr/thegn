@@ -112,6 +112,7 @@ impl RepoMap {
     /// Return the same ranked map narrowed to one repo-relative file. The
     /// source partial-index bit is preserved because the file view still comes
     /// from that worktree-wide crawl.
+    #[must_use]
     pub fn for_file(&self, file: &str) -> Self {
         Self::new(
             self.entities

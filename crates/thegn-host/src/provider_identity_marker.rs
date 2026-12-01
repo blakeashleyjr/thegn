@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -289,6 +289,7 @@ fn key_digest(key: &IdentityKey) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
 
     fn key(worktree_path: &str) -> IdentityKey {
         IdentityKey {

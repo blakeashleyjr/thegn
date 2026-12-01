@@ -200,7 +200,7 @@ fn empty_label(ctx: &SectionCtx) -> String {
 
 /// Account-scoped producer failures remain visible even when other accounts
 /// continue to refresh successfully.
-fn inbox_error_rows(ctx: &SectionCtx) -> impl Iterator<Item = PanelRow> + '_ {
+fn inbox_error_rows<'a>(ctx: &'a SectionCtx<'_>) -> impl Iterator<Item = PanelRow> + 'a {
     ctx.model.panel.inbox_errors.iter().map(|(account, error)| {
         PanelRow::plain(Line::segs(vec![
             seg(hue(thegn_core::theme::Hue::Red), "! "),

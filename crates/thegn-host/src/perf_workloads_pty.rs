@@ -586,6 +586,8 @@ fn run_case(
                                     .push((chunk.producer, chunk.seq));
                                 accepted += 1;
                                 submitted = true;
+                                // The loop exits below, after the occupancy sample.
+                                bytes = Vec::new();
                             }
                             Err(returned) => {
                                 bytes = returned;
@@ -882,6 +884,10 @@ fn private_model_fixture() -> (
 }
 
 #[cfg(unix)]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "opt-in fixture emits measured artifact"
+)]
 fn run_interactive_contention(case: &'static str) {
     let (bytes, sink_mode) = match case {
         "smoke" => (

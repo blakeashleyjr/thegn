@@ -1614,10 +1614,7 @@ mod tests {
     fn ci_mutations_are_searchable_from_the_command_palette() {
         let cfg = thegn_core::config::Config::default();
         let items = build_command_palette_items(&cfg);
-        let ci = items
-            .iter()
-            .find(|item| item.key == "open-ci")
-            .expect("CI action");
+        assert!(items.iter().any(|item| item.key == "open-ci"), "CI action");
 
         let mut palette = Palette::new(items);
         for term in ["trigger", "rerun", "retry", "cancel"] {
@@ -1642,7 +1639,7 @@ mod tests {
         ] {
             for term in terms {
                 let mut palette = Palette::new(items.clone());
-                palette.set_query(term);
+                palette.set_query(*term);
                 assert!(
                     palette.matches().iter().any(|item| item.key == action),
                     "searching {term:?} should offer {action}"

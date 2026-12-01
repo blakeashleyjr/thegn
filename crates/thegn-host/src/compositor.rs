@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "pre-existing: borrowing and owning accessors differ on wide glyph spacer cells"]
     fn cell_ref_matches_cell() {
         // The borrowing accessor must agree with the owning one on glyph + style
         // for plain, styled, and wide-glyph cells (compose_pane relies on this).

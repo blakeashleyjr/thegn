@@ -161,8 +161,9 @@ pub enum TariffCategory {
 }
 
 /// Whether provider cache counters are subsets of input or additional units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CounterSemantics {
+    #[default]
     IncludesCache,
     Disjoint,
 }
@@ -319,7 +320,6 @@ impl ProviderUsage {
             server_tool_calls: count(value, "server_tool_calls"),
             input_semantics: CounterSemantics::IncludesCache,
             reasoning_bundled: true,
-            ..Self::default()
         }
     }
 
@@ -371,12 +371,6 @@ fn normalize_cache_writes(
     match aggregate.checked_sub(classified) {
         Some(remainder) => ((remainder > 0).then_some(remainder), false),
         None => (None, true),
-    }
-}
-
-impl Default for CounterSemantics {
-    fn default() -> Self {
-        Self::IncludesCache
     }
 }
 

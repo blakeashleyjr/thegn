@@ -20,7 +20,7 @@ fn kaneo_project_cycle_and_create_scope_follow_the_visible_row() {
         Some(Some(work_board.clone()))
     );
     assert_eq!(
-        next_issue_project_filter(Some(&work_board), &[task.clone()]),
+        next_issue_project_filter(Some(&work_board), std::slice::from_ref(&task)),
         Some(None)
     );
     assert_eq!(

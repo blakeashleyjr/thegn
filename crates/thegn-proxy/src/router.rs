@@ -1034,6 +1034,7 @@ fn build_row(
     ttfb_ms: Option<i64>,
 ) -> ModelProxyRequestRow {
     ModelProxyRequestRow {
+        id: None,
         ts_ms: now_ms(),
         protocol: protocol.to_string(),
         route: route_name.to_string(),

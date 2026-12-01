@@ -443,7 +443,7 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
-            if !resolved.is_empty()
+            if !resolved.as_os_str().is_empty()
                 && !fs::symlink_metadata(worktree.join(&resolved))
                     .is_ok_and(|metadata| metadata.is_dir())
             {
@@ -452,7 +452,7 @@ fn safe_link(
             continue;
         }
         if component == ".." {
-            if !resolved.is_empty()
+            if !resolved.as_os_str().is_empty()
                 && !fs::symlink_metadata(worktree.join(&resolved))
                     .is_ok_and(|metadata| metadata.is_dir())
             {
@@ -463,7 +463,7 @@ fn safe_link(
             }
             continue;
         }
-        if !resolved.is_empty()
+        if !resolved.as_os_str().is_empty()
             && !fs::symlink_metadata(worktree.join(&resolved))
                 .is_ok_and(|metadata| metadata.is_dir())
         {

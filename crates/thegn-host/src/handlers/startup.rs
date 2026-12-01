@@ -179,56 +179,6 @@ fn reap_legacy_projection_mounts() {
     });
 }
 
-#[cfg(test)]
-mod scoped_control_origin_tests {
-    use super::daemon_active;
-
-    #[cfg(unix)]
-    #[test]
-    fn no_scoped_origin_keeps_the_configured_local_daemon_route() {
-        let _state = crate::testenv::IsolatedState::with_env(&[
-            ("THEGN_CONTROL_ADDR", ""),
-            ("THEGN_CONTROL_TOKEN", ""),
-            ("THEGN_NO_DAEMON", ""),
-            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
-        ]);
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.daemon.socket = _state
-            .root()
-            .join("local-daemon.sock")
-            .to_string_lossy()
-            .into_owned();
-
-        assert!(daemon_active(&cfg));
-        assert!(crate::cmd::session::selected_control_addr().is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn selected_scoped_origin_bypasses_local_daemon_discovery() {
-        let _state = crate::testenv::IsolatedState::with_env(&[
-            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
-            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
-            ("THEGN_NO_DAEMON", ""),
-            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
-        ]);
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.daemon.socket = _state
-            .root()
-            .join("local-daemon.sock")
-            .to_string_lossy()
-            .into_owned();
-
-        assert!(daemon_active(&cfg));
-        assert!(matches!(
-            crate::cmd::session::selected_control_addr(),
-            Some(thegn_svc::control::client::ControlAddr::Tcp { addr, token })
-                if addr == "127.0.0.1:4242" && token == "fixture-scoped-token"
-        ));
-        assert!(!_state.root().join("local-daemon.sock").exists());
-    }
-}
-
 /// With the daemon route off, panes run in-process and this process owns an
 /// empty session registry — so no `session_attention` row can belong to a live
 /// session, and any that survives (a daemon that was killed, or a previous run
@@ -422,4 +372,54 @@ pub(crate) fn schema_mismatch_status(db: Option<&Db>) -> Option<String> {
         "⚠ database schema v{newer} is newer than this build (v{}); some data may be hidden",
         thegn_core::db::SCHEMA_VERSION
     ))
+}
+
+#[cfg(test)]
+mod scoped_control_origin_tests {
+    use super::daemon_active;
+
+    #[cfg(unix)]
+    #[test]
+    fn no_scoped_origin_keeps_the_configured_local_daemon_route() {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", ""),
+            ("THEGN_CONTROL_TOKEN", ""),
+            ("THEGN_NO_DAEMON", ""),
+            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.socket = _state
+            .root()
+            .join("local-daemon.sock")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(daemon_active(&cfg));
+        assert!(crate::cmd::session::selected_control_addr().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_scoped_origin_bypasses_local_daemon_discovery() {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+            ("THEGN_NO_DAEMON", ""),
+            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.socket = _state
+            .root()
+            .join("local-daemon.sock")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(daemon_active(&cfg));
+        assert!(matches!(
+            crate::cmd::session::selected_control_addr(),
+            Some(thegn_svc::control::client::ControlAddr::Tcp { addr, token })
+                if addr == "127.0.0.1:4242" && token == "fixture-scoped-token"
+        ));
+        assert!(!_state.root().join("local-daemon.sock").exists());
+    }
 }
