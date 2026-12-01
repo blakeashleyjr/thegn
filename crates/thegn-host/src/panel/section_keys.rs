@@ -198,6 +198,8 @@ const FORWARD: &[SectionKey] = &[
 ];
 const HOSTS: &[SectionKey] = &[
     k('n', "n", "add host"),
+    k('P', "P", "worktree plan"),
+    k('E', "E", "last decision"),
     k('p', "p", "provision"),
     k('r', "r", "re-probe"),
     k('m', "m", "more"),

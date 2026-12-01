@@ -216,6 +216,10 @@ pub enum Action {
     OpenUsage,
     /// Open the Info screen for the sidebar row under the cursor, else the active worktree.
     OpenInfo,
+    /// Show a read-only placement plan for the selected worktree.
+    PlacementPlan,
+    /// Show the last recorded placement decision for the selected worktree.
+    PlacementExplain,
     /// Return a seen (hollow) activity dot to its filled unread state.
     MarkUnread,
     /// Open the tabbed system monitor.
@@ -675,6 +679,8 @@ impl Action {
             Action::PrReviewTaskHandle => "pr-review-task-handle",
             Action::OpenUsage => "open-usage",
             Action::OpenInfo => "open-info",
+            Action::PlacementPlan => "placement-plan",
+            Action::PlacementExplain => "placement-explain",
             Action::MarkUnread => "mark-unread",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
@@ -845,6 +851,8 @@ impl Action {
             "pr-review-task-handle" | "review-task-handle" => Action::PrReviewTaskHandle,
             "open-usage" => Action::OpenUsage,
             "open-info" | "info" => Action::OpenInfo,
+            "placement-plan" => Action::PlacementPlan,
+            "placement-explain" => Action::PlacementExplain,
             "mark-unread" => Action::MarkUnread,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
