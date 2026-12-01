@@ -10362,6 +10362,7 @@ async fn event_loop<T: Terminal>(
                             if !is_terminal && crate::handlers::startup::daemon_active(&cfg) {
                                 rt.block_on(crate::handlers::worktree_attach::probe(
                                     &cfg.daemon,
+                                    crate::cmd::session::selected_control_addr(),
                                     &wt,
                                     Vec::new(),
                                 ))

@@ -37,11 +37,18 @@ use thegn_core::store::WorkspaceStore;
 /// that can never be bound can never have carried a live daemon, so there is no
 /// session for the drain to connect to and kill.
 pub(crate) fn daemon_active(cfg: &thegn_core::config::Config) -> bool {
-    cfg.daemon.enabled
-        && std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_none()
-        && std::env::var_os("THEGN_NO_DAEMON").is_none()
-        && socket_path_fits(cfg)
-        && daemon_socket_usable(cfg)
+    if !cfg.daemon.enabled
+        || std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some()
+        || std::env::var_os("THEGN_NO_DAEMON").is_some()
+    {
+        return false;
+    }
+    // An explicit scoped peer replaces local discovery/startup. Requests fail
+    // through that peer and never fall back to the local admin daemon.
+    if crate::cmd::session::selected_control_addr().is_some() {
+        return true;
+    }
+    socket_path_fits(cfg) && daemon_socket_usable(cfg)
 }
 
 pub(crate) fn daemon_socket_usable(cfg: &thegn_core::config::Config) -> bool {
@@ -116,6 +123,7 @@ pub(crate) fn install_pane_services(
     panes.set_replay_config(cfg.replay.clone());
     let mut daemon = cfg.daemon.clone();
     daemon.enabled = daemon_active(cfg);
+    panes.set_control_addr(crate::cmd::session::selected_control_addr());
     let route_off = !daemon.enabled;
     panes.set_daemon_config(daemon);
     set_aggregate_caps(cfg);
@@ -169,6 +177,31 @@ fn reap_legacy_projection_mounts() {
             tracing::debug!(%error, "could not start legacy projection mount reaper");
         }
     });
+}
+
+#[cfg(test)]
+mod scoped_control_origin_tests {
+    use super::daemon_active;
+
+    #[cfg(unix)]
+    #[test]
+    fn no_scoped_origin_keeps_the_configured_local_daemon_route() {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", ""),
+            ("THEGN_CONTROL_TOKEN", ""),
+            ("THEGN_NO_DAEMON", ""),
+            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.socket = _state
+            .root()
+            .join("local-daemon.sock")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(daemon_active(&cfg));
+        assert!(crate::cmd::session::selected_control_addr().is_none());
+    }
 }
 
 /// With the daemon route off, panes run in-process and this process owns an

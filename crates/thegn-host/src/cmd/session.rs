@@ -570,6 +570,12 @@ pub(crate) fn env_control_addr(get: &dyn Fn(&str) -> Option<String>) -> Option<C
     Some(ControlAddr::Tcp { addr, token })
 }
 
+/// Explicit scoped peer selected for this compositor process. The credential
+/// remains in memory and is never added to child pane arguments or env.
+pub(crate) fn selected_control_addr() -> Option<ControlAddr> {
+    env_control_addr(&|key| std::env::var(key).ok())
+}
+
 /// Run a session verb. Exit-code semantics: daemon absent ⇒ 1 with the clear
 /// message above (`--json` verbs emit `{"error":"no_daemon"}` on stdout).
 pub fn run(cfg: &Config, action: SessionAction) -> Result<()> {

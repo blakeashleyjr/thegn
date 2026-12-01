@@ -682,6 +682,8 @@ pub(crate) struct Panes {
     /// pane daemon (control plane) and survive UI exit. `None` ⇒ today's
     /// in-process PTYs, byte-for-byte.
     daemon_cfg: Option<thegn_core::config::DaemonConfig>,
+    /// Explicit scoped control peer selected for this compositor process.
+    control_addr: Option<thegn_svc::control::client::ControlAddr>,
     /// Test-only replacement for the daemon's external attach effect. The
     /// production route still enters through `spawn_daemon_backed`; the hook
     /// keeps drain tests from starting a real user daemon while exercising the
@@ -756,6 +758,7 @@ impl Panes {
             rt: tokio::runtime::Handle::try_current().ok(),
             replay_cfg: None,
             daemon_cfg: None,
+            control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
@@ -795,6 +798,7 @@ impl Panes {
             rt: tokio::runtime::Handle::try_current().ok(),
             replay_cfg: None,
             daemon_cfg: None,
+            control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
@@ -829,6 +833,13 @@ impl Panes {
     /// startup and on config reload; existing panes keep their transport.
     pub(crate) fn set_daemon_config(&mut self, cfg: thegn_core::config::DaemonConfig) {
         self.daemon_cfg = if cfg.enabled { Some(cfg) } else { None };
+    }
+
+    pub(crate) fn set_control_addr(
+        &mut self,
+        addr: Option<thegn_svc::control::client::ControlAddr>,
+    ) {
+        self.control_addr = addr;
     }
 
     /// Whether the daemon route is installed for new local panes — the exact
@@ -1067,6 +1078,7 @@ impl Panes {
         };
         let source = std::sync::Arc::new(crate::daemon::client::LazyDaemonSource {
             cfg: dcfg,
+            control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
