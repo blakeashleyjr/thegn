@@ -4,9 +4,9 @@
 //! Read-only, offline client of [`thegn_svc::usage::gather`]. It obeys
 //! `[usage] enabled` and never makes live provider requests, even when the UI
 //! has `[usage] allow_network` enabled. Network-only providers therefore show
-//! unavailable unless their usage is available from a local source. No
-//! credential is printed here; every field below already lives on
-//! `AccountUsage`.
+//! unavailable unless their usage is available from a local source. The JSON
+//! includes account identity and home-path metadata, but no credential
+//! contents; every field below already lives on `AccountUsage`.
 //!
 //! `--json` emits one document (`UsageReport`) with these stable fields:
 //! - `generated_ms`: epoch ms of the snapshot.
@@ -394,12 +394,33 @@ mod tests {
 
     #[test]
     fn cli_snapshot_disables_network_even_when_ui_consent_is_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#,
+        )
+        .unwrap();
         let cfg = thegn_core::config::UsageConfig {
             allow_network: true,
+            discover_profiles: false,
+            profile_roots: Vec::new(),
+            providers: vec!["claude".into()],
+            accounts: vec![thegn_core::usage::UsageAccount {
+                name: "fixture".into(),
+                provider: "claude".into(),
+                dir: home.path().display().to_string(),
+                ..Default::default()
+            }],
             ..thegn_core::config::UsageConfig::default()
         };
-        let local_cfg = local_usage_config(&cfg);
         assert!(cfg.allow_network, "the configured UI consent is preserved");
-        assert!(!local_cfg.allow_network, "the CLI gather is always offline");
+        let rows = gather_local_snapshot(&cfg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, UsageState::Unavailable);
+        assert_eq!(
+            rows[0].reason,
+            thegn_core::usage::UsageReason::ConsentOff,
+            "CLI gather must not create a client or send the saved token"
+        );
     }
 }

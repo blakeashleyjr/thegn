@@ -174,17 +174,13 @@ coarser number and are labelled as such.
 ## From the command line
 
 `thegn usage [--json] [--tokens]` prints an offline per-account snapshot for
-scripts and terminals. The default is an aligned table: provider,
-account, plan, state, the busiest window's `used %`, and its reset countdown
-(an unavailable account shows its note instead). `[usage] enabled` applies;
-the command is always offline regardless of `[usage] allow_network`.
-
-Unlike the UI refresh, the CLI is always offline, even when
-`[usage] allow_network = true`: it reads locally available usage sources but
-does not send saved credentials to provider endpoints. Providers whose usage
-is only available from a live endpoint are reported as unavailable. This makes
-the command safe to invoke from scripts without changing the UI's network
-consent setting.
+scripts and terminals. The default is an aligned table: provider, account,
+plan, state, the busiest window's `used %`, and its reset countdown (an
+unavailable account shows its note instead). `[usage] enabled` applies; the
+command is always offline regardless of `[usage] allow_network`. It reads
+locally available usage sources and does not send saved credentials to
+provider endpoints. Providers whose usage is only available from a live
+endpoint are reported as unavailable.
 
 `--tokens` appends the host-wide token totals, with `(floor: N transcripts
 skipped)` when the transcript cap was hit and the totals are a lower bound.
@@ -193,7 +189,9 @@ skipped)` when the transcript cap was hit and the totals are a lower bound.
 `windows[]` of `label` / `used_pct` / `resets_at`) and `tokens`. With
 `[usage] enabled = false` the command prints
 `usage tracking is off ([usage] enabled = false)` (JSON: `enabled: false`,
-empty `accounts`) and exits 0.
+empty `accounts`) and exits 0. JSON includes account identifiers (`email`,
+`org`) and the credential-home path (`home`); treat it as private machine and
+account metadata. It does not include credentials or transcript contents.
 
 ## Model-proxy spend
 
