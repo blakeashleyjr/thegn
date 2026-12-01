@@ -432,7 +432,7 @@ fn share_attestation_refuses_a_same_name_container_with_another_id() {
     let script = dir.path().join("fake-runtime.sh");
     std::fs::write(
         &script,
-        "if [ \"$1\" = inspect ]; then printf '%s\\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; fi\\n",
+        "if [ \"$1\" = inspect ]; then printf '%s\\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; fi\n",
     )
     .unwrap();
     let runtime = OciRuntime::new(vec!["sh".into(), script.display().to_string()]);
