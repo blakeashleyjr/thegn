@@ -1242,20 +1242,17 @@ mod tests {
         let profile_root = temp.path().join("profiles");
         let active_home = profile_root.join("active/.claude");
         let codex_home = profile_root.join("codex/.codex");
-        let safe_home = temp.path().join("home");
         let isolated_codex_home = temp.path().join("codex-home");
         std::fs::create_dir_all(&active_home).unwrap();
         std::fs::create_dir_all(&codex_home).unwrap();
-        std::fs::create_dir_all(&safe_home).unwrap();
         std::fs::create_dir_all(&isolated_codex_home).unwrap();
         let claude_marker = account::provider("claude").unwrap().auth_marker;
         let codex_marker = account::provider("codex").unwrap().auth_marker;
         std::fs::write(active_home.join(claude_marker), b"{} ").unwrap();
         std::fs::write(codex_home.join(codex_marker), b"{} ").unwrap();
-        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
-            ("HOME", Some(safe_home.to_str().unwrap())),
-            ("CLAUDE_CONFIG_DIR", Some(active_home.to_str().unwrap())),
-            ("CODEX_HOME", Some(isolated_codex_home.to_str().unwrap())),
+        let _env = thegn_core::testenv::IsolatedState::with_env(&[
+            ("CLAUDE_CONFIG_DIR", active_home.to_str().unwrap()),
+            ("CODEX_HOME", isolated_codex_home.to_str().unwrap()),
         ]);
         let cfg = UsageConfig {
             discover_profiles: true,
@@ -1294,10 +1291,8 @@ mod tests {
         let profile_root = temp.path().join("profiles");
         let active_home = profile_root.join("active/.claude");
         let discovered_home = profile_root.join("work/.claude");
-        let safe_home = temp.path().join("home");
         std::fs::create_dir_all(&active_home).unwrap();
         std::fs::create_dir_all(&discovered_home).unwrap();
-        std::fs::create_dir_all(&safe_home).unwrap();
         let marker = account::provider("claude").unwrap().auth_marker;
         std::fs::write(active_home.join(marker), b"{} ").unwrap();
         std::fs::write(discovered_home.join(marker), b"{} ").unwrap();
@@ -1308,10 +1303,10 @@ mod tests {
             br#"{"requestId":"r1","timestamp":"2026-08-22T10:00:00.000Z","cwd":"/work/project","message":{"id":"m1","model":"claude-opus-4-8","usage":{"input_tokens":10,"output_tokens":2}}}"#,
         )
         .unwrap();
-        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
-            ("HOME", Some(safe_home.to_str().unwrap())),
-            ("CLAUDE_CONFIG_DIR", Some(active_home.to_str().unwrap())),
-        ]);
+        let _env = thegn_core::testenv::IsolatedState::with_env(&[(
+            "CLAUDE_CONFIG_DIR",
+            active_home.to_str().unwrap(),
+        )]);
         let cfg = UsageConfig {
             enabled: true,
             token_rollups: true,

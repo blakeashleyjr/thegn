@@ -149,3 +149,15 @@ workspace_create.rs
 # and lifecycle code under test are platform-free.
 remote_session_reaper.rs
 worktree_lifecycle.rs
+# TEST-ONLY cfg (cmd/mcp.rs): the agent-dispatch admission test builds a Unix
+# symlink alias to prove the worktree is resolved before admission.
+cmd/mcp.rs
+# TEST-ONLY cfg (handlers/startup.rs): the scoped-control-origin tests use a
+# Unix-domain daemon socket path under an isolated state root.
+handlers/startup.rs
+# TEST-ONLY cfg (perf_workloads_pty.rs): the PTY workload harness needs a real
+# Unix PTY and Unix process/mode facilities to drive its workloads.
+perf_workloads_pty.rs
+# provider_identity_marker.rs: the marker write uses Unix mode bits (owner-only)
+# with a Windows ACL arm; explicit shrink-only debt to move behind `platform::`.
+provider_identity_marker.rs

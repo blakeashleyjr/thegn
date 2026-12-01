@@ -2,3 +2,6 @@
 # adding another per-OS file is a reasoned addition to this set.
 lib.rs
 unix.rs
+# fallback.rs: the Windows (non-Unix) capture/containment backend (job objects),
+# the per-OS counterpart of unix.rs.
+fallback.rs

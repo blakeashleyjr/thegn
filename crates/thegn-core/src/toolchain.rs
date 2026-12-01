@@ -813,7 +813,7 @@ mod tests {
             std::process::Command::new("sh")
                 .arg("-c")
                 .arg(&condition)
-                .env("HOME", &home)
+                .envs(crate::testenv::state_env_all(&home))
                 .status()
                 .expect("shell")
                 .success()

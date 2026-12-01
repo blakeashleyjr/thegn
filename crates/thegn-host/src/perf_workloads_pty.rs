@@ -914,7 +914,7 @@ fn run_interactive_contention(case: &'static str) {
         let (tmp, _env, db, mut session) = private_model_fixture();
         private_root = tmp.path().to_owned();
         let producer = JoinOnDrop::new(thegn_core::thread_name::spawn_named(
-            "thegn-wl-contention",
+            "thegn-wl-cont",
             move || {
                 run_case(
                     ProducerKind::FlooderPlusQuiet,
