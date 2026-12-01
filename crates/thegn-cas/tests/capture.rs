@@ -161,11 +161,21 @@ fn refuses_dangling_links_and_file_components_but_keeps_directory_chains() {
 
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
 
-    symlink("plain-file/child", worktree.path().join("file-as-directory")).unwrap();
+    symlink(
+        "plain-file/child",
+        worktree.path().join("file-as-directory"),
+    )
+    .unwrap();
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
     fs::remove_file(worktree.path().join("file-as-directory")).unwrap();
 
     symlink("missing-target", worktree.path().join("dangling")).unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+    fs::remove_file(worktree.path().join("dangling")).unwrap();
+
+    fs::write(worktree.path().join(".gitignore"), "ignored-target\n").unwrap();
+    fs::write(worktree.path().join("ignored-target"), b"outside capture").unwrap();
+    symlink("ignored-target", worktree.path().join("ignored-link")).unwrap();
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
 }
 

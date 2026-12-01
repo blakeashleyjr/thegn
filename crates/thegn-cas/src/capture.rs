@@ -116,9 +116,10 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
             Captured::File { .. } => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
     for (link, target) in &links {
         ensure!(
-            safe_link(&worktree, link, target, policy, &links),
+            safe_link(&worktree, link, target, policy, &links, &captured_paths),
             "unsafe symlink target: {}",
             link.display()
         );
@@ -410,6 +411,7 @@ fn safe_link(
     target: &str,
     policy: &CapturePolicy,
     links: &BTreeMap<PathBuf, String>,
+    captured_paths: &BTreeSet<PathBuf>,
 ) -> bool {
     fn push_components(queue: &mut VecDeque<std::ffi::OsString>, path: &Path) -> bool {
         for component in path.components() {
@@ -498,9 +500,20 @@ fn safe_link(
             return false;
         }
     }
-    // A dangling final link is not a closed captured input. The loop checks
-    // every ordinary component, while a link target may itself end at root.
-    resolved.as_os_str().is_empty() || fs::symlink_metadata(worktree.join(resolved)).is_ok()
+    // A final target must exist in the captured tree. Directories are implicit
+    // in the tree encoding, so any captured descendant represents the path.
+    if resolved.as_os_str().is_empty() {
+        return true;
+    }
+    let final_path = worktree.join(&resolved);
+    let Ok(metadata) = fs::symlink_metadata(final_path) else {
+        return false;
+    };
+    (metadata.is_file() && captured_paths.contains(&resolved))
+        || (metadata.is_dir()
+            && captured_paths
+                .iter()
+                .any(|path| path.starts_with(&resolved)))
 }
 
 #[cfg(unix)]
