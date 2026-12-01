@@ -1217,21 +1217,36 @@ fn record_usage_history(
     accounts: &[thegn_core::usage::AccountUsage],
     generation: Option<&crate::hydrate_schedule::ScheduleFence>,
 ) -> std::collections::BTreeMap<String, Vec<(i64, f32)>> {
-    use thegn_core::store::{UsageSample, UsageStore};
+    if cfg.history_days == 0 {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(db) = thegn_core::db::Db::open() else {
+        return std::collections::BTreeMap::new();
+    };
+    let now = thegn_core::util::now();
+    let can_write = crate::hydrate_schedule::generation_is_current(generation);
+    record_usage_history_in_store(&db, cfg, accounts, now, can_write)
+}
+
+fn record_usage_history_in_store(
+    db: &dyn thegn_core::store::UsageStore,
+    cfg: &thegn_core::config::UsageConfig,
+    accounts: &[thegn_core::usage::AccountUsage],
+    now: i64,
+    can_write: bool,
+) -> std::collections::BTreeMap<String, Vec<(i64, f32)>> {
+    use thegn_core::store::UsageSample;
     let mut out = std::collections::BTreeMap::new();
     if cfg.history_days == 0 {
         return out;
     }
-    let Ok(db) = thegn_core::db::Db::open() else {
-        return out;
-    };
-    let now = thegn_core::util::now();
+    let windows = usage_history_windows(accounts);
     let samples: Vec<UsageSample> = accounts
         .iter()
         // Only readable accounts are observations. Recording a zero for an
         // account we simply could not reach would draw a cliff in its trend and
         // then read as a "reset" to the forecast.
-        .filter(|a| a.state == thegn_core::usage::UsageState::Ok)
+        .filter(|a| usage_account_can_record(a))
         .flat_map(|a| {
             a.windows.iter().map(move |w| UsageSample {
                 account_key: a.key.clone(),
@@ -1243,25 +1258,43 @@ fn record_usage_history(
         })
         .collect();
     // best-effort: history is a nicety; a write failure must not fail the poll.
-    if crate::hydrate_schedule::generation_is_current(generation) {
+    if can_write {
         let _ = db.put_usage_samples(&samples);
     }
     let since = now.saturating_sub(i64::from(cfg.history_days) * 86_400);
-    if crate::hydrate_schedule::generation_is_current(generation) {
+    if can_write {
         let _ = db.prune_usage_samples(since); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
-    for s in &samples {
+    for (account_key, window) in windows {
         let hist = db
-            .usage_history(&s.account_key, &s.window, since)
+            .usage_history(&account_key, &window, since)
             .unwrap_or_default();
         out.insert(
-            crate::detail::history_key(&s.account_key, &s.window),
+            crate::detail::history_key(&account_key, &window),
             hist.into_iter()
                 .map(|h| (h.sampled_at, h.used_percent))
                 .collect(),
         );
     }
     out
+}
+
+fn usage_history_windows(accounts: &[thegn_core::usage::AccountUsage]) -> Vec<(String, String)> {
+    accounts
+        .iter()
+        .filter(|account| account.state == thegn_core::usage::UsageState::Ok)
+        .flat_map(|account| {
+            account
+                .windows
+                .iter()
+                .map(move |window| (account.key.clone(), window.label.clone()))
+        })
+        .collect()
+}
+
+fn usage_account_can_record(account: &thegn_core::usage::AccountUsage) -> bool {
+    account.state == thegn_core::usage::UsageState::Ok
+        && !(account.provider == "codex" && account.observed_at.is_none())
 }
 
 /// Run a full-screen PR-view action off the loop, posting an in-progress status
@@ -2726,6 +2759,63 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undated_codex_keeps_existing_history_without_recording_a_poll_sample() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        db.put_usage_samples(&[UsageSample {
+            account_key: "codex-fixture".into(),
+            window: "session".into(),
+            used_percent: 31.0,
+            resets_at: None,
+            sampled_at: now - 60,
+        }])
+        .unwrap();
+        let mut codex = thegn_core::usage::AccountUsage::ok(
+            "codex",
+            "Codex fixture",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("session", 42.0, None)],
+        );
+        codex.key = "codex-fixture".into();
+        codex.observed_at = None;
+
+        let history = record_usage_history_in_store(
+            &db,
+            &thegn_core::config::UsageConfig {
+                history_days: 7,
+                ..Default::default()
+            },
+            &[codex.clone()],
+            now,
+            true,
+        );
+        assert_eq!(history["codex-fixture#session"], vec![(now - 60, 31.0)]);
+        assert_eq!(
+            db.usage_history("codex-fixture", "session", now - 7 * 86_400)
+                .unwrap()
+                .len(),
+            1
+        );
+        let view = thegn_core::usage_view::build(
+            &[codex],
+            &history,
+            &thegn_core::usage_view::ViewOpts {
+                now,
+                warn_percent: 70.0,
+                crit_percent: 90.0,
+                peak_only: false,
+            },
+        );
+        assert_eq!(
+            view.accounts[0].rows[0].history_key,
+            "codex-fixture#session"
+        );
+    }
 
     #[test]
     fn usage_token_rollup_waits_until_startup_window_has_passed() {

@@ -1,0 +1,4 @@
+- [x] Preserve readable window history for undated Codex observations without writing a poll-time sample.
+- [x] Centralize configured and derived profile-root discovery admission.
+- [x] Apply shared root admission in gather and cache-only readers; cover provider-derived roots in gather, the modal, and token rollups.
+- [ ] Run crate checks, clippy, and targeted tests through the Mac build bridge.

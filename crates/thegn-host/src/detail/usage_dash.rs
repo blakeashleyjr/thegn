@@ -667,6 +667,56 @@ mod tests {
     }
 
     #[test]
+    fn modal_projects_a_profile_admitted_from_the_gathered_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_root = temp.path().join("profiles");
+        let active_home = profile_root.join("active/.claude");
+        let discovered_home = profile_root.join("codex/.codex");
+        let safe_home = temp.path().join("home");
+        let isolated_codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&active_home).unwrap();
+        std::fs::create_dir_all(&discovered_home).unwrap();
+        std::fs::create_dir_all(&safe_home).unwrap();
+        std::fs::create_dir_all(&isolated_codex_home).unwrap();
+        let claude_marker = thegn_core::account::provider("claude").unwrap().auth_marker;
+        let codex_marker = thegn_core::account::provider("codex").unwrap().auth_marker;
+        std::fs::write(active_home.join(claude_marker), b"{} ").unwrap();
+        std::fs::write(discovered_home.join(codex_marker), b"{} ").unwrap();
+        let sessions = discovered_home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("rollout-1.jsonl"),
+            br#"{"timestamp":1800000000,"type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"resets_at":1800001000}}}}"#,
+        )
+        .unwrap();
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("HOME", Some(safe_home.to_str().unwrap())),
+            ("CLAUDE_CONFIG_DIR", Some(active_home.to_str().unwrap())),
+            ("CODEX_HOME", Some(isolated_codex_home.to_str().unwrap())),
+        ]);
+        let cfg = UsageConfig {
+            allow_network: false,
+            discover_profiles: true,
+            profile_roots: Vec::new(),
+            providers: vec!["claude".into(), "codex".into()],
+            ..UsageConfig::default()
+        };
+        let accounts = thegn_svc::usage::gather(&cfg);
+        assert!(accounts.iter().any(|account| {
+            account.provider == "codex"
+                && account.home.as_deref() == Some(discovered_home.as_path())
+        }));
+
+        let overlay = usage_overlay(&accounts, &Default::default(), None, &cfg, false, 120, 40);
+        let DetailContent::Sections(detail) = overlay.content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(detail.sections.iter().any(|section| {
+            matches!(section, Section::HeadingToned { label, .. } if label == "› codex")
+        }));
+    }
+
+    #[test]
     fn empty_and_disabled_states_are_explicit() {
         let (empty, _) = usage_sections(&UsagePayload::default(), None, &cfg());
         assert!(

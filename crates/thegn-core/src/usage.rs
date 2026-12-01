@@ -128,6 +128,9 @@ pub struct AccountUsage {
     pub state: UsageState,
     /// Unix seconds when these windows were last fetched successfully.
     pub fetched_at: Option<i64>,
+    /// Provider observation time when the source records one. Unlike
+    /// `fetched_at`, this is never inferred from the poll clock.
+    pub observed_at: Option<i64>,
     /// The current poll failed after a successful snapshot; windows are retained.
     pub stale: bool,
     /// A short reason shown when `Unavailable` (`"not logged in"`, `"no session"`…).
@@ -246,6 +249,7 @@ impl AccountUsage {
             windows: Vec::new(),
             state,
             fetched_at: None,
+            observed_at: None,
             stale: false,
             note: None,
             reason: UsageReason::Other(String::new()),
@@ -990,6 +994,7 @@ impl CodexWindow {
 pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut latest: Option<CodexRateLimits> = None;
+    let mut observed_at = None;
     let mut tokens: Option<TokenTotals> = None;
     for line in text.lines() {
         let line = line.trim();
@@ -1022,6 +1027,7 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
                     && (parsed.primary.is_some() || parsed.secondary.is_some())
                 {
                     latest = Some(parsed);
+                    observed_at = v.get("timestamp").and_then(json_epoch_secs);
                 }
             }
             _ => {}
@@ -1050,7 +1056,20 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     }
     // `plan_type` is provider-authored (it rides the rollout JSONL) — same
     // hygiene as the HTTP-body parsers above.
-    Some(AccountUsage::ok("codex", "Codex", safe_field(rl.plan_type), windows).with_tokens(tokens))
+    let mut account =
+        AccountUsage::ok("codex", "Codex", safe_field(rl.plan_type), windows).with_tokens(tokens);
+    account.observed_at = observed_at;
+    Some(account)
+}
+
+fn json_epoch_secs(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().map(epoch_secs),
+        serde_json::Value::String(value) => chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|date| date.timestamp()),
+        _ => None,
+    }
 }
 
 // --- Claude: `/api/oauth/usage` body + `.credentials.json` token -----------
@@ -2006,7 +2025,7 @@ mod tests {
     #[test]
     fn codex_parses_new_resets_at_form() {
         let now = 1_000_000;
-        let blob = br#"{"timestamp":"x","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"window_minutes":299,"resets_at":1700000000},"secondary":{"used_percent":40.0,"resets_at":1700500000},"plan_type":"plus"}}}"#;
+        let blob = br#"{"timestamp":1700000000,"type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"window_minutes":299,"resets_at":1700000000},"secondary":{"used_percent":40.0,"resets_at":1700500000},"plan_type":"plus"}}}"#;
         let u = parse_codex_rollup(blob, now).expect("parsed");
         assert_eq!(u.provider, "codex");
         assert_eq!(u.plan.as_deref(), Some("plus"));
@@ -2014,11 +2033,20 @@ mod tests {
         assert_eq!(u.windows[0].label, "session");
         assert_eq!(u.windows[0].used_percent, 12.5);
         assert_eq!(u.windows[0].resets_at, Some(1_700_000_000));
+        assert_eq!(u.observed_at, Some(1_700_000_000));
         assert_eq!(u.windows[0].len_label().as_deref(), Some("5h"));
         assert_eq!(u.windows[1].label, "weekly");
         assert_eq!(u.windows[1].used_percent, 40.0);
         // The secondary window stated no length here.
         assert_eq!(u.windows[1].window_minutes, None);
+    }
+
+    #[test]
+    fn codex_rollup_keeps_windows_without_a_usable_observation_timestamp() {
+        let blob = br#"{"timestamp":"not-a-timestamp","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"resets_at":1700000000},"plan_type":"plus"}}}"#;
+        let usage = parse_codex_rollup(blob, 1_800_000_000).expect("parsed windows");
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.observed_at, None);
     }
 
     #[test]

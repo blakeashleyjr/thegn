@@ -224,6 +224,7 @@
       "issue": "THE-138",
       "project": "Workspace Product & Observability",
       "changes": [
+        "keep-usage-history-and-discovery-admission",
         "make-usage-overlay-scannable"
       ]
     },
