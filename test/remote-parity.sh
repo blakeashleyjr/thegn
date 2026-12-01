@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provider-neutral interactive remote parity run. Plan mode is offline.
-# Usage: THEGN_CHANNEL=dev test/remote-parity.sh --env <name> --i-accept-spend
+# Usage: THEGN_CHANNEL=dev|stable test/remote-parity.sh --env <name> --i-accept-spend
 #        [--keep-going] [--samples N] [--idle-probe] [--startup-only] [--fill-spare] [--tui-probe] [--self-test]
 set -euo pipefail
 
@@ -90,7 +90,7 @@ fi
 print_plan() {
   cat <<PLAN
 remote-parity plan (nothing is created without both --env <name> and
---i-accept-spend, plus THEGN_CHANNEL=dev)
+--i-accept-spend, plus THEGN_CHANNEL=dev or stable)
 
 Will use    : [env.$env_name] with a scratch git repo on branch rp/parity.
               Providers create one sandbox; SSH runs on its configured host.
@@ -235,10 +235,13 @@ if [ -n "$missing" ]; then
   echo "refusing: missing$missing" >&2
   exit 2
 fi
-if [ "${THEGN_CHANNEL:-}" != "dev" ]; then
-  echo "refusing: THEGN_CHANNEL=dev is required" >&2
+case "${THEGN_CHANNEL:-}" in
+dev | stable) ;;
+*)
+  echo "refusing: THEGN_CHANNEL=dev or stable is required" >&2
   exit 2
-fi
+  ;;
+esac
 
 PREFLIGHT_PY='
 import json, os, sys
