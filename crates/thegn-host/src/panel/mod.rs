@@ -882,6 +882,8 @@ pub struct PanelData {
     pub alert_notifications: usize,
     /// Full notification list: every unread row plus the newest 50 read rows.
     pub notifications: Vec<thegn_core::notification::Notification>,
+    /// Failed native inbox account refreshes, shown in the Notifications panel.
+    pub inbox_errors: Vec<(String, String)>,
     /// Trusted descriptions of approval-request rows, keyed by source ref —
     /// resolved off-loop with the inbox (`approval_effects::describe`).
     pub approval_descriptions: std::collections::BTreeMap<String, String>,

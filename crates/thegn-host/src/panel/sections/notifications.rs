@@ -198,6 +198,21 @@ fn empty_label(ctx: &SectionCtx) -> String {
     }
 }
 
+/// Account-scoped producer failures remain visible even when other accounts
+/// continue to refresh successfully.
+fn inbox_error_rows(ctx: &SectionCtx) -> impl Iterator<Item = PanelRow> + '_ {
+    ctx.model.panel.inbox_errors.iter().map(|(account, error)| {
+        PanelRow::plain(Line::segs(vec![
+            seg(hue(thegn_core::theme::Hue::Red), "! "),
+            seg(d(), format!("[{account}] inbox refresh failed: ")),
+            seg(
+                t(),
+                display_clip(error, ctx.cols.saturating_sub(account.len() + 25)),
+            ),
+        ]))
+    })
+}
+
 // ---- main entry point -------------------------------------------------------
 
 pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
@@ -220,6 +235,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.ui.notifications_filter_editing || !ctx.ui.notifications_filter.is_empty() {
         rows.push(filter_row(ctx));
     }
+    rows.extend(inbox_error_rows(ctx));
 
     if items.is_empty() {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
@@ -340,6 +356,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.ui.notifications_filter_editing || !ctx.ui.notifications_filter.is_empty() {
         rows.push(filter_row(ctx));
     }
+    rows.extend(inbox_error_rows(ctx));
 
     if items.is_empty() {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
@@ -512,6 +529,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.ui.notifications_filter_editing || !ctx.ui.notifications_filter.is_empty() {
         rows.push(filter_row(ctx));
     }
+    rows.extend(inbox_error_rows(ctx));
 
     if items.is_empty() {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
@@ -693,6 +711,38 @@ mod tests {
         for ch in ['\x1b', '\x07', '\u{202e}'] {
             assert!(!text.contains(ch), "rendered text contains {ch:?}");
         }
+    }
+
+    #[test]
+    fn inbox_provider_error_stays_visible_beside_other_accounts_items() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.inbox_errors = vec![("work".into(), "authentication failed".into())];
+        model.panel.notifications = vec![Notification {
+            id: 8,
+            kind: NotificationKind::InboxItem,
+            source_ref: "inbox:personal:a1".into(),
+            message: "[personal] Review PR".into(),
+            created_at_ms: thegn_core::util::now(),
+            read: false,
+            worktree_path: String::new(),
+        }];
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 70,
+            rows: 20,
+        };
+        let text = rendered_text(&content(&ctx));
+        assert!(
+            text.contains("[work] inbox refresh failed: authentication failed"),
+            "{text}"
+        );
+        assert!(text.contains("[personal]"), "{text}");
+        assert!(text.contains("Review PR"), "{text}");
     }
 
     #[test]

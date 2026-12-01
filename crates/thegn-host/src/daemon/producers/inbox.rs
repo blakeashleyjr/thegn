@@ -466,6 +466,39 @@ mod tests {
     }
 
     #[test]
+    fn identical_provider_ids_are_isolated_by_account_and_empty_accounts_stay_empty() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work", "personal", "empty"]);
+        let empty = InboxPage::default();
+        let outcome = tick_with(
+            &TickCtx {
+                cfg,
+                now_ms: 1_000_000,
+            },
+            &|account| {
+                let result = if account.name == "empty" {
+                    Ok(empty.clone())
+                } else {
+                    Ok(page([0]))
+                };
+                Ok(Box::new(Fake(result)) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+        assert_eq!(outcome, TickOutcome::Done { work: 0 });
+        let db = Db::open().unwrap();
+        let mut sources: Vec<_> = rows(&db).into_iter().map(|row| row.source_ref).collect();
+        sources.sort();
+        assert_eq!(sources, ["inbox:personal:m0", "inbox:work:m0"]);
+        assert_eq!(db.inbox_state("work").unwrap().unwrap().seen, ["m0"]);
+        assert_eq!(db.inbox_state("personal").unwrap().unwrap().seen, ["m0"]);
+        assert!(db.inbox_state("empty").unwrap().unwrap().seen.is_empty());
+    }
+
+    #[test]
     fn a_replayed_new_item_is_not_inserted_or_fired_twice() {
         let _serial = SERIAL
             .lock()
@@ -521,6 +554,31 @@ mod tests {
         assert!(after.last_error.starts_with("authentication failed"));
         assert!(after.last_error.chars().count() <= 200);
         assert!(!after.last_error.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_successful_refresh_clears_the_previous_account_error() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work"]);
+        run(&cfg, 0, Ok(page(0..1)));
+        run(&cfg, 300_000, Err(InboxError::Auth("expired token".into())));
+        let db = Db::open().unwrap();
+        assert_eq!(
+            db.inbox_state("work").unwrap().unwrap().last_error,
+            "authentication failed"
+        );
+
+        run(&cfg, 600_000, Ok(page(0..1)));
+        assert!(
+            db.inbox_state("work")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .is_empty()
+        );
     }
 
     #[test]
