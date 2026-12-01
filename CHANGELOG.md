@@ -1179,7 +1179,7 @@ PR-agent refusal reasons.
 
 - The daemon can run the tracker, PR, mention and PR queue producers with no window open: `[daemon] headless_producers = true` (default off). Each armed kind holds a lease so the UI yields while the daemon polls; the PR poll covers at most 8 worktrees per tick, and `thegn lead pause` stops daemon PR queue work too. `thegn doctor` shows producer status. Not yet verified live.
 - `thegn lead login [--mcp <server>]` logs the Lead's agent, or one of its MCP servers, in from a fresh temporary directory and copies back only the credentials or token files. The Lead cannot influence it, and your `~/.mcp-auth` and `~/.npmrc` are masked inside the Lead.
-- `[merge_queue] gate_sandbox = "sealed"` runs the merge gate in a sealed sandbox (no network, only the gate checkout and its target dir writable), so a `merge` autonomy land can proceed unattended. It is off by default and unattended merge stays off unless you set it. A gate that needs the network or the Nix daemon cannot run sealed and still asks for approval. Not yet verified live.
+- `[merge_queue] gate_sandbox = "sealed"` runs the merge gate in a sealed sandbox (no network, only the gate checkout and its target dir writable). The key remains off by default, and unattended `merge` autonomy is **not yet enabled in this release** pending security review and live unattended-land proof. A gate that needs the network or the Nix daemon cannot run sealed and still asks for approval. Not yet verified live.
 
 ### Fixed
 

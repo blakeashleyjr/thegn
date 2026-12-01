@@ -79,6 +79,9 @@ verified live.
 5. Run `thegn doctor` and read its Lead checks.
 6. Press `Alt i`.
 
+For command syntax, run `THEGN_CHANNEL=dev thegn lead --help` and
+`THEGN_CHANNEL=dev thegn lead login --help`.
+
 For rules to fire with no window open, also set `[daemon] headless_producers =
 true` (see [[automations]]).
 
@@ -95,6 +98,20 @@ when `THEGN_CALLER` or `THEGN_STAGE_LAUNCH` is set, or when stdin is not a TTY.
 The Lead keeps a private MCP dir under `$XDG_STATE_HOME/thegn/lead-harness/mcp`
 for its package caches and tokens. Your own `~/.mcp-auth` and `~/.npmrc` are
 masked inside the Lead.
+
+Login is refused outside an operator's interactive terminal. Its exact
+terminal and caller refusals are:
+
+```text
+`thegn lead login` is refused for a thegn caller (THEGN_CALLER is set): run it from your own terminal, outside the Lead and any worker
+`thegn lead login` is refused inside a pipeline stage (THEGN_STAGE_LAUNCH is set)
+`thegn lead login` is interactive: run it from a terminal (stdin is not a TTY)
+`thegn lead login` supports claude only for now
+```
+
+For `--mcp <server>`, the server must be in the Lead's configured MCP profile
+and have a `[mcp_servers.<server>]` entry; otherwise the refusal names the
+missing membership or entry.
 
 ## Open it
 
@@ -202,12 +219,11 @@ The Lead cannot write `autopilot.run`; it is available only to trusted config
 rules and always runs at `review`. A budget refusal leaves an autopilot issue
 unclaimed for a later refresh; an exhausted attempt limit needs operator review.
 
-`merge` autonomy lands unattended only when the sealed gate resolves for the
-repo; the gate is sealed by default. Otherwise it behaves like `review` and
-every land stops for your approval. Set `[merge_queue] gate_sandbox = "off"` to opt
-out. A gate that needs the network or the Nix daemon cannot run sealed, so
-those lands still ask. See [[sandboxing]]. `thegn lead pause` also stops
-daemon-driven PR queue work.
+Unattended `merge` autonomy is **not yet enabled in this release**. Keep
+`merge` lands behind owner approval. The sealed gate implementation is present
+and enabled by default; its security review and live unattended-land proof are
+still pending. See [[sandboxing]] for the gate's current limits. `thegn
+lead pause` also stops daemon-driven PR queue work.
 
 ## The sandbox
 

@@ -567,7 +567,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Opt-in sealed merge gate (gate_sandbox = sealed) so merge autonomy can land unattended; live verification open."
+      "summary": "Sealed merge gate implementation is present and defaults on; unattended merge is not yet enabled in this release pending security review and live verification."
     },
     {
       "change": "add-scm-workflow-customization",
