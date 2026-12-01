@@ -81,6 +81,15 @@ workspace files or source-profile identity bindings.
 
 A subprofile switch SHALL re-scope a single subsystem (its storage handle, credential scope, and pane set) without touching other subsystems, and MUST NOT introduce any polling.
 
+Subsystem and subprofile storage path components SHALL use separate, versioned,
+collision-resistant IDs derived from NFC-normalized names. Human-readable names
+remain display aliases and SHALL NOT be joined directly into storage paths.
+Legacy display-name-derived database filenames SHALL be refused until a safe
+claim or migration can establish their owner.
+Legacy display-name-derived subsystem directories SHALL also be refused before
+creating the versioned subsystem directory, so changing the path scheme cannot
+silently strand an existing authoritative database.
+
 When a switch commits, it SHALL return the previous generation's storage handle
 and pane IDs together as a draining binding. The caller SHALL retain that
 binding until cleanup of those panes completes; a preparation failure SHALL
@@ -98,6 +107,12 @@ leave the current binding and its ownership unchanged.
 - **THEN** the transition result identifies the active generation and carries
   the `work` generation's storage handle and pane IDs until the caller finishes
   reaping those panes
+
+#### Scenario: Canonical Unicode aliases resolve to one subprofile identity
+
+- **WHEN** two subprofile names differ only by canonical Unicode composition
+- **THEN** their storage identity is the same versioned ID, independent of the
+  display spelling
 
 ### Requirement: A session move transfers the selected worktree state cold
 
