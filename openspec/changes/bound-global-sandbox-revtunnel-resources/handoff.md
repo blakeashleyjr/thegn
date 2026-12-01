@@ -3,26 +3,26 @@
 ## Base check
 
 - Worktree `tg/b334-the-150` was clean at start, based on `de99bc50a255567e6ad107e4ab1ea3df1a835b4d`; `origin/main` was `51f84e5d2a502e623eb67be2fef4f3d5c99a8629`.
-- The base contains partial remediation already. Reverse-tunnel host admission already has a process-wide global semaphore (`GLOBAL_HOST_PERMITS`); the sandbox endpoint only enforced a per-run cap.
+- The base contains partial remediation already. Reverse-tunnel host admission already had a process-wide global semaphore; the sandbox endpoint only enforced a per-run cap. Review found the first implementation created a separate sandbox semaphore, which did not enforce a single process-wide cap across both endpoint roles; the review fix reuses the host default semaphore for both.
 - Linear state could not be read from this environment. `delivery_state.py context THE-150` says THE-150 is outside the reviewed active inventory and directs checking Linear. Do not mark the parent or children Done based only on this source patch.
-- The prescribed per-worktree state directory is read-only in this environment, so this handoff is stored with the OpenSpec change.
+- The prescribed per-worktree state directory is on a read-only mount in this environment; retaining this note here is the fallback, and the required state-directory handoff remains pending.
 
 ## Implemented slice
 
-- Added a process-wide sandbox reverse-tunnel admission semaphore. Every accepted connection holds it for the lifetime of its socket and worker; overflow sockets close before a worker is spawned.
-- Added `sandbox_global_cap_is_shared_across_tunnel_runs`, which proves cross-run rejection and permit release/recovery.
+- Made default host and sandbox tunnel runs share one process-wide connection admission semaphore. Every accepted sandbox connection holds it for the lifetime of its socket and worker; overflow sockets close before a worker is spawned.
+- Added `tunnel_global_cap_is_shared_across_roles_and_runs`, which proves cross-role and cross-run rejection, plus permit release and recovery.
 - OpenSpec delta: this change directory.
-- Source review: formatted with rustfmt; `git diff --check` passes.
+- Source review: `git diff --check` and local `rustfmt --check --edition 2024` pass. Clippy and focused nextest remain pending because the Mac bridge hostname does not resolve.
 
 ## Verification
 
-- Mac bridge attempt: `cargo fmt --check -p thegn-svc` did not start; SSH could not resolve `ws-mac-1` (`macrun: could not ship base de99bc50...`).
-- Required pending gates: `cargo clippy -p thegn-svc --all-targets -- -D warnings` and `cargo nextest run -p thegn-svc sandbox_global_cap_is_shared_across_tunnel_runs`, both through `macrun.sh`.
+- Mac bridge attempts: `cargo fmt --check -p thegn-svc`, `cargo clippy -p thegn-svc --all-targets -- -D warnings`, and `cargo nextest run -p thegn-svc tunnel_global_cap_is_shared_across_roles_and_runs` did not start; SSH could not resolve `ws-mac-1` (`macrun: could not ship base 18de6273...`).
+- Required pending gates: clippy and the focused nextest selector above, both through `macrun.sh`.
 - Local compilation/testing was not run, per worktree instruction.
 
 ## Remaining audit follow-ups from supplied DAG
 
-- Containment/remote: THE-100 -> THE-153; THE-155, THE-156, THE-177, THE-178; THE-181 must confirm whether its final acceptance requires a unified host/sandbox cap or explicit OS descriptor budgeting, then record issue acceptance.
+- Containment/remote: THE-100 -> THE-153; THE-155, THE-156, THE-177, THE-178; THE-181 must complete its remaining tunnel/task/fd cap acceptance and record issue acceptance.
 - Model proxy: THE-159 -> THE-160; THE-183 -> THE-173; THE-151/THE-160/THE-173/THE-183 -> THE-180; THE-123; release gates THE-157/THE-182 -> THE-174.
 - Plugin runtime: THE-154 -> THE-161/THE-165 -> THE-167/THE-166/THE-163/THE-170/THE-191 -> THE-162/THE-164/THE-169/THE-158; reconcile THE-108, THE-107 -> THE-168.
 - Observe: THE-184 -> THE-188/THE-185; THE-188/THE-187/THE-185 -> THE-186; then THE-129.

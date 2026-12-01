@@ -1,13 +1,16 @@
 ## ADDED Requirements
 
-### Requirement: Process-wide sandbox connection admission
-Sandbox reverse-tunnel endpoints MUST share a process-wide limit on admitted
-connections. A connection MUST hold its admission permit for the lifetime of
-its accepted socket and worker task. When no permit is available, the endpoint
-MUST close the newly accepted socket without creating a connection worker.
+### Requirement: Process-wide reverse-tunnel connection admission
 
-#### Scenario: Multiple tunnel runs reach the shared limit
-- **WHEN** one sandbox tunnel has consumed the process-wide connection limit
+Default host and sandbox reverse-tunnel endpoints MUST share one process-wide
+limit on admitted connections. A connection MUST hold its admission permit for
+the lifetime of its accepted socket and worker task. When no permit is
+available, the endpoint MUST reject the connection without retaining its
+socket or creating a connection worker.
+
+#### Scenario: Host and sandbox tunnel runs reach the shared limit
+
+- **WHEN** host and sandbox tunnel runs together consume the process-wide connection limit
 - **AND** another tunnel accepts a connection
-- **THEN** the second endpoint closes that socket without creating a worker
+- **THEN** the second endpoint closes or rejects that connection without retaining a socket or creating a worker
 - **AND** it can admit a later connection after a permit is released.

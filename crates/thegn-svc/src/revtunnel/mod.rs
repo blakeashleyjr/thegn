@@ -113,12 +113,12 @@ pub struct HostLimits {
     pub deadlines: TunnelDeadlines,
 }
 
-static GLOBAL_HOST_PERMITS: LazyLock<Arc<Semaphore>> =
+/// Shared by the host and sandbox endpoints so the process-wide connection
+/// ceiling applies across both roles, not once per role.
+static GLOBAL_TUNNEL_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_TUNNEL_CONNS)));
-/// Process-wide sandbox ceiling: each permit owns one accepted socket and its
-/// connection worker, bounding both descriptors and tasks across tunnel runs.
-static GLOBAL_SANDBOX_PERMITS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_TUNNEL_CONNS)));
+/// Each sandbox permit owns one accepted socket and its connection worker,
+/// bounding descriptors and tasks across tunnel runs.
 static REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static REJECTION_COUNTS: RejectionCounters = RejectionCounters::new();
 static LAST_REJECTION_WARNING: LazyLock<StdMutex<HashMap<&'static str, Instant>>> =
@@ -769,7 +769,7 @@ where
         stream,
         dialer,
         max_connections,
-        GLOBAL_HOST_PERMITS.clone(),
+        GLOBAL_TUNNEL_PERMITS.clone(),
         DIAL_TIMEOUT,
         TunnelDeadlines::default(),
     )
@@ -976,7 +976,7 @@ where
         stream,
         listener,
         max_connections,
-        GLOBAL_SANDBOX_PERMITS.clone(),
+        GLOBAL_TUNNEL_PERMITS.clone(),
         deadlines,
     )
     .await
@@ -1880,7 +1880,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_global_cap_is_shared_across_tunnel_runs() {
+    async fn tunnel_global_cap_is_shared_across_roles_and_runs() {
         let global_permits = Arc::new(Semaphore::new(1));
         let before = rejection_counts().global_connection_limit;
         let (sandbox_a, mut peer_a) = tokio::io::duplex(4096);
@@ -1918,6 +1918,35 @@ mod tests {
             next_frame(&mut peer_a, &mut decoder_a).await,
             Frame::Open(1)
         );
+
+        let (host, mut host_peer) = tokio::io::duplex(4096);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host_task = tokio::spawn(run_host_with_admission(
+            host,
+            FailingDialer {
+                calls: calls.clone(),
+            },
+            4,
+            global_permits.clone(),
+            std::time::Duration::from_secs(2),
+            TunnelDeadlines::default(),
+        ));
+        let mut sync = vec![0u8; SYNC_MAGIC.len()];
+        host_peer.read_exact(&mut sync).await.unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+        send_open(&mut host_peer, 1).await;
+        let mut host_decoder = FrameDecoder::new();
+        assert_eq!(
+            next_frame(&mut host_peer, &mut host_decoder).await,
+            Frame::Close(1)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(host_peer);
+        tokio::time::timeout(std::time::Duration::from_secs(2), host_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
 
         let (sandbox_socket, mut rejected_client) = tokio::io::duplex(1024);
         accept_b.send(sandbox_socket).unwrap();
