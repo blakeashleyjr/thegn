@@ -1094,6 +1094,8 @@ async fn forward_frame_while_servicing_control(
 /// pane's error husk, exactly like a provider exec failure).
 pub(crate) struct LazyDaemonSource {
     pub cfg: DaemonConfig,
+    /// Selected scoped peer; when present, bypass local discovery and startup.
+    pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
     /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
@@ -1117,7 +1119,17 @@ impl LazyDaemonSource {
         if recorded {
             return self.recorded_source();
         }
-        let client = ensure_daemon(&self.cfg).await?;
+        let client = match self.control_addr.as_ref() {
+            Some(addr) => {
+                let client = ControlClient::new(addr.clone());
+                client
+                    .health()
+                    .await
+                    .context("selected control peer is unreachable")?;
+                client
+            }
+            None => ensure_daemon(&self.cfg).await?,
+        };
         *self
             .last_client
             .lock()
@@ -2157,6 +2169,7 @@ mod tests {
             });
             let source = LazyDaemonSource {
                 cfg: DaemonConfig::default(),
+                control_addr: None,
                 worktree: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
@@ -2174,11 +2187,75 @@ mod tests {
         }
         let source = LazyDaemonSource {
             cfg: DaemonConfig::default(),
+            control_addr: None,
             worktree: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
         };
         assert!(source.session_absent("live").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lazy_source_uses_scoped_loopback_peer_without_local_daemon() {
+        use axum::{Router, body::Body, http::header, response::Response, routing::get};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let scoped_token_seen = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = scoped_token_seen.clone();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/v1/sessions",
+                get(move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.store(
+                            headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok())
+                                == Some("Bearer fixture-scoped-token"),
+                            Ordering::SeqCst,
+                        );
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"sessions":[]}"#))
+                            .unwrap()
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let local_root = tempfile::tempdir().unwrap();
+        let local_socket = local_root.path().join("unused.sock");
+        let source = LazyDaemonSource {
+            cfg: DaemonConfig {
+                socket: local_socket.to_string_lossy().into_owned(),
+                ..DaemonConfig::default()
+            },
+            control_addr: Some(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture-scoped-token".into(),
+            }),
+            worktree: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+        };
+
+        assert_eq!(
+            source.session_absent("not-present").await.unwrap(),
+            Some(true)
+        );
+        assert!(scoped_token_seen.load(Ordering::SeqCst));
+        assert!(
+            !local_socket.exists(),
+            "the selected remote route did not create a local socket"
+        );
+        server.abort();
     }
 }

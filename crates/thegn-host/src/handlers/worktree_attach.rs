@@ -164,6 +164,7 @@ pub(crate) fn plan(leaves: &[u32], targets: Vec<AttachTarget>, max_new_panes: us
 /// `handle.block_on(probe(...))` from their `spawn_blocking` closure.
 pub(crate) async fn probe(
     dcfg: &thegn_core::config::DaemonConfig,
+    control_addr: Option<thegn_svc::control::client::ControlAddr>,
     worktree: &str,
     shown: Vec<String>,
 ) -> Vec<AttachTarget> {
@@ -171,7 +172,16 @@ pub(crate) async fn probe(
     // health-poll budget — because a cold daemon under load still beats
     // spawning shells the user will immediately replace.
     match tokio::time::timeout(PROBE_TIMEOUT, async {
-        let Some(client) = crate::daemon::client::connect_daemon(dcfg).await else {
+        let client = if let Some(addr) = control_addr {
+            let client = thegn_svc::control::client::ControlClient::new(addr);
+            if client.health().await.is_err() {
+                return Vec::new();
+            }
+            Some(client)
+        } else {
+            crate::daemon::client::connect_daemon(dcfg).await
+        };
+        let Some(client) = client else {
             tracing::debug!(
                 target: "thegn::daemon",
                 worktree = %worktree,
