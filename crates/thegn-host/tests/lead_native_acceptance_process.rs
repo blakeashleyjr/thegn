@@ -76,7 +76,7 @@ impl Drop for Daemon {
     reason = "the fixture owns and polls its daemon child"
 )]
 fn start_daemon(fixture: &Fixture) -> Daemon {
-    let mut child = fixture
+    let child = fixture
         .command()
         .args(["daemon"])
         .stdin(Stdio::null())
@@ -84,9 +84,11 @@ fn start_daemon(fixture: &Fixture) -> Daemon {
         .stderr(Stdio::null())
         .spawn()
         .expect("start isolated native daemon");
+    // Own the child before polling so a timeout or assertion also reaps it.
+    let mut daemon = Daemon(child);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !fixture.socket.exists() && Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll daemon") {
+        if let Some(status) = daemon.0.try_wait().expect("poll daemon") {
             panic!("isolated daemon exited before binding its socket: {status}");
         }
         thread::sleep(Duration::from_millis(10));
@@ -95,7 +97,7 @@ fn start_daemon(fixture: &Fixture) -> Daemon {
         fixture.socket.exists(),
         "daemon did not bind its isolated socket"
     );
-    Daemon(child)
+    daemon
 }
 
 fn rpc(id: u64, method: &str, params: Value) -> Value {
