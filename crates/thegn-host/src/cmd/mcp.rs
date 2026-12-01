@@ -497,7 +497,7 @@ fn without_local_orchestration(
     caps
 }
 
-/// `(agent, worktree, issue_id, prompt, stage, exec_env)` admitted by `agent.dispatch`.
+/// `(agent, worktree, issue_id, prompt, stage, exec_env, identity)` admitted by `agent.dispatch`.
 type AgentDispatchAdmit<'a> = (
     &'a str,
     &'a str,
@@ -505,12 +505,13 @@ type AgentDispatchAdmit<'a> = (
     &'a str,
     Option<&'a str>,
     Option<&'a str>,
+    (String, String),
 );
 
 /// Admission for the local agent launch MCP tools, before any daemon contact:
 /// refuses a token-addressed caller, a non-absolute worktree, a bad identity,
 /// an unknown stage or a blank task. Returns
-/// `(agent, worktree, issue_id, prompt, stage, exec_env)`.
+/// `(agent, worktree, issue_id, prompt, stage, exec_env, canonical identity)`.
 /// Pure over `cfg` and `args`.
 fn agent_dispatch_admit<'a>(
     cfg: &Config,
@@ -546,10 +547,12 @@ fn agent_dispatch_admit<'a>(
         true,
     )
     .map_err(|e| e.to_string())?;
+    let identity =
+        super::dispatch::dispatch_identity(issue_id, worktree).map_err(|e| e.to_string())?;
     if let Some(stage) = stage {
         super::session::policy_admission(cfg, agent, stage).map_err(|e| e.to_string())?;
     }
-    Ok((agent, worktree, issue_id, prompt, stage, exec_env))
+    Ok((agent, worktree, issue_id, prompt, stage, exec_env, identity))
 }
 
 fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
@@ -1032,8 +1035,10 @@ async fn fetch_state(
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
         "agent.dispatch" | "agents.run" => {
-            let (agent, worktree, issue_id, prompt, stage, exec_env) =
+            let (agent, _, _, prompt, stage, exec_env, (issue_id, worktree)) =
                 dispatch.ok_or("agent launch was not admitted")?;
+            let worktree = worktree.as_str();
+            let issue_id = issue_id.as_str();
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let pinned_exec_env = if cap == "agents.run" {
                 let (cfg_for_pin, wt_for_pin, explicit_env) =
@@ -2260,18 +2265,30 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(unknown.contains("unknown execution env"), "{unknown}");
 
         // Admission resolves the worktree root, so it must be a real git checkout.
-        let repo = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(repo.path()).expect("canonical repo root");
+        let parent = tempfile::tempdir().expect("tempdir");
+        let repo = parent.path().join("repo");
+        std::fs::create_dir(&repo).expect("repository directory");
+        let root = std::fs::canonicalize(&repo).expect("canonical repo root");
         assert!(thegn_core::util::git_ok(&root, &["init", "-q"]));
+        #[cfg(unix)]
+        let worktree = {
+            let alias = parent.path().join("repo-alias");
+            std::os::unix::fs::symlink(&root, &alias).expect("worktree alias");
+            alias
+        };
+        #[cfg(not(unix))]
+        let worktree = root.clone();
         let args = serde_json::json!({
             "agent": "worker",
-            "worktree": root.to_str().expect("utf-8 path"),
-            "issue_id": "linear:THE-2586",
+            "worktree": worktree.to_str().expect("utf-8 path"),
+            "issue_id": " LINEAR:THE-2586 ",
             "prompt": "task",
             "exec_env": "build"
         });
         let admitted = super::agent_dispatch_admit(&cfg, &args, false).expect("dispatch admitted");
         assert_eq!(admitted.5, Some("build"));
+        assert_eq!(admitted.6.0, "linear:THE-2586");
+        assert_eq!(admitted.6.1, root.to_string_lossy());
     }
 
     #[test]

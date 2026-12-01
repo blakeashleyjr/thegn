@@ -271,12 +271,17 @@ pub(crate) fn resolve_fork(
     // admission in service.rs. Keep configured tools out of the native agent
     // namespace on that route as well.
     ensure_configured_agent(cfg, launch.agent.trim())?;
-    validate_fork_harness(cfg, &launch.agent, source_harness)?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)?;
     resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
 }
 
-fn validate_fork_harness(cfg: &Config, agent: &str, source_harness: &str) -> Result<()> {
-    let configured = harness_for_agent(cfg, agent)
+fn validate_fork_harness(
+    cfg: &Config,
+    agent: &str,
+    stage: Option<&str>,
+    source_harness: &str,
+) -> Result<()> {
+    let configured = harness_for_agent_stage(cfg, agent, stage)
         .with_context(|| format!("unknown agent `{agent}` — cannot fork"))?;
     if configured.id() != source_harness {
         bail!(
@@ -342,12 +347,12 @@ fn resolve_inner(
         let fork = if let Some(command) = fork_command {
             command.to_owned()
         } else {
-            fork_command_for(cfg, agent, native_id)?
+            fork_command_for(cfg, agent, stage, native_id)?
         };
         // A fork is a new process: it carries the same command-scoped grant
         // as any other launch of this agent (THE-440).
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -394,7 +399,7 @@ fn resolve_inner(
         .native_session_id
         .as_deref()
         .filter(|id| fresh && thegn_core::harness::session_id_ok(id))
-        .and_then(|id| harness_for_agent(cfg, agent)?.assign_session_args(id))
+        .and_then(|id| harness_for_agent_stage(cfg, agent, stage)?.assign_session_args(id))
     {
         Some(args) => format!("{cmd} {args}"),
         None => cmd,
@@ -600,7 +605,7 @@ fn vouched_native_session_id(
     if launch.continue_last {
         return None;
     }
-    let harness = harness_for_agent(cfg, launch.agent.trim())?;
+    let harness = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())?;
     if let Some(id) = launch.resume.as_deref().filter(|s| !s.is_empty()) {
         if !thegn_core::harness::session_id_ok(id) || harness.resume_command(id).is_none() {
             return None;
@@ -720,7 +725,7 @@ fn command_for_with(
         if !thegn_core::harness::session_id_ok(id) {
             bail!("invalid resume session id `{id}`");
         }
-        let harness = harness_for_agent(cfg, agent)
+        let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot resume"))?;
         // A headless resume (an autonomous retry) uses the harness's
         // non-interactive form so the worker exits when done and never waits on
@@ -745,7 +750,7 @@ fn command_for_with(
             .resume_command(id)
             .with_context(|| format!("agent `{agent}` does not support resume"))?;
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -772,13 +777,13 @@ fn command_for_with(
     // as resume, but id-free — the harness picks up its own latest session in
     // the worktree, and the prompt (the nudge) rides as the opening message.
     if continue_last {
-        let harness = harness_for_agent(cfg, agent)
+        let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot continue"))?;
         let cmd = harness
             .continue_command()
             .with_context(|| format!("agent `{agent}` does not support continue"))?;
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -891,17 +896,20 @@ pub(crate) fn harness_for_agent(
     cfg: &Config,
     agent: &str,
 ) -> Option<&'static dyn thegn_core::harness::Harness> {
-    if let Some(entry) = cfg
-        .agents
-        .iter()
-        .chain(cfg.tools.iter())
-        .find(|a| a.name == agent)
-    {
-        // The same resolution the command builder (`effective_agent`) uses, so a
-        // harness-specific flag can never land on another harness's command.
-        return thegn_core::harness::harness(&thegn_core::agent_task::provider_id(entry));
-    }
-    thegn_core::harness::harness(agent)
+    harness_for_agent_stage(cfg, agent, None)
+}
+
+/// Resolve the harness from the same effective agent configuration that renders
+/// the command. A pipeline stage can replace the configured harness, so native
+/// ids, resume/fork operations and harness-specific suffixes must use it too.
+pub(crate) fn harness_for_agent_stage(
+    cfg: &Config,
+    agent: &str,
+    stage: Option<&str>,
+) -> Option<&'static dyn thegn_core::harness::Harness> {
+    let effective =
+        thegn_core::agent_task::effective_agent_with(cfg, agent, stage, &[], false).ok()?;
+    thegn_core::harness::harness(&effective.harness)
 }
 
 /// Resolve the vendor-owned native fork command. The generic daemon never
@@ -909,12 +917,13 @@ pub(crate) fn harness_for_agent(
 pub(crate) fn fork_command_for(
     cfg: &Config,
     agent: &str,
+    stage: Option<&str>,
     native_session_id: &str,
 ) -> Result<String> {
     if !thegn_core::harness::session_id_ok(native_session_id) {
         bail!("invalid fork session id {native_session_id}");
     }
-    let harness = harness_for_agent(cfg, agent)
+    let harness = harness_for_agent_stage(cfg, agent, stage)
         .with_context(|| format!("unknown agent {agent} — cannot fork"))?;
     harness
         .fork_command(native_session_id)
@@ -1428,13 +1437,80 @@ mod tests {
             env: Default::default(),
             permissions: Vec::new(),
         });
-        let mismatch = validate_fork_harness(&c, "worker", "claude").expect_err("must reject");
+        let mismatch =
+            validate_fork_harness(&c, "worker", None, "claude").expect_err("must reject");
         assert!(
             mismatch
                 .to_string()
                 .contains("configured for harness `codex`")
         );
-        validate_fork_harness(&c, "worker", "codex").expect("matching native harness");
+        validate_fork_harness(&c, "worker", None, "codex").expect("matching native harness");
+    }
+
+    #[test]
+    fn stage_harness_is_the_effective_identity_for_commands_ids_and_forks() {
+        for (configured, override_to, command_prefix, fork_prefix, assigns_id) in [
+            ("claude", "codex", "codex exec", "codex fork", false),
+            ("codex", "claude", "claude -p", "claude --resume", true),
+        ] {
+            let mut c = cfg();
+            c.agents.push(thegn_core::config::NamedCommand {
+                backends: Vec::new(),
+                drawer_scope: Default::default(),
+                drawer_cwd: Default::default(),
+                name: "worker".into(),
+                command: configured.into(),
+                hints: Vec::new(),
+                provider: Some(configured.into()),
+                harness: None,
+                resume: false,
+                route_via_proxy: false,
+                model: None,
+                env: Default::default(),
+                permissions: Vec::new(),
+            });
+            c.pipeline
+                .stages
+                .push(thegn_core::config_pipeline::PipelineStage {
+                    name: "review".into(),
+                    agent: "worker".into(),
+                    harness: Some(override_to.into()),
+                    ..Default::default()
+                });
+
+            assert_eq!(
+                harness_for_agent_stage(&c, "worker", Some("review"))
+                    .expect("effective stage harness")
+                    .id(),
+                override_to
+            );
+            let command = command_for(&c, "worker", "do it", true, None, false, Some("review"))
+                .expect("stage command");
+            assert!(command.starts_with(command_prefix), "{command}");
+            assert!(
+                fork_command_for(&c, "worker", Some("review"), "native-id")
+                    .expect("stage fork command")
+                    .starts_with(fork_prefix)
+            );
+            validate_fork_harness(&c, "worker", Some("review"), override_to)
+                .expect("fork source agrees with stage harness");
+
+            let mut launch = launch("worker", "do it");
+            launch.stage = Some("review".into());
+            let recipe = crate::daemon::fork::agent_recipe(&c, &launch, &OpenSpec::default())
+                .expect("stage agent recipe");
+            assert!(matches!(
+                recipe,
+                thegn_core::session_fork::DaemonRecipe::Agent { harness, .. }
+                    if harness == override_to
+            ));
+            let assigned = assign_native_session_id(&c, &mut launch, || Some([7; 16]));
+            assert_eq!(
+                assigned.is_some(),
+                assigns_id,
+                "{configured} -> {override_to}"
+            );
+        }
     }
 
     #[test]

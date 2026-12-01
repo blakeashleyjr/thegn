@@ -26,6 +26,13 @@ and final_message MUST be null. The MCP audit event for the call MUST NOT carry
 the task text: it MUST use the same length-and-digest marker as the other
 free-text arguments, while the identifying fields survive unchanged.
 
+After dispatch admission, the canonical issue and worktree identity MUST be
+carried through environment pinning, launch preparation, and roster tracking;
+the launch path MUST NOT resolve an admitted alias independently. When a
+pipeline stage overrides an agent's harness, the effective harness MUST also
+select native session id handling, resume and fork commands, harness-specific
+arguments, and the retained daemon fork recipe.
+
 The same launch capability SHALL also be exposed as `agents.run`, with the
 same write scope, arguments, admission checks, durable row, and response shape.
 This spelling gives orchestrators an explicit run tool alongside the existing
@@ -68,6 +75,19 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 
 - **WHEN** a caller supplies a malformed issue identity
 - **THEN** local dispatch identity admission refuses before the daemon launch
+
+#### Scenario: Dispatch aliases retain their admitted canonical identity
+
+- **WHEN** a write-scoped caller dispatches through a symlink worktree alias
+  and a normalized issue spelling
+- **THEN** environment selection, launch, and the durable row use the
+  canonical worktree and issue identity admitted before daemon contact
+
+#### Scenario: A stage harness override controls native launch identity
+
+- **WHEN** a stage overrides its configured agent's harness
+- **THEN** command rendering, native session id handling, resume/fork
+  selection, and the retained fork recipe use that effective stage harness
 
 #### Scenario: A tracked launch whose roster write fails is cleaned up
 
