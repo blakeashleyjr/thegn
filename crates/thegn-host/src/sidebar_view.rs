@@ -5510,6 +5510,120 @@ mod tests {
         assert_eq!(heights[2], 1, "a batch row is one line");
     }
 
+    #[test]
+    fn narrow_leaf_rows_drop_only_echoed_title_and_keep_dirty_status_geometry() {
+        use crate::sidebar::{GitGlyphs, SidebarRow};
+        use thegn_core::config::{DetailEntry, DetailField, DetailWhen};
+        use thegn_svc::git::BranchMeta;
+
+        let mut echo_only = SidebarRow::base(RowKind::Worktree, 1, "feature", "ws");
+        echo_only.branch = Some("feature".into());
+        echo_only.git = Some(GitGlyphs {
+            dirty: true,
+            ..GitGlyphs::default()
+        });
+
+        let mut distinct_subtitle = SidebarRow::base(RowKind::Worktree, 1, "feature", "ws");
+        distinct_subtitle.branch = Some("feature/with-state".into());
+        distinct_subtitle.git = echo_only.git;
+
+        let mut essential_status = SidebarRow::base(RowKind::PipelineWorktree, 2, "feature", "ws");
+        essential_status.branch = Some("feature".into());
+        essential_status.git = echo_only.git;
+        essential_status.branch_meta = Some(BranchMeta {
+            dirty_files: Some(2),
+            ..BranchMeta::default()
+        });
+
+        let model = FrameModel {
+            sidebar_rows: vec![echo_only, distinct_subtitle, essential_status],
+            sidebar_focused: true,
+            sidebar_selected: 1,
+            sidebar_display: SidebarDisplay {
+                focus_detail: thegn_core::config::FocusDetail::All,
+                detail_when: DetailWhen::Always,
+                detail_fields: vec![
+                    DetailEntry::Builtin(DetailField::Branch),
+                    DetailEntry::Builtin(DetailField::Dirty),
+                ],
+                ..SidebarDisplay::default()
+            },
+            ..FrameModel::default()
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 22,
+            rows: 8,
+        };
+
+        let frame = build_sidebar(&model, rect, 0);
+        let heights = sidebar_geom(&model, rect).heights;
+        let hits = hit_rows(&model, rect);
+        assert_eq!(frame.rows.len(), 3);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            frame
+                .rows
+                .iter()
+                .map(|row| row.lines.len())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 2],
+            "only the row with no remaining detail content loses its second line"
+        );
+
+        for (index, painted) in frame.rows.iter().enumerate() {
+            assert_eq!(
+                painted.lines.len(),
+                heights[index],
+                "row {index} line count"
+            );
+            assert_eq!(painted.height, heights[index], "row {index} paint clip");
+            assert_eq!(hits[index].height, heights[index], "row {index} hit height");
+            assert_eq!(hits[index].y, painted.y, "row {index} hit y");
+        }
+        assert!(
+            frame.rows[1].cursor_bar,
+            "the selected row remains selected"
+        );
+
+        let line_text = |line: &crate::seg::Line| -> String {
+            match line {
+                crate::seg::Line::Segs(segs) => segs.iter().map(|seg| seg.text.as_str()).collect(),
+                crate::seg::Line::Split { l, r } => {
+                    l.iter().chain(r).map(|seg| seg.text.as_str()).collect()
+                }
+                crate::seg::Line::SplitMinLeft { l, r, .. } => {
+                    l.iter().chain(r).map(|seg| seg.text.as_str()).collect()
+                }
+                crate::seg::Line::Blank => String::new(),
+            }
+        };
+        let dirty_glyph = crate::caps::active_glyphs().dot_filled;
+        assert!(
+            line_text(&frame.rows[0].lines[0]).contains(dirty_glyph),
+            "the essential dirty marker stays on the title line"
+        );
+        let distinct_detail = line_text(&frame.rows[1].lines[1]);
+        assert!(
+            distinct_detail.contains("feature"),
+            "a distinct subtitle remains visible when narrow: {distinct_detail:?}"
+        );
+        assert!(
+            !distinct_detail.contains("feature/with-state"),
+            "the distinct subtitle is clipped to the narrow pane: {distinct_detail:?}"
+        );
+        let status_detail = line_text(&frame.rows[2].lines[1]);
+        assert!(
+            status_detail.contains("2"),
+            "dirty status detail remains: {status_detail:?}"
+        );
+        assert!(
+            !status_detail.contains("feature"),
+            "the repeated title is removed from the essential-status detail: {status_detail:?}"
+        );
+    }
+
     fn zone_ws(zone: Option<crate::sidebar::ZoneTag>) -> crate::sidebar::SidebarRow {
         let mut ws = crate::sidebar::SidebarRow::base(
             crate::sidebar::RowKind::Workspace,
