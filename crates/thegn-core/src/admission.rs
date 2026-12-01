@@ -226,7 +226,10 @@ impl LaunchAdmission {
                 class: request.class,
                 policy_id,
                 controls,
-                generation: request.workspace.as_ref().map(|workspace| workspace.generation),
+                generation: request
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.generation),
             }),
             AdmissionVerdict::Refuse(reason) => Err(reason),
         }
@@ -361,21 +364,42 @@ mod tests {
     #[test]
     fn secure_launch_is_admitted_only_with_all_boundary_controls() {
         let request = request(LaunchClass::Untrusted(UntrustedKind::MergeGate));
-        let controls = secure_controls()
+        // Keep this fixture independent of `secure_controls()`: otherwise the
+        // test would continue to pass if the production requirement list
+        // accidentally dropped a boundary control.
+        let required = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ];
+        let controls = required
             .into_iter()
             .fold(EnforcedControls::new(), EnforcedControls::with);
 
         assert_eq!(evaluate(&request, &controls), AdmissionVerdict::Admit);
-        let handle = LaunchAdmission::mint(
-            &request,
-            controls,
-            EffectivePolicyId([0x42; 32]),
-        )
-        .expect("qualified controls mint an admission handle");
+        let handle = LaunchAdmission::mint(&request, controls, EffectivePolicyId([0x42; 32]))
+            .expect("qualified controls mint an admission handle");
         assert_eq!(handle.class(), request.class);
         assert_eq!(handle.policy_id(), EffectivePolicyId([0x42; 32]));
         assert_eq!(handle.workspace_generation(), Some(3));
         assert!(handle.controls().has(EnforcedControl::NoHostFallback));
+
+        for (index, missing) in required.into_iter().enumerate() {
+            let controls = required
+                .into_iter()
+                .enumerate()
+                .filter_map(|(candidate_index, control)| {
+                    (candidate_index != index).then_some(control)
+                })
+                .fold(EnforcedControls::new(), EnforcedControls::with);
+            assert_eq!(
+                evaluate(&request, &controls),
+                AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(missing)),
+                "missing {missing:?} must refuse admission"
+            );
+        }
     }
 
     #[test]
