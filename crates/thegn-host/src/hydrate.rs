@@ -1256,25 +1256,27 @@ pub(crate) fn workspace_list(
         .find(|group| group.kind == crate::session::GroupKind::Home)
         .and_then(|group| crate::sidebar::split_tab(&group.name))
         .map(|(prefix, _)| prefix);
-    let own_slug = session
+    let resolved_own_slug = session
         .repo_root()
-        .and_then(|root| db.and_then(|db| thegn_core::repo::repo_slug_with_checked(db, root).ok()))
-        .or(known_home_slug);
+        .and_then(|root| db.and_then(|db| thegn_core::repo::repo_slug_with_checked(db, root).ok()));
+    // A session tab prefix is enough to keep the live row visible while the DB
+    // is unavailable, but it is not enough to authorize workspace operations.
+    // Only attach the repo root when its canonical slug was resolved from the
+    // identity store.
+    let own_slug = resolved_own_slug.as_deref().or(known_home_slug.as_deref());
     for g in &session.worktrees {
         if let Some((repo, _)) = crate::sidebar::split_tab(&g.name)
-            && own_slug.as_ref().is_some_and(|slug| repo == *slug)
+            && own_slug.is_some_and(|slug| repo == slug)
             && !live.iter().any(|(s, _, _, _)| *s == repo)
         {
             // Live worktrees always belong to a git repo workspace. The empty
-            // repo_path marks this as a live fallback (no DB row yet) — except
-            // the session's OWN workspace, whose root is the session id. A
-            // removed (tombstoned) project reopened at startup has no DB or
-            // registry row to heal from; without its root the sidebar row can't
-            // be clicked, opened, or removed.
-            let path = own_slug
+            // repo_path marks this as a display-only live fallback. A row gets
+            // an actionable path only when the exact repository slug was
+            // resolved from the identity store above.
+            let path = resolved_own_slug
                 .as_ref()
                 .filter(|slug| repo == **slug)
-                .and(session.repo_root())
+                .and_then(|_| session.repo_root())
                 .map(|root| root.to_string_lossy().into_owned())
                 .unwrap_or_default();
             live.push((repo.clone(), repo, "repo".to_string(), path));
