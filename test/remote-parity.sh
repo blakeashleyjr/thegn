@@ -159,12 +159,12 @@ FAKE_SSH
     rm -rf "$test_tmp"
     exit 1
   }
-  grep -Fq -- "-tt -p 22 fake-target" "$RP_SSH_ARGS_LOG" &&
-    grep -Fq -- "ssh-bridge-self-test" "$RP_SSH_ARGS_LOG" || {
+  if ! grep -Fq -- "-tt -p 22 fake-target" "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fq -- "ssh-bridge-self-test" "$RP_SSH_ARGS_LOG"; then
     echo "self-test: fake SSH bridge did not receive target and command" >&2
     rm -rf "$test_tmp"
     exit 1
-  }
+  fi
   provider=sprites
 
   self_test_cleanup() {
