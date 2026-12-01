@@ -53,9 +53,19 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 ### Requirement: Bounded guest framing
 
-The guest and host SHALL negotiate a common protocol and spec version and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit.
+The guest and host SHALL negotiate the newest common current or previous protocol version and a common spec version, report capability mismatches by field, and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit. The assignment SHALL carry a durable attempt identity and epoch, authenticated independently of the transport connection. Sequenced output, heartbeat, cancellation, file/cache transfer, step execution, input/resize and result commit/acknowledgement messages SHALL carry the attempt identity needed to reject stale work. Repeating an accepted result commit SHALL return its original receipt.
 
 #### Scenario: Excessive advertised frame
 
 - **WHEN** a header announces a frame larger than the accepted maximum
 - **THEN** the reader rejects it before allocating or reading the payload
+
+#### Scenario: Compatible guest and field-specific mismatch
+
+- **WHEN** peers advertise current and previous protocol versions and have one shared supported version
+- **THEN** they select the newest common version, while unsupported protocol, spec and capability fields are reported separately
+
+#### Scenario: Authenticated assignment and replayed result
+
+- **WHEN** a guest receives an assignment with a valid authenticator and later resends a commit after losing its acknowledgement
+- **THEN** the assignment remains bound to the same run, attempt and epoch, and the authority returns the same receipt

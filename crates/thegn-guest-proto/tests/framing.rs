@@ -1,6 +1,10 @@
 use std::io::{Cursor, ErrorKind};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
 use thegn_guest_proto::{
-    Envelope, Hello, MAX_FRAME_BYTES, SPEC_V0, envelope::Body, read_frame, write_frame,
+    Assignment, Envelope, Hello, MAX_FRAME_BYTES, PROTOCOL_CURRENT, PROTOCOL_PREVIOUS, ResultAck,
+    ResultCommit, SPEC_V0, envelope::Body, read_frame, sign_assignment, verify_assignment,
+    write_frame,
 };
 
 const GOLDEN: &[u8] = include_bytes!("fixtures/hello.frame");
@@ -10,7 +14,7 @@ fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
     let message = Envelope {
         body: Some(Body::Hello(Hello {
             agent_version: "0.1".into(),
-            protocol_versions: vec![0],
+            protocol_versions: vec![PROTOCOL_PREVIOUS],
             spec_versions: vec![SPEC_V0.into()],
             capabilities: vec!["services".into()],
             max_frame_bytes: 4096,
@@ -26,11 +30,110 @@ fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
         panic!("missing hello")
     };
     assert_eq!(hello.negotiate_v0(2000).unwrap(), 2000);
-    hello.protocol_versions = vec![1];
+    let mut local = Hello {
+        agent_version: "host".into(),
+        protocol_versions: vec![PROTOCOL_CURRENT, PROTOCOL_PREVIOUS],
+        spec_versions: vec![SPEC_V0.into()],
+        capabilities: vec!["services".into()],
+        max_frame_bytes: 2000,
+    };
+    assert_eq!(
+        hello.negotiate(&local).unwrap().protocol_version,
+        PROTOCOL_PREVIOUS
+    );
+    hello.protocol_versions = vec![PROTOCOL_CURRENT, PROTOCOL_PREVIOUS];
+    assert_eq!(
+        hello.negotiate(&local).unwrap().protocol_version,
+        PROTOCOL_CURRENT
+    );
+    hello.protocol_versions = vec![77];
+    hello.capabilities.clear();
+    local.capabilities.push("pty".into());
+    let mismatch = hello.negotiate(&local).unwrap_err();
+    assert!(mismatch.iter().any(|m| m.field == "protocol_versions"));
+    assert!(
+        mismatch
+            .iter()
+            .any(|m| m.field == "capabilities" && m.detail.contains("pty"))
+    );
     assert_eq!(
         hello.negotiate_v0(2000).unwrap_err().kind(),
         ErrorKind::Unsupported
     );
+}
+
+#[test]
+fn assignment_authentication_binds_attempt_and_epoch() {
+    let key = [0x5a; 32];
+    let mut assignment = Assignment {
+        run_id: "run-1".into(),
+        attempt_id: "attempt-1".into(),
+        worker_id: "worker-1".into(),
+        epoch: 7,
+        lease_deadline_ms: 9000,
+        authenticator: Vec::new(),
+    };
+    sign_assignment(&mut assignment, &key).unwrap();
+    verify_assignment(&assignment, &key).unwrap();
+    assignment.epoch += 1;
+    assert!(verify_assignment(&assignment, &key).is_err());
+}
+
+#[test]
+fn lost_commit_ack_reconnect_returns_the_same_receipt() {
+    const RECEIPT: &str = "receipt-7";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = thread::spawn(move || {
+        let mut saved_receipt: Option<String> = None;
+        for reconnect in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
+            let Some(Body::ResultCommit(commit)) = request.body else {
+                panic!("expected result commit")
+            };
+            let replay = saved_receipt.is_some();
+            if saved_receipt.is_none() {
+                assert_eq!(commit.fingerprint, "sha256:outputs");
+                saved_receipt = Some(RECEIPT.to_owned());
+            }
+            if reconnect == 1 {
+                let ack = Envelope {
+                    body: Some(Body::ResultAck(ResultAck {
+                        run_id: commit.run_id,
+                        attempt_id: commit.attempt_id,
+                        epoch: commit.epoch,
+                        receipt: saved_receipt.clone().unwrap(),
+                        replay,
+                    })),
+                };
+                write_frame(&mut stream, &ack, MAX_FRAME_BYTES).unwrap();
+            }
+        }
+    });
+
+    let commit = Envelope {
+        body: Some(Body::ResultCommit(ResultCommit {
+            run_id: "run-1".into(),
+            attempt_id: "attempt-1".into(),
+            epoch: 7,
+            fingerprint: "sha256:outputs".into(),
+            output_digests: vec!["sha256:artifact".into()],
+        })),
+    };
+    let mut first = TcpStream::connect(address).unwrap();
+    write_frame(&mut first, &commit, MAX_FRAME_BYTES).unwrap();
+    drop(first); // Endpoint recorded the commit; acknowledgement was lost.
+
+    let mut reconnected = TcpStream::connect(address).unwrap();
+    write_frame(&mut reconnected, &commit, MAX_FRAME_BYTES).unwrap();
+    let ack = read_frame(&mut reconnected, MAX_FRAME_BYTES).unwrap();
+    let Some(Body::ResultAck(ack)) = ack.body else {
+        panic!("expected result acknowledgement")
+    };
+    assert_eq!(ack.receipt, RECEIPT);
+    assert!(ack.replay);
+    endpoint.join().unwrap();
 }
 
 #[test]
