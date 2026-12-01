@@ -161,6 +161,10 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
         self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
         self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
+        dispatch_guard = next(
+            step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
+        )
+        self.assertIn("Homebrew publication must be dispatched", dispatch_guard["run"])
         self.assertEqual(
             "github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'",
             workflow["jobs"]["publish-aur"]["if"],
