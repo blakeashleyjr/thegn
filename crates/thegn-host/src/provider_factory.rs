@@ -754,6 +754,12 @@ pub(crate) fn provider_sandbox_name_checked(
             // lifecycle/exec calls target the handed-over sandbox. Else the derived
             // `effective_provider_id`.
             let mut id = bound.clone().unwrap_or(p.id);
+            // Warm-pool bindings are persisted state, not trusted input. Keep
+            // them on the same typed boundary as derived ids before they can
+            // reach command templates, provider APIs, custody, or SSH paths.
+            thegn_core::envbuild::ProviderId::parse(&id).map_err(|_| {
+                anyhow::anyhow!("persisted provider sandbox binding is not canonical")
+            })?;
             let Some(pc) = cfg.env.get(env_name).map(|config| &config.provider) else {
                 return Err(anyhow::anyhow!(
                     "provider env '{env_name}' has no provider config"
@@ -792,7 +798,9 @@ fn durable_identity_provider_kind(
     match K::of(&pc.provider) {
         K::Hetzner => Some("hetzner"),
         K::DigitalOcean => Some("digitalocean"),
+        K::Daytona => Some("daytona"),
         K::Fly => Some("fly"),
+        K::Machine0 => Some("machine0"),
         K::Sprites => Some("sprites"),
         K::Vercel => Some("vercel"),
         _ => None,
@@ -806,7 +814,9 @@ fn provider_identity_account(
     let default_base = match provider_kind {
         "hetzner" => thegn_svc::vps::VpsKind::Hetzner.api_base_default(),
         "digitalocean" => thegn_svc::vps::VpsKind::DigitalOcean.api_base_default(),
+        "daytona" => "https://app.daytona.io/api",
         "fly" => thegn_svc::fly::machines::DEFAULT_API_BASE,
+        "machine0" => thegn_svc::machine0::mcp::DEFAULT_ENDPOINT,
         "sprites" => "https://api.sprites.dev/v1",
         "vercel" => thegn_core::vercel::api::DEFAULT_API_BASE,
         _ => anyhow::bail!("provider has no local ownership ledger"),
@@ -1215,6 +1225,26 @@ mod tests {
         let configured = configured_provider_id(&cfg, "remote");
         assert_eq!(configured, "{repo}-{worktree}-{hash}");
         assert!(derived_owner(configured, false, "/w/a").is_some());
+    }
+
+    #[test]
+    fn generated_identity_scope_includes_machine0() {
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "machine0".into(),
+            api_key_env: "MACHINE0_WORK_KEY".into(),
+            ..Default::default()
+        };
+        assert_eq!(durable_identity_provider_kind(&pc), Some("machine0"));
+        let authority =
+            thegn_svc::provider::authority_key(thegn_svc::machine0::mcp::DEFAULT_ENDPOINT).unwrap();
+        assert_eq!(
+            provider_identity_account(&pc, "machine0").unwrap(),
+            thegn_svc::vps::registry::account_fingerprint(
+                "machine0",
+                &authority,
+                "MACHINE0_WORK_KEY"
+            )
+        );
     }
 
     #[test]
