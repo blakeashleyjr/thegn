@@ -351,6 +351,10 @@ pub struct ServeConfig {
     /// thin client — it presents a `tgc1_` token and answers to the same
     /// `required_scope` table; there is no cookie/session or second auth path.
     pub cors_origins: Vec<String>,
+    /// Optional directory containing the static browser client bundle served
+    /// by `thegn serve`. Empty disables public asset serving. Invalid paths
+    /// refuse startup rather than silently leaving the browser client broken.
+    pub browser_bundle_dir: String,
 }
 
 impl Default for ServeConfig {
@@ -364,6 +368,7 @@ impl Default for ServeConfig {
             require_approval: false,
             local_admin: true,
             cors_origins: Vec::new(),
+            browser_bundle_dir: String::new(),
         }
     }
 }

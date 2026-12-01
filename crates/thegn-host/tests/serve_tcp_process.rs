@@ -117,6 +117,7 @@ struct Fixture {
     _root: tempfile::TempDir,
     runtime: tempfile::TempDir,
     path: PathBuf,
+    assets: PathBuf,
 }
 
 impl Fixture {
@@ -127,11 +128,29 @@ impl Fixture {
         for name in ["cwd", "config", "state", "cache", "local"] {
             std::fs::create_dir(path.join(name)).unwrap();
         }
+        let assets = path.join("browser");
+        std::fs::create_dir_all(assets.join("assets/nested")).unwrap();
+        std::fs::write(assets.join("index.html"), "isolated-browser-bundle").unwrap();
+        std::fs::write(assets.join("assets/nested/app.js"), "nested-browser-asset").unwrap();
         Self {
             _root: root,
             runtime,
             path,
+            assets,
         }
+    }
+
+    fn configure_bundle(&self, path: &Path) {
+        let config_dir = self.path.join("config/thegn");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[serve]\nbrowser_bundle_dir = {:?}\n",
+                path.to_string_lossy()
+            ),
+        )
+        .unwrap();
     }
 
     fn command(&self) -> Command {
@@ -184,6 +203,7 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_serve_tcp_pairs_and_requires_a_token() {
     let fixture = Fixture::new();
+    fixture.configure_bundle(&fixture.assets);
     let mut child = ServerChild {
         child: fixture.command().spawn().unwrap(),
         finished: false,
@@ -229,6 +249,18 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
     let addr = listening.expect("serve announces its bound TCP address within 20s");
     let pairing = pairing.expect("serve prints its startup pairing URL within 20s");
     assert_eq!(pairing.port, addr.port());
+
+    let public = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    assert_eq!(public.status(), reqwest::StatusCode::OK);
+    assert_eq!(public.text().await.unwrap(), "isolated-browser-bundle");
+    let nested = reqwest::get(format!("http://{addr}/assets/nested/app.js"))
+        .await
+        .unwrap();
+    assert_eq!(nested.status(), reqwest::StatusCode::OK);
+    assert_eq!(nested.text().await.unwrap(), "nested-browser-asset");
+    let protected = reqwest::get(format!("http://{addr}/v1/me")).await.unwrap();
+    assert_eq!(protected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     let socket = fixture.socket_path();
 
     let empty = thegn_svc::control::client::ControlClient::new(
@@ -310,4 +342,55 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         !socket.exists(),
         "serve removes its Unix socket on shutdown"
     );
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary and waits for its owned child"
+)]
+#[test]
+fn cli_serve_refuses_an_invalid_configured_browser_bundle_before_listening() {
+    let fixture = Fixture::new();
+    let missing = fixture.path.join("missing-browser-bundle");
+    let regular_file = fixture.path.join("browser-bundle-file");
+    std::fs::write(&regular_file, "not a directory").unwrap();
+    for (path, diagnostic) in [
+        (&missing, "serve.browser_bundle_dir cannot be opened"),
+        (
+            &regular_file,
+            "serve.browser_bundle_dir must name an existing directory",
+        ),
+    ] {
+        fixture.configure_bundle(path);
+        let mut child = ServerChild {
+            child: fixture
+                .command()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            finished: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.child.try_wait().unwrap() {
+                child.finished = true;
+                break status;
+            }
+            assert!(Instant::now() < deadline, "invalid config exits promptly");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success());
+        let mut stderr_pipe = child.child.stderr.take().unwrap();
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr).unwrap();
+        assert!(stderr.contains(diagnostic), "startup diagnostic: {stderr}");
+        let mut stdout_pipe = child.child.stdout.take().unwrap();
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut stdout_pipe, &mut stdout).unwrap();
+        assert!(
+            !stdout.contains("listening on "),
+            "startup aborted: {stdout}"
+        );
+    }
 }

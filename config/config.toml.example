@@ -4630,6 +4630,11 @@ local_admin = true
 # client (a `tgc1_` token, the same scopes); `GET /pair` serves the pairing
 # redeem page the `thegn serve` startup URL points at.
 cors_origins = []
+# Optional static browser client bundle directory. Empty disables asset
+# serving. Set to the built GUI bundle directory; an invalid configured path
+# makes `thegn serve` fail before it opens the TCP listener. Override with
+# THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI separately.
+browser_bundle_dir = ""
 
 # ── Local merge queue: the "fold-actor" (optional) ─────────────────────────
 # Stop hand-sequencing parallel branches into main. The fold-actor folds every
