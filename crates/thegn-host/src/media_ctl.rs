@@ -935,11 +935,9 @@ pub(crate) fn spawn_media_playlist(
                     }
                     match bounded_read(&client, "playlist preflight").await {
                         Ok(current) => {
-                            if let Err(outcome) = playlist_lease_check(
-                                &lease,
-                                captured_generation,
-                                current.as_ref(),
-                            ) {
+                            if let Err(outcome) =
+                                playlist_lease_check(&lease, captured_generation, current.as_ref())
+                            {
                                 publish_outcome(outcome, &outcome_waker);
                                 return;
                             }

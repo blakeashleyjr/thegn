@@ -719,7 +719,10 @@ mod tests {
             .find("mv \"$ready_tmp\" \"$ready\"")
             .expect("ready publish");
         assert!(s.contains(".lease\"") && s.contains("tries=0"), "{s}");
-        assert!(s.contains("lease busy") && s.contains("invalid lease"), "{s}");
+        assert!(
+            s.contains("lease busy") && s.contains("invalid lease"),
+            "{s}"
+        );
         assert!(s.contains("trap 'rmdir \"$lk\""), "{s}");
         assert!(!s.contains("flock unavailable"), "{s}");
         assert!(mkdir < lease && lease < flake_stage, "{s}");

@@ -69,7 +69,7 @@ it MUST NOT repeat checkout creation or setup.
 
 - **WHEN** folder filing remains locked past its retry budget
 - **THEN** creation reports the exact created path and `wt folder <path>
-  <name>` can complete filing later
+<name>` can complete filing later
 
 ### Requirement: Legacy bare verbs remain functional but hidden
 

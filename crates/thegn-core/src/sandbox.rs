@@ -4016,8 +4016,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         backend: spec.backend.label(),
     });
     let stdin_secret_env = stdin_oci_secret_env(spec);
-    let (argv, stdin) =
-        oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &stdin_secret_env)?;
+    let (argv, stdin) = oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &stdin_secret_env)?;
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
@@ -5528,9 +5527,7 @@ fn oci_create_uses_stdin(spec: &SandboxSpec) -> bool {
 const MAX_OCI_SECRET_ENV_BYTES: usize = 64 * 1024;
 const MAX_OCI_SECRET_ENV_VARS: usize = 128;
 
-fn oci_secret_env_payload(
-    secret_env: &[(&String, &String)],
-) -> anyhow::Result<Option<Vec<u8>>> {
+fn oci_secret_env_payload(secret_env: &[(&String, &String)]) -> anyhow::Result<Option<Vec<u8>>> {
     if secret_env.is_empty() {
         return Ok(None);
     }

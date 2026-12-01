@@ -3,11 +3,11 @@
 This matrix describes the current document byte and change sources. It does
 not claim that the Files preview or a browser page is wired to remote bytes.
 
-| Source | Whole-file read | Ranges | Change notifications | Paired reachability | Private access |
-| --- | --- | --- | --- | --- | --- |
-| Local filesystem | Yes | Local seek | Native filesystem watcher | N/A | User's local OS account |
-| Resident bridge (paired or SSH) | Yes, in bounded chunks | Yes, up to 64 KiB per RPC | Recursive `fs.watch` stream | Available while the bridge is connected; automatic reconnect is not yet qualified | Selected bridge connection and its owning remote OS account |
-| Provider file API (Sprites, Vercel, Fly, VPS, Machine0) | Yes, whole-file API; provider limit applies | No range API | No document watch API | Vendor API/exec reachability; no paired file subscription | Provider credentials and sandbox identity; some reads may wake a stopped sandbox |
+| Source                                                  | Whole-file read                             | Ranges                    | Change notifications        | Paired reachability                                                               | Private access                                                                   |
+| ------------------------------------------------------- | ------------------------------------------- | ------------------------- | --------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Local filesystem                                        | Yes                                         | Local seek                | Native filesystem watcher   | N/A                                                                               | User's local OS account                                                          |
+| Resident bridge (paired or SSH)                         | Yes, in bounded chunks                      | Yes, up to 64 KiB per RPC | Recursive `fs.watch` stream | Available while the bridge is connected; automatic reconnect is not yet qualified | Selected bridge connection and its owning remote OS account                      |
+| Provider file API (Sprites, Vercel, Fly, VPS, Machine0) | Yes, whole-file API; provider limit applies | No range API              | No document watch API       | Vendor API/exec reachability; no paired file subscription                         | Provider credentials and sandbox identity; some reads may wake a stopped sandbox |
 
 Bridge reads are routed over the connected remote agent and reject a missing,
 non-regular, or symlink target. A disconnected bridge returns an error; callers

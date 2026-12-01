@@ -24,19 +24,19 @@ this page explains how to turn it into media without making unsupported claims.
 
 ## Shot list
 
-| Clip | Visible beat | Caption | Evidence |
-| --- | --- | --- | --- |
-| `worktrees-tabs` | Create a worktree and show its tab in the project sidebar | Each worktree is a tab | [`workspaces-and-worktrees`](../help/workspaces-and-worktrees.md) |
-| `panes-layouts` | Split a terminal, move focus, and show both live panes | Split panes, keep the layout | [`terminal-and-panes`](../help/terminal-and-panes.md) |
-| `command-palette` | Query the palette and land on the matching action | Every action, one palette | [`command-palette`](../help/command-palette.md) |
-| `themes` | Switch a theme while the workspace recolours | Preview themes live | [`theming`](../help/theming.md) |
-| `sandbox-doctor` | Show a profile and its doctor readiness result | See the sandbox tier before launch | [`sandbox-profiles`](../help/sandbox-profiles.md) |
-| `agents-sandbox` | Launch a configured agent in a sandboxed pane | Agents run inside the worktree sandbox | [`sandboxing`](../help/sandboxing.md) |
-| `merge-review` | Show the review decision and queue the branch | Review, then merge from the queue | [`merge-queue`](../help/merge-queue.md) |
-| `search` | Enter a symbol and show bounded matches | Find code across the worktree | [`search`](../help/search.md) |
-| `memory-badge` | Hold on the pane until its memory badge is readable | Memory pressure stays visible | [`run.rs`](../../crates/thegn-host/src/run.rs) |
-| `onboarding` | Advance from the workspace-model screen | Start with a guided tour | [`onboarding`](../help/onboarding.md) |
-| `remote-offload` | Show the remote placement preview without provisioning | Offload a worktree — preview | [`environments`](../help/environments.md) |
+| Clip              | Visible beat                                              | Caption                                | Evidence                                                          |
+| ----------------- | --------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------- |
+| `worktrees-tabs`  | Create a worktree and show its tab in the project sidebar | Each worktree is a tab                 | [`workspaces-and-worktrees`](../help/workspaces-and-worktrees.md) |
+| `panes-layouts`   | Split a terminal, move focus, and show both live panes    | Split panes, keep the layout           | [`terminal-and-panes`](../help/terminal-and-panes.md)             |
+| `command-palette` | Query the palette and land on the matching action         | Every action, one palette              | [`command-palette`](../help/command-palette.md)                   |
+| `themes`          | Switch a theme while the workspace recolours              | Preview themes live                    | [`theming`](../help/theming.md)                                   |
+| `sandbox-doctor`  | Show a profile and its doctor readiness result            | See the sandbox tier before launch     | [`sandbox-profiles`](../help/sandbox-profiles.md)                 |
+| `agents-sandbox`  | Launch a configured agent in a sandboxed pane             | Agents run inside the worktree sandbox | [`sandboxing`](../help/sandboxing.md)                             |
+| `merge-review`    | Show the review decision and queue the branch             | Review, then merge from the queue      | [`merge-queue`](../help/merge-queue.md)                           |
+| `search`          | Enter a symbol and show bounded matches                   | Find code across the worktree          | [`search`](../help/search.md)                                     |
+| `memory-badge`    | Hold on the pane until its memory badge is readable       | Memory pressure stays visible          | [`run.rs`](../../crates/thegn-host/src/run.rs)                    |
+| `onboarding`      | Advance from the workspace-model screen                   | Start with a guided tour               | [`onboarding`](../help/onboarding.md)                             |
+| `remote-offload`  | Show the remote placement preview without provisioning    | Offload a worktree — preview           | [`environments`](../help/environments.md)                         |
 
 ## Review gate
 

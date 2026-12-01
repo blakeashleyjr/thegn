@@ -4765,9 +4765,7 @@ fn oci_secret_env_payload_enforces_variable_and_byte_limits() {
         .map(|i| format!("KEY_{i}"))
         .collect();
     let pairs: Vec<(&String, &String)> = keys.iter().map(|key| (key, &value)).collect();
-    let err = oci_secret_env_payload(&pairs)
-        .unwrap_err()
-        .to_string();
+    let err = oci_secret_env_payload(&pairs).unwrap_err().to_string();
     assert!(err.contains("variable limit"), "{err}");
 
     let key = "BIG".to_string();
