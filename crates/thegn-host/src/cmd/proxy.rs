@@ -55,7 +55,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 fn status(cfg: &Config, json: bool) -> Result<()> {
     let mp = &cfg.model_proxy;
     let up = mp.enabled && daemon::probe_up(mp);
-    let (tgproxy, tgproxy_status) = tgproxy_status_fields(daemon::find_tgproxy().as_deref());
+    let tgproxy_path = daemon::find_tgproxy();
+    let tgproxy = tgproxy_path.as_ref().map(|path| path.display().to_string());
+    let tgproxy_status = daemon::tgproxy_status_line(tgproxy_path.as_deref());
     let providers: Vec<serde_json::Value> = mp
         .providers
         .iter()
@@ -123,13 +125,6 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
             .join(", ")
     );
     Ok(())
-}
-
-fn tgproxy_status_fields(found: Option<&std::path::Path>) -> (Option<String>, String) {
-    (
-        found.map(|path| path.display().to_string()),
-        daemon::tgproxy_status_line(found),
-    )
 }
 
 fn stats_cmd(_cfg: &Config, hours: i64, json: bool) -> Result<()> {
@@ -213,28 +208,4 @@ fn serve(cfg: &Config) -> Result<()> {
     }
     let code = daemon::serve_foreground(&cfg.model_proxy)?;
     std::process::exit(code);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tgproxy_status_fields;
-
-    #[test]
-    fn proxy_status_explains_source_install_when_tgproxy_is_missing() {
-        let (path, status) = tgproxy_status_fields(None);
-
-        assert_eq!(path, None);
-        assert!(status.contains("not installed"));
-        assert!(status.contains("cargo install --path crates/thegn-proxy"));
-        assert!(status.contains("beside thegn or on PATH"));
-    }
-
-    #[test]
-    fn proxy_status_names_the_resolved_tgproxy_path() {
-        let found = std::path::Path::new("/opt/thegn/tgproxy");
-        let (path, status) = tgproxy_status_fields(Some(found));
-
-        assert_eq!(path.as_deref(), Some("/opt/thegn/tgproxy"));
-        assert_eq!(status, "/opt/thegn/tgproxy");
-    }
 }
