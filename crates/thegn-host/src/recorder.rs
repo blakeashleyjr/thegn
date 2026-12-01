@@ -127,6 +127,22 @@ mod tests {
     }
 
     #[test]
+    fn frame_write_failure_is_returned_to_the_event_loop() {
+        let mut recorder = Recorder {
+            file: Box::new(FailingWriter),
+            start: std::time::Instant::now(),
+            path: "failed.cast".into(),
+        };
+        assert!(
+            recorder
+                .write_frame("frame")
+                .unwrap_err()
+                .to_string()
+                .contains("injected disk failure")
+        );
+    }
+
+    #[test]
     fn finalization_failure_is_returned_to_the_action() {
         let recorder = Recorder {
             file: Box::new(FailingWriter),
