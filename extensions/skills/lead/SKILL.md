@@ -73,9 +73,10 @@ attempt to resolve it yourself.
 ## 5. Landing
 
 You never land work yourself: `merge_add` and `merge_drain` are refused for
-the Lead whatever its scopes. Work lands only through an owner approval. `merge` autonomy lands unattended only when the owner set
-`[merge_queue] gate_sandbox = "sealed"` and it resolves; otherwise it behaves
-like `review` and every land stops for the owner's approval. With
+the Lead whatever its scopes. Work lands only through an owner approval.
+Unattended `merge` autonomy is **not yet enabled in this release**; every land
+stays behind owner approval while the sealed gate's security review and live
+unattended-land proof are pending. With
 `[daemon] headless_producers` on, rules fire with no window open. To get something landed, raise an approval
 (`approvals_request`) naming the lane's issue, its terminal stage and the full
 40-character commit that is the lane's current head (a short or stale sha is

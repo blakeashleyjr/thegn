@@ -464,8 +464,8 @@ listener, as Lead-confined, whatever its scopes. A Lead-confined call:
   `skills.seed`), run tools or presets, or change a worktree's sandbox profile.
 - **May not** enqueue or drain the merge queue (`merge.add`, `merge.drain`):
   the Lead lands only through a rule's land step or an owner approval. In
-  this release a rule's `merge` autonomy lands unattended only with a sealed
-  merge gate (see "The merge gate"); otherwise it behaves like `review`.
+  this release unattended `merge` autonomy is **not yet enabled**; every land
+  stays behind owner approval. See "The merge gate" for its current limits.
 - **May** read everything a read token can, kill sessions, record a session,
   file folders, work the tracker, the dispatch roster
   (without binding a session), notifications, approvals requests, its own
@@ -486,9 +486,13 @@ the Lead cannot influence.
 
 The merge queue runs `gate_setup_command`, `gate_command` and
 `regenerate_command` in the repo's sealed sandbox by default, using a local
-Podman or Docker runtime. The setting is global or trusted-profile config only,
-never a repo overlay. Not yet verified live. To explicitly run gate commands
-on the host, set `[merge_queue] gate_sandbox = "off"`.
+Podman or Docker runtime. The setting comes from global, trusted-profile or
+trusted workspace configuration; trusted workspace overlays may raise `off`
+to `sealed`, but repo-authored overlays cannot set it. This gate
+implementation is present, but unattended `merge` autonomy is **not yet
+enabled in this release** pending its security review and live unattended-land
+proof. Not yet verified live. To explicitly run gate commands on the host,
+set `[merge_queue] gate_sandbox = "off"`.
 
 - **Writable:** the gate checkout and its target dir, nothing else. A
   configured `gate_target_dir` is ignored.

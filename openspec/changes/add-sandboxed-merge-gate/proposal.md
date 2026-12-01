@@ -4,15 +4,20 @@
 
 The merge queue's `gate_command` runs the lane's own code (justfile, build
 scripts, tests) on the host, so a `merge` autonomy land has always stopped for
-owner approval. THE-2200 lets the gate run in a sealed sandbox so a land can
-proceed unattended when the owner opts in.
+owner approval. THE-2200 implements running the gate in a sealed sandbox.
+Unattended `merge` autonomy is **not yet enabled in this release** pending
+security review and live unattended-land proof; keep lands behind owner
+approval.
 
 ## What Changes
 
 - New `[merge_queue] gate_sandbox = "off" | "sealed"` (default `off`, the host
-  gate). Honoured only from global or trusted-profile config, never a repo overlay.
+  gate). The current implementation defaults to `sealed`; this proposal
+  records the original THE-2200 default. The setting comes from global,
+  trusted-profile or trusted workspace configuration; a trusted workspace
+  overlay may raise `off` to `sealed`, but repo-authored overlays cannot set it.
 - With `sealed`, `gate_setup_command`, `gate_command` and `regenerate_command`
-  run through the repo's sealed sandbox: local bwrap only, network none, an
+  run through the repo's sealed sandbox: local Podman or Docker only, network none, an
   allowlisted environment, writable only the gate checkout and its target dir,
   the git common dir read-only.
 - A sandbox that is refused, or fails to start, is an infrastructure hold
