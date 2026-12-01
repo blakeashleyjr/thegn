@@ -38,6 +38,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use thegn_core::db::Db;
+use unicode_normalization::UnicodeNormalization;
 
 pub const SUBPROFILE_NAME_MAX_BYTES: usize = 128;
 pub const RESERVED_SUBPROFILE_NAMES: &[&str] = &["default"];
@@ -72,6 +73,7 @@ pub enum SubprofileStorageRefusal {
     ForeignOwner { file: String },
     HardLinked { file: String },
     LegacySlugDatabase { file: String },
+    LegacyDigestDatabase { file: String },
 }
 
 impl fmt::Display for SubprofileStorageRefusal {
@@ -96,6 +98,10 @@ impl fmt::Display for SubprofileStorageRefusal {
             Self::LegacySlugDatabase { file } => write!(
                 f,
                 "a pre-digest subprofile database `{file}` exists in this root; its name collided across subprofiles, so it is not opened or migrated automatically: move it aside after checking which subprofile it belongs to"
+            ),
+            Self::LegacyDigestDatabase { file } => write!(
+                f,
+                "a subprofile database `{file}` uses the previous display-name-derived identity; it is not opened or migrated automatically"
             ),
         }
     }
@@ -137,23 +143,29 @@ fn check_db_leaf(dir: &Path, file: &str, subprofile: &str) -> Result<()> {
         Ok(_) => {}
     }
 
-    let legacy = format!("{}.db", thegn_core::util::slugify(subprofile));
-    if legacy != file {
-        match std::fs::symlink_metadata(dir.join(&legacy)) {
-            Ok(_) => {
-                return Err(SubprofileStorageRefusal::LegacySlugDatabase { file: legacy }.into());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("checking legacy subprofile database `{legacy}`"));
-            }
+    let legacy_slug = format!("{}.db", thegn_core::util::slugify(subprofile));
+    if legacy_slug != file && entry_exists_nofollow(dir, &legacy_slug)? {
+        return Err(SubprofileStorageRefusal::LegacySlugDatabase { file: legacy_slug }.into());
+    }
+    let legacy_digest = legacy_subprofile_db_file_name(subprofile);
+    if legacy_digest != file && entry_exists_nofollow(dir, &legacy_digest)? {
+        return Err(SubprofileStorageRefusal::LegacyDigestDatabase {
+            file: legacy_digest,
         }
+        .into());
     }
     Ok(())
 }
 
-fn subprofile_db_file_name(name: &str) -> String {
+fn entry_exists_nofollow(dir: &Path, file: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(dir.join(file)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("checking legacy database `{file}`")),
+    }
+}
+
+fn legacy_subprofile_db_file_name(name: &str) -> String {
     let slug = thegn_core::util::slugify(name);
     let prefix = slug
         .get(..slug.len().min(32))
@@ -163,8 +175,29 @@ fn subprofile_db_file_name(name: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"thegn-subprofile-v1\0");
     digest.update(name.as_bytes());
-    let hex = format!("{:x}", digest.finalize());
-    format!("{prefix}--{hex}.db")
+    format!("{prefix}--{:x}.db", digest.finalize())
+}
+
+/// Stable storage ID for a human-readable subsystem or subprofile name.
+/// NFC makes canonically equivalent Unicode spellings identify the same scope;
+/// the domain and version prevent IDs from being reused across namespaces or
+/// future identity schemes.
+fn storage_identity_id(domain: &str, name: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"thegn-storage-identity-v1\0");
+    digest.update(domain.as_bytes());
+    digest.update([0]);
+    let canonical_name: String = name.nfc().collect();
+    digest.update(canonical_name.as_bytes());
+    format!("v1-{:x}", digest.finalize())
+}
+
+fn subsystem_storage_component(name: &str) -> String {
+    storage_identity_id("subsystem", name)
+}
+
+fn subprofile_db_file_name(name: &str) -> String {
+    format!("{}.db", storage_identity_id("subprofile", name))
 }
 
 /// Storage opened and validated before a subprofile binding is committed.
@@ -379,7 +412,11 @@ pub struct StubSubsystem {
 impl StubSubsystem {
     /// A stub rooted at the active profile's `<name>/` storage dir.
     pub fn new(name: &str) -> Self {
-        let db_root = Some(thegn_core::profile::active().root.join(name));
+        let db_root = Some(
+            thegn_core::profile::active()
+                .root
+                .join(subsystem_storage_component(name)),
+        );
         Self {
             name: name.to_string(),
             db_root,
@@ -712,7 +749,7 @@ mod tests {
         let distinct: std::collections::HashSet<_> = files.iter().collect();
         assert_eq!(distinct.len(), names.len());
         assert!(files.iter().all(|file| file.ends_with(".db")));
-        assert!(files.iter().all(|file| file.starts_with("work-a--")));
+        assert!(files.iter().all(|file| file.starts_with("v1-")));
 
         let root = private_temp_root();
         let db_root = root.path().join("comms");
@@ -729,6 +766,34 @@ mod tests {
         assert!(db_root.join(&files[0]).is_file());
         assert!(db_root.join(&files[1]).is_file());
         assert_ne!(files[0], files[1]);
+    }
+
+    #[test]
+    fn unicode_canonical_equivalents_share_one_subprofile_identity() {
+        // U+00E9 and U+0065 U+0301 are canonically equivalent under NFC.
+        let composed = "caf\u{e9}";
+        let decomposed = "cafe\u{301}";
+        assert_ne!(composed, decomposed);
+        assert_eq!(
+            subprofile_db_file_name(composed),
+            subprofile_db_file_name(decomposed)
+        );
+    }
+
+    #[test]
+    fn subsystem_storage_components_are_opaque_and_domain_separated() {
+        let unsafe_label = "../../outside/comms";
+        let component = subsystem_storage_component(unsafe_label);
+        assert!(component.starts_with("v1-"));
+        assert!(!component.contains('/'));
+        assert_ne!(
+            component,
+            storage_identity_id("subprofile", unsafe_label)
+        );
+        assert_eq!(
+            subsystem_storage_component("caf\u{e9}"),
+            subsystem_storage_component("cafe\u{301}")
+        );
     }
 
     #[test]
@@ -828,6 +893,33 @@ mod tests {
             Some(SubprofileStorageRefusal::LegacySlugDatabase { file }) if file == "work-a.db"
         ));
         assert!(comms.bind("other").is_ok());
+    }
+
+    #[test]
+    fn previous_digest_database_is_refused() {
+        let root = private_temp_root();
+        let db_root = root.path().join("comms");
+        std::fs::create_dir(&db_root).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&db_root).unwrap();
+        let legacy = legacy_subprofile_db_file_name("work");
+        std::fs::write(db_root.join(&legacy), b"previous identity format").unwrap();
+
+        let mut comms = StubSubsystem {
+            name: "comms".into(),
+            db_root: Some(db_root),
+            active: "default".into(),
+            db: None,
+            panes: Vec::new(),
+            generation: 0,
+        };
+        let result = comms.bind("work");
+        assert!(matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<SubprofileStorageRefusal>()),
+            Some(SubprofileStorageRefusal::LegacyDigestDatabase { file }) if file == &legacy
+        ));
     }
 
     #[test]
