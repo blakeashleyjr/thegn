@@ -676,7 +676,7 @@ act-list:
     act -l
 
 # Run the whole CI workflow locally (the `push` event the server gate runs on).
-# Credentials require a clean HEAD; failed runs are removed unless `--reuse` is given.
+# Credentials require a clean HEAD. Runs are disposable; `--reuse` is refused.
 # Pass extra act flags after `--`, e.g. `just act -- --verbose`.
 act *ARGS: _act-check
     python3 -B test/act_guard.py push {{ARGS}}
@@ -685,7 +685,7 @@ act *ARGS: _act-check
 act-job name: _act-check
     python3 -B test/act_guard.py push -j {{name}}
 
-# Remove containers left by `--reuse` runs or a wedged/half-installed run.
+# Remove containers left by a wedged or half-installed run.
 act-clean:
     -docker ps -aq --filter 'name=act-' | xargs -r docker rm -f
     @echo "act containers removed"
