@@ -1424,6 +1424,10 @@ pub(crate) fn stop_result(name: String, res: Result<()>) -> StopOutcome {
 pub(crate) const EXIT_RESULT_RUNNING: i32 = crate::cmd::EXIT_NOT_FOUND;
 /// How long `agent result` waits for the first output frame.
 const RESULT_TAIL_WAIT: Duration = Duration::from_secs(2);
+/// Briefly recheck a missing session: concurrent native launches can publish
+/// their dispatch row before the daemon's session roster reflects the session.
+const RESULT_STATUS_WAIT: Duration = Duration::from_secs(2);
+const RESULT_STATUS_POLL: Duration = Duration::from_millis(100);
 
 /// Parsed `agent result` flags.
 pub(crate) struct ResultArgs {
@@ -1479,6 +1483,47 @@ pub(crate) fn status_from_sessions(
         Some(s) if s.exited_at_ms.is_some() => ResultStatus::Exited(s.exit_code),
         Some(_) => ResultStatus::Running,
     }
+}
+
+/// Resolve a session against one daemon's roster, retrying only transient
+/// absence. The same client/profile and session id are used for every read;
+/// an unresolved session remains unknown rather than being treated as exited.
+async fn result_status_with<F, Fut>(
+    session: &str,
+    mut list_sessions: F,
+    wait: Duration,
+    poll: Duration,
+) -> Result<ResultStatus>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<thegn_svc::control::SessionInfo>>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let sessions = match tokio::time::timeout_at(deadline, list_sessions()).await {
+            Ok(sessions) => sessions?,
+            Err(_) => return Ok(ResultStatus::Unknown),
+        };
+        let status = status_from_sessions(&sessions, session);
+        if status != ResultStatus::Unknown {
+            return Ok(status);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(ResultStatus::Unknown);
+        }
+        tokio::time::sleep(poll.min(deadline - now)).await;
+    }
+}
+
+async fn result_status(client: &ControlClient, session: &str) -> Result<ResultStatus> {
+    result_status_with(
+        session,
+        || client.sessions(),
+        RESULT_STATUS_WAIT,
+        RESULT_STATUS_POLL,
+    )
+    .await
 }
 
 /// Pure: the process exit code for an `agent result` status.
@@ -1561,7 +1606,7 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             return Err(crate::cmd::Retryable(e).into());
         }
     };
-    let status = status_from_sessions(&client.sessions().await?, &session);
+    let status = result_status(&client, &session).await?;
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
             None,
@@ -2370,6 +2415,58 @@ mod tests {
         );
         assert_eq!(status_from_sessions(&all, "c"), ResultStatus::Exited(None));
         assert_eq!(status_from_sessions(&all, "z"), ResultStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn result_status_retries_a_transient_roster_gap_on_the_same_lookup() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+        use thegn_svc::control::SessionInfo;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "session-a",
+            || {
+                reads += 1;
+                std::future::ready(Ok(if reads == 1 {
+                    Vec::new()
+                } else {
+                    vec![SessionInfo {
+                        id: "session-a".into(),
+                        ..Default::default()
+                    }]
+                }))
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Running);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test]
+    async fn result_status_keeps_persistently_absent_session_unknown() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "missing-session",
+            || {
+                reads += 1;
+                std::future::ready(Ok(Vec::new()))
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Unknown);
+        assert!(reads > 1, "the roster must be retried before unknown");
     }
 
     #[test]
