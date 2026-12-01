@@ -1067,6 +1067,8 @@ pub enum GitMsg {
     CopyCommits,
     /// Copy the selected commit sha(s) to the system clipboard (OSC 52).
     CopySha,
+    /// Copy the selected commit subject(s) to the system clipboard (OSC 52).
+    CopySubject,
     PasteCommits,
     EnterInteractive,
     MarkBase,
@@ -1181,6 +1183,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("m", "rebase menu", GitMsg::OpenMenu(MenuKind::Rebase)),
             k("A", "amend staged", GitMsg::AmendStaged),
             k("y", "copy sha", GitMsg::CopySha),
+            k("Y", "copy subject", GitMsg::CopySubject),
             // The internal cherry-pick clipboard, NOT the OS clipboard — the
             // bare "copy" label read as a sha yank.
             k("C", "copy (pick)", GitMsg::CopyCommits),
@@ -1383,6 +1386,14 @@ pub fn source_at(ui: &GitUi, view: GitView, data: &crate::panel::PanelData) -> O
 pub fn selected_sources(ui: &GitUi, data: &crate::panel::PanelData) -> Vec<usize> {
     let map = display_map(ui, ui.focus, data);
     ui.selection().filter_map(|d| map.get(d).copied()).collect()
+}
+
+/// The selected commits' subjects, in display order (newest-first).
+pub fn selected_commit_subjects(ui: &GitUi, data: &crate::panel::PanelData) -> Vec<String> {
+    selected_sources(ui, data)
+        .into_iter()
+        .filter_map(|i| data.commits.get(i).map(|commit| commit.subject.clone()))
+        .collect()
 }
 
 /// The commits selection as `(oldest_sha, target_shas)`: targets in display
@@ -1778,7 +1789,11 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
 fn works_at_normal(msg: &GitMsg) -> bool {
     matches!(
         msg,
-        GitMsg::StageToggleFile | GitMsg::Commit | GitMsg::DiscardFile | GitMsg::CopySha
+        GitMsg::StageToggleFile
+            | GitMsg::Commit
+            | GitMsg::DiscardFile
+            | GitMsg::CopySha
+            | GitMsg::CopySubject
     )
 }
 
@@ -1832,6 +1847,7 @@ impl GitMsg {
             GitMsg::EnterInteractive => "interactive rebase",
             GitMsg::AmendStaged => "amend",
             GitMsg::CopySha => "copy sha",
+            GitMsg::CopySubject => "copy subject",
             GitMsg::CopyCommits => "copy (pick)",
             GitMsg::PasteCommits => "paste (pick)",
             GitMsg::MarkBase => "mark base",
@@ -2432,10 +2448,19 @@ mod tests {
             git_key(&KeyCode::Char('y'), none, &ui),
             Some(GitMsg::CopySha)
         );
+        assert_eq!(
+            git_key(&KeyCode::Char('Y'), shift, &ui),
+            Some(GitMsg::CopySubject)
+        );
         assert!(
             context_keys(GitView::Commits)
                 .iter()
                 .any(|ck| ck.label == "copy sha" && ck.msg == GitMsg::CopySha)
+        );
+        assert!(
+            context_keys(GitView::Commits)
+                .iter()
+                .any(|ck| ck.label == "copy subject" && ck.msg == GitMsg::CopySubject)
         );
         // s squashes; S falls through.
         assert_eq!(
@@ -2726,6 +2751,35 @@ mod tests {
         );
         // No commits → None.
         assert!(commit_selection(&ui, &crate::panel::PanelData::default()).is_none());
+    }
+
+    #[test]
+    fn selected_commit_subjects_follow_the_visible_selection() {
+        let mut data = crate::panel::PanelData::default();
+        data.commits = vec![
+            crate::panel::CommitRow {
+                subject: "newest".into(),
+                ..Default::default()
+            },
+            crate::panel::CommitRow {
+                subject: "middle".into(),
+                ..Default::default()
+            },
+            crate::panel::CommitRow {
+                subject: "oldest".into(),
+                ..Default::default()
+            },
+        ];
+        let mut ui = GitUi {
+            focus: GitView::Commits,
+            ..Default::default()
+        };
+        ui.cur.set(GitView::Commits, 1);
+        ui.sel_anchor = Some(0);
+        assert_eq!(
+            selected_commit_subjects(&ui, &data),
+            vec!["newest".to_string(), "middle".to_string()]
+        );
     }
 
     #[test]

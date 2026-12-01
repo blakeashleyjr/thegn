@@ -30,6 +30,19 @@ count is already known to be zero MUST NOT show a loading placeholder.
 - **WHEN** the stash list is empty and the known stash count is zero
 - **THEN** the view says `no stashes` instead of `loading stashes`
 
+### Requirement: Copy selected commit details to the system clipboard
+
+In the Git commits view, `y` SHALL copy the selected commit SHA values to the
+system clipboard and `Y` SHALL copy their subjects, preserving display order
+and separating multiple values with newlines. These actions SHALL use the
+system clipboard path and remain distinct from `C`, which stores commits in
+the internal cherry-pick clipboard.
+
+#### Scenario: Copy selected commit subjects
+
+- **WHEN** the user presses `Y` with one or more commits selected
+- **THEN** their subjects are copied to the system clipboard in display order
+
 ### Requirement: Tabbed panel with switchable sections
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
