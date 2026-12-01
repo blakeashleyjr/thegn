@@ -6,6 +6,30 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Reconcile uncertain sidecar serve startup
+
+When the command that starts tailscale serve/funnel returns a transport error
+or unsuccessful completion, the share service SHALL read effective ingress
+state from the recorded sidecar before reporting the start failure. If ingress
+is present, it SHALL request teardown on that same sidecar and verify absence.
+If status or teardown cannot confirm absence, the service SHALL return a typed
+retryable teardown failure.
+
+#### Scenario: Startup response is lost after ingress takes effect
+
+- **WHEN** the serve command reports a transport error or unsuccessful
+  completion but status shows the requested port active
+- **THEN** teardown runs against the recorded runtime and immutable sidecar ID
+- **AND** the start failure is returned only after status confirms the port is
+  absent
+
+#### Scenario: Startup response and status are both unavailable
+
+- **WHEN** the serve command response is lost and the recorded sidecar cannot
+  report effective ingress state
+- **THEN** startup returns a typed unverified teardown failure so the caller
+  retains visible retryable state
+
 ### Requirement: Retain unverified exposure after a failed state commit
 
 When a foreground share provider starts but committing its `up` state fails,

@@ -401,6 +401,72 @@ fn sidecar_record_stale_generation_refuses() {
     assert!(recorded_sidecar_for_worktree("c-tgvpn", &worktree, Some(1)).is_ok());
 }
 
+#[test]
+fn share_sidecar_identity_and_pending_teardown_are_generation_fenced() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let worktree = tempfile::tempdir().unwrap();
+    write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 1, Vec::new())
+        .unwrap();
+    let expected = recorded_sidecar_for_share("c-tgvpn", worktree.path()).unwrap();
+    assert_eq!(expected.generation, Some(1));
+    assert_eq!(expected.placement.as_deref(), Some("local"));
+    assert!(expected.worktree.is_some());
+
+    write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 2, vec![443])
+        .unwrap();
+    let error = mark_share_teardown_pending("c-tgvpn", worktree.path(), &expected, 8443)
+        .expect_err("old generation cannot mutate the replacement record");
+    assert!(error.to_string().contains("changed sidecar identity"));
+    let error = clear_share_teardown_pending("c-tgvpn", worktree.path(), &expected, 443)
+        .expect_err("old generation cannot clear the replacement retry row");
+    assert!(error.to_string().contains("changed sidecar identity"));
+    assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443]);
+}
+
+#[cfg(unix)]
+#[test]
+fn share_attestation_refuses_a_same_name_container_with_another_id() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let worktree = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-runtime.sh");
+    std::fs::write(
+        &script,
+        "if [ \"$1\" = inspect ]; then printf '%s\\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; fi\n",
+    )
+    .unwrap();
+    let runtime = OciRuntime::new(vec!["sh".into(), script.display().to_string()]);
+    let recorded =
+        record_sidecar_for_worktree(&runtime, "c-tgvpn", worktree.path(), "remote:build-host")
+            .unwrap();
+
+    assert_eq!(recorded.placement.as_deref(), Some("remote:build-host"));
+    attest_sidecar_for_share("c-tgvpn", worktree.path(), &recorded).unwrap();
+
+    let owner = canonical_caller_worktree(worktree.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_sidecar_record(
+        "c-tgvpn",
+        &SidecarRecord {
+            version: 1,
+            container: "c-tgvpn".into(),
+            prefix: runtime.prefix.clone(),
+            id: "a".repeat(64),
+            worktree: Some(owner),
+            generation: Some(2),
+            placement: Some("remote:build-host".into()),
+            pending_teardown: Vec::new(),
+        },
+    )
+    .unwrap();
+    let current = recorded_sidecar_for_share("c-tgvpn", worktree.path()).unwrap();
+    let error = attest_sidecar_for_share("c-tgvpn", worktree.path(), &current)
+        .expect_err("same-name target with a different immutable id must be refused");
+    assert!(error.to_string().contains("target does not match"));
+}
+
 #[cfg(unix)]
 #[test]
 fn sidecar_record_refuses_a_non_hex_container_id() {

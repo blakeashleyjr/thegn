@@ -1044,13 +1044,14 @@ pub fn serve_up_for_worktree(
     worktree: &std::path::Path,
     serve: &ServePlan,
 ) -> Result<PublicEndpoint> {
-    let recorded = crate::vpn::recorded_sidecar_for_worktree(sidecar, worktree, None)?;
+    let recorded = crate::vpn::recorded_sidecar_for_share(sidecar, worktree)?;
     serve_up_with(&recorded, serve, |runtime, target, argv| {
+        crate::vpn::attest_sidecar_for_share(sidecar, worktree, &recorded)?;
         exec_in(runtime, target, argv)
     })
     .map_err(|error| {
         if is_teardown_unverified(&error) {
-            record_pending_teardown(error, sidecar, worktree, serve.port)
+            record_pending_teardown(error, sidecar, worktree, serve.port, Some(&recorded))
         } else {
             error
         }
@@ -1110,8 +1111,15 @@ fn record_pending_teardown(
     sidecar: &str,
     worktree: &std::path::Path,
     port: u16,
+    expected: Option<&crate::vpn::RecordedSidecar>,
 ) -> anyhow::Error {
-    let message = match crate::vpn::mark_teardown_pending(sidecar, worktree, port) {
+    let marked = match expected {
+        Some(expected) => {
+            crate::vpn::mark_share_teardown_pending(sidecar, worktree, expected, port)
+        }
+        None => crate::vpn::mark_teardown_pending(sidecar, worktree, port),
+    };
+    let message = match marked {
         Ok(()) => format!(
             "{error:#}; recorded tailscale serve port {port} as pending teardown; retry with `thegn share stop <local port>`"
         ),
@@ -1127,10 +1135,17 @@ fn apply_teardown_outcome(
     sidecar: &str,
     worktree: &std::path::Path,
     port: u16,
+    expected: Option<&crate::vpn::RecordedSidecar>,
 ) -> Result<()> {
     match teardown_outcome(&result) {
         TeardownRecord::Clear => {
-            if let Err(error) = crate::vpn::clear_teardown_pending(sidecar, worktree, port) {
+            let cleared = match expected {
+                Some(expected) => {
+                    crate::vpn::clear_share_teardown_pending(sidecar, worktree, expected, port)
+                }
+                None => crate::vpn::clear_teardown_pending(sidecar, worktree, port),
+            };
+            if let Err(error) = cleared {
                 tracing::warn!(
                     target: "thegn::share",
                     error = %format!("{error:#}"),
@@ -1141,7 +1156,9 @@ fn apply_teardown_outcome(
             result
         }
         TeardownRecord::MarkPending => match result {
-            Err(error) => Err(record_pending_teardown(error, sidecar, worktree, port)),
+            Err(error) => Err(record_pending_teardown(
+                error, sidecar, worktree, port, expected,
+            )),
             Ok(()) => Ok(()),
         },
         TeardownRecord::Unchanged => result,
@@ -1168,11 +1185,60 @@ fn serve_up_with(
                 )))),
             },
         },
-        Ok((false, output)) => bail!(
-            "{guidance}: tailscale serve command failed: {}",
-            output.trim()
+        Ok((false, output)) => reconcile_lost_serve_up(
+            recorded,
+            serve,
+            anyhow::anyhow!(
+                "{guidance}: tailscale serve command failed: {}",
+                output.trim()
+            ),
+            &mut exec,
         ),
-        Err(error) => Err(error).with_context(|| guidance),
+        Err(error) => {
+            reconcile_lost_serve_up(recorded, serve, error, &mut exec).with_context(|| guidance)
+        }
+    }
+}
+
+/// A failed exec response does not prove that `tailscale serve up` failed: the
+/// runtime may have applied it before the connection dropped. Read back state
+/// on the recorded sidecar and roll back only there; retain a retryable error
+/// whenever ingress cannot be confirmed absent.
+fn reconcile_lost_serve_up(
+    recorded: &crate::vpn::RecordedSidecar,
+    serve: &ServePlan,
+    start_error: anyhow::Error,
+    exec: &mut impl FnMut(&OciRuntime, &str, &[String]) -> Result<(bool, String)>,
+) -> Result<PublicEndpoint> {
+    let status_argv = vec![
+        "tailscale".to_string(),
+        "serve".to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ];
+    let status = exec(&recorded.runtime, &recorded.id, &status_argv)
+        .and_then(|(ok, out)| {
+            ok.then_some(out)
+                .ok_or_else(|| anyhow::anyhow!("status command failed"))
+        })
+        .and_then(|out| serve_status_has_port(&out, serve.port));
+    match status {
+        Ok(false) => Err(start_error)
+            .context("share: serve up response was lost; status confirms ingress absent"),
+        Ok(true) => match serve_down_with(
+            std::slice::from_ref(&recorded.runtime),
+            serve,
+            |runtime, argv| exec(runtime, &recorded.id, argv),
+        ) {
+            Ok(()) => Err(start_error)
+                .context("share: serve up response was lost; ingress was turned off"),
+            Err(teardown) => Err(anyhow::Error::new(TeardownUnverified::new(format!(
+                "{start_error:#}; serve up response was lost and ingress may still be reachable: {teardown:#}"
+            )))),
+        },
+        Err(status_error) => Err(anyhow::Error::new(TeardownUnverified::new(format!(
+            "{start_error:#}; serve up response was lost and ingress state is unverified: {status_error:#}"
+        )))),
     }
 }
 
@@ -1222,14 +1288,18 @@ pub fn serve_down_for_worktree(
     worktree: &std::path::Path,
     serve: &ServePlan,
 ) -> Result<()> {
-    let recorded = crate::vpn::recorded_sidecar_for_worktree(sidecar, worktree, None)
+    let recorded = crate::vpn::recorded_sidecar_for_share(sidecar, worktree)
         .context("share: teardown unverified")?;
     let result = serve_down_with(
         std::slice::from_ref(&recorded.runtime),
         serve,
-        |rt, argv| exec_in(rt, &recorded.id, argv),
+        |rt, argv| {
+            crate::vpn::attest_sidecar_for_share(sidecar, worktree, &recorded)
+                .context("share: teardown unverified")?;
+            exec_in(rt, &recorded.id, argv)
+        },
     );
-    apply_teardown_outcome(result, sidecar, worktree, serve.port)
+    apply_teardown_outcome(result, sidecar, worktree, serve.port, Some(&recorded))
 }
 
 fn serve_down_with(
