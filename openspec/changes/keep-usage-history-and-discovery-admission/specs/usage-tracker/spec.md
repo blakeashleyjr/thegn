@@ -21,8 +21,10 @@ when its provider is enabled and its root is currently in scope.
 
 #### Scenario: Enabled provider shares another provider's derived root
 
-- GIVEN profile discovery is enabled and two providers are enabled
-- WHEN one provider's active home derives a sibling profile root containing the
-  other provider's marked account
-- THEN gather and cache-only readers apply the same root admission outcome
-- AND provider filtering remains in force
+- GIVEN profile discovery is enabled and Claude and Codex are enabled
+- WHEN Claude's active home derives a sibling profile root containing a marked
+  Codex account
+- THEN gather admits the Codex home and the modal projects its gathered row
+- AND cache-only token rollups read transcripts under the same root
+- AND disabling Codex removes its discovered home while retaining provider
+  filtering

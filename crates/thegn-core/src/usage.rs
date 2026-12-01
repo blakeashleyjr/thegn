@@ -2042,6 +2042,14 @@ mod tests {
     }
 
     #[test]
+    fn codex_rollup_keeps_windows_without_a_usable_observation_timestamp() {
+        let blob = br#"{"timestamp":"not-a-timestamp","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"resets_at":1700000000},"plan_type":"plus"}}}"#;
+        let usage = parse_codex_rollup(blob, 1_800_000_000).expect("parsed windows");
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.observed_at, None);
+    }
+
+    #[test]
     fn codex_takes_the_last_cumulative_token_total_not_a_sum() {
         let now = 1_000_000;
         // `total_token_usage` is already cumulative — summing across turns would

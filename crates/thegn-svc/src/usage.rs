@@ -323,7 +323,11 @@ pub(crate) fn candidate_homes(
     if cfg.discover_profiles {
         let roots = discovery_roots(cfg);
         for root in &roots {
-            out.extend(scan_profile_root(root, &cfg.providers));
+            out.extend(
+                scan_profile_root(root, &cfg.providers)
+                    .into_iter()
+                    .filter(|candidate| discovered_root_is_current(root, &candidate.provider, cfg)),
+            );
         }
     }
 
@@ -1233,26 +1237,93 @@ mod tests {
     }
 
     #[test]
-    fn shared_discovery_root_admits_a_home_to_gather() {
+    fn provider_derived_root_admits_another_enabled_providers_home() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("profiles");
-        let home = root.join("work/.claude");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".credentials.json"), b"{} ").unwrap();
+        let profile_root = temp.path().join("profiles");
+        let active_home = profile_root.join("active/.claude");
+        let codex_home = profile_root.join("codex/.codex");
+        let safe_home = temp.path().join("home");
+        let isolated_codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&active_home).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&safe_home).unwrap();
+        std::fs::create_dir_all(&isolated_codex_home).unwrap();
+        let claude_marker = account::provider("claude").unwrap().auth_marker;
+        let codex_marker = account::provider("codex").unwrap().auth_marker;
+        std::fs::write(active_home.join(claude_marker), b"{} ").unwrap();
+        std::fs::write(codex_home.join(codex_marker), b"{} ").unwrap();
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("HOME", Some(safe_home.to_str().unwrap())),
+            ("CLAUDE_CONFIG_DIR", Some(active_home.to_str().unwrap())),
+            ("CODEX_HOME", Some(isolated_codex_home.to_str().unwrap())),
+        ]);
         let cfg = UsageConfig {
             discover_profiles: true,
-            profile_roots: vec![root.display().to_string()],
+            profile_roots: Vec::new(),
+            providers: vec!["claude".into(), "codex".into()],
+            ..Default::default()
+        };
+
+        assert!(discovery_roots(&cfg).contains(&profile_root));
+        assert!(discovered_root_is_current(&profile_root, "codex", &cfg));
+        assert!(candidate_homes(&cfg, &[]).iter().any(|candidate| {
+            candidate.provider == "codex"
+                && candidate.dir == codex_home
+                && candidate.origin == HomeOrigin::Discovered
+        }));
+
+        let claude_only = UsageConfig {
+            providers: vec!["claude".into()],
+            ..cfg
+        };
+        assert!(!discovered_root_is_current(
+            &profile_root,
+            "codex",
+            &claude_only
+        ));
+        assert!(
+            !candidate_homes(&claude_only, &[])
+                .iter()
+                .any(|candidate| { candidate.provider == "codex" && candidate.dir == codex_home })
+        );
+    }
+
+    #[test]
+    fn token_rollup_reads_a_profile_under_another_homes_derived_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_root = temp.path().join("profiles");
+        let active_home = profile_root.join("active/.claude");
+        let discovered_home = profile_root.join("work/.claude");
+        let safe_home = temp.path().join("home");
+        std::fs::create_dir_all(&active_home).unwrap();
+        std::fs::create_dir_all(&discovered_home).unwrap();
+        std::fs::create_dir_all(&safe_home).unwrap();
+        let marker = account::provider("claude").unwrap().auth_marker;
+        std::fs::write(active_home.join(marker), b"{} ").unwrap();
+        std::fs::write(discovered_home.join(marker), b"{} ").unwrap();
+        let transcript_dir = discovered_home.join("projects/project");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        std::fs::write(
+            transcript_dir.join("session.jsonl"),
+            br#"{"requestId":"r1","timestamp":"2026-08-22T10:00:00.000Z","cwd":"/work/project","message":{"id":"m1","model":"claude-opus-4-8","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+        )
+        .unwrap();
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("HOME", Some(safe_home.to_str().unwrap())),
+            ("CLAUDE_CONFIG_DIR", Some(active_home.to_str().unwrap())),
+        ]);
+        let cfg = UsageConfig {
+            enabled: true,
+            token_rollups: true,
+            discover_profiles: true,
+            profile_roots: Vec::new(),
             providers: vec!["claude".into()],
             ..Default::default()
         };
 
-        assert!(discovered_root_is_current(&root, "claude", &cfg));
-        assert!(!discovered_root_is_current(&root, "codex", &cfg));
-        assert!(
-            candidate_homes(&cfg, &[])
-                .iter()
-                .any(|candidate| { candidate.provider == "claude" && candidate.dir == home })
-        );
+        let result = token_rollup(&cfg).expect("rollup enabled");
+        assert_eq!(result.rollup.total.input, 10);
+        assert_eq!(result.rollup.total.output, 2);
     }
 
     #[test]

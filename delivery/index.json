@@ -1632,6 +1632,18 @@
       "summary": "Separate SSH projection directories and ownership records by selected environment; worktree-scoped generation ownership remains open."
     },
     {
+      "change": "keep-usage-history-and-discovery-admission",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-138",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Preserve history through undated Codex observations and align profile-root admission across gathered and cached Usage projections."
+    },
+    {
       "change": "lead-in-app-setup",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
