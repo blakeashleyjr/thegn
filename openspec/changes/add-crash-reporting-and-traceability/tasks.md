@@ -81,10 +81,13 @@
       stale registry row; `daemon_chip_state → Error`; red glyph; status-modal
       health note distinguishes crashed/wedged; unit-tested). Additive on the
       persistence chip slot, Full damage path.
-- [ ] 6.2 Fallback notifications (daemon reattach/spawn, ssh-over-wss,
-      native-exec) in `panes.rs`. **DEFERRED** — deeper `panes.rs` plumbing of
-      db+notify_state; the chip error state + startup crash scan already make
-      daemon degradation visible.
+- [x] 6.2 Fallback notifications (daemon reattach/spawn, ssh-over-wss,
+      native-exec) in `panes.rs`. A once-per-kind background notice names the
+      degradation, points to `thegn doctor bundle`, and includes the newest
+      unacknowledged crash report path when available. Redaction uses the
+      canonical sensitive-key rules; the report scan and notification write
+      run off the compositor path. Covered by the `daemon_fallback_notice_*`
+      and `crash_report_hint_*` tests in `crates/thegn-host/src/panes.rs`.
 - [x] 6.3 Daemon-side crash reporting (`proc=daemon`) landed (panic hook +
       identity). Surfacing "daemon crashed" is covered by the shared crash dir
       (the startup `crash-scan` picks up a `proc=daemon` report) + the chip
@@ -109,9 +112,13 @@
 
 ## 8. Test infrastructure
 
-- [ ] 8.1 e2e log copy into `e2e-results/<case>/`. **DEFERRED** — a `muse`
-      (external tool) harness change; the e2e suite is itself deferred/broken in
-      this repo, so this is non-blocking.
+- [ ] 8.1 Copy bounded host, daemon, stderr, and crash evidence into
+      deterministic `e2e-results/<case>/` results. **FOLLOW-UP:** the case
+      state directory is owned by the external Muse runner and is discarded;
+      its artifact collector must copy the four bounded/redacted files before
+      cleanup. The current repo recipe only supplies `--artifacts`; it does not
+      collect these files. Verify with a failing Muse case and assert stable
+      names/content in its artifact directory.
 - [x] 8.2 Smoke: a deliberate-panic path (`THEGN_PANIC_TEST` test-only hook)
       asserting the crash report exists with version/proc/backtrace; bundle
       smoke asserting the manifest + no plaintext for a seeded token + redaction
@@ -123,3 +130,15 @@
       instructions, full-workspace gates were NOT run here). Scoped clippy
       (`just quick` on core + host), targeted `nextest` on the affected modules,
       and `test/smoke.sh` all pass; `shellcheck` clean.
+
+## 10. Adversarial fallback evidence follow-up
+
+- [x] 10.1 Remove the predictable `/tmp/thegn-spawn-err.log` write. The current
+      pane spawn failure path has no ambient evidence-file write and sends only
+      redacted context through tracing/notices (`crates/thegn-host/src/panes.rs`).
+- [ ] 10.2 If durable spawn evidence is required, route it through the existing
+      owner-only bounded diagnostics sink off the compositor path, with a
+      stable session/pane association and canonical redaction. Add tests for a
+      pre-planted symlink, concurrent failures, sensitive argv/env values,
+      resulting permissions, retention bounds, and cleanup. Do not add a new
+      ambient `/tmp` file or a second redaction vocabulary.
