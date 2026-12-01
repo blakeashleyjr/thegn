@@ -56,6 +56,13 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **THEN** the statusbar shows a red CI badge and the panel section reflects the
   failure
 
+#### Scenario: Find CI actions in the command palette
+
+- **WHEN** the user searches the command palette for a CI run action such as
+  rerun, retry, or cancel
+- **THEN** the CI runs panel is offered as the entry point to the selected run
+  and its available actions
+
 ### Requirement: CI refresh runs off the event loop
 
 CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant.
