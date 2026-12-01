@@ -241,9 +241,9 @@ fn integrated_flood_completion_and_render_boundaries_keep_progress_and_wakes() {
     assert_eq!(first.len(), WORKSPACE_CLONE_SOURCE.limits.max_msgs);
     assert!(more, "retained completion work must request continuation");
 
-    // A background worker completes while the loop is between bounded turns.
-    // Its event must join the retained FIFO and remain wake-worthy.
-    producer.send(999).expect("delayed completion is retained");
+    // Retained work must continue on the next bounded turn without a new
+    // producer event. This is the handoff that prevents a capped drain from
+    // parking while its receiver is still non-empty.
     let (continued, still_more) = take_batch(
         &mut completion_rx,
         WORKSPACE_CLONE_SOURCE,
@@ -268,15 +268,51 @@ fn integrated_flood_completion_and_render_boundaries_keep_progress_and_wakes() {
             break;
         }
     }
+    assert_eq!(seen, (0..64).collect::<Vec<_>>());
+
+    // Now complete a genuinely delayed background operation while the loop
+    // is between turns. A rendezvous gate makes the ordering deterministic:
+    // the worker cannot publish until the host-side fixture opens the gate.
+    // The producer's wake is observed before the next receive/budget turn.
+    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let (completion_wake_tx, completion_wake_rx) = mpsc::channel();
+    let delayed_producer = std::thread::spawn(move || {
+        release_rx
+            .recv()
+            .expect("host fixture releases delayed worker");
+        producer
+            .send(999)
+            .expect("completion receiver is still live");
+        completion_wake_tx
+            .send(())
+            .expect("host wake receiver is still live");
+    });
+    release_tx.send(()).expect("delayed worker is waiting");
+    completion_wake_rx
+        .recv()
+        .expect("background completion must wake the host loop");
+    delayed_producer
+        .join()
+        .expect("background completion worker must finish");
+    let (delayed, delayed_more) = take_batch(
+        &mut completion_rx,
+        WORKSPACE_CLONE_SOURCE,
+        &mut IterationBudget::new(start, LOOP_DEADLINE, false),
+        &mut ingress_rotation,
+        || start,
+    );
+    assert_eq!(delayed, vec![999]);
+    assert!(!delayed_more);
+    seen.extend(delayed);
     assert_eq!(
         seen,
         (0..64).chain(std::iter::once(999)).collect::<Vec<_>>()
     );
 
-    // Exercise each production budgeted ingress class through the same
-    // admission helper its run.rs/handler call site uses. This keeps source
-    // caps, lossless retention, FIFO order and the continuation signal tied
-    // together across all eight migrated producer families.
+    // Exercise all eight production budget descriptors through the shared
+    // admission helper. This checks their caps, lossless retention, FIFO order
+    // and continuation signal, but does not substitute for concrete payload
+    // handler call-site cases.
     for source in [
         crate::ingress_budget::REFRESH_SOURCE,
         WORKSPACE_CLONE_SOURCE,
