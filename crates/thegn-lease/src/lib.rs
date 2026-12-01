@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
+mod sqlite;
+pub use sqlite::{CommandQueue, OutboxEvent, QueueError, QueuedAttempt};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Token {

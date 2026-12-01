@@ -37,6 +37,20 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 - **WHEN** an authenticated worker resends its accepted commit after expiry
 - **THEN** the same publication returns its stored receipt and a conflicting publication fails
 
+### Requirement: SQLite command authority
+
+The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, cancellation and publication against the current attempt. It SHALL retain physical attempt rows, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+
+#### Scenario: Durable claim and publication
+
+- **WHEN** competing workers claim ready work and the winner commits
+- **THEN** only one current epoch is issued and its receipt and completion event survive reopening the SQLite database
+
+#### Scenario: Ambiguous external outcome
+
+- **WHEN** a physical attempt reports an external side effect with an unknown outcome
+- **THEN** the logical command enters a visible hold and cannot be claimed as fresh work
+
 ### Requirement: Bounded guest framing
 
 The guest and host SHALL negotiate a common protocol and spec version and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit.

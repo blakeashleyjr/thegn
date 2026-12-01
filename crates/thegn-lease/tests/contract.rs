@@ -2,7 +2,12 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use thegn_lease::{AttemptLease, Commit, Error, Interruption, Phase, State, Token};
+use thegn_lease::{CommandQueue, QueueError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,4 +112,63 @@ fn cancellation_deadline_and_identity_gate_every_mutation() {
         AttemptLease::claim(u64::MAX, "run".into(), "w".into(), 0, ttl, 100),
         Err(Error::EpochExhausted)
     );
+}
+
+#[test]
+fn replays_shared_reassignment_vector_through_sqlite_transactions() {
+    let vector: Vector = serde_json::from_str(include_str!("fixtures/reassignment.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(0));
+    let mut queue = CommandQueue::open_with_clock(&path, {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    queue
+        .admit("run", "submit", "digest", vector.deadline_ms)
+        .unwrap();
+    let mut attempts = BTreeMap::new();
+
+    for (op, worker, at, expected) in vector.operations {
+        now.store(at, Ordering::SeqCst);
+        match op.as_str() {
+            "claim" => {
+                let attempt = queue
+                    .claim(&worker, 1, vector.ttl_ms.get())
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(attempt.epoch, attempts.len() as u64 + 1);
+                attempts.insert(worker, attempt);
+                assert_eq!(expected, "leased");
+            }
+            "expire" => {
+                assert_eq!(queue.reap_expired().unwrap(), 1);
+                assert_eq!(expected, "ok");
+            }
+            "renew" => {
+                let result = queue.heartbeat(&attempts[&worker], vector.ttl_ms.get());
+                assert!(matches!(result, Err(QueueError::Fenced)));
+                assert_eq!(expected, "fenced");
+            }
+            "commit" | "conflictingCommit" => {
+                let attempt = &attempts[&worker];
+                let digest = if op == "conflictingCommit" {
+                    "other"
+                } else {
+                    "report"
+                };
+                let result = queue.commit(attempt, digest, "receipt");
+                let actual = match result {
+                    Ok(true) => "publish",
+                    Ok(false) => "replay",
+                    Err(QueueError::Fenced) => "fenced",
+                    Err(QueueError::Conflict) => "conflict",
+                    other => panic!("unexpected durable commit result: {other:?}"),
+                };
+                assert_eq!(actual, expected, "{op} from {worker} at {at}");
+            }
+            _ => {}
+        }
+    }
 }
