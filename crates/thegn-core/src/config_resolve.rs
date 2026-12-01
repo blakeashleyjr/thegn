@@ -3450,13 +3450,13 @@ mod tests {
 
         let source = "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\njump_host = \"bastion.invalid\"\n";
         let mut cfg: Config = toml::from_str(source).expect("config parses");
-        cfg.clamp_to_channel(Channel::Stable);
+        // Providers is stable (THE-2633): the clamp is a no-op, so the host
+        // alias and `[host.*]` pool stay put and resolve through the pool.
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
 
         let env = cfg.env.get("box").expect("stable SSH env is retained");
-        assert_eq!(env.ssh.host, "build@builder.invalid");
-        assert_eq!(env.ssh.jump_host, "bastion.invalid");
-        assert!(env.host.is_empty(), "the dangling host alias is removed");
-        assert!(cfg.host.is_empty(), "managed host pool remains dev-only");
+        assert_eq!(env.host, "builder");
+        assert!(!cfg.host.is_empty(), "host pool is kept on stable");
 
         let loc = GitLoc::Local(std::path::PathBuf::from("/wt/x"));
         let (resolved, _) = resolve_environment(
