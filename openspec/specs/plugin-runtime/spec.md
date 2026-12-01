@@ -220,6 +220,10 @@ Receipts SHALL distinguish leader reaping, pipe settlement and unproven tree
 containment. An unresolved owned resource or owner join failure SHALL NOT be
 reported as successful cleanup. Final release SHALL only request termination
 through still-owned identity and SHALL NOT block the UI waiting for reaping.
+The host's resident-session map SHALL bind each plugin entry to its monotonic
+session generation. Admission SHALL reject a generation older than or equal to
+the current entry, and replacement or failed-publication cleanup SHALL remove
+only the generation it owns.
 
 #### Scenario: Plugin stops reading stdin
 
@@ -238,6 +242,13 @@ through still-owned identity and SHALL NOT block the UI waiting for reaping.
 - **WHEN** a caller cancels a shutdown wait while the owner is still running
 - **THEN** the lifecycle JoinHandle remains in supervisor-owned state
 - **AND** later shutdown waiters can observe that same owner
+
+#### Scenario: Delayed cleanup from a retired resident
+
+- **WHEN** a newer session generation has replaced a resident plugin
+- **AND** a delayed cleanup from the older generation runs
+- **THEN** the newer session remains admitted and alive
+- **AND** only the older generation can be removed by its cleanup
 
 #### Scenario: Natural exit includes a final provider reply
 
