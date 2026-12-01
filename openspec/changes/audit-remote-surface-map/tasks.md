@@ -2,17 +2,17 @@
 
 ## 1. Artifact and inventory
 
-- [ ] 1.1 Create the versioned repository audit with date, commit, scope,
+- [x] 1.1 Create the versioned repository audit with date, commit, scope,
       methodology, stable IDs, owner, and refresh trigger.
-- [ ] 1.2 Inventory every required architecture layer and complete all owner/
+- [x] 1.2 Inventory every required architecture layer and complete all owner/
       stability/auth/confidentiality/extension/provider/failure/test/doc/gap
       fields with evidence.
 
 ## 2. Findings and product decisions
 
-- [ ] 2.1 Recover or reconstruct all ten historical findings and classify every
+- [x] 2.1 Recover or reconstruct all ten historical findings and classify every
       one with evidence, rationale, owner, and issue linkage.
-- [ ] 2.2 Classify every named reference capability as Shipped, Partial,
+- [x] 2.2 Classify every named reference capability as Shipped, Partial,
       Candidate, or Non-goal with Candidate/Non-goal rationale and revisit
       criteria.
 
