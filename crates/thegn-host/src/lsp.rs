@@ -142,6 +142,8 @@ impl Drop for StartGuard<'_> {
 
 const LSP_RESTART_STABILITY: Duration = Duration::from_secs(10);
 
+/// Maximum live or starting language-server processes across the host.
+const MAX_TOTAL_INSTANCES: usize = 64;
 /// Most simultaneously live-or-starting servers of ONE registry key across every root.
 // TODO(pin): primary sets this from a measurement
 const MAX_INSTANCES_PER_LANGUAGE: usize = 16;
@@ -505,6 +507,17 @@ impl LspInner {
                 }
             }
             let root_known = state.map.keys().any(|(existing, _)| existing == root);
+            if state
+                .map
+                .values()
+                .filter(|slot| {
+                    matches!(slot, ClientSlot::Live { .. } | ClientSlot::Starting { .. })
+                })
+                .count()
+                >= MAX_TOTAL_INSTANCES
+            {
+                return Err(LspError::Bounded("LSP total instance limit reached".into()));
+            }
             if !root_known
                 && state
                     .map
@@ -2814,6 +2827,61 @@ mod tests {
             Err(LspError::Bounded(message)) if message == "LSP per-language instance limit reached"
         ));
         assert_eq!(clients.len(), MAX_INSTANCES_PER_LANGUAGE);
+    }
+
+    #[test]
+    fn global_instance_cap_counts_live_and_starting_slots_and_frees_on_close() {
+        let (inner, _rx) = enabled_inner();
+        for index in 0..MAX_TOTAL_INSTANCES - 1 {
+            let root = format!("/global/{}", index / 2);
+            let key = format!("lang{index}");
+            inner
+                .client_with(Path::new(&root), &key, fake_client)
+                .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let starter_inner = inner.clone();
+        let starter = std::thread::spawn(move || {
+            starter_inner.client_with(
+                Path::new("/global/31"),
+                &format!("lang{}", MAX_TOTAL_INSTANCES - 1),
+                move |root, key, diagnostics, generation| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    fake_client(root, key, diagnostics, generation)
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("last server start entered its initializer");
+
+        assert!(matches!(
+            inner.client_with(Path::new("/global/0"), "extra", |_, _, _, _| {
+                panic!("a refused global start must not run")
+            }),
+            Err(LspError::Bounded(message)) if message == "LSP total instance limit reached"
+        ));
+
+        release_tx.send(()).unwrap();
+        starter.join().unwrap().unwrap();
+        assert_eq!(
+            inner.resource_counts().unwrap().total_clients as usize,
+            MAX_TOTAL_INSTANCES
+        );
+
+        inner.close(Path::new("/global/0"), "lang0");
+        assert!(
+            inner
+                .client_with(Path::new("/global/0"), "extra", fake_client)
+                .is_ok()
+        );
+        assert_eq!(
+            inner.resource_counts().unwrap().total_clients as usize,
+            MAX_TOTAL_INSTANCES
+        );
     }
 
     #[test]

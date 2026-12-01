@@ -75,7 +75,11 @@ is dropped. The bridged stdio transport (in-sandbox / remote servers) MUST
 apply to registry entries the same as to built-ins. Requests SHALL be
 admitted FIFO per worktree root,
 with at most four in flight and sixteen queued. A request beyond those limits
-SHALL fail with `Overloaded`.
+SHALL fail with `Overloaded`. The supervisor SHALL cap live and starting
+server processes at 64 host-wide, 32 per worktree root, and 16 per registry
+key across roots. A start refused by any instance cap SHALL fail promptly
+with a bounded error and SHALL NOT invoke the process starter. Closing or
+evicting a slot SHALL release its instance capacity.
 
 #### Scenario: First use spawns off the loop
 
@@ -102,6 +106,12 @@ SHALL fail with `Overloaded`.
   root, then another request for that root arrives
 - **THEN** the admitted requests run in FIFO order and the additional request
   fails with `Overloaded`
+
+#### Scenario: Host-wide server cap refuses excess starts
+
+- **WHEN** 64 live or starting language servers already exist across roots
+- **THEN** another start is refused without invoking its process starter, and
+  closing one existing server allows a later start
 
 #### Scenario: An overloaded lookup is reported, and superseded lookups are cancelled
 
