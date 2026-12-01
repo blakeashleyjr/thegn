@@ -45,6 +45,27 @@ Colors SHALL be resolved into a `Palette` carried in the frame model and chrome 
 - **WHEN** a color override is not valid hex
 - **THEN** the default color is used rather than failing to render
 
+### Requirement: Frontends resolve shared semantic style tokens
+
+Semantic style tokens and named palette slots SHALL resolve from the selected
+`Palette` through substrate-free core types, with color-depth-sensitive choices
+such as ramp bands made at that shared boundary. Frontends SHALL retain their
+own painting and output encoding. Shared slot labels used by frontend adapters
+MUST match the published plugin theme-slot labels.
+
+#### Scenario: A token follows the selected palette and terminal depth
+
+- **WHEN** a frontend resolves a semantic token for a selected palette and
+  `ColorDepth`
+- **THEN** it receives the palette's sRGB color with any depth-specific
+  semantic fallback applied, while painting and final output quantization stay
+  frontend-owned
+
+#### Scenario: Shared adapter labels remain equivalent
+
+- **WHEN** a frontend resolves a published plugin theme-slot label
+- **THEN** the label maps to the same named palette slot in core
+
 ### Requirement: User theme names have one collision-safe identity
 
 Theme storage, scanning, CLI selection, the builder catalog, and palette

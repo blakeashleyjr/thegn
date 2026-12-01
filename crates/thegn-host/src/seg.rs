@@ -14,13 +14,13 @@
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
 use termwiz::cell::{CellAttributes, Intensity, Underline};
-use termwiz::color::ColorAttribute;
+use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::chrome::{self, S};
 use crate::compositor::Rect;
-use thegn_core::theme::{self, Band, OwnerRole, Palette, RampId, SeriesRole, StateRole};
+use thegn_core::theme::{self, OwnerRole, Palette, RampId, SeriesRole, StateRole, StyleToken};
 
 /// Whether the outer terminal renders curly underlines; when false, [`Under::Curly`]
 /// degrades to a single underline at draw time so the surface never holds an
@@ -62,29 +62,41 @@ impl Tok {
     /// Resolve against a borrowed palette (callers hold the lock once).
     pub fn resolve(&self, p: &Palette) -> ColorAttribute {
         match self {
-            Tok::Slot(s) => chrome::theme_color(chrome::slot_rgb(p, *s)),
-            Tok::Hue(h) => chrome::theme_color(p.hue(*h)),
-            Tok::Heat(l) => chrome::theme_color(p.heat(*l as usize)),
-            Tok::SelAccent => chrome::theme_color(&p.sel_accent()),
-            Tok::Sel(h, pct) => chrome::theme_color(&p.sel(*h, *pct as f32 / 100.0)),
-            Tok::Rgb(r, g, b) => chrome::theme_color(&format!("{r};{g};{b}")),
             Tok::Attr(c) => *c,
-            Tok::Ramp(id, level)
-                if crate::caps::color_depth() == thegn_core::termcaps::ColorDepth::Ansi16 =>
-            {
-                let band = match (*level).min(7) {
-                    0..=4 => Band::Normal,
-                    5..=6 => Band::Warn,
-                    _ => Band::Crit,
+            Tok::Rgb(r, g, b) => rgb_color(*r, *g, *b),
+            token => {
+                let shared = match *token {
+                    Tok::Slot(slot) => StyleToken::Slot(slot),
+                    Tok::Hue(hue) => StyleToken::Hue(hue),
+                    Tok::Heat(level) => StyleToken::Heat(level),
+                    Tok::SelAccent => StyleToken::SelAccent,
+                    Tok::Sel(hue, percent) => StyleToken::Sel(hue, percent),
+                    Tok::Ramp(id, level) => StyleToken::Ramp(id, level),
+                    Tok::Series(role) => StyleToken::Series(role),
+                    Tok::State(role) => StyleToken::State(role),
+                    Tok::Owner(role) => StyleToken::Owner(role),
+                    Tok::Rgb(..) | Tok::Attr(_) => unreachable!(),
                 };
-                chrome::theme_color(p.band(*id, band))
+                let depth = if matches!(shared, StyleToken::Ramp(..)) {
+                    crate::caps::color_depth()
+                } else {
+                    thegn_core::termcaps::ColorDepth::Truecolor
+                };
+                p.resolve_style(shared, depth)
+                    .map(|(r, g, b)| rgb_color(r, g, b))
+                    .unwrap_or(ColorAttribute::Default)
             }
-            Tok::Ramp(id, level) => chrome::theme_color(&p.ramp_level(*id, *level)),
-            Tok::Series(role) => chrome::theme_color(p.series(*role)),
-            Tok::State(role) => chrome::theme_color(p.state(*role)),
-            Tok::Owner(role) => chrome::theme_color(p.owner(*role)),
         }
     }
+}
+
+fn rgb_color(r: u8, g: u8, b: u8) -> ColorAttribute {
+    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple(
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+        1.0,
+    ))
 }
 
 /// Compact token for grid cells. `INHERIT` means the emitter's panel background.

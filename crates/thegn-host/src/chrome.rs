@@ -67,90 +67,13 @@ pub fn palette_generation() -> u64 {
     PALETTE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// A palette slot, resolvable to a live color via [`col`]. Kept complete even
-/// where a slot has no call site yet, so new chrome picks from one vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum S {
-    Bg0,
-    Bg1,
-    Panel,
-    /// The alternate list tint. Sidebar project blocks alternate between this
-    /// and [`S::Panel`] so two abutting projects read as two blocks.
-    PanelAlt,
-    Panel2,
-    Raise,
-    Border,
-    Focus,
-    Text,
-    Dim,
-    Faint,
-    Ghost,
-    Ghost2,
-    Ghost3,
-    ShadowBg,
-    ShadowFg,
-    ChipFg,
-    Accent,
-    ActivityActive,
-    ActivityWaiting,
-    ActivityDone,
-}
-
-impl S {
-    /// Every slot, in discriminant order — indexes [`RESOLVED`].
-    pub const ALL: [S; 21] = [
-        S::Bg0,
-        S::Bg1,
-        S::Panel,
-        S::PanelAlt,
-        S::Panel2,
-        S::Raise,
-        S::Border,
-        S::Focus,
-        S::Text,
-        S::Dim,
-        S::Faint,
-        S::Ghost,
-        S::Ghost2,
-        S::Ghost3,
-        S::ShadowBg,
-        S::ShadowFg,
-        S::ChipFg,
-        S::Accent,
-        S::ActivityActive,
-        S::ActivityWaiting,
-        S::ActivityDone,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-}
+/// Shared slot vocabulary; this frontend keeps the historical short alias.
+pub use thegn_core::theme::PaletteSlot as S;
 
 /// The "R;G;B" fragment for a slot within a palette (shared by [`col`] and
 /// the seg layer's one-lock-per-line resolution).
 pub fn slot_rgb(p: &theme::Palette, s: S) -> &str {
-    match s {
-        S::Bg0 => &p.bg0,
-        S::Bg1 => &p.bg1,
-        S::Panel => &p.panel,
-        S::PanelAlt => &p.panel_alt,
-        S::Panel2 => &p.panel2,
-        S::Raise => &p.raise,
-        S::Border => &p.border,
-        S::Focus => &p.focus,
-        S::Text => &p.text,
-        S::Dim => &p.dim,
-        S::Faint => &p.faint,
-        S::Ghost => &p.ghost,
-        S::Ghost2 => &p.ghost2,
-        S::Ghost3 => &p.ghost3,
-        S::ShadowBg => &p.shadow_bg,
-        S::ShadowFg => &p.shadow_fg,
-        S::ChipFg => &p.chip_fg,
-        S::Accent => &p.accent,
-        S::ActivityActive => &p.activity_active,
-        S::ActivityWaiting => &p.activity_waiting,
-        S::ActivityDone => &p.activity_done,
-    }
+    p.slot(s)
 }
 
 /// Resolve a palette slot to a termwiz color — an array index into the
@@ -293,16 +216,11 @@ pub fn draw_plugin_view(
 /// Map a plugin span slot name (see `SPAN_SLOTS`) to a host foreground slot.
 /// Unknown names map to `None`, which the caller treats as the role fallback.
 fn plugin_span_slot(name: &str) -> Option<S> {
-    Some(match name {
-        "text" => S::Text,
-        "dim" => S::Dim,
-        "faint" => S::Faint,
-        "accent" => S::Accent,
-        "activity_active" => S::ActivityActive,
-        "activity_waiting" => S::ActivityWaiting,
-        "activity_done" => S::ActivityDone,
-        _ => return None,
-    })
+    if thegn_core::plugin_api::SPAN_SLOTS.contains(&name) {
+        S::from_label(name)
+    } else {
+        None
+    }
 }
 
 /// Foreground color for one plugin span. A known slot resolves through the
