@@ -70,14 +70,16 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         next_batch(&roots, cursor.as_deref(), MAX_REPOS_PER_TICK)
     };
-    let (refreshed, cursor) = refresh_batch(&ctx.cfg, &batch, |cfg, path, site, memo| {
-        refresh_repo_memo(path, cfg, site, memo)
-    });
-    if let Some(last) = cursor {
-        *CURSOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
-    }
+    let refreshed = refresh_batch(
+        &ctx.cfg,
+        &batch,
+        |cfg, path, site, memo| refresh_repo_memo(path, cfg, site, memo),
+        |root| {
+            *CURSOR
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.to_owned());
+        },
+    );
     TickOutcome::Done { work: refreshed }
 }
 
@@ -93,20 +95,20 @@ fn refresh_batch(
         RefreshSite,
         &ListMemo,
     ) -> crate::hydrate_tracker::RefreshSummary,
-) -> (usize, Option<String>) {
+    mut advance_cursor: impl FnMut(&str),
+) -> usize {
     let started = std::time::Instant::now();
     let mut refreshed = 0;
     // One list call per (account, filter) per tick: repos sharing a tracker
     // account reuse its answer (errors included) for the rest of this tick.
     let memo = ListMemo::default();
-    let mut cursor = None;
     for root in batch {
         if started.elapsed() >= TICK_BUDGET {
             break;
         }
         let path = Path::new(root);
         if !path.is_dir() {
-            cursor = Some(root.clone());
+            advance_cursor(root);
             continue;
         }
         let summary = refresh(cfg, path, RefreshSite::Daemon, &memo);
@@ -118,10 +120,10 @@ fn refresh_batch(
             events = summary.events,
             "daemon tracker refresh"
         );
-        cursor = Some(root.clone());
+        advance_cursor(root);
         refreshed += 1;
     }
-    (refreshed, cursor)
+    refreshed
 }
 
 /// The distinct repo roots that have at least one LOCAL registered worktree,
@@ -174,11 +176,17 @@ mod tests {
         ]);
         let cfg = thegn_core::config::Config::default();
         let mut seen = Vec::new();
-        let (refreshed, cursor) = refresh_batch(&cfg, &roots, |_cfg, path, site, _memo| {
-            seen.push(path.to_path_buf());
-            assert_eq!(site, RefreshSite::Daemon);
-            crate::hydrate_tracker::RefreshSummary::default()
-        });
+        let mut advanced = Vec::new();
+        let refreshed = refresh_batch(
+            &cfg,
+            &roots,
+            |_cfg, path, site, _memo| {
+                seen.push(path.to_path_buf());
+                assert_eq!(site, RefreshSite::Daemon);
+                crate::hydrate_tracker::RefreshSummary::default()
+            },
+            |root| advanced.push(root.to_owned()),
+        );
 
         assert_eq!(refreshed, 2);
         let expected: Vec<_> = roots
@@ -187,7 +195,7 @@ mod tests {
             .map(|root| Path::new(root).to_path_buf())
             .collect();
         assert_eq!(seen, expected);
-        assert_eq!(cursor, roots.last().cloned());
+        assert_eq!(advanced, roots);
     }
 
     fn keys(n: usize) -> Vec<String> {
