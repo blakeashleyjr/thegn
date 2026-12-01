@@ -299,6 +299,28 @@ struct Chunk {
     bytes: Vec<u8>,
 }
 
+/// Keep the contention worker owned if fixture setup or a model assertion
+/// unwinds before the normal join point.
+struct JoinOnDrop<T>(Option<std::thread::JoinHandle<T>>);
+
+impl<T> JoinOnDrop<T> {
+    fn new(handle: std::thread::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn join(mut self) -> std::thread::Result<T> {
+        self.0.take().expect("worker handle present").join()
+    }
+}
+
+impl<T> Drop for JoinOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 struct Observation {
     kind: &'static str,
@@ -312,6 +334,8 @@ struct Observation {
     refused_chunks: usize,
     sink_writes: usize,
     sink_bytes: usize,
+    peak_queue_messages: usize,
+    peak_queue_bytes: usize,
     ordered: bool,
     admitted_order: Vec<(u8, u32)>,
     quiet_progress: Option<usize>,
@@ -489,6 +513,8 @@ fn run_case(
     let recording_bytes = Arc::clone(&load.recording_bytes);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let writes = Arc::new(AtomicUsize::new(0));
+    let peak_queue_messages = Arc::new(AtomicUsize::new(0));
+    let peak_queue_bytes = Arc::new(AtomicUsize::new(0));
     let sink_seen = Arc::clone(&seen);
     let sink_writes = Arc::clone(&writes);
     let sink = move |bytes: &[u8]| {
@@ -518,6 +544,8 @@ fn run_case(
         let writer = Arc::clone(&writer);
         let admitted = Arc::clone(&admitted);
         let submission = Arc::clone(&submission);
+        let peak_queue_messages = Arc::clone(&peak_queue_messages);
+        let peak_queue_bytes = Arc::clone(&peak_queue_bytes);
         producers.push(thegn_core::thread_name::spawn_named(
             "thegn-wl-prod",
             move || {
@@ -539,7 +567,6 @@ fn run_case(
                                     .push((chunk.producer, chunk.seq));
                                 accepted += 1;
                                 submitted = true;
-                                break;
                             }
                             Err(returned) => {
                                 bytes = returned;
@@ -557,6 +584,12 @@ fn run_case(
                                 }
                                 attempts += 1;
                             }
+                        }
+                        let (messages, bytes) = writer.queue_occupancy_for_test();
+                        peak_queue_messages.fetch_max(messages, Ordering::Relaxed);
+                        peak_queue_bytes.fetch_max(bytes, Ordering::Relaxed);
+                        if submitted {
+                            break;
                         }
                     }
                     if !submitted {
@@ -637,6 +670,8 @@ fn run_case(
         refused_chunks,
         sink_writes: writes.load(Ordering::SeqCst),
         sink_bytes: seen.len(),
+        peak_queue_messages: peak_queue_messages.load(Ordering::Relaxed),
+        peak_queue_bytes: peak_queue_bytes.load(Ordering::Relaxed),
         ordered,
         admitted_order,
         quiet_progress,
@@ -680,6 +715,276 @@ fn audit_manifest(seed: u64, total_bytes: usize, cases: &[LoadFactors]) -> serde
         },
         "scope": "synthetic producers into FrameWriter::spawn_with with controlled sink and opt-in load factors; no PTY child, no host loop, no native terminal; elapsed_ms is harness wall time, not a terminal measurement"
     })
+}
+
+#[cfg(unix)]
+fn private_model_fixture() -> (
+    tempfile::TempDir,
+    crate::testenv::EnvVarGuard,
+    thegn_core::db::Db,
+    crate::session::Session,
+) {
+    use std::path::Path;
+    use thegn_core::store::WorkspaceStore;
+
+    let git_path = thegn_core::util::which_path("git").expect("local git executable");
+    let tmp = tempfile::tempdir().expect("private interactive fixture dir");
+    let root = tmp.path();
+    let config = root.join("config");
+    let state = root.join("state");
+    let runtime = root.join("runtime");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(config.join("thegn")).expect("private config dir");
+    std::fs::create_dir_all(&bin).expect("private fixture PATH");
+    let shell_path = thegn_core::util::which_path("sh").expect("local shell executable");
+    std::os::unix::fs::symlink(&git_path, bin.join("git")).expect("fixture git symlink");
+    std::os::unix::fs::symlink(&shell_path, bin.join("sh")).expect("fixture shell symlink");
+    let _env = crate::testenv::EnvVarGuard::set(&[
+        (
+            "XDG_CONFIG_HOME",
+            config.to_str().expect("fixture config path"),
+        ),
+        (
+            "XDG_STATE_HOME",
+            state.to_str().expect("fixture state path"),
+        ),
+        ("THEGN_DIR", runtime.to_str().expect("fixture runtime path")),
+        ("PATH", bin.to_str().expect("fixture PATH")),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("THEGN_E2E", "0"),
+    ]);
+    let mut cfg = thegn_core::config::Config::default();
+    cfg.env.clear();
+    cfg.placement.enabled = false;
+    cfg.lifecycle.enabled = false;
+    std::fs::write(
+        config.join("thegn/config.toml"),
+        toml::to_string(&cfg).expect("serialize private fixture config"),
+    )
+    .expect("write private fixture config");
+
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("private repo dir");
+    let git = |cwd: &Path, args: &[&str]| {
+        let mut command = std::process::Command::new(&git_path);
+        for variable in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(variable);
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opt-in fixture creates only private local Git worktrees"
+        )]
+        let output = command
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run private fixture git");
+        assert!(
+            output.status.success(),
+            "private fixture git failed: {:?}",
+            output.stderr
+        );
+    };
+    git(&repo, &["init", "-b", "main"]);
+    for index in 0..64 {
+        std::fs::write(repo.join(format!("file-{index}.txt")), "fixture baseline\n")
+            .expect("write private tracked fixture file");
+    }
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
+    let second = root.join("worktree-1");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "fixture-1",
+            second.to_str().expect("worktree path"),
+        ],
+    );
+    std::fs::write(repo.join("file-0.txt"), "fixture changed main\n")
+        .expect("dirty private main worktree");
+    std::fs::write(second.join("file-0.txt"), "fixture changed branch\n")
+        .expect("dirty private branch worktree");
+
+    let db = thegn_core::db::Db::open().expect("open private fixture DB");
+    db.put_workspace(repo.to_str().expect("repo path"), "fixture", "local")
+        .expect("register private workspace");
+    let mut session = crate::session::Session {
+        id: repo.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    for (index, (path, branch)) in [(&repo, "main"), (&second, "fixture-1")]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("fixture/{index}");
+        db.put_worktree(
+            &name,
+            repo.to_str().expect("repo path"),
+            path.to_str().expect("worktree path"),
+            branch,
+            None,
+            None,
+        )
+        .expect("register private worktree");
+        session.worktrees.push(crate::session::WorktreeGroup::new(
+            name,
+            crate::session::GroupKind::Branch,
+            path.to_string_lossy(),
+        ));
+    }
+    (tmp, _env, db, session)
+}
+
+#[cfg(unix)]
+fn run_interactive_contention(case: &'static str) {
+    let (bytes, sink_mode) = match case {
+        "smoke" => (
+            256 * 1024,
+            SinkMode::Throttled {
+                per_write: Duration::from_millis(1),
+            },
+        ),
+        "stall" => (
+            512 * 1024,
+            SinkMode::Throttled {
+                per_write: Duration::from_millis(3),
+            },
+        ),
+        "cleanup" => (256 * 1024, SinkMode::FailAfter { writes: 8 }),
+        _ => unreachable!("declared contention case"),
+    };
+    let seed = std::env::var("THEGN_AUDIT_SEED")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(644);
+    let private_root;
+    let (observation, staged, applied, stale, fixture_removed) = {
+        let (tmp, _env, db, mut session) = private_model_fixture();
+        private_root = tmp.path().to_owned();
+        let producer = JoinOnDrop::new(thegn_core::thread_name::spawn_named(
+            "thegn-wl-contention",
+            move || {
+                run_case(
+                    ProducerKind::FlooderPlusQuiet,
+                    seed,
+                    sink_mode,
+                    bytes,
+                    LoadFactors {
+                        log_burst: true,
+                        recording: true,
+                        hydration: false,
+                    },
+                )
+            },
+        ));
+
+        let mut hydration_gen = 0_u64;
+        let mut staged = Vec::new();
+        for worktree_index in 0..session.worktrees.len() {
+            session.switch_to(worktree_index);
+            hydration_gen = hydration_gen.saturating_add(1);
+            let expected_worktree = session
+                .active_group()
+                .expect("fixture active worktree")
+                .name
+                .clone();
+            let model =
+                crate::hydrate::build_model(&session, &db, crate::hydrate::HydrateHints::default());
+            assert_eq!(
+                model.worktree, expected_worktree,
+                "build_model must reflect the switched destination"
+            );
+            staged.push((hydration_gen, model));
+        }
+        let mut applied = Vec::new();
+        let mut stale = Vec::new();
+        // Match the interactive loop's hydration-generation stale check: only
+        // the result for the currently requested worktree may replace the model.
+        for (generation, model) in staged {
+            if generation == hydration_gen {
+                assert_eq!(
+                    model.worktree,
+                    session.active_group().expect("active destination").name
+                );
+                applied.push(generation);
+            } else {
+                stale.push(generation);
+            }
+        }
+        let observation = producer.join().expect("contention producer joins");
+        drop(db);
+        drop(_env);
+        drop(tmp);
+        let fixture_removed = !private_root.exists();
+        (observation, hydration_gen, applied, stale, fixture_removed)
+    };
+    assert!(
+        fixture_removed,
+        "private Git and DB fixture must be removed after the run"
+    );
+    assert_eq!(
+        applied,
+        vec![staged],
+        "only the requested destination generation may apply"
+    );
+    assert_eq!(
+        stale,
+        vec![1],
+        "the superseded worktree generation must be discarded"
+    );
+    let sink_bytes_per_s = (observation.sink_bytes as u128)
+        .saturating_mul(1_000)
+        .checked_div(observation.elapsed_ms.max(1))
+        .unwrap_or_default();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "harness": "perf_workloads_pty",
+            "slice": "c",
+            "case": case,
+            "seed": seed,
+            "git_rev": std::env::var("THEGN_AUDIT_GIT_REV").unwrap_or_else(|_| "unknown".into()),
+            "build_environment": {
+                "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "crate_version": env!("CARGO_PKG_VERSION"),
+                "rustc": option_env!("RUSTC_VERSION").unwrap_or("unknown"),
+                "worktrees": 2,
+                "fixture_path_isolated": true
+            },
+            "model": {
+                "staged_generations": [1, 2],
+                "applied_generations": applied,
+                "discarded_stale_generations": stale,
+                "active_worktree": "fixture/1",
+                "build_model_calls": 2
+            },
+            "sink_bytes_per_s": sink_bytes_per_s,
+            "pty_sink": observation,
+            "cleanup": {"fixture_removed": fixture_removed, "fixture_root_private": true},
+            "scope": "private local Git/DB build_model fixture interleaved with deterministic producers through the bounded FrameWriter and its controlled sink; no live session, provider, native PTY, compositor, or physical paint"
+        })).expect("serialize interactive contention result")
+    );
 }
 
 #[cfg(test)]
@@ -967,5 +1272,38 @@ mod tests {
                 .and_then(|hydration| hydration.get("supported")),
             Some(&serde_json::json!(false))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "private interactive contention smoke; release profile, machine-dependent, opt-in only"]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "opt-in fixture emits measured artifact"
+    )]
+    fn interactive_contention_smoke() {
+        run_interactive_contention("smoke");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "private interactive contention stall; release profile, machine-dependent, opt-in only"]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "opt-in fixture emits measured artifact"
+    )]
+    fn interactive_contention_stall() {
+        run_interactive_contention("stall");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "private interactive contention cleanup; release profile, machine-dependent, opt-in only"]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "opt-in fixture emits measured artifact"
+    )]
+    fn interactive_contention_cleanup() {
+        run_interactive_contention("cleanup");
     }
 }
