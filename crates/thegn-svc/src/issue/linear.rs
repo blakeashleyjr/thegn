@@ -499,11 +499,23 @@ fn build_list_page_query(
         conditions.push(r#"assignee: { isMe: { eq: true } }"#.to_string());
     }
 
-    if !filter.statuses.is_empty() {
+    let statuses = if filter.statuses.is_empty() {
+        // The shared IssueFilter contract defines an empty status set as the
+        // active work queue. Never let the provider's unfiltered query include
+        // completed and canceled issues by default.
+        &[
+            IssueStatus::Backlog,
+            IssueStatus::Todo,
+            IssueStatus::InProgress,
+        ][..]
+    } else {
+        &filter.statuses
+    };
+    {
         // `WorkflowStateFilter.type` is a StringComparator: `in` is `[String!]`,
         // bare strings. Backlog expands to two types, so de-duplicate.
         let mut types: Vec<&str> = Vec::new();
-        for s in &filter.statuses {
+        for s in statuses {
             for t in status_to_state_types(*s) {
                 if !types.contains(t) {
                     types.push(t);
@@ -516,6 +528,20 @@ fn build_list_page_query(
             .collect::<Vec<_>>()
             .join(", ");
         conditions.push(format!("state: {{ type: {{ in: [{types_str}] }} }}"));
+    }
+
+    if let Some(project) = filter.project_id.as_deref() {
+        conditions.push(format!(
+            "project: {{ name: {{ eq: \"{}\" }} }}",
+            escape_graphql_str(project)
+        ));
+    }
+
+    if let Some(query) = filter.query.as_deref() {
+        conditions.push(format!(
+            "title: {{ containsIgnoreCase: \"{}\" }}",
+            escape_graphql_str(query)
+        ));
     }
 
     if let Some(team_id) = team_id {
@@ -1171,6 +1197,45 @@ mod tests {
         let query = build_get_query("ABC-1");
         assert!(query.contains("labels { pageInfo { hasNextPage endCursor } }"));
         assert!(query.contains("comments(first: 250)"));
+    }
+
+    #[test]
+    fn list_query_pushes_down_team_project_query_and_status_filters() {
+        let query = build_list_query(
+            &IssueFilter {
+                statuses: vec![IssueStatus::Backlog],
+                project_id: Some("Runtime Security & Host Architecture".into()),
+                query: Some("sandbox".into()),
+                ..Default::default()
+            },
+            Some("THE"),
+        );
+        assert!(query.contains(r#"team: { id: { eq: "THE" } }"#), "{query}");
+        assert!(
+            query.contains(r#"project: { name: { eq: "Runtime Security & Host Architecture" } }"#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
+            "{query}"
+        );
+    }
+
+    #[test]
+    fn list_query_defaults_to_active_statuses() {
+        let query = build_list_query(&IssueFilter::default(), Some("THE"));
+        assert!(
+            query.contains(
+                r#"state: { type: { in: ["backlog", "triage", "unstarted", "started"] } }"#
+            ),
+            "{query}"
+        );
+        assert!(!query.contains("completed"), "{query}");
+        assert!(!query.contains("canceled"), "{query}");
     }
 
     #[test]

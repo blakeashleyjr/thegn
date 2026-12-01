@@ -1441,10 +1441,12 @@ pub(super) async fn set_worktree_sandbox_profile(
 
 /// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
 /// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`);
-/// unknown names are dropped. `repo`, when present, applies that repository's
-/// `[issues]` overlay (a filesystem path on the daemon host).
+/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
+/// `open` for backlog, todo, and in-progress issues. Unknown query parameters
+/// and status names are rejected. `repo`, when present, applies that
+/// repository's `[issues]` overlay (a filesystem path on the daemon host).
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
     status: Option<String>,
@@ -1473,19 +1475,31 @@ pub struct IssueRepoQuery {
     repo: Option<String>,
 }
 
-/// Parse a comma-separated status list into `IssueStatus`es (unknowns dropped).
-pub(crate) fn parse_issue_statuses(s: &str) -> Vec<thegn_core::issue::IssueStatus> {
+/// Parse a comma-separated status list into `IssueStatus`es. `open` is the
+/// convenient active-work alias; unknown and empty components are rejected.
+pub(crate) fn parse_issue_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>, String> {
     use thegn_core::issue::IssueStatus::{Backlog, Cancelled, Done, InProgress, Todo};
-    s.split(',')
-        .filter_map(|part| match part.trim() {
-            "backlog" => Some(Backlog),
-            "todo" => Some(Todo),
-            "in_progress" => Some(InProgress),
-            "done" => Some(Done),
-            "cancelled" => Some(Cancelled),
-            _ => None,
-        })
-        .collect()
+    let mut statuses = Vec::new();
+    for part in s.split(',').map(str::trim) {
+        match part {
+            "open" => statuses.extend([Backlog, Todo, InProgress]),
+            "backlog" => statuses.push(Backlog),
+            "todo" => statuses.push(Todo),
+            "in_progress" => statuses.push(InProgress),
+            "done" => statuses.push(Done),
+            "cancelled" => statuses.push(Cancelled),
+            other => return Err(format!("unknown issue status `{other}`")),
+        }
+    }
+    statuses.sort_by_key(|status| match status {
+        Backlog => 0,
+        Todo => 1,
+        InProgress => 2,
+        Done => 3,
+        Cancelled => 4,
+    });
+    statuses.dedup();
+    Ok(statuses)
 }
 
 pub(super) async fn issues_list(
@@ -1496,12 +1510,12 @@ pub(super) async fn issues_list(
     if let Err(r) = authed(&state, &headers, Verb::IssuesList) {
         return r;
     }
+    let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
+        Ok(statuses) => statuses.unwrap_or_default(),
+        Err(error) => return ControlError::InvalidArgument(error).into_response(),
+    };
     let filter = thegn_core::issue::IssueFilter {
-        statuses: q
-            .status
-            .as_deref()
-            .map(parse_issue_statuses)
-            .unwrap_or_default(),
+        statuses,
         project_id: q.project,
         query: q.query,
         limit: q.limit.unwrap_or(0),
@@ -1510,6 +1524,39 @@ pub(super) async fn issues_list(
     match state.api.issues_list(&filter, q.repo.as_deref()).await {
         Ok(listing) => axum::Json(listing).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod issue_status_filter_tests {
+    use super::parse_issue_statuses;
+    use thegn_core::issue::IssueStatus::{Backlog, InProgress, Todo};
+
+    #[test]
+    fn open_status_means_only_active_work() {
+        assert_eq!(
+            parse_issue_statuses("open").unwrap(),
+            [Backlog, Todo, InProgress]
+        );
+    }
+
+    #[test]
+    fn unknown_status_is_an_error() {
+        assert_eq!(
+            parse_issue_statuses("backlog,unknown"),
+            Err("unknown issue status `unknown`".into())
+        );
+        assert!(parse_issue_statuses("").is_err());
+    }
+
+    #[test]
+    fn unsupported_issue_list_parameters_are_rejected() {
+        assert!(
+            serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+                "team": "THE"
+            }))
+            .is_err()
+        );
     }
 }
 
