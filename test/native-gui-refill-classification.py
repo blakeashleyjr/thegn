@@ -14,10 +14,11 @@ SPEC.loader.exec_module(MODULE)
 
 def test_terminal_dispatch_does_not_block_but_live_does() -> None:
     rows = [
-        {"id": 1, "issue_id": "THE-1", "status": "done", "liveness": "exited-unverified"},
-        {"id": 2, "issue_id": "THE-1", "status": "running", "liveness": "live"},
+        {"id": 1, "issue_id": "linear:THE-1", "status": "done", "liveness": "exited-unverified"},
+        {"id": 2, "issue_id": "linear:THE-1", "status": "running", "liveness": "live"},
+        {"id": 3, "issue_id": "linear:THE-1", "status": "keep", "liveness": "closed"},
     ]
-    result = MODULE.classify(rows, "THE-1")
+    result = MODULE.classify(rows, "linear:THE-1")
     assert result["state"] == "active"
     assert result["reason"] == "issue_has_live_dispatch"
     assert [row["dispatch_id"] for row in result["dispatches"]] == [2]

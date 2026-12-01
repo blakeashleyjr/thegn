@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 
-TERMINAL = {"done", "failed", "abandoned", "merged", "landed", "superseded"}
+TERMINAL = {"done", "failed", "abandoned", "merged", "landed", "superseded", "keep"}
 LIVENESS = {
     "live": ("active", "issue_has_live_dispatch"),
     "exited-unverified": ("waiting_on_proof", "issue_waiting_on_dispatch_proof"),

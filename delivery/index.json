@@ -1733,6 +1733,14 @@
       "summary": "MPRIS uses reported state, advertises available capabilities, and preserves queue failure meaning."
     },
     {
+      "change": "native-gui-refill-admission",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [],
+      "untracked_rationale": "Linear THE-2537 owns the native GUI parity worker fleet; its project is outside the checked-in active delivery inventory.",
+      "summary": "Read-only dispatch admission preflight is delivered; persistent refill, restart recovery, review pairing and platform parity gates remain open."
+    },
+    {
       "change": "optimize-pane-damage",
       "lifecycle": "active",
       "disposition": "verification-gated",
