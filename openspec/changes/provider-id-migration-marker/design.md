@@ -14,6 +14,10 @@ canonical reservation fails before any provider request. Explicit static IDs
 retain their shared semantics; warm-pool bindings are accepted only when they
 are already typed canonical components.
 
-This slice deliberately keeps the six-character generated suffix unchanged.
-Digest widening, legacy adoption of old IDs after widening, and Unix/Windows
-race proof remain separate follow-ups.
+Generated IDs now use a 12-character base36 digest. On first resolution after
+the upgrade, a v1 marker remains authoritative and is upgraded atomically. If
+there is no marker, the old six-character candidate is adopted only when its
+local lifecycle record proves the same provider, owner, and account. Otherwise
+the widened candidate is reserved. This preserves known sandbox names without
+trusting an unowned legacy collision. Unix/Windows race proof remains a
+separate follow-up.

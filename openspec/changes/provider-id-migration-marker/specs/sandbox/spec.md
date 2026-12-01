@@ -18,6 +18,20 @@ rejected before provider I/O.
   changes
 - **THEN** the previously published provider ID is returned unchanged
 
+#### Scenario: Legacy generated ID has verified lifecycle ownership
+
+- **WHEN** no marker exists and the six-character legacy ID has a local
+  lifecycle record matching the provider, worktree owner, and account
+- **THEN** the legacy ID is reserved under the new derivation key and returned
+  unchanged
+
+#### Scenario: Legacy generated ID has no ownership evidence
+
+- **WHEN** no marker exists and the legacy ID has no matching local lifecycle
+  record
+- **THEN** the widened candidate is reserved, unless the legacy record conflicts
+  with the expected owner or account, in which case resolution fails locally
+
 #### Scenario: Canonical allocation collides
 
 - **WHEN** a different identity key attempts to reserve an already-reserved ID
