@@ -41,7 +41,7 @@ this change's `specs/control-plane/spec.md`.
 - Mac bridge snapshot generation, `cargo check` for all three changed crates,
   clippy for all three changed crates, and focused nextest/schema tests were
   attempted. Each stopped before sync/build because SSH could not resolve
-  `ws-mac-1`. Passing clippy/nextest, compile evidence, and a successful
+  `the Mac build host`. Passing clippy/nextest, compile evidence, and a successful
   control-schema snapshot comparison remain required before this slice is
   complete.
 

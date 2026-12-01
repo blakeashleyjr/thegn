@@ -12,6 +12,6 @@ launch a worker. Missing and unfamiliar liveness stay blocked as
 
 This preflight is a small part of THE-2537. The persistent target-30
 supervisor, atomic dispatch and restart recovery, exact predecessor receipt
-admission, Sol review pairing, ws-mac-1 build/runtime evidence, integrated
+admission, Sol review pairing, the Mac build host build/runtime evidence, integrated
 parity acceptance, and native and guest gates still need to be wired together
 and verified before refill can stop.

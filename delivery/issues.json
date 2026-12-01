@@ -264,7 +264,8 @@
         "add-windows-daemon-ipc",
         "add-windows-job-objects",
         "add-windows-native-compile",
-        "add-windows-parity"
+        "add-windows-parity",
+        "smtc-truthful-controls"
       ]
     },
     {
@@ -830,6 +831,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "terminal-search-off-loop"
+      ]
+    },
+    {
+      "issue": "THE-2297",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "qualify-analytics-jsonl"
       ]
     },
     {

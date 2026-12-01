@@ -18,7 +18,7 @@ confirmed `doctor bundle` path; these remain explicitly unchecked in
 - Commit pre-commit hooks: treefmt passed on retry; shellcheck and yamllint had
   no matching files.
 - Required Mac clippy and targeted nextest commands were attempted only through
-  `macrun.sh`. Both stopped before checkout transfer because `ws-mac-1` failed
+  `macrun.sh`. Both stopped before checkout transfer because `the Mac build host` failed
   DNS resolution. They did not compile or run tests.
 - Local state-directory handoff path printed by `just agent-context` is mounted
   read-only. AgentMemory reported healthy, but no AgentMemory write tool/API is

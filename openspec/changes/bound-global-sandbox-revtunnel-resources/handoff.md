@@ -16,7 +16,7 @@
 
 ## Verification
 
-- Mac bridge attempts: `cargo fmt --check -p thegn-svc`, `cargo clippy -p thegn-svc --all-targets -- -D warnings`, and `cargo nextest run -p thegn-svc tunnel_global_cap_is_shared_across_roles_and_runs` did not start; SSH could not resolve `ws-mac-1` (`macrun: could not ship base 18de6273...`).
+- Mac bridge attempts: `cargo fmt --check -p thegn-svc`, `cargo clippy -p thegn-svc --all-targets -- -D warnings`, and `cargo nextest run -p thegn-svc tunnel_global_cap_is_shared_across_roles_and_runs` did not start; SSH could not resolve `the Mac build host` (`macrun: could not ship base 18de6273...`).
 - Required pending gates: clippy and the focused nextest selector above, both through `macrun.sh`.
 - Local compilation/testing was not run, per worktree instruction.
 

@@ -2150,6 +2150,18 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "qualify-analytics-jsonl",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2297",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-2297 lane change."
+    },
+    {
       "change": "qualify-stock-session-park-gate",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -2631,6 +2643,18 @@
         }
       ],
       "summary": "Sidebar groups fold to 7 entries with protected rows, batch rows, no repeated title line, a continuous guide and state-toned names; live verification open."
+    },
+    {
+      "change": "smtc-truthful-controls",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-145",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "THE-145 lane change."
     },
     {
       "change": "sprite-exec-stream-reattach",
