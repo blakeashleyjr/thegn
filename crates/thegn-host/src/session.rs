@@ -241,6 +241,14 @@ impl Tab {
         }
     }
 
+    /// Split the currently focused pane. Resolve the anchor at commit time so
+    /// multiple input events drained in one compositor turn observe earlier
+    /// split/focus operations instead of a frame-start focus snapshot.
+    pub(crate) fn split_focused(&mut self, dir: crate::center::Dir, new: u32) -> bool {
+        let pane = self.focused_pane;
+        self.apply_op(&SessionOp::SplitPane { pane, dir, new })
+    }
+
     /// Remove `pane` from the tree and move focus per `after_pane_closed`. The
     /// single entry point for every close path (explicit close, pane exit).
     /// Returns whether the tree dropped the pane.
@@ -1530,6 +1538,30 @@ mod tests {
         assert_eq!(tab.center.pane_ids(), vec![1, 2]);
         assert_eq!(tab.focused_pane, 2);
         assert!(!tab.apply_op(&op), "reusing a pane id must be rejected");
+    }
+
+    #[test]
+    fn rapid_split_focus_split_uses_focus_at_each_operation() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+
+        assert!(tab.split_focused(Dir::Row, 2));
+        assert!(tab.apply_op(&SessionOp::FocusPane { pane: 1 }));
+        assert!(tab.split_focused(Dir::Col, 3));
+
+        assert_eq!(tab.center.pane_ids(), vec![1, 2, 3]);
+        assert_eq!(tab.focused_pane, 3);
+        let CenterTree::Split {
+            dir: Dir::Row,
+            children,
+        } = &tab.center
+        else {
+            panic!("the first split remains the root");
+        };
+        assert!(matches!(
+            &children[0].child,
+            CenterTree::Split { dir: Dir::Col, .. }
+        ));
     }
 
     #[test]
