@@ -84,8 +84,9 @@ private socket path and terminate that process if needed.
 ## Hermetic check
 
 Run `just demo-script-check` to validate the steps, documented key chords, the
-driver's shell syntax, and its dry-run mode. The check launches neither thegn
-nor muse.
+driver's shell syntax, its dry-run mode, and the 11-row headline-feature clip
+contract in [`docs/launch/feature-clips.md`](../../docs/launch/feature-clips.md).
+The check launches neither thegn nor muse.
 
 The driver saves local muse cast files; it does not create or publish a GIF or
 video. No GIF is committed by this lane.
