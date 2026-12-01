@@ -24,10 +24,11 @@ entry (`tg --standalone`, which opens Alacritty); macOS gets a generated
 Terminal.app. Windows has no native launcher or published binary; use the
 Linux build in WSL2 (see [[wsl2]]).
 
-For browser-assisted pairing, run `thegn serve` on the host and open its
-single-use pairing URL in a browser to redeem a client credential. That page
-only pairs a thin client; it does not provide a browser version of the TUI.
-See [[daemon-and-sessions#serving-thin-clients]] for scopes, approval, and
+For browser-assisted pairing, run `thegn serve` on the host, then run
+`thegn pair new --scope read,write` to mint a single-use pairing URL. Open that
+URL in a browser to redeem a client credential. The page pairs a thin client;
+it does not provide a browser version of the TUI. See
+[[daemon-and-sessions#serving-thin-clients]] for scopes, approval, and
 remote-transport setup.
 
 ## The grammar
