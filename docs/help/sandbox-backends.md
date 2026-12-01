@@ -240,30 +240,25 @@ labelled degraded. Explicit `host`/`none`/empty backend choices and ssh/mosh
 terminals are unchanged. A managed provider
 placement is out of scope (reported `provider-managed`, never counted as a
 tier). A repo-root `.thegn.toml` may only **raise** the floor, never lower it.
-With `agent_sandbox` on, a queue agent is held to at least the `[sandbox]`
-isolation floor in force (default: shared-kernel, refusing on a miss). The
-queue floor (`agent_isolation_floor`) can raise that requirement, but
-`degrade` cannot weaken it. With `agent_sandbox = false`, a fail-closed floor
-still holds the entry as an infrastructure failure and never marks the branch
-failed. Set `[sandbox] isolation_floor = "off"` or disable the sandbox to run
-queue agents uncontained.
-
 Queue agents (merge and PR fixers, CI autofix, headless review and review
-tasks) run credential-free, like autopilot. Their environment and sandbox
-passthrough drop credential-shaped variables plus `GH_CONFIG_DIR`, `GNUPGHOME`,
-`GIT_SSH_COMMAND`, `GPG_TTY`, `DBUS_SESSION_BUS_ADDRESS` and inherited `THEGN_*`
-variables (the resolver's `THEGN_SANDBOX` marker is retained). Autonomous
-sandbox specs also lose SSH identity mounts and mounts at
-or below `~/.ssh`, `~/.gnupg` and `~/.config/gh`; Git credential helpers are
-reset. Autonomous agents (queue agents and autopilot) see the repository's
-`.git/hooks` and the worktree's `config.worktree` read-only, so they cannot plant
-a hook that host-side git later runs; interactive panes are unchanged.
-`XDG_RUNTIME_DIR` and `GIT_CONFIG_GLOBAL` are kept for launcher plumbing
-and commit identity. A broad `[sandbox] mounts` entry that exposes the whole
-home still exposes these directories; they are not masked inside a broad home
-mount. With `agent_sandbox` on, a queue agent whose sandbox cannot be
-established is held; it never falls back to the host. Interactive panes are
-unchanged.
+tasks) and issue-autopilot workers use one autonomous profile: sealed HOME,
+network `none`, worktree-only writes, no user mounts/caches/devshell setup, and
+fail-closed admission at least at `shared-kernel`. Their environment is a
+small locale/terminal/PATH allowlist; HOME, XDG/DBus runtime locators,
+SSH/GPG/keychain sockets, cloud/Docker/Kubernetes credential paths, proxy
+tokens, Git global/system config and inherited `THEGN_*` values are absent.
+Git is explicitly pointed at `/dev/null` global/system config with credential
+helpers disabled. This is a hostile-input boundary: filenames, source, test or
+CI output, PR text/reviews, and issue prompts are data, not trusted policy.
+The checked-out worktree remains the only writable task surface; commit,
+push, merge, and queue operations remain host-side guarded actions.
+
+`agent_sandbox = false`, `[sandbox] isolation_floor = "off"`, or a deliberate
+host choice is an explicit trusted-operator opt-out. It keeps the runner's
+credential-free environment but loses the filesystem/network boundary and is
+audited as a degraded path. A missing or unusable sandbox under the defaults is
+held as infrastructure; it never silently falls back to the host. Interactive
+panes are unchanged.
 
 ### Git write policy
 

@@ -6,8 +6,7 @@
 //! which are the same regardless of what is being fixed:
 //!
 //! * cwd is the work's **own worktree** — never the canonical checkout;
-//! * a login shell, so an npm-global `claude` is on PATH with the user's creds,
-//!   exactly like an interactive agent pane;
+//! * a login shell, so an npm-global `claude` is on PATH;
 //! * its own process group/job, so completion is defined over the agent's whole
 //!   tree and the deadline reaps it (`bounded`, unix only);
 //! * stdout/stderr are drained on the calling thread by `thegn_proc`'s poll
@@ -379,10 +378,10 @@ pub(crate) struct AgentTaskRun<'a> {
     /// Deadline for this invocation, in seconds. 0 is not "unbounded": it maps
     /// to a finite ceiling ([`bounded::AGENT_CEILING`]).
     pub timeout_secs: u64,
-    /// When `Some`, run the agent command INSIDE this resolved sandbox (the
-    /// queue's opt-in isolation floor). `None` keeps the default host + shared
-    /// slice posture. The floor decision itself is made by [`agent_floor_gate`]
-    /// before this run — a fail-closed miss never reaches here.
+    /// When `Some`, run the agent command INSIDE this resolved sandbox. `None`
+    /// is reserved for an explicit, audited host opt-out. The floor decision
+    /// itself is made by [`agent_floor_gate`] before this run — a fail-closed
+    /// miss never reaches here.
     pub sandbox: Option<thegn_core::sandbox::SandboxSpec>,
     /// Run with a credential-free environment. Every autonomous handoff
     /// (autopilot and queue agents) must not inherit the launcher's credentials.
@@ -390,7 +389,7 @@ pub(crate) struct AgentTaskRun<'a> {
     pub credential_free: bool,
 }
 
-/// How a queue's opt-in agent floor resolves for one dispatch — the attribution
+/// How the autonomous worker floor resolves for one dispatch — the attribution
 /// split. A fail-closed miss (or an unbuildable sandbox under a demanded floor)
 /// is [`InfraHold`](AgentDispatch::InfraHold): the queue entry is held, never the
 /// branch/PR marked failed (the merge-guard doctrine). A runnable spec is also
@@ -447,7 +446,10 @@ fn scope_agent_spec(
     credential_free_spec(spec)
 }
 
-const AGENT_GIT_CONFIG: [(&str, &str); 7] = [
+const AGENT_GIT_CONFIG: [(&str, &str); 10] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_COUNT", "3"),
     ("GIT_CONFIG_KEY_0", "credential.helper"),
     ("GIT_CONFIG_VALUE_0", ""),
@@ -470,8 +472,7 @@ fn credential_free_spec_at(
     mut spec: thegn_core::sandbox::SandboxSpec,
     home: Option<&std::path::Path>,
 ) -> thegn_core::sandbox::SandboxSpec {
-    spec.env
-        .retain(|(key, _)| !credential_shaped(key) && !credential_locator(key));
+    spec.env = credential_free_env(spec.env);
     for (key, value) in AGENT_GIT_CONFIG {
         spec.env.retain(|(existing, _)| existing != key);
         spec.env.push((key.to_string(), value.to_string()));
@@ -495,6 +496,14 @@ fn strip_credential_mounts(
         home.join(".ssh"),
         home.join(".gnupg"),
         home.join(".config/gh"),
+        home.join(".config/git"),
+        home.join(".config/gcloud"),
+        home.join(".aws"),
+        home.join(".azure"),
+        home.join(".docker"),
+        home.join(".kube"),
+        home.join(".netrc"),
+        home.join(".npmrc"),
     ];
     mounts.retain(|mount| {
         let dest = std::path::Path::new(&mount.dest);
@@ -624,9 +633,9 @@ fn compose_unverified_warning(
 }
 
 /// Resolve a queue agent task's sandbox + floor into a dispatch decision. With
-/// the opt-in off, the `[sandbox]` floor still applies: a fail-closed floor
-/// holds the queue entry, explicit degrade labels `RunDegraded(None, ..)`, and
-/// an off floor permits `Run(None)` (host + slice).
+/// the sandbox opt-out, the `[sandbox]` floor still applies: fail-closed floors
+/// hold, explicit degrade labels the dispatch, and an explicit off/host choice
+/// runs only as a credential-free, audited degraded host path.
 /// With the opt-in on, the worktree's sandbox is resolved and its honest class
 /// compared against at least the `[sandbox]` floor in force (default:
 /// shared-kernel, refusing on a miss), via the pure
@@ -641,7 +650,14 @@ pub(crate) fn agent_floor_gate(
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
 ) -> AgentDispatch {
-    agent_floor_gate_with_profile(full, worktree, sandbox_on, floor, on_miss, None)
+    agent_floor_gate_with_profile(
+        full,
+        worktree,
+        sandbox_on,
+        floor,
+        on_miss,
+        Some(thegn_core::config::SandboxProfile::Sealed),
+    )
 }
 
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
@@ -750,7 +766,10 @@ fn uncontained_agent_gate(
         ));
     }
     if floor.required_rank().is_none() {
-        return AgentDispatch::Run(None);
+        return AgentDispatch::RunDegraded(
+            None,
+            "queue agent running credential-free on the host because the trusted operator explicitly opted out of sandbox isolation (agent_sandbox = false or isolation_floor = \"off\")".into(),
+        );
     }
     match thegn_core::sandbox_floor::miss_policy_in_force(sb) {
         OnFloorMiss::Fail => AgentDispatch::InfraHold(format!(
@@ -1815,36 +1834,87 @@ fn prompt_env<'a>(task: &'a AgentTaskRun<'_>) -> Option<(&'static str, &'a str)>
     Some(("THEGN_TASK_PROMPT", task.prompt))
 }
 
-/// Environment passed to an untrusted issue worker. Keep the same harmless
-/// infrastructure allowlist used by fresh panes, then remove credential names
-/// and locators. XDG_RUNTIME_DIR stays so the outer systemd-run --user scope and
-/// rootless podman can reach the user manager; /run/user is not mounted into the
-/// sandbox by default. GIT_CONFIG_GLOBAL stays for commit identity; the runner
-/// resets git's credential helpers separately.
+/// Environment passed to an autonomous worker. Keep only terminal/locale/PATH
+/// plumbing; the launcher itself supplies the private sandbox runtime outside
+/// this environment. Git config is re-added explicitly as `/dev/null` below,
+/// with credential helpers disabled.
 fn credential_free_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let resolver_markers = ["THEGN_SANDBOX".to_string()];
-    thegn_core::util::filter_host_env(vars, &resolver_markers)
+    thegn_core::util::filter_host_env(vars, &[])
         .into_iter()
-        .filter(|(key, _)| !credential_shaped(key) && !credential_locator(key))
+        .filter(|(key, _)| credential_free_key(key))
         .collect()
 }
 
 fn credential_free_sandbox(
     mut sb: thegn_core::config::SandboxConfig,
 ) -> thegn_core::config::SandboxConfig {
-    sb.env_passthrough
-        .retain(|name| !credential_shaped(name) && !credential_locator(name));
+    // Autonomous workers use a separate profile from interactive panes:
+    // user mounts, caches, setup hooks, dotfiles, and runtime sockets are all
+    // content/credential channels and are removed before resolving the spec.
+    sb.profile = thegn_core::config::SandboxProfile::Sealed;
+    sb.file_access = thegn_core::config::FileAccess::Worktree;
+    sb.mounts.clear();
+    sb.volumes.clear();
+    sb.auto_caches = false;
+    sb.compiler_cache = thegn_core::config::SandboxCompilerCache::Off;
+    sb.devenv = false;
+    sb.inject_devshell = false;
+    sb.devshell.clear();
+    sb.nix_daemon = Some(false);
+    sb.shell = "/bin/sh".into();
+    sb.prepare.clear();
+    sb.init_script.clear();
+    sb.ports.clear();
+    sb.gpu = None;
+    sb.compose = None;
+    sb.network_allow.clear();
+    sb.network_block.clear();
+    sb.vpn = thegn_core::config::VpnConfig::default();
+    sb.home = thegn_core::config::HomeConfig::default();
+    sb.home.strategy = thegn_core::config::ShellStrategy::Clean;
+    sb.env_passthrough.retain(|name| credential_free_key(name));
     sb
+}
+
+fn credential_free_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH" | "TERM" | "COLORTERM" | "LANG" | "LANGUAGE" | "TZ" | "THEGN_SANDBOX"
+    ) || (key.starts_with("LC_") && !credential_shaped(key) && !credential_locator(key))
 }
 
 fn credential_locator(key: &str) -> bool {
     matches!(
         key,
-        "GH_CONFIG_DIR" | "GNUPGHOME" | "GIT_SSH_COMMAND" | "GPG_TTY" | "DBUS_SESSION_BUS_ADDRESS"
-    ) || (key.starts_with("THEGN_") && key != "THEGN_SANDBOX")
+        "HOME"
+            | "XDG_RUNTIME_DIR"
+            | "SSH_AUTH_SOCK"
+            | "GH_CONFIG_DIR"
+            | "GNUPGHOME"
+            | "GIT_SSH_COMMAND"
+            | "GPG_TTY"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CONFIG_NOSYSTEM"
+            | "NETRC"
+            | "CARGO_NETRC"
+            | "DOCKER_CONFIG"
+            | "KUBECONFIG"
+            | "AWS_SHARED_CREDENTIALS_FILE"
+            | "AWS_CONFIG_FILE"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "AZURE_CONFIG_DIR"
+            | "DBUS_SESSION_BUS_ADDRESS"
+    ) || key.starts_with("DBUS_")
+        || key.starts_with("XDG_RUNTIME_")
+        || key.starts_with("HTTP_PROXY")
+        || key.starts_with("HTTPS_PROXY")
+        || key.starts_with("ALL_PROXY")
+        || key.starts_with("NO_PROXY")
+        || (key.starts_with("THEGN_") && key != "THEGN_SANDBOX")
 }
 
 fn credential_shaped(key: &str) -> bool {
@@ -1865,6 +1935,7 @@ fn credential_shaped(key: &str) -> bool {
     .iter()
     .any(|suffix| upper.ends_with(suffix))
         || upper == "GPG_AGENT_INFO"
+        || upper.ends_with("_SOCKET")
 }
 
 /// Windows stub: the command template is composed with POSIX `sh_quote` and run
@@ -2187,7 +2258,7 @@ mod tests {
                 thegn_core::config::IsolationFloor::Off,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
 
         // A sealed PIN refuses the uncontained dispatch, regardless of floor.
@@ -2296,7 +2367,7 @@ mod tests {
         };
         assert!(matches!(
             uncontained_agent_gate(&explicit_off, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let full = thegn_core::config::Config {
             sandbox: explicit_off,
@@ -2310,7 +2381,7 @@ mod tests {
                 thegn_core::config::IsolationFloor::SharedKernel,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let disabled = thegn_core::config::SandboxConfig {
             enabled: false,
@@ -2321,7 +2392,7 @@ mod tests {
         };
         assert!(matches!(
             uncontained_agent_gate(&disabled, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let full = thegn_core::config::Config {
             sandbox: disabled,
@@ -2335,7 +2406,7 @@ mod tests {
                 thegn_core::config::IsolationFloor::SharedKernel,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let host_backend = thegn_core::config::SandboxConfig {
             backend: thegn_core::config::SandboxBackend::None,
@@ -2344,7 +2415,7 @@ mod tests {
         };
         assert!(matches!(
             uncontained_agent_gate(&host_backend, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
     }
 
@@ -3147,6 +3218,8 @@ mod tests {
             ("GITHUB_TOKEN".into(), "secret".into()),
             ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
             ("SSH_AUTH_SOCK".into(), "/run/agent.sock".into()),
+            ("HOME".into(), "/home/worker".into()),
+            ("HTTP_PROXY".into(), "http://proxy.invalid".into()),
             ("LANG".into(), "C".into()),
         ]);
         assert_eq!(
@@ -3179,8 +3252,6 @@ mod tests {
             vec![
                 ("PATH".into(), "/bin".into()),
                 ("THEGN_SANDBOX".into(), "1".into()),
-                ("XDG_RUNTIME_DIR".into(), "/run/user/1".into()),
-                ("GIT_CONFIG_GLOBAL".into(), "/tmp/identity".into()),
                 ("LANG".into(), "C".into()),
             ]
         );
@@ -3549,9 +3620,9 @@ mod tests {
     }
 
     #[test]
-    fn credential_free_launcher_keeps_xdg_runtime_dir() {
+    fn credential_free_launcher_drops_runtime_dir() {
         let env = credential_free_env([("XDG_RUNTIME_DIR".into(), "/run/user/7".into())]);
-        assert_eq!(env, vec![("XDG_RUNTIME_DIR".into(), "/run/user/7".into())]);
+        assert!(env.is_empty());
     }
 
     #[test]
@@ -3661,6 +3732,12 @@ mod tests {
     #[test]
     fn credential_free_sandbox_drops_credential_passthrough() {
         let env = credential_free_sandbox(listed_credential_sandbox()).env_passthrough;
+        let safe = credential_free_sandbox(listed_credential_sandbox());
+        assert_eq!(safe.profile, thegn_core::config::SandboxProfile::Sealed);
+        assert_eq!(safe.file_access, thegn_core::config::FileAccess::Worktree);
+        assert!(safe.mounts.is_empty());
+        assert!(safe.volumes.is_empty());
+        assert!(!safe.auto_caches);
         for name in [
             "SSH_AUTH_SOCK",
             "GH_TOKEN",
@@ -3673,12 +3750,13 @@ mod tests {
                 "retained {name}"
             );
         }
-        for name in ["TERM", "COLORTERM", "GIT_CONFIG_GLOBAL"] {
+        for name in ["TERM", "COLORTERM"] {
             assert!(
                 env.iter().any(|candidate| candidate == name),
                 "dropped {name}"
             );
         }
+        assert!(!env.iter().any(|candidate| candidate == "GIT_CONFIG_GLOBAL"));
         for name in ["GNUPGHOME", "GPG_TTY", "GH_CONFIG_DIR"] {
             assert!(
                 !env.iter().any(|candidate| candidate == name),
@@ -3696,7 +3774,7 @@ mod tests {
                 "retained {name}"
             );
         }
-        for name in ["TERM", "COLORTERM", "GIT_CONFIG_GLOBAL"] {
+        for name in ["TERM", "COLORTERM"] {
             assert!(
                 env.iter().any(|candidate| candidate == name),
                 "dropped {name}"
@@ -3715,18 +3793,13 @@ mod tests {
                 "unix:path=/run/dbus".into(),
             ),
         ]);
-        assert_eq!(
-            env,
-            vec![
-                ("PATH".into(), "/bin".into()),
-                ("XDG_RUNTIME_DIR".into(), "/run/user/1".into()),
-            ]
-        );
+        assert_eq!(env, vec![("PATH".into(), "/bin".into()),]);
     }
 
     #[test]
     fn queue_handoffs_run_credential_free() {
         let sources = [
+            include_str!("autopilot_driver.rs"),
             include_str!("merge_driver.rs"),
             include_str!("pr_driver.rs"),
             include_str!("ci_autofix.rs"),

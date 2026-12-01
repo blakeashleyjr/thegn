@@ -91,21 +91,19 @@ pub struct PrQueueConfig {
     /// Watchdog (seconds) for one agent invocation. 0 means the 6-hour ceiling, not unbounded; values over 30 days clamp to 30 days. After the agent process exits, its leftover group members get 15 s before being terminated.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub agent_timeout_secs: u64,
-    /// Opt in to running the fixing agent INSIDE the resolved sandbox. When
-    /// false, the `[sandbox]` floor still applies: fail-closed floors hold,
-    /// explicit degrade floors label host runs, and an off floor permits them.
-    /// See [`Self::agent_isolation_floor`].
+    /// Run the fixing agent INSIDE a sealed, credential-free sandbox. Set this
+    /// to false only as an explicit trusted operator opt-out; the resulting
+    /// host run is still credential-free but loses the filesystem/network
+    /// boundary. See [`Self::agent_isolation_floor`].
     pub agent_sandbox: bool,
-    /// Minimum honest isolation class the sandboxed agent task must enter. The
-    /// queue floor can raise, but never weaken, the `[sandbox]` floor in force
-    /// (default: shared-kernel, refusing on a miss). With `agent_sandbox =
-    /// false`, a fail-closed floor holds the entry. Set
-    /// `[sandbox].isolation_floor = "off"` or disable the sandbox to run the
-    /// agent uncontained. A fail-closed miss is an INFRASTRUCTURE failure — the
-    /// entry is held, never the PR/branch blamed.
+    /// Minimum honest isolation class the task must enter (default:
+    /// `shared-kernel`, refusing on a miss). The queue floor can raise, but
+    /// never weaken, the `[sandbox]` floor in force. A fail-closed miss is an
+    /// infrastructure failure — the entry is held, never the PR/branch blamed.
     pub agent_isolation_floor: crate::config::IsolationFloor,
-    /// What happens when `agent_isolation_floor` can't be met: `degrade` (default)
-    /// or `fail`. This cannot weaken the `[sandbox]` floor's miss policy.
+    /// What happens when `agent_isolation_floor` can't be met. Autonomous
+    /// handoffs default to `fail`; this cannot weaken the `[sandbox]` floor's
+    /// miss policy.
     pub agent_on_floor_miss: crate::config::OnFloorMiss,
     /// Refill the attempt budget when the PR's head commit changes and
     /// `pause_on_foreign_push` is disabled.
@@ -157,9 +155,9 @@ impl Default for PrQueueConfig {
             agent_command: String::new(),
             agent_max_attempts: 2,
             agent_timeout_secs: 900,
-            agent_sandbox: false,
-            agent_isolation_floor: crate::config::IsolationFloor::Off,
-            agent_on_floor_miss: crate::config::OnFloorMiss::Degrade,
+            agent_sandbox: true,
+            agent_isolation_floor: crate::config::IsolationFloor::SharedKernel,
+            agent_on_floor_miss: crate::config::OnFloorMiss::Fail,
             reset_attempts_on_push: true,
             pause_on_foreign_push: true,
             own_prs_only: true,
@@ -471,6 +469,13 @@ mod tests {
         // No agent configured ⇒ blockers are reported, never fixed.
         assert_eq!(d.agent, "");
         assert_eq!(d.agent_command, "");
+        // If an agent is configured, it is sealed and fail-closed by default.
+        assert!(d.agent_sandbox);
+        assert_eq!(
+            d.agent_isolation_floor,
+            crate::config::IsolationFloor::SharedKernel
+        );
+        assert_eq!(d.agent_on_floor_miss, crate::config::OnFloorMiss::Fail);
     }
 
     #[test]
