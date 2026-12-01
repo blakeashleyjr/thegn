@@ -26912,10 +26912,8 @@ async fn event_loop<T: Terminal>(
                         // -- hosts: P/E inspect placement for the selected
                         // worktree; p/r/c/x act on the host; m menu, n add-host.
                         (Section::Hosts, key @ KeyCode::Char('P' | 'E')) => {
-                            let selected = focus
-                                .sidebar()
-                                .then(|| sb.selected_row(&model))
-                                .flatten()
+                            let selected = sb
+                                .selected_row(&model)
                                 .filter(|row| row.kind.is_worktree())
                                 .and_then(|row| row.worktree_path.clone());
                             let active = session
@@ -28448,10 +28446,8 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::PlacementPlan | Action::PlacementExplain => {
-                                let selected = focus
-                                    .sidebar()
-                                    .then(|| sb.selected_row(&model))
-                                    .flatten()
+                                let selected = sb
+                                    .selected_row(&model)
                                     .filter(|row| row.kind.is_worktree())
                                     .and_then(|row| row.worktree_path.clone());
                                 let active = session
