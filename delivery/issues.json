@@ -650,6 +650,13 @@
       ]
     },
     {
+      "issue": "THE-2066",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "refactor-sandbox-backend-model"
+      ]
+    },
+    {
       "issue": "THE-2067",
       "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [
@@ -669,6 +676,13 @@
       "project": "Sandbox & Remote 00: Shared contracts",
       "changes": [
         "add-programme-features"
+      ]
+    },
+    {
+      "issue": "THE-2089",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-linux-confinement"
       ]
     },
     {
@@ -831,6 +845,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "terminal-search-off-loop"
+      ]
+    },
+    {
+      "issue": "THE-2291",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "qualify-azure-openai-chat"
       ]
     },
     {

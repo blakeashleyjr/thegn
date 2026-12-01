@@ -1541,6 +1541,18 @@
       "summary": "THE-2147 (WS11-P3-01) pins the git control files and host-executed worktree files read-only on bwrap, OCI and systemd, in every git mode, the full fallback and remote placements; remote build and tests remain unchecked."
     },
     {
+      "change": "harden-linux-confinement",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2089",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "THE-2089 lane change."
+    },
+    {
       "change": "harden-live-diagnostics-and-forge",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
@@ -2182,6 +2194,18 @@
       "summary": "THE-2297 lane change."
     },
     {
+      "change": "qualify-azure-openai-chat",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2291",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "THE-2291 lane change."
+    },
+    {
       "change": "qualify-stock-session-park-gate",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -2244,6 +2268,18 @@
       ],
       "summary": "Existing parked process sampler, relevant monitor invalidation cache, stable Processes columns and render allocation repair; current-source native/UI and measured-cost evidence recorded with explicit tail and inherited-warning qualifications; native queue receipt supplies final gate/landing status.",
       "archive_path": "openspec/changes/archive/2026-09-30-reduce-process-monitor-idle-work/"
+    },
+    {
+      "change": "refactor-sandbox-backend-model",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2066",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "THE-2066 lane change."
     },
     {
       "change": "refuse-logged-out-headless-agent",

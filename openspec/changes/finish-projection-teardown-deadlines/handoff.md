@@ -82,7 +82,7 @@ x86_64-pc-windows-gnu` passes and compiles the non-Unix `taskkill` branch. It
 - `rustfmt --edition 2024 --check`, `git diff --check`, and
   `python3 scripts/delivery_state.py validate` pass.
 - Mac bridge check, clippy, and targeted nextest attempts could not ship the
-  base because `ws-mac-1` did not resolve. No local Cargo/Nix build was run.
+  base because `the Mac build host` did not resolve. No local Cargo/Nix build was run.
   Windows-target compilation and runtime behavior remain unverified.
 - Strict OpenSpec validation is unavailable (`openspec` is not installed).
   CodeGraph index sync failed (extractor changed / SQLite lock); callers were

@@ -44,7 +44,7 @@ the current evidence.
 
 For this review, `git diff --check` and `rustfmt --check` passed. The required
 Mac bridge check, targeted test, and clippy commands did not reach compilation:
-SSH could not resolve `ws-mac-1` while shipping the worktree.
+SSH could not resolve `the Mac build host` while shipping the worktree.
 
 ## Follow-ups
 
