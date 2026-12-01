@@ -57,6 +57,7 @@ config_enum! {
         Offline = "offline",
     } default = Fail;
 }
+impl std::error::Error for VpnOnError {}
 config_enum! {
     /// How DNS resolution inside the sandbox composes with the overlay. No
     /// hostname filter exists in any mode.
