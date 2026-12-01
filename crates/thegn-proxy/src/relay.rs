@@ -93,12 +93,14 @@ pub(crate) struct ToolProposalTracker {
 #[derive(Default)]
 struct ProposalBuffer {
     name: Option<String>,
+    name_overflowed: bool,
     arguments: String,
     overflowed: bool,
 }
 
 impl ToolProposalTracker {
     const MAX_CALLS: usize = 16;
+    const MAX_NAME_BYTES: usize = 256;
     const MAX_ARGUMENT_BYTES: usize = 4096;
 
     pub(crate) fn observe(&mut self, chunk: &OpenAiChunk) {
@@ -112,8 +114,19 @@ impl ToolProposalTracker {
                     continue;
                 }
             };
-            if delta.name.is_some() {
-                call.name = delta.name.clone();
+            if let Some(name) = &delta.name {
+                let current_len = call.name.as_ref().map_or(0, String::len);
+                let remaining = Self::MAX_NAME_BYTES.saturating_sub(current_len);
+                let mut take = name.len().min(remaining);
+                while !name.is_char_boundary(take) {
+                    take -= 1;
+                }
+                if take < name.len() {
+                    call.name_overflowed = true;
+                }
+                call.name
+                    .get_or_insert_with(String::new)
+                    .push_str(&name[..take]);
             }
             let remaining = Self::MAX_ARGUMENT_BYTES.saturating_sub(call.arguments.len());
             let mut take = delta.args_fragment.len().min(remaining);
@@ -139,8 +152,13 @@ impl ToolProposalTracker {
             if call.name.as_deref().is_some_and(is_risky_tool_name) {
                 signals.insert(ToolProposalSignal::RiskyToolName);
             }
-            if call.overflowed {
+            if call.overflowed
+                || call.name_overflowed
+                || call.name.as_deref().is_none_or(str::is_empty)
+            {
                 signals.insert(ToolProposalSignal::UnknownArguments);
+            }
+            if call.overflowed {
                 continue;
             }
             match serde_json::from_str::<serde_json::Value>(&call.arguments) {
@@ -706,5 +724,50 @@ mod tests {
         let mut unfinished = OpenAiSink::default();
         unfinished.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\n");
         assert!(unfinished.tool_proposal_signals().is_empty());
+    }
+
+    #[test]
+    fn fragmented_and_oversized_tool_names_are_bounded_and_reported() {
+        let mut fragmented = OpenAiSink::default();
+        fragmented.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell_\",\"arguments\":\"{}\"}}]}}]}\n");
+        fragmented.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"exec\"}}]}}]}\n");
+        fragmented.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n");
+        assert!(
+            fragmented
+                .tool_proposal_signals()
+                .contains(&ToolProposalSignal::RiskyToolName)
+        );
+
+        let mut oversized = OpenAiSink::default();
+        let name = format!("{}exec", "x".repeat(ToolProposalTracker::MAX_NAME_BYTES));
+        let chunk = OpenAiChunk {
+            tool_calls: vec![ToolCallDelta {
+                index: 0,
+                id: None,
+                name: Some(name),
+                args_fragment: "{}".into(),
+            }],
+            ..OpenAiChunk::default()
+        };
+        oversized.proposals.observe(&chunk);
+        oversized.finish_reason = Some("tool_calls".into());
+        assert_eq!(
+            oversized.proposals.calls[&0].name.as_ref().unwrap().len(),
+            256
+        );
+        assert!(
+            oversized
+                .tool_proposal_signals()
+                .contains(&ToolProposalSignal::UnknownArguments)
+        );
+
+        let mut unnamed = OpenAiSink::default();
+        unnamed.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"\",\"arguments\":\"{}\"}}]}}]}\n");
+        unnamed.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n");
+        assert!(
+            unnamed
+                .tool_proposal_signals()
+                .contains(&ToolProposalSignal::UnknownArguments)
+        );
     }
 }

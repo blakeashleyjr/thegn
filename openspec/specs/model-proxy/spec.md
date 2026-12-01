@@ -478,8 +478,9 @@ names and JSON string values only after a `tool_calls` completion. A known
 shell/command-like tool name SHALL produce a `risky_tool_name` signal, and
 heuristic injection-like phrases in parsed string values SHALL produce an
 `injection_like_content` signal. Missing, malformed, or size-truncated
-arguments SHALL produce `unknown_arguments`; unfinished streams SHALL not be
-classified as completed proposals. The proxy SHALL emit at most one structured
+arguments, missing names, or size-truncated names SHALL produce
+`unknown_arguments`; unfinished streams SHALL not be classified as completed
+proposals. The proxy SHALL emit at most one structured
 signal event per completion and at most 20 events per process-wide minute,
 reporting the number suppressed in the next window. Signal data SHALL contain
 only the worktree, route, and signal categories; argument values and tool-call
