@@ -2274,6 +2274,14 @@ mod tests {
 
     #[test]
     fn bundle_seed_and_pull_round_trip_in_a_git_worktree() {
+        // A headless lane with `--env sprites` is pinned to that explicit env;
+        // the round trip below then exercises the same production bundle
+        // scripts used to seed and pull its worktree.
+        assert_eq!(
+            crate::cmd::agent_spawn::env_choice(Some("sprites"), false, true),
+            crate::cmd::agent_spawn::EnvChoice::Pin("sprites".into())
+        );
+
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         let host = root.path().join("host worktree");
