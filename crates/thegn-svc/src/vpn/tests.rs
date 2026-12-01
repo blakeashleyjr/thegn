@@ -469,6 +469,57 @@ fn share_attestation_refuses_a_same_name_container_with_another_id() {
 
 #[cfg(unix)]
 #[test]
+fn share_attestation_refuses_a_changed_remote_runtime_before_contacting_it() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let worktree = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("wrong-host-contacted");
+    let script_a = dir.path().join("host-a.sh");
+    let script_b = dir.path().join("host-b.sh");
+    let id = "c".repeat(64);
+    std::fs::write(
+        &script_a,
+        format!(r#"if [ "$1" = inspect ]; then printf '%s\n' '{id}'; fi"#),
+    )
+    .unwrap();
+    std::fs::write(
+        &script_b,
+        format!(
+            r#"touch '{}'
+if [ "$1" = inspect ]; then printf '%s\n' '{}'; fi"#,
+            marker.display(),
+            id
+        ),
+    )
+    .unwrap();
+    let host_a = OciRuntime::new(vec!["sh".into(), script_a.display().to_string()]);
+    let host_b = OciRuntime::new(vec!["sh".into(), script_b.display().to_string()]);
+    let recorded =
+        record_sidecar_for_worktree(&host_a, "c-tgvpn", worktree.path(), "remote:host-a").unwrap();
+
+    write_sidecar_record(
+        "c-tgvpn",
+        &SidecarRecord {
+            version: 1,
+            container: "c-tgvpn".into(),
+            prefix: host_b.prefix,
+            id,
+            worktree: recorded.worktree.clone(),
+            generation: recorded.generation,
+            placement: Some("remote:host-b".into()),
+            pending_teardown: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let error = attest_sidecar_for_share("c-tgvpn", worktree.path(), &recorded)
+        .expect_err("a changed host/runtime must not receive share commands");
+    assert!(error.to_string().contains("identity changed"), "{error:#}");
+    assert!(!marker.exists(), "wrong host runtime was contacted");
+}
+
+#[cfg(unix)]
+#[test]
 fn sidecar_record_refuses_a_non_hex_container_id() {
     use thegn_core::testenv::IsolatedState;
 
