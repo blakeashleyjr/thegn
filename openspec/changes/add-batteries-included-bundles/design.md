@@ -2,16 +2,16 @@
 
 ## Current support matrix
 
-| Platform path      | Current state          | Bundle contract                                                                                              |
-| ------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Nix Linux/macOS    | Shipped baseline       | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config          |
-| Standalone Linux   | Implemented; unrehearsed | Opt-in installer mode with pinned Alacritty/font inputs, user-local destinations, preserved existing config, and fixture coverage; clean-host rehearsal remains open |
-| macOS app/launcher | Partial                | App builder accepts Alacritty config; complete terminal/font/binary artifact and clean-host rehearsal remain |
-| Windows            | Undecided              | Must be implemented and rehearsed or explicitly deferred with a bounded issue and fallback                   |
+| Platform path      | Current state            | Bundle contract                                                                                                                                                                                                                                           |
+| ------------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nix Linux/macOS    | Shipped baseline         | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config                                                                                                                                                       |
+| Standalone Linux   | Implemented; unrehearsed | `install.sh --batteries` reuses host Alacritty or builds pinned Alacritty user-locally, verifies and installs the pinned font user-locally, and copies the config only when absent; host dependencies remain delegated; clean-host rehearsal remains open |
+| macOS app/launcher | Partial                  | App builder accepts Alacritty config; complete terminal/font/binary artifact and clean-host rehearsal remain                                                                                                                                              |
+| Windows            | Deferred                 | No batteries components are bundled; host terminal/font/config and source-built binary remain delegated; use a supported x86_64 Linux host; implementation is tracked by THE-140/THE-145                                                                  |
 
-The published matrix must name what is bundled, what is generated user-locally,
-and what is delegated to the host. A path is not supported merely because a
-build script can render an artifact.
+The published matrix in the README names what is bundled, generated
+user-locally, and delegated to the host. A path is not supported merely because
+a build script can render an artifact.
 
 ## Nix reference implementation
 
@@ -23,11 +23,12 @@ existing terminal globally.
 
 ## Remaining platform decisions
 
-Standalone Linux may add an explicit installer flag or adopt an equally
-deterministic package-native artifact, but the opt-in boundary and exact
-terminal/font/config ownership must be machine-testable. macOS must compose the
+Standalone Linux implements the explicit `--batteries` installer mode, with
+fixture coverage for its opt-in boundary and user-local terminal/font/config
+ownership; its clean-host rehearsal remains open. macOS must compose the
 existing launcher/app tooling with the terminal and font into a real artifact.
-Windows requires an explicit product decision; silence is not support.
+Windows batteries support is explicitly deferred to THE-140/THE-145, with a
+supported x86_64 Linux host as the documented fallback.
 
 ## Verification and supply chain
 
