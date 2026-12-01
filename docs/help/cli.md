@@ -14,6 +14,23 @@ a pane inside thegn itself.
 `thegn` with no arguments launches the compositor. The short alias `tg`
 works everywhere.
 
+## Launching the local client
+
+`thegn` and `tg` start the full-screen TUI in the current terminal. There is no
+separate native windowed interface: the desktop launchers open a terminal
+running the same TUI. With the source installer, Linux and BSD get a desktop
+entry (`tg --standalone`, which opens Alacritty); macOS gets a generated
+`~/Applications/thegn.app`, which opens an available terminal emulator or
+Terminal.app. Windows has no native launcher or published binary; use the
+Linux build in WSL2 (see [[wsl2]]).
+
+For browser-assisted pairing, run `thegn serve` on the host, then run
+`thegn pair new --scope read,write` to mint a single-use pairing URL. Open that
+URL in a browser to redeem a client credential. The page pairs a thin client;
+it does not provide a browser version of the TUI. See
+[[daemon-and-sessions#serving-thin-clients]] for scopes, approval, and
+remote-transport setup.
+
 ## The grammar
 
 Noun-verb namespaces mirror the domain model (repo → worktree, with
