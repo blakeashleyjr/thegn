@@ -9,7 +9,7 @@ use crate::compositor::Rect;
 use crate::hydrate::RefreshKind;
 use crate::seg::Tok;
 use thegn_core::config::Config;
-use thegn_core::store::PlacementEventRow;
+use thegn_core::store::{PlacementEventRow, PlacementStore};
 use thegn_core::theme::Hue;
 
 type Sections = Vec<(String, bool, Vec<(String, String)>)>;
@@ -285,7 +285,13 @@ mod tests {
 
     #[test]
     fn placement_engine_disabled_is_unavailable() {
-        let sections = plan_sections("/worktrees/disabled", None);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = Config::default();
+        assert!(!cfg.placement.enabled);
+        let plan = crate::placement_flow::plan(&cfg, "/worktrees/disabled")
+            .expect("disabled placement plan should be readable");
+        assert!(plan.is_none());
+        let sections = plan_sections("/worktrees/disabled", plan);
         assert_eq!(sections[0].0, "Unavailable data");
         assert!(sections[0].1);
         assert!(sections[0].2[1].1.contains("disabled"));
@@ -295,19 +301,32 @@ mod tests {
             Some(crate::placement_flow::PlanOutput {
                 decision: "packed".into(),
                 chosen: "host-a".into(),
-                candidates: vec![crate::placement_flow::PlanCandidate {
-                    host: "host-a".into(),
-                    outcome: "eligible".into(),
-                }],
+                candidates: vec![
+                    crate::placement_flow::PlanCandidate {
+                        host: "host-a".into(),
+                        outcome: "eligible".into(),
+                    },
+                    crate::placement_flow::PlanCandidate {
+                        host: "host-b".into(),
+                        outcome: "insufficient memory".into(),
+                    },
+                ],
             }),
         );
         assert_eq!(planned[0].2[2], ("Chosen".into(), "host-a".into()));
         assert_eq!(planned[1].2[0], ("host-a".into(), "eligible".into()));
+        assert_eq!(
+            planned[1].2[1],
+            ("host-b".into(), "insufficient memory".into())
+        );
     }
 
     #[test]
     fn empty_history_is_unavailable_not_a_plan() {
-        let sections = decision_sections("/worktrees/empty", None);
+        let _state = crate::testenv::IsolatedState::new();
+        let event = read_decision("/worktrees/empty").expect("isolated history should open");
+        assert!(event.is_none());
+        let sections = decision_sections("/worktrees/empty", event.as_ref());
         assert_eq!(sections[0].0, "No recorded decision");
         assert!(sections[0].1);
         assert_eq!(sections[0].2[1].0, "Status");
