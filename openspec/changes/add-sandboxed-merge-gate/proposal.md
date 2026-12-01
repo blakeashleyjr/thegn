@@ -13,10 +13,11 @@ approval.
 
 - New `[merge_queue] gate_sandbox = "off" | "sealed"` (default `off`, the host
   gate). The current implementation defaults to `sealed`; this proposal
-  records the original THE-2200 default. The setting is honoured only from
-  global or trusted-profile config, never a repo overlay.
+  records the original THE-2200 default. The setting comes from global,
+  trusted-profile or trusted workspace configuration; a trusted workspace
+  overlay may raise `off` to `sealed`, but repo-authored overlays cannot set it.
 - With `sealed`, `gate_setup_command`, `gate_command` and `regenerate_command`
-  run through the repo's sealed sandbox: local bwrap only, network none, an
+  run through the repo's sealed sandbox: local Podman or Docker only, network none, an
   allowlisted environment, writable only the gate checkout and its target dir,
   the git common dir read-only.
 - A sandbox that is refused, or fails to start, is an infrastructure hold

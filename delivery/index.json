@@ -567,7 +567,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Sealed merge gate implementation is present and defaults on; unattended merge is not yet enabled in this release pending security review and live verification."
+      "summary": "Sealed merge gate implementation is present and defaults to sealed; unattended merge is not yet enabled in this release pending security review and live verification."
     },
     {
       "change": "add-scm-workflow-customization",

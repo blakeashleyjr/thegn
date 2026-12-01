@@ -4,11 +4,13 @@
 
 ### Requirement: Sealed merge gate
 
-When `[merge_queue] gate_sandbox = "sealed"` (global or trusted-profile config
-only), thegn SHALL run `gate_setup_command`, `gate_command` and
-`regenerate_command` inside the repo's sealed sandbox, with network none, an
-allowlisted environment, and only the gate checkout and its target dir
-writable. thegn MUST NOT run any of them on the host in that mode.
+When `[merge_queue] gate_sandbox = "sealed"` (global, trusted-profile, or
+trusted workspace configuration), thegn SHALL run `gate_setup_command`,
+`gate_command` and `regenerate_command` inside the repo's sealed sandbox, with
+network none, an allowlisted environment, and only the gate checkout and its
+target dir writable. A trusted workspace overlay may raise `off` to `sealed`,
+but repo-authored overlays cannot set this value. thegn MUST NOT run any of
+these commands on the host in sealed mode.
 
 #### Scenario: Sandbox cannot start
 
