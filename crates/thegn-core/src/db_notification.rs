@@ -932,7 +932,18 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, false)
+    }
+
+    /// List bounded dispatch status rows without reading report or note bodies.
+    /// The truncation flag is part of the safety contract: consumers that need
+    /// the complete active set must refuse or report an incomplete result.
+    pub fn list_roster_dispatches_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, false, true)
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
@@ -983,7 +994,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true)
+        self.dispatches_with_status_ordered(statuses, limit, true, false)
     }
 
     fn dispatches_with_status_ordered(
@@ -991,6 +1002,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
         newest_first: bool,
+        roster_projection: bool,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
@@ -1010,8 +1022,19 @@ impl Db {
         } else {
             "dispatched_at_ms ASC, id ASC"
         };
+        let columns = if roster_projection {
+            ROSTER_DISPATCH_COLS
+        } else {
+            DISPATCH_COLS
+        };
+        let mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> =
+            if roster_projection {
+                map_roster_dispatch
+            } else {
+                map_dispatch
+            };
         let sql = format!(
-            "SELECT {DISPATCH_COLS} FROM agent_dispatches \
+            "SELECT {columns} FROM agent_dispatches \
              WHERE status IN ({placeholders}) \
              ORDER BY {ordering} LIMIT ?{limit_placeholder}"
         );
@@ -1024,7 +1047,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
-            .query_map(params_from_iter(values), map_dispatch)?
+            .query_map(params_from_iter(values), mapper)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let truncated = rows.len() > limit;
         rows.truncate(limit);
@@ -1829,6 +1852,52 @@ mod tests {
         let (empty, truncated) = db.list_dispatches_with_status(&[], 1).unwrap();
         assert!(empty.is_empty());
         assert!(!truncated);
+    }
+
+    #[test]
+    fn roster_status_projection_is_bounded_and_omits_report_and_note() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let mut ids = Vec::new();
+        for path in ["/wt/old", "/wt/new"] {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    issue_id: "THE-259",
+                    worktree_path: path,
+                    agent_name: "codex",
+                    stage: Some("code"),
+                    parent_id: None,
+                    session_id: Some(path),
+                    artifact_path: None,
+                    chunk_path: None,
+                })
+                .unwrap();
+            db.update_dispatch_status(id, S::Running).unwrap();
+            db.set_dispatch_report(id, "wide report").unwrap();
+            db.stamp_dispatch_note(id, "wide note").unwrap();
+            ids.push(id);
+        }
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_with_status(&[S::Running], 1)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ids[0]);
+        assert_eq!(rows[0].session_id.as_deref(), Some("/wt/old"));
+        assert!(rows[0].report.is_none());
+        assert!(rows[0].note.is_none());
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_with_status(&[S::Running], 2)
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.report.is_none() && row.note.is_none())
+        );
     }
 
     #[test]

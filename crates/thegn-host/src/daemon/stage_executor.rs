@@ -258,7 +258,7 @@ async fn reconcile() {
     let Some(h) = active() else { return };
     let issues = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<String>> {
         let db = Db::open()?;
-        let (rows, truncated) = db.list_dispatches_with_status(
+        let (rows, truncated) = db.list_roster_dispatches_with_status(
             &[
                 AgentDispatchStatus::Running,
                 AgentDispatchStatus::Done,
