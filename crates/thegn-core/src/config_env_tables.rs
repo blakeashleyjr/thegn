@@ -86,6 +86,67 @@ pub struct EnvSshConfig {
     pub extra_args: Vec<String>,
 }
 
+/// `[env.<name>.builder]` — resource floors for an SSH build host. A zero
+/// value disables that floor; the SSH runner refuses admission when an
+/// enabled floor cannot be measured or is not met.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct EnvBuilderConfig {
+    /// Minimum free RAM in MiB required to start a build. 0 disables the gate.
+    pub min_free_ram_mib: u64,
+    /// Minimum free disk in MiB required to start a build. 0 disables the gate.
+    pub min_free_disk_mib: u64,
+    /// Maximum one-minute load average allowed to start a build. 0 disables it.
+    pub max_load: f64,
+}
+
+impl Default for EnvBuilderConfig {
+    fn default() -> Self {
+        Self {
+            min_free_ram_mib: 0,
+            min_free_disk_mib: 0,
+            max_load: 0.0,
+        }
+    }
+}
+
+impl EnvBuilderConfig {
+    pub(crate) fn validate(&self, prefix: &str) -> Vec<String> {
+        if !self.max_load.is_finite() || self.max_load < 0.0 {
+            return vec![format!(
+                "{prefix}.max_load must be a finite non-negative load average"
+            )];
+        }
+        Vec::new()
+    }
+
+    /// Return the first capacity floor this sample fails, if any.
+    pub fn refusal(&self, headroom: &crate::host_probe::Headroom) -> Option<String> {
+        let free_ram_mib = headroom.mem_available_kb / 1024;
+        if self.min_free_ram_mib > free_ram_mib {
+            return Some(format!(
+                "free RAM {free_ram_mib} MiB is below the {} MiB floor",
+                self.min_free_ram_mib
+            ));
+        }
+        let free_disk_mib = headroom.disk_free_bytes / (1024 * 1024);
+        if self.min_free_disk_mib > free_disk_mib {
+            return Some(format!(
+                "free disk {free_disk_mib} MiB is below the {} MiB floor",
+                self.min_free_disk_mib
+            ));
+        }
+        if self.max_load > 0.0 && headroom.load1_milli as f64 / 1000.0 >= self.max_load {
+            return Some(format!(
+                "one-minute load {:.3} is at or above the {:.3} limit",
+                headroom.load1_milli as f64 / 1000.0,
+                self.max_load
+            ));
+        }
+        None
+    }
+}
+
 impl Default for EnvSshConfig {
     fn default() -> Self {
         EnvSshConfig {
@@ -1026,6 +1087,43 @@ impl Default for PoolConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_resource_floors_fail_closed_at_the_configured_boundaries() {
+        let sample = crate::host_probe::Headroom {
+            cpus: 8,
+            mem_total_kb: 16 * 1024 * 1024,
+            mem_available_kb: 3 * 1024 * 1024,
+            load1_milli: 4000,
+            disk_free_bytes: 9 * 1024 * 1024 * 1024,
+            containers_running: 0,
+        };
+        let limits = EnvBuilderConfig {
+            min_free_ram_mib: 4096,
+            min_free_disk_mib: 10240,
+            max_load: 4.0,
+        };
+        assert!(limits.refusal(&sample).unwrap().contains("free RAM"));
+
+        let ram_ok = crate::host_probe::Headroom {
+            mem_available_kb: 4096 * 1024,
+            ..sample.clone()
+        };
+        assert!(limits.refusal(&ram_ok).unwrap().contains("free disk"));
+
+        let ram_and_disk_ok = crate::host_probe::Headroom {
+            disk_free_bytes: 10_240 * 1024 * 1024,
+            ..ram_ok
+        };
+        assert!(limits.refusal(&ram_and_disk_ok).unwrap().contains("load"));
+
+        let all_ok = crate::host_probe::Headroom {
+            load1_milli: 3999,
+            ..ram_and_disk_ok
+        };
+        assert_eq!(limits.refusal(&all_ok), None);
+        assert_eq!(EnvBuilderConfig::default().refusal(&sample), None);
+    }
 
     #[test]
     fn model_credentials_round_trips_and_defaults_to_none() {
