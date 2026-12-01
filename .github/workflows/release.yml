@@ -3,7 +3,8 @@
 # Trigger: push a `v*` tag (e.g. `v0.1.0-alpha.1`). Builds the `thegn` binary for
 # the supported targets and attaches per-target archives, checksums, provenance,
 # rendered manager metadata, and standalone Linux packages to a GitHub Release.
-# Release publication and external manager repositories are protected manual operations.
+# Release publication is protected manual; Homebrew publication follows it
+# automatically, while the AUR remains a separate protected manual operation.
 # Uses taiki-e/upload-rust-binary-action, whose archive
 # naming (`thegn-<tag>-<target>.{tar.gz,zip}`) matches the `[package.metadata.
 # binstall]` pkg-url in crates/thegn-host/Cargo.toml, so a future `cargo binstall`
@@ -43,7 +44,7 @@ on:
         required: true
         type: string
       operation:
-        description: "Build a draft, publish the verified release, or publish external metadata"
+        description: "Build a draft, publish the verified release and Homebrew, or publish AUR metadata"
         required: true
         type: choice
         default: build
@@ -1171,7 +1172,11 @@ jobs:
             fi
           done
   publish-homebrew:
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' &&
+      (inputs.operation == 'publish-external' ||
+      (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
+    needs: publish-release
     runs-on: ubuntu-latest
     environment: package-publication-homebrew
     outputs:
