@@ -1443,6 +1443,13 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "checks",
             "workflows",
             "builds",
+            "trigger",
+            // The CI panel owns the selected run's rerun/cancel keys. Keep
+            // those actions searchable from the command palette even though
+            // selection remains in the panel itself.
+            "rerun",
+            "retry",
+            "cancel",
         ],
     },
     ActionSpec {

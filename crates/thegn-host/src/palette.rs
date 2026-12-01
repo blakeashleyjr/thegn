@@ -1610,6 +1610,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ci_mutations_are_searchable_from_the_command_palette() {
+        let cfg = thegn_core::config::Config::default();
+        let items = build_command_palette_items(&cfg);
+        let ci = items
+            .iter()
+            .find(|item| item.key == "open-ci")
+            .expect("CI action");
+
+        let mut palette = Palette::new(items);
+        for term in ["trigger", "rerun", "retry", "cancel"] {
+            palette.set_query(term);
+            assert!(
+                palette.matches().iter().any(|item| item.key == "open-ci"),
+                "searching {term:?} does not offer the CI panel: {:?}",
+                palette.matches()
+            );
+        }
+    }
+
     /// Every palette row is either an `Action` (by `ACTION_SPECS` id) or a
     /// user `[[actions]]` entry — no string-keyed back door that bypasses the
     /// keymap registry, `thegn keys list`, the help ratchet and rebinding.
