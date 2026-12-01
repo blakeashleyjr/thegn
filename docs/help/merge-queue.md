@@ -494,16 +494,12 @@ the host without isolation, with access to its environment, files, and network.
 `thegn doctor` lists these under “Host execution (no isolation)”; a non-empty
 failed or errored gate log starts with a line identifying host execution.
 
-Provision it with `gate_setup_command`, which runs first and is **not**
-part of the verdict:
-
-```toml
-[merge_queue]
-gate_setup_command = "pnpm install --frozen-lockfile"
-gate_command = "pnpm test"
-gate_setup_timeout_secs = 1800
-gate_timeout_secs = 3600
-```
+Provision tools and dependencies with `gate_setup_command`, which runs first
+and is **not** part of the verdict. Setup and gate commands must leave the
+source worktree free of untracked and ignored files; put generated files and
+reusable caches in an external output or cache directory instead. A setup
+command that writes into the checkout is an infrastructure error, even if the
+gate command would pass.
 
 `gate_setup_timeout_secs` defaults to `1800` seconds (30 minutes), while
 `gate_timeout_secs` defaults to `3600` seconds. Set either to `0` to disable its
@@ -558,10 +554,12 @@ one of them is about your branch:
   `thegn integrate` and `thegn land` include the same `(phase/class)` pair in
   their gate-error messages.
 
-Before each candidate, a reused gate worktree is cleaned of untracked files;
-ignored files such as build output remain as a warm cache. Its tracked files are
-hashed after setup and checked again after the gate. A changed tracked file
-makes the gate an error, not a pass.
+Before each candidate, a reused gate worktree is cleaned of untracked and
+ignored files. Its tracked files and index are checked after setup and after
+the gate, and both commands must leave the worktree free of untracked and
+ignored files. A changed tracked file or leftover workspace input makes the
+gate an infrastructure error, not a pass. Build caches belong outside the
+worktree.
 
 ## Driving it from an agent pane
 

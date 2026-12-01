@@ -291,6 +291,27 @@ fn index_matches(root: &Path, oid: &str) -> Result<()> {
     Ok(())
 }
 
+/// Setup and gate commands may prepare external caches, but they cannot leave
+/// undeclared inputs in the source checkout. Generated files belong in an
+/// explicitly configured output or cache root outside the worktree.
+fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
+    let status = probe(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=all",
+        ],
+    )?;
+    ensure!(
+        status.is_empty(),
+        "gate setup left untracked or ignored workspace inputs"
+    );
+    Ok(())
+}
+
 /// A pinned OID must mean its original object, not a mutable replacement ref.
 /// Keep this consistent for probes, preparation and fresh-index materialization.
 fn gate_git(root: &Path) -> std::process::Command {
@@ -913,7 +934,7 @@ impl Workspace {
                             "-c",
                             "core.hooksPath=/dev/null",
                             "clean",
-                            "-ffd",
+                            "-ffdx",
                             "-q"
                         ]
                     ),
@@ -960,6 +981,7 @@ impl Workspace {
         workspace.tracked_snapshot = Some(TrackedSnapshot::capture(
             workspace.checkout.worktree.path(),
         )?);
+        verify_no_workspace_inputs(workspace.checkout.worktree.path())?;
         Ok(workspace)
     }
 
@@ -1051,6 +1073,10 @@ impl Workspace {
             .context("gate tracked-path snapshot unavailable")?
             .verify(self.checkout.worktree.path())?;
         index_matches(self.checkout.worktree.path(), &self.oid)
+    }
+
+    fn verify_no_workspace_inputs(&self) -> Result<()> {
+        verify_no_workspace_inputs(self.checkout.worktree.path())
     }
 
     // Cleanup is filesystem-only: descriptor-relative `remove_tree` calls
@@ -1210,6 +1236,7 @@ impl NativeWorkspace {
             common: None,
         };
         this.verify()?;
+        this.verify_no_workspace_inputs()?;
         Ok(this)
     }
 
@@ -1241,6 +1268,10 @@ impl NativeWorkspace {
         self.verify()?;
         self.tracked_snapshot.verify(&self.worktree)?;
         index_matches(&self.worktree, &self.oid)
+    }
+
+    fn verify_no_workspace_inputs(&self) -> Result<()> {
+        verify_no_workspace_inputs(&self.worktree)
     }
 
     /// Record where this gate's commands run. A sealed run needs the git
@@ -1385,6 +1416,10 @@ fn run_native_isolated(
                 poisoned = true;
                 return Err(error);
             }
+            if let Err(error) = workspace.verify_no_workspace_inputs() {
+                poisoned = true;
+                return Err(error);
+            }
             if !setup_passed {
                 return Ok(setup_verdict);
             }
@@ -1394,6 +1429,10 @@ fn run_native_isolated(
         let (verdict, keep) = capture_verdict(output, false, exec_confirmed, &mode);
         poisoned = keep;
         if !keep && let Err(error) = workspace.verify_snapshot() {
+            poisoned = true;
+            return Err(error);
+        }
+        if !keep && let Err(error) = workspace.verify_no_workspace_inputs() {
             poisoned = true;
             return Err(error);
         }
@@ -1465,6 +1504,11 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
                 workspace.poison(&format!("{error:#}"));
                 return Err(error);
             }
+            if let Err(error) = workspace.verify_no_workspace_inputs() {
+                poisoned = true;
+                workspace.poison(&format!("{error:#}"));
+                return Err(error);
+            }
             if !setup_passed {
                 return Ok(setup_verdict);
             }
@@ -1478,6 +1522,10 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
                 workspace.poison(reason);
             }
         } else if let Err(error) = workspace.verify_snapshot() {
+            poisoned = true;
+            workspace.poison(&format!("{error:#}"));
+            return Err(error);
+        } else if let Err(error) = workspace.verify_no_workspace_inputs() {
             poisoned = true;
             workspace.poison(&format!("{error:#}"));
             return Err(error);
