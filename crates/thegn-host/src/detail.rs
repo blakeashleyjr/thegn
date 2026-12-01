@@ -140,6 +140,8 @@ pub enum DetailAction {
     DrillCiRun { run: Box<thegn_core::ci::CiRun> },
     /// Re-run a CI run (all jobs, or `failed` only), off the loop.
     CiRerun { run_id: String, failed: bool },
+    /// Trigger the selected run's workflow with its provider defaults, off the loop.
+    CiTrigger { workflow: String },
     /// Cancel an in-flight CI run, off the loop.
     CiCancel { run_id: String },
     /// Authorize a guarded CI-failure handoff from cached, redacted evidence.
@@ -2360,12 +2362,18 @@ fn badge_detail(
                         note_parts.push(ci_fmt_secs(secs));
                     }
                     // Enter drills into the run's jobs/steps *in the modal*; `o`
-                    // opens the run page; `r`/`R` re-run; `c` cancels an in-flight
+                    // opens the run page; `t` triggers this workflow; `r`/`R` re-run; `c` cancels an in-flight
                     // run. Mutations the provider can't perform are declined off-loop.
                     let mut row = DetailRow::new(marker, glyph, text)
                         .on_enter(DetailAction::DrillCiRun {
                             run: Box::new(r.clone()),
                         })
+                        .action(
+                            't',
+                            DetailAction::CiTrigger {
+                                workflow: r.name.clone(),
+                            },
+                        )
                         .action(
                             'r',
                             DetailAction::CiRerun {
@@ -2399,7 +2407,7 @@ fn badge_detail(
                 })
                 .collect();
             let mut ov = list("CI runs", rows, "no CI runs", 60, 14);
-            ov.hint = Some("↵ view · o open · r/R rerun failed/all · c cancel · g refresh".into());
+            ov.hint = Some("↵ view · o open · t trigger · r/R rerun failed/all · c cancel · g refresh".into());
             Some(ov)
         }
         BarBadge::Ingress => {

@@ -63,6 +63,14 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **THEN** the CI runs panel is offered as the entry point to the selected run
   and its available actions
 
+#### Scenario: Trigger the selected workflow from the CI screen
+- **WHEN** the user presses `t` on a visible CI run in the panel or CI run list
+- **THEN** the selected run's workflow is triggered for the active worktree
+  using provider defaults
+- **AND** the workflow target remains visible while the action runs
+- **AND** unavailable providers and invalid or unsupported workflows report an
+  error without sending a mutation request
+
 ### Requirement: CI refresh runs off the event loop
 
 CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant.

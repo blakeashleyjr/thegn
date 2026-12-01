@@ -455,8 +455,8 @@ pub(crate) fn ci_rerun_scope(
 const CI_ACTION_NOT_STARTED_MESSAGE: &str =
     "ci: another CI action is running (or thegn is quitting); CI action not started";
 
-/// Run a CI mutation (rerun / cancel) off the loop, then pulse a CI refresh so
-/// the badge + panel repaint. The provider is resolved inside the blocking task;
+/// Run a CI mutation (trigger / rerun / cancel) off the loop, then pulse a CI
+/// refresh so the badge + panel repaint. The provider is resolved inside the blocking task;
 /// ops it can't perform are declined with a warning (mirrors `cmd::ci`, keeping
 /// the provider the single authority on capabilities). Non-mutation actions are
 /// ignored here — they're handled inline on the loop.
@@ -490,6 +490,17 @@ pub(crate) fn spawn_ci_action(
         };
         let caps = client.caps();
         let res = match action {
+            DetailAction::CiTrigger { workflow } => {
+                if !caps.trigger {
+                    thegn_core::msg::warn("ci: this provider can't trigger workflows");
+                    return;
+                }
+                if let Err(error) = thegn_svc::ci::validate_workflow_selector(&workflow) {
+                    thegn_core::msg::warn(&format!("ci: invalid workflow selector: {error}"));
+                    return;
+                }
+                client.trigger(&loc, &workflow, &[])
+            }
             DetailAction::CiRerun { run_id, failed } => {
                 let (scope, note) = match ci_rerun_scope(&caps, failed) {
                     Ok(choice) => choice,
@@ -2318,6 +2329,7 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
 /// A transient status line for a CI mutation about to be spawned.
 fn status_for(action: &DetailAction) -> &'static str {
     match action {
+        DetailAction::CiTrigger { .. } => "Triggering selected CI workflow…",
         DetailAction::CiRerun { failed: true, .. } => "Re-running failed CI jobs…",
         DetailAction::CiRerun { .. } => "Re-running CI…",
         DetailAction::CiCancel { .. } => "Cancelling CI run…",
@@ -2456,7 +2468,9 @@ impl CiActionCtx<'_> {
             // and the saved prefs this needs. Unreachable here.
             DetailAction::OpenMonitor { .. } => {}
             DetailAction::DrillCiRun { run } => self.drill_ci_detail(*run, overlay.as_mut()),
-            DetailAction::CiRerun { .. } | DetailAction::CiCancel { .. } => {
+            DetailAction::CiTrigger { .. }
+            | DetailAction::CiRerun { .. }
+            | DetailAction::CiCancel { .. } => {
                 self.spawn_mutation(action)
             }
             DetailAction::CiAutofix { candidate } => self.spawn_autofix(candidate),
@@ -2682,7 +2696,7 @@ impl CiActionCtx<'_> {
     }
 
     /// A `Section::Ci` action key; returns whether it was claimed. `v` drills in,
-    /// `o` opens the run page, `r`/`R` re-run (failed/all), `c` confirms cancel,
+    /// `o` opens the run page, `t` triggers, `r`/`R` re-run (failed/all), `c` confirms cancel,
     /// `g` force-refreshes the run history.
     pub(crate) fn panel_key(
         &mut self,
@@ -2713,6 +2727,15 @@ impl CiActionCtx<'_> {
                 }
                 true
             }
+            KeyCode::Char('t') => {
+                let workflow = crate::panel::sections::ci::display_runs(&self.model.panel)
+                    .get(cursor)
+                    .map(|run| run.name.clone());
+                if let Some(action) = ci_trigger_action(workflow) {
+                    self.spawn_mutation(action);
+                }
+                true
+            }
             KeyCode::Char(c @ ('r' | 'R')) => {
                 if let Some(action) = ci_key_action(c, self.run_id_at(cursor)) {
                     self.spawn_mutation(action);
@@ -2732,6 +2755,10 @@ impl CiActionCtx<'_> {
             _ => false,
         }
     }
+}
+
+fn ci_trigger_action(workflow: Option<String>) -> Option<DetailAction> {
+    workflow.map(|workflow| DetailAction::CiTrigger { workflow })
 }
 
 fn ci_key_action(key: char, run_id: Option<String>) -> Option<DetailAction> {
@@ -3173,6 +3200,12 @@ mod tests {
     #[test]
     fn status_for_describes_ci_mutations_only() {
         assert_eq!(
+            status_for(&DetailAction::CiTrigger {
+                workflow: "release.yml".into()
+            }),
+            "Triggering selected CI workflow…"
+        );
+        assert_eq!(
             status_for(&DetailAction::CiRerun {
                 run_id: "1".into(),
                 failed: true
@@ -3192,6 +3225,17 @@ mod tests {
         );
         // A non-mutation action has no transient status.
         assert_eq!(status_for(&DetailAction::CiRefresh), "");
+    }
+
+    #[test]
+    fn ci_trigger_requires_a_currently_selected_workflow() {
+        assert_eq!(ci_trigger_action(None), None);
+        assert_eq!(
+            ci_trigger_action(Some("build.yml".into())),
+            Some(DetailAction::CiTrigger {
+                workflow: "build.yml".into()
+            })
+        );
     }
 
     #[test]
