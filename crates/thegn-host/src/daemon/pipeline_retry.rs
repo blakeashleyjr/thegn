@@ -6,8 +6,8 @@
 //!
 //! # Scope rules (who the observer may act on)
 //!
-//! - **Nonzero exits only.** Exit 0 is the artifact gate's verdict to make;
-//!   substring matching must never re-read a success as a failure.
+//! - **Nonzero exits only.** Exit 0 is the artifact gate's verdict to make and
+//!   never enters this failure path.
 //! - **No attached clients at exit.** An adopted/grafted pane or a human
 //!   attach means someone was watching, and the pane path or the human owns
 //!   the verdict. The count is read from the tombstone (recorded by the actor
@@ -22,12 +22,13 @@
 //!
 //! # This observer can park a row but never finish one
 //!
-//! Every outcome stamps `waiting_human` + a `note` on the SAME roster row —
-//! never `done`, never `failed`. A retry re-stamps the row's session and
-//! artifact and moves it back to `running` in one expected-state update: one
-//! row cycling through attempts, not a chain of rows. The rule holds absolutely
-//! here, because classifying a *final screen* is inference: this task is
-//! guessing why a worker died and must never turn a guess into a verdict.
+//! An untrusted or unavailable exit category parks the SAME roster row in
+//! `waiting_human` with a note — never `done`, never `failed`. The current
+//! `SessionExit` has no typed category, so every nonzero exit takes that path.
+//! If a future trusted transport category enables retry, it re-stamps the row's
+//! session and artifact and moves it back to `running` in one expected-state
+//! update: one row cycling through attempts, not a chain of rows. This task
+//! never uses terminal text to make that decision or turn a guess into a verdict.
 //!
 //! The daemon as a whole now has exactly one narrow exception, in
 //! [`super::pipeline_reaper`]: it may close a row on `CloseDone`, which fires
@@ -52,8 +53,8 @@
 //!
 //! # Event-driven, zero timers while idle
 //!
-//! The task blocks on the event broadcast feed; no polling, no tickers. The
-//! only sleep is the backoff between a transport failure and its relaunch.
+//! The task blocks on the event broadcast feed; no polling, no tickers. A
+//! future trusted transport retry sleeps only for its configured backoff.
 //! Retry work runs in bounded per-session tasks, never inline in the receive
 //! loop (THE-266). Attempt counters are durable and fenced by dispatch run
 //! generation, so restart and duplicate exit observations cannot reset or
@@ -462,6 +463,13 @@ pub(crate) async fn handle_exit(
     let Some(row) = row else {
         return Ok(());
     };
+
+    // A duplicate exit may arrive after this run was already parked. Preserve
+    // that decision (and its existing note) instead of trying to settle
+    // `waiting_human` a second time; the retry CAS only accepts live rows.
+    if row.status == AgentDispatchStatus::WaitingHuman {
+        return Ok(());
+    }
 
     // 3. SessionExit currently carries only the process code. Final screen
     //    text is attacker-controlled worker output, so it is not consulted as

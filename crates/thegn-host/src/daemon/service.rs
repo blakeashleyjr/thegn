@@ -11353,11 +11353,9 @@ mod tests {
         assert_eq!(repeated.exited_at_ms, first.exited_at_ms);
     }
 
-    /// The transport-retry observer's contract (THE-86), driven as a stub: a
-    /// synthetic nonzero exit on a headless row's session, classified through
-    /// the real tombstone + db + pure core, with NO harness and NO relaunch.
-    /// Every outcome stamps `waiting_human` + a note; the observer NEVER
-    /// writes `done`/`failed` (it can park a row but never finish one).
+    /// The exit observer's contract (THE-86), driven as a stub: a synthetic
+    /// nonzero exit on a headless row's session. It ignores the terminal screen
+    /// and parks because the session event has no typed exit category.
     #[tokio::test]
     async fn transport_retry_observer_stamps_waiting_human_and_note_never_terminal() {
         use crate::daemon::pipeline_retry;
@@ -11382,9 +11380,8 @@ mod tests {
             id
         };
 
-        // The corpse: a transport-failure final screen, nobody attached. (The
-        // agent is aider — no CONTINUE cap — so even a retry decision cannot
-        // reach the relaunch path; the stamps are what this test pins.)
+        // The corpse has transport-looking output, but the screen is untrusted
+        // and nobody was attached. The stamps and human-review park are pinned.
         let tomb = super::super::tombstone::Tombstone {
             attached: 0,
             final_screen: EventFrame::PaneSnapshot {
@@ -11462,7 +11459,7 @@ mod tests {
     /// A concurrent human verdict wins after unknown exit evidence parks
     /// the row; the observer does not launch or overwrite the verdict.
     #[tokio::test]
-    async fn transport_retry_relaunch_skips_a_row_re_driven_during_backoff() {
+    async fn unknown_exit_preserves_a_row_closed_concurrently_after_park() {
         use crate::daemon::pipeline_retry;
         use thegn_core::control_wire::EventFrame;
         use thegn_core::issue::{AgentDispatchStatus as St, NewDispatch};
