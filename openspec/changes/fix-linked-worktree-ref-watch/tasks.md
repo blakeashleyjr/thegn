@@ -1,0 +1,4 @@
+- [x] Accept an absent private `refs/` while requiring shared refs coverage.
+- [x] Re-arm coverage when private refs appear, including during registration.
+- [x] Prove nested private ref writes advance the replacement generation.
+- [ ] Run the focused proof on the supported ARM gate and native Darwin host.

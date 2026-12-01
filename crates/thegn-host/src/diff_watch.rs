@@ -848,6 +848,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
         .iter()
         .map(|e| e.path.clone())
         .chain(git_roots.iter().cloned())
+        .chain(git_roots.iter().map(|r| r.join("refs")))
         .chain(std::iter::once(crate::git_watch::watch_canonical(&cwd)))
         .collect();
     // After registration: every directory directly under a non-recursively
@@ -872,11 +873,12 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     let revive_wake = wake.clone();
     let new_watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
-            let vouched = guard.cov.vouches();
+            let was_withdrawn = guard.cov.withdrawn.load(Ordering::SeqCst);
             guard.cov.observe(&res, &rules);
-            // The claim was live and this very event withdrew it: re-register once.
-            if vouched
-                && !guard.cov.vouches()
+            // This event withdrew coverage: re-register once. This also handles
+            // a directory appearing during initial registration, before publish.
+            if !was_withdrawn
+                && guard.cov.withdrawn.load(Ordering::SeqCst)
                 && let Some(r) = &revive
             {
                 r.fire(&revive_cwd, &revive_tx, &revive_wake);
@@ -1042,6 +1044,8 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     // pane-driven ref/index writes unobserved, so it withholds the coverage
     // claim below (the refresh itself keeps today's best-effort behaviour).
     let mut external_ok = true;
+    let mut private_refs: Option<PathBuf> = None;
+    let mut private_refs_watched = false;
     for root in [git_dir.as_ref(), common_dir.as_ref()]
         .into_iter()
         .flatten()
@@ -1050,14 +1054,98 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
             continue;
         }
         external_ok &= nw.watch(root, RecursiveMode::NonRecursive).is_ok();
-        // Reflog is best-effort (absent when `core.logAllRefUpdates` is off);
-        // refs/ carries every ref and `refs/stash`, so it must register.
+        // Reflog is best-effort (absent when `core.logAllRefUpdates` is off).
         let _ = nw.watch(&root.join("logs"), RecursiveMode::Recursive); // best-effort: watch registration: reflog may legitimately not exist; refs/ below is the state-bearing watch
-        external_ok &= nw
-            .watch(&root.join("refs"), RecursiveMode::Recursive)
-            .is_ok();
+        let refs = root.join("refs");
+        // A linked worktree's private gitdir may legitimately have no refs/
+        // directory yet. Its nonrecursive gitdir watch above observes creation;
+        // Coverage withdraws on that new directory and the Reviver rebuilds
+        // recursively before publishing a replacement claim. The common dir's
+        // refs remain mandatory because they hold shared branches and tags.
+        let private_git_dir = git_dir.as_ref().is_some_and(|git| {
+            git == root && common_dir.as_ref().is_some_and(|common| common != git)
+        });
+        if private_git_dir {
+            private_refs = Some(refs.clone());
+        }
+        match std::fs::metadata(&refs) {
+            Ok(metadata) if metadata.is_dir() => {
+                if let Err(error) = nw.watch(&refs, RecursiveMode::Recursive) {
+                    external_ok = false;
+                    tracing::debug!(
+                        target: "thegn::hydrate",
+                        worktree = %cwd.display(),
+                        path = %refs.display(),
+                        %error,
+                        "external Git refs watch registration failed"
+                    );
+                } else if private_git_dir {
+                    private_refs_watched = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && private_git_dir => {
+                tracing::debug!(
+                    target: "thegn::hydrate",
+                    worktree = %cwd.display(),
+                    path = %refs.display(),
+                    "private Git refs directory is absent; watching its parent for creation"
+                );
+            }
+            Err(error) => {
+                external_ok = false;
+                tracing::debug!(
+                    target: "thegn::hydrate",
+                    worktree = %cwd.display(),
+                    path = %refs.display(),
+                    %error,
+                    "external Git refs watch registration failed"
+                );
+            }
+            Ok(_) => {
+                external_ok = false;
+                tracing::debug!(
+                    target: "thegn::hydrate",
+                    worktree = %cwd.display(),
+                    path = %refs.display(),
+                    "external Git refs path is not a directory"
+                );
+            }
+        }
         // Shared `info/exclude` changes what `status` lists as untracked.
         let _ = nw.watch(&root.join("info"), RecursiveMode::NonRecursive); // best-effort: watch registration: info/ is optional; its absence means no exclude file to watch
+    }
+    // A private refs directory can be created after its initial metadata probe
+    // but before the final FSEvents stream restart. Reconcile that gap before
+    // publishing coverage; the parent watch remains the safe fallback if it is
+    // still absent.
+    if let Some(refs) = private_refs {
+        match std::fs::metadata(&refs) {
+            Ok(metadata) if metadata.is_dir() && !private_refs_watched => {
+                if let Err(error) = nw.watch(&refs, RecursiveMode::Recursive) {
+                    external_ok = false;
+                    tracing::debug!(
+                        target: "thegn::hydrate",
+                        worktree = %cwd.display(),
+                        path = %refs.display(),
+                        %error,
+                        "private Git refs watch registration failed during reconciliation"
+                    );
+                }
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                external_ok = false;
+                tracing::debug!(
+                    target: "thegn::hydrate",
+                    worktree = %cwd.display(),
+                    path = %refs.display(),
+                    %error,
+                    "private Git refs reconciliation failed"
+                );
+            }
+            Ok(_) => external_ok = false,
+        }
     }
     // The generation is a claim "nothing under this worktree changed without an
     // event". It is only made when that is true: the full plan registered
@@ -1396,6 +1484,74 @@ mod tests {
         advances(&wt, "a ref created from another worktree", || {
             git(&r, &["branch", "zzz", "main"])
         });
+    }
+
+    #[test]
+    fn absent_private_refs_rearms_before_nested_refs_are_claimed() {
+        let base = scratch("linked-refs-created");
+        let main = repo(&base, "main", true);
+        let wt = base.join("wt");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
+        );
+        let wt = crate::git_watch::watch_canonical(&wt);
+        let (git_dir, common_dir) = resolve_git_dirs(&wt);
+        let git_dir = git_dir.expect("linked gitdir resolves");
+        let common_dir = common_dir.expect("common gitdir resolves");
+        let private_refs = git_dir.join("refs");
+        assert!(
+            common_dir.join("refs").is_dir(),
+            "shared refs remain mandatory"
+        );
+        match std::fs::remove_dir_all(&private_refs) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove private refs {}: {error}", private_refs.display()),
+        }
+
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let (wtx, mut wrx) = tokio_mpsc::unbounded_channel();
+        let watcher = build_diff_watcher(
+            &wt,
+            RefreshSink {
+                tx,
+                wake: Arc::new(|| {}),
+                revive: Some(Reviver::new(wtx)),
+            },
+        )
+        .expect("absent private refs can be covered through the gitdir root watch");
+        assert!(print(&wt).is_some(), "initial root-watch claim publishes");
+
+        std::fs::create_dir_all(private_refs.join("worktree")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rebuilt = loop {
+            if let Ok((path, watcher)) = wrx.try_recv() {
+                assert_eq!(path, wt);
+                break watcher;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "refs creation did not rearm coverage"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let claimed = print(&wt).expect("rebuilt recursive refs watch publishes");
+        let ref_file = private_refs.join("worktree/probe");
+        std::fs::write(&ref_file, "0000000000000000000000000000000000000000\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if print(&wt).is_some_and(|now| now != claimed) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "nested private ref write was not observed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        drop((watcher, rebuilt));
     }
 
     /// A no-op fetch only rewrites FETCH_HEAD (the startup auto-fetch on an
