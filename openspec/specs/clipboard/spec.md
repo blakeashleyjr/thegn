@@ -12,11 +12,11 @@ When an explicit paste action finds an image (and no text) on the system
 clipboard, thegn SHALL read the image once via the platform clipboard tools
 (PNG interchange), fully decode and validate it as a PNG within bounded
 dimensions and decoder allocation, write it to a drop location as a
-generated-name file, and paste the file's absolute path into the focused pane through the existing
-bracketed-paste hardening. For a pane whose worktree is **local**, the drop
-location is thegn's local paste directory; for a pane whose worktree is
-**remote**, the bytes SHALL stream over the worktree's existing ssh control
-channel (multiplexed `SshTarget`/`GitLoc` transport — no scp/sftp dependency)
+generated-name file, and paste the file's absolute path into the focused pane
+through the existing bracketed-paste hardening. For a pane whose worktree is
+**local**, the drop location is thegn's local paste directory. For a pane whose
+worktree is **remote**, the bytes SHALL stream over the worktree's existing
+ssh control channel (multiplexed `SshTarget`/`GitLoc` transport — no scp/sftp dependency)
 into a confined remote drop directory, and the **remote** path is pasted.
 Filenames MUST be thegn-generated (clipboard-supplied metadata is never
 used); the whole read/transfer flow MUST run off the event loop with the

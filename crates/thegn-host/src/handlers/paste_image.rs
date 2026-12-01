@@ -583,6 +583,21 @@ mod tests {
     }
 
     #[test]
+    fn drop_rejects_invalid_png_before_resolving_or_writing() {
+        let wt = tempfile::tempdir().unwrap();
+        let result = drop_bytes(
+            wt.path(),
+            &ClipboardConfig::default(),
+            "img-test-invalid.png",
+            b"not a png",
+        );
+
+        assert!(matches!(result, Err(ref message) if message.contains("clipboard PNG is invalid")));
+        assert_eq!(std::fs::read_dir(wt.path()).unwrap().count(), 0);
+        assert!(!local_drop_dir().join("img-test-invalid.png").exists());
+    }
+
+    #[test]
     fn drop_writes_locally_for_a_readable_local_worktree() {
         let _state = crate::testenv::IsolatedState::with_runtime_dir();
         let _db = thegn_core::db::Db::open().unwrap();
@@ -627,7 +642,9 @@ mod tests {
     fn resolve_failures_paste_nothing_and_name_the_cause() {
         let (p, msg) = resolve(PasteImageOutcome::NoImage);
         assert!(p.is_none());
-        assert!(msg.contains("clipboard reader unavailable") && msg.contains("Windows: PowerShell"));
+        assert!(
+            msg.contains("clipboard reader unavailable") && msg.contains("Windows: PowerShell")
+        );
 
         let (p, msg) = resolve(PasteImageOutcome::TooLarge {
             bytes: 11 * 1024 * 1024,
