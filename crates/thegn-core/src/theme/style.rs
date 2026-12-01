@@ -204,4 +204,71 @@ mod tests {
             "color removal remains the painter's job",
         );
     }
+
+    #[test]
+    fn every_semantic_token_uses_the_palette_resolver() {
+        let palette = Palette::default();
+        let depth = ColorDepth::Truecolor;
+
+        for slot in PaletteSlot::ALL {
+            assert_eq!(
+                palette.resolve_style(StyleToken::Slot(slot), depth),
+                parse_rgb(palette.slot(slot)),
+                "slot {}",
+                slot.label()
+            );
+        }
+        for hue in Hue::ALL {
+            assert_eq!(
+                palette.resolve_style(StyleToken::Hue(hue), depth),
+                parse_rgb(palette.hue(hue))
+            );
+        }
+        for level in 0..=u8::MAX {
+            assert_eq!(
+                palette.resolve_style(StyleToken::Heat(level), depth),
+                parse_rgb(palette.heat(usize::from(level)))
+            );
+        }
+        assert_eq!(
+            palette.resolve_style(StyleToken::SelAccent, depth),
+            parse_rgb(&palette.sel_accent())
+        );
+        assert_eq!(
+            palette.resolve_style(StyleToken::Sel(Hue::Magenta, 13), depth),
+            parse_rgb(&palette.sel(Hue::Magenta, 0.13))
+        );
+        for ramp in RampId::ALL {
+            for level in 0..=7 {
+                assert_eq!(
+                    palette.resolve_style(StyleToken::Ramp(ramp, level), depth),
+                    parse_rgb(&palette.ramp_level(ramp, level))
+                );
+            }
+            for (level, band) in [(0, Band::Normal), (5, Band::Warn), (7, Band::Crit)] {
+                assert_eq!(
+                    palette.resolve_style(StyleToken::Ramp(ramp, level), ColorDepth::Ansi16),
+                    parse_rgb(palette.band(ramp, band))
+                );
+            }
+        }
+        for role in SeriesRole::ALL {
+            assert_eq!(
+                palette.resolve_style(StyleToken::Series(role), depth),
+                parse_rgb(palette.series(role))
+            );
+        }
+        for role in StateRole::ALL {
+            assert_eq!(
+                palette.resolve_style(StyleToken::State(role), depth),
+                parse_rgb(palette.state(role))
+            );
+        }
+        for role in OwnerRole::ALL {
+            assert_eq!(
+                palette.resolve_style(StyleToken::Owner(role), depth),
+                parse_rgb(palette.owner(role))
+            );
+        }
+    }
 }
