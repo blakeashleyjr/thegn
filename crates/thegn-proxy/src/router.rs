@@ -920,7 +920,65 @@ fn finalize_closure(
             Some(ttfb_ms),
         );
         put_audit_row(&state, &row);
+        if !stats.tool_proposal_signals.is_empty()
+            && let Some(suppressed) = signal_log_permit()
+        {
+            let signals: Vec<_> = stats
+                .tool_proposal_signals
+                .iter()
+                .map(|signal| signal.as_str())
+                .collect();
+            tracing::warn!(
+                target: "thegn::proxy::tool_signal",
+                worktree = identity.worktree(),
+                route = %route_name,
+                signals = ?signals,
+                suppressed_previous_window = suppressed,
+                "completed tool proposal flagged for review"
+            );
+        }
     }
+}
+
+/// Process-wide cap on review-signal log events; no proposal content is retained.
+struct SignalLogWindow {
+    started: Instant,
+    emitted: u8,
+    suppressed: u64,
+}
+
+impl SignalLogWindow {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+    const MAX_EVENTS: u8 = 20;
+
+    fn permit(&mut self, now: Instant) -> Option<u64> {
+        if now.duration_since(self.started) >= Self::PERIOD {
+            let suppressed = self.suppressed;
+            self.started = now;
+            self.emitted = 1;
+            self.suppressed = 0;
+            return Some(suppressed);
+        }
+        if self.emitted >= Self::MAX_EVENTS {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.emitted += 1;
+        Some(0)
+    }
+}
+
+fn signal_log_permit() -> Option<u64> {
+    use std::sync::{Mutex, OnceLock};
+    static WINDOW: OnceLock<Mutex<SignalLogWindow>> = OnceLock::new();
+    let window = WINDOW.get_or_init(|| {
+        Mutex::new(SignalLogWindow {
+            started: Instant::now(),
+            emitted: 0,
+            suppressed: 0,
+        })
+    });
+    window.lock().ok()?.permit(Instant::now())
 }
 
 /// Synthesizes an Anthropic SSE event stream from a buffered OpenAI completion.
@@ -1125,11 +1183,27 @@ fn parse_usage(body: &[u8]) -> Usage {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use thegn_core::db::Db;
     use thegn_core::proxy::creds::{CredPool, KeyStrategy};
     use thegn_core::proxy::ratelimit::RatePolicy;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn signal_log_window_caps_storm_and_reports_suppressed_count() {
+        let start = Instant::now();
+        let mut window = SignalLogWindow {
+            started: start,
+            emitted: 0,
+            suppressed: 0,
+        };
+        for _ in 0..SignalLogWindow::MAX_EVENTS {
+            assert_eq!(window.permit(start), Some(0));
+        }
+        assert_eq!(window.permit(start), None);
+        assert_eq!(window.permit(start), None);
+        assert_eq!(window.permit(start + SignalLogWindow::PERIOD), Some(2));
+    }
 
     fn proxy_state(relay: crate::relay::RelayConfig) -> SharedState {
         proxy_state_with_deadlines(relay, crate::state::UpstreamDeadlines::default())
