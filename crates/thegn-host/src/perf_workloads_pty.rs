@@ -927,6 +927,7 @@ fn run_interactive_contention(case: &'static str) {
         let mut hydration_gen = 0_u64;
         let mut staged = Vec::new();
         let mut switch_operations = Vec::new();
+        let input_replay_started = Instant::now();
         let worktree_names = session
             .worktrees
             .iter()
@@ -936,6 +937,15 @@ fn run_interactive_contention(case: &'static str) {
             .into_iter()
             .enumerate()
         {
+            let scheduled_at = Duration::from_millis(scheduled_at_ms);
+            if let Some(delay) = scheduled_at.checked_sub(input_replay_started.elapsed()) {
+                std::thread::sleep(delay);
+            }
+            let input_elapsed_ms = input_replay_started.elapsed().as_millis();
+            assert!(
+                input_elapsed_ms >= u128::from(scheduled_at_ms),
+                "synthetic input must not run before its scheduled offset"
+            );
             let input_at = Instant::now();
             assert!(
                 crate::run::activate_worktree_tab_key(&mut session, &key),
@@ -945,6 +955,7 @@ fn run_interactive_contention(case: &'static str) {
             switch_operations.push(serde_json::json!({
                 "sequence": operation + 1,
                 "scheduled_at_ms": scheduled_at_ms,
+                "input_elapsed_ms": input_elapsed_ms,
                 "input": key,
                 "selected_worktree": session.active_group().expect("selected worktree").name.clone(),
                 "selection_latency_us": selection_latency_us
@@ -1106,6 +1117,7 @@ mod tests {
         let first = timestamped_tab_inputs(644, &worktrees);
         assert_eq!(timestamped_tab_inputs(644, &worktrees), first);
         assert_eq!(first.len(), 5);
+        assert!(first.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(
             first.last().map(|(_, key)| key.as_str()),
             Some("tab:fixture/1")
