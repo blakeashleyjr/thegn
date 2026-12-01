@@ -58,7 +58,7 @@ In plain terms:
   language servers run on the host in this alpha. The ⚠ table in
   [[sandbox-security-model]] lists each launch.
 - Network allow and block lists are advisory except on the Sprites and Vercel
-  providers (dev channel). Only `network = "none"` (and so `sealed`) is
+  providers. Only `network = "none"` (and so `sealed`) is
   enforced locally.
 
 `[sandbox] profile` picks a bundle of isolation knobs. Set it globally,

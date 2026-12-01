@@ -93,9 +93,9 @@ The dry run reads the live database, including changes still in its
 write-ahead log, without writing it; it refuses a non-empty log without its
 `-shm` index.
 
-Some of these are dev-channel only (`host`, `placement`, `serve --iroh-direct`,
-`pair direct`) — see [[release-channels]]. `serve`, `attach`, `pair`,
-`session` and `events` are stable.
+Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
+`pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and
+`events`; see [[release-channels]].
 
 `thegn api` is the capability catalog as a client: `api list` prints every
 capability (scope, surfaces), `api schema` the control wire contract, and
@@ -195,7 +195,7 @@ changes.
 The custody ledger refuses symlinked rows, rows with more than one hard link,
 rows larger than 64 KiB, inventories with more than 1024 rows, and custody
 directories that are not owner-only; the refusal names the problem.
-On the dev channel, provisioning an instance is refused while its managed SSH
+Provisioning an instance is refused while its managed SSH
 key rotation is unfinished. The message points to `thegn secret ssh rotate`;
 nothing is changed.
 Keyring operations run on one worker. While an earlier keyring call is stuck
@@ -264,8 +264,7 @@ the printed direct address. Transfer the file securely. On the receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
-`thegn pair revoke <pairing-id>` continues to revoke the token. This is a
-dev-channel feature.
+`thegn pair revoke <pairing-id>` continues to revoke the token.
 
 ## Which worktree am I acting on?
 
@@ -580,29 +579,28 @@ read recorded state, instead of showing an empty result. `thegn forward stop
 <port>` also says when no forward was recorded for that container port and
 nothing was removed.
 
-On the dev channel, `thegn host rm <name>` refuses without removing anything
+`thegn host rm <name>` refuses without removing anything
 if it cannot read the host's placement tenants, and `thegn placement list`
 reports an error if it cannot read recorded state instead of showing an empty
-result. On the dev channel, `thegn placement plan` uses the worktree's pinned
+result. `thegn placement plan` uses the worktree's pinned
 environment or its workspace default; if that selection or the state database
 cannot be read, it exits with the cause when a non-local environment, pinned
 host or placement engine is configured.
 
-On the dev channel, when `[placement]` autoscale creates a host, the worktree
+When `[placement]` autoscale creates a host, the worktree
 is reserved there. If the host definition cannot be read or it has no free
 slot, placement stops once under `on_exhaustion` and names the host instead of
 creating more hosts. If an idle autoscale host cannot be removed because its
 token or ledger record is unavailable, or the destroy fails, thegn warns each
 time; while the UI runs it shows one status line and toast per host, naming the
 provider and saying the host keeps running and billing.
-On the dev channel, scale-down also keeps and warns by name about an engine
+Scale-down also keeps and warns by name about an engine
 host whose tenant count or last use cannot be read, or whose creation time and
 use are both unrecorded; it never treats that missing age as idle.
 
 `thegn fleet list [--env <name>] [--all] [--json]` lists every
-sandbox the configured `[env.<name>]` providers report (on the stable channel
-that is Sprites and Vercel environments only; the other providers need the dev
-channel), one row per sandbox
+sandbox the configured `[env.<name>]` providers report (Sprites and Vercel
+environments; other providers are not listed on stable), one row per sandbox
 with its state, size, region, age, hourly rate, accrued cost and owning
 worktree. A sandbox no worktree records is marked `ORPHAN`; a sandbox a
 worktree records but the provider no longer lists appears under "Recorded, not

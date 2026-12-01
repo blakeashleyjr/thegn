@@ -280,7 +280,8 @@ mod doc_drift {
     }
 
     #[test]
-    fn dev_channel_verbs_are_tagged_in_cli_md() {
+    fn remote_offload_verbs_are_listed_in_cli_md() {
+        // Remote offload is stable (THE-2633): the rows exist and carry no dev tag.
         for verb in ["host", "placement", "fleet"] {
             let token = format!("`{verb}`");
             let row = CLI_DOC
@@ -288,8 +289,8 @@ mod doc_drift {
                 .find(|line| line.contains(token.as_str()))
                 .unwrap_or_else(|| panic!("Grammar table has no row for `{verb}`"));
             assert!(
-                row.contains("dev"),
-                "Grammar table row for `{verb}` must identify its dev channel: {row}"
+                !row.contains("(dev)"),
+                "Grammar table row for `{verb}` must not tag it dev-only: {row}"
             );
         }
     }

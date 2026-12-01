@@ -60,7 +60,7 @@ reproducible problems that are not listed here.
   loopback bind and refuses non-loopback plaintext unless the explicit unsafe
   override is enabled. Use a same-host TLS terminator or an encrypted tunnel
   for remote access; bearer credentials do not provide confidentiality.
-- **`route_to_host` (dev channel) may hold off-host provider worktrees from
+- **`route_to_host` may hold off-host provider worktrees from
   automatic draining.** If the host cannot verify the provider source, it holds
   the row for review rather than folding it. See
   [`docs/help/merge-queue.md`](docs/help/merge-queue.md#across-hosts).
@@ -92,12 +92,11 @@ reproducible problems that are not listed here.
   accepted by config, not implemented, never selected.
 - Provider placements without an enforceable isolation request are reported as
   `provider-managed (unverified)`; their isolation is not verified by thegn.
-- Kubernetes placement, direct Iroh, the `providers`, and `placement`
-  subsystems are dev-channel only (experimental); their hardening and behavior
-  are not public-alpha promises. Sprites and Vercel environments (and `thegn
-job run` on them), SSH/mosh remote workspaces and `thegn serve`/`attach`/
-  `pair` client/server mode are the exception and are supported on the stable
-  channel. Observe
+- Remote offload (Sprites and Vercel environments and `thegn job run` on
+  them, SSH/mosh remote workspaces, host placement, and `thegn serve`/`attach`/
+  `pair` client/server mode) is supported on the stable channel. Kubernetes
+  placement, direct Iroh and providers other than Sprites and Vercel have no
+  recorded live verification on this release. Observe
   dashboards and plugin app tabs are available on the stable channel; plugin
   processes are native and unsandboxed.
 

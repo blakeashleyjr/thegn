@@ -66,7 +66,7 @@ The Home Manager and nix-darwin modules default `programs.thegn.package` to
 `.#default`. Stable-channel builds support Sprites, Vercel and SSH/mosh remote
 environments; provider environments are opt-in and need their credentials. The
 adjacent bridge, where the package supplies one, serves those environments.
-Other provider features and experimental remote features remain dev-channel
+Other providers are not live-verified; the Lead meta agent remains dev-channel
 only.
 
 ## Platform limits

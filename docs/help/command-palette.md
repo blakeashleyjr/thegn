@@ -43,7 +43,7 @@ chord). Type to filter, `↵` runs, `Esc` closes, `Tab` cycles modes.
   project.
 - **New environment…** — the add-environment wizard (`[env.<name>]`). It
   offers only what the channel allows: `local`, `ssh`, `sprites` and `vercel`
-  on stable; also the other cloud providers on the dev channel.
+  on stable; the other cloud providers are offered on the dev channel only.
 - **Welcome tour…** — reopen the first-run [[onboarding]] tour (theme,
   sandbox tier, default agent, key drill). Press `a` on its first screen for
   the classic setup wizard (forge auth, issue trackers, hosts), which

@@ -1901,10 +1901,10 @@ mod dev_env_daemon_tests {
             "[env.box]\nplacement = \"ssh\"\n\n[env.pod]\nplacement = \"k8s\"\n\n[env.m0]\nplacement = \"provider\"\n\n[env.here]\nplacement = \"local\"\n\n[env.spr]\nplacement = \"provider\"\n[env.spr.provider]\nprovider = \"sprites\"\n\n[env.vsb]\nplacement = \"provider\"\n[env.vsb.provider]\nprovider = \"vercel\"\n",
         )
         .expect("config parses");
-        // Plain ssh/mosh envs are stable; Kubernetes is not.
+        // Remote offload is stable (THE-2633): no env is dropped by channel.
         assert!(!env_dropped_by_channel(&cfg, "box", Channel::Stable));
-        assert!(env_dropped_by_channel(&cfg, "pod", Channel::Stable));
-        assert!(env_dropped_by_channel(&cfg, "m0", Channel::Stable));
+        assert!(!env_dropped_by_channel(&cfg, "pod", Channel::Stable));
+        assert!(!env_dropped_by_channel(&cfg, "m0", Channel::Stable));
         assert!(!env_dropped_by_channel(&cfg, "here", Channel::Stable));
         assert!(!env_dropped_by_channel(&cfg, "missing", Channel::Stable));
         // Sprites and Vercel graduated to stable: no dev-daemon refusal.

@@ -412,8 +412,8 @@ pub fn section_gate(
         Section::PrQueue if !cfg.pr_queue.enabled => {
             SectionGate::Off("set [pr_queue] enabled = true")
         }
-        // Environments lists the (channel-clamped) `[env.*]` table, which keeps
-        // Sprites and Vercel on stable; the `[host.*]` pool stays dev-only.
+        // Providers graduated to stable (THE-2633); this arm only fires if the
+        // feature is ever demoted again.
         Section::Hosts if !Feature::Providers.allowed_in(channel) => {
             SectionGate::Off("dev-channel only — run with THEGN_CHANNEL=dev")
         }
@@ -2725,12 +2725,12 @@ mod tests {
     }
 
     #[test]
-    fn hosts_hidden_on_stable_but_environments_shown() {
+    fn hosts_and_environments_shown_on_stable() {
         use thegn_core::channel::Channel;
         let cfg = thegn_core::config::Config::default();
         let stable = resolve_order_in(&cfg, Channel::Stable);
-        assert!(!stable.contains(&Section::Hosts));
-        // Sprites and Vercel envs are stable, so their section is too.
+        // Remote offload is stable (THE-2633), so Hosts and Environments are too.
+        assert!(stable.contains(&Section::Hosts));
         assert!(stable.contains(&Section::Environments));
         let dev = resolve_order_in(&cfg, Channel::Dev);
         assert!(dev.contains(&Section::Hosts));

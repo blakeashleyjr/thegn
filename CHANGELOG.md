@@ -13,6 +13,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- Remote offload (Sprites and Vercel envs, placement) is stable: it works on the stable channel by default.
 - Restart the daemon after upgrading: schema v123 quarantines invalid legacy pipeline lease identities and constrains new stored names and owners. (THE-506)
 
 ### Fixed

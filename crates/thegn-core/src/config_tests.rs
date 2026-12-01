@@ -3571,20 +3571,22 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
 
-    // Every gated master toggle is forced off.
-    assert!(!cfg.placement.enabled);
-    // SSH remotes ship on stable, so `[sandbox.remote]` survives the clamp.
+    // Remote offload (Remote/Providers/Placement) is stable (THE-2633), so
+    // its config survives the clamp.
+    assert!(cfg.placement.enabled);
     assert_eq!(cfg.sandbox.remote.host, "box.example");
-    assert!(cfg.host.is_empty());
+    assert!(!cfg.host.is_empty());
+    for feature in [Feature::Remote, Feature::Providers, Feature::Placement] {
+        assert!(feature.allowed_in(Channel::Stable), "{feature}");
+        assert!(!clamped.contains(&feature), "{feature}");
+    }
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
     assert!(cfg.lead.is_none());
     assert!(clamped.contains(&Feature::Lead));
-    // Every gated feature that changed reports as clamped; SSH remotes are
-    // stable now, so `Remote` has nothing to drop here.
-    assert!(!clamped.contains(&Feature::Remote));
-    assert_eq!(clamped.len(), 3);
+    // Only the still-experimental Lead reports as clamped.
+    assert_eq!(clamped, [Feature::Lead]);
     assert!(!clamped.contains(&Feature::Observe));
     assert!(!clamped.contains(&Feature::PluginApps));
 
@@ -3691,13 +3693,13 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
     let clamped = cfg.clamp_to_channel(Channel::Stable);
     assert_eq!(
         cfg.env.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["box", "plain"]
+        ["box", "fly", "hinted", "plain", "pod"]
     );
-    // Plain ssh/mosh envs are stable; the Kubernetes pod is not.
-    assert!(clamped.contains(&Feature::Remote));
-    assert!(clamped.contains(&Feature::Providers));
-    // The Providers arm clears `[host.*]` (WS09-P1-05 relies on it).
-    assert!(cfg.host.is_empty());
+    // Remote and Providers are stable: nothing is clamped on stable.
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
+    assert!(Feature::Providers.allowed_in(Channel::Stable));
+    assert!(!cfg.host.is_empty());
 
     let mut dev = Config {
         env: BTreeMap::from([
@@ -3763,20 +3765,18 @@ fn k8s_only_config() -> Config {
 }
 
 #[test]
-fn clamp_removes_k8s_envs_in_stable() {
+fn clamp_keeps_k8s_envs_in_stable() {
     use crate::channel::{Channel, Feature};
     let mut cfg = k8s_only_config();
     let clamped = cfg.clamp_to_channel(Channel::Stable);
-    assert!(
-        cfg.env.is_empty(),
-        "{:?}",
-        cfg.env.keys().collect::<Vec<_>>()
-    );
-    assert!(clamped.contains(&Feature::Remote), "{clamped:?}");
+    // Remote offload is stable (THE-2633), so placement envs survive.
+    assert!(cfg.env.contains_key("k"));
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
 }
 
 #[test]
-fn stable_clamp_keeps_sprites_and_vercel_envs_but_not_other_providers() {
+fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     use crate::channel::{Channel, Feature};
     use crate::config::EnvProviderKind;
 
@@ -3793,17 +3793,13 @@ fn stable_clamp_keeps_sprites_and_vercel_envs_but_not_other_providers() {
 [sandbox.remote]\nhost = \"ssh.example\"\n";
     let mut stable: Config = toml::from_str(source).expect("config parses");
     let clamped = stable.clamp_to_channel(Channel::Stable);
-    // Plain ssh/mosh envs and `[sandbox.remote]` are stable; Kubernetes, other
-    // providers (also over ssh) and bare provider envs are dropped.
-    assert_eq!(
-        stable.env.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["box", "here", "spr", "vsb"]
-    );
+    // Remote/Providers are stable (THE-2633): nothing is dropped.
+    assert_eq!(stable.env.len(), 9);
     assert_eq!(stable.sandbox.remote.host, "ssh.example");
-    // The other providers (and the managed pool) are still dev-only.
-    assert!(clamped.contains(&Feature::Providers), "{clamped:?}");
-    assert!(clamped.contains(&Feature::Remote), "{clamped:?}");
-    assert!(!Feature::Providers.allowed_in(Channel::Stable));
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Providers.allowed_in(Channel::Stable));
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
+    assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
     let stable_kinds = [
         EnvProviderKind::Custom,

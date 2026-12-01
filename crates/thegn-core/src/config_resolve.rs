@@ -3405,16 +3405,17 @@ mod tests {
     }
 
     #[test]
-    fn stable_clamp_turns_a_dev_only_default_env_into_an_unresolved_selection() {
+    fn stable_clamp_keeps_a_provider_default_env_resolvable() {
         use crate::channel::{Channel, Feature};
         use crate::placement::Placement;
 
-        // A plain ssh env is stable now; one that also names a dev-only
-        // provider (fly) is still dropped by the `Providers` clamp.
+        // Remote offload is stable (THE-2633): an ssh env that names a
+        // provider is no longer dropped by the `Providers` clamp.
         let source = "[sandbox]\ndefault_env = \"box\"\n[env.box]\nplacement = \"ssh\"\n[env.box.ssh]\nhost = \"box.example\"\n[env.box.provider]\nprovider = \"fly\"\n";
         let mut stable: Config = toml::from_str(source).unwrap();
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert!(clamped.contains(&Feature::Providers));
+        assert!(clamped.is_empty(), "{clamped:?}");
+        assert!(Feature::Providers.allowed_in(Channel::Stable));
         let loc = GitLoc::Local(std::path::PathBuf::from("/wt/x"));
         let (env, _) = resolve_environment(
             &stable,
@@ -3425,8 +3426,8 @@ mod tests {
             &Approvals::deny_all(),
         );
         assert_eq!(env.name, "box");
-        assert!(env.placement.is_local());
-        assert!(env.unresolved_selection);
+        assert!(matches!(env.placement, Placement::Ssh(_)));
+        assert!(!env.unresolved_selection);
 
         let mut dev: Config = toml::from_str(source).unwrap();
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
@@ -3481,7 +3482,8 @@ mod tests {
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert_eq!(clamped, [Feature::Placement]);
+        assert!(clamped.is_empty(), "{clamped:?}");
+        assert!(Feature::Placement.allowed_in(Channel::Stable));
         assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
         assert!(
             Feature::PROGRAMME
@@ -3490,7 +3492,7 @@ mod tests {
         );
         assert!(stable.observe.enabled, "Observe remains stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
-        assert!(!stable.placement.enabled);
+        assert!(stable.placement.enabled, "Placement is stable");
 
         let mut dev: Config = toml::from_str(source).expect("legacy channel config parses");
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());

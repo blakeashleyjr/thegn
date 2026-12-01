@@ -228,14 +228,17 @@ mod tests {
     fn install_roundtrips() {
         install(Channel::Dev);
         assert_eq!(current(), Channel::Dev);
-        assert!(allows(Feature::Remote));
+        assert!(allows(Feature::Lead));
         install(Channel::Stable);
         assert_eq!(current(), Channel::Stable);
-        assert!(!allows(Feature::Remote));
+        assert!(!allows(Feature::Lead));
+        for feature in [Feature::Remote, Feature::Providers, Feature::Placement] {
+            assert!(allows(feature), "{feature}");
+        }
     }
 
     #[test]
-    fn stable_runtime_config_removes_dev_envs_before_reaper_handoff() {
+    fn stable_runtime_config_keeps_remote_envs_for_reaper_handoff() {
         let cfg: thegn_core::config::Config = toml::from_str(
             "[env.box]\nplacement = \"ssh\"\n[env.box.ssh]\nhost = \"box.example\"\n\
              [env.fly]\nplacement = \"provider\"\n[env.fly.provider]\nprovider = \"fly\"\n\
@@ -244,9 +247,7 @@ mod tests {
         .unwrap();
 
         // This is the same runtime copy passed as app_cfg to both reaper ticks.
-        // Stable clamps every dev-only placement: Kubernetes envs
-        // (`Feature::Remote`, WS01-P1-08) and non-Sprites/Vercel provider
-        // envs. Plain ssh/mosh envs are stable, so they survive with local.
+        // Remote offload is stable (THE-2633), so Stable clamps none of them.
         let reaper_input = runtime_config(cfg, Channel::Stable);
         assert_eq!(
             reaper_input
@@ -254,10 +255,10 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["box", "plain"]
+            ["box", "fly", "plain", "pod"]
         );
         assert!(
-            !reaper_input
+            reaper_input
                 .env
                 .values()
                 .any(|env| env.provider.provider == "fly")

@@ -192,10 +192,11 @@ impl Feature {
     /// graduates from dev-only to shippable.
     pub const fn stability(self) -> Stability {
         match self {
+            // Remote offload graduated (THE-2633): Sprites/Vercel envs and
+            // placement ship on stable.
+            Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
             // The confirmed experimental set for the pre-alpha.
-            Feature::Remote | Feature::Providers | Feature::Placement | Feature::Lead => {
-                Stability::Experimental
-            }
+            Feature::Lead => Stability::Experimental,
             // The sandbox + remote programme (WS00-P1-01): experimental until each
             // owner item graduates its feature.
             Feature::SandboxBackends

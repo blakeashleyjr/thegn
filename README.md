@@ -636,9 +636,9 @@ host-side git reads (sidebar, panel, PR) keep working.
 - **Named environments** (`[env.<name>]`) place a worktree locally, over
   `ssh`, on Kubernetes, or on a managed provider; `thegn env` inspects and
   selects them. Sprites and Vercel Sandbox environments (and `thegn job run` on
-  them) and SSH/mosh remote environments are supported on the stable channel.
-  _(Kubernetes and the other managed providers are **dev channel only** — see
-  Channels.)_
+  them) and SSH/mosh remote environments are supported on the stable channel,
+  as is host placement. _(Other managed providers and Kubernetes are not
+  live-verified; see Known limitations.)_
 - **Remote** (`[sandbox.remote]`) runs worktrees on another machine — the
   interactive pane over **mosh** by default, git reads and lifecycle over
   **ssh**; composes with the container backends. Supported on the stable
@@ -652,14 +652,11 @@ host-side git reads (sidebar, panel, PR) keep working.
 The **stable** build — what you get from a release tarball or the supported
 Linux x86_64 Nix flake — ships the shell described above. A source checkout can
 also build and install it with `./install.sh`. A set of experimental
-subsystems is compiled in but **clamped off** outside the dev channel:
-
-- Kubernetes placement, the direct-iroh control listener and named
-  environments on managed providers other than Sprites and Vercel,
-- the other cloud execution providers (Fly, DigitalOcean, Hetzner, Machine0,
-  Daytona) and the managed pool (`thegn fleet` covers Sprites and Vercel
-  only),
-- the placement engine.
+subsystems is compiled in but **clamped off** outside the dev channel; at
+the moment that is the Lead meta agent and the sandbox/remote programme
+features that are not yet implemented (`thegn doctor` lists them). Remote
+offload (Sprites and Vercel environments, SSH/mosh remotes, host placement) is
+stable and works by default.
 
 Observe dashboards (off until you set `[observe] enabled = true`), plugin
 app tabs, and voice dictation (off until you run `thegn voice setup` or set

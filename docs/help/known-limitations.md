@@ -114,15 +114,15 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 
 ## Experimental subsystems
 
-- **Kubernetes placement, other providers, and placement are
-  dev-channel only.** Treat them as experimental rather than product promises;
-  see [[release-channels]]. Sprites and Vercel environments (and `thegn job
-run` on them), SSH/mosh remote workspaces and the `thegn serve`/`attach`/
-  `pair` client/server mode are the exception: they are supported on the stable
-  channel. Direct Iroh (`serve --iroh-direct`, `pair direct`) stays dev-only.
-  SSH remotes have no recorded paid or multi-host soak on this release, and
-  mosh needs `mosh-server` on the remote host. Neither has a recorded
-  paid live run on this release yet; see [[environments]] and
+- **Remote offload is stable.** Sprites and Vercel environments (and `thegn
+job run` on them), SSH/mosh remote workspaces, host placement and the
+  `thegn serve`/`attach`/`pair` client/server mode work on the stable channel.
+  Kubernetes placement, direct Iroh (`serve --iroh-direct`, `pair direct`) and
+  providers other than Sprites and Vercel (Fly, Hetzner, Machine0, Daytona)
+  have no recorded live verification on this release, so treat them as
+  experimental. SSH remotes have no recorded paid or multi-host soak on this
+  release, and mosh needs `mosh-server` on the remote host. Neither has a
+  recorded paid live run on this release yet; see [[environments]] and
   [[vercel-sandbox]].
 - **Voice dictation is stable but opt-in and build-dependent.** Native
   capture + Whisper ship in the Nix package and the macOS Apple silicon release

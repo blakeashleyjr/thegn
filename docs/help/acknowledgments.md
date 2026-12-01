@@ -96,7 +96,7 @@ feature on ([[privacy]]).
 
 - **Sprites** (Fly.io's persistent microVMs) and **Vercel Sandbox**: remote
   environments for worktrees ([[environments]], [[vercel-sandbox]]).
-- **Fly.io and machine0**: further provider backends on the dev channel.
+- **Fly.io and machine0**: further provider backends (offered by the wizard on the dev channel).
 - **GitHub**: pull requests, checks and the merge queue ([[pr-queue]]).
 - **Linear**: issue tracking from inside the workspace.
 - **Hugging Face**: hosts the Whisper models voice mode downloads.

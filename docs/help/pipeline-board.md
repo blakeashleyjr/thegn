@@ -139,7 +139,7 @@ pipeline-specific hook configuration.
 For `pipeline.start` launches, `[pipeline].exec_env` chooses the named
 `[env.<name>]` for a newly created lane worktree. A stage's `exec_env` overrides
 that default. The selected environment must exist and remain available on the
-running channel; stable-channel configurations that drop a dev-only env are
+running channel; configurations that drop an env on the running channel are
 refused by config validation or launch. `pipeline.start` reuses an issue-linked
 worktree when one is already registered, and pins that worktree to the selected
 environment before opening the stage.

@@ -147,8 +147,12 @@ fn direct_iroh_serve_and_pair_actions_parse_as_dev_channel_controls() {
         crate::experimental_command(invite.command.as_ref().unwrap()),
         Some(("pair direct", Feature::Remote))
     );
-    assert!(!Feature::Remote.allowed_in(Channel::Stable));
-    assert!(Feature::Remote.allowed_in(Channel::Dev));
+    // Remote offload is stable (THE-2633); the command is still intent-tagged.
+    for feature in [Feature::Remote, Feature::Providers, Feature::Placement] {
+        assert!(feature.allowed_in(Channel::Stable));
+        assert!(feature.allowed_in(Channel::Dev));
+    }
+    assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
     assert!(matches!(
         parse(&["pair", "direct", "redeem", "laptop"])

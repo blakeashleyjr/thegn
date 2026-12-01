@@ -20,9 +20,10 @@ set `THEGN_BRIDGE_BINARY` to override, and run `thegn doctor` if it reports
 Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
 **New environment…** wizard. SSH and mosh remotes are stable too (see
-Remote worktrees below). Kubernetes, every other cloud provider and
-`[host.*]` are dev channel only (see [[release-channels]]); on the stable
-channel `thegn fleet` shows Sprites and Vercel environments only (an ssh env
+Remote worktrees below), as are Kubernetes placement, `[host.*]` and
+`[placement]` (see [[release-channels]]); the other cloud providers are not
+live-verified and are offered by the wizard and `thegn fleet` on the dev
+channel only. On the stable channel `thegn fleet` shows Sprites and Vercel environments only (an ssh env
 is not a provider env and is not listed), and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page
 says "on the dev channel" about provider behaviour, the same behaviour applies
@@ -985,8 +986,9 @@ another reason. A pane that keeps crashing reports its last real error line,
 not the ssh login banner.
 
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
-> and cloud providers other than Sprites and Vercel are **dev-channel only** —
-> see [[release-channels]].
+> and cloud providers other than Sprites and Vercel are not live-verified and
+> are offered by the wizard and `thegn fleet` on the dev channel only — see
+> [[release-channels]].
 
 Daytona is in maintenance: thegn drives its REST API; interactive panes need
 the ssh gateway (planned). `thegn doctor` marks a Daytona env experimental and
