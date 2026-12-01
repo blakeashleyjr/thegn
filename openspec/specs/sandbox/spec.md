@@ -75,6 +75,14 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
   setting `transport = "mosh"` as fixes
 
+#### Scenario: SSH pane persistence is scoped to its connection target
+
+- **WHEN** two SSH placements launch the same backend command through different
+  connection settings, such as different ports, jump hosts, identities, or SSH
+  config files
+- **THEN** each placement uses a distinct dtach session so reattaching one
+  target cannot attach to the other target's pane
+
 #### Scenario: Remote parity recognizes SSH environments
 
 - **WHEN** the remote parity harness preflights an `[env.<name>]` with

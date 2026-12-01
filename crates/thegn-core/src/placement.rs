@@ -21,15 +21,49 @@ use sha2::{Digest, Sha256};
 
 pub mod fleet_cost;
 
-/// Compute a host-side dtach session id from the SSH destination and exact
+/// Compute a host-side dtach session id from the SSH connection and exact
 /// backend command. It is never derived from a remote environment variable;
-/// distinct worktrees and commands get distinct masters, while identical
-/// commands in one worktree still share a master (a known limit of this slice).
-fn dtach_session_id(host: &str, raw_command: &str) -> String {
+/// distinct SSH targets, worktrees and commands get distinct masters, while
+/// identical commands through the same target still share a master.
+fn dtach_session_id(ssh: &SshPlacement, raw_command: &str) -> String {
+    fn field(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
     let mut hasher = Sha256::new();
-    hasher.update(host.as_bytes());
-    hasher.update([0]);
-    hasher.update(raw_command.as_bytes());
+    // Preserve sockets made by earlier releases for the default SSH target.
+    // Only customized connection targets need the expanded identity.
+    let default_target = ssh.port == 22
+        && ssh.ssh_config.is_none()
+        && ssh.jump_host.is_none()
+        && ssh.identity.is_none()
+        && ssh.extra_args.is_empty();
+    if default_target {
+        hasher.update(ssh.host.as_bytes());
+        hasher.update([0]);
+        hasher.update(raw_command.as_bytes());
+    } else {
+        field(&mut hasher, ssh.host.as_bytes());
+        field(&mut hasher, &ssh.port.to_be_bytes());
+        field(&mut hasher, &[u8::from(ssh.forward_agent)]);
+        field(
+            &mut hasher,
+            ssh.ssh_config.as_deref().unwrap_or("").as_bytes(),
+        );
+        field(
+            &mut hasher,
+            ssh.jump_host.as_deref().unwrap_or("").as_bytes(),
+        );
+        field(
+            &mut hasher,
+            ssh.identity.as_deref().unwrap_or("").as_bytes(),
+        );
+        for arg in &ssh.extra_args {
+            field(&mut hasher, arg.as_bytes());
+        }
+        field(&mut hasher, raw_command.as_bytes());
+    }
     let digest = hasher.finalize();
     digest[..16]
         .iter()
@@ -282,7 +316,7 @@ impl SshPlacement {
 
         // Build the remote command: dtach (if present) else raw backend
         let raw = util::sh_join(backend_argv);
-        let session_id = dtach_session_id(&self.host, &raw);
+        let session_id = dtach_session_id(self, &raw);
         let remote_cmd = remote_launch_script(self.kind, &session_id, &raw);
 
         match self.kind {
@@ -952,7 +986,10 @@ mod tests {
         assert!(out.last().unwrap().starts_with("/bin/sh -lc "));
 
         let raw = util::sh_join(&argv);
-        let session_id = dtach_session_id("dev@box", &raw);
+        let session_id = dtach_session_id(
+            &SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh),
+            &raw,
+        );
         let remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
         let expected = util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), remote_cmd]);
         assert_eq!(out[out.len() - 1], expected);
@@ -983,8 +1020,8 @@ mod tests {
         // single quotes inside it appear escaped; assert the fallback on the
         // unquoted script and that the pane command is exactly its quoting.
         let raw = util::sh_join(&argv);
-        let script =
-            remote_launch_script(TransportKind::Ssh, &dtach_session_id("dev@box", &raw), &raw);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
+        let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
         assert!(script.contains("; else printf '%s\\n' 'thegn: no usable dtach on this host"));
         assert!(script.contains("; exec echo hello; fi"));
         assert_eq!(
@@ -1027,7 +1064,10 @@ mod tests {
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
 
-        assert!(remote.contains("$d/c7502a83e59a8b5c8c0554f0972505b4"));
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
+        let session_id = dtach_session_id(&ssh, &util::sh_join(&argv));
+        assert_eq!(session_id, "c7502a83e59a8b5c8c0554f0972505b4");
+        assert!(remote.contains(&format!("$d/{session_id}")));
         assert!(remote.contains("XDG_RUNTIME_DIR"));
         assert!(remote.contains("[ ! -L \"$d\" ]") && remote.contains("[ -O \"$d\" ]"));
         assert!(remote.contains("chmod 700 \"$d\""));
@@ -1052,11 +1092,27 @@ mod tests {
             "thegn-b".into(),
             "sh".into(),
         ]);
-        let id = dtach_session_id("dev@box", &command_a);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
+        let id = dtach_session_id(&ssh, &command_a);
 
-        assert_ne!(id, dtach_session_id("dev@box", &command_b));
-        assert_ne!(id, dtach_session_id("other@box", &command_a));
-        assert_eq!(id, dtach_session_id("dev@box", &command_a));
+        assert_ne!(id, dtach_session_id(&ssh, &command_b));
+        let other_host = SshPlacement::plain("other@box".into(), 22, true, TransportKind::Ssh);
+        assert_ne!(id, dtach_session_id(&other_host, &command_a));
+        let other_port = SshPlacement::plain("dev@box".into(), 2222, true, TransportKind::Ssh);
+        assert_ne!(id, dtach_session_id(&other_port, &command_a));
+        let mut other_config = ssh.clone();
+        other_config.ssh_config = Some("/tmp/thegn-ssh.conf".into());
+        assert_ne!(id, dtach_session_id(&other_config, &command_a));
+        let mut other_jump = ssh.clone();
+        other_jump.jump_host = Some("bastion".into());
+        assert_ne!(id, dtach_session_id(&other_jump, &command_a));
+        let mut other_identity = ssh.clone();
+        other_identity.identity = Some("/tmp/key".into());
+        assert_ne!(id, dtach_session_id(&other_identity, &command_a));
+        let mut other_args = ssh.clone();
+        other_args.extra_args.push("-oProxyCommand=proxy".into());
+        assert_ne!(id, dtach_session_id(&other_args, &command_a));
+        assert_eq!(id, dtach_session_id(&ssh, &command_a));
     }
 
     #[test]
@@ -1076,7 +1132,8 @@ mod tests {
         ));
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
-        let session_id = dtach_session_id("dev@box", &raw);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
+        let session_id = dtach_session_id(&ssh, &raw);
 
         assert!(remote.contains(&format!("$d/{session_id}")));
         assert!(
