@@ -1,0 +1,5 @@
+- [x] Test expiry, reassignment, fencing, duplicate publication, artifact recovery and per-attempt usage.
+- [ ] Test concurrent claims/publications, cancellation and storage failure boundaries.
+- [ ] Drill two service pools for eligibility, residency, fairness, budgets, dispatch recovery and standby cost.
+- [ ] Recover inputs, results and parked agents from independent storage; measure restore and standby cost.
+- [ ] Drill control-plane failure; reconcile uncertain effects and document authority failure domains.
