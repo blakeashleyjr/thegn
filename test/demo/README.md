@@ -8,8 +8,8 @@ separate from `just e2e`; it adds no muse spec or snapshot baseline.
 ## Prerequisites
 
 Build the release binary with `just release`, and install `muse` and `git`.
-For a GIF, install `agg` from the asciinema project. For a terminal recording,
-install `asciinema`.
+For a GIF or MP4, install `agg` from the asciinema project and `ffmpeg`. For a
+terminal recording, install `asciinema`.
 
 ## Run
 
@@ -89,3 +89,24 @@ nor muse.
 
 The driver saves local muse cast files; it does not create or publish a GIF or
 video. No GIF is committed by this lane.
+
+## Post-process a capture
+
+The checked-in recipe turns the pre-detach cast into a shareable MP4 with a
+gentle zoom/pan, timed captions, and key labels:
+
+```sh
+just demo-postprocess \
+  --input demo-out/trace-before-detach/output.cast \
+  --output demo-out/demo.mp4
+```
+
+`.cast` input is rendered through `agg` into a temporary GIF; GIF or video input
+goes straight to `ffmpeg`. The recipe is `test/demo/overlays.tsv`: `caption`
+and `key` rows are `kind<TAB>start<TAB>end<TAB>text`, while its single `zoom`
+row is `zoom<TAB>factor<TAB>pan-x<TAB>pan-y`. Use `--font-file` when the
+capture must use a specific installed font. `--dry-run` prints the exact
+external commands without requiring either binary.
+
+This slice intentionally keeps camera movement global to the clip. Timed zoom
+cuts, narration/audio mixing, and VHS import remain follow-ups.
