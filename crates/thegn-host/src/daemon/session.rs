@@ -16,6 +16,8 @@
 //! resumes deltas.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -216,6 +218,13 @@ pub(crate) struct SessionActor {
     /// Monotone per-output-chunk sequence; a snapshot at `seq` folds chunks
     /// `..=seq`, the next delta carries `seq + 1`.
     seq: u64,
+    /// Test-only count of PTY output turns processed by this actor.
+    #[cfg(test)]
+    test_output_turns: Option<Arc<AtomicUsize>>,
+    /// Test-only observation point for measuring a quiet actor against a
+    /// flooding actor's PTY turns.
+    #[cfg(test)]
+    test_fairness_observer: Option<(Arc<AtomicUsize>, Arc<Mutex<Vec<(&'static str, usize)>>>)>,
     events: broadcast::Sender<Arc<EventFrame>>,
     idle_tx: mpsc::UnboundedSender<IdleTransition>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, super::service::SessionEntry>>>,
@@ -327,6 +336,10 @@ impl SessionActor {
             subs: Vec::new(),
             prev_interactive: 0,
             seq: 0,
+            #[cfg(test)]
+            test_output_turns: None,
+            #[cfg(test)]
+            test_fairness_observer: None,
             events,
             idle_tx,
             sessions,
@@ -437,6 +450,8 @@ impl SessionActor {
                     Some(SessionMsg::Stdin(bytes)) => {
                         self.on_input();
                         let _ = stdin_tx.send(bytes); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        #[cfg(test)]
+                        self.record_fairness_turn("input");
                     }
                     Some(SessionMsg::Resize { rows, cols }) => self.on_resize(rows, cols),
                     Some(SessionMsg::Snapshot { reply }) => {
@@ -630,6 +645,10 @@ impl SessionActor {
     /// are cheap and short-circuit on the common case (ordinary output, nobody
     /// waiting), because this function runs for every chunk the agent emits.
     fn on_output(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        if let Some(turns) = self.test_output_turns.as_ref() {
+            turns.fetch_add(1, Ordering::Relaxed);
+        }
         // The scanner never consumes or rewrites, so the sequence still reaches
         // the emulator and the scrollback exactly as it arrived.
         self.osc.feed(bytes, &mut self.osc_signals);
@@ -741,9 +760,21 @@ impl SessionActor {
             {
                 let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             }
+            #[cfg(test)]
+            self.record_fairness_turn("snapshot_resync");
         }
         if pruned {
             self.after_sub_change();
+        }
+    }
+
+    #[cfg(test)]
+    fn record_fairness_turn(&self, event: &'static str) {
+        if let Some((turns, samples)) = self.test_fairness_observer.as_ref() {
+            samples
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push((event, turns.load(Ordering::Relaxed)));
         }
     }
 
@@ -1589,6 +1620,7 @@ mod tests {
 
     struct Harness {
         msg_tx: mpsc::Sender<SessionMsg>,
+        pane_tx: mpsc::Sender<PaneEvent>,
         live: Arc<Mutex<LiveMeta>>,
         idle_rx: mpsc::UnboundedReceiver<IdleTransition>,
         tombs: Arc<tokio::sync::Mutex<Graveyard<Tombstone>>>,
@@ -1654,7 +1686,7 @@ mod tests {
             &[],
             24,
             80,
-            pane_tx,
+            pane_tx.clone(),
             None,
             None, // no grid in the daemon — no off-thread feed sink
         )
@@ -1703,6 +1735,7 @@ mod tests {
             msg_rx,
             harness: Harness {
                 msg_tx,
+                pane_tx,
                 live,
                 idle_rx,
                 tombs,
@@ -2277,6 +2310,172 @@ mod tests {
             saw_snapshot,
             "lagged subscriber must receive a resync snapshot"
         );
+    }
+
+    /// A PTY flood in one session must not hold another session's actor away
+    /// from interactive input or its lagged-subscriber snapshot resync. Each
+    /// consumed flood chunk is one session-loop turn; sampling the flooder's
+    /// counter at both quiet-session service points makes the bound independent
+    /// of wall-clock speed and runtime scheduling delays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn flooding_session_does_not_starve_quiet_input_or_snapshot_resync() {
+        const FLOOD_TURN_BOUND: usize = 128;
+        const INITIAL_FLOOD_QUEUE: usize = 256;
+        const FLOOD_CHUNKS: usize = 10_000;
+        const INPUT: &[u8] = b"interactive-fairness-token\n";
+        const INPUT_TEXT: &[u8] = b"interactive-fairness-token";
+
+        let mut flood = build_actor_cfg("cat", None, "sh", Config::default());
+        let flood_turns = Arc::new(AtomicUsize::new(0));
+        flood.actor.test_output_turns = Some(Arc::clone(&flood_turns));
+        for _ in 0..INITIAL_FLOOD_QUEUE {
+            flood
+                .harness
+                .pane_tx
+                .send(PaneEvent::Output(0, b"f".to_vec()))
+                .await
+                .expect("flood session accepts queued PTY output");
+        }
+
+        let mut quiet = build_actor_cfg("cat", Some(2), "sh", Config::default());
+        let attached = quiet
+            .actor
+            .on_attach(
+                "quiet-interactive".into(),
+                AttachKind::Interactive,
+                24,
+                80,
+                false,
+            )
+            .expect("quiet session accepts interactive attach");
+        let mut quiet_frames = attached.frames;
+        for bytes in [
+            b"before-one".as_slice(),
+            b"before-two".as_slice(),
+            b"before-three".as_slice(),
+        ] {
+            quiet.actor.on_output(bytes);
+        }
+        assert!(matches!(
+            quiet_frames.try_recv(),
+            Ok(EventFrame::PaneDelta { .. })
+        ));
+        assert!(matches!(
+            quiet_frames.try_recv(),
+            Ok(EventFrame::PaneDelta { .. })
+        ));
+        assert!(
+            quiet_frames.try_recv().is_err(),
+            "full subscriber queue is drained"
+        );
+
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        quiet.actor.test_fairness_observer = Some((Arc::clone(&flood_turns), Arc::clone(&samples)));
+        quiet
+            .harness
+            .pane_tx
+            .send(PaneEvent::Output(0, b"resync-trigger".to_vec()))
+            .await
+            .expect("quiet session accepts the resync-triggering PTY output");
+
+        quiet
+            .harness
+            .msg_tx
+            .send(SessionMsg::Stdin(INPUT.to_vec()))
+            .await
+            .expect("quiet session accepts interactive input");
+        let (snapshot_tx, snapshot_rx) = oneshot::channel();
+        quiet
+            .harness
+            .msg_tx
+            .send(SessionMsg::Snapshot { reply: snapshot_tx })
+            .await
+            .expect("quiet session accepts a snapshot request after input");
+
+        let (flood_actor, flood_pane_rx, flood_msg_rx) = (flood.actor, flood.pane_rx, flood.msg_rx);
+        let flood_task = tokio::spawn(flood_actor.run(flood_pane_rx, flood_msg_rx));
+        let (quiet_actor, quiet_pane_rx, quiet_msg_rx) = (quiet.actor, quiet.pane_rx, quiet.msg_rx);
+        let quiet_task = tokio::spawn(quiet_actor.run(quiet_pane_rx, quiet_msg_rx));
+
+        let flood_tx = flood.harness.pane_tx.clone();
+        let flood_producer = tokio::spawn(async move {
+            for _ in 0..FLOOD_CHUNKS {
+                if flood_tx
+                    .send(PaneEvent::Output(0, b"f".to_vec()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let snapshot = snapshot_rx.await.expect("quiet actor replies to snapshot");
+        assert!(matches!(snapshot, EventFrame::PaneSnapshot { .. }));
+
+        let mut saw_resync = false;
+        let mut saw_interactive_echo = false;
+        while !saw_resync || !saw_interactive_echo {
+            match quiet_frames
+                .recv()
+                .await
+                .expect("quiet subscriber remains attached")
+            {
+                EventFrame::PaneSnapshot { seq, bytes, .. } => {
+                    saw_resync |= seq >= 4;
+                    saw_interactive_echo |= bytes
+                        .windows(INPUT_TEXT.len())
+                        .any(|window| window == INPUT_TEXT);
+                }
+                EventFrame::PaneDelta { bytes, .. } => {
+                    saw_interactive_echo |= bytes
+                        .windows(INPUT_TEXT.len())
+                        .any(|window| window == INPUT_TEXT);
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_resync,
+            "lagged quiet subscriber receives a fresh snapshot"
+        );
+        assert!(
+            saw_interactive_echo,
+            "quiet PTY echoes the interactive input"
+        );
+
+        let observed = samples
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert_eq!(
+            observed.len(),
+            2,
+            "input and snapshot resync are both sampled"
+        );
+        for (service, flood_turns) in &observed {
+            assert!(
+                *flood_turns <= FLOOD_TURN_BOUND,
+                "quiet {service} waited through {flood_turns} flood PTY turns; bound is {FLOOD_TURN_BOUND}"
+            );
+        }
+        println!("quiet session service turn counts: {observed:?}");
+
+        flood
+            .harness
+            .msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("flood actor accepts cleanup");
+        quiet
+            .harness
+            .msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("quiet actor accepts cleanup");
+        flood_producer.await.expect("flood producer exits");
+        flood_task.await.expect("flood actor exits");
+        quiet_task.await.expect("quiet actor exits");
     }
 
     /// Round-trip: an encoded snapshot fed to a fresh emulator reproduces the
