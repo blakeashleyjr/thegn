@@ -9,8 +9,10 @@ The Tokio rollup samples worker count, live tasks, global queue depth, worker
 park/unpark counts, worker stops, and blocking-thread starts/stops. Runtime
 worker starts happen before perf initialization and are not counted. None of
 these is a task schedule-delay histogram. No current trace demonstrates that Tokio scheduling
-materially contributes to interactive tails; the issue remains an experiment,
-not a scheduler fix.
+materially contributes to interactive tails. This report records a controlled
+unit workload, not a live interactive benchmark or a scheduler fix. Paired
+diagnostics-off/on overhead and cross-subsystem event correlation have not yet
+been measured.
 
 `Cargo.lock` pins Tokio **1.53.3**. With the currently selected stable API,
 `Handle::metrics()` provides worker count, alive task count, and global queue
@@ -33,19 +35,21 @@ added by this change.
 
 ## What a capture can attribute
 
-| Suspected cost | Existing evidence | Boundary / limitation |
-| --- | --- | --- |
-| Tokio queueing | `global_queue_depth`, `num_alive_tasks`, worker parks/unparks | Point-in-time queue gauge and idle transitions; no per-task schedule delay or local queue depth. |
-| Blocking admission | `sched_wait_*` and `sched_service_*` | Shared `sched` admission path only; direct `spawn_blocking` work is excluded. Tokio blocking-pool queue depth is unavailable in the stable build. |
-| Synchronous UI work | `cpu_loop_ms`, active loop time, input-to-frame | The host input/render loop is synchronous. A stall inside it is not an async task waiting for a Tokio worker. |
-| Hydration / Git / filesystem | `cpu_hydrate_ms`, `cpu_hydrate_child_ms`, subsystem timings | Scoped CPU or wall time; child CPU is separate. Blocking I/O wait may appear as wall time without CPU. |
-| Terminal sink | `writer_queue_*`, `writer_write_*`, `writer_completion_*`, `writer_input_*` | Successful sink write/flush completion, not terminal physical paint. |
-| OS scheduling | Linux thread census context-switch and CPU deltas where supported | Not runnable-delay accounting. macOS does not expose the same `/proc` census. |
-| Useful execution | Scoped CPU and poll duration, if a separate unstable probe is built | Current stable rollup has no Tokio poll-duration histogram. Whole-process CPU includes all threads. |
+| Suspected cost               | Existing evidence                                                           | Boundary / limitation                                                                                                                             |
+| ---------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tokio queueing               | `global_queue_depth`, `num_alive_tasks`, worker parks/unparks               | Point-in-time queue gauge and idle transitions; no per-task schedule delay or local queue depth.                                                  |
+| Blocking admission           | `sched_wait_*` and `sched_service_*`                                        | Shared `sched` admission path only; direct `spawn_blocking` work is excluded. Tokio blocking-pool queue depth is unavailable in the stable build. |
+| Synchronous UI work          | `cpu_loop_ms`, active loop time, input-to-frame                             | The host input/render loop is synchronous. A stall inside it is not an async task waiting for a Tokio worker.                                     |
+| Hydration / Git / filesystem | `cpu_hydrate_ms`, `cpu_hydrate_child_ms`, subsystem timings                 | Scoped CPU or wall time; child CPU is separate. Blocking I/O wait may appear as wall time without CPU.                                            |
+| Terminal sink                | `writer_queue_*`, `writer_write_*`, `writer_completion_*`, `writer_input_*` | Successful sink write/flush completion, not terminal physical paint.                                                                              |
+| OS scheduling                | Linux thread census context-switch and CPU deltas where supported           | Not runnable-delay accounting. macOS does not expose the same `/proc` census.                                                                     |
+| Useful execution             | Scoped CPU and poll duration, if a separate unstable probe is built         | Current stable rollup has no Tokio poll-duration histogram. Whole-process CPU includes all threads.                                               |
 
-All host timestamps use monotonic `Instant` durations within a process. Existing
-input-to-sink and hydration timings can be compared within their own boundaries;
-they do not share an exported event ID with Tokio tasks. The host's synchronous
+Elapsed host timings use monotonic `Instant` durations within the process.
+Existing input-to-sink and hydration timings can be compared within their own
+boundaries; they do not share an exported bounded event ID with Tokio tasks, so
+the current rollups cannot correlate an individual task wait to an input
+cohort. The host's synchronous
 input/render loop and its manually built multi-thread runtime are different
 execution paths: Tokio scheduling histograms cover spawned async tasks, not
 every UI stall, synchronous handler, blocking call, or terminal wait.
@@ -62,12 +66,22 @@ every UI stall, synchronous handler, blocking call, or terminal wait.
    admission, writer timings, Tokio gauges, and process CPU. This estimates the
    current rollup overhead; it does not estimate the overhead of unstable
    histograms.
-3. For a controlled attribution check, inject a known delay in one boundary at
-   a time in the harness: synchronous loop work, an admitted background job,
-   and a rate-limited sink. The expected signal is respectively increased loop
-   active/input-to-frame time, admission wait or service time, and writer
-   completion time. A separate async-task delay is needed before making a claim
-   about Tokio scheduling. Save raw rollups with the run manifest.
+3. Run the focused runtime check:
+
+   ```sh
+   cargo nextest run -p thegn-host injected_worker_block_is_visible_as_task_enqueue_to_start_wait
+   ```
+
+   It occupies a one-worker Tokio runtime for 150 ms
+   inside a synchronous task poll, then asserts that a queued async marker's
+   externally timed enqueue-to-start wait reflects that block. This is evidence
+   of worker unavailability in the synthetic runtime; it is not Tokio's native
+   schedule-latency histogram and does not establish an interactive bottleneck.
+   For host-boundary attribution, inject synchronous loop, admitted-job, and
+   rate-limited-sink delays in the THE-644 harness; expected signals are
+   respectively loop active/input-to-frame time, admission wait/service time,
+   and writer completion time. Save raw rollups with the run manifest.
+
 4. Do not interpret high live-task count or a nonzero global queue alone as a
    scheduler bottleneck. A scheduler contribution needs repeatable input/sink
    tail movement alongside schedule-delay evidence, with competing loop,
@@ -81,11 +95,13 @@ capture.
 
 ## Follow-ups
 
-- Add a bounded known-delay fixture to the THE-644 release-profile interactive
-  harness and run the attribution matrix above; the current harness has no
-  explicit scheduler-delay injection point.
+- Add bounded known-delay fixtures for synchronous loop, admitted background
+  work, and sink delay to the THE-644 release-profile interactive harness, then
+  run the attribution matrix. The test above covers only runtime worker
+  unavailability; the current interactive harness has no such injection point.
 - Record paired diagnostics-off/on overhead and raw manifests on a supported
-  host. No overhead numbers or controlled live result are available yet.
+  host. No overhead numbers or controlled live interactive result are available
+  yet; the 150 ms runtime unit fixture is not an overhead comparison.
 - If stable evidence implicates async scheduling, build an isolated experiment
   with Tokio 1.53.3 `tokio_unstable`, `schedule-latency`, and opt-in schedule
   plus poll histograms; sample on existing rollups and compare histograms off/on.
