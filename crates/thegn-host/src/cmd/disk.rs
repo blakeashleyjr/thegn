@@ -1662,7 +1662,7 @@ mod lane_tests {
             .iter()
             .find(|row| row.path == target.to_string_lossy().as_ref())
             .expect("wt disk inventories the lane-created target");
-        assert_eq!(row.kind, "bare target dir");
+        assert_eq!(row.kind, "build-dir");
         assert_eq!(row.eligibility, "unknown");
         assert!(row.reason.contains("still exists"), "{}", row.reason);
     }

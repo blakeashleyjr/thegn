@@ -224,10 +224,8 @@ pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
 /// Atomically write the owner marker at the root of `lane`.
 pub fn write_lane_owner(lane: &Path, owner: &LaneOwner) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(owner).map_err(std::io::Error::other)?;
-    crate::fsperm::write_owner_only_atomic(
-        &lane.join(LANE_OWNER_FILE),
-        format!("{text}\n").as_bytes(),
-    )
+    crate::fsperm::open_rooted_dir(lane)?
+        .publish_file(LANE_OWNER_FILE, format!("{text}\n").as_bytes())
 }
 
 /// Threads for the size walk. Bounded well below the core count: this runs on
