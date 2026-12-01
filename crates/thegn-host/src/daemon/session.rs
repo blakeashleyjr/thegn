@@ -2415,6 +2415,7 @@ mod tests {
 
         let mut saw_resync = false;
         let mut saw_interactive_echo = false;
+        let mut quiet_output = Vec::new();
         while !saw_resync || !saw_interactive_echo {
             match quiet_frames
                 .recv()
@@ -2423,17 +2424,16 @@ mod tests {
             {
                 EventFrame::PaneSnapshot { seq, bytes, .. } => {
                     saw_resync |= seq >= 4;
-                    saw_interactive_echo |= bytes
-                        .windows(INPUT_TEXT.len())
-                        .any(|window| window == INPUT_TEXT);
+                    quiet_output.extend_from_slice(&bytes);
                 }
                 EventFrame::PaneDelta { bytes, .. } => {
-                    saw_interactive_echo |= bytes
-                        .windows(INPUT_TEXT.len())
-                        .any(|window| window == INPUT_TEXT);
+                    quiet_output.extend_from_slice(&bytes);
                 }
                 _ => {}
             }
+            saw_interactive_echo |= quiet_output
+                .windows(INPUT_TEXT.len())
+                .any(|window| window == INPUT_TEXT);
         }
         assert!(
             saw_resync,
