@@ -1910,8 +1910,12 @@ impl LspDiagnostics {
     }
 
     /// Refresh the host-wide footprint used to explain an approaching instance cap.
-    pub fn set_resource_counts(&mut self, counts: Option<LspResourceCounts>) {
+    pub fn set_resource_counts(&mut self, counts: Option<LspResourceCounts>) -> bool {
+        if self.resource_counts == counts {
+            return false;
+        }
         self.resource_counts = counts;
+        true
     }
 
     /// Documents whose latest publication the bus had to drop (health was
@@ -4778,10 +4782,14 @@ mod tests {
     fn host_capacity_pressure_is_visible_in_the_active_roots_health_row() {
         let root = Path::new("/active");
         let mut store = LspDiagnostics::new();
-        store.set_resource_counts(Some(LspResourceCounts {
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
             total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
             roots: 11,
-        }));
+        })));
+        assert!(!store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
+            roots: 11,
+        })));
 
         let mut dst = Vec::new();
         store.merge_into(root, &mut dst);
@@ -4789,9 +4797,10 @@ mod tests {
             .iter()
             .find(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
             .expect("host capacity pressure gets an info row");
-        assert!(row
-            .message
-            .contains("host capacity 48/64 across 11 worktree roots"));
+        assert!(
+            row.message
+                .contains("host capacity 48/64 across 11 worktree roots")
+        );
         assert_eq!(
             dst.iter()
                 .filter(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
@@ -4799,12 +4808,15 @@ mod tests {
             1
         );
 
-        store.set_resource_counts(Some(LspResourceCounts {
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
             total_clients: 10,
             roots: 3,
-        }));
+        })));
         store.merge_into(root, &mut dst);
-        assert!(!dst.iter().any(|item| item.message.contains("host capacity")));
+        assert!(
+            !dst.iter()
+                .any(|item| item.message.contains("host capacity"))
+        );
     }
 
     #[test]
