@@ -7,27 +7,45 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Plugins on macOS run under a `sandbox-exec` profile generated per plugin and load without `trusted_native = true`: only read-only system paths, the plugin's own directory, its state directory and its declared `fs:` paths are visible, the network is off unless `network:any` (IP only, never Unix sockets), and child processes stay inside.
+
+### Fixed
+
+- Removing an SSH-env worktree reaps its remote dtach or mosh shells and their sockets.
+- The remote parity harness accepts SSH envs, and its TUI probe gets past the first-run screen.
+
+## [0.1.0-alpha.153] — 2026-11-30
+
+Plugins run in a sandbox, merge gates run sealed, and a broad security and polish sweep.
+
+### Added
+
+- Agents can search terminal output (opt-in MCP capability `sessions.search`, plus a CLI subcommand and control verb).
+- `thegn agent run` and the `agents.run` MCP tool start a sandboxed subagent in one call for any configured harness.
+
 ### Changed
 
-- Merge gates and candidate-derived setup/regeneration commands now run in the sealed sandbox by
-  default when a supported local runtime is available. If it cannot start, the gate is held with
-  guidance to install Podman or Docker, or explicitly set `[merge_queue] gate_sandbox = "off"` to
-  run on the host. Merge queue JSON records isolation as a boolean.
+- Merge gates and candidate-derived setup and regeneration commands run in the sealed sandbox by default when Podman or Docker is available. Otherwise the gate is held with guidance; set `[merge_queue] gate_sandbox = "off"` to run on the host.
+
+### Fixed
+
+- Pipeline entries for removed worktrees are hidden once every dispatch row naming them has finished.
+- Landed and superseded lanes get terminal states, and cherry-aware pruning removes their worktrees.
+- Observe tab layout, focus and keyboard hints are consistent.
+- The perf harness checks daemon thread growth only and scales thresholds to the host's core count.
+- Idle git and plugin spawns are attributed to their call sites.
 
 ### Security
 
-- Plugins without `trusted_native = true` now run in a bwrap sandbox on Linux
-  or under a `sandbox-exec` profile generated per plugin on macOS, and load
-  without that flag. Your home directory, thegn's own directories and the
-  runtime and control-socket directories are hidden. A plugin sees its own
-  directory, its state directory, and only the paths its `fs:` capabilities
-  name; on Linux the rest of the host is read-only, on macOS only read-only
-  system paths (`/usr`, `/System/Library`, `/bin` and package-manager stores)
-  are visible. The network is off and child processes stay inside;
-  `network:any` turns the network on (IP only on macOS, never Unix sockets).
-  When the platform sandbox is missing or a capability cannot be enforced,
-  thegn refuses the plugin and names the missing piece and the
-  `trusted_native = true` escape hatch.
+- Plugins without `trusted_native = true` run in a bwrap sandbox on Linux and load without that flag: the host is read-only, your home directory and thegn's own directories are hidden, the network is off unless `network:any` is declared, and child processes stay inside. On macOS, or when bwrap is missing, thegn refuses the plugin and names the missing piece and the `trusted_native = true` escape hatch.
+
+- Hooks cannot write through the merge queue's git operations; host-executed control metadata is fenced.
+- MCP `run_command` and `start_service` go through the same command authority.
+- Automatic branch deletion proves source and target ref identity first.
+- Devcontainer selection caps how much of each input it reads.
+- Agent settings, hooks and keychain scripts are covered by tests that prove they stay read-only in the sandbox.
 
 ## [0.1.0-alpha.152] — 2026-11-30
 
