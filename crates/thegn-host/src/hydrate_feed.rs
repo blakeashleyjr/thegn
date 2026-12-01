@@ -116,6 +116,13 @@ pub(crate) fn populate_notifications(
     panel: &mut crate::panel::PanelData,
 ) {
     panel.notifications_epoch = committed_notification_epoch();
+    panel.inbox_errors = db
+        .inbox_states()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|state| !state.last_error.is_empty())
+        .map(|state| (state.account, state.last_error))
+        .collect();
     // Scope BEFORE capping: with the cap applied first, a noisy sibling repo
     // (50+ rows in the window) pushed this repo's rows out entirely — the
     // ⚑/✉ chips read 0 while the ✋ chip and the sidebar badge still counted.

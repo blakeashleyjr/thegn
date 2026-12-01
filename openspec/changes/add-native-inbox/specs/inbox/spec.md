@@ -53,3 +53,17 @@ literal `token` or `password` SHALL fail validation.
 
 - **WHEN** an account sets `token = "abc"`
 - **THEN** `config validate` refuses it
+
+### Requirement: Panel reports failed account refreshes
+
+The native Notifications panel SHALL display the stored refresh error beside
+its account name when an inbox account's latest provider poll fails. A failure
+for one account SHALL remain visible while rows from other accounts continue
+to render.
+
+#### Scenario: One account fails while another has items
+
+- **WHEN** the `work` account's latest poll failed and the `personal` account
+  has inbox items
+- **THEN** the panel shows a user-visible `work` refresh error
+- **AND** it continues to list the `personal` account's items
