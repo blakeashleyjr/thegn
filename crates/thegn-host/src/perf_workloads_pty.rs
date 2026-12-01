@@ -334,8 +334,8 @@ struct Observation {
     refused_chunks: usize,
     sink_writes: usize,
     sink_bytes: usize,
-    peak_queue_messages: usize,
-    peak_queue_bytes: usize,
+    sampled_peak_queue_messages: usize,
+    sampled_peak_queue_bytes: usize,
     ordered: bool,
     admitted_order: Vec<(u8, u32)>,
     quiet_progress: Option<usize>,
@@ -519,6 +519,9 @@ fn run_case(
     let sink_writes = Arc::clone(&writes);
     let sink = move |bytes: &[u8]| {
         let write = sink_writes.fetch_add(1, Ordering::SeqCst) + 1;
+        if matches!(mode, SinkMode::FailAfter { writes } if write > writes) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
         let mut output = sink_seen.lock().unwrap_or_else(|error| error.into_inner());
         output.extend_from_slice(bytes);
         drop(output);
@@ -527,12 +530,8 @@ fn run_case(
             file.write_all(bytes).expect("recording sink write");
             recording_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
         }
-        match mode {
-            SinkMode::Throttled { per_write } => std::thread::sleep(per_write),
-            SinkMode::FailAfter { writes } if write > writes => {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-            }
-            SinkMode::Fast | SinkMode::FailAfter { .. } => {}
+        if let SinkMode::Throttled { per_write } = mode {
+            std::thread::sleep(per_write);
         }
         Ok(())
     };
@@ -546,7 +545,7 @@ fn run_case(
         let submission = Arc::clone(&submission);
         let peak_queue_messages = Arc::clone(&peak_queue_messages);
         let peak_queue_bytes = Arc::clone(&peak_queue_bytes);
-        producers.push(thegn_core::thread_name::spawn_named(
+        producers.push(JoinOnDrop::new(thegn_core::thread_name::spawn_named(
             "thegn-wl-prod",
             move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
@@ -598,7 +597,7 @@ fn run_case(
                 }
                 (accepted, refused)
             },
-        ));
+        )));
     }
     let mut accepted_chunks = 0;
     let mut refused_chunks = 0;
@@ -625,15 +624,23 @@ fn run_case(
         .flatten()
         .copied()
         .collect::<Vec<_>>();
-    let status = format!("{:?}", writer.take_status());
-    if !matches!(mode, SinkMode::FailAfter { .. }) {
-        let drain_deadline = Instant::now() + Duration::from_secs(10);
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    if matches!(mode, SinkMode::FailAfter { .. }) {
+        while !matches!(
+            writer.take_status(),
+            crate::frame_writer::WriterStatus::Fatal(_)
+        ) && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    } else {
         while seen.lock().unwrap_or_else(|error| error.into_inner()).len() < expected.len()
             && Instant::now() < drain_deadline
         {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    let status = format!("{:?}", writer.take_status());
     drop(writer);
     let seen = seen
         .lock()
@@ -670,8 +677,8 @@ fn run_case(
         refused_chunks,
         sink_writes: writes.load(Ordering::SeqCst),
         sink_bytes: seen.len(),
-        peak_queue_messages: peak_queue_messages.load(Ordering::Relaxed),
-        peak_queue_bytes: peak_queue_bytes.load(Ordering::Relaxed),
+        sampled_peak_queue_messages: peak_queue_messages.load(Ordering::Relaxed),
+        sampled_peak_queue_bytes: peak_queue_bytes.load(Ordering::Relaxed),
         ordered,
         admitted_order,
         quiet_progress,
@@ -937,6 +944,35 @@ fn run_interactive_contention(case: &'static str) {
         let fixture_removed = !private_root.exists();
         (observation, hydration_gen, applied, stale, fixture_removed)
     };
+    assert!(
+        observation.ordered,
+        "successful sink output must preserve admitted chunk order"
+    );
+    assert_eq!(
+        observation.accepted_chunks + observation.refused_chunks,
+        observation.produced_chunks,
+        "every generated chunk must be admitted or explicitly refused"
+    );
+    match case {
+        "smoke" | "stall" => {
+            assert_eq!(observation.writer_status, "Ok");
+            assert!(
+                observation.sink_bytes > 0,
+                "the controlled sink must receive output"
+            );
+            assert!(
+                observation.quiet_progress.is_some_and(|count| count > 0),
+                "the quiet producer must make progress beside the flooder"
+            );
+        }
+        "cleanup" => assert!(
+            observation.writer_status.starts_with("Fatal(") && observation.sink_writes > 8,
+            "failing sink must be exercised and reported as fatal: {observation:?}"
+        ),
+        _ => unreachable!("declared contention case"),
+    }
+    assert_eq!(observation.joined_producers, 2);
+    assert_eq!(observation.joined_load_threads, 1);
     assert!(
         fixture_removed,
         "private Git and DB fixture must be removed after the run"
