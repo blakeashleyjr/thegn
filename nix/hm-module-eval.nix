@@ -368,7 +368,7 @@ in
 
       for config in ${minimalConfig} ${maximalConfig}; do
         cat "$config"
-        ${thegn}/bin/thegn --config "$config" config validate
+        ${thegn}/bin/thegn --config "$config" config validate --strict
       done
       touch $out
     ''
