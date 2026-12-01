@@ -367,6 +367,26 @@ impl XorShift64Star {
     }
 }
 
+fn timestamped_tab_inputs(seed: u64, worktree_names: &[String]) -> Vec<(u64, String)> {
+    assert!(
+        worktree_names.len() >= 2,
+        "switch fixture needs two worktrees"
+    );
+    let mut schedule = XorShift64Star::new(seed);
+    let mut scheduled_at_ms = 0_u64;
+    (0..5)
+        .map(|operation| {
+            let index = if operation == 4 {
+                1
+            } else {
+                (schedule.next() as usize) % worktree_names.len()
+            };
+            scheduled_at_ms = scheduled_at_ms.saturating_add(schedule.next() % 7 + 1);
+            (scheduled_at_ms, format!("tab:{}", worktree_names[index]))
+        })
+        .collect()
+}
+
 fn text_bytes(len: usize, seq: u32, salt: u64) -> Vec<u8> {
     let line = format!("pane output {seq:08} printable text {salt:016x}\r\n");
     line.bytes().cycle().take(len).collect()
@@ -884,7 +904,7 @@ fn run_interactive_contention(case: &'static str) {
         .and_then(|value| value.parse().ok())
         .unwrap_or(644);
     let private_root;
-    let (observation, staged, applied, stale, fixture_removed) = {
+    let (observation, staged, applied, stale, switch_operations, fixture_removed) = {
         let (tmp, _env, db, mut session) = private_model_fixture();
         private_root = tmp.path().to_owned();
         let producer = JoinOnDrop::new(thegn_core::thread_name::spawn_named(
@@ -906,8 +926,29 @@ fn run_interactive_contention(case: &'static str) {
 
         let mut hydration_gen = 0_u64;
         let mut staged = Vec::new();
-        for worktree_index in 0..session.worktrees.len() {
-            session.switch_to(worktree_index);
+        let mut switch_operations = Vec::new();
+        let worktree_names = session
+            .worktrees
+            .iter()
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        for (operation, (scheduled_at_ms, key)) in timestamped_tab_inputs(seed, &worktree_names)
+            .into_iter()
+            .enumerate()
+        {
+            let input_at = Instant::now();
+            assert!(
+                crate::run::activate_worktree_tab_key(&mut session, &key),
+                "host tab input should select a known worktree"
+            );
+            let selection_latency_us = input_at.elapsed().as_micros();
+            switch_operations.push(serde_json::json!({
+                "sequence": operation + 1,
+                "scheduled_at_ms": scheduled_at_ms,
+                "input": key,
+                "selected_worktree": session.active_group().expect("selected worktree").name.clone(),
+                "selection_latency_us": selection_latency_us
+            }));
             hydration_gen = hydration_gen.saturating_add(1);
             let expected_worktree = session
                 .active_group()
@@ -942,7 +983,14 @@ fn run_interactive_contention(case: &'static str) {
         drop(_env);
         drop(tmp);
         let fixture_removed = !private_root.exists();
-        (observation, hydration_gen, applied, stale, fixture_removed)
+        (
+            observation,
+            hydration_gen,
+            applied,
+            stale,
+            switch_operations,
+            fixture_removed,
+        )
     };
     assert!(
         observation.ordered,
@@ -984,7 +1032,7 @@ fn run_interactive_contention(case: &'static str) {
     );
     assert_eq!(
         stale,
-        vec![1],
+        (1..staged).collect::<Vec<_>>(),
         "the superseded worktree generation must be discarded"
     );
     let sink_bytes_per_s = (observation.sink_bytes as u128)
@@ -1009,16 +1057,17 @@ fn run_interactive_contention(case: &'static str) {
                 "fixture_path_isolated": true
             },
             "model": {
-                "staged_generations": [1, 2],
+                "staged_generations": (1..=staged).collect::<Vec<_>>(),
                 "applied_generations": applied,
                 "discarded_stale_generations": stale,
                 "active_worktree": "fixture/1",
-                "build_model_calls": 2
+                "build_model_calls": staged
             },
+            "input_switches": switch_operations,
             "sink_bytes_per_s": sink_bytes_per_s,
             "pty_sink": observation,
             "cleanup": {"fixture_removed": fixture_removed, "fixture_root_private": true},
-            "scope": "private local Git/DB build_model fixture interleaved with deterministic producers through the bounded FrameWriter and its controlled sink; no live session, provider, native PTY, compositor, or physical paint"
+            "scope": "private local Git/DB build_model fixture interleaved with deterministic producers through the bounded FrameWriter and its controlled sink; timestamped tab inputs use the host worktree-key selector; no live event loop, provider, native PTY, compositor, or physical paint"
         })).expect("serialize interactive contention result")
     );
 }
@@ -1026,6 +1075,42 @@ fn run_interactive_contention(case: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tab_key_selects_only_a_known_worktree() {
+        let (_tmp, _env, _db, mut session) = private_model_fixture();
+        let original = session.active;
+        assert!(!crate::run::activate_worktree_tab_key(
+            &mut session,
+            "tab:missing"
+        ));
+        assert_eq!(session.active, original);
+        assert!(!crate::run::activate_worktree_tab_key(
+            &mut session,
+            "repo:fixture"
+        ));
+        assert!(crate::run::activate_worktree_tab_key(
+            &mut session,
+            "tab:fixture/1"
+        ));
+        assert_eq!(
+            session.active_group().expect("selected group").name,
+            "fixture/1"
+        );
+    }
+
+    #[test]
+    fn same_seed_repeats_timestamped_tab_input_plan() {
+        let worktrees = vec!["fixture/0".to_string(), "fixture/1".to_string()];
+        let first = timestamped_tab_inputs(644, &worktrees);
+        assert_eq!(timestamped_tab_inputs(644, &worktrees), first);
+        assert_eq!(first.len(), 5);
+        assert_eq!(
+            first.last().map(|(_, key)| key.as_str()),
+            Some("tab:fixture/1")
+        );
+    }
 
     #[test]
     fn same_seed_gives_same_fingerprint_for_every_kind() {
