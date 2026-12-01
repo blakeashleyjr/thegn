@@ -110,6 +110,40 @@ These are decoder measurements, not capture-to-display acceptance or a broad
 corpus. The tail is close to (and individual calls exceed) the 3-second target.
 Physical Linux and Apple reports remain required.
 
+### Applicability to the landed source
+
+The raw Linux run identifies source HEAD
+`be8ca932cdb8c95c28738113a6e579ac2bdbbab4` and labels it an uncommitted
+`tg-plump-pebble` snapshot. It predates the later VOICE-L3 preview parameter and
+subsequent capture and release-link changes; its metadata says the Metal startup
+allocation preflight was included, though unverified on Apple. The raw numbers
+above are valid for that snapshot only; they are not measurements of the
+currently landed source tree at `de99bc50a255567e6ad107e4ab1ea3df1a835b4d`.
+The voice leaf history includes `bbbb4d0f292cfaa406d0d469f5577be46a38fe43`.
+The supplied-sample results also
+do not measure capture-to-display latency or establish the coding-workload,
+routing, and corpus gates.
+
+Close THE-1511 with these evidence updates:
+
+1. On the Linux reference machine, rerun the supplied-audio preview and full
+   finalization measurements against the landed source in a fresh target
+   directory. Record the exact source revision, model SHA-256, compiler/backend
+   flags, coding workload, load time, warm p50/p95, finalization time, peak RSS,
+   and bounded cancellation. Then measure capture-to-display warm p50/p95 on
+   physical ALSA and PipeWire routes, including the required speech/noise,
+   multilingual, identifier, long-utterance, overlap, and slower-than-capture
+   corpus. The p95 target is <= 3 seconds.
+2. On Apple silicon with macOS 14.2+, build and measure both Metal and forced
+   CPU fallback against that same pinned model and corpus. Record machine/OS/CPU/
+   RAM, exact source and build flags, coding workload, CoreAudio route, separate
+   model-load/preview/finalization/RSS/cancellation results, and capture-to-display
+   p50/p95. Exercise TCC grant/revocation and device removal on that physical Mac.
+3. Attach both raw reports to a landed source revision. Until these runs exist,
+   keep the Linux decoder numbers as historical snapshot evidence and Apple
+   silicon as unverified; synthetic/container fixtures do not close either
+   physical-device gate.
+
 The reference build explicitly used `GGML_NATIVE=ON`, `GGML_CCACHE=OFF`, and
 `NIX_ENFORCE_NO_NATIVE=0` in a separate target directory. This is specific to
 this CPU, not a portable distribution configuration. Nix's `SOURCE_DATE_EPOCH`
