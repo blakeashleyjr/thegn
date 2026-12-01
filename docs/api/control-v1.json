@@ -1937,6 +1937,15 @@
             "null"
           ]
         },
+        "closed_at_ms": {
+          "description": "Unix milliseconds when the session exited, for a tombstone hit.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "line": {
           "type": "string"
         },

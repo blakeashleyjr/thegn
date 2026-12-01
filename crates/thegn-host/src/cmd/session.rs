@@ -577,6 +577,19 @@ pub fn run(cfg: &Config, action: SessionAction) -> Result<()> {
     rt.block_on(run_async(cfg, action))
 }
 
+fn closed_session_age(closed_at_ms: u64, now_ms: u64) -> String {
+    let age_secs = now_ms.saturating_sub(closed_at_ms) / 1_000;
+    if age_secs < 60 {
+        "just now".to_string()
+    } else if age_secs < 3_600 {
+        format!("{}m ago", age_secs / 60)
+    } else if age_secs < 86_400 {
+        format!("{}h ago", age_secs / 3_600)
+    } else {
+        format!("{}d ago", age_secs / 86_400)
+    }
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -696,12 +709,17 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         .captured_at_ms
                         .map_or_else(|| "unknown".to_string(), |millis| millis.to_string());
                     if let Some(closed_at) = hit.closed_at_ms {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64;
                         outln!(
                             "{} · session {} · pane {} · closed {} · {}",
                             where_from,
                             hit.session_id,
                             hit.pane,
-                            closed_at,
+                            closed_session_age(closed_at, now_ms),
                             hit.line
                         );
                     } else {
@@ -3852,6 +3870,14 @@ pub fn cli_control_caps() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod search_cli_tests {
+    use super::closed_session_age;
+
+    #[test]
+    fn closed_session_age_is_human_readable_and_handles_future_times() {
+        assert_eq!(closed_session_age(1_000, 7_201_000), "2h ago");
+        assert_eq!(closed_session_age(2_000, 1_000), "just now");
+    }
+
     #[test]
     fn search_json_shape_has_bounded_hits_and_truncation_flag() {
         let value = serde_json::to_value(thegn_svc::control::SessionSearchReply {
