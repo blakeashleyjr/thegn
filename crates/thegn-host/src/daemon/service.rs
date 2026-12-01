@@ -1534,6 +1534,25 @@ impl DaemonService {
         .map_err(|refusal| lead_refusal(caller, &worktree, &refusal))
     }
 
+    /// A Lead may open a worker in a registered worktree, but it cannot mutate
+    /// the daemon-owned worktree-to-agent binding as part of that open. Refuse
+    /// before agent resolution, which is where `bind_worktree` is applied.
+    fn lead_open_binding_precheck(spec: &OpenSpec, caller: &LeadCaller) -> ControlResult<()> {
+        if spec
+            .agent
+            .as_ref()
+            .is_some_and(|launch| launch.bind_worktree)
+        {
+            let worktree = super::agent_open::spec_worktree(spec).unwrap_or_default();
+            return Err(lead_refusal(
+                caller,
+                &worktree,
+                &thegn_core::lead_confine::ConfineRefusal::Field("bind_worktree"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `sessions.open`, for every caller. `caller` is set for a Lead-confined
     /// transport call ([`ControlApi::open_confined`]); a Lead-authored
     /// automation rule's open is confined the same way, keyed off its
@@ -1559,6 +1578,7 @@ impl DaemonService {
             let lead_manual = caller.is_some();
             let confine = caller.clone().or_else(|| lead_rule_caller(&spec));
             if let Some(caller) = &confine {
+                Self::lead_open_binding_precheck(&spec, caller)?;
                 // b155 (6f): while paused the Lead can read but not spawn.
                 self.refuse_while_paused().await?;
                 self.lead_open_precheck(&spec, caller).await?;
@@ -5350,6 +5370,37 @@ mod tests {
             "/not/registered",
         );
         assert!(svc.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lead_confined_dispatch_cannot_rebind_a_synthetic_worktree() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = repo.join("feature");
+        let svc = service_with_registered(&repo, &worktree).await;
+        let worktree = worktree.to_string_lossy().into_owned();
+        svc.with_db({
+            let worktree = worktree.clone();
+            move |db| db.set_worktree_agent(&worktree, "existing-owner")
+        })
+        .await
+        .unwrap();
+
+        let mut dispatch = lead_agent_spec(&worktree);
+        dispatch.agent.as_mut().unwrap().bind_worktree = true;
+        expect_lead_refusal(
+            svc.open_confined(dispatch, lead_caller()).await,
+            "bind_worktree",
+        );
+
+        assert!(svc.list_sessions().await.unwrap().is_empty());
+        let bound = svc
+            .with_db(move |db| db.worktree_agent(&worktree))
+            .await
+            .unwrap();
+        assert_eq!(bound.as_deref(), Some("existing-owner"));
     }
 
     #[tokio::test]

@@ -240,8 +240,15 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
 }
 
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
+    let configured = cfg.agents.iter().any(|agent| agent.name == name);
+    // Bare native names resolve only through the closed harness registry and
+    // must have a headless default. A configured tool owns its name and must
+    // never become reachable through the agent launch namespace.
+    let registered_default = !cfg.tools.iter().any(|tool| tool.name == name)
+        && thegn_core::harness::harness(name)
+            .is_some_and(|harness| harness.headless_template().is_some());
     anyhow::ensure!(
-        cfg.agent_command(name).is_some(),
+        configured || registered_default,
         "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
          started, restart the daemon to load it)"
     );
@@ -260,6 +267,10 @@ pub(crate) fn resolve_fork(
     source_command: &str,
     branch: Option<String>,
 ) -> Result<LaunchSpec> {
+    // Forks enter this resolver directly, without the ordinary sessions.open
+    // admission in service.rs. Keep configured tools out of the native agent
+    // namespace on that route as well.
+    ensure_configured_agent(cfg, launch.agent.trim())?;
     validate_fork_harness(cfg, &launch.agent, source_harness)?;
     resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
 }
@@ -949,8 +960,17 @@ mod tests {
         assert!(ensure_configured_agent(&c, "same").is_err());
         assert_eq!(configured_tool_command(&c, "same").unwrap(), "codex");
 
+        // A configured tool shadows a bare harness in effective command
+        // selection; admission must refuse that name as an agent.
+        let mut c = cfg();
+        c.tools.push(named("claude", "synthetic-tool"));
+        assert!(ensure_configured_agent(&c, "claude").is_err());
+
         assert!(configured_tool_command(&cfg(), "claude").is_err());
-        assert!(ensure_configured_agent(&cfg(), "claude").is_err());
+        ensure_configured_agent(&cfg(), "claude").expect("registered harness default");
+        ensure_configured_agent(&cfg(), "pi").expect("registered harness default");
+        assert!(ensure_configured_agent(&cfg(), "antigravity").is_err());
+        assert!(ensure_configured_agent(&cfg(), "sh -c evil").is_err());
     }
 
     #[test]
@@ -1415,6 +1435,26 @@ mod tests {
                 .contains("configured for harness `codex`")
         );
         validate_fork_harness(&c, "worker", "codex").expect("matching native harness");
+    }
+
+    #[test]
+    fn native_fork_keeps_configured_tools_out_of_the_agent_namespace() {
+        let mut c = cfg();
+        c.tools.push(named("tool-only", "codex"));
+        let db = Db::open_memory().expect("in-memory db");
+        let mut launch = launch("tool-only", "");
+        launch.fork = true;
+        let err = resolve_fork(
+            &c,
+            &db,
+            &OpenSpec::default(),
+            &launch,
+            "codex",
+            "codex --resume native-codex",
+            None,
+        )
+        .expect_err("a configured tool is not a native agent");
+        assert!(err.to_string().contains("unknown configured agent"));
     }
 
     #[test]
