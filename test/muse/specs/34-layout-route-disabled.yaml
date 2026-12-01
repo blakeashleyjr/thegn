@@ -1,0 +1,90 @@
+name: layout_route_disabled
+# Same normal TUI split/focus actions as daemon_panes, with daemon routing
+# disabled in a disposable profile. The session itself never uses a control
+# CLI or test-only layout mutation entry point.
+case_tmp_env: XDG_STATE_HOME
+matrix:
+  profiles: [xterm]
+  sizes: ["100x30"]
+spawn:
+  - sh
+  - -c
+  - |
+    set -e
+    unset THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_CONTROL_SOCKET \
+      THEGN_SESSION THEGN_SESSION_ID THEGN_PROFILE THEGN_CONFIG_DIR THEGN_DB_PATH
+    export HOME="$XDG_STATE_HOME/home" XDG_RUNTIME_DIR="$XDG_STATE_HOME/run" \
+      XDG_CONFIG_HOME="$XDG_STATE_HOME/cfg" XDG_DATA_HOME="$XDG_STATE_HOME/data" \
+      XDG_CACHE_HOME="$XDG_STATE_HOME/cache" THEGN_DIR="$XDG_STATE_HOME/thegn" \
+      GIT_CONFIG_GLOBAL="$XDG_STATE_HOME/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
+      THEGN_NO_DAEMON=1
+    mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/thegn"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    printf '[user]\nname = muse\nemail = muse@example.invalid\n' > "$GIT_CONFIG_GLOBAL"
+    cfg="$XDG_CONFIG_HOME/thegn/config.toml"
+    printf '[sandbox]\nbackend = "none"\n[media]\nenabled = false\n[daemon]\nenabled = false\n' > "$cfg"
+    repo="$XDG_STATE_HOME/repo"
+    mkdir -p "$repo"; cd "$repo"
+    git init -q -b main
+    git config user.email e2e@example.invalid; git config user.name e2e
+    export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z
+    printf 'hello\n' > README.md
+    git add -A; git commit -q -m init
+    DAEMON_ENDPOINT="$(thegn doctor --json | \
+      sed -n 's/.*"endpoint"[[:space:]]*:[[:space:]]*"\([^\"]*\)".*/\1/p' | head -n 1)"
+    if [[ -z "$DAEMON_ENDPOINT" || -S "$DAEMON_ENDPOINT" ]]; then
+      echo "private daemon endpoint is not isolated: $DAEMON_ENDPOINT" >&2
+      exit 97
+    fi
+    cleanup_daemon() {
+      code=$?
+      trap - EXIT HUP INT TERM
+      if [[ -S "$DAEMON_ENDPOINT" ]]; then
+        thegn daemon stop >/dev/null 2>&1 || true
+      fi
+      for _ in $(seq 1 50); do
+        [[ ! -S "$DAEMON_ENDPOINT" ]] && exit "$code"
+        sleep 0.1
+      done
+      echo "daemon-disabled fixture cleanup left endpoint $DAEMON_ENDPOINT" >&2
+      exit 97
+    }
+    trap cleanup_daemon EXIT
+    trap 'exit 128' HUP INT TERM
+    code=0
+    thegn || code=$?
+    if [[ -S "$DAEMON_ENDPOINT" ]]; then
+      echo "daemon-disabled session left a socket: $DAEMON_ENDPOINT" >&2
+      exit 97
+    fi
+    exit "$code"
+env:
+  XDG_STATE_HOME: "{case_tmp}"
+  THEGN_LOG: warn
+  MUSE_READY: "1"
+  TERM: xterm-256color
+  THEGN_NO_DAEMON: "1"
+sync:
+  quiet_window_ms: 2000
+  max_settle_ms: 12000
+steps:
+  - expect_visible: {text: "NORMAL", timeout_ms: 20000}
+  - expect_visible: {regex: "│\\$ ", timeout_ms: 20000}
+  - key: {key: "p", mods: [ctrl, alt]}
+  - sleep_ms: 30
+  - expect_not_visible: {text: "2 commits", timeout_ms: 5000}
+  - write: "echo ROUTE_ROOT_READY\n"
+  - expect_visible: {text: "ROUTE_ROOT_READY", timeout_ms: 8000}
+  - key: {key: "n", mods: [alt]}
+  - expect_count: {text: "e2esh · home", min: 2, timeout_ms: 8000}
+  - write: "echo ROUTE_SPLIT_FOCUSED\n"
+  - expect_visible: {text: "ROUTE_SPLIT_FOCUSED", timeout_ms: 8000}
+  - key: {key: "up", mods: [alt]}
+  - write: "echo ROUTE_FOCUS_RETURNED\n"
+  - expect_visible: {text: "ROUTE_FOCUS_RETURNED", timeout_ms: 8000}
+  - key: {key: "q", mods: [ctrl]}
+  - sleep_ms: 30
+  - expect_exit: {code: 0, timeout_ms: 10000}
+  - check_file:
+      path: "{case_tmp}/thegn/logs/thegn.log"
+      reject_re: "ERROR|thread '.*' panicked|WARN.*OOM|WARN.*corrupt|subtract with overflow|index out of bounds"
