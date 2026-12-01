@@ -1232,36 +1232,37 @@ pub(crate) fn workspace_list(
                 w.name.clone()
             };
             let base = thegn_core::util::slugify(&display);
-            let slug = db
-                .slug_for_repo_nowait(&w.repo_path, &base)
-                .unwrap_or_else(|_| base.clone());
+            let slug = match db.slug_for_repo_nowait(&w.repo_path, &base) {
+                Ok(slug) => slug,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "thegn::hydrate",
+                        repo_path = %w.repo_path,
+                        %error,
+                        "repository slug unavailable during sidebar hydration; omitting unresolved row"
+                    );
+                    continue;
+                }
+            };
             if !db_backed.iter().any(|(s, _, _, _)| *s == slug) {
                 db_backed.push((slug, display, w.kind.clone(), w.repo_path.clone()));
             }
         }
     }
     let mut live: Vec<(String, String, String, String)> = Vec::new();
-    let own_slug = session.repo_root().map(|root| {
-        db.map(|db| thegn_core::repo::repo_slug_with(db, root))
-            .or_else(|| {
-                session
-                    .worktrees
-                    .iter()
-                    .find(|group| group.kind == crate::session::GroupKind::Home)
-                    .and_then(|group| crate::sidebar::split_tab(&group.name))
-                    .map(|(prefix, _)| thegn_core::util::slugify(&prefix))
-            })
-            .unwrap_or_else(|| {
-                root.file_name()
-                    .map(|name| thegn_core::util::slugify(&name.to_string_lossy()))
-                    .unwrap_or_default()
-            })
-    });
+    let known_home_slug = session
+        .worktrees
+        .iter()
+        .find(|group| group.kind == crate::session::GroupKind::Home)
+        .and_then(|group| crate::sidebar::split_tab(&group.name))
+        .map(|(prefix, _)| prefix);
+    let own_slug = session
+        .repo_root()
+        .and_then(|root| db.and_then(|db| thegn_core::repo::repo_slug_with_checked(db, root).ok()))
+        .or(known_home_slug);
     for g in &session.worktrees {
         if let Some((repo, _)) = crate::sidebar::split_tab(&g.name)
-            && own_slug
-                .as_ref()
-                .is_none_or(|slug| thegn_core::util::slugify(&repo) == *slug)
+            && own_slug.as_ref().is_some_and(|slug| repo == *slug)
             && !live.iter().any(|(s, _, _, _)| *s == repo)
         {
             // Live worktrees always belong to a git repo workspace. The empty
@@ -1272,7 +1273,7 @@ pub(crate) fn workspace_list(
             // be clicked, opened, or removed.
             let path = own_slug
                 .as_ref()
-                .filter(|slug| thegn_core::util::slugify(&repo) == **slug)
+                .filter(|slug| repo == **slug)
                 .and(session.repo_root())
                 .map(|root| root.to_string_lossy().into_owned())
                 .unwrap_or_default();

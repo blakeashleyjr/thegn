@@ -941,6 +941,27 @@ fn workspace_list_uses_home_prefix_when_db_slug_is_unavailable() {
 }
 
 #[test]
+fn workspace_list_does_not_fabricate_slug_when_db_lookup_fails() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_workspace("/r/app", "app", "repo").unwrap();
+    db.conn().execute_batch("DROP TABLE repo_slugs").unwrap();
+    let session = Session {
+        id: "/r/app".into(),
+        worktrees: vec![WorktreeGroup::new("app-2/home", GroupKind::Home, "/r/app")],
+        active: 0,
+    };
+
+    let rows = workspace_list(&session, Some(&db));
+
+    assert_eq!(rows.len(), 1, "only the known live tab remains: {rows:?}");
+    assert_eq!(
+        rows[0].0, "app-2",
+        "do not invent the ambiguous basename slug"
+    );
+    assert_eq!(rows[0].3, "/r/app");
+}
+
+#[test]
 fn workspace_list_is_stable_across_active_workspaces_with_foreign_groups() {
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_workspace("/r/app", "app", "repo").unwrap();
