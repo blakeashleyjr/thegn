@@ -1,0 +1,3 @@
+- [x] Preserve readable window history for undated Codex observations without writing a poll-time sample.
+- [x] Centralize configured and derived profile-root discovery admission.
+- [ ] Apply shared root admission in each cache-only reader and add a cross-reader fixture.

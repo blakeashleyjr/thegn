@@ -321,42 +321,7 @@ pub(crate) fn candidate_homes(
     }
 
     if cfg.discover_profiles {
-        let mut roots: Vec<PathBuf> = cfg
-            .profile_roots
-            .iter()
-            .map(|r| PathBuf::from(thegn_core::util::expand_tilde(r)))
-            .collect();
-        // Wherever the ACTIVE home lives, its siblings are profiles too. This
-        // matters because `~` is not fixed: a harness launched with its
-        // credential home relocated often has `$HOME` relocated with it, so
-        // `~/.claude-profiles` resolves *inside* one profile and the scan finds
-        // nothing but the one home already known. Deriving the root from the
-        // active home instead of from `$HOME` finds the other seven.
-        for provider_id in &cfg.providers {
-            let Some(p) = account::provider(provider_id) else {
-                continue;
-            };
-            let Some(home) = account::effective_config_dir(p).map(PathBuf::from) else {
-                continue;
-            };
-            // Deliberately NOT guarded on "is the parent `$HOME`". A harness
-            // launched under a relocated credential home usually has `$HOME`
-            // relocated to the profile dir itself, so that test suppresses
-            // exactly the case it is meant to allow — which is how this first
-            // ran finding one account out of eight. The guard that matters is
-            // structural: skip a root with no parent of its own (`/`), and let
-            // `scan_profile_root` do the rest. It accepts only children that
-            // actually hold the provider's auth marker, so a derived root of
-            // `/home` finds that user on a single-user box and, on a shared
-            // one, nothing it is allowed to read.
-            if home.file_name().is_some_and(|n| n == p.default_dir)
-                && let Some(root) = home.parent().and_then(Path::parent)
-                && root.parent().is_some()
-                && !roots.contains(&root.to_path_buf())
-            {
-                roots.push(root.to_path_buf());
-            }
-        }
+        let roots = discovery_roots(cfg);
         for root in &roots {
             out.extend(scan_profile_root(root, &cfg.providers));
         }
@@ -379,6 +344,47 @@ pub(crate) fn candidate_homes(
         });
     }
     out
+}
+
+/// Profile roots currently admitted by gather. Cache-only projections use this
+/// same policy so a discovered home cannot be gathered and then hidden.
+pub fn discovery_roots(cfg: &UsageConfig) -> Vec<PathBuf> {
+    if !cfg.discover_profiles {
+        return Vec::new();
+    }
+    let mut roots: Vec<PathBuf> = cfg
+        .profile_roots
+        .iter()
+        .map(|root| PathBuf::from(thegn_core::util::expand_tilde(root)))
+        .collect();
+    for provider_id in &cfg.providers {
+        let Some(spec) = account::provider(provider_id) else {
+            continue;
+        };
+        let Some(home) = account::effective_config_dir(spec).map(PathBuf::from) else {
+            continue;
+        };
+        if home
+            .file_name()
+            .is_some_and(|name| name == spec.default_dir)
+            && let Some(root) = home.parent().and_then(Path::parent)
+            && root.parent().is_some()
+            && !roots.contains(&root.to_path_buf())
+        {
+            roots.push(root.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Whether the current config admits a discovered account under `root`.
+/// Callers must retain the explicit-home and provider checks they already
+/// apply; this helper owns the profile-scan scope only.
+pub fn discovered_root_is_current(root: &Path, provider: &str, cfg: &UsageConfig) -> bool {
+    cfg.providers.iter().any(|enabled| enabled == provider)
+        && discovery_roots(cfg)
+            .iter()
+            .any(|candidate| candidate == root)
 }
 
 /// Scan one profile root for credential homes: for each immediate child, a
@@ -1224,6 +1230,29 @@ mod tests {
         // An absent root is the normal case, not an error.
         assert!(scan_profile_root(&tmp.join("nope"), &["claude".to_string()]).is_empty());
         std::fs::remove_dir_all(&tmp).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn shared_discovery_root_admits_a_home_to_gather() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        let home = root.join("work/.claude");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".credentials.json"), b"{} ").unwrap();
+        let cfg = UsageConfig {
+            discover_profiles: true,
+            profile_roots: vec![root.display().to_string()],
+            providers: vec!["claude".into()],
+            ..Default::default()
+        };
+
+        assert!(discovered_root_is_current(&root, "claude", &cfg));
+        assert!(!discovered_root_is_current(&root, "codex", &cfg));
+        assert!(
+            candidate_homes(&cfg, &[])
+                .iter()
+                .any(|candidate| { candidate.provider == "claude" && candidate.dir == home })
+        );
     }
 
     #[test]
