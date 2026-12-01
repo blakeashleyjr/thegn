@@ -230,6 +230,30 @@ mod tests {
         assert!(cluster_width(&out) <= 40);
     }
 
+    #[test]
+    fn fitted_status_uses_the_shared_terminal_cell_measure() {
+        let text = "status: 你好 with extra";
+        let item = widget("status", text);
+        assert_eq!(
+            seg_width(&item.1),
+            thegn_core::ui_text::text_cells(text),
+            "statusbar fitting must share the UI-core cell contract"
+        );
+        let fitted = fit(vec![item], 17);
+        assert_eq!(cluster_width(&fitted), 17);
+        let rendered_text = fitted[0]
+            .1
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<String>();
+        assert!(
+            rendered_text.contains("你好"),
+            "wide text survives: {rendered_text:?}"
+        );
+        assert_ne!(rendered_text, text, "status is clipped to fit");
+        assert_eq!(thegn_core::ui_text::text_cells(&rendered_text), 16);
+    }
+
     /// The documented shed order (docs/help/bars.md): widgets first, quiet
     /// badges next, alarms last, keepers never.
     #[test]
