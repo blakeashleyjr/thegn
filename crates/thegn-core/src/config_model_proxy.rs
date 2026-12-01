@@ -20,12 +20,13 @@ use crate::secretref::{BareAs, SecretRef};
 
 config_enum! {
     /// Which wire protocol a `[[model_proxy.providers]]` entry speaks. `anthropic`
-    /// (`/v1/messages`) and `openai` (`/v1/chat/completions`, covering
-    /// openai-compatible local runtimes like Ollama/vLLM) are implemented; the
-    /// rest are reserved until their adapters land.
+    /// (`/v1/messages`), `openai` (`/v1/chat/completions`, covering
+    /// openai-compatible local runtimes like Ollama/vLLM), and `azure-openai`
+    /// (deployment-scoped Chat Completions) are implemented; the rest are reserved.
     pub enum ModelProviderKind : "model provider" {
         Anthropic = "anthropic",
         Openai    = "openai" | "openai-compat" | "oai",
+        AzureOpenai = "azure-openai" | "azure_openai",
         // Reserved until a native adapter lands (openai-compat gateways can
         // often be reached today via kind = "openai" against their base URL).
         Gemini    = "gemini" | "google" reserved,
@@ -64,6 +65,8 @@ pub struct ProviderEntry {
     pub kind: ModelProviderKind,
     /// Upstream base URL, e.g. `https://api.anthropic.com` or an Ollama endpoint.
     pub base_url: String,
+    /// Azure OpenAI REST API version. Required for `kind = "azure-openai"`.
+    pub api_version: String,
     /// API key as a SecretRef (`env:VAR` / `file:PATH`). A raw literal is
     /// rejected by `thegn config validate` and refuses proxy start.
     pub api_key: String,
@@ -101,6 +104,7 @@ impl Default for ProviderEntry {
             name: String::new(),
             kind: ModelProviderKind::Openai,
             base_url: String::new(),
+            api_version: String::new(),
             api_key: String::new(),
             api_keys: Vec::new(),
             key_strategy: String::new(),
@@ -320,6 +324,27 @@ impl ModelProxyConfig {
             ));
         }
         for p in &self.providers {
+            if p.kind == ModelProviderKind::AzureOpenai {
+                if p.api_version.trim().is_empty() {
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: api_version is required for azure-openai",
+                        p.name
+                    ));
+                }
+                if !p.base_url.starts_with("https://") {
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: azure-openai base_url must use https",
+                        p.name
+                    ));
+                }
+                if p.api_key.trim().is_empty() && p.api_keys.iter().all(|key| key.trim().is_empty())
+                {
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: azure-openai requires an API key SecretRef",
+                        p.name
+                    ));
+                }
+            }
             if !p.rpm.is_finite()
                 || !(crate::proxy::ratelimit::MIN_RPM..=crate::proxy::ratelimit::MAX_RATE)
                     .contains(&p.rpm)
@@ -507,6 +532,10 @@ mod tests {
             ModelProviderKind::from_str_validated("oai"),
             Ok(ModelProviderKind::Openai)
         );
+        assert_eq!(
+            ModelProviderKind::from_str_validated("azure-openai"),
+            Ok(ModelProviderKind::AzureOpenai)
+        );
         assert!(ModelProviderKind::from_str_validated("gemini").is_err()); // reserved
         use crate::seam::Kind;
         assert!(ModelProviderKind::Gemini.is_reserved());
@@ -528,6 +557,24 @@ mod tests {
         assert!(c.listen_is_loopback());
         assert!(c.validate().is_empty());
         assert!(c.warnings().is_empty());
+    }
+
+    #[test]
+    fn azure_openai_requires_tls_version_and_secret_reference() {
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(ProviderEntry {
+            name: "azure".into(),
+            kind: ModelProviderKind::AzureOpenai,
+            base_url: "http://resource.openai.azure.com".into(),
+            ..Default::default()
+        });
+        let errors = c.validate().join(" ");
+        assert!(errors.contains("api_version is required"));
+        assert!(errors.contains("base_url must use https"));
+        assert!(errors.contains("requires an API key SecretRef"));
     }
 
     #[test]

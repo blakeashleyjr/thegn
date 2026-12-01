@@ -20,6 +20,8 @@ use crate::relay::RelayConfig;
 pub enum Wire {
     /// OpenAI `/v1/chat/completions` (also openai-compatible local runtimes).
     OpenAi,
+    /// Azure OpenAI deployment-scoped Chat Completions.
+    AzureOpenAi,
     /// Anthropic `/v1/messages`.
     Anthropic,
 }
@@ -34,6 +36,8 @@ pub struct Backend {
     pub key_id: String,
     /// Upstream base URL, e.g. `https://openrouter.ai/api/v1`.
     pub base_url: String,
+    /// Azure REST API version; unused by other wire protocols.
+    pub api_version: String,
     /// Model id to send upstream (may differ from the client's requested model).
     pub model: String,
     /// API key sent to the upstream (empty for OAuth sidecars / keyless).

@@ -93,6 +93,7 @@ pub trait ModelUpstream: Send + Sync {
 pub struct Upstreams {
     openai: OpenAiCompatUpstream,
     anthropic: AnthropicUpstream,
+    azure_openai: AzureOpenAiUpstream,
 }
 
 impl Upstreams {
@@ -103,6 +104,7 @@ impl Upstreams {
     pub fn for_backend(&self, backend: &Backend) -> &dyn ModelUpstream {
         match backend.wire {
             Wire::OpenAi => &self.openai,
+            Wire::AzureOpenAi => &self.azure_openai,
             Wire::Anthropic => &self.anthropic,
         }
     }
@@ -138,11 +140,8 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 "{}/chat/completions",
                 backend.base_url.trim_end_matches('/')
             );
-            let mut req = client.post(&url).header("content-type", "application/json");
-            if !backend.api_key.is_empty() {
-                req = req.bearer_auth(&backend.api_key);
-            }
-            let resp = tokio::time::timeout(deadlines.first_byte, req.body(body.to_vec()).send())
+            let req = openai_compat_request(client, backend, &url, body);
+            let resp = tokio::time::timeout(deadlines.first_byte, req.send())
                 .await
                 .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
                 .with_context(|| format!("POST {url}"))?;
@@ -184,16 +183,146 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 "{}/chat/completions",
                 backend.base_url.trim_end_matches('/')
             );
-            let mut req = client.post(&url).header("content-type", "application/json");
-            if !backend.api_key.is_empty() {
-                req = req.bearer_auth(&backend.api_key);
-            }
-            req.body(body.to_vec())
+            openai_compat_request(client, backend, &url, body)
                 .send()
                 .await
                 .with_context(|| format!("POST {url}"))
         })
     }
+}
+
+/// Azure uses the same Chat Completions JSON/SSE shapes but has a deployment
+/// path, pinned API version, and `api-key` authentication header.
+#[derive(Default)]
+pub struct AzureOpenAiUpstream;
+
+impl ModelUpstream for AzureOpenAiUpstream {
+    fn wire(&self) -> Wire {
+        Wire::AzureOpenAi
+    }
+    fn caps(&self) -> UpstreamCaps {
+        UpstreamCaps {
+            streaming: true,
+            tool_passthrough: true,
+            cache_tokens: true,
+        }
+    }
+    fn dispatch<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        backend: &'a Backend,
+        body: &'a [u8],
+        deadlines: DispatchDeadlines,
+    ) -> BoxFuture<'a, Result<BackendResponse>> {
+        Box::pin(async move {
+            let url = azure_chat_completions_url(
+                &backend.base_url,
+                &backend.model,
+                &backend.api_version,
+            )?;
+            let resp = tokio::time::timeout(
+                deadlines.first_byte,
+                openai_compat_request(client, backend, url.as_str(), body).send(),
+            )
+            .await
+            .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
+            .with_context(|| format!("POST {url}"))?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let mut stream = resp.bytes_stream();
+            let mut bytes = Vec::new();
+            let body_cap = if (200..300).contains(&status) {
+                usize::MAX
+            } else {
+                64 * 1024
+            };
+            while bytes.len() < body_cap {
+                match tokio::time::timeout(deadlines.idle, stream.next()).await {
+                    Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
+                    Ok(None) => break,
+                    Ok(Some(Err(error))) => return Err(error).context("read Azure OpenAI body"),
+                    Ok(Some(Ok(chunk))) => {
+                        let remaining = body_cap - bytes.len();
+                        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                    }
+                }
+            }
+            Ok(BackendResponse {
+                status,
+                body: bytes,
+                headers,
+            })
+        })
+    }
+    fn open_stream<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        backend: &'a Backend,
+        body: &'a [u8],
+    ) -> BoxFuture<'a, Result<reqwest::Response>> {
+        Box::pin(async move {
+            let url = azure_chat_completions_url(
+                &backend.base_url,
+                &backend.model,
+                &backend.api_version,
+            )?;
+            openai_compat_request(client, backend, url.as_str(), body)
+                .send()
+                .await
+                .with_context(|| format!("POST {url}"))
+        })
+    }
+}
+
+fn openai_compat_request(
+    client: &reqwest::Client,
+    backend: &Backend,
+    url: &str,
+    body: &[u8],
+) -> reqwest::RequestBuilder {
+    let req = client.post(url).header("content-type", "application/json");
+    match backend.wire {
+        Wire::AzureOpenAi if !backend.api_key.is_empty() => {
+            req.header("api-key", &backend.api_key).body(body.to_vec())
+        }
+        _ if !backend.api_key.is_empty() => req.bearer_auth(&backend.api_key).body(body.to_vec()),
+        _ => req.body(body.to_vec()),
+    }
+}
+
+fn azure_chat_completions_url(
+    base: &str,
+    deployment: &str,
+    api_version: &str,
+) -> Result<reqwest::Url> {
+    anyhow::ensure!(
+        !api_version.trim().is_empty(),
+        "Azure OpenAI api_version is required"
+    );
+    let mut url = reqwest::Url::parse(base).context("parse Azure OpenAI endpoint")?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "Azure OpenAI base_url must be a root endpoint without credentials, path, query, or fragment"
+    );
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Azure OpenAI endpoint cannot be a base URL"))?;
+        segments
+            .pop_if_empty()
+            .push("openai")
+            .push("deployments")
+            .push(deployment)
+            .push("chat")
+            .push("completions");
+    }
+    url.query_pairs_mut()
+        .append_pair("api-version", api_version);
+    Ok(url)
 }
 
 // ── Anthropic surface ───────────────────────────────────────────────────────
@@ -332,6 +461,7 @@ mod tests {
             name: "p".into(),
             key_id: String::new(),
             base_url: "http://x".into(),
+            api_version: String::new(),
             model: "m".into(),
             api_key: "k".into(),
             wire: Wire::OpenAi,
@@ -349,6 +479,114 @@ mod tests {
         b.wire = Wire::Anthropic;
         assert_eq!(ups.for_backend(&b).wire(), Wire::Anthropic);
         assert!(!ups.for_backend(&b).caps().streaming);
+        b.wire = Wire::AzureOpenAi;
+        assert_eq!(ups.for_backend(&b).wire(), Wire::AzureOpenAi);
+        assert!(ups.for_backend(&b).caps().streaming);
+    }
+
+    #[tokio::test]
+    async fn azure_chat_uses_deployment_path_api_version_and_api_key_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/azure-openai-chat-2024-10-21.json"
+        ))
+        .unwrap();
+        let fixture_response = serde_json::to_vec(&fixture["response_body"]).unwrap();
+        let fixture_stream = fixture["stream_body"].as_str().unwrap().as_bytes().to_vec();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (body, content_type) in [
+                (fixture_stream, "text/event-stream"),
+                (fixture_response, "application/json"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                requests.push(String::from_utf8_lossy(&request).to_ascii_lowercase());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    String::from_utf8(body).unwrap()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            requests
+        });
+        let backend = Backend {
+            name: "azure".into(),
+            key_id: String::new(),
+            base_url: format!("http://{addr}"),
+            api_version: "2024-10-21".into(),
+            model: "fixture-deployment".into(),
+            api_key: "fixture-secret".into(),
+            wire: Wire::AzureOpenAi,
+            context_limit: 0,
+            defaults: serde_json::Map::new(),
+            rate: thegn_core::proxy::ratelimit::RatePolicy {
+                rpm: 60.0,
+                burst: 5.0,
+            },
+            inflight_cap: 0,
+            pool: None,
+        };
+        let response = AzureOpenAiUpstream
+            .open_stream(&reqwest::Client::new(), &backend, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            fixture["stream_body"].as_str().unwrap().as_bytes()
+        );
+        let dispatched = AzureOpenAiUpstream
+            .dispatch(
+                &reqwest::Client::new(),
+                &backend,
+                b"{}",
+                DispatchDeadlines {
+                    first_byte: std::time::Duration::from_secs(2),
+                    idle: std::time::Duration::from_secs(2),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dispatched.status,
+            u16::try_from(fixture["response_status"].as_u64().unwrap()).unwrap()
+        );
+        assert_eq!(
+            dispatched.body,
+            serde_json::to_vec(&fixture["response_body"]).unwrap()
+        );
+        for request in server.join().unwrap() {
+            assert!(
+                request.starts_with(
+                    fixture["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .as_str()
+                )
+            );
+            assert!(request.contains(fixture["path"].as_str().unwrap()));
+            let auth_header = format!(
+                "{}: fixture-secret",
+                fixture["auth_header"].as_str().unwrap()
+            );
+            assert!(request.contains(auth_header.as_str()));
+            assert!(!request.contains("authorization: bearer"));
+        }
     }
 
     #[test]

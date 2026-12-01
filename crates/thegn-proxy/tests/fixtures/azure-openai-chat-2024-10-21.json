@@ -1,0 +1,15 @@
+{
+  "fixture_revision": "Azure OpenAI REST API 2024-10-21",
+  "operation": "chat/completions",
+  "method": "POST",
+  "path": "/openai/deployments/fixture-deployment/chat/completions?api-version=2024-10-21",
+  "auth_header": "api-key",
+  "response_status": 200,
+  "stream_body": "data: {\"id\":\"chatcmpl-fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+  "response_body": {
+    "id": "chatcmpl-fixture",
+    "object": "chat.completion",
+    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+  }
+}

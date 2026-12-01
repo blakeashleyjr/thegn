@@ -2020,9 +2020,11 @@ mod tests {
         // — Vercel sandbox network egress (deny by default).
         // 111 → 112 (THE-2791): `[env.<name>] agent_failover` (AgentFailover)
         // — opt-in local-sandbox retry for headless agent launches.
+        // 112 → 113 (THE-2291): `azure-openai` adds a native Azure Chat
+        // Completions provider kind to the model proxy.
         assert_eq!(
             defs.len(),
-            112,
+            113,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
