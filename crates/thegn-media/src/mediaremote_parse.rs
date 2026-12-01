@@ -120,8 +120,11 @@ pub fn to_state(v: &Value) -> Option<MediaState> {
         shuffle: None,
         loop_mode: None,
         volume: None,
-        can_go_next: true,
-        can_go_previous: true,
+        // The current adapter `get` contract carries now-playing metadata but
+        // no per-track transport capabilities. Do not advertise skip controls
+        // from the mere presence of a track.
+        can_go_next: false,
+        can_go_previous: false,
         art_url: None, // artwork is a base64 blob; deferred
         kind,
         // The MediaRemote adapter has no seek operation, even when duration is known.
@@ -195,6 +198,13 @@ mod tests {
         let s = to_state(&v).unwrap();
         assert_eq!(s.length, Some(Duration::from_secs(90)));
         assert!(!s.can_seek);
+    }
+
+    #[test]
+    fn track_metadata_does_not_imply_skip_support() {
+        let s = to_state(&json!({"title": "X", "playing": true})).unwrap();
+        assert!(!s.can_go_next);
+        assert!(!s.can_go_previous);
     }
 
     #[test]
