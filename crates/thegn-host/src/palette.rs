@@ -1619,11 +1619,13 @@ mod tests {
             .find(|item| item.key == "open-ci")
             .expect("CI action");
 
-        for term in ["rerun", "retry", "cancel"] {
+        let mut palette = Palette::new(items);
+        for term in ["trigger", "rerun", "retry", "cancel"] {
+            palette.set_query(term);
             assert!(
-                ci.search.split_whitespace().any(|word| word == term),
-                "CI palette search omits {term}: {}",
-                ci.search
+                palette.matches().iter().any(|item| item.key == "open-ci"),
+                "searching {term:?} does not offer the CI panel: {:?}",
+                palette.matches()
             );
         }
     }

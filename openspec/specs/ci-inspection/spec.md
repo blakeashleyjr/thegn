@@ -59,7 +59,7 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 #### Scenario: Find CI actions in the command palette
 
 - **WHEN** the user searches the command palette for a CI run action such as
-  rerun, retry, or cancel
+  trigger, rerun, retry, or cancel
 - **THEN** the CI runs panel is offered as the entry point to the selected run
   and its available actions
 
