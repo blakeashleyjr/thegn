@@ -2,59 +2,76 @@
 
 ## ADDED Requirements
 
-### Requirement: Versioned skill packages register, install, and pin
+### Requirement: Remote skill packages are versioned and explicitly installed
 
-The gateway SHALL maintain a registry of versioned `SKILL.md`-style packages where each package has a name, a semver version, an injectable body, and metadata, and it MUST support registering a package, installing it on demand, and resolving to a pinned version from a local cache so install-on-demand works offline.
+The remote skills registry SHALL validate package names, semantic versions,
+bounded metadata, and content digests before accepting a package. An install
+SHALL pin an exact `(name, version, digest)`. Package content MUST enter the
+local cache only after an explicit install or upgrade. Listing, selection, and
+agent launch MUST NOT implicitly install, upgrade, or cache package content.
+Only installed and pinned packages are eligible for selection. Installed skill
+content is declarative prose; the registry MUST NOT evaluate or execute
+package-provided code.
 
-#### Scenario: Install-on-demand resolves a pinned version
+#### Scenario: Uninstalled catalog package is not cached or selected
 
-- **WHEN** a registered skill is requested by a task and is not yet installed
-- **THEN** the gateway installs it, caches its body, and resolves to the pinned
-  version on subsequent requests without re-fetching
+- **WHEN** a package appears in a catalog but has not been explicitly installed
+- **THEN** its content is not written to the local cache and it is not eligible
+  for selection
 
-#### Scenario: Invalid package is rejected
+#### Scenario: Install pins exact content
 
-- **WHEN** a candidate package lacks a name or a valid semver version
-- **THEN** registration fails and no entry is added to the registry
+- **WHEN** an operator explicitly installs a valid package version
+- **THEN** the registry records its exact version and digest, caches that
+  content, and later resolves the same pin without silently floating to a newer
+  version
 
-### Requirement: Skills are selected by task/context and injected per harness
+#### Scenario: Invalid package metadata is rejected
 
-Relevant skills SHALL be selected deterministically by matching a package's triggers against the task/context and filtering by per-scope enablement, and the selected blocks MUST be rendered per harness — in-process for the embedded termite harness, and over the ACP proxy plus MCP-over-ACP for foreign agents — so every harness inherits the same capability through one registry.
+- **WHEN** package metadata has an invalid name or semver, exceeds a declared
+  bound, or its content digest does not match
+- **THEN** installation fails without creating a pin or cached content
 
-#### Scenario: Same context yields the same ordered selection
+### Requirement: Skill selection is deterministic and scope-aware
 
-- **WHEN** `select_and_render` runs twice for the same task context, harness,
-  and policy
-- **THEN** it returns an identical, identically ordered set of capability blocks
+Selection SHALL be a pure decision over bounded task context, the resolved
+global/workspace/worktree scope, installed package pins, and policy. It MUST
+match only declared selectors, MUST NOT infer context through a model call, and
+MUST return the same ordered result for equal inputs. Stable order SHALL use
+package name, version, and digest. Selection MUST NOT fetch or mutate packages.
 
-#### Scenario: Foreign agent receives skills over its protocol
+#### Scenario: Equivalent selection inputs produce stable ordering
 
-- **WHEN** a selected skill applies to a foreign agent reached over the ACP proxy
-- **THEN** its block is rendered over ACP and any referenced MCP server is
-  surfaced over MCP-over-ACP, not as an in-process block
+- **WHEN** selection runs repeatedly with the same context, scope, pins, and
+  policy
+- **THEN** it returns the same eligible packages in the same stable order
 
-### Requirement: Skill injection is cache-aware
+#### Scenario: Scope and policy exclude a package
 
-Injected skill blocks SHALL ride a stable prefix ordering with cache breakpoints placed after the injected blocks, and selecting or adding a skill MUST NOT reorder the existing prompt prefix, so upstream prompt caching is preserved.
+- **WHEN** a pinned package does not match the resolved scope or is disabled by
+  policy
+- **THEN** it is omitted without changing its pin or cache entry
 
-#### Scenario: Adding a skill preserves the cached prefix
+### Requirement: Managed skill delivery is opt-in at one accepted boundary
 
-- **WHEN** two requests differ only in that the second selects an additional
-  skill
-- **THEN** the prompt prefix bytes before the cache breakpoint are byte-identical
-  across both requests
+Remote package delivery SHALL default off and SHALL use the single
+harness/proxy request or injection boundary accepted before implementation.
+The current `Harness::skill_layout()` native project directory is the existing
+harness-facing file seam; it MUST NOT be described as model-request
+interception. The model proxy MUST NOT transform requests to inject skills
+unless a separate accepted proxy contract explicitly adds that transform. This
+change MUST NOT add a second model-request interception path. Existing embedded
+skills remain a separate shipped source.
 
-### Requirement: Injection is opt-in by policy and a no-op when AI is off
+#### Scenario: Disabled or passthrough delivery is inert
 
-Skill injection SHALL be gated by a per-harness policy of transparent-passthrough versus managed, and the AI-free shell MUST build and run with the registry absent or disabled; registry and injection surfaces MUST be inert no-ops rather than errors when no agent or proxy is configured.
+- **WHEN** remote managed delivery is disabled, AI is unavailable, or the
+  accepted request path is in passthrough mode
+- **THEN** no remote skill content is delivered, no package is fetched or
+  installed, and the model request is unchanged
 
-#### Scenario: Passthrough leaves the request untouched
+#### Scenario: Managed delivery uses only the accepted seam
 
-- **WHEN** a harness's policy is transparent-passthrough
-- **THEN** no skill block is injected and the model request is forwarded unchanged
-
-#### Scenario: AI-off shell is unaffected
-
-- **WHEN** the registry is disabled and no proxy is configured
-- **THEN** the shell runs normally and registry/injection surfaces are inert
-  rather than raising an error
+- **WHEN** remote managed delivery is enabled for an eligible installed skill
+- **THEN** content is surfaced through the one accepted harness/proxy boundary
+  and no alternate launcher, ACP, MCP, or registry interception path is used
