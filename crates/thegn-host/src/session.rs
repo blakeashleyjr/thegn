@@ -1544,6 +1544,7 @@ mod tests {
     fn rapid_split_focus_split_uses_focus_at_each_operation() {
         let mut tab = Tab::new("1");
         tab.center = CenterTree::Leaf(1);
+        tab.focused_pane = 1;
 
         assert!(tab.split_focused(Dir::Row, 2));
         assert!(tab.apply_op(&SessionOp::FocusPane { pane: 1 }));

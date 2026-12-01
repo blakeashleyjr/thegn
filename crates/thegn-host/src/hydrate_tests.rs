@@ -3669,9 +3669,11 @@ fn ls_files_nul_parser_enforces_record_and_path_budgets() {
             .contains("path exceeds")
     );
 
-    let mut too_many = Vec::with_capacity((MAX_TRACKED_FILE_RECORDS + 1) * 2);
-    for _ in 0..=MAX_TRACKED_FILE_RECORDS {
-        too_many.extend_from_slice(b"x\0");
+    // Distinct paths: a repeated one is refused as a duplicate first.
+    let mut too_many = Vec::new();
+    for index in 0..=MAX_TRACKED_FILE_RECORDS {
+        too_many.extend_from_slice(format!("p{index}").as_bytes());
+        too_many.push(0);
     }
     assert!(
         tracked_files_from_ls_files(&too_many)

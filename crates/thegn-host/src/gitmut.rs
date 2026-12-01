@@ -1965,7 +1965,7 @@ timeout_secs = 1
     }
 
     #[test]
-    fn control_commit_reads_head_through_the_recorded_location() {
+    fn control_commit_resolves_the_recorded_location_and_refuses_remote_writes() {
         use thegn_core::store::WorkspaceStore;
         let _state = crate::testenv::IsolatedState::new();
         let host = tmp_repo("commit-head-host");
@@ -1990,9 +1990,19 @@ timeout_secs = 1
 
         std::fs::write(remote.join("new.txt"), "remote change\n").unwrap();
         git_out(&remote, &["add", "new.txt"]);
-        let head = control_commit(&host, "msg").unwrap();
-        assert_eq!(head, git_out(&remote, &["rev-parse", "HEAD"]));
-        assert_ne!(head, git_out(&host, &["rev-parse", "HEAD"]));
+        // Remote Git writes fail closed until an owned, generation-verified
+        // transaction exists (THE-2571): the recorded provider location is
+        // honoured, so the commit is refused rather than landing on the
+        // host checkout, and neither history moves.
+        let host_head = git_out(&host, &["rev-parse", "HEAD"]);
+        let remote_head = git_out(&remote, &["rev-parse", "HEAD"]);
+        let error = control_commit(&host, "msg").expect_err("remote commit is refused");
+        assert!(
+            format!("{error:#}").contains("owned remote mutation transaction"),
+            "{error:#}"
+        );
+        assert_eq!(git_out(&host, &["rev-parse", "HEAD"]), host_head);
+        assert_eq!(git_out(&remote, &["rev-parse", "HEAD"]), remote_head);
     }
 
     #[test]

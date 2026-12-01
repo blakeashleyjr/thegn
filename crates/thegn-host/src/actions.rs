@@ -2796,6 +2796,7 @@ mod tests {
     fn explicit_argv_split_target_is_preserved_when_another_pane_is_focused() {
         let mut tab = crate::session::Tab::new("1");
         tab.center = crate::center::CenterTree::Leaf(1);
+        tab.focused_pane = 1;
         assert!(tab.split_focused(crate::center::Dir::Row, 2));
         assert!(tab.apply_op(&crate::session::SessionOp::FocusPane { pane: 2 }));
 

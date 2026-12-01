@@ -1853,11 +1853,11 @@ pub(super) fn rm_with(
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
-    db.repo_slug_lookup(&root.to_string_lossy())?
+    db.repo_slug_lookup(&root.to_string_lossy())
+        .context("cannot resolve the repository identity; refusing worktree removal")?
         .ok_or_else(|| {
             anyhow::anyhow!("repository identity is not registered; refusing worktree removal")
         })
-        .context("cannot resolve the repository identity; refusing worktree removal")
 }
 
 #[cfg(test)]
