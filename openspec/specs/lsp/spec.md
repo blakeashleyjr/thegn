@@ -256,3 +256,30 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 
 - **WHEN** the decoder rejects malformed framing
 - **THEN** LSP and bridge clients SHALL close their reader and release existing pending request waiters, and the bridge agent SHALL stop accepting following requests
+
+### Requirement: File URI conversion preserves platform path identity
+
+LSP OS-path identities SHALL use typed file-URL conversion. Conversion SHALL
+preserve non-UTF-8 Unix path bytes and use native Windows drive and UNC forms.
+Inbound identities SHALL be bounded absolute `file:` URIs; unsupported schemes,
+remote Unix authorities, credentials, ports, query/fragment components,
+invalid escapes, encoded separators, and control bytes SHALL be rejected.
+Returned locations SHALL retain their lexical worktree scope classification.
+
+#### Scenario: Non-UTF-8 Unix path round trip
+
+- **WHEN** an absolute Unix path contains a non-UTF-8 filename byte
+- **THEN** its file URI percent-encodes that byte and typed decoding restores
+  the original OS path bytes
+
+#### Scenario: Platform file URI handling
+
+- **WHEN** a local LSP server reports a drive or UNC file URI on Windows
+- **THEN** typed decoding maps it to the corresponding Windows path; a remote
+  authority on Unix is rejected
+
+#### Scenario: Ambiguous file URI
+
+- **WHEN** a server returns a URI with an unsupported scheme, ambiguous
+  authority, query, fragment, invalid escape, or encoded path separator
+- **THEN** the location is rejected instead of being treated as a path

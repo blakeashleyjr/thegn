@@ -1084,44 +1084,73 @@ pub fn path_to_uri(path: &str) -> String {
     format!("file://{}", percent_encode_path(path))
 }
 
-/// [`path_to_uri`] for an OS path. A path that is not valid UTF-8 is refused
-/// (empty string, like any other unsupported path) instead of being encoded as
-/// its lossy text, which names a different file.
+/// Typed file-URL conversion for an OS path. This preserves Unix filename
+/// bytes and uses the platform's drive/UNC rules on Windows.
 pub fn path_to_uri_os(path: &Path) -> String {
-    path.to_str().map(path_to_uri).unwrap_or_default()
+    if path.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| *byte < 0x20 || *byte == 0x7f)
+    {
+        return String::new();
+    }
+    url::Url::from_file_path(path)
+        .ok()
+        .filter(|uri| uri.as_str().len() <= limits::MAX_URI_BYTES)
+        .map(|uri| uri.into())
+        .unwrap_or_default()
 }
 
-/// Decode a canonical local `file:` URI. Remote authorities and ambiguous URI
-/// components are rejected instead of being interpreted as filesystem text.
+/// Decode a bounded `file:` URI with platform authority rules: Unix accepts
+/// only an empty or `localhost` authority, while Windows also supports UNC.
 pub fn uri_to_path(uri: &str) -> String {
-    if crate::plugin::platform::is_windows() {
-        windows_uri_path(uri).unwrap_or_default()
-    } else {
-        bounded_uri_to_path(uri).unwrap_or_default()
-    }
+    uri_to_path_os(uri)
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default()
 }
 
-/// Decode a local `file:` URI without forcing its path through UTF-8.
+/// Decode a `file:` URI without forcing its path through UTF-8.
 pub fn uri_to_path_os(uri: &str) -> Option<PathBuf> {
-    if crate::plugin::platform::is_windows() {
-        return windows_uri_path(uri).map(PathBuf::from);
-    }
     let decoded = decoded_file_uri(uri)?;
-    if decoded
-        .authority
-        .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
-        || !valid_decoded_path(&decoded.path)
+    if !valid_decoded_path(&decoded.path) {
+        return None;
+    }
+    let parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "file"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
     {
         return None;
     }
-    Some(PathBuf::from(
-        crate::plugin::platform::os_string_from_bytes(decoded.path)?,
-    ))
+    if !crate::plugin::platform::is_windows()
+        && decoded
+            .authority
+            .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
+    {
+        return None;
+    }
+    if decoded.authority.is_some_and(|authority| {
+        authority.len() == 2
+            && authority.as_bytes()[0].is_ascii_alphabetic()
+            && authority.as_bytes()[1] == b':'
+    }) {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    (bytes.len() <= limits::MAX_IDENTITY_BYTES
+        && bytes.iter().all(|byte| *byte >= 0x20 && *byte != 0x7f))
+    .then_some(path)
 }
 
-/// Decode a Windows local or UNC `file:` URI. This is deliberately pure and
-/// is selected by [`uri_to_path_os`] only on Windows; Linux callers can test
-/// the Windows URI grammar without constructing Windows paths.
+/// Decode a Windows local or UNC `file:` URI using the Windows URI grammar.
+/// This pure helper lets non-Windows callers test the forms without creating
+/// Windows paths; native decoding uses `url::Url::to_file_path`.
 pub fn windows_uri_path(uri: &str) -> Option<String> {
     let decoded = decoded_file_uri(uri)?;
     if !valid_decoded_path(&decoded.path) {
@@ -1240,11 +1269,7 @@ fn bounded_uri_to_path(uri: &str) -> Option<String> {
 }
 
 fn path_from_uri(uri: &str) -> Option<String> {
-    if crate::plugin::platform::is_windows() {
-        windows_uri_path(uri)
-    } else {
-        bounded_uri_to_path(uri)
-    }
+    uri_to_path_os(uri)?.into_os_string().into_string().ok()
 }
 
 /// Classify a path using only normalized path components. In particular,
@@ -4548,13 +4573,18 @@ mod tests {
     }
 
     #[test]
-    fn path_to_uri_os_refuses_a_non_utf8_path_instead_of_a_lossy_one() {
+    fn path_to_uri_os_round_trips_a_non_utf8_path_without_lossy_text() {
         let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
         else {
             return;
         };
 
-        assert_eq!(path_to_uri_os(&path), "");
+        let uri = path_to_uri_os(&path);
+        assert_eq!(uri, "file:///tmp/proj/src-%FF.rs");
+        assert_eq!(
+            uri_to_path_os(&uri).unwrap().as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
         assert_eq!(
             path_to_uri(&path.to_string_lossy()),
             "file:///tmp/proj/src-%EF%BF%BD.rs"
@@ -4596,6 +4626,32 @@ mod tests {
         }
         let overlong = format!("file:///{}", "a".repeat(limits::MAX_IDENTITY_BYTES));
         assert_eq!(uri_to_path_os(&overlong), None);
+    }
+
+    #[test]
+    fn typed_file_uri_conversion_rejects_ambiguous_uri_components() {
+        for uri in [
+            "https://example.test/a.rs",
+            "file:///a.rs?query",
+            "file:///a.rs#fragment",
+            "file:///bad%escape",
+            "file://user@localhost/tmp/a.rs",
+            "file://localhost:9/tmp/a.rs",
+        ] {
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
+        }
+        if crate::plugin::platform::is_windows() {
+            assert_eq!(
+                uri_to_path_os("file://localhost/C:/tmp/a%20b.rs").as_deref(),
+                Some(Path::new(r"C:\tmp\a b.rs"))
+            );
+        } else {
+            assert_eq!(uri_to_path_os("file://server/share/a.rs"), None);
+            assert_eq!(
+                uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+                Some(Path::new("/tmp/a b.rs"))
+            );
+        }
     }
 
     #[test]
