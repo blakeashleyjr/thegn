@@ -985,6 +985,12 @@ setup when it declares versions, else a synthesized nix devshell warmed into
 the host's shared /nix volume — with `[toolchain]` config controlling the
 mode and per-language package sets.
 
+Synthesized devshell materialization SHALL acquire an exclusive per-digest
+lease before inspecting or publishing cache contents. Lease acquisition SHALL
+be bounded and portable across supported host shells; a busy, invalid, or
+symlinked lease SHALL fail provisioning rather than permit an unserialized
+build. The lease SHALL be released on normal exit and handled signals.
+
 #### Scenario: A python repo without nix gets a devshell
 
 - **WHEN** a worktree of a repo with only `pyproject.toml` opens on a Ready
