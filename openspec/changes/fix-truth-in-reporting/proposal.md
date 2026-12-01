@@ -70,7 +70,8 @@ files are frozen for a later wave):
   No config keys, CLI verbs, catalog rows, `Feature` variants or schema changes.
 - Programme: this is the truth half of THE-791 gate 1 (THE-792). DNS filtering is never reported as
   egress control and hostname rules are never described as enforced egress. Owner decision O14
-  (warn or refuse for hostname rules) stays open; the default recorded here is warn.
+  remains warn for ordinary profiles; the sealed security profile refuses explicit hostname rules
+  because its offline network cannot turn DNS-only configuration into egress enforcement.
 
 ## Non-goals
 

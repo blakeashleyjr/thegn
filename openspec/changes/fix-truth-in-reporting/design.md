@@ -64,10 +64,12 @@ refuses Apple with `network = "none"` before any container is created and names 
 
 ### Hostname-rule warnings
 
-`HostnameRulesPolicy::WarnDnsOnly` becomes `WarnUnenforced`; the policy stays warn (owner decision O14,
-default warn, revisited when an allowlist exists). A provider placement is silent only when its kind has an
-egress API, so the claim and the warnings cannot disagree. `egress_admission` gains `SkipUnsupported` with
-a note, which every caller shows once.
+`HostnameRulesPolicy::WarnUnenforced` remains the ordinary-profile policy (owner decision O14,
+default warn, revisited when an allowlist exists) for ordinary profiles. The sealed security profile is
+the fail-closed exception: it refuses explicit hostname rules because its forced offline network does
+not make DNS-only configuration an egress control. A provider placement is silent only when its kind has
+an egress API, so the claim and the warnings cannot disagree. `egress_admission` gains `SkipUnsupported`
+with a note, which every caller shows once.
 
 ### `network_audit` and VPN DNS
 
