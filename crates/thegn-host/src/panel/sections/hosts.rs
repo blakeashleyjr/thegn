@@ -65,7 +65,11 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             g(),
             "no hosts — n adds one (or add a [host.<name>] table)",
         )])));
-        rows.push(hint_row(&[("n", "new host")]));
+        rows.push(hint_row(&[
+            ("n", "new host"),
+            ("P", "worktree plan"),
+            ("E", "last decision"),
+        ]));
         return rows;
     }
     if ctx.full() {
