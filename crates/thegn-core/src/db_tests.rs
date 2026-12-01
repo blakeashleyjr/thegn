@@ -2776,6 +2776,25 @@ fn creation_folder_identity_update_accepts_current_name() {
 }
 
 #[test]
+fn creation_folder_identity_update_preserves_a_concurrent_user_move() {
+    let db = db();
+    db.put_workspace("/x/app", "app", "repo").unwrap();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    let waiting = db
+        .ensure_folder("/x/app", "Waiting", "app", "repo")
+        .unwrap();
+    let manual = db.ensure_folder("/x/app", "Manual", "app", "repo").unwrap();
+    db.set_worktree_folder("/wt/feat", Some(manual)).unwrap();
+
+    assert!(
+        !db.set_worktree_folder_if_identity("/wt/feat", "/x/app", waiting, "Waiting")
+            .unwrap()
+    );
+    assert_eq!(db.worktrees().unwrap()[0].folder_id, Some(manual));
+}
+
+#[test]
 fn creation_folder_identity_update_refuses_worktree_from_another_repo() {
     let db = db();
     db.put_workspace("/x/app", "app", "repo").unwrap();
