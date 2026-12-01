@@ -12,6 +12,39 @@ use std::sync::{
 
 use thegn_core::config::Config;
 
+/// Compare the complete Usage input to a gather without going through JSON.
+/// `UsageConfig` deliberately admits non-finite display thresholds with a
+/// warning; `serde_json::to_value` cannot represent those values and would
+/// otherwise turn two failed serializations into a false unchanged result.
+pub(crate) fn usage_config_changed(
+    old: &thegn_core::config::UsageConfig,
+    new: &thegn_core::config::UsageConfig,
+) -> bool {
+    let float_changed = |left: f32, right: f32| left.to_bits() != right.to_bits();
+    let alerts_changed = old.alerts.enabled != new.alerts.enabled
+        || old.alerts.notify != new.alerts.notify
+        || old.alerts.sustain_secs != new.alerts.sustain_secs
+        || old.alerts.repeat_secs != new.alerts.repeat_secs
+        || float_changed(old.alerts.clear_margin, new.alerts.clear_margin)
+        || old.alerts.notify_clear != new.alerts.notify_clear
+        || float_changed(old.alerts.used.warn, new.alerts.used.warn)
+        || float_changed(old.alerts.used.critical, new.alerts.used.critical);
+    old.enabled != new.enabled
+        || old.allow_network != new.allow_network
+        || old.hidden != new.hidden
+        || old.statusbar != new.statusbar
+        || float_changed(old.warn_percent, new.warn_percent)
+        || float_changed(old.crit_percent, new.crit_percent)
+        || old.discover_profiles != new.discover_profiles
+        || old.token_rollups != new.token_rollups
+        || old.history_days != new.history_days
+        || old.poll_interval_secs != new.poll_interval_secs
+        || old.providers != new.providers
+        || old.profile_roots != new.profile_roots
+        || old.accounts != new.accounts
+        || alerts_changed
+}
+
 pub(crate) type ScheduleFence = (Arc<AtomicU64>, u64);
 
 /// The drain coalesces scheduled and event-driven requests for each class.
@@ -261,17 +294,17 @@ impl ScheduleOwner {
         }
     }
 
-    pub(crate) fn reconfigure(&mut self, cfg: &Config) {
-        self.reconfigure_effective(ScheduleConfig::from_config(cfg));
-    }
-
-    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
-        if next == self.effective {
+    pub(crate) fn reconfigure_after_reload(&mut self, next: ScheduleConfig, invalidate_work: bool) {
+        if next == self.effective && !invalidate_work {
             return;
         }
         self.effective = next.clone();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.ticker.reconfigure(next, generation);
+    }
+
+    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
+        self.reconfigure_after_reload(next, false);
     }
 
     #[cfg(test)]
@@ -472,6 +505,19 @@ mod tests {
         assert!(!generation_is_current(Some(&fence)));
         // The untagged path has no fence and remains publishable.
         assert!(generation_is_current(None));
+    }
+
+    #[test]
+    fn usage_config_comparison_handles_non_finite_display_values() {
+        let mut old = thegn_core::config::UsageConfig {
+            warn_percent: f32::NAN,
+            ..Default::default()
+        };
+        let same = old.clone();
+        assert!(!usage_config_changed(&old, &same));
+
+        old.profile_roots.push("/synthetic/usage-root".into());
+        assert!(usage_config_changed(&same, &old));
     }
 
     #[test]

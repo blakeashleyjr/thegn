@@ -14882,14 +14882,21 @@ async fn event_loop<T: Terminal>(
                         }
                         crate::metrics::spawn_metrics_supervisor(metrics_cfg, outbox);
                     }
+                    let usage_scope_changed = crate::hydrate_schedule::usage_config_changed(
+                        &current_config.usage,
+                        &new_cfg.usage,
+                    );
                     current_config = new_cfg;
                     // Schedule hook: re-arm only the effective hydration
                     // schedule (a no-op when the cadences did not move). This
                     // is intentionally after successful config admission; the
                     // Err path below therefore keeps the prior worker and
                     // generation untouched.
-                    if reload_outcome.reschedule {
-                        schedule.reconfigure(&current_config);
+                    if reload_outcome.reschedule || usage_scope_changed {
+                        schedule.reconfigure_after_reload(
+                            crate::hydrate_schedule::ScheduleConfig::from_config(&current_config),
+                            usage_scope_changed,
+                        );
                     }
                     if reload_outcome.automations {
                         crate::automation_runtime::install(&current_config);
