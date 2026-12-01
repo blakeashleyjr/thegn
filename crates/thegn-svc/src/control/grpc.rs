@@ -959,12 +959,17 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::IssuesListReply>, Status> {
         self.authed(&req, Verb::IssuesList)?;
         let request = req.into_inner();
+        let statuses = request
+            .status
+            .iter()
+            .map(|status| super::http::parse_issue_statuses(status))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| Status::invalid_argument(error))?
+            .into_iter()
+            .flatten()
+            .collect();
         let filter = thegn_core::issue::IssueFilter {
-            statuses: request
-                .status
-                .iter()
-                .flat_map(|status| super::http::parse_issue_statuses(status))
-                .collect(),
+            statuses,
             project_id: (!request.project.is_empty()).then_some(request.project),
             query: (!request.query.is_empty()).then_some(request.query),
             limit: request.limit as usize,
