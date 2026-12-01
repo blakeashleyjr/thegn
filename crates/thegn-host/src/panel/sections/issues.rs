@@ -339,10 +339,12 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     // overflow the 60-column view. Labels match the statusbar table.
     rows.push(hint_row(&[
         ("p", "project/board"),
-        ("n", "new"),
+        ("n", "new task"),
         ("c", "comment"),
         ("L", "label"),
         ("m", "move"),
+    ]));
+    rows.push(hint_row(&[
         ("↵", "details"),
         ("l", "link"),
         ("o", "browser"),

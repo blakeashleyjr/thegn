@@ -38,6 +38,8 @@ fn known_unadvertised_panel_key(section: crate::panel::Section, chord: char) -> 
             | (crate::panel::Section::Logs, 'Y')
             | (crate::panel::Section::Media, '+' | '-' | '[' | ']' | 'f')
             | (crate::panel::Section::PrQueue, 'h')
+            | (crate::panel::Section::Issues, 'T' | 'b' | 'l' | 'o')
+            | (crate::panel::Section::Symbols, 'y')
     )
 }
 

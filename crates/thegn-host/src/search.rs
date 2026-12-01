@@ -870,7 +870,7 @@ impl SearchOverlay {
             } else {
                 count_str
             };
-            let mode_hint = "Alt+e errors  Alt+a agents  Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy";
+            let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {

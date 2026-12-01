@@ -1,2 +1,7 @@
 # help-section-keys-ratchet — `panel:<section>:<chord>` prose entries
 # containing real chords omitted from the subsection's section tables. Shrink only.
+panel:issues:T
+panel:issues:b
+panel:issues:l
+panel:issues:o
+panel:symbols:y

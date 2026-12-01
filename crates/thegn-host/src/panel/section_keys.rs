@@ -136,7 +136,7 @@ const FILES: &[SectionKey] = &[
 // the Issues body's hint row also lists the existing navigation actions.
 const ISSUES: &[SectionKey] = &[
     k('p', "p", "project/board"),
-    k('n', "n", "new Kaneo task"),
+    k('n', "n", "new task"),
     k('c', "c", "comment"),
     k('L', "L", "label"),
     k('m', "m", "move"),
@@ -196,10 +196,10 @@ const FORWARD: &[SectionKey] = &[
     k('a', "a", "add forward"),
     k('x', "x", "remove"),
 ];
+// The strip holds six keys; `P` (worktree plan) and `D` (last decision) are
+// advertised in the section body's hint rows.
 const HOSTS: &[SectionKey] = &[
     k('n', "n", "add host"),
-    k('P', "P", "worktree plan"),
-    k('E', "E", "last decision"),
     k('p', "p", "provision"),
     k('r', "r", "re-probe"),
     k('m', "m", "more"),

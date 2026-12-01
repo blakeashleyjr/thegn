@@ -2226,7 +2226,7 @@ mod spec {
         // entries configured yet.
         let rendered = text(&content(Section::Hosts, &ctx));
         assert!(rendered.contains("no hosts — n adds one"), "{rendered}");
-        for hint in ["n new host", "P worktree plan", "E last decision"] {
+        for hint in ["n new host", "P worktree plan", "D last decision"] {
             assert!(rendered.contains(hint), "{hint}: {rendered}");
         }
     }

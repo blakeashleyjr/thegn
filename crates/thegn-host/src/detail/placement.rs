@@ -29,7 +29,7 @@ pub(crate) enum PlacementView {
 pub(crate) fn view_for_hosts_shortcut(key: char) -> Option<PlacementView> {
     match key {
         'P' => Some(PlacementView::Plan),
-        'E' => Some(PlacementView::LastDecision),
+        'D' => Some(PlacementView::LastDecision),
         _ => None,
     }
 }
@@ -363,7 +363,7 @@ mod tests {
     fn hosts_shortcuts_prefer_a_nonempty_selected_worktree() {
         assert_eq!(view_for_hosts_shortcut('P'), Some(PlacementView::Plan));
         assert_eq!(
-            view_for_hosts_shortcut('E'),
+            view_for_hosts_shortcut('D'),
             Some(PlacementView::LastDecision)
         );
         let selected = "/worktrees/selected".to_string();

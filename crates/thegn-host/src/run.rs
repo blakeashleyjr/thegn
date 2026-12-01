@@ -26808,11 +26808,14 @@ async fn event_loop<T: Terminal>(
                             }
                             true
                         }
-                        // -- ci (AV group): drill in (v), open (o), re-run failed/all (r/R),
-                        // cancel (c, confirmed), refresh (g). Provider is authority; bad
-                        // ops decline off-loop.
+                        // -- ci (AV group): drill in (v), open (o), trigger (t), re-run
+                        // failed/all (r/R), cancel (c, confirmed), refresh (g). Provider
+                        // is authority; bad ops decline off-loop.
                         (Section::Ci, key)
-                            if matches!(key, KeyCode::Char('v' | 'o' | 'r' | 'R' | 'c' | 'g')) =>
+                            if matches!(
+                                key,
+                                KeyCode::Char('v' | 'o' | 't' | 'r' | 'R' | 'c' | 'g')
+                            ) =>
                         {
                             CiActionCtx {
                                 session: &mut session,
@@ -26908,9 +26911,10 @@ async fn event_loop<T: Terminal>(
                             );
                             true
                         }
-                        // -- hosts: P/E inspect placement for the selected
-                        // worktree; p/r/c/x act on the host; m menu, n add-host.
-                        (Section::Hosts, key @ KeyCode::Char('P' | 'E')) => {
+                        // -- hosts: P/D inspect placement for the selected
+                        // worktree (`E` is the panel's shrink key); p/r/c/x act on the
+                        // host; m menu, n add-host.
+                        (Section::Hosts, key @ KeyCode::Char('P' | 'D')) => {
                             let selected = sb
                                 .selected_row(&model)
                                 .filter(|row| row.kind.is_worktree())
