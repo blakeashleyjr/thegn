@@ -1534,9 +1534,10 @@ impl PluginRuntime {
         }
     }
 
-    pub fn io(&mut self, plugin: PluginId, req: IoRequest) -> Result<IoResult, PluginApiError> {
-        let cap = req.required_capability();
-        self.audit(plugin, cap, &format!("io.{}", req.scheme))?;
+    pub fn io(&mut self, _plugin: PluginId, req: IoRequest) -> Result<IoResult, PluginApiError> {
+        // I/O is reserved at the host boundary. Keep the core entry point
+        // equally explicit: unsupported work is not a successful grant and
+        // must not create an authorization audit record.
         Err(PluginApiError::UnsupportedIo(req.scheme))
     }
 
@@ -3527,6 +3528,7 @@ timeout_secs = 5
         runtime.emit(plugin.clone(), event.clone()).unwrap();
         assert_eq!(runtime.events(), &[event]);
 
+        let audit_entries_before_io = runtime.audit_log().len();
         let network = IoRequest::network(
             "POST",
             "https://user@api.example.com:8443/v1/jobs?wait=true",
@@ -3552,7 +3554,7 @@ timeout_secs = 5
             Err(PluginApiError::UnsupportedIo("run".into()))
         );
 
-        let denied_io = runtime
+        let unsupported_io = runtime
             .io(
                 plugin.clone(),
                 IoRequest {
@@ -3562,11 +3564,12 @@ timeout_secs = 5
                 },
             )
             .unwrap_err();
-        assert!(matches!(
-            denied_io,
-            PluginApiError::CapabilityDenied { ref capability, ref operation }
-                if capability == &Capability::new("file", "/etc/shadow") && operation == "io.file"
-        ));
+        assert_eq!(unsupported_io, PluginApiError::UnsupportedIo("file".into()));
+        assert_eq!(
+            runtime.audit_log().len(),
+            audit_entries_before_io,
+            "reserved I/O must not be recorded as an authorized operation"
+        );
 
         let alert = Alert::new("build", "completed");
         assert_eq!(alert.message, "completed");
@@ -3605,13 +3608,12 @@ timeout_secs = 5
         );
 
         let audit = runtime.audit_log();
-        assert!(audit.iter().any(|entry| {
-            entry.plugin == plugin
-                && entry.capability == Capability::new("network", "api.example.com")
-                && entry.operation == "io.network"
-                && entry.decision == AuditDecision::Granted
-                && entry.timestamp_ms > 0
-        }));
+        assert!(
+            audit
+                .iter()
+                .all(|entry| !entry.operation.starts_with("io.")),
+            "unsupported I/O must not create an audit entry: {audit:?}"
+        );
         assert!(audit.iter().any(|entry| {
             entry.capability == Capability::new("host", "sessions.kill")
                 && entry.operation == "host.call"
@@ -3782,7 +3784,10 @@ timeout_secs = 5
                 payload: serde_json::Value::Null,
             },
         ] {
-            assert!(runtime.io(plugin.clone(), req).is_err());
+            assert!(matches!(
+                runtime.io(plugin.clone(), req),
+                Err(PluginApiError::UnsupportedIo(_))
+            ));
         }
         runtime.record_host_call_decision(plugin, "sessions.list", AuditDecision::Granted, None);
 
@@ -3798,9 +3803,6 @@ timeout_secs = 5
                 AuditTargetClass::State,
                 AuditTargetClass::Unknown,
                 AuditTargetClass::Notify,
-                AuditTargetClass::Network,
-                AuditTargetClass::Run,
-                AuditTargetClass::Io,
                 AuditTargetClass::Host,
             ]
         );
