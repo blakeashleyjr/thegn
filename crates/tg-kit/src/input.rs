@@ -205,6 +205,7 @@ impl TouchReducer {
                 let point = self.previous[0];
                 if !self.tap_suppressed
                     && !self.long_press_sent
+                    && frame.at_ms.saturating_sub(self.started_at_ms) < Self::LONG_PRESS_MS
                     && distance(self.start_x, self.start_y, point.x, point.y) <= Self::TAP_SLOP
                 {
                     gestures.push(TouchGesture::Tap {
@@ -213,7 +214,11 @@ impl TouchReducer {
                     });
                 }
             }
-            (_, 2) if self.previous.len() != 2 || self.two_mode == TwoMode::Idle => {
+            (_, 2)
+                if self.previous.len() != 2
+                    || self.two_mode == TwoMode::Idle
+                    || !same_contact_ids(&self.previous, &contacts) =>
+            {
                 let (center, separation) = pair_geometry(&contacts);
                 self.two_mode = TwoMode::Undecided;
                 self.previous_center = center;
@@ -292,6 +297,13 @@ fn pair_geometry(points: &[TouchPoint]) -> ((f32, f32), f32) {
         ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0),
         distance(a.x, a.y, b.x, b.y),
     )
+}
+
+fn same_contact_ids(previous: &[TouchPoint], current: &[TouchPoint]) -> bool {
+    previous
+        .iter()
+        .map(|point| point.id)
+        .eq(current.iter().map(|point| point.id))
 }
 
 /// Map a crossterm key event; `None` for keys this vocabulary has no concept
@@ -375,6 +387,11 @@ mod tests {
             [TouchGesture::LongPress { x: 3.0, y: 5.0 }]
         );
         assert!(reducer.feed(frame(700, &[])).is_empty());
+
+        // A dropped held snapshot must not turn a long hold into a tap.
+        let mut reducer = TouchReducer::default();
+        reducer.feed(frame(0, &[(1, 3.0, 5.0)]));
+        assert!(reducer.feed(frame(500, &[])).is_empty());
     }
 
     #[test]
@@ -390,6 +407,12 @@ mod tests {
             reducer.feed(frame(16, &[(1, 0.0, 5.0), (2, 20.0, 5.0)])),
             [TouchGesture::Scrollback { delta_y: 15.0 }]
         );
+        assert!(
+            reducer
+                .feed(frame(600, &[(1, 0.0, 5.0), (2, 20.0, 5.0)]))
+                .is_empty()
+        );
+        assert!(reducer.feed(frame(610, &[])).is_empty());
     }
 
     #[test]
@@ -404,6 +427,22 @@ mod tests {
                 center_y: 10.0,
             }]
         );
+    }
+
+    #[test]
+    fn touch_replacing_a_finger_starts_a_fresh_two_finger_gesture() {
+        let mut reducer = TouchReducer::default();
+        reducer.feed(frame(0, &[(1, 0.0, 0.0), (2, 20.0, 0.0)]));
+        assert!(
+            reducer
+                .feed(frame(16, &[(2, 20.0, 0.0), (3, 0.0, 0.0)]))
+                .is_empty()
+        );
+        assert_eq!(
+            reducer.feed(frame(32, &[(2, 20.0, 12.0), (3, 0.0, 12.0)])),
+            [TouchGesture::Scrollback { delta_y: -12.0 }]
+        );
+        assert!(reducer.feed(frame(600, &[])).is_empty());
     }
 
     #[test]
