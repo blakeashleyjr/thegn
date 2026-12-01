@@ -14882,8 +14882,10 @@ async fn event_loop<T: Terminal>(
                         }
                         crate::metrics::spawn_metrics_supervisor(metrics_cfg, outbox);
                     }
-                    let usage_scope_changed = serde_json::to_value(&current_config.usage).ok()
-                        != serde_json::to_value(&new_cfg.usage).ok();
+                    let usage_scope_changed = crate::hydrate_schedule::usage_config_changed(
+                        &current_config.usage,
+                        &new_cfg.usage,
+                    );
                     current_config = new_cfg;
                     // Schedule hook: re-arm only the effective hydration
                     // schedule (a no-op when the cadences did not move). This

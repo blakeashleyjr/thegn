@@ -63,8 +63,8 @@ pub(crate) struct ReloadOutcome {
     /// Something visible changed: paint a frame.
     pub(crate) dirty: bool,
     /// Re-arm the refresh ticker from the new config
-    /// (`ScheduleOwner::reconfigure`, a no-op when the cadences, i.e.
-    /// `ScheduleConfig::from_config`, did not move).
+    /// (`ScheduleOwner::reconfigure_after_reload`, a no-op when the cadences,
+    /// i.e. `ScheduleConfig::from_config`, did not move).
     pub(crate) reschedule: bool,
     /// Republish notification routing + rebuild the push workers
     /// (`install_push_workers`) from this effective config.
@@ -314,7 +314,7 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
 fn bars(ctx: &mut ReloadCtx<'_>) {
     let new = ctx.new_cfg;
     let usage_changed =
-        serde_json::to_value(&ctx.model.usage_cfg).ok() != serde_json::to_value(&new.usage).ok();
+        crate::hydrate_schedule::usage_config_changed(&ctx.model.usage_cfg, &new.usage);
     ctx.model.accent = new.accent_rgb();
     ctx.model.bars = new.bars.clone();
     ctx.model.stats_icons = new.stats.clone();
@@ -620,6 +620,7 @@ mod tests {
             let outcome = fx.reload(&old, &new);
 
             assert!(outcome.bars_dirty, "{edit}");
+            assert!(outcome.reschedule, "{edit}");
             assert_eq!(
                 serde_json::to_value(&fx.model.usage_cfg).ok(),
                 serde_json::to_value(&new.usage).ok(),
