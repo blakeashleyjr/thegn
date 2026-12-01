@@ -1,11 +1,9 @@
 //! The launch-admission vocabulary (THE-791 alignment T3, T7): what a launch
 //! asks for, what an adapter actually enforces, and the verdict.
 //!
-//! Stub landed by WS00-P1-13: types only, no `evaluate`, no caller. Owners after
-//! WS00: WS02-P5-07 ([`EnforcedControls`] computed from the manifest, the host
-//! report and attestation, and [`EffectivePolicyId`]), WS02-P5-08 (`evaluate` and the
-//! host handle `sandbox_admission::admit_launch`), WS02-P5-09 (secure-policy
-//! qualification and the refusal table).
+//! The vocabulary was landed by WS00-P1-13. This module now also owns the pure
+//! admission decision and the opaque handle minted from an admitted request.
+//! Host-side truth gathering and launcher migration remain outside this slice.
 //!
 //! Rules this vocabulary serves (T3, T7):
 //! - what an adapter enforces is computed, never claimed;
@@ -45,8 +43,7 @@ pub struct WorkspaceRef {
     pub generation: u64,
 }
 
-/// One launch asking to be admitted (T3). Stub (WS00-P1-13); owned by
-/// WS02-P5-08.
+/// One launch asking to be admitted (T3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionRequest {
     /// The launch class (T1).
@@ -61,8 +58,8 @@ pub struct AdmissionRequest {
     pub command_digest: [u8; 32],
 }
 
-/// One control an adapter can enforce (T7). Stub (WS00-P1-13); the mapping from
-/// manifest columns is owned by WS02-P5-07.
+/// One control an adapter can enforce (T7). The mapping from manifest columns
+/// is owned by WS02-P5-07.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EnforcedControl {
     /// Filesystem scope limited to the workspace and declared mounts.
@@ -111,7 +108,6 @@ impl EnforcedControl {
 }
 
 /// The controls an adapter actually enforces, with the evidence for them (T7).
-/// Stub (WS00-P1-13); computed by WS02-P5-07.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnforcedControls {
     bits: u32,
@@ -139,8 +135,8 @@ impl EnforcedControls {
 }
 
 /// The immutable effective-policy identity of an admitted launch (T7): a
-/// SHA-256, displayed as 64 lowercase hex digits. Stub (WS00-P1-13); computed
-/// by WS02-P5-07 and stamped as the `thegn.policy` label.
+/// SHA-256, displayed as 64 lowercase hex digits. Computation and stamping as
+/// the `thegn.policy` label are owned by WS02-P5-07.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectivePolicyId(pub [u8; 32]);
 
@@ -153,7 +149,7 @@ impl fmt::Display for EffectivePolicyId {
     }
 }
 
-/// Why an admission was refused. Stub (WS00-P1-13); owned by WS02-P5-08/P5-09.
+/// Why an admission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalReason {
     /// The class requires a control the adapter does not enforce.
@@ -166,8 +162,7 @@ pub enum RefusalReason {
     HostFallbackForbidden,
 }
 
-/// The admission verdict. Stub (WS00-P1-13); produced by WS02-P5-08's
-/// `evaluate`.
+/// The admission verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionVerdict {
     /// Admit the launch.
@@ -176,10 +171,106 @@ pub enum AdmissionVerdict {
     Refuse(RefusalReason),
 }
 
+/// Evaluate a launch without touching the filesystem or starting a process.
+///
+/// Untrusted launches are secure requests: they need every boundary control
+/// required by the default sealed/private-copy policy. A missing control is a
+/// refusal, never a host fallback. Interactive and declared host-trust
+/// launches are intentionally not made secure by this function; their route
+/// owns any additional user-facing policy.
+pub fn evaluate(request: &AdmissionRequest, controls: &EnforcedControls) -> AdmissionVerdict {
+    if !request.class.is_secure() {
+        return AdmissionVerdict::Admit;
+    }
+
+    for control in secure_controls() {
+        if !controls.has(control) {
+            return AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(control));
+        }
+    }
+    AdmissionVerdict::Admit
+}
+
+const fn secure_controls() -> [EnforcedControl; 5] {
+    [
+        EnforcedControl::FsScope,
+        EnforcedControl::HomeHidden,
+        EnforcedControl::NetIsolated,
+        EnforcedControl::DurableStorage,
+        EnforcedControl::NoHostFallback,
+    ]
+}
+
+/// The only value a future untrusted spawn helper should accept after
+/// admission. Its fields are private so callers cannot manufacture a handle
+/// that skips [`evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchAdmission {
+    class: LaunchClass,
+    policy_id: EffectivePolicyId,
+    controls: EnforcedControls,
+    generation: Option<u64>,
+}
+
+impl LaunchAdmission {
+    /// Mint a handle only when the adapter's observed controls satisfy the
+    /// request. Backend truth collection and policy-id computation happen at
+    /// the host boundary; this constructor remains pure.
+    pub fn mint(
+        request: &AdmissionRequest,
+        controls: EnforcedControls,
+        policy_id: EffectivePolicyId,
+    ) -> Result<Self, RefusalReason> {
+        match evaluate(request, &controls) {
+            AdmissionVerdict::Admit => Ok(Self {
+                class: request.class,
+                policy_id,
+                controls,
+                generation: request.workspace.as_ref().map(|workspace| workspace.generation),
+            }),
+            AdmissionVerdict::Refuse(reason) => Err(reason),
+        }
+    }
+
+    /// The class that was admitted.
+    pub fn class(&self) -> LaunchClass {
+        self.class
+    }
+
+    /// The immutable effective-policy identity for the admitted launch.
+    pub fn policy_id(&self) -> EffectivePolicyId {
+        self.policy_id
+    }
+
+    /// The controls observed at admission time.
+    pub fn controls(&self) -> &EnforcedControls {
+        &self.controls
+    }
+
+    /// The workspace generation used by the admitted launch, when it has a
+    /// workspace.
+    pub fn workspace_generation(&self) -> Option<u64> {
+        self.generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch_class::UntrustedKind;
+    use crate::launch_class::{HostTrustKind, UntrustedKind};
+
+    fn request(class: LaunchClass) -> AdmissionRequest {
+        AdmissionRequest {
+            class,
+            source_trust: SourceTrust::Repo,
+            ceiling_digest: [0; 32],
+            workspace: Some(WorkspaceRef {
+                worktree_key: "ws-1".into(),
+                generation: 3,
+            }),
+            command_digest: [1; 32],
+        }
+    }
 
     #[test]
     fn effective_policy_id_hex_is_64_chars() {
@@ -252,5 +343,62 @@ mod tests {
                 assert_eq!(a == b, i == j);
             }
         }
+    }
+
+    #[test]
+    fn secure_launch_refuses_at_first_missing_boundary_control() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let controls = EnforcedControls::new().with(EnforcedControl::FsScope);
+
+        assert_eq!(
+            evaluate(&request, &controls),
+            AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(
+                EnforcedControl::HomeHidden
+            ))
+        );
+    }
+
+    #[test]
+    fn secure_launch_is_admitted_only_with_all_boundary_controls() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::MergeGate));
+        let controls = secure_controls()
+            .into_iter()
+            .fold(EnforcedControls::new(), EnforcedControls::with);
+
+        assert_eq!(evaluate(&request, &controls), AdmissionVerdict::Admit);
+        let handle = LaunchAdmission::mint(
+            &request,
+            controls,
+            EffectivePolicyId([0x42; 32]),
+        )
+        .expect("qualified controls mint an admission handle");
+        assert_eq!(handle.class(), request.class);
+        assert_eq!(handle.policy_id(), EffectivePolicyId([0x42; 32]));
+        assert_eq!(handle.workspace_generation(), Some(3));
+        assert!(handle.controls().has(EnforcedControl::NoHostFallback));
+    }
+
+    #[test]
+    fn non_secure_launches_do_not_gain_a_host_fallback_from_secure_evaluation() {
+        let interactive = request(LaunchClass::InteractiveOwner);
+        let host_trust = request(LaunchClass::HostTrust(HostTrustKind::Editor));
+        let controls = EnforcedControls::new();
+
+        assert_eq!(evaluate(&interactive, &controls), AdmissionVerdict::Admit);
+        assert_eq!(evaluate(&host_trust, &controls), AdmissionVerdict::Admit);
+    }
+
+    #[test]
+    fn refused_launch_cannot_mint_a_handle() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::Plugin));
+
+        assert_eq!(
+            LaunchAdmission::mint(
+                &request,
+                EnforcedControls::new(),
+                EffectivePolicyId([0; 32]),
+            ),
+            Err(RefusalReason::UnsupportedControl(EnforcedControl::FsScope))
+        );
     }
 }
