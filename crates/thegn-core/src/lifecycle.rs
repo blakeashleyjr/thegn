@@ -316,6 +316,86 @@ pub fn decide_hibernate(cands: &[HibernateCandidate]) -> Vec<String> {
         .collect()
 }
 
+/// A stock CLI session's evidence at the point where its owner considers
+/// retiring the process. This deliberately contains policy evidence only;
+/// adapters must collect it from the pinned harness and recheck volatile
+/// fields after closing input admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StockSessionParkCandidate {
+    pub opted_in: bool,
+    pub native_id_captured: bool,
+    pub native_resume_supported: bool,
+    pub checkpoint_verified: bool,
+    pub persistence_enabled: bool,
+    /// Automatic sleep must not take a terminal the user is actively using.
+    /// A deliberate park action in the same tab may proceed while focused.
+    pub automatic: bool,
+    pub terminal_focused: bool,
+    pub draft_or_prompt_pending: bool,
+    pub turn_active: bool,
+    pub approval_pending: bool,
+    pub outstanding_work: bool,
+    pub owner_unknown: bool,
+}
+
+/// Why a stock session is not safe to park. Returned in stable policy order
+/// so callers can show actionable reasons without guessing at adapter state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockSessionParkBlocker {
+    NotOptedIn,
+    NativeIdMissing,
+    NativeResumeUnsupported,
+    CheckpointUnverified,
+    PersistenceDisabled,
+    TerminalFocused,
+    DraftOrPromptPending,
+    TurnActive,
+    ApprovalPending,
+    OutstandingWork,
+    OwnerUnknown,
+}
+
+/// Return every blocker to retiring a stock process between turns. A caller
+/// may park only when this is empty; a Stop signal or idle timer alone is not
+/// sufficient evidence.
+pub fn stock_session_park_blockers(
+    candidate: &StockSessionParkCandidate,
+) -> Vec<StockSessionParkBlocker> {
+    use StockSessionParkBlocker as Blocker;
+
+    let mut blockers = Vec::new();
+    for (blocked, reason) in [
+        (!candidate.opted_in, Blocker::NotOptedIn),
+        (!candidate.native_id_captured, Blocker::NativeIdMissing),
+        (
+            !candidate.native_resume_supported,
+            Blocker::NativeResumeUnsupported,
+        ),
+        (
+            !candidate.checkpoint_verified,
+            Blocker::CheckpointUnverified,
+        ),
+        (!candidate.persistence_enabled, Blocker::PersistenceDisabled),
+        (
+            candidate.automatic && candidate.terminal_focused,
+            Blocker::TerminalFocused,
+        ),
+        (
+            candidate.draft_or_prompt_pending,
+            Blocker::DraftOrPromptPending,
+        ),
+        (candidate.turn_active, Blocker::TurnActive),
+        (candidate.approval_pending, Blocker::ApprovalPending),
+        (candidate.outstanding_work, Blocker::OutstandingWork),
+        (candidate.owner_unknown, Blocker::OwnerUnknown),
+    ] {
+        if blocked {
+            blockers.push(reason);
+        }
+    }
+    blockers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +790,90 @@ mod tests {
         assert_eq!(
             decide_hibernate(&[at, under, custom]),
             vec!["/at", "/custom"]
+        );
+    }
+
+    fn park_candidate() -> StockSessionParkCandidate {
+        StockSessionParkCandidate {
+            opted_in: true,
+            native_id_captured: true,
+            native_resume_supported: true,
+            checkpoint_verified: true,
+            persistence_enabled: true,
+            automatic: false,
+            terminal_focused: false,
+            draft_or_prompt_pending: false,
+            turn_active: false,
+            approval_pending: false,
+            outstanding_work: false,
+            owner_unknown: false,
+        }
+    }
+
+    #[test]
+    fn stock_session_parks_only_with_verified_native_recovery_and_quiescence() {
+        assert!(stock_session_park_blockers(&park_candidate()).is_empty());
+
+        let mut missing_identity_and_opt_in = park_candidate();
+        missing_identity_and_opt_in.opted_in = false;
+        missing_identity_and_opt_in.native_id_captured = false;
+        missing_identity_and_opt_in.checkpoint_verified = false;
+        assert_eq!(
+            stock_session_park_blockers(&missing_identity_and_opt_in),
+            vec![
+                StockSessionParkBlocker::NotOptedIn,
+                StockSessionParkBlocker::NativeIdMissing,
+                StockSessionParkBlocker::CheckpointUnverified,
+            ]
+        );
+
+        let mut no_resume = park_candidate();
+        no_resume.native_resume_supported = false;
+        assert_eq!(
+            stock_session_park_blockers(&no_resume),
+            vec![StockSessionParkBlocker::NativeResumeUnsupported]
+        );
+
+        let mut unsafe_to_retire = park_candidate();
+        unsafe_to_retire.draft_or_prompt_pending = true;
+        unsafe_to_retire.approval_pending = true;
+        unsafe_to_retire.outstanding_work = true;
+        unsafe_to_retire.owner_unknown = true;
+        assert_eq!(
+            stock_session_park_blockers(&unsafe_to_retire),
+            vec![
+                StockSessionParkBlocker::DraftOrPromptPending,
+                StockSessionParkBlocker::ApprovalPending,
+                StockSessionParkBlocker::OutstandingWork,
+                StockSessionParkBlocker::OwnerUnknown,
+            ]
+        );
+    }
+
+    #[test]
+    fn stock_session_persistence_disabled_and_active_turn_veto_park() {
+        let mut candidate = park_candidate();
+        candidate.persistence_enabled = false;
+        candidate.turn_active = true;
+        assert_eq!(
+            stock_session_park_blockers(&candidate),
+            vec![
+                StockSessionParkBlocker::PersistenceDisabled,
+                StockSessionParkBlocker::TurnActive,
+            ]
+        );
+    }
+
+    #[test]
+    fn focused_terminal_vetoes_automatic_sleep_but_allows_deliberate_park() {
+        let mut candidate = park_candidate();
+        candidate.terminal_focused = true;
+        assert!(stock_session_park_blockers(&candidate).is_empty());
+
+        candidate.automatic = true;
+        assert_eq!(
+            stock_session_park_blockers(&candidate),
+            vec![StockSessionParkBlocker::TerminalFocused]
         );
     }
 }
