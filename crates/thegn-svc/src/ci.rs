@@ -21,6 +21,7 @@ use thegn_core::config::{CiConfig, CiProviderKind};
 use thegn_core::remote::GitLoc;
 use thegn_core::secretref::BareAs;
 
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Read;
@@ -93,6 +94,12 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
     /// Stable authenticated principal for this provider, if it can be resolved
     /// without exposing a credential. Cache readers fail closed when absent.
     fn authenticated_account(&self, _loc: &GitLoc) -> Option<String> {
+        None
+    }
+
+    /// Stable, value-free generation for the credential snapshot used by this
+    /// client. Providers without generation-aware credentials return `None`.
+    fn credential_generation(&self) -> Option<String> {
         None
     }
 
@@ -232,12 +239,16 @@ pub fn provider_and_context_for_deadline(
     let origin = origin_url(loc);
     let system = resolve_system_from_origin(loc, cfg, origin.as_deref())?;
     let client = client_for_origin(loc, cfg, origin.as_deref(), cancel, deadline)?;
-    let context = origin.as_deref().and_then(|origin| {
+    let mut context = origin.as_deref().and_then(|origin| {
         client
             .authenticated_account(loc)
             .as_deref()
             .and_then(|account| cache_context_for_account(system, origin, account))
     });
+    if let (Some(context), Some(generation)) = (context.as_mut(), client.credential_generation()) {
+        context.push_str("#credential:");
+        context.push_str(&generation);
+    }
     Some((client, context))
 }
 
@@ -318,7 +329,12 @@ pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
         None,
     )?;
     let account = client.authenticated_account(loc)?;
-    cache_context_for_account(system, &origin, &account)
+    let mut context = cache_context_for_account(system, &origin, &account)?;
+    if let Some(generation) = client.credential_generation() {
+        context.push_str("#credential:");
+        context.push_str(&generation);
+    }
+    Some(context)
 }
 
 /// The system → client factory (pure; `provider_for` adds remote/file sniffing).
@@ -2104,15 +2120,43 @@ impl std::fmt::Debug for GitlabCredential {
 }
 
 impl GitlabCredential {
+    /// Cache-only fingerprint of the selected credential generation. The
+    /// token itself never enters cache metadata or diagnostics.
+    fn cache_generation(&self) -> String {
+        match self {
+            Self::CliManaged => "cli-managed-account-unresolved".into(),
+            Self::Configured { token, explicit } => {
+                let mut digest = Sha256::new();
+                digest.update(b"thegn-ci-gitlab-credential-generation-v1\0");
+                digest.update([u8::from(*explicit)]);
+                digest.update(token.as_bytes());
+                let mut encoded = String::with_capacity(64);
+                for byte in digest.finalize() {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "{byte:02x}");
+                }
+                format!(
+                    "{}:{encoded}",
+                    if *explicit {
+                        "configured"
+                    } else {
+                        "legacy-env"
+                    }
+                )
+            }
+            Self::Unavailable => "unavailable".into(),
+        }
+    }
+
     fn mode_note(&self) -> &'static str {
         match self {
             Self::CliManaged => {
-                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; remote/provider worktrees use the remote glab login"
+                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; selected account identity is unavailable to the provider; remote/provider auth state is not verified"
             }
             Self::Configured {
                 explicit: false, ..
             } => {
-                "credential: env:GITLAB_TOKEN (shipped default) for local worktrees; remote/provider worktrees use the remote glab login"
+                "credential: env:GITLAB_TOKEN (shipped default) for local worktrees; remote/provider auth state is not verified"
             }
             Self::Configured { explicit: true, .. } => {
                 "credential: configured [ci.gitlab] token (resolved); refused for remote/provider worktrees"
@@ -2237,6 +2281,9 @@ impl GitlabCi {
         } else {
             loc.cli_command("glab", args)
         };
+        // CLI-managed auth means glab's own login. An inherited token must not
+        // silently select an unrelated account.
+        cmd.env_remove("GITLAB_TOKEN");
         if let GitlabCredential::Configured { token, explicit } = &self.credential
             && (!loc.is_remote() || *explicit)
         {
@@ -2277,6 +2324,9 @@ impl GitlabCi {
 impl CiProvider for GitlabCi {
     fn system(&self) -> CiSystem {
         CiSystem::GitlabCi
+    }
+    fn credential_generation(&self) -> Option<String> {
+        Some(self.credential.cache_generation())
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
         let remote = self.remote(loc).ok()?;
@@ -2920,6 +2970,23 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_cache_generation_changes_on_token_rotation_without_exposing_token() {
+        let a = GitlabCredential::Configured {
+            token: "fixture-token-generation-a".into(),
+            explicit: true,
+        };
+        let b = GitlabCredential::Configured {
+            token: "fixture-token-generation-b".into(),
+            explicit: true,
+        };
+        let generation_a = a.cache_generation();
+        let generation_b = b.cache_generation();
+        assert_ne!(generation_a, generation_b);
+        assert!(generation_a.starts_with("configured:"));
+        assert!(!generation_a.contains("fixture-token-generation-a"));
+    }
+
+    #[test]
     fn authenticated_account_switch_changes_provider_cache_context() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
@@ -2978,6 +3045,58 @@ mod tests {
             Some("github:github.com/o/r#account:202")
         );
         assert_ne!(context_a, context_b);
+    }
+
+    #[test]
+    fn gitlab_cache_context_is_bound_to_resolved_token_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '{\\\"id\\\":41}\\n' ;; *) printf '[]\\n' ;; esac\n",
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://gitlab.example.test/group/repo.git"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(repo);
+        let mut cfg = CiConfig::default();
+        cfg.gitlab.token = "fixture-token-generation-a".into();
+        let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
+        cfg.gitlab.token = "fixture-token-generation-b".into();
+        let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
+
+        assert_ne!(context_a, context_b);
+        assert!(!context_a.unwrap().contains("fixture-token-generation-a"));
     }
 
     #[test]
@@ -5422,6 +5541,10 @@ esac
 
     #[test]
     fn gitlab_local_argv_is_unchanged_and_uses_env_host() {
+        let _ambient = thegn_core::testenv::EnvGuard::mutate_pairs(&[(
+            "GITLAB_TOKEN",
+            Some("ambient-unrelated-account-token"),
+        )]);
         let client = GitlabCi {
             credential: GitlabCredential::CliManaged,
             host: None,
@@ -5448,6 +5571,14 @@ esac
                 .map(|value| value.to_string_lossy().into_owned())
                 .as_deref(),
             Some("gitlab.example.test")
+        );
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .map(|(_, value)| value),
+            Some(None),
+            "CLI-managed auth must explicitly clear inherited token material"
         );
     }
 

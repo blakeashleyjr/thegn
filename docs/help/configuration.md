@@ -597,14 +597,21 @@ without printing its value, and what each mode does for a local worktree and
 for an SSH or provider worktree:
 
 - CLI-managed (no token, or the default `env:GITLAB_TOKEN` is unset): a local
-  worktree uses the local `glab auth login`; an SSH or provider worktree
-  uses the remote host's own glab login.
+  worktree uses the local `glab auth login` with inherited `GITLAB_TOKEN`
+  cleared; an SSH or provider worktree uses remote glab auth whose account is
+  not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
   local glab; an SSH or provider worktree
-  uses the remote host's own glab login.
+  uses remote glab auth whose account is not verified by the local probe.
 - A configured token that resolved: passed to the local glab; for an SSH or
   provider worktree it is refused, never forwarded.
 - A configured token that cannot be resolved: every GitLab call is refused.
+
+The shipped `env:GITLAB_TOKEN` default is the compatibility path for an
+intentionally supplied environment token. Setting `[ci.gitlab].token = ""`
+explicitly selects CLI-managed mode. A resolved token rotation changes the
+GitLab cache identity without storing the token there. CLI-managed account
+rotation has no broker-visible generation and cannot be distinguished.
 
 On an SSH or provider worktree thegn pins glab to the origin's host with
 `--hostname`, and only `glab api` calls run there. A token is never placed in
