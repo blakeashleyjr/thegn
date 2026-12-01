@@ -17,10 +17,11 @@ separate report.
 
 ## Suggested body
 
-Thanks for fixing the general `State` drop path in #2946. I checked the current
-upstream `main` after that change: the `State` lifecycle docs now describe
-best-effort waiting on drop, but `driver::apply::handle_io_err` still removes
-and drops a `process::Client` directly ([current source](https://github.com/GitoxideLabs/gitoxide/blob/main/gix-filter/src/driver/apply.rs#L1526)):
+Thanks for fixing the general `State` drop path in #2946. I checked upstream
+`main` at [`2ec2b38`](https://github.com/GitoxideLabs/gitoxide/commit/2ec2b38e55a8d3b9a422616c80ad5b550139d9e5):
+the `State` lifecycle docs now describe best-effort waiting on drop, but
+`driver::apply::handle_io_err` still removes and drops a process entry directly
+([source](https://github.com/GitoxideLabs/gitoxide/blob/2ec2b38e55a8d3b9a422616c80ad5b550139d9e5/gix-filter/src/driver/apply.rs#L307)):
 
 ```rust
 pub(super) fn handle_io_err(err: &std::io::Error, running: &mut ProcessMap, process: &BStr) {
@@ -40,13 +41,16 @@ the failed filter can therefore remain as an unreaped zombie. This path is
 particularly relevant for drivers that implement only `process`, or whose
 `process` is used instead of a non-required one-shot filter.
 
-This is separate from the general state-drop leak fixed by #2946. In the thegn
-worktree, `gix-filter` 0.31.0 reproduced five zombies after five worktree diffs
-with a deliberately invalid `cat` process filter. Calling
-`shutdown(WaitForProcesses)` during cache drop reaped zero: the state had
-already lost those clients in `handle_io_err`.
+This is separate from the general state-drop leak fixed by #2946. The thegn
+worktree observed five zombies after five worktree diffs with a `cat` process
+filter and `gix-filter` 0.31.0, but that fixture fails during the initial
+process handshake. It does **not** isolate `handle_io_err`, which is reached
+only after a client has handshaken and a later invocation hits `BrokenPipe` or
+`UnexpectedEof`. A cache shutdown reaped zero of the handshake-failure
+children. The same ownership bug is present at `handle_io_err`, but that path
+needs its own regression test.
 
-### Minimal reproduction
+### Related downstream observation (not a reproducer for this path)
 
 In a disposable repository, configure a process-only filter:
 
@@ -59,11 +63,12 @@ printf 'tracked.txt filter=tgtest\n' > .gitattributes
 printf 'changed content\n' > tracked.txt
 ```
 
-Run five worktree diffs using gix's `diff_resource_cache(Mode::ToGit, …)` and
-inspect the test process's children on Linux. `cat` exits without completing
-the long-running filter handshake, driving the `UnexpectedEof` handling path.
-With gix-filter 0.31.0, the observed result was five unreaped `cat` children in
-state `Z`; shutting down the resource cache afterwards reported zero reaped.
+This downstream fixture demonstrates that handshake failure also leaves an
+unreaped child, but it does not exercise the reported `handle_io_err` path. To
+test that path in gix-filter, use a helper process that completes the filter
+handshake, then closes its output or exits during an invocation; assert that
+the removed child's process is waited on. Cover both `BrokenPipe` and
+`UnexpectedEof` with focused tests of the error cleanup.
 
 ### Requested change
 
