@@ -3602,8 +3602,45 @@ fn across_keeps_ci_cached_for_the_current_branch() {
 #[test]
 fn ls_files_nul_framed_keeps_a_newline_filename_once() {
     assert_eq!(
-        tracked_files_from_ls_files(b"a\nb\0c.rs\0", true),
+        tracked_files_from_ls_files(b"a\nb\0c.rs\0").unwrap(),
         vec!["a\nb", "c.rs"]
+    );
+}
+
+#[test]
+fn ls_files_nul_parser_rejects_lossy_or_malformed_paths() {
+    for (output, expected) in [
+        (&b"path"[..], "truncated NUL-framed"),
+        (&b"a\0\0"[..], "empty path"),
+        (&b"a\0a\0"[..], "duplicate path"),
+        (&b"bad-\xff\0"[..], "non-UTF-8 path"),
+    ] {
+        let error = tracked_files_from_ls_files(output).unwrap_err().to_string();
+        assert!(error.contains(expected), "{output:?}: {error}");
+    }
+}
+
+#[test]
+fn ls_files_nul_parser_enforces_record_and_path_budgets() {
+    let long_path = vec![b'x'; MAX_TRACKED_FILE_PATH_BYTES + 1];
+    let mut long_record = long_path;
+    long_record.push(0);
+    assert!(
+        tracked_files_from_ls_files(&long_record)
+            .unwrap_err()
+            .to_string()
+            .contains("path exceeds")
+    );
+
+    let mut too_many = Vec::with_capacity((MAX_TRACKED_FILE_RECORDS + 1) * 2);
+    for _ in 0..=MAX_TRACKED_FILE_RECORDS {
+        too_many.extend_from_slice(b"x\0");
+    }
+    assert!(
+        tracked_files_from_ls_files(&too_many)
+            .unwrap_err()
+            .to_string()
+            .contains("too many paths")
     );
 }
 
@@ -3655,7 +3692,7 @@ fn ls_files_real_git_lists_a_newline_filename_exactly() {
         "git ls-files failed: {:?}",
         listed.stderr
     );
-    let mut paths = tracked_files_from_ls_files(&listed.stdout, true);
+    let mut paths = tracked_files_from_ls_files(&listed.stdout).unwrap();
     paths.sort();
     assert_eq!(paths, vec!["a\nb", "é.txt"]);
 }
