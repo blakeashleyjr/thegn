@@ -6,6 +6,7 @@ use super::graph::{GraphKind, GraphPaint, paint_graph};
 use super::heatmap::paint_heatmap;
 use super::minicore::paint_minicore;
 use super::mirrored::paint_mirrored;
+use super::scatter::paint_scatter;
 use super::stacked::paint_stacked;
 use super::{GraphOut, Paint, default_palette};
 use crate::caps::test_override::{with_color, with_unicode};
@@ -124,6 +125,17 @@ fn paint_all() -> Vec<Case> {
     cases.push(case("spark", &out));
 
     let mut out = GraphOut::new();
+    paint_scatter(
+        &mut out,
+        &[(0.0, 0.0), (1.0, 1.0)],
+        2,
+        1,
+        RampId::Util,
+        &palette,
+    );
+    cases.push(case("scatter", &out));
+
+    let mut out = GraphOut::new();
     paint_minicore(&mut out, "c0", &vals, 42.0, 12, RampId::Util, &palette);
     cases.push(case("minicore", &out));
 
@@ -163,6 +175,7 @@ fn golden(level: UnicodeLevel) -> Vec<(&'static str, Vec<&'static str>)> {
             ("mirrored", vec!["#", "#"]),
             ("heatmap", vec![" @", "@ "]),
             ("spark", vec!["_#_#"]),
+            ("scatter", vec!["##"]),
             ("minicore", vec!["c0 _#_#  42%"]),
             ("sparkline", vec!["_#_#"]),
             ("history", vec!["#"]),
@@ -174,6 +187,7 @@ fn golden(level: UnicodeLevel) -> Vec<(&'static str, Vec<&'static str>)> {
             ("mirrored", vec!["\u{28b8}", "\u{28b8}"]),
             ("heatmap", vec!["\u{2580}\u{2580}"]),
             ("spark", vec!["\u{2581}\u{2588}\u{2581}\u{2588}"]),
+            ("scatter", vec!["\u{2840}\u{2808}"]),
             ("minicore", vec!["c0 \u{2581}\u{2588}\u{2581}\u{2588}  42%"]),
             ("sparkline", vec!["\u{2581}\u{2588}\u{2581}\u{2588}"]),
             ("history", vec!["\u{28b8}"]),
@@ -218,13 +232,14 @@ fn no_color_depth_paints_only_default_attributes() {
 
 #[test]
 fn rows_never_exceed_requested_width() {
-    let widths: [(&str, usize); 9] = [
+    let widths: [(&str, usize); 10] = [
         ("area", 1),
         ("blocks", 2),
         ("stacked", 1),
         ("mirrored", 1),
         ("heatmap", 2),
         ("spark", 4),
+        ("scatter", 2),
         ("minicore", 12),
         ("sparkline", 4),
         ("history", 1),
