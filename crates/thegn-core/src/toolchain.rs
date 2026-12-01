@@ -348,11 +348,12 @@ pub fn synth_ready_test(packages: &[String]) -> String {
     let dir = synth_dir(&admitted);
     let digest = synth_hash(&admitted);
     format!(
-        "thegn_sha256() {{ if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum \"$1\") || return 1; elif command -v shasum >/dev/null 2>&1; then hash=$(shasum -a 256 \"$1\") || return 1; else return 1; fi; hash=${{hash%% *}}; [ \"${{#hash}}\" -eq 64 ] || return 1; case \"$hash\" in *[!0123456789abcdefABCDEF]*) return 1;; esac; printf '%s' \"$hash\"; }}; \
-         [ -f {dir}/.thegn-ready ] && [ ! -L {dir}/.thegn-ready ] && \
-         [ -f {dir}/flake.nix ] && [ ! -L {dir}/flake.nix ] && \
-         [ -f {dir}/flake.lock ] && [ ! -L {dir}/flake.lock ] && \
-         [ \"$(cat {dir}/.thegn-ready)\" = \"{digest} $(thegn_sha256 {dir}/flake.nix) $(thegn_sha256 {dir}/flake.lock)\" ]"
+        "d=\"{dir}\"; \
+         thegn_sha256() {{ if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum \"$1\") || return 1; elif command -v shasum >/dev/null 2>&1; then hash=$(shasum -a 256 \"$1\") || return 1; else return 1; fi; hash=${{hash%% *}}; [ \"${{#hash}}\" -eq 64 ] || return 1; case \"$hash\" in *[!0123456789abcdefABCDEF]*) return 1;; esac; printf '%s' \"$hash\"; }}; \
+         [ -f \"$d/.thegn-ready\" ] && [ ! -L \"$d/.thegn-ready\" ] && \
+         [ -f \"$d/flake.nix\" ] && [ ! -L \"$d/flake.nix\" ] && \
+         [ -f \"$d/flake.lock\" ] && [ ! -L \"$d/flake.lock\" ] && \
+         [ \"$(cat \"$d/.thegn-ready\")\" = \"{digest} $(thegn_sha256 \"$d/flake.nix\") $(thegn_sha256 \"$d/flake.lock\")\" ]"
     )
 }
 
@@ -761,6 +762,50 @@ mod tests {
             assert!(condition.contains("/flake.nix"), "{condition}");
             assert!(condition.contains("/flake.lock"), "{condition}");
             assert!(condition.contains("[ ! -L"), "{condition}");
+            assert!(
+                condition.contains("thegn_sha256 \"$d/flake.nix\""),
+                "{condition}"
+            );
+            assert!(
+                condition.contains("thegn_sha256 \"$d/flake.lock\""),
+                "{condition}"
+            );
+            assert!(condition.contains("cat \"$d/.thegn-ready\""), "{condition}");
         }
+    }
+
+    #[test]
+    fn synth_ready_test_handles_home_with_spaces_and_rejects_changed_lock() {
+        let packages = v(&["nodejs_22"]);
+        let home_root = tempfile::tempdir().expect("temporary parent");
+        let home = home_root.path().join("home with spaces");
+        let dir = home.join(".thegn/synth").join(synth_hash(&packages));
+        std::fs::create_dir_all(&dir).expect("cache directory");
+        let flake = b"{ outputs = {}; }\n";
+        let lock = b"{\"nodes\":{}}\n";
+        std::fs::write(dir.join("flake.nix"), flake).expect("flake");
+        std::fs::write(dir.join("flake.lock"), lock).expect("lock");
+        let flake_hash = format!("{:x}", Sha256::digest(flake));
+        let lock_hash = format!("{:x}", Sha256::digest(lock));
+        std::fs::write(
+            dir.join(".thegn-ready"),
+            format!("{} {flake_hash} {lock_hash}", synth_hash(&packages)),
+        )
+        .expect("ready marker");
+
+        let condition = synth_ready_test(&packages);
+        let run = || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&condition)
+                .env("HOME", &home)
+                .status()
+                .expect("shell")
+                .success()
+        };
+        assert!(run(), "valid ready generation should be accepted");
+
+        std::fs::write(dir.join("flake.lock"), b"changed\n").expect("change lock");
+        assert!(!run(), "changed lock should invalidate readiness");
     }
 }
