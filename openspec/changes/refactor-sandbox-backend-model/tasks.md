@@ -1,0 +1,21 @@
+# Tasks
+
+- [ ] **WS02-P1-01** Author the `refactor-sandbox-backend-model` OpenSpec contract.
+- [ ] **WS02-P1-02a** Add the golden normalizer.
+- [ ] **WS02-P1-02b** Add the sharded golden suite.
+- [ ] **WS02-P1-03** Split helpers, kind, spec and refusal modules.
+- [ ] **WS02-P1-04** Split admission, hostname, resolve and git mounts.
+- [ ] **WS02-P1-05** Split container inventory and OCI lifecycle.
+- [ ] **WS02-P1-06** Split teardown, enter and the bwrap/systemd arms.
+- [ ] **WS02-P1-07** Split secret env and OCI create argv.
+- [ ] **WS02-P1-08** Split GC and finish the facade.
+- [ ] **WS02-P2-01** Make `OciDialect` replace OCI per-variant quirks.
+- [ ] **WS02-P2-02** Add `EnforcementManifest`; make matrix, capabilities and egress read it.
+- [ ] **WS02-P2-03** Make floor, mounts, tmp hint, cpucap and devcontainer read the manifest.
+- [ ] **WS02-P2-04** Make support, dormant, probe, mountcheck, prefetch and manage read the profile.
+- [ ] **WS02-P2-05a** Make host doctor sites read profile and manifest.
+- [ ] **WS02-P2-05b** Make other host and svc sites read profile and manifest.
+- [ ] **WS02-P2-06** Add `BackendCatalog` (built-ins), publish, and `Invocation` on the spec.
+- [ ] **WS02-P2-07a** Add `BackendSelector` type and parsing; report unknown chain entries.
+- [ ] **WS02-P2-07b** Update selector call sites and Home Manager option; add drift test.
+- [ ] **WS02-P2-08** Close variant ratchet, chain ownership and docs; close the freeze window.
