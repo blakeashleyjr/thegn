@@ -136,7 +136,7 @@
 - [x] 10.1 Remove the predictable `/tmp/thegn-spawn-err.log` write. The current
       pane spawn failure path has no ambient evidence-file write and sends only
       redacted context through tracing/notices (`crates/thegn-host/src/panes.rs`).
-- [ ] 10.2 If durable spawn evidence is required, route it through the existing
+- [ ] 10.2 **FOLLOW-UP REQUIRED:** route durable spawn evidence through the existing
       owner-only bounded diagnostics sink off the compositor path, with a
       stable session/pane association and canonical redaction. Add tests for a
       pre-planted symlink, concurrent failures, sensitive argv/env values,
