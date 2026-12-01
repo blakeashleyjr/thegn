@@ -300,8 +300,8 @@ pub fn paste() -> Option<String> {
 /// is the signal.
 ///
 /// The `image/png` MIME is requested explicitly so the clipboard tool converts
-/// or refuses; thegn never parses or transcodes the bytes itself (no decoder
-/// attack surface on untrusted clipboard content).
+/// or refuses. The paste worker also performs bounded PNG decoding before it
+/// writes or transfers the returned bytes.
 pub fn image_read_candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
     match os {
         // pngpaste writes the clipboard image to stdout as PNG with `-`.
