@@ -11,6 +11,20 @@ gate.
 
 ## Requirements
 
+### Requirement: Text cell measurement is shared UI-core data
+
+Text layout used by chrome builders and fitters SHALL measure plain text with
+the substrate-free UI-core cell-width contract. Frontends MAY use that measure
+to allocate cells, but SHALL keep painting, glyph shaping, color resolution,
+and renderer-specific cell handling in the frontend. A built and fitted
+statusbar item list SHALL be the same list consumed by painting and hit testing.
+
+#### Scenario: Statusbar fitting agrees with the TUI row measure
+
+- **WHEN** a statusbar item contains wide or combining text
+- **THEN** fitting uses the shared UI-core cell measure, and the terminal
+  frontend paints the surviving rows within the same measured cell budget
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position

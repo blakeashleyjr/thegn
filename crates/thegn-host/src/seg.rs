@@ -16,7 +16,9 @@
 use termwiz::cell::{CellAttributes, Intensity, Underline};
 use termwiz::color::ColorAttribute;
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
+#[cfg(test)]
+use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};
 use crate::compositor::Rect;
@@ -258,7 +260,7 @@ impl Seg {
     }
 
     fn width(&self) -> usize {
-        self.text.width()
+        thegn_core::ui_text::text_cells(&self.text)
     }
 }
 
@@ -324,7 +326,7 @@ pub fn seg_width(segs: &[Seg]) -> usize {
 /// width-correct replacement for `chars().count()` at layout sites that pad or
 /// align columns. A CJK glyph counts 2, a combining mark 0.
 pub(crate) fn cells(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    thegn_core::ui_text::text_cells(s)
 }
 
 /// Clip a plain string to at most `max` display cells, appending a trailing `…`
@@ -334,7 +336,7 @@ pub(crate) fn cells(s: &str) -> usize {
 /// the ellipsis. The shared, width-correct replacement for the char-count clips
 /// that used to live in the panel/detail chrome.
 pub(crate) fn clip_end(s: &str, max: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max {
+    if cells(s) <= max {
         return s.to_string();
     }
     if max < 2 {
@@ -933,7 +935,12 @@ mod tests {
         // two wide glyphs at cols 0 and 2 (col 1/3 are continuation cells) and
         // pad cols 4–5 — i.e. exactly 6 cells, no overflow.
         let mut s = Surface::new(6, 1);
-        let line = Line::Segs(vec![seg(Tok::Slot(S::Text), "\u{4f60}\u{597d}")]);
+        let row = vec![seg(Tok::Slot(S::Text), "\u{4f60}\u{597d}")];
+        assert_eq!(
+            seg_width(&row),
+            thegn_core::ui_text::text_cells("\u{4f60}\u{597d}")
+        );
+        let line = Line::Segs(row);
         draw_line(&mut s, 0, 0, 6, &line, PAD);
         let cells = s.screen_cells();
         assert_eq!(cells[0][0].str(), "\u{4f60}", "first wide glyph at col 0");

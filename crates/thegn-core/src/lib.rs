@@ -442,6 +442,7 @@ pub mod term_snapshot;
 pub mod termcaps;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
+pub mod ui_text;
 // Public under `test-utils` so dependent crates get the SAME guard rather than
 // growing their own — `testenv`'s whole point is one mutex per resource, and a
 // per-crate copy is how that invariant erodes. Compiled out of a normal build.

@@ -49,7 +49,11 @@ pub fn left_layout(
             let off = seg_width(&l);
             l.push(Seg::chip(Tok::Slot(S::Accent), HELP_CHIP.to_string()));
             l.push(seg(Tok::Slot(S::Text), " "));
-            spans.push((BarItemId::Help, off, HELP_CHIP.width()));
+            spans.push((
+                BarItemId::Help,
+                off,
+                thegn_core::ui_text::text_cells(HELP_CHIP),
+            ));
             continue;
         }
         if id == DRAWER_ID {
@@ -61,7 +65,7 @@ pub fn left_layout(
             }
             first = false;
             let off = seg_width(&l);
-            let w = wd.text.width();
+            let w = thegn_core::ui_text::text_cells(&wd.text);
             l.push(seg(Tok::Attr(wd.fg), wd.text));
             spans.push((BarItemId::Widget(id.clone()), off, w));
             continue;
@@ -93,7 +97,7 @@ pub fn left_layout(
         }
         first = false;
         let off = seg_width(&l);
-        let w = wd.text.width();
+        let w = thegn_core::ui_text::text_cells(&wd.text);
         l.push(seg(Tok::Attr(wd.fg), wd.text));
         spans.push((BarItemId::Widget(id.clone()), off, w));
     }
@@ -129,8 +133,6 @@ pub fn left_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, Rect)>
         })
         .collect()
 }
-
-use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
 mod tests {
@@ -175,7 +177,7 @@ mod tests {
             .expect("help span present");
         // The span must cover the cells the `?` actually occupies.
         let idx = text.find('?').unwrap();
-        let col = text[..idx].width();
+        let col = thegn_core::ui_text::text_cells(&text[..idx]);
         assert!(
             r.x <= col && col < r.x + r.cols,
             "span {r:?} covers the `?` at column {col} of {text:?}"
@@ -274,7 +276,7 @@ mod tests {
             .find(|(id, _)| *id == BarItemId::Widget(DRAWER_ID.into()))
             .expect("drawer span present");
         let start = text.find("drawer").expect("drawer label painted");
-        let start = text[..start].width();
+        let start = thegn_core::ui_text::text_cells(&text[..start]);
         assert!(
             drawer_rect.x <= start && start < drawer_rect.x + drawer_rect.cols,
             "span {drawer_rect:?} covers drawer label at {start} in {text:?}"
