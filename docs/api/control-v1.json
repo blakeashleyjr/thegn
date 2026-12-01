@@ -2435,6 +2435,92 @@
         "worktree"
       ],
       "type": "object"
+    },
+    "ZoneAssignReply": {
+      "description": "The resulting zone membership after an assignment.",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "zone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "ZoneAssignReq": {
+      "additionalProperties": false,
+      "description": "Assign or clear a repository's zone. A possible policy widening is refused unless the normal picker has obtained explicit confirmation.",
+      "properties": {
+        "clear": {
+          "default": false,
+          "description": "Explicitly remove the repository's zone assignment.",
+          "type": "boolean"
+        },
+        "confirm_widen": {
+          "default": false,
+          "description": "Explicit confirmation for a change that may widen policy.",
+          "type": "boolean"
+        },
+        "repo": {
+          "description": "Absolute repository/worktree path; resolved to its main worktree.",
+          "type": "string"
+        },
+        "zone": {
+          "default": null,
+          "description": "Zone to assign. Mutually exclusive with `clear`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "ZoneListReply": {
+      "description": "Available zone choices and the selected repository's current membership.",
+      "properties": {
+        "current": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zones": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "zones"
+      ],
+      "type": "object"
+    },
+    "ZoneListReq": {
+      "additionalProperties": false,
+      "description": "List configured zones, optionally including one repository's assignment.",
+      "properties": {
+        "repo": {
+          "default": null,
+          "description": "Absolute repository/worktree path whose membership should be returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "routes": [
@@ -2552,6 +2638,16 @@
       "cap": "worktrees.sandbox_profile_set",
       "method": "POST",
       "path": "/v1/worktrees/sandbox-profile/set"
+    },
+    {
+      "cap": "zones.list",
+      "method": "GET",
+      "path": "/v1/zones"
+    },
+    {
+      "cap": "zones.assign",
+      "method": "POST",
+      "path": "/v1/zones/assign"
     },
     {
       "cap": "worktrees.open",
@@ -3012,6 +3108,18 @@
     },
     "WorktreeQuery": {
       "$ref": "#/definitions/WorktreeQuery"
+    },
+    "ZoneAssignReply": {
+      "$ref": "#/definitions/ZoneAssignReply"
+    },
+    "ZoneAssignReq": {
+      "$ref": "#/definitions/ZoneAssignReq"
+    },
+    "ZoneListReply": {
+      "$ref": "#/definitions/ZoneListReply"
+    },
+    "ZoneListReq": {
+      "$ref": "#/definitions/ZoneListReq"
     }
   },
   "version": "1"

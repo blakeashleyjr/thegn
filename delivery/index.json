@@ -1271,6 +1271,18 @@
       "delivered_at": "2026-12-01"
     },
     {
+      "change": "expose-zone-configuration-control",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2507",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Expose zone choices and membership through control API; GUI parity and Mac verification remain."
+    },
+    {
       "change": "extend-localization-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

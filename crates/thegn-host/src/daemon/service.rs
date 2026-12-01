@@ -8512,7 +8512,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zone_assign_matches_tui_state_and_refuses_unconfirmed_widening() {
+    async fn zone_assign_matches_tui_state_and_requires_widening_confirmation() {
         use thegn_core::store::ZoneStore;
 
         let (svc, _rx) = service(0);
@@ -8567,7 +8567,49 @@ mod tests {
             .current
             .as_deref(),
             Some("zone-a"),
-            "a cancelled TUI confirmation leaves the shared membership unchanged"
+            "a refused widening request leaves the shared membership unchanged"
+        );
+
+        let moved = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-b".into()),
+                confirm_widen: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.zone.as_deref(), Some("zone-b"));
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap()
+            .current
+            .as_deref(),
+            Some("zone-b"),
+            "the control API and TUI read the same persisted membership"
+        );
+
+        let cleared = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                clear: true,
+                confirm_widen: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.zone, None);
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path),
+            })
+            .await
+            .unwrap()
+            .current,
+            None
         );
     }
 

@@ -26,20 +26,24 @@ this change's `specs/control-plane/spec.md`.
   `crates/thegn-host/src/zone_ui.rs`.
 - Added source tests: `zones_list_and_assign_require_read_and_git_scopes` in
   `crates/thegn-svc/src/control/tests.rs`,
-  `zone_assign_matches_tui_state_and_refuses_unconfirmed_widening` in
-  `crates/thegn-host/src/daemon/service.rs`, and
+  `zone_assign_matches_tui_state_and_requires_widening_confirmation` in
+  `crates/thegn-host/src/daemon/service.rs` (tightening, refused widening,
+  confirmed move, and confirmed clear), and
   `zone_routes_use_read_and_git_scopes_on_operator_surfaces` in
   `crates/thegn-core/src/capability.rs`.
+- `python3 scripts/delivery_state.py validate` passed after registering the
+  active OpenSpec change and THE-2507 in the delivery inventory.
+- Added the four zone wire types and two routes to
+  `docs/api/control-v1.json`. The canonical generator could not be run because
+  the Mac bridge was unreachable, so the snapshot comparison is unverified.
 - `rustfmt` and `git diff --check` passed locally; no Cargo, just, or Nix
   build/test was run locally.
-- Mac bridge snapshot generation was attempted twice:
-  `env THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema`.
-  Both attempts stopped before sync/build because SSH could not resolve
-  `ws-mac-1`. Mac clippy was then attempted for `thegn-core`, `thegn-svc`, and
-  `thegn-host`, plus nextest filters for the catalog, route, and daemon zone
-  tests; every attempt stopped at the same pre-sync DNS error. Mac `check`,
-  passing clippy/nextest, and the generated control-v1 schema snapshot remain
-  required before this slice is complete.
+- Mac bridge snapshot generation, `cargo check` for all three changed crates,
+  clippy for all three changed crates, and focused nextest/schema tests were
+  attempted. Each stopped before sync/build because SSH could not resolve
+  `ws-mac-1`. Passing clippy/nextest, compile evidence, and a successful
+  control-schema snapshot comparison remain required before this slice is
+  complete.
 
 ## Follow-ups
 
@@ -51,10 +55,9 @@ this change's `specs/control-plane/spec.md`.
    exists at `/v1/worktrees/sandbox-profile` and `/set`.
 3. Wire the native GUI actions and add their rows to `test/action-routes.tsv`
    once the native-client OpenSpec/action audit is present in this branch.
-4. Verify the ordinary native GUI zone picker assignment and cancellation on
-   macOS, then compare the resulting membership with the TUI sidebar. The
-   parity lead is not active in this session (`list_agents` showed only
-   `/root`), so shared route registration coordination remains outstanding.
+4. Wire and verify the ordinary native GUI zone picker assignment and
+   cancellation on macOS, then compare the resulting membership with the TUI
+   sidebar. Shared route registration coordination remains outstanding.
 
 The instructed per-worktree state directory from `just agent-context` was not
 writable (`mkdir` returned `Read-only file system`); this file is the fallback
