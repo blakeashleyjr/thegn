@@ -469,7 +469,8 @@ pub(crate) fn agent_recipe(
     launch: &thegn_svc::control::AgentLaunch,
     spec: &thegn_svc::control::OpenSpec,
 ) -> Option<DaemonRecipe> {
-    let harness = super::agent_open::harness_for_agent(cfg, &launch.agent)?;
+    let harness =
+        super::agent_open::harness_for_agent_stage(cfg, &launch.agent, launch.stage.as_deref())?;
     Some(DaemonRecipe::Agent {
         harness: harness.id().to_string(),
         native_session_id: launch.native_session_id.clone(),

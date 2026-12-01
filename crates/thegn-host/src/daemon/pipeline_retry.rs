@@ -748,10 +748,11 @@ fn retry_spec_for(
 fn exact_resume_id(
     cfg: &thegn_core::config::Config,
     agent: &str,
+    stage: Option<&str>,
     native: Option<&str>,
 ) -> Option<String> {
     let id = native.filter(|id| thegn_core::harness::session_id_ok(id))?;
-    let harness = crate::daemon::agent_open::harness_for_agent(cfg, agent)?;
+    let harness = crate::daemon::agent_open::harness_for_agent_stage(cfg, agent, stage)?;
     harness.resume_command(id)?;
     Some(id.to_string())
 }
@@ -774,9 +775,9 @@ async fn relaunch(
     .await
     .context("config reload task")?
     .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-    crate::daemon::agent_open::harness_for_agent(&cfg, &row.agent_name)
+    crate::daemon::agent_open::harness_for_agent_stage(&cfg, &row.agent_name, row.stage.as_deref())
         .with_context(|| format!("unknown agent `{}` — cannot relaunch", row.agent_name))?;
-    let mut spec = match exact_resume_id(&cfg, &row.agent_name, native) {
+    let mut spec = match exact_resume_id(&cfg, &row.agent_name, row.stage.as_deref(), native) {
         Some(id) => retry_spec_for(&cfg, row, pipeline_exit::RETRY_NUDGE.to_string(), Some(id))?,
         None => {
             let prompt = format!(
@@ -1174,15 +1175,44 @@ mod tests {
     fn only_a_resumable_valid_native_id_is_used() {
         let cfg = thegn_core::config::Config::default();
         assert_eq!(
-            exact_resume_id(&cfg, "claude", Some("0c1f-uuid")).as_deref(),
+            exact_resume_id(&cfg, "claude", None, Some("0c1f-uuid")).as_deref(),
             Some("0c1f-uuid")
         );
-        assert_eq!(exact_resume_id(&cfg, "claude", None), None);
-        assert_eq!(exact_resume_id(&cfg, "claude", Some("a b; rm -rf /")), None);
-        assert_eq!(exact_resume_id(&cfg, "claude", Some("")), None);
+        assert_eq!(exact_resume_id(&cfg, "claude", None, None), None);
+        assert_eq!(
+            exact_resume_id(&cfg, "claude", None, Some("a b; rm -rf /")),
+            None
+        );
+        assert_eq!(exact_resume_id(&cfg, "claude", None, Some("")), None);
         // aider has no resume-by-id: cold, never continue.
-        assert_eq!(exact_resume_id(&cfg, "aider", Some("abc")), None);
-        assert_eq!(exact_resume_id(&cfg, "no-such-agent", Some("abc")), None);
+        assert_eq!(exact_resume_id(&cfg, "aider", None, Some("abc")), None);
+        assert_eq!(
+            exact_resume_id(&cfg, "no-such-agent", None, Some("abc")),
+            None
+        );
+    }
+
+    #[test]
+    fn exact_resume_uses_the_stage_harness_override() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.pipeline
+            .stages
+            .push(thegn_core::config_pipeline::PipelineStage {
+                name: "code".into(),
+                agent: "claude".into(),
+                harness: Some("codex".into()),
+                ..Default::default()
+            });
+        let id = "0c1f-uuid";
+        let effective =
+            crate::daemon::agent_open::harness_for_agent_stage(&cfg, "claude", Some("code"))
+                .expect("stage harness");
+        assert_eq!(effective.id(), "codex");
+        let expected = effective.resume_command(id).map(|_| id.to_string());
+        assert_eq!(
+            exact_resume_id(&cfg, "claude", Some("code"), Some(id)),
+            expected
+        );
     }
 
     /// A transport signature in the screen is ignored without starting a
