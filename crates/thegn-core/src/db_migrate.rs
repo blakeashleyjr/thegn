@@ -2865,6 +2865,94 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
+/// printable non-whitespace ASCII and 128-byte contract, then enforce it in
+/// SQLite as well. Quarantine stores the original identity bytes so malformed
+/// UTF-8 does not need to be decoded or echoed into diagnostics.
+pub(crate) fn migrate_v123(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pipeline_lease_quarantine (
+           legacy_rowid INTEGER PRIMARY KEY,
+           name_bytes BLOB NOT NULL,
+           owner_bytes BLOB NOT NULL,
+           acquired_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL,
+           generation INTEGER NOT NULL,
+           quarantined_at_ms INTEGER NOT NULL
+         );",
+    )?;
+    let constrained = table_sql(&tx, "pipeline_leases")?
+        .is_some_and(|sql| sql.contains("lease_identity_bytes_v123"));
+    if !constrained {
+        tx.execute(
+            "INSERT OR IGNORE INTO pipeline_lease_quarantine
+               (legacy_rowid, name_bytes, owner_bytes, acquired_at_ms,
+                expires_at_ms, generation, quarantined_at_ms)
+             SELECT rowid, COALESCE(CAST(name AS BLOB), x''),
+                    COALESCE(CAST(owner AS BLOB), x''), acquired_at_ms,
+                    expires_at_ms, generation, ?1
+             FROM pipeline_leases
+             WHERE NOT (
+               typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+               AND name NOT GLOB '*[^!-~]*'
+               AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+               AND owner NOT GLOB '*[^!-~]*'
+             )",
+            [crate::util::now_ms()],
+        )?;
+        tx.execute_batch(
+            "DELETE FROM pipeline_leases
+             WHERE NOT (
+               typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+               AND name NOT GLOB '*[^!-~]*'
+               AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+               AND owner NOT GLOB '*[^!-~]*'
+             );
+             CREATE TABLE pipeline_leases_v123 (
+               name TEXT PRIMARY KEY
+                 CONSTRAINT lease_identity_bytes_v123 CHECK (
+                   typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+                   AND name NOT GLOB '*[^!-~]*'
+                 ),
+               owner TEXT NOT NULL CONSTRAINT lease_owner_bytes_v123 CHECK (
+                 typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+                 AND owner NOT GLOB '*[^!-~]*'
+               ),
+               acquired_at_ms INTEGER NOT NULL,
+               expires_at_ms INTEGER NOT NULL,
+               generation INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO pipeline_leases_v123
+               (name, owner, acquired_at_ms, expires_at_ms, generation)
+             SELECT name, owner, acquired_at_ms, expires_at_ms, generation
+             FROM pipeline_leases;
+             DROP TABLE pipeline_leases;
+             ALTER TABLE pipeline_leases_v123 RENAME TO pipeline_leases;
+             CREATE INDEX idx_pipeline_leases_expiry
+               ON pipeline_leases(expires_at_ms);",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v123_schema(conn: &Connection) -> Result<()> {
+    let sql = table_sql(conn, "pipeline_leases")?
+        .ok_or_else(|| anyhow::anyhow!("schema v123 is missing pipeline_leases"))?;
+    if !sql.contains("lease_identity_bytes_v123") || !sql.contains("lease_owner_bytes_v123") {
+        bail!("schema v123 pipeline_leases is missing identity byte constraints");
+    }
+    conn.prepare(
+        "SELECT legacy_rowid, name_bytes, owner_bytes, acquired_at_ms,
+                expires_at_ms, generation, quarantined_at_ms
+         FROM pipeline_lease_quarantine LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v123 quarantine table is unusable ({e})"))?;
+    verify_v78_schema(conn)?;
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -5798,6 +5886,81 @@ mod tests {
             conn.execute_batch(index_sql).unwrap();
             assert!(super::verify_v78_schema(&conn).is_err());
         }
+    }
+
+    #[test]
+    fn v123_quarantines_legacy_identity_bytes_and_constrains_new_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pipeline_leases (
+                 name TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                 acquired_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                 generation INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX idx_pipeline_leases_expiry ON pipeline_leases(expires_at_ms);
+             INSERT INTO pipeline_leases VALUES ('repo:THE-506','lead-a',10,20,7);
+             INSERT INTO pipeline_leases VALUES ('bad name','lead-b',10,20,8);
+             INSERT INTO pipeline_leases VALUES ('bad-owner','lead name',10,20,9);
+             INSERT INTO pipeline_leases VALUES ('unicode-☃','lead-c',10,20,10);
+             INSERT INTO pipeline_leases VALUES (CAST(x'ff' AS TEXT),'lead-d',10,20,11);",
+        )
+        .unwrap();
+
+        super::migrate_v123(&conn).unwrap();
+        super::migrate_v123(&conn).unwrap();
+        super::verify_v123_schema(&conn).unwrap();
+        let row: (String, String, i64) = conn
+            .query_row(
+                "SELECT name, owner, generation FROM pipeline_leases",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("repo:THE-506".into(), "lead-a".into(), 7));
+        let quarantined: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pipeline_lease_quarantine",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quarantined, 4);
+        let raw_invalid_utf8: Vec<u8> = conn
+            .query_row(
+                "SELECT name_bytes FROM pipeline_lease_quarantine
+                 WHERE name_bytes=x'ff'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_invalid_utf8, [0xff]);
+
+        let oversized = "n".repeat(129);
+        let oversized_owner = "o".repeat(129);
+        for (name, owner) in [
+            ("", "owner"),
+            ("a b", "owner"),
+            ("☃", "owner"),
+            (oversized.as_str(), "owner"),
+            ("valid", ""),
+            ("valid", "owner name"),
+            ("valid", oversized_owner.as_str()),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms)
+                     VALUES (?1, ?2, 10, 20)",
+                    rusqlite::params![name, owner],
+                )
+                .is_err(),
+                "schema accepted invalid identity {name:?}/{owner:?}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms)
+             VALUES (?1, ?2, 10, 20)",
+            rusqlite::params!["n".repeat(128), "o".repeat(128)],
+        )
+        .unwrap();
     }
 
     #[test]
