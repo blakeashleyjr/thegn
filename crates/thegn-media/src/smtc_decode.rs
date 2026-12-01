@@ -58,11 +58,62 @@ pub(crate) fn decode_metadata(
 /// `None` means the individual WinRT property read failed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ControlFlags {
+    pub(crate) play: Option<bool>,
+    pub(crate) pause: Option<bool>,
     pub(crate) next: Option<bool>,
     pub(crate) previous: Option<bool>,
     pub(crate) position: Option<bool>,
     pub(crate) shuffle: Option<bool>,
     pub(crate) repeat: Option<bool>,
+}
+
+/// A mutating SMTC operation whose support can be reported by the live
+/// session. `PlayPause` selects the matching play/pause flag from status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAction {
+    PlayPause,
+    Next,
+    Previous,
+    Seek,
+    Shuffle,
+    Repeat,
+}
+
+/// Whether a single captured session advertises an action. Unknown status and
+/// unreadable/missing flags fail closed; SMTC status values are Playing=4,
+/// Paused=5, Stopped=3.
+pub(crate) fn action_available(
+    flags: Option<ControlFlags>,
+    status: Option<i32>,
+    action: SessionAction,
+) -> bool {
+    let flags = flags.unwrap_or_default();
+    match action {
+        SessionAction::PlayPause => match status {
+            Some(4) => flags.pause.unwrap_or(false),
+            Some(3 | 5) => flags.play.unwrap_or(false),
+            _ => false,
+        },
+        SessionAction::Next => flags.next.unwrap_or(false),
+        SessionAction::Previous => flags.previous.unwrap_or(false),
+        SessionAction::Seek => flags.position.unwrap_or(false),
+        SessionAction::Shuffle => flags.shuffle.unwrap_or(false),
+        SessionAction::Repeat => flags.repeat.unwrap_or(false),
+    }
+}
+
+pub(crate) fn require_action(
+    flags: Option<ControlFlags>,
+    status: Option<i32>,
+    action: SessionAction,
+) -> Result<(), MediaError> {
+    if action_available(flags, status, action) {
+        Ok(())
+    } else {
+        Err(MediaError::Unsupported(format!(
+            "SMTC session does not enable {action:?}"
+        )))
+    }
 }
 
 /// Action availability derived from a session's live playback controls.
@@ -509,6 +560,8 @@ mod tests {
     #[test]
     fn session_caps_follow_each_flag() {
         let disabled = ControlFlags {
+            play: Some(false),
+            pause: Some(false),
             next: Some(false),
             previous: Some(false),
             position: Some(false),
@@ -571,6 +624,62 @@ mod tests {
         for (flags, expected) in cases {
             assert_eq!(session_caps(Some(flags)), expected);
         }
+    }
+
+    #[test]
+    fn actions_require_the_matching_live_control_flag() {
+        let flags = ControlFlags {
+            play: Some(true),
+            pause: Some(false),
+            next: Some(true),
+            previous: Some(false),
+            position: Some(true),
+            shuffle: Some(false),
+            repeat: Some(true),
+        };
+        assert!(action_available(
+            Some(flags),
+            Some(5),
+            SessionAction::PlayPause
+        ));
+        assert!(!action_available(
+            Some(flags),
+            Some(4),
+            SessionAction::PlayPause
+        ));
+        assert!(action_available(
+            Some(flags),
+            Some(3),
+            SessionAction::PlayPause
+        ));
+        assert!(action_available(Some(flags), None, SessionAction::Next));
+        assert!(!action_available(
+            Some(flags),
+            None,
+            SessionAction::Previous
+        ));
+        assert!(action_available(Some(flags), None, SessionAction::Seek));
+        assert!(!action_available(Some(flags), None, SessionAction::Shuffle));
+        assert!(action_available(Some(flags), None, SessionAction::Repeat));
+    }
+
+    #[test]
+    fn unknown_status_and_missing_controls_reject_actions() {
+        for status in [None, Some(0), Some(1), Some(2), Some(99)] {
+            assert!(!action_available(
+                Some(ControlFlags {
+                    play: Some(true),
+                    pause: Some(true),
+                    ..ControlFlags::default()
+                }),
+                status,
+                SessionAction::PlayPause,
+            ));
+        }
+        assert!(matches!(
+            require_action(None, None, SessionAction::Next),
+            Err(MediaError::Unsupported(_))
+        ));
     }
 
     #[test]

@@ -9,11 +9,20 @@ including volume stepping and playlist enumeration or activation, SHALL return
 current position that does not exceed a known non-negative end position. It
 MUST clamp backward underflow to zero and reject tick-range or forward-addition
 overflow without writing a seek request.
+Before mutation, each operation SHALL re-read its enabling control from the
+same current session object it will mutate. Missing/unreadable controls and an
+unknown play/pause state SHALL return `Unsupported` without issuing `Try*`.
 
 #### Scenario: The player rejects a transport or setting operation
 
 - **WHEN** an SMTC `Try*Async` operation resolves to `false`
 - **THEN** the media operation returns an error rather than success
+
+#### Scenario: The current session disables an action
+
+- **WHEN** the current session is missing the relevant enabled control, or its
+  play/pause state cannot be determined
+- **THEN** the operation returns `Unsupported` without issuing a mutation
 
 #### Scenario: Relative seek has unknown or malformed timeline state
 
