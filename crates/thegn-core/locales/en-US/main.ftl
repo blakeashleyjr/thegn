@@ -53,6 +53,8 @@ help-hint-follow = follow
 help-hint-back-forward = back/fwd
 help-hint-contents = contents
 help-hint-panel = panel
+help-toc-more = +{ $count } more
+help-backlinks-label = Referenced by
 
 action-new-worktree = New worktree
 action-search-replace-open = Search & Replace — workspace-wide find and replace

@@ -68,6 +68,7 @@ pub(crate) enum HelpText {
     BackForward,
     Contents,
     Panel,
+    BacklinksLabel,
 }
 
 impl HelpText {
@@ -90,6 +91,7 @@ impl HelpText {
             Self::BackForward => "help-hint-back-forward",
             Self::Contents => "help-hint-contents",
             Self::Panel => "help-hint-panel",
+            Self::BacklinksLabel => "help-backlinks-label",
         }
     }
 }
@@ -125,6 +127,10 @@ pub(crate) fn status(message: StatusText) -> String {
 
 pub(crate) fn help(message: HelpText) -> String {
     thegn_core::t!(message.key())
+}
+
+pub(crate) fn help_toc_more(count: usize) -> String {
+    thegn_core::t!("help-toc-more", count = count as i64)
 }
 
 pub(crate) fn mode(mode: Mode, style: ModeStyle) -> String {
@@ -249,6 +255,7 @@ mod tests {
             HelpText::BackForward,
             HelpText::Contents,
             HelpText::Panel,
+            HelpText::BacklinksLabel,
         ];
         for source in thegn_core::i18n_parity::SHIPPED_LOCALES {
             for &message in &messages {
@@ -270,6 +277,13 @@ mod tests {
         );
         assert_eq!(lookup("en-US", HelpText::NoMatches.key()), "no matches");
         assert_eq!(lookup("ja-JP", HelpText::Title.key()), "ヘルプ");
+        assert_eq!(lookup("en-US", "help-toc-more"), "+{ $count } more");
+        assert_eq!(lookup("ja-JP", "help-toc-more"), "+{ $count }件");
+        assert_eq!(
+            lookup("en-US", HelpText::BacklinksLabel.key()),
+            "Referenced by"
+        );
+        assert_eq!(lookup("ja-JP", HelpText::BacklinksLabel.key()), "参照元");
     }
 
     #[test]

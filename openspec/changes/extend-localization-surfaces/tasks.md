@@ -90,11 +90,13 @@
   localized help pages, remaining dialogs and status/detail strings, CLI locale
   invariance, future locale-bundle schema and negotiation coverage if that
   contract is pursued, pseudolocale visual e2e, and full workspace CI.
-- THE-51B slice: `HelpText` in `crates/thegn-host/src/i18n_surface.rs` now
-  routes help-overlay chrome through en-US and ja-JP catalogs; overlay call
-  sites are in `crates/thegn-host/src/help/overlay.rs`. The focused host test
-  and host clippy were both attempted with `macrun.sh`, but neither reached
-  compilation: SSH rejected `/home/blake/.ssh/config` for bad owner/permissions
-  while shipping base `5944989ebc4a98f29be57a45dc1f3914264cdd7e`. Results remain
-  unverified until the Mac bridge can connect. Strict OpenSpec validation,
-  rustfmt, and `git diff --check` passed locally.
+- THE-51B slice: `HelpText` in `crates/thegn-host/src/i18n_surface.rs` routes
+  help-overlay chrome through en-US and ja-JP catalogs; overlay call sites are
+  in `crates/thegn-host/src/help/{overlay,render}.rs`. The help TOC overflow
+  count and generated backlink label are included, preserving their English
+  output. Review reran host check, clippy, and focused adapter/backlink tests
+  with `macrun.sh`; none reached compilation because SSH rejected
+  `/home/blake/.ssh/config` for bad owner/permissions while shipping base
+  `7e96777df945ea6b1573e0c9b7195ef30ce8a66d`. Results remain unverified until
+  the Mac bridge can connect. Strict OpenSpec validation, rustfmt, and
+  `git diff --check` passed locally.

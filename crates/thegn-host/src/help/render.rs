@@ -393,7 +393,9 @@ pub fn page_blocks(reg: &thegn_core::help::HelpRegistry, id: &str) -> Vec<Block>
         return blocks;
     }
     let mut spans = vec![
-        Inline::Italic("Referenced by".to_string()),
+        Inline::Italic(crate::i18n_surface::help(
+            crate::i18n_surface::HelpText::BacklinksLabel,
+        )),
         Inline::Text(" ".to_string()),
     ];
     for (i, from) in back.iter().enumerate() {

@@ -54,6 +54,8 @@ help-hint-follow = 開く
 help-hint-back-forward = 戻る/進む
 help-hint-contents = 目次
 help-hint-panel = パネル
+help-toc-more = +{ $count }件
+help-backlinks-label = 参照元
 
 action-new-worktree = 新しいワークツリー
 action-search-replace-open = Search & Replace — workspace-wide find and replace

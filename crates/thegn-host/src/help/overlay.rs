@@ -754,7 +754,7 @@ impl HelpOverlay {
             }
             if bottom_marker && body_h > 0 {
                 let below = self.toc_rows.len() - (self.toc_scroll + item_capacity);
-                let label = format!("+{below} more");
+                let label = crate::i18n_surface::help_toc_more(below);
                 seg::draw_line(
                     surface,
                     inner.x,
