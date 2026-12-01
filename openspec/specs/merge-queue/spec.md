@@ -12,6 +12,21 @@ The whole queue is drivable from a `merge` CLI namespace.
 
 ## Requirements
 
+### Requirement: Pipeline verification reports trusted gate authority
+
+For an artifact-bearing pipeline dispatch, `dispatch verify` SHALL report
+completion as unsuccessful unless a trusted gate attestation satisfies the
+current repository, worktree, branch, commit, tree, and clean-state checks. A
+worker-authored PASS or `gate:` citation SHALL remain a non-authoritative claim
+and SHALL NOT make the completion result successful by itself.
+
+#### Scenario: Worker report claims a passing gate without an attestation
+
+- **WHEN** a pipeline report contains PASS and a successful-looking `gate:`
+  citation but no current trusted attestation exists
+- **THEN** `dispatch verify` returns an unsuccessful completion verdict and
+  identifies the trusted gate refusal
+
 ### Requirement: Pipeline gate overrides are auditable
 
 When a user explicitly overrides pipeline gate admission with `merge add

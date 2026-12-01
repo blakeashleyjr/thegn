@@ -2814,9 +2814,10 @@ fn verify(id: i64, json: bool) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no dispatch with id {id}"))?;
     let report_head = db.dispatch_report_head(id)?;
     let facts = verify_facts_with_report_head(&row, report_head.as_deref());
-    let report = pipeline_run::verify_report(&facts);
+    let mut report = pipeline_run::verify_report(&facts);
     let latest = db.latest_gate_attestation(id)?;
     let trusted = gate::trusted_gate_for(&row, latest.as_ref());
+    apply_trusted_gate_verdict(id, &mut report, &trusted);
     if json {
         // One flat document — the report plus the row id — so a supervisor can
         // grep `"ok":false` / `"id":12` from a single line.
@@ -2859,6 +2860,23 @@ fn verify(id: i64, json: bool) -> Result<()> {
         std::process::exit(crate::cmd::EXIT_RETRYABLE);
     }
     Ok(())
+}
+
+/// Make `dispatch verify`'s completion verdict include the trusted runner
+/// result. The core report parser intentionally treats worker gate text as a
+/// claim; this host-side check is the authority for artifact-bearing rows.
+fn apply_trusted_gate_verdict(
+    row: i64,
+    report: &mut pipeline_run::VerifyReport,
+    trusted: &thegn_core::pipeline_gate_attest::TrustedGate,
+) {
+    if report.artifact.is_some() && !trusted.is_satisfied() {
+        report.ok = false;
+        report.reasons.push(trusted.detail(row));
+        report
+            .refusals
+            .push(pipeline_run::VerifyRefusal::TrustedGateUnproven);
+    }
 }
 
 fn worktree_state_name(state: Option<&pipeline_run::WorktreeState>) -> &'static str {
@@ -7444,5 +7462,48 @@ mod tests {
         assert_eq!(Db::ROSTER_HISTORY_LIMIT, 2048);
         assert_eq!(Db::ROSTER_ACTIVE_LIMIT, 4096);
         assert_eq!(HistoryPage::default().limit, Db::ROSTER_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn verify_completion_requires_trusted_gate_for_pipeline_artifacts() {
+        use thegn_core::pipeline_gate_attest::TrustedGate;
+
+        let report = || pipeline_run::VerifyReport {
+            ok: true,
+            artifact: Some("artifact.md".into()),
+            exists: true,
+            tracked: true,
+            dirty: false,
+            worktree_state: Some(pipeline_run::WorktreeState::Clean),
+            report_present: true,
+            report_gate_valid: true,
+            report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
+            reasons: Vec::new(),
+            refusals: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut missing = report();
+        apply_trusted_gate_verdict(42, &mut missing, &TrustedGate::Missing);
+        assert!(!missing.ok);
+        assert!(missing.reasons[0].contains("no trusted gate attestation"));
+        assert_eq!(
+            missing.refusals,
+            [pipeline_run::VerifyRefusal::TrustedGateUnproven]
+        );
+
+        let mut satisfied = report();
+        apply_trusted_gate_verdict(
+            42,
+            &mut satisfied,
+            &TrustedGate::Satisfied { attestation_id: 7 },
+        );
+        assert!(satisfied.ok);
+        assert!(satisfied.reasons.is_empty());
+
+        let mut plain = report();
+        plain.artifact = None;
+        apply_trusted_gate_verdict(42, &mut plain, &TrustedGate::Missing);
+        assert!(plain.ok);
     }
 }
