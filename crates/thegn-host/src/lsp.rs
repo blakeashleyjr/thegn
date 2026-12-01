@@ -86,8 +86,11 @@ impl StartCell {
     }
 
     fn finish(&self, result: Result<Arc<LspClient>, LspError>) {
-        *self.result.lock().unwrap() = Some(result);
-        self.ready.notify_all();
+        let mut current = self.result.lock().unwrap();
+        if current.is_none() {
+            *current = Some(result);
+            self.ready.notify_all();
+        }
     }
 
     fn wait(&self) -> Result<Arc<LspClient>, LspError> {
@@ -681,8 +684,9 @@ impl LspInner {
                 self.diag_tx.retire(root, key, generation);
                 teardown_off_loop(vec![client]);
             }
-            Some(ClientSlot::Starting { generation, .. }) => {
+            Some(ClientSlot::Starting { cell, generation }) => {
                 self.diag_tx.retire(root, key, generation);
+                cell.finish(Err(LspError::NotAvailable));
             }
             _ => {}
         }
@@ -851,6 +855,7 @@ impl LspInner {
     /// many slots were released.
     pub fn reconcile_roots(&self, epoch: u64, live_roots: HashSet<PathBuf>) -> usize {
         let mut teardown = Vec::new();
+        let mut cancelled = Vec::new();
         let mut released = 0usize;
         if let Ok(mut state) = self.clients.lock() {
             if state.live.is_some() && epoch <= state.epoch {
@@ -875,13 +880,17 @@ impl LspInner {
                         self.diag_tx.retire(&map_key.0, &map_key.1, generation);
                         teardown.push(client);
                     }
-                    ClientSlot::Starting { generation, .. } => {
+                    ClientSlot::Starting { cell, generation } => {
                         self.diag_tx.retire(&map_key.0, &map_key.1, generation);
+                        cancelled.push(cell);
                     }
                     _ => {}
                 }
             }
             state.live = Some(live_roots);
+        }
+        for cell in cancelled {
+            cell.finish(Err(LspError::NotAvailable));
         }
         teardown_off_loop(teardown);
         released
@@ -898,6 +907,7 @@ impl LspInner {
     ) -> usize {
         let next = Registry::build(servers);
         let mut teardown = Vec::new();
+        let mut cancelled = Vec::new();
         let mut released = 0usize;
         let mut state = match self.clients.lock() {
             Ok(state) => state,
@@ -932,13 +942,17 @@ impl LspInner {
                     self.diag_tx.retire(&map_key.0, &map_key.1, generation);
                     teardown.push(client);
                 }
-                ClientSlot::Starting { generation, .. } => {
+                ClientSlot::Starting { cell, generation } => {
                     self.diag_tx.retire(&map_key.0, &map_key.1, generation);
+                    cancelled.push(cell);
                 }
                 ClientSlot::Unavailable | ClientSlot::Failed { .. } => {}
             }
         }
         drop(state);
+        for cell in cancelled {
+            cell.finish(Err(LspError::NotAvailable));
+        }
         teardown_off_loop(teardown);
         released
     }
@@ -2619,6 +2633,60 @@ mod tests {
         assert_eq!(start.join().unwrap().err(), Some(LspError::NotAvailable));
         assert!(inner.clients.lock().unwrap().map.is_empty());
         assert_eq!(rx.footprint().active_streams, 0);
+    }
+
+    #[test]
+    fn retiring_start_wakes_same_key_waiters_before_initializer_returns() {
+        let (inner, _rx) = enabled_inner();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let starter_inner = inner.clone();
+        let starter = std::thread::spawn(move || {
+            starter_inner.client_with(
+                Path::new("/retired"),
+                "rust",
+                move |root, key, tx, generation| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    fake_client(root, key, tx, generation)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let cell = {
+            let state = inner.clients.lock().unwrap();
+            let ClientSlot::Starting { cell, .. } = state
+                .map
+                .get(&(PathBuf::from("/retired"), "rust".into()))
+                .unwrap()
+            else {
+                panic!("initializer should own a starting slot")
+            };
+            cell.clone()
+        };
+        let waiter_inner = inner.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_inner.client_with(Path::new("/retired"), "rust", |_, _, _, _| {
+                panic!("coalesced waiter must not start another client")
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while cell.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(cell.waiters.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert_eq!(inner.reconcile_roots(1, HashSet::new()), 1);
+        assert_eq!(
+            waiter.join().unwrap().err(),
+            Some(LspError::NotAvailable),
+            "retiring the slot releases its coalesced callers immediately"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(starter.join().unwrap().err(), Some(LspError::NotAvailable));
     }
 
     #[test]
