@@ -12050,6 +12050,18 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
             }
         }
+        // The host footprint can change when a server starts or is evicted,
+        // even if it publishes no diagnostics and no hydration completes.
+        // Sample it non-blockingly each iteration and refresh the one active
+        // root's health row only when the snapshot changes.
+        if let Some(resource_counts) = lsp_supervisor.handle().resource_counts()
+            && lsp_diags.set_resource_counts(Some(resource_counts))
+        {
+            let active_root = active_tab_path(&session);
+            lsp_diags.merge_into(&active_root, &mut model.panel.diagnostics);
+            lsp_visible.rebuilt(&active_root);
+            dirty = true;
+        }
         // Off-loop worktree-rename completions (audit run.rs:12131/12147).
         while let Ok(done) = rename_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
@@ -13372,6 +13384,9 @@ async fn event_loop<T: Terminal>(
             }
             if let Some(states) = lsp_supervisor.handle().slot_states(&swapped_root) {
                 lsp_diags.set_slot_states(&swapped_root, states);
+            }
+            if let Some(resource_counts) = lsp_supervisor.handle().resource_counts() {
+                lsp_diags.set_resource_counts(Some(resource_counts));
             }
             lsp_diags.merge_into(&swapped_root, &mut model.panel.diagnostics);
             lsp_visible.rebuilt(&swapped_root);

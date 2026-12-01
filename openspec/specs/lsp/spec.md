@@ -111,7 +111,9 @@ evicting a slot SHALL release its instance capacity.
 
 - **WHEN** 64 live or starting language servers already exist across roots
 - **THEN** another start is refused without invoking its process starter, and
-  closing one existing server allows a later start
+  closing one existing server allows a later start; while the host has at
+  least 48 live or starting servers, the active worktree's LSP health row
+  reports the host-wide server and worktree-root counts
 
 #### Scenario: An overloaded lookup is reported, and superseded lookups are cancelled
 

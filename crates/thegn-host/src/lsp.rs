@@ -198,7 +198,6 @@ pub enum LspSlotState {
 
 /// A non-blocking snapshot of the live LSP resource footprint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)] // THE-335: resource-count consumer pending (aggregate policy is owner/design); exercised by tests
 pub struct LspResourceCounts {
     /// Live clients and clients whose subprocess startup is in flight.
     pub total_clients: u32,
@@ -825,7 +824,6 @@ impl LspInner {
     /// Read-only, NON-BLOCKING resource counts from the same client-map lock
     /// as the per-root snapshots. Failed and unavailable cache entries do not
     /// own a client or a root resource, so they are omitted.
-    #[allow(dead_code)] // THE-335: resource-count consumer pending (aggregate policy is owner/design); exercised by tests
     pub fn resource_counts(&self) -> Option<LspResourceCounts> {
         let state = self.clients.try_lock().ok()?;
         let mut counts = LspResourceCounts::default();
@@ -1266,6 +1264,8 @@ pub struct LspDiagnostics {
     slot_counts: HashMap<PathBuf, LspSlotCounts>,
     /// Bounded per-root slot states, refreshed with `slot_counts`.
     slot_states: HashMap<PathBuf, Vec<(String, LspSlotState)>>,
+    /// Latest host-wide live/starting footprint, rendered near the host cap.
+    resource_counts: Option<LspResourceCounts>,
 }
 
 #[derive(Debug, Default)]
@@ -1653,11 +1653,20 @@ impl LspDiagnostics {
                 .iter()
                 .any(|(_, state)| !matches!(state, LspSlotState::Ready))
         });
-        if self.slot_counts.contains_key(root) || states_need_row {
+        let host_pressure = self
+            .resource_counts
+            .is_some_and(|counts| counts.total_clients as usize >= MAX_TOTAL_INSTANCES * 3 / 4);
+        if self.slot_counts.contains_key(root) || states_need_row || host_pressure {
             let mut message = format!(
                 "LSP servers: {} running, {} starting, {} backing off",
                 counts.live, counts.starting, counts.backing_off
             );
+            if host_pressure && let Some(host) = self.resource_counts {
+                message.push_str(&format!(
+                    "; host capacity {}/{} across {} worktree roots",
+                    host.total_clients, MAX_TOTAL_INSTANCES, host.roots
+                ));
+            }
             if let Some(states) = states {
                 let mut detail = String::new();
                 for (key, state) in states.iter().take(MAX_SERVER_ROWS) {
@@ -1852,6 +1861,7 @@ impl LspDiagnostics {
             && self.servers.is_empty()
             && self.slot_counts.is_empty()
             && self.slot_states.is_empty()
+            && self.resource_counts.is_none()
     }
 
     pub fn record_health(&mut self, health: LspHealth) {
@@ -1897,6 +1907,15 @@ impl LspDiagnostics {
         } else {
             self.slot_states.insert(root.to_path_buf(), states);
         }
+    }
+
+    /// Refresh the host-wide footprint used to explain an approaching instance cap.
+    pub fn set_resource_counts(&mut self, counts: Option<LspResourceCounts>) -> bool {
+        if self.resource_counts == counts {
+            return false;
+        }
+        self.resource_counts = counts;
+        true
     }
 
     /// Documents whose latest publication the bus had to drop (health was
@@ -4757,6 +4776,47 @@ mod tests {
         assert_eq!(dst[warning_index].severity, Severity::Warning);
         assert_eq!(dst[info_index].severity, Severity::Info);
         assert!(warning_index < info_index);
+    }
+
+    #[test]
+    fn host_capacity_pressure_is_visible_in_the_active_roots_health_row() {
+        let root = Path::new("/active");
+        let mut store = LspDiagnostics::new();
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
+            roots: 11,
+        })));
+        assert!(!store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
+            roots: 11,
+        })));
+
+        let mut dst = Vec::new();
+        store.merge_into(root, &mut dst);
+        let row = dst
+            .iter()
+            .find(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
+            .expect("host capacity pressure gets an info row");
+        assert!(
+            row.message
+                .contains("host capacity 48/64 across 11 worktree roots")
+        );
+        assert_eq!(
+            dst.iter()
+                .filter(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
+                .count(),
+            1
+        );
+
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: 10,
+            roots: 3,
+        })));
+        store.merge_into(root, &mut dst);
+        assert!(
+            !dst.iter()
+                .any(|item| item.message.contains("host capacity"))
+        );
     }
 
     #[test]
