@@ -278,8 +278,13 @@ is used exactly as sent.
 Each reminder firing is claimed in the state database before delivery, so it
 fires at most once, even with several thegn instances on one state directory,
 and does not fire again after its inbox entry is dismissed. Claims last 30
-days. A crash after claiming but before delivery can drop that reminder, and a
-claim error means it is not delivered.
+days. The claim identity uses the calendar source, series and recurrence
+instance, occurrence start, and lead time, not event text or the inbox row. A
+crash after claiming can drop a reminder; a crash while desktop, toast, sound,
+or push delivery is in progress can leave only some channels notified. Claims
+are not retried, and a claim error means nothing is delivered. Inbox recording,
+automation submission, and transient channel delivery do not yet share a
+recoverable transaction.
 
 `max_events` (default 2000, allowed 1–10000) is an admission budget per
 account, not a display limit. It counts the events plus deletions that fall in
