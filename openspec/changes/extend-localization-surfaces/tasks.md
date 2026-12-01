@@ -96,7 +96,7 @@
   count and generated backlink label are included, preserving their English
   output. Review reran host check, clippy, and focused adapter/backlink tests
   with `macrun.sh`; none reached compilation because SSH rejected
-  `/home/blake/.ssh/config` for bad owner/permissions while shipping base
+  `~/.ssh/config` for bad owner/permissions while shipping base
   `7e96777df945ea6b1573e0c9b7195ef30ce8a66d`. Results remain unverified until
   the Mac bridge can connect. Strict OpenSpec validation, rustfmt, and
   `git diff --check` passed locally.

@@ -37,7 +37,7 @@ cargo bench -p thegn-svc --bench git_hot -- diff_operations \
 ### Results
 
 No timing results are available yet. The Mac build bridge could not resolve its
-configured build host (`ws-mac-1`: temporary DNS failure) after the local SSH
+configured build host (`the Mac build host`: temporary DNS failure) after the local SSH
 configuration was isolated in a private temporary directory. The bridge failed
 before shipping the worktree, so the benchmark did not run. Do not infer timings
 from this attempt. Rerun the command above through the Mac bridge and add the
