@@ -634,6 +634,17 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(crate::custom_cmd::validate_commands(&cfg.git_commands));
     batch!(cfg.autopilot.validate("autopilot"));
+    for (name, env) in &cfg.env {
+        if let Some(builder) = &env.builder {
+            if env.placement != crate::config::PlacementMode::Ssh {
+                errs.push(format!(
+                    "env.{name}.builder is only valid when env.{name}.placement = \"ssh\""
+                ));
+            }
+            errs.extend(builder.validate(&format!("env.{name}.builder")));
+            stop!();
+        }
+    }
     batch!(cfg.jobs.validate("jobs", &cfg.env));
     for (slug, ws) in &cfg.workspace {
         batch!(
@@ -2389,6 +2400,34 @@ template = "image:registry.example/dev:1"
             obj.extensions[ENUM_MARKER]["reserved"],
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn builder_resource_policy_requires_ssh_and_valid_load() {
+        assert!(validate_str(
+            "[env.mac]\nplacement = \"ssh\"\n[env.mac.builder]\nmin_free_ram_mib = 4096\nmax_load = 8.0\n"
+        )
+        .is_empty());
+
+        let wrong_placement = validate_str(
+            "[env.local]\nplacement = \"local\"\n[env.local.builder]\nmin_free_ram_mib = 1024\n",
+        );
+        assert!(
+            wrong_placement
+                .iter()
+                .any(|e| e.contains("only valid") && e.contains("env.local.builder")),
+            "{wrong_placement:?}"
+        );
+
+        for max_load in ["-1.0", "nan", "inf"] {
+            let invalid = validate_str(&format!(
+                "[env.mac]\nplacement = \"ssh\"\n[env.mac.builder]\nmax_load = {max_load}\n"
+            ));
+            assert!(
+                invalid.iter().any(|e| e.contains("builder.max_load")),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

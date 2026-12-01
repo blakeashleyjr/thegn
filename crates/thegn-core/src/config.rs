@@ -4068,6 +4068,9 @@ pub struct EnvConfig {
     /// `[env.<name>.ssh]` — SSH/mosh connection knobs (placement = ssh).
     #[serde(skip_serializing_if = "EnvSshConfig::is_default")]
     pub ssh: EnvSshConfig,
+    /// `[env.<name>.builder]` — capacity gates for this SSH build host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder: Option<EnvBuilderConfig>,
     /// `[env.<name>.k8s]` — Kubernetes pod target (placement = k8s).
     #[serde(skip_serializing_if = "EnvK8sConfig::is_default")]
     pub k8s: EnvK8sConfig,
@@ -4112,10 +4115,10 @@ impl Config {
 }
 
 pub use crate::config_env_tables::{
-    EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig, MetricsConfig, MetricsTarget,
-    MetricsTargetKind, ModelCredentials, NixInstaller, ProviderConnect, ProviderExecMode,
-    SandboxEgress, provider_scale_to_zero, provider_self_suspends, ssh_reached_provider_kind,
-    vps_provider_kind,
+    EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
+    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials, NixInstaller,
+    ProviderConnect, ProviderExecMode, SandboxEgress, provider_scale_to_zero,
+    provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
 };
 
 /// `[sandbox]` — containerize/sandbox a worktree's interactive process. On by
