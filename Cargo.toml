@@ -237,7 +237,7 @@ tree-sitter-go = "0.25"
 # Feature-gated to the subsystems we sample. Process refresh runs serially on
 # the ticker thread: `multithread` fans every 2 s sample across a CPU-count
 # rayon pool, waking all of its workers for a handful of PIDs.
-sysinfo = { version = "0.39", default-features = false, features = [
+sysinfo = { version = "0.40", default-features = false, features = [
   "system",
   "disk",
   "network",
