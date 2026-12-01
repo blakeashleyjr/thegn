@@ -946,6 +946,13 @@
       ]
     },
     {
+      "issue": "THE-2536",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "system-diagnostics-discovery"
+      ]
+    },
+    {
       "issue": "THE-2566",
       "project": "Workspace Product & Observability",
       "changes": [
