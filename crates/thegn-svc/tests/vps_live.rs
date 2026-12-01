@@ -108,6 +108,12 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
                 "live ProviderFiles round trip differed"
             );
             ProviderFiles::delete(&prov, &name, &remote_path).await?;
+            anyhow::ensure!(
+                ProviderFiles::read(&prov, &name, &remote_path)
+                    .await
+                    .is_err(),
+                "live ProviderFiles delete left the remote file behind"
+            );
             eprintln!("[{name}] ProviderFiles write/read/delete OK");
             anyhow::Ok(())
         }
