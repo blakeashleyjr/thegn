@@ -351,10 +351,13 @@ impl RetryTimers {
         }
     }
 
-    fn finish(&self, plugin: &str, id: u64) {
+    fn finish(&self, plugin: &str, id: u64) -> bool {
         let mut pending = lock(&self.pending);
         if pending.get(plugin).is_some_and(|timer| timer.id == id) {
             pending.remove(plugin);
+            true
+        } else {
+            false
         }
     }
 }
@@ -773,7 +776,10 @@ impl PluginsHost {
                     return;
                 },
             }
-            retry_timers.finish(&id, timer_id);
+            if !retry_timers.finish(&id, timer_id) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart superseded by a newer retry");
+                return;
+            }
             if stop.is_stopped() || lock(&disabled).contains(&id) {
                 tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart canceled because plugin is disabled or host stopped");
                 return;
@@ -1909,6 +1915,21 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn superseded_retry_timer_cannot_claim_completion() {
+        let timers = RetryTimers::default();
+        let (first_id, _first_canceled) = timers.replace("p");
+        let (second_id, _second_canceled) = timers.replace("p");
+
+        assert!(!timers.finish("p", first_id));
+        assert_eq!(
+            lock(&timers.pending).get("p").map(|timer| timer.id),
+            Some(second_id)
+        );
+        assert!(timers.finish("p", second_id));
+        assert!(lock(&timers.pending).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

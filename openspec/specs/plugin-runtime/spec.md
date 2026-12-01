@@ -46,6 +46,12 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** a resident plugin exits unexpectedly
 - **THEN** the host restarts it with capped backoff, and after the cap disables it until config reload, surfacing the state in `thegn plugin list`'s runtime column when attached
 
+#### Scenario: A delayed retry is canceled by disable or shutdown
+
+- **WHEN** a resident restart worker cannot start and its retry is waiting for backoff
+- **AND** the plugin is disabled or its host generation shuts down
+- **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
+
 ### Requirement: Verbs apply to the negotiated model
 
 Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.
