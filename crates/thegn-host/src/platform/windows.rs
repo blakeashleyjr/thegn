@@ -15,6 +15,65 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// Stable account identity for local audit records, read from the process token.
+pub(crate) fn current_actor_identity() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: this queries the current process token and returns an owned handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let identity = (|| {
+        let mut needed = 0u32;
+        // SAFETY: a null buffer asks Windows for the required TOKEN_USER size.
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        // SAFETY: storage is aligned and sized from the preceding query.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return None;
+        }
+        // SAFETY: the successful query returned TOKEN_USER in aligned storage.
+        let sid = unsafe { (*(storage.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if sid.is_null() {
+            return None;
+        }
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        if len == 0 {
+            return None;
+        }
+        // The SID bytes are a stable, unambiguous local account identifier.
+        let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) };
+        Some(format!(
+            "sid:{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
+    })();
+    // SAFETY: token is the owned handle returned by OpenProcessToken.
+    unsafe { CloseHandle(token) };
+    identity
+}
+
 #[cfg(test)]
 static FAIL_JOB_ASSIGN_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

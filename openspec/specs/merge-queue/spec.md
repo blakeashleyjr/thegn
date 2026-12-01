@@ -15,14 +15,14 @@ The whole queue is drivable from a `merge` CLI namespace.
 ### Requirement: Pipeline gate overrides are auditable
 
 When a user explicitly overrides pipeline gate admission with `merge add
---admin --why`, the durable dispatch note SHALL record the invoking thegn
-process identity, the supplied reason, the prior gate verdict and its reason,
-and the exact candidate commit admitted by the override.
+--admin --why`, the durable dispatch note SHALL record the invoking OS account
+identity and thegn process ID, the supplied reason, the prior gate verdict and
+its reason, and the exact candidate commit admitted by the override.
 
 #### Scenario: An operator overrides a missing pipeline gate
 
-- **WHEN** a user admits a pipeline candidate with `merge add --admin --why
-  '<reason>'` while no trusted gate attestation satisfies it
+- **WHEN** a user admits a pipeline candidate with `merge add --admin --why` and
+  no trusted gate attestation satisfies it
 - **THEN** the dispatch audit note records the actor, supplied reason, missing
   prior verdict and target commit
 
