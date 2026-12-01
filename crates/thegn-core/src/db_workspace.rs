@@ -555,7 +555,7 @@ impl WorkspaceStore for Db {
         self.conn().execute(
             r#"INSERT INTO worktrees(worktree,session_name,tab_name,repo_path,branch,agent,created_at,location,position,folder_id)
                VALUES(?1,?2,?3,?4,?5,'',?6,?7,(SELECT COALESCE(MIN(position)-1,-1) FROM worktrees WHERE repo_path=?4),?8)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?5, tab_name=?3, repo_path=?4, session_name=?2, agent=COALESCE(agent,''), created_at=COALESCE(created_at,?6), location=COALESCE(?7, location), folder_id=COALESCE(?8, folder_id), position=CASE WHEN worktrees.created_at IS NULL OR worktrees.position IS NULL THEN (SELECT COALESCE(MIN(position)-1,-1) FROM worktrees WHERE repo_path=?4 AND worktree<>?1) ELSE worktrees.position END"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?5, tab_name=?3, repo_path=?4, session_name=?2, agent=COALESCE(agent,''), created_at=COALESCE(NULLIF(created_at,0),?6), location=COALESCE(?7, location), folder_id=COALESCE(?8, folder_id), position=CASE WHEN worktrees.created_at IS NULL OR worktrees.position IS NULL THEN (SELECT COALESCE(MIN(position)-1,-1) FROM worktrees WHERE repo_path=?4 AND worktree<>?1) ELSE worktrees.position END"#,
             params![wt, session(), tab, root, branch, util::now(), location, folder_id],
         )?;
         Ok(())

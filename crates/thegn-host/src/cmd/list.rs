@@ -16,6 +16,14 @@ fn is_managed(path: &str, branch: &str, cfg: &Config) -> bool {
         || branch.starts_with(&cfg.branch_prefix)
 }
 
+fn age_label(created_at: i64) -> String {
+    if created_at <= 0 {
+        "?".to_string()
+    } else {
+        util::age(created_at)
+    }
+}
+
 /// All thegn-managed worktrees across known repos, with live git status.
 pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
     let db = Db::open()?;
@@ -218,7 +226,7 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
             "{} {} {} {} {} {}  {}",
             c(theme::TEXT, &format!("{:<16.16}", r.workspace)),
             c(&accent, &format!("{:<26.26}", r.branch)),
-            c(theme::DIM, &format!("{:>5}", util::age(r.created_at))),
+            c(theme::DIM, &format!("{:>5}", age_label(r.created_at))),
             ahead,
             behind,
             files,
@@ -230,8 +238,14 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_pair, dirty_count, parse_left_right};
+    use super::{age_label, count_pair, dirty_count, parse_left_right};
     use std::path::Path;
+
+    #[test]
+    fn zero_created_at_is_rendered_as_unknown_age() {
+        assert_eq!(age_label(0), "?");
+        assert_eq!(age_label(-1), "?");
+    }
 
     #[test]
     fn parse_left_right_reads_behind_then_ahead() {
