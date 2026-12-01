@@ -9,6 +9,26 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Byte-exact persistent bridge stdout
+
+The persistent bridge SHALL preserve captured stdout bytes in its response
+alongside any display-text view. Git metadata readers SHALL consume the
+byte-exact stream and reject absent, malformed, oversized, or truncated byte
+payloads before parsing; they MUST NOT parse lossy replacement text.
+
+#### Scenario: Git metadata contains non-UTF-8 bytes
+
+- **WHEN** bridged Git returns stdout containing bytes that are not valid UTF-8
+- **THEN** the bridge response preserves those bytes exactly and the Git text
+  parser returns an explicit decode error rather than accepting replacement
+  characters
+
+#### Scenario: Bridge response lacks the byte protocol
+
+- **WHEN** a Git metadata read receives an old or malformed bridge response
+- **THEN** the read fails as unavailable and does not parse the display-text
+  field as metadata
+
 ### Requirement: GitBackend trait with native-first reads
 
 Git operations SHALL go through the `GitBackend` trait; the read engine SHALL be selected by `[git] backend` (`auto` = the gix-native provider with CLI fallback, `gix`, or `cli`), obtained by host code from one shared handle rather than constructed per call site; reads MUST prefer the gix-native provider for speed and MUST fall back to the git CLI when the native path is missing or errors. The sidebar glyph reads (dirty, ahead/behind, branch, numstat diffs) SHALL be a `GitBackend` method so the selection governs the hot path too, with the native engine batching them over a bridged connection. Both engines SHALL implement `Probe` and appear in `thegn doctor`.

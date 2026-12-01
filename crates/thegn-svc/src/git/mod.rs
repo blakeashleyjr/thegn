@@ -798,7 +798,16 @@ fn run_bridge(
     if r.exit != 0 {
         anyhow::bail!("git {} failed: {}", args.join(" "), r.stderr.trim());
     }
-    Ok(r.stdout)
+    if !read_only {
+        return Ok(r.stdout);
+    }
+    let bytes = r.stdout_bytes()?;
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "git {} output from persistent bridge is not valid UTF-8; refusing lossy metadata",
+            args.join(" ")
+        )
+    })
 }
 
 fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
@@ -834,13 +843,13 @@ fn decode_strict(bytes: Vec<u8>, args: &[&str]) -> Result<String> {
 }
 
 /// Like [`run`], but refuses a lossy UTF-8 decode of stdout. For NUL-framed
-/// reads where a replaced byte would mismatch the real path. Non-UTF-8 output
-/// from a local, SSH or provider-exec git read is an error; only the persistent
-/// bridge still decodes remotely (lossily), so a bridged location falls back to
-/// [`run`] until the bridge grows a bytes protocol.
+/// reads where a replaced byte would mismatch the real path, this also uses
+/// the byte-exact protocol when a persistent bridge serves the location.
 pub(super) fn run_text_strict(loc: &GitLoc, args: &[&str]) -> Result<String> {
-    if strict_route(!byte_exact_transport(loc)) == StrictRoute::BridgeLossy {
-        return run(loc, args);
+    if crate::bridge::for_loc(loc).is_some() {
+        let (exit, stdout) = run_status(loc, args)?;
+        anyhow::ensure!(exit == 0, "git {} failed with exit {exit}", args.join(" "));
+        return Ok(stdout);
     }
     let out = run_status_bytes(loc, args, true)?;
     if !out.status.success() {
@@ -864,7 +873,7 @@ fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String)> {
         let argv = bridge_git_argv(loc, args);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let r = b.exec_read(&refs, None, &[])?; // read: no-upstream/absent-ref probes
-        return Ok((r.exit, r.stdout));
+        return Ok((r.exit, decode_strict(r.stdout_bytes()?, args)?));
     }
     let guarded_args = read_argv(loc, args);
     let out = output_bounded(loc.git_command(&guarded_args), args)
@@ -894,32 +903,6 @@ fn local_cli(loc: &GitLoc) -> bool {
     !loc.is_remote() && crate::bridge::for_loc(loc).is_none()
 }
 
-/// Whether `loc`'s transport hands back git's stdout byte-for-byte: every
-/// non-bridged one does (local CLI, SSH and provider exec all spawn
-/// [`GitLoc::git_command`] through [`output_bounded`]); the persistent bridge
-/// decodes remotely.
-fn byte_exact_transport(loc: &GitLoc) -> bool {
-    crate::bridge::for_loc(loc).is_none()
-}
-
-/// How [`run_text_strict`] reads a location's output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StrictRoute {
-    /// Raw stdout bytes, strictly decoded (local, SSH, provider exec).
-    Bytes,
-    /// The persistent bridge's remote (lossy) decode.
-    BridgeLossy,
-}
-
-/// Route a strict read by whether a persistent bridge serves the location.
-fn strict_route(has_bridge: bool) -> StrictRoute {
-    if has_bridge {
-        StrictRoute::BridgeLossy
-    } else {
-        StrictRoute::Bytes
-    }
-}
-
 /// Probe whether a rebase is in progress over the persistent bridge, for the
 /// `merge_state` banner. `merge_state`'s other probes are single `rev-parse`s
 /// that ride `run_status`; this one keys off the on-disk `rebase-{merge,apply}/
@@ -943,7 +926,9 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
             &[],
         )
         .context("resolve gitdir for bridged rebase-state probe")?;
-    let gitdir = gitdir_result.stdout.trim().to_string();
+    let gitdir = String::from_utf8(gitdir_result.stdout_bytes()?)?
+        .trim()
+        .to_string();
     if gitdir_result.exit != 0 {
         anyhow::bail!(
             "git rev-parse --absolute-git-dir failed with exit {}",
@@ -6202,18 +6187,8 @@ mod backend_kind_tests {
 
 #[cfg(test)]
 mod strict_text_tests {
-    use super::{
-        StrictRoute, byte_exact_transport, decode_strict, run, run_text_strict, strict_route,
-    };
+    use super::{decode_strict, run, run_text_strict};
     use crate::git::testutil::TestRepo;
-
-    #[test]
-    fn strict_route_uses_bytes_without_a_bridge() {
-        let repo = TestRepo::new("strict-route-local");
-        assert!(byte_exact_transport(&repo.loc()));
-        assert_eq!(strict_route(false), StrictRoute::Bytes);
-        assert_eq!(strict_route(true), StrictRoute::BridgeLossy);
-    }
 
     #[test]
     fn strict_matches_run_on_valid_utf8() {

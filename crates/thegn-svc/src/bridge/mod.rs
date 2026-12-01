@@ -224,21 +224,49 @@ pub struct ExecParams {
     pub env: Vec<(String, String)>,
 }
 
-/// The captured result of an `exec`. `stdout`/`stderr` are UTF-8 (lossy for any
-/// non-UTF-8 bytes — git/text tooling output, incl. `-z` NUL separators which are
-/// valid UTF-8, round-trips exactly). Stderr is redacted with the core secret
+/// The captured result of an `exec`. `stdout` is retained as display text for
+/// existing callers; `stdout_b64` is the authoritative, byte-exact stream for
+/// protocols such as Git metadata. Stderr is redacted with the core secret
 /// scrubber before it leaves the bridge agent. Each stream is capped; its
 /// corresponding `*_truncated` flag is true when additional bytes were drained
 /// and discarded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub stdout: String,
+    /// Exact stdout bytes, base64 encoded in the bridge JSON envelope.
+    /// Optional only so old peers deserialize; callers requiring exact bytes
+    /// reject a response without it.
+    #[serde(default)]
+    pub stdout_b64: Option<String>,
     pub stderr: String,
     pub exit: i32,
     #[serde(default)]
     pub stdout_truncated: bool,
     #[serde(default)]
     pub stderr_truncated: bool,
+}
+
+impl ExecResult {
+    /// Return exact stdout bytes, rejecting old peers and malformed encoding.
+    pub fn stdout_bytes(&self) -> Result<Vec<u8>> {
+        let encoded = self
+            .stdout_b64
+            .as_deref()
+            .context("bridge response is missing byte-exact stdout")?;
+        let max_encoded = MAX_CAPTURE_BYTES.div_ceil(3) * 4;
+        anyhow::ensure!(
+            encoded.len() <= max_encoded,
+            "bridge response byte-exact stdout exceeds the capture limit"
+        );
+        let bytes = B64
+            .decode(encoded)
+            .context("bridge response has malformed base64 stdout")?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_CAPTURE_BYTES,
+            "bridge response byte-exact stdout exceeds the capture limit"
+        );
+        Ok(bytes)
+    }
 }
 
 /// A filesystem change streamed from an `fs.watch` subscription.
@@ -803,10 +831,22 @@ impl BridgeClient {
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
             serde_json::from_value(self.call_within("exec.batch", params, self.read_timeout)?)?;
+        anyhow::ensure!(
+            results.len() == cmds.len(),
+            "bridge exec.batch returned {} results for {} commands",
+            results.len(),
+            cmds.len()
+        );
         for result in &mut results {
-            if result.stdout_truncated || result.stderr_truncated {
-                result.exit = -1;
-                result.stderr = "bridge output exceeded capture limit".into();
+            anyhow::ensure!(
+                !result.stdout_truncated && !result.stderr_truncated,
+                "bridge exec.batch output exceeded the {MAX_CAPTURE_BYTES}-byte capture limit"
+            );
+            match result.stdout_bytes().and_then(|bytes| {
+                String::from_utf8(bytes).context("bridge stdout is not valid UTF-8")
+            }) {
+                Ok(stdout) => result.stdout = stdout,
+                Err(error) => return Err(error.context("decode bridge exec.batch stdout")),
             }
         }
         Ok(results)
@@ -1984,6 +2024,7 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
             )
             .unwrap_or_else(|_error| ExecResult {
                 stdout: String::new(),
+                stdout_b64: Some(String::new()),
                 stderr: "bridge exec failed".into(),
                 exit: -1,
                 stdout_truncated: false,
@@ -2420,6 +2461,7 @@ fn output_bounded(
     }
     Ok(ExecResult {
         stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stdout_b64: Some(B64.encode(&stdout.bytes)),
         stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
         exit: status.and_then(|s| s.code()).unwrap_or(-1),
         stdout_truncated: stdout.truncated,
@@ -2938,6 +2980,69 @@ mod tests {
                 .unwrap();
             assert_eq!(r.stdout.trim(), i.to_string());
         }
+    }
+
+    #[test]
+    fn exec_roundtrip_preserves_arbitrary_stdout_bytes() {
+        let c = connect();
+        let result = c
+            .exec(&["sh", "-c", "printf '\\000\\037\\377\\n'"], None, &[])
+            .unwrap();
+        assert_eq!(result.stdout_bytes().unwrap(), [0x00, 0x1f, 0xff, b'\n']);
+        assert_eq!(result.stdout, "\0\u{1f}\u{fffd}\n");
+
+        let batch = c
+            .exec_batch(
+                &[vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'left\\037right\\000next\\n'".into(),
+                ]],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(batch[0].exit, 0);
+        assert_eq!(batch[0].stdout.as_bytes(), b"left\x1fright\0next\n");
+
+        let malformed_batch = c.exec_batch(
+            &[vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '\\000\\037\\377\\n'".into(),
+            ]],
+            &[],
+        );
+        assert!(
+            format!("{:#}", malformed_batch.unwrap_err()).contains("not valid UTF-8"),
+            "invalid UTF-8 must reject the whole batch"
+        );
+    }
+
+    #[test]
+    fn exec_result_rejects_missing_or_malformed_byte_protocol() {
+        let missing: ExecResult = serde_json::from_value(serde_json::json!({
+            "stdout": "old peer", "stderr": "", "exit": 0
+        }))
+        .unwrap();
+        assert!(
+            missing
+                .stdout_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("missing byte-exact")
+        );
+
+        let malformed = ExecResult {
+            stdout_b64: Some("!".into()),
+            ..missing
+        };
+        assert!(
+            malformed
+                .stdout_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("malformed base64")
+        );
     }
 
     #[test]
