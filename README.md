@@ -11,7 +11,8 @@
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
-<!-- DEMO: place the 45-60 second demo GIF here (for example docs/assets/demo.gif) once it is recorded. No asset exists yet; do not add an image link that would 404. -->
+<!-- DEMO: binary media is intentionally not committed; see the capture-ready
+     feature clip brief at docs/launch/feature-clips.md. -->
 
 A terminal-native git-worktree IDE that is **its own terminal multiplexer**.
 One session: each git repo is a **project**, and each git **worktree** gets

@@ -1,0 +1,12 @@
+# slug<TAB>seconds<TAB>caption<TAB>visible beat<TAB>source path
+worktrees-tabs	7	Each worktree is a tab	Create a worktree and show its tab in the project sidebar	docs/help/workspaces-and-worktrees.md
+panes-layouts	7	Split panes, keep the layout	Split a terminal, move focus, and show both live panes	docs/help/terminal-and-panes.md
+command-palette	6	Every action, one palette	Open the palette, type a query, and land on the matching action	docs/help/command-palette.md
+themes	7	Preview themes live	Open Theme Builder and switch a theme while the workspace recolours	docs/help/theming.md
+sandbox-doctor	8	See the sandbox tier before launch	Show the standard/sealed profile and the doctor readiness result	docs/help/sandbox-profiles.md
+agents-sandbox	8	Agents run inside the worktree sandbox	Launch a configured agent and show the sandboxed pane identity	docs/help/sandboxing.md
+merge-review	9	Review, then merge from the queue	Open the review panel, show the decision, and queue the branch	docs/help/merge-queue.md
+search	6	Find code across the worktree	Open search, enter a symbol, and show bounded matches	docs/help/search.md
+memory-badge	6	Memory pressure stays visible	Focus a pane with the memory badge and hold long enough to read it	crates/thegn-host/src/run.rs
+onboarding	9	Start with a guided tour	Open the welcome tour and advance from the workspace model screen	docs/help/onboarding.md
+remote-offload	8	Offload a worktree — preview	Open the environment view and show the remote placement preview	docs/help/environments.md
