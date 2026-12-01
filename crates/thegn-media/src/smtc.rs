@@ -587,17 +587,34 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
 /// stale snapshot from authorizing a command after an owner switch.
 fn require_session_action(session: &Session, action: SessionAction) -> Result<(), MediaError> {
     let info = session.GetPlaybackInfo().map_err(win_err)?;
-    let status = info.PlaybackStatus().ok().map(|status| status.0);
-    let flags = info.Controls().ok().map(|controls| ControlFlags {
-        play: controls.IsPlayEnabled().ok(),
-        pause: controls.IsPauseEnabled().ok(),
-        next: controls.IsNextEnabled().ok(),
-        previous: controls.IsPreviousEnabled().ok(),
-        position: controls.IsPlaybackPositionEnabled().ok(),
-        shuffle: controls.IsShuffleEnabled().ok(),
-        repeat: controls.IsRepeatEnabled().ok(),
-    });
-    require_action(flags, status, action)
+    let status = if action == SessionAction::PlayPause {
+        Some(info.PlaybackStatus().map_err(win_err)?.0)
+    } else {
+        None
+    };
+    let controls = info.Controls().map_err(win_err)?;
+    let mut flags = ControlFlags::default();
+    match action {
+        SessionAction::PlayPause => {
+            if status == Some(4) {
+                flags.pause = Some(controls.IsPauseEnabled().map_err(win_err)?);
+            } else if matches!(status, Some(3 | 5)) {
+                flags.play = Some(controls.IsPlayEnabled().map_err(win_err)?);
+            }
+        }
+        SessionAction::Next => flags.next = Some(controls.IsNextEnabled().map_err(win_err)?),
+        SessionAction::Previous => {
+            flags.previous = Some(controls.IsPreviousEnabled().map_err(win_err)?)
+        }
+        SessionAction::Seek => {
+            flags.position = Some(controls.IsPlaybackPositionEnabled().map_err(win_err)?)
+        }
+        SessionAction::Shuffle => {
+            flags.shuffle = Some(controls.IsShuffleEnabled().map_err(win_err)?)
+        }
+        SessionAction::Repeat => flags.repeat = Some(controls.IsRepeatEnabled().map_err(win_err)?),
+    }
+    require_action(Some(flags), status, action)
 }
 
 /// Run COM work on the single owned SMTC worker.

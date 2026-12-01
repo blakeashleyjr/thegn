@@ -10,8 +10,9 @@ current position that does not exceed a known non-negative end position. It
 MUST clamp backward underflow to zero and reject tick-range or forward-addition
 overflow without writing a seek request.
 Before mutation, each operation SHALL re-read its enabling control from the
-same current session object it will mutate. Missing/unreadable controls and an
-unknown play/pause state SHALL return `Unsupported` without issuing `Try*`.
+same current session object it will mutate. Missing controls and an unknown
+play/pause state SHALL return `Unsupported` without issuing `Try*`. A failed
+WinRT read SHALL remain an observable backend error.
 
 #### Scenario: The player rejects a transport or setting operation
 
