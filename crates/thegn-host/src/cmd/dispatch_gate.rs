@@ -103,8 +103,11 @@ pub(crate) fn pipeline_merge_admission(
         }
     };
     if let Some(why) = admin_why {
+        let account = crate::platform::current_actor_identity()
+            .unwrap_or_else(|| "os account unavailable".to_string());
+        let actor = format!("{account}, thegn pid {}", std::process::id());
         let note = thegn_core::pipeline_report::note_text(&format!(
-            "merge admitted without a satisfied gate attestation (admin): {why}; gate state {gate_state}: {reason}; candidate {candidate_oid}"
+            "merge admitted without a satisfied gate attestation (admin): actor {actor}; reason {why}; prior gate verdict {gate_state}: {reason}; target commit {candidate_oid}"
         ))
         .map_err(|error| anyhow::anyhow!("{error}"))?;
         db.append_dispatch_note(row.id, &note)?;
@@ -1427,11 +1430,14 @@ mod tests {
         )
         .unwrap();
         let notes = db.dispatch_notes(id, None, 0).unwrap();
-        assert!(
-            notes
-                .iter()
-                .any(|note| { note.text.contains("hotfix") && note.text.contains(&candidate) })
-        );
+        let actor = crate::platform::current_actor_identity()
+            .unwrap_or_else(|| "os account unavailable".to_string());
+        assert!(notes.iter().any(|note| {
+            note.text.contains(&format!("actor {actor}, thegn pid "))
+                && note.text.contains("reason hotfix")
+                && note.text.contains("prior gate verdict missing")
+                && note.text.contains(&candidate)
+        }));
     }
 
     #[test]

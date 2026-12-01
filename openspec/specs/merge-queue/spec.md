@@ -12,6 +12,20 @@ The whole queue is drivable from a `merge` CLI namespace.
 
 ## Requirements
 
+### Requirement: Pipeline gate overrides are auditable
+
+When a user explicitly overrides pipeline gate admission with `merge add
+--admin --why`, the durable dispatch note SHALL record the invoking OS account
+identity and thegn process ID, the supplied reason, the prior gate verdict and
+its reason, and the exact candidate commit admitted by the override.
+
+#### Scenario: An operator overrides a missing pipeline gate
+
+- **WHEN** a user admits a pipeline candidate with `merge add --admin --why` and
+  no trusted gate attestation satisfies it
+- **THEN** the dispatch audit note records the actor, supplied reason, missing
+  prior verdict and target commit
+
 ### Requirement: Pipeline enrollment validates the issue Lead lease atomically
 
 When a pipeline lane enrolls a captured local candidate, the enrollment SHALL

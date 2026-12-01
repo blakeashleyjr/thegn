@@ -196,6 +196,23 @@ pub(crate) fn current_ids() -> Option<(u32, u32)> {
     unix::current_ids()
 }
 
+/// Stable account identity for local audit records.
+#[cfg(unix)]
+pub(crate) fn current_actor_identity() -> Option<String> {
+    unix::current_actor_identity()
+}
+
+/// Stable account identity for local audit records.
+#[cfg(windows)]
+pub(crate) fn current_actor_identity() -> Option<String> {
+    windows::current_actor_identity()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn current_actor_identity() -> Option<String> {
+    None
+}
+
 #[cfg(not(unix))]
 pub(crate) fn current_ids() -> Option<(u32, u32)> {
     None

@@ -50,6 +50,11 @@ pub(crate) fn current_ids() -> Option<(u32, u32)> {
     ))
 }
 
+/// Stable account identity for local audit records.
+pub(crate) fn current_actor_identity() -> Option<String> {
+    Some(format!("uid {}", nix::unistd::geteuid().as_raw()))
+}
+
 #[cfg(test)]
 mod termwiz_regression {
     use std::os::fd::AsRawFd;
