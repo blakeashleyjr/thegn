@@ -70,23 +70,46 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         next_batch(&roots, cursor.as_deref(), MAX_REPOS_PER_TICK)
     };
+    let (refreshed, cursor) = refresh_batch(&ctx.cfg, &batch, |cfg, path, site, memo| {
+        refresh_repo_memo(path, cfg, site, memo)
+    });
+    if let Some(last) = cursor {
+        *CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
+    }
+    TickOutcome::Done { work: refreshed }
+}
+
+/// Refresh the selected local roots through the route shared with the UI's
+/// tracker cache. The callback seam lets a no-TUI fixture prove the daemon
+/// route without constructing a live provider or reading credentials.
+fn refresh_batch(
+    cfg: &thegn_core::config::Config,
+    batch: &[String],
+    mut refresh: impl FnMut(
+        &thegn_core::config::Config,
+        &Path,
+        RefreshSite,
+        &ListMemo,
+    ) -> crate::hydrate_tracker::RefreshSummary,
+) -> (usize, Option<String>) {
     let started = std::time::Instant::now();
     let mut refreshed = 0;
     // One list call per (account, filter) per tick: repos sharing a tracker
     // account reuse its answer (errors included) for the rest of this tick.
     let memo = ListMemo::default();
-    for root in &batch {
+    let mut cursor = None;
+    for root in batch {
         if started.elapsed() >= TICK_BUDGET {
             break;
         }
         let path = Path::new(root);
         if !path.is_dir() {
-            *CURSOR
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.clone());
+            cursor = Some(root.clone());
             continue;
         }
-        let summary = refresh_repo_memo(path, &ctx.cfg, RefreshSite::Daemon, &memo);
+        let summary = refresh(cfg, path, RefreshSite::Daemon, &memo);
         tracing::debug!(
             target: "thegn::producers",
             repo = %root,
@@ -95,12 +118,10 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
             events = summary.events,
             "daemon tracker refresh"
         );
-        *CURSOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.clone());
+        cursor = Some(root.clone());
         refreshed += 1;
     }
-    TickOutcome::Done { work: refreshed }
+    (refreshed, cursor)
 }
 
 /// The distinct repo roots that have at least one LOCAL registered worktree,
@@ -139,6 +160,35 @@ fn next_batch(sorted: &[String], after: Option<&str>, max: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_tui_tracker_tick_uses_daemon_refresh_route_for_each_local_repo() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let missing = first.path().join("removed").to_string_lossy().into_owned();
+        let roots = local_repo_roots([
+            (first.path().to_str().unwrap(), false),
+            (second.path().to_str().unwrap(), false),
+            (missing.as_str(), false),
+            ("/remote/repo", true),
+        ]);
+        let cfg = thegn_core::config::Config::default();
+        let mut seen = Vec::new();
+        let (refreshed, cursor) = refresh_batch(&cfg, &roots, |_cfg, path, site, _memo| {
+            seen.push(path.to_path_buf());
+            assert_eq!(site, RefreshSite::Daemon);
+            crate::hydrate_tracker::RefreshSummary::default()
+        });
+
+        assert_eq!(refreshed, 2);
+        let expected: Vec<_> = roots
+            .iter()
+            .filter(|root| Path::new(root).is_dir())
+            .map(|root| Path::new(root).to_path_buf())
+            .collect();
+        assert_eq!(seen, expected);
+        assert_eq!(cursor, roots.last().cloned());
+    }
 
     fn keys(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("/repo/{i:03}")).collect()
