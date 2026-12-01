@@ -126,6 +126,40 @@ pub(crate) fn build_search_sources<'a>(
     out
 }
 
+/// Pane ids classified as agent CLI panes for the search overlay. This uses
+/// the same configurable program predicate as agent activity detection.
+pub(crate) fn agent_pane_ids(
+    sources: &[(u32, String, &thegn_core::history::HistoryBuffer)],
+    panes: &Panes,
+    config: &thegn_core::config::Config,
+) -> Vec<u32> {
+    sources
+        .iter()
+        .filter_map(|(id, _, _)| {
+            panes
+                .table
+                .get(id)
+                .filter(|pane| is_agent_cli(pane.program(), config))
+                .map(|_| *id)
+        })
+        .collect()
+}
+
+/// Keep search's definition of an agent CLI aligned with the daemon's pane
+/// classification, including configured agent commands and real agent CLIs.
+fn is_agent_cli(program: &str, config: &thegn_core::config::Config) -> bool {
+    if program.is_empty() || config.tool_command(program).is_some() {
+        return false;
+    }
+    config.activity.is_agent_program(program)
+        || config
+            .agents
+            .iter()
+            .any(|agent| crate::pane::agent_program_name(&agent.command, &agent.name) == program)
+        || (thegn_core::activity::is_real_agent(program)
+            && !crate::pane::is_interactive_shell(program))
+}
+
 /// What a search jump did: the line to select and whether it switched worktree group.
 pub(crate) struct SearchJump {
     /// The found line as a selection in absolute lines (copymode::Selection).
@@ -213,6 +247,18 @@ mod tests {
     use super::*;
     use crate::center::CenterTree;
     use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    #[test]
+    fn agent_cli_classification_includes_configured_commands_and_excludes_shells() {
+        let config: thegn_core::config::Config =
+            toml::from_str("[[agents]]\nname = 'custom'\ncommand = 'my-agent --flag'\n")
+                .expect("minimal configured agent is valid");
+
+        assert!(is_agent_cli("my-agent", &config));
+        assert!(is_agent_cli("claude", &config));
+        assert!(!is_agent_cli("bash", &config));
+        assert!(!is_agent_cli("", &config));
+    }
 
     fn fixture() -> (Session, Panes) {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);

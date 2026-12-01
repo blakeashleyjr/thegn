@@ -22755,6 +22755,9 @@ async fn event_loop<T: Terminal>(
                         .iter()
                         .map(|(id, label, buf)| (*id, label.as_str(), *buf))
                         .collect();
+                    let agents =
+                        crate::search_sources::agent_pane_ids(&srcs, &panes, &current_config);
+                    ov.set_agent_panes(&agents);
                     match ov.handle_key_async(&k.key, k.modifiers, &srcs_ref) {
                         crate::search::SearchOutcome::Pending => {
                             ov.start_pending_search(&srcs_ref, waker.clone());
@@ -22770,6 +22773,12 @@ async fn event_loop<T: Terminal>(
                                 srcs.iter()
                                     .map(|(id, label, buf)| (*id, label.as_str(), *buf))
                                     .collect();
+                            let agents = crate::search_sources::agent_pane_ids(
+                                &srcs,
+                                &panes,
+                                &current_config,
+                            );
+                            ov.set_agent_panes(&agents);
                             ov.apply_scope_async(scope);
                             ov.start_pending_search(&srcs_ref, waker.clone());
                             dirty = true;
@@ -30192,6 +30201,12 @@ async fn event_loop<T: Terminal>(
                                     .iter()
                                     .map(|(id, label, buf)| (*id, label.as_str(), *buf))
                                     .collect();
+                                let agents = crate::search_sources::agent_pane_ids(
+                                    &srcs,
+                                    &panes,
+                                    &current_config,
+                                );
+                                overlay.set_agent_panes(&agents);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
@@ -30219,6 +30234,12 @@ async fn event_loop<T: Terminal>(
                                     .iter()
                                     .map(|(id, label, buf)| (*id, label.as_str(), *buf))
                                     .collect();
+                                let agents = crate::search_sources::agent_pane_ids(
+                                    &srcs,
+                                    &panes,
+                                    &current_config,
+                                );
+                                overlay.set_agent_panes(&agents);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
