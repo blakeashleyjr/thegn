@@ -206,6 +206,8 @@ pub enum Action {
     ToggleNotifications,
     /// Open the right panel to the Work ▸ CI section and focus it (AV group).
     OpenCi,
+    /// Open the active worktree's ranked, line-budgeted repo map in Symbols.
+    OpenRepoMap,
     /// Open the right panel to the Work ▸ Merge queue section (fold-actor).
     OpenMergeQueue,
     OpenPrQueue,
@@ -668,6 +670,7 @@ impl Action {
             Action::FocusSidebar => "focus-sidebar",
             Action::FocusPanel => "focus-panel",
             Action::OpenCi => "open-ci",
+            Action::OpenRepoMap => "open-repo-map",
             Action::OpenMergeQueue => "open-merge-queue",
             Action::OpenPrQueue => "open-pr-queue",
             Action::PrQueueAdd => "pr-queue-add",
@@ -838,6 +841,7 @@ impl Action {
             "focus-sidebar" => Action::FocusSidebar,
             "focus-panel" => Action::FocusPanel,
             "open-ci" => Action::OpenCi,
+            "open-repo-map" | "repo-map" | "map" | "semantic.map" => Action::OpenRepoMap,
             "open-merge-queue" => Action::OpenMergeQueue,
             "open-pr-queue" => Action::OpenPrQueue,
             "pr-queue-add" => Action::PrQueueAdd,

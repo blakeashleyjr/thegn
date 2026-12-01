@@ -2650,6 +2650,11 @@ struct PanelDocsWiring<'a> {
 /// A completed Symbols-section fetch (outline for a file, or references to a
 /// symbol), delivered to the loop on the outline channel.
 enum SymbolsFetch {
+    RepoMap {
+        root: PathBuf,
+        budget: usize,
+        result: Result<crate::repo_index::MapLoad, String>,
+    },
     Outline {
         key: crate::panel::sections::symbols::OutlineKey,
         rows: Vec<crate::panel::SymbolRow>,
@@ -2663,6 +2668,30 @@ enum SymbolsFetch {
         overloaded: bool,
         rows: Vec<crate::panel::SymbolRow>,
     },
+}
+
+fn spawn_repo_map_fetch(
+    root: PathBuf,
+    budget: usize,
+    cap: usize,
+    tx: tokio_mpsc::Sender<SymbolsFetch>,
+    waker: TerminalWaker,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = thegn_core::db::Db::open()
+            .map(|db| crate::repo_index::load_repo_map(&root, cap, &db, None))
+            .map_err(|error| error.to_string());
+        if let Err(error) = tx.blocking_send(SymbolsFetch::RepoMap {
+            root,
+            budget,
+            result,
+        }) {
+            tracing::debug!(target: "thegn::semantic", %error, "repo map result delivery failed");
+        }
+        if let Err(error) = waker.wake() {
+            tracing::debug!(target: "thegn::semantic", %error, "repo map wake failed");
+        }
+    });
 }
 
 enum HoverFetch {
@@ -7860,6 +7889,7 @@ async fn event_loop<T: Terminal>(
     // symbol/reference result is capped at 1 MiB, so eight pending results stay
     // within the same order of budget as the diagnostics queue.
     let (outline_tx, mut outline_rx) = tokio_mpsc::channel::<SymbolsFetch>(8);
+    let mut repo_map_inflight: Option<PathBuf> = None;
     let mut outline_key: Option<crate::panel::sections::symbols::OutlineKey> = None;
     let mut outline_syms: Vec<crate::panel::SymbolRow> = Vec::new();
     let mut outline_inflight: Option<crate::panel::sections::symbols::OutlineKey> = None;
@@ -16259,6 +16289,37 @@ async fn event_loop<T: Terminal>(
         while let Ok(msg) = outline_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Outline);
             match msg {
+                SymbolsFetch::RepoMap {
+                    root,
+                    budget,
+                    result,
+                } => {
+                    if repo_map_inflight.as_deref() == Some(root.as_path()) {
+                        repo_map_inflight = None;
+                    }
+                    if session
+                        .active_group()
+                        .is_some_and(|group| Path::new(&group.path) == root.as_path())
+                    {
+                        match result {
+                            Ok(load) => {
+                                model.panel.repo_map = Some(std::sync::Arc::new(load.map));
+                                model.panel.repo_map_has_indexable_files = load.has_ts_files;
+                                model.panel.repo_map_worktree = root.to_string_lossy().into_owned();
+                                model.panel.repo_map_budget = budget.max(1);
+                                model.panel.symbols_note.clear();
+                            }
+                            Err(error) => {
+                                model.status = format!("Repo map unavailable: {error}");
+                                model.panel.repo_map = None;
+                                model.panel.repo_map_worktree = root.to_string_lossy().into_owned();
+                                model.panel.symbols_note =
+                                    "map unavailable; retry from the palette".into();
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
                 SymbolsFetch::Outline {
                     key,
                     rows,
@@ -26441,6 +26502,49 @@ async fn event_loop<T: Terminal>(
                             true
                         }
                         // -- Symbols: find-references / back-to-outline --------
+                        (Section::Symbols, KeyCode::Char('f')) if panel_ui.symbols_show_map => {
+                            if let Some(file) = model.panel.repo_map.as_ref().and_then(|map| {
+                                crate::panel::sections::symbols::map_rows(
+                                    map,
+                                    model.panel.repo_map_budget,
+                                    panel_ui.symbols_map_file.as_deref(),
+                                )
+                                .get(panel_ui.symbols_cursor)
+                                .map(|row| row.file.clone())
+                            }) {
+                                panel_ui.symbols_map_file = Some(file);
+                                panel_ui.symbols_cursor = 0;
+                            }
+                            true
+                        }
+                        (Section::Symbols, KeyCode::Char('o')) if panel_ui.symbols_show_map => {
+                            panel_ui.symbols_map_file = None;
+                            panel_ui.symbols_cursor = 0;
+                            true
+                        }
+                        (Section::Symbols, KeyCode::Char('y')) if panel_ui.symbols_show_map => {
+                            if let Some(map) = model.panel.repo_map.as_ref() {
+                                let json = crate::panel::sections::symbols::map_json(
+                                    &model.panel.repo_map_worktree,
+                                    model.panel.repo_map_has_indexable_files,
+                                    map,
+                                    model.panel.repo_map_budget,
+                                    panel_ui.symbols_map_file.as_deref(),
+                                );
+                                let text = serde_json::to_string_pretty(&json).unwrap_or_default();
+                                model.status = match crate::clipboard::copy(&text) {
+                                    Ok(()) => "Repo map JSON copied".into(),
+                                    Err(error) => format!("Repo map copy failed: {error}"),
+                                };
+                            }
+                            true
+                        }
+                        (Section::Symbols, KeyCode::Esc) if panel_ui.symbols_show_map => {
+                            panel_ui.symbols_show_map = false;
+                            panel_ui.symbols_map_file = None;
+                            panel_ui.symbols_cursor = 0;
+                            true
+                        }
                         (Section::Symbols, KeyCode::Char('r')) => {
                             if !panel_ui.symbols_show_refs
                                 && let Some(s) =
@@ -26498,6 +26602,8 @@ async fn event_loop<T: Terminal>(
                                 panel_ui.symbols_picker = true;
                             }
                             panel_ui.symbols_show_refs = false;
+                            panel_ui.symbols_show_map = false;
+                            panel_ui.symbols_map_file = None;
                             panel_ui.symbols_cursor = 0;
                             panel_ui.cursor = 0;
                             true
@@ -27778,6 +27884,49 @@ async fn event_loop<T: Terminal>(
                                         ),
                                     );
                                 }
+                            }
+                            Action::OpenRepoMap => {
+                                panel_auto_revealed = None;
+                                if chrome.panel.is_none() {
+                                    want_panel = true;
+                                    panel_forced = cols < layout::PANEL_MIN_COLS;
+                                    chrome = recompute_chrome!();
+                                    need_relayout = true;
+                                }
+                                panel_ui.switch_tab(crate::panel::PanelTab::Work);
+                                open_panel_section(
+                                    crate::panel::Section::Symbols,
+                                    &mut panel_ui,
+                                    &mut hydration_gen,
+                                    &model_tx,
+                                    &session,
+                                    &waker,
+                                    PanelDocsWiring {
+                                        generation: docs_gen,
+                                        tx: &docs_tx,
+                                    },
+                                );
+                                panel_ui.symbols_show_map = true;
+                                panel_ui.symbols_show_refs = false;
+                                panel_ui.symbols_map_file = None;
+                                panel_ui.symbols_cursor = 0;
+                                model.panel.symbols_note.clear();
+                                let root = active_tab_path(&session);
+                                if repo_map_inflight.as_deref() != Some(root.as_path()) {
+                                    model.panel.repo_map = None;
+                                    model.panel.repo_map_worktree =
+                                        root.to_string_lossy().into_owned();
+                                    model.panel.symbols_note.clear();
+                                    repo_map_inflight = Some(root.clone());
+                                    spawn_repo_map_fetch(
+                                        root,
+                                        current_config.semantic.budget(),
+                                        current_config.semantic.file_cap(),
+                                        outline_tx.clone(),
+                                        waker.clone(),
+                                    );
+                                }
+                                focus.zone = crate::focus::Zone::Panel;
                             }
                             Action::OpenCi => {
                                 panel_auto_revealed = None;
@@ -30735,6 +30884,7 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
             | Action::FocusSidebar
             | Action::FocusPanel
             | Action::OpenCi
+            | Action::OpenRepoMap
             | Action::OpenMergeQueue
             | Action::OpenPrQueue
             | Action::OpenUsage

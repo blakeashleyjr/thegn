@@ -1997,4 +1997,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn repo_map_is_discoverable_by_cli_spellings_and_dispatches_as_an_action() {
+        let cfg = thegn_core::config::Config::default();
+        let session = crate::session::Session::default();
+        let row = build_palette_seed(&session, &cfg, &[])
+            .into_iter()
+            .find(|row| row.key == "open-repo-map")
+            .expect("repo map palette action");
+        assert!(row.search.contains("map"));
+        assert!(row.search.contains("semantic.map"));
+        assert!(row.search.contains("thegn map"));
+        assert!(row.search.contains("--worktree"));
+        assert!(row.search.contains("--budget"));
+        assert!(row.search.contains("--file"));
+        assert!(row.search.contains("--json"));
+        assert_eq!(
+            crate::keymap::Action::from_key(&row.key),
+            Some(crate::keymap::Action::OpenRepoMap)
+        );
+    }
 }

@@ -145,6 +145,7 @@ action-focus-sidebar = Focus workspace sidebar
 action-focus-panel = Focus diff / PR panel
 action-toggle-notifications = Toggle Notifications panel
 action-open-ci = Open CI/CD runs panel
+action-open-repo-map = Repo map in Symbols
 action-open-usage = AI account usage
 action-open-info = Info screen
 action-mark-unread = Mark worktree unread

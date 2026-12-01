@@ -918,6 +918,11 @@ pub struct PanelData {
     pub symbols: Vec<SymbolRow>,
     /// Message for the last completed references request, including no-LSP.
     pub symbols_note: String,
+    /// Ranked, budgeted worktree map shown by Symbols when `map` is selected.
+    pub repo_map: Option<std::sync::Arc<thegn_core::repo_map::RepoMap>>,
+    pub repo_map_has_indexable_files: bool,
+    pub repo_map_worktree: String,
+    pub repo_map_budget: usize,
     /// Per-`[host.*]` display snapshots (hosts-as-resources): built off-loop
     /// from the config + DB by hydration, live-merged on the loop from
     /// `HostRuntime` after each drain. Feeds the `Hosts` section, the sidebar
@@ -1348,6 +1353,10 @@ pub struct PanelUi {
     /// When true, the Symbols section shows find-references results for the last
     /// selected symbol instead of the file outline (`r` toggles on, `o`/esc off).
     pub symbols_show_refs: bool,
+    /// Symbols is showing the worktree map rather than a per-file outline.
+    pub symbols_show_map: bool,
+    /// Optional repo-relative file filter for the map view.
+    pub symbols_map_file: Option<String>,
     /// The Symbols body is listing changed files for an explicit pick.
     pub symbols_picker: bool,
     /// Explicit file chosen with `f`; takes precedence over the focused editor.
@@ -1425,6 +1434,8 @@ impl Default for PanelUi {
             problems_cursor: 0,
             symbols_cursor: 0,
             symbols_show_refs: false,
+            symbols_show_map: false,
+            symbols_map_file: None,
             symbols_picker: false,
             symbols_pick: None,
             tasks_cursor: 0,

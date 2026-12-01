@@ -1,0 +1,4 @@
+- [x] Add a palette action for the repo map and established CLI search terms.
+- [x] Fetch and show the selected worktree map in Symbols off the compositor.
+- [x] Show budget, file scope, partial/missing state, and copyable JSON output.
+- [x] Cover action discovery and synthetic full/scoped map paths.
