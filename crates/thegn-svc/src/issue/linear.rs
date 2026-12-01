@@ -463,6 +463,9 @@ const LIST_REASONS: PageReasons = PageReasons {
     byte_cap: "Linear listing response byte cap reached",
 };
 
+const LIST_LIMIT_REASON: &str =
+    "Linear listing caller limit reached before the result was complete";
+
 const SEARCH_REASONS: PageReasons = PageReasons {
     deadline: "Linear search deadline reached",
     no_page_info: "Linear search omitted pagination metadata",
@@ -727,6 +730,7 @@ async fn collect_linear_pages<F>(
     op: &mut TrackerHttpOperation<'_>,
     limit: usize,
     reasons: &PageReasons,
+    limit_reason: Option<&'static str>,
     build_query: F,
 ) -> Result<Vec<Issue>, IssueError>
 where
@@ -779,16 +783,24 @@ where
                 .into_iter()
                 .filter(|issue| seen_ids.insert(issue.id.clone())),
         );
-        if limit > 0 && all.len() >= limit {
-            all.truncate(limit);
-            return Ok(all);
-        }
         let Some(info) = page_info else {
             return Err(IssueError::PartialList {
                 issues: all,
                 reason: reasons.no_page_info,
             });
         };
+        if limit > 0 && all.len() >= limit {
+            all.truncate(limit);
+            if info.has_next_page {
+                if let Some(reason) = limit_reason {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason,
+                    });
+                }
+            }
+            return Ok(all);
+        }
         if !info.has_next_page {
             return Ok(all);
         }
@@ -840,9 +852,15 @@ impl IssueBackend for LinearBackend {
             if let Some(team_id) = self.team_id.as_deref() {
                 ensure_dynamic_input(team_id)?;
             }
-            collect_linear_pages(&mut op, filter.limit, &LIST_REASONS, |after, first| {
-                build_list_page_query(filter, self.team_id.as_deref(), after, first)
-            })
+            collect_linear_pages(
+                &mut op,
+                filter.limit,
+                &LIST_REASONS,
+                Some(LIST_LIMIT_REASON),
+                |after, first| {
+                    build_list_page_query(filter, self.team_id.as_deref(), after, first)
+                },
+            )
             .await
         })
     }
@@ -1110,7 +1128,7 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
             ensure_dynamic_input(query_str)?;
-            collect_linear_pages(&mut op, limit, &SEARCH_REASONS, |after, first| {
+            collect_linear_pages(&mut op, limit, &SEARCH_REASONS, None, |after, first| {
                 build_search_page_query(query_str, after, first)
             })
             .await
@@ -1684,14 +1702,14 @@ mod tests {
                         .unwrap()
                         .push(request["query"].as_str().unwrap().to_string());
                     let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let (nodes, end_cursor) = if call == 0 {
-                        (vec![list_item(1), list_item(2)], "cursor-1")
+                    let (nodes, end_cursor, has_next) = if call == 0 {
+                        (vec![list_item(1), list_item(2)], "cursor-1", true)
                     } else {
-                        (vec![list_item(3)], "cursor-2")
+                        (vec![list_item(3)], "cursor-2", false)
                     };
                     let payload = json!({"data": {"issues": {
                         "nodes": nodes,
-                        "pageInfo": {"hasNextPage": true, "endCursor": end_cursor}
+                        "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor}
                     }}});
                     let mut response =
                         (StatusCode::OK, Body::from(payload.to_string())).into_response();
@@ -1865,7 +1883,7 @@ mod tests {
     async fn list_dedupes_before_counting_the_limit() {
         let responses = vec![
             json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
-            json!({"data":{"issues":{"nodes":[list_item(2),list_item(3)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-2"}}}}),
+            json!({"data":{"issues":{"nodes":[list_item(2),list_item(3)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
             json!({"data":{"issues":{"nodes":[list_item(4)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
         ];
         let (result, queries) =
@@ -1878,6 +1896,29 @@ mod tests {
         assert_eq!(numbers, ["ABC-1", "ABC-2", "ABC-3"]);
         assert_eq!(queries.len(), 2);
         assert!(queries[1].contains("first: 1,"), "{}", queries[1]);
+    }
+
+    #[tokio::test]
+    async fn list_reports_partial_when_caller_limit_hides_another_page() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}});
+        let (result, queries) =
+            run_list(2, vec![response], Arc::new(TrackerHttpBudget::with_permits(1))).await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(issues.len(), 2);
+                assert_eq!(reason, super::LIST_LIMIT_REASON);
+            }
+            other => panic!("expected a partial listing at the caller limit, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_at_limit_is_complete_when_provider_has_no_more_pages() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, _) =
+            run_list(2, vec![response], Arc::new(TrackerHttpBudget::with_permits(1))).await;
+        assert_eq!(result.unwrap().len(), 2);
     }
 
     #[tokio::test]
