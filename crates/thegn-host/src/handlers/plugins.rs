@@ -3915,6 +3915,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subscribe_wire_request_accepts_only_an_eligible_host_event() {
+        let mut state = state_with(vec![row_spec("row", "branch"), seg_spec("plain")]);
+        let mut model = FrameModel::default();
+        let (tx, mut rx) = crate::plugins::plugin_channel();
+        for (plugin, line) in [
+            (
+                "row",
+                r#"{"id":51,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+            ),
+            (
+                "plain",
+                r#"{"id":52,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+            ),
+        ] {
+            tx.send(PluginMsg::Event {
+                session: 1,
+                plugin: plugin.into(),
+                event: SessionEvent::Message(
+                    serde_json::from_str(line).expect("public subscribe wire request"),
+                ),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].id, 51);
+        assert!(responses[0].error.is_none());
+        assert!(state.plugins["row"].runtime.subscriptions().contains(&(
+            PluginId::new("row"),
+            EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
+        )));
+        assert_eq!(responses[1].id, 52);
+        let error = responses[1].error.as_ref().expect("typed denial");
+        assert_eq!(error.code, RpcErrorCode::Denied);
+        assert!(error.message.contains("WorktreeField"));
+        assert!(state.plugins["plain"].runtime.subscriptions().is_empty());
+    }
+
     /// Models the svc writer's keyed replacement (owned and tested by
     /// `notify_coalesced` in thegn-svc) so the host's key choice is observable:
     /// a frame with a still-queued key replaces it in place; past `cap` new
@@ -5948,28 +5993,38 @@ mod tests {
     }
 
     #[test]
-    fn io_request_is_refused_at_dispatch_without_an_audit_entry() {
+    fn reserved_io_and_host_value_wire_requests_return_typed_unsupported() {
         let mut state = state_with(vec![seg_spec("p")]);
         let mut model = FrameModel::default();
         let (tx, mut rx) = crate::plugins::plugin_channel();
-        tx.send(PluginMsg::Event {
-            session: 1,
-            plugin: "p".into(),
-            event: SessionEvent::Message(RpcMessage {
-                id: Some(31),
-                method: "io".into(),
-                params: serde_json::json!({
-                    "scheme": "network",
-                    "target": "https://example.com",
-                    "payload": null
-                }),
-            }),
-        })
-        .unwrap();
+        for line in [
+            r#"{"id":31,"method":"io","params":{"scheme":"network","target":"https://example.com","payload":null}}"#,
+            r#"{"id":32,"method":"host.value","params":{"key":"worktree.path"}}"#,
+        ] {
+            tx.send(PluginMsg::Event {
+                session: 1,
+                plugin: "p".into(),
+                event: SessionEvent::Message(
+                    serde_json::from_str(line).expect("public reserved-verb wire request"),
+                ),
+            })
+            .unwrap();
+        }
         drop(tx);
 
-        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, _| {});
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
 
+        assert_eq!(responses.len(), 2);
+        for (response, (id, verb)) in responses.iter().zip([(31, "io"), (32, "host.value")]) {
+            assert_eq!(response.id, id);
+            let error = response.error.as_ref().expect("typed unsupported error");
+            assert_eq!(error.code, RpcErrorCode::Unsupported);
+            assert!(error.message.contains(verb));
+            assert!(error.message.contains("reserved"));
+        }
         assert!(state.plugins["p"].runtime.audit_log().is_empty());
     }
 
