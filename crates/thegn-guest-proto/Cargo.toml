@@ -11,7 +11,9 @@ description = "Versioned guest handshake and bounded protobuf framing for Thegn 
 workspace = true
 
 [dependencies]
+hmac = "0.12"
 prost.workspace = true
+sha2 = "0.10"
 
 [build-dependencies]
 prost-build = "0.13"

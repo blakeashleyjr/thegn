@@ -1,19 +1,110 @@
 //! Guest wire framing shared by nodes and control planes.
 
+use hmac::{Hmac, Mac};
 use prost::Message;
+use sha2::Sha256;
 use std::io::{self, Read, Write};
 
 include!(concat!(env!("OUT_DIR"), "/thegn.guest.v0.rs"));
 
-pub const PROTOCOL_V0: u32 = 0;
+pub const PROTOCOL_CURRENT: u32 = 1;
+pub const PROTOCOL_PREVIOUS: u32 = 0;
+pub const SUPPORTED_PROTOCOLS: [u32; 2] = [PROTOCOL_CURRENT, PROTOCOL_PREVIOUS];
 pub const SPEC_V0: &str = "thegn.dev/jobs/v0";
 /// Bootstrap bound before either peer has advertised a limit.
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+const ASSIGNMENT_AUTH_BYTES: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Negotiated {
+    pub protocol_version: u32,
+    pub spec_version: String,
+    pub capabilities: Vec<String>,
+    pub max_frame_bytes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityMismatch {
+    pub field: String,
+    pub detail: String,
+}
 
 impl Hello {
+    /// Select the newest shared protocol and report every incompatible field.
+    pub fn negotiate(&self, local: &Hello) -> Result<Negotiated, Vec<CapabilityMismatch>> {
+        let mut mismatches = Vec::new();
+        let protocol_version = self
+            .protocol_versions
+            .iter()
+            .filter(|version| local.protocol_versions.contains(version))
+            .copied()
+            .filter(|version| SUPPORTED_PROTOCOLS.contains(version))
+            .max();
+        if protocol_version.is_none() {
+            mismatches.push(CapabilityMismatch {
+                field: "protocol_versions".into(),
+                detail: format!(
+                    "peer {:?}, local {:?}",
+                    self.protocol_versions, local.protocol_versions
+                ),
+            });
+        }
+        let spec_version = self
+            .spec_versions
+            .iter()
+            .find(|version| local.spec_versions.contains(version) && *version == SPEC_V0)
+            .cloned();
+        if spec_version.is_none() {
+            mismatches.push(CapabilityMismatch {
+                field: "spec_versions".into(),
+                detail: format!(
+                    "peer {:?}, local {:?}",
+                    self.spec_versions, local.spec_versions
+                ),
+            });
+        }
+        let missing: Vec<_> = local
+            .capabilities
+            .iter()
+            .filter(|capability| !self.capabilities.contains(capability))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            mismatches.push(CapabilityMismatch {
+                field: "capabilities".into(),
+                detail: format!("missing {}", missing.join(", ")),
+            });
+        }
+        if self.agent_version.trim().is_empty() {
+            mismatches.push(CapabilityMismatch {
+                field: "agent_version".into(),
+                detail: "must not be empty".into(),
+            });
+        }
+        let max_frame_bytes = self
+            .max_frame_bytes
+            .min(local.max_frame_bytes)
+            .min(MAX_FRAME_BYTES);
+        if max_frame_bytes == 0 {
+            mismatches.push(CapabilityMismatch {
+                field: "max_frame_bytes".into(),
+                detail: "the negotiated limit must be nonzero".into(),
+            });
+        }
+        if !mismatches.is_empty() {
+            return Err(mismatches);
+        }
+        Ok(Negotiated {
+            protocol_version: protocol_version.expect("validated above"),
+            spec_version: spec_version.expect("validated above"),
+            capabilities: local.capabilities.clone(),
+            max_frame_bytes,
+        })
+    }
+
     /// Returns the frame limit agreed by a v0 host and this peer.
     pub fn negotiate_v0(&self, local_limit: u32) -> io::Result<u32> {
-        if !self.protocol_versions.contains(&PROTOCOL_V0)
+        if !self.protocol_versions.contains(&PROTOCOL_PREVIOUS)
             || !self.spec_versions.iter().any(|version| version == SPEC_V0)
         {
             return Err(io::Error::new(
@@ -30,6 +121,58 @@ impl Hello {
         }
         Ok(limit)
     }
+}
+
+/// Sign the assignment's canonical prost encoding with HMAC-SHA256.
+pub fn sign_assignment(assignment: &mut Assignment, key: &[u8]) -> io::Result<()> {
+    validate_assignment(assignment)?;
+    validate_key(key)?;
+    let mut unsigned = assignment.clone();
+    unsigned.authenticator.clear();
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
+    mac.update(&unsigned.encode_to_vec());
+    assignment.authenticator = mac.finalize().into_bytes().to_vec();
+    Ok(())
+}
+
+/// Reject identity/lease errors and forged or malformed authenticators.
+pub fn verify_assignment(assignment: &Assignment, key: &[u8]) -> io::Result<()> {
+    validate_assignment(assignment)?;
+    validate_key(key)?;
+    if assignment.authenticator.len() != ASSIGNMENT_AUTH_BYTES {
+        return Err(invalid("assignment.authenticator: expected HMAC-SHA256"));
+    }
+    let mut unsigned = assignment.clone();
+    unsigned.authenticator.clear();
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
+    mac.update(&unsigned.encode_to_vec());
+    mac.verify_slice(&assignment.authenticator)
+        .map_err(|_| invalid("assignment.authenticator: verification failed"))
+}
+
+fn validate_assignment(assignment: &Assignment) -> io::Result<()> {
+    if assignment.run_id.trim().is_empty()
+        || assignment.attempt_id.trim().is_empty()
+        || assignment.worker_id.trim().is_empty()
+        || assignment.epoch == 0
+        || assignment.lease_deadline_ms == 0
+    {
+        return Err(invalid("assignment identity and lease fields must be set"));
+    }
+    Ok(())
+}
+
+fn validate_key(key: &[u8]) -> io::Result<()> {
+    if key.len() < ASSIGNMENT_AUTH_BYTES {
+        return Err(invalid("assignment key must contain at least 32 bytes"));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn check_frame(size: usize, limit: u32) -> io::Result<()> {

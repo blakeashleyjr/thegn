@@ -13,5 +13,113 @@ message Hello {
 message Envelope {
   oneof body {
     Hello hello = 1;
+    Assignment assignment = 2;
+    StepExec step_exec = 3;
+    Input input = 4;
+    Resize resize = 5;
+    OutputChunk output = 6;
+    Heartbeat heartbeat = 7;
+    Cancel cancel = 8;
+    FileChunk file_chunk = 9;
+    CacheQuery cache_query = 10;
+    ResultCommit result_commit = 11;
+    ResultAck result_ack = 12;
   }
+}
+
+// attempt_id and epoch are durable identities, independent of a connection.
+// authenticator is HMAC-SHA256 over the protobuf encoding with this field empty.
+message Assignment {
+  string run_id = 1;
+  string attempt_id = 2;
+  string worker_id = 3;
+  uint64 epoch = 4;
+  uint64 lease_deadline_ms = 5;
+  bytes authenticator = 6;
+}
+
+message StepExec {
+  string run_id = 1;
+  string attempt_id = 2;
+  uint64 epoch = 3;
+  string step_id = 4;
+  repeated string argv = 5;
+  string working_directory = 6;
+}
+
+message Input {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  uint64 sequence = 3;
+  bytes data = 4;
+  bool eof = 5;
+}
+
+message Resize {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  uint32 columns = 3;
+  uint32 rows = 4;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+  OUTPUT_STREAM_PTY = 3;
+}
+
+message OutputChunk {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  OutputStream stream = 3;
+  uint64 sequence = 4;
+  bytes data = 5;
+  bool eof = 6;
+}
+
+message Heartbeat {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  uint64 cursor = 3;
+  uint64 sent_at_ms = 4;
+}
+
+message Cancel {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  string reason = 3;
+}
+
+// File chunks carry bounded content; the digest identifies the complete file.
+message FileChunk {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  string digest = 3;
+  uint64 offset = 4;
+  bytes data = 5;
+  bool eof = 6;
+}
+
+message CacheQuery {
+  string attempt_id = 1;
+  uint64 epoch = 2;
+  string action = 3;
+  string digest = 4;
+}
+
+message ResultCommit {
+  string run_id = 1;
+  string attempt_id = 2;
+  uint64 epoch = 3;
+  string fingerprint = 4;
+  repeated string output_digests = 5;
+}
+
+message ResultAck {
+  string run_id = 1;
+  string attempt_id = 2;
+  uint64 epoch = 3;
+  string receipt = 4;
+  bool replay = 5;
 }
