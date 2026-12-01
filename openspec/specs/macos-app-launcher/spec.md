@@ -52,6 +52,13 @@ Re-running the generator SHALL overwrite an existing bundle of the same name in 
 - **AND** `CFBundleVersion` carries only the numeric-dotted portion, which is all macOS accepts
   there
 
+#### Scenario: Exact version output
+
+- **WHEN** the selected binary reports its version
+- **THEN** the generator accepts only the supported version line with at most one final LF
+- **AND** rejects extra trailing lines, CR characters, NUL bytes, or other data before creating
+  or changing the destination
+
 #### Scenario: Regenerating the icon
 
 - **WHEN** `just icons` runs

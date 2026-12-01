@@ -29,7 +29,11 @@ else
   printf '%s' "${TG_EMPTY-unset}" >"$ENVDUMP_OUT.empty"
 fi
 EOF
-chmod 0755 "$mac_bin/uname" "$mac_bin/thegn" "$mac_bin/plutil" "$mac_bin/envdump"
+cat >"$mac_bin/versioned-thegn" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$FAKE_VERSION"
+EOF
+chmod 0755 "$mac_bin/uname" "$mac_bin/thegn" "$mac_bin/plutil" "$mac_bin/envdump" "$mac_bin/versioned-thegn"
 
 run_make_app() {
   PATH="$mac_bin:$PATH" HOME="$tmp/home" FAKE_PLUTIL_STATUS="${FAKE_PLUTIL_STATUS:-0}" \
@@ -340,6 +344,44 @@ for bad in a..b thegn. x..; do
   grep -Fq "must not contain '..'" "$tmp/id-bad.err" || fail "name $bad was not refused for its identifier"
   [[ ! -e "$tmp/id-bad" ]] || fail "refused name $bad created the destination"
 done
+
+# Hostile bundle names and environment keys are rejected before the destination
+# is created. These inputs previously escaped the destination or became shell
+# source in the generated launcher.
+for bad in '../escaped' 'bad&evil' 'nested/name' $'control\nname'; do
+  bad_dest="$tmp/rejected-name-${RANDOM}"
+  if run_make_app --dest "$bad_dest" --name "$bad" >/dev/null 2>&1; then
+    fail "hostile name was accepted: $bad"
+  fi
+  [[ ! -e $bad_dest ]] || fail "hostile name created its destination: $bad"
+done
+bad_env_dest="$tmp/rejected-env"
+if run_make_app --dest "$bad_env_dest" --env 'SAFE;printf PWNED>/tmp/make-app-pwned=ok' >/dev/null 2>&1; then
+  fail "shell syntax in an environment key was accepted"
+fi
+[[ ! -e $bad_env_dest ]] || fail "invalid environment key created its destination"
+
+# The complete version line must match the supported grammar. In particular,
+# XML markup and a second line cannot reach Info.plist or mutate an old bundle.
+for bad_version in \
+  'thegn 1.2.3</string><key>Injected</key><string>yes' \
+  $'thegn 1.2.3\n2.0' \
+  $'thegn 1.2.3\n' \
+  'thegn 1.2.3-alpha</string>'; do
+  version_dest="$tmp/rejected-version-${RANDOM}"
+  if FAKE_VERSION="$bad_version" run_make_app --bin "$mac_bin/versioned-thegn" --dest "$version_dest" >/dev/null 2>&1; then
+    fail "malformed binary version was accepted: $bad_version"
+  fi
+  [[ ! -e $version_dest ]] || fail "malformed version created its destination"
+done
+before_plist="$tmp/plist.before-version-rejection"
+cp "$bundle/Contents/Info.plist" "$before_plist"
+if FAKE_VERSION='thegn 1.2.3</string><key>Injected</key><string>yes' \
+  run_make_app --bin "$mac_bin/versioned-thegn" --dest "$apps" >/dev/null 2>&1; then
+  fail "XML-injected version was accepted during regeneration"
+fi
+cmp -s "$before_plist" "$bundle/Contents/Info.plist" || fail "malformed version changed the previous bundle"
+assert_no_workdirs "$apps" || fail "malformed version left generation workdirs"
 
 leg="$tmp/id-legacy/my_app.app"
 mkdir -p "$leg/Contents/Resources"
