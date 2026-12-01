@@ -52,10 +52,18 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 #### Scenario: Native launch names stay inside the agent namespace
 
 - **WHEN** native open or fork receives a configured `[[tools]]` name, an
-  unknown name, or a registered harness without a headless form
+  unknown name, a name present in both agent and tool registries, or a
+  registered harness without a headless form
 - **THEN** admission refuses before spawning; a configured `[[agents]]` name or
   a registered headless harness may proceed through effective command
   selection
+
+#### Scenario: A confined native launch has a daemon-owned roster binding
+
+- **WHEN** a Lead-confined native agent launch is resolved
+- **THEN** its daemon automation origin and dispatch-row identity name the same
+  durable row, and that row owns the requested agent and worktree; otherwise
+  the launch is refused before resolution or spawn
 
 #### Scenario: A Lead-confined dispatch cannot set the worktree agent binding
 
