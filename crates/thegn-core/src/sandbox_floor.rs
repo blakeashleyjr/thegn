@@ -604,10 +604,11 @@ fn home_path_under(dest: &str, home: &std::path::Path) -> bool {
 }
 
 /// Refuse a sealed spec when its backend cannot apply a requested hardening
-/// control or enforce its file scope. Hostname rules need no check here because
-/// sealed forces `network = none`; tunnel-only requests are refused by
-/// `tunnel_admission`, and provider-native requests are refused before
-/// provisioning by the separate THE-801a admission gate.
+/// control or enforce its file scope. Explicit hostname rules are also refused:
+/// sealed forces `network = none`, but that does not make DNS-only rules an
+/// egress control. Tunnel-only requests are refused by `tunnel_admission`, and
+/// provider-native requests are refused before provisioning by the separate
+/// THE-801a admission gate.
 pub fn strict_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     spec.seal_home.as_ref()?;
     let mut unsupported = crate::sandbox::unsupported_hardening(spec)
@@ -618,8 +619,8 @@ pub fn strict_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     // `network = none` must not make an explicitly configured hostname policy
     // disappear from admission: hostname rules are DNS-only and cannot enforce
     // egress, even when the backend can enforce offline networking.
-    let has_hostname_rules = !spec.network_allow.is_empty()
-        || spec.network_block.iter().any(|rule| rule.trim() != "*");
+    let has_hostname_rules =
+        !spec.network_allow.is_empty() || spec.network_block.iter().any(|rule| rule.trim() != "*");
     if has_hostname_rules {
         unsupported.push("hostname rules (DNS-only; not egress enforcement)".to_string());
     }
@@ -635,8 +636,13 @@ pub fn strict_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
         unsupported.push(format!("file_access `{scope}`"));
     }
     (!unsupported.is_empty()).then(|| {
+        let remedy = if has_hostname_rules {
+            "remove the hostname rules: they are DNS-only and no backend can enforce them"
+        } else {
+            "use a backend that can (bwrap or an OCI runtime)"
+        };
         format!(
-            "sealed profiles are strict: the `{}` backend cannot enforce {} — use a backend that can (bwrap or an OCI runtime), or a non-sealed profile. {}",
+            "sealed profiles are strict: the `{}` backend cannot enforce {} — {remedy}, or use a non-sealed profile. {}",
             spec.backend.label(),
             unsupported.join(", "),
             standard_switch_hint(None)
@@ -810,11 +816,28 @@ mod tests {
     #[test]
     fn sealed_profile_refuses_hostname_rules_for_every_backend() {
         for backend in Backend::ALL {
-            let mut spec = strict_spec(backend, FileAccess::All);
-            spec.network_allow = vec!["allowed.example".into()];
-            let refusal = strict_gate(&spec).expect("hostname rules must not be admitted");
-            assert!(refusal.contains("DNS-only"), "{backend:?}: {refusal}");
-            assert!(refusal.contains("not egress enforcement"), "{backend:?}: {refusal}");
+            for (allow, block) in [
+                (vec!["allowed.example".to_string()], Vec::new()),
+                (Vec::new(), vec!["blocked.example".to_string()]),
+            ] {
+                let mut spec = strict_spec(backend, FileAccess::All);
+                spec.network_allow = allow;
+                spec.network_block = block;
+                let refusal = strict_gate(&spec).expect("hostname rules must not be admitted");
+                assert!(refusal.contains("DNS-only"), "{backend:?}: {refusal}");
+                assert!(
+                    refusal.contains("not egress enforcement"),
+                    "{backend:?}: {refusal}"
+                );
+                assert!(
+                    refusal.contains("no backend can enforce"),
+                    "{backend:?}: {refusal}"
+                );
+                assert!(
+                    !refusal.contains("backend that can"),
+                    "{backend:?}: {refusal}"
+                );
+            }
         }
     }
 
