@@ -54,6 +54,13 @@ the fold.
 - **THEN** eligible issues are submitted only to their synthesized autopilot
   rule, without making unrelated `issue_matched` rules fire on the baseline
 
+#### Scenario: Retry an unchanged issue after a policy refusal
+
+- **WHEN** an eligible issue is refused by the automation pause or spawn
+  budget and remains unchanged at the next tracker refresh
+- **THEN** the synthesized autopilot rule is submitted again without
+  consuming the issue's once-per-key ledger on the refused attempt
+
 #### Scenario: Matched issue within its configured ceiling
 
 - **WHEN** an enabled repo's synthesized `autopilot:<repo>` rule matches an

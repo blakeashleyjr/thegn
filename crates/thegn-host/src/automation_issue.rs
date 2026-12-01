@@ -3,13 +3,16 @@
 //! Called from tracker refresh when an enabled `issue_matched` rule exists
 //! (config or DB), or the repo's autopilot policy is enabled. It diffs the
 //! cached and fresh issue lists, projects facts, and submits normalized
-//! `issue_event`s through `automation_runtime::submit`. A cold baseline is
-//! targeted to the synthesized autopilot rule, leaving ordinary issue rules
-//! with their existing no-baseline behavior.
+//! `issue_event`s through `automation_runtime::submit`. A cold baseline and
+//! unchanged eligible retries target the synthesized autopilot rule, leaving
+//! ordinary issue rules with their existing no-baseline behavior.
 
 use thegn_core::automation::{AutomationEventKind, AutomationRule};
 use thegn_core::config::Config;
-use thegn_core::issue::Issue;
+use thegn_core::issue::{Issue, IssueStatus};
+
+static AUTOPILOT_RETRY_CURSOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// One tracker refresh's inputs.
 pub(crate) struct IssueRefresh<'a> {
@@ -34,6 +37,38 @@ fn wanted(
             .any(|r| r.enabled && r.event == AutomationEventKind::IssueMatched)
 }
 
+fn autopilot_retry_candidates<'a>(
+    issues: &'a [Issue],
+    changed: &[&Issue],
+    trigger_label: &str,
+    pickup_status: IssueStatus,
+    assignee_me: bool,
+    offset: usize,
+    limit: usize,
+) -> Vec<&'a Issue> {
+    let changed_ids: std::collections::HashSet<&str> =
+        changed.iter().map(|issue| issue.id.as_str()).collect();
+    let eligible: Vec<&Issue> = issues
+        .iter()
+        .filter(|issue| {
+            thegn_core::autopilot::matches_issue(issue, trigger_label, pickup_status, assignee_me)
+        })
+        .filter(|issue| !changed_ids.contains(issue.id.as_str()))
+        .collect();
+    let cap = limit.min(thegn_core::automation_issue::MAX_ISSUE_EVENTS_PER_REFRESH);
+    if eligible.len() <= cap {
+        return eligible;
+    }
+    let start = offset % eligible.len();
+    eligible
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(cap)
+        .copied()
+        .collect()
+}
+
 /// Submit `issue_matched` events for matched candidates and an enabled
 /// autopilot policy's cold baseline.
 pub(crate) fn emit_matched(
@@ -47,7 +82,8 @@ pub(crate) fn emit_matched(
     let repo_path = std::path::Path::new(ctx.repo_key);
     let repo_root = thegn_core::repo::main_worktree(repo_path)
         .unwrap_or_else(|| std::path::PathBuf::from(ctx.repo_key));
-    let autopilot_enabled = ctx.cfg.repo_autopilot(&repo_root).enabled;
+    let autopilot_policy = ctx.cfg.repo_autopilot(&repo_root);
+    let autopilot_enabled = autopilot_policy.enabled;
     if !ctx.had_cache && !autopilot_enabled {
         return;
     }
@@ -68,7 +104,6 @@ pub(crate) fn emit_matched(
     if !wanted(&config_rules, &lead_rules, autopilot_enabled) {
         return;
     }
-    let initial_autopilot = autopilot_enabled && !ctx.had_cache;
     let overflow = core::overflow_count(old, new, ctx.had_cache);
     if overflow > 0 {
         tracing::info!(
@@ -79,19 +114,36 @@ pub(crate) fn emit_matched(
         );
     }
     let now = thegn_core::util::now();
-    let candidates: Vec<&Issue> = if initial_autopilot {
-        new.iter()
-            .take(core::MAX_ISSUE_EVENTS_PER_REFRESH)
-            .collect()
+    let changed = core::matched_candidates(old, new, ctx.had_cache);
+    // Keep the legacy refresh driver's retry behavior: paused or budget-
+    // refused issues have no once-per-key transition, so submit them again on
+    // the next refresh. Select eligible issues before applying the cap, or an
+    // ineligible issue at the front of the baseline can hide eligible work.
+    let autopilot_retries = if autopilot_enabled {
+        autopilot_retry_candidates(
+            new,
+            &changed,
+            &autopilot_policy.trigger_label,
+            autopilot_policy.pickup_status,
+            ctx.assignee_me,
+            AUTOPILOT_RETRY_CURSOR.fetch_add(
+                core::MAX_ISSUE_EVENTS_PER_REFRESH,
+                std::sync::atomic::Ordering::Relaxed,
+            ),
+            core::MAX_ISSUE_EVENTS_PER_REFRESH.saturating_sub(changed.len()),
+        )
     } else {
-        core::matched_candidates(old, new, ctx.had_cache)
+        Vec::new()
     };
-    for issue in candidates {
+    for issue in changed.iter().copied() {
+        let facts = core::facts_from_issue(issue, ctx.account, ctx.assignee_me);
+        let event = core::issue_event(facts, ctx.repo_key, now);
+        crate::automation_runtime::submit(event);
+    }
+    for issue in autopilot_retries {
         let facts = core::facts_from_issue(issue, ctx.account, ctx.assignee_me);
         let mut event = core::issue_event(facts, ctx.repo_key, now);
-        if initial_autopilot {
-            event.target_rule = Some(crate::autopilot_driver::autopilot_rule_id(&repo_root));
-        }
+        event.target_rule = Some(crate::autopilot_driver::autopilot_rule_id(&repo_root));
         crate::automation_runtime::submit(event);
     }
 }
@@ -99,6 +151,28 @@ pub(crate) fn emit_matched(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::automation_issue as core;
+
+    fn issue(id: &str, labels: &[&str]) -> Issue {
+        Issue {
+            id: id.into(),
+            number: id.into(),
+            provider: "linear".into(),
+            title: id.into(),
+            body: None,
+            status: IssueStatus::Todo,
+            priority: Default::default(),
+            assignees: Vec::new(),
+            labels: labels.iter().map(|label| (*label).into()).collect(),
+            url: String::new(),
+            branch_hint: None,
+            updated_at_ms: 0,
+            project_ids: Vec::new(),
+            blocked_by: Vec::new(),
+            due_at_ms: None,
+            account: None,
+        }
+    }
 
     #[test]
     fn wanted_requires_an_enabled_issue_matched_rule() {
@@ -142,5 +216,65 @@ mod tests {
             false
         ));
         assert!(wanted(&[], &[], true));
+    }
+
+    #[test]
+    fn autopilot_retries_unchanged_eligible_issues_and_filters_before_cap() {
+        let ineligible: Vec<Issue> = (0..core::MAX_ISSUE_EVENTS_PER_REFRESH)
+            .map(|index| issue(&format!("ineligible-{index}"), &[]))
+            .collect();
+        let mut issues = ineligible;
+        issues.push(issue("eligible", &["agent-ready"]));
+        let retries = autopilot_retry_candidates(
+            &issues,
+            &[],
+            "agent-ready",
+            IssueStatus::Todo,
+            true,
+            0,
+            core::MAX_ISSUE_EVENTS_PER_REFRESH,
+        );
+        assert_eq!(
+            retries
+                .iter()
+                .map(|issue| issue.id.as_str())
+                .collect::<Vec<_>>(),
+            ["eligible"]
+        );
+
+        let changed = [retries[0]];
+        assert!(
+            autopilot_retry_candidates(
+                &issues,
+                &changed,
+                "agent-ready",
+                IssueStatus::Todo,
+                true,
+                0,
+                core::MAX_ISSUE_EVENTS_PER_REFRESH,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn autopilot_retry_cap_rotates_through_eligible_issues() {
+        let issues: Vec<Issue> = (0..core::MAX_ISSUE_EVENTS_PER_REFRESH + 1)
+            .map(|index| issue(&format!("eligible-{index}"), &["agent-ready"]))
+            .collect();
+        let retry_at_end = autopilot_retry_candidates(
+            &issues,
+            &[],
+            "agent-ready",
+            IssueStatus::Todo,
+            true,
+            core::MAX_ISSUE_EVENTS_PER_REFRESH,
+            core::MAX_ISSUE_EVENTS_PER_REFRESH,
+        );
+        assert!(retry_at_end.iter().any(|issue| issue.id == "eligible-50"));
+        assert!(
+            autopilot_retry_candidates(&issues, &[], "agent-ready", IssueStatus::Todo, true, 0, 0,)
+                .is_empty()
+        );
     }
 }
