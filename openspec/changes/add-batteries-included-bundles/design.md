@@ -30,6 +30,11 @@ existing launcher/app tooling with the terminal and font into a real artifact.
 Windows batteries support is explicitly deferred to THE-140/THE-145, with a
 supported x86_64 Linux host as the documented fallback.
 
+The Nix batteries wrapper exports its immutable Alacritty and font-package
+paths so `thegn doctor` can inspect the actual bundled runtime on macOS as well
+as Linux. Standalone Linux continues to use its installer marker and host
+discovery path.
+
 ## Verification and supply chain
 
 Every claimed artifact needs a clean-host/VM rehearsal covering install,

@@ -17,6 +17,8 @@ pub struct BatteriesEnv {
     pub config_home: PathBuf,
     pub path_alacritty: Option<PathBuf>,
     pub alacritty_config_env: Option<PathBuf>,
+    pub bundled_alacritty: Option<PathBuf>,
+    pub bundled_font_package: Option<PathBuf>,
     pub tg_on_path: Option<PathBuf>,
 }
 
@@ -56,6 +58,8 @@ pub fn inspect_env() -> BatteriesReport {
         config_home,
         path_alacritty: find_on_path("alacritty"),
         alacritty_config_env: std::env::var_os("THEGN_ALACRITTY_CONFIG").map(PathBuf::from),
+        bundled_alacritty: std::env::var_os("THEGN_BATTERIES_ALACRITTY").map(PathBuf::from),
+        bundled_font_package: std::env::var_os("THEGN_BATTERIES_FONT_PACKAGE").map(PathBuf::from),
         tg_on_path: find_on_path("tg"),
     };
     inspect_with(&env)
@@ -80,30 +84,33 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn inspect_with(env: &BatteriesEnv) -> BatteriesReport {
+    if env.bundled_alacritty.is_some() || env.bundled_font_package.is_some() {
+        return inspect_bundled(env);
+    }
     if env.os != "linux" {
         return BatteriesReport {
             terminal: component(
                 "terminal",
                 ComponentState::Unsupported,
-                "Linux-only (macOS batteries deferred)",
+                "No Nix batteries launcher context detected",
                 None,
             ),
             font: component(
                 "font",
                 ComponentState::Unsupported,
-                "Linux-only (macOS batteries deferred)",
+                "No Nix batteries launcher context detected",
                 None,
             ),
             alacritty_config: component(
                 "alacritty_config",
                 ComponentState::Unsupported,
-                "Linux-only (macOS batteries deferred)",
+                "No Nix batteries launcher context detected",
                 None,
             ),
             launcher: component(
                 "launcher",
                 ComponentState::Unsupported,
-                "Linux-only (macOS batteries deferred)",
+                "No Nix batteries launcher context detected",
                 None,
             ),
         };
@@ -232,6 +239,116 @@ fn inspect_with(env: &BatteriesEnv) -> BatteriesReport {
         alacritty_config: config,
         launcher,
     }
+}
+
+/// Inspect the Nix batteries launch context on platforms without the Linux
+/// standalone install marker. The Nix wrapper supplies immutable store paths.
+fn inspect_bundled(env: &BatteriesEnv) -> BatteriesReport {
+    let terminal = match env.bundled_alacritty.as_ref() {
+        Some(path) if is_executable(path) => component(
+            "terminal",
+            ComponentState::Present,
+            format!("bundled Alacritty at {}", path.display()),
+            None,
+        ),
+        Some(path) => component(
+            "terminal",
+            ComponentState::Missing,
+            format!(
+                "bundled Alacritty is missing or not executable at {}",
+                path.display()
+            ),
+            Some("reinstall or repair the Nix batteries package".to_string()),
+        ),
+        None => component(
+            "terminal",
+            ComponentState::Missing,
+            "Nix batteries launcher did not identify its Alacritty executable",
+            Some("reinstall or repair the Nix batteries package".to_string()),
+        ),
+    };
+    let font = match env.bundled_font_package.as_deref().and_then(ttf_in_package) {
+        Some(path) => component(
+            "font",
+            ComponentState::Present,
+            format!("bundled FiraCode Nerd Font in {}", path.display()),
+            None,
+        ),
+        None => component(
+            "font",
+            ComponentState::Missing,
+            "bundled FiraCode Nerd Font files not found in the Nix package",
+            Some("reinstall or repair the Nix batteries package".to_string()),
+        ),
+    };
+    let config_path = env
+        .alacritty_config_env
+        .clone()
+        .unwrap_or_else(|| env.config_home.join("thegn/alacritty.toml"));
+    let alacritty_config = if config_path.is_file() && writable_without_writing(&config_path) {
+        component(
+            "alacritty_config",
+            ComponentState::Present,
+            format!("writable {}", config_path.display()),
+            None,
+        )
+    } else {
+        component(
+            "alacritty_config",
+            ComponentState::Missing,
+            format!(
+                "writable Alacritty config not found at {}",
+                config_path.display()
+            ),
+            Some(
+                "make the user-local config writable, then relaunch the batteries launcher"
+                    .to_string(),
+            ),
+        )
+    };
+    let launcher = match std::env::current_exe() {
+        Ok(path) if is_executable(&path) => component(
+            "launcher",
+            ComponentState::Present,
+            format!("running Thegn binary at {}", path.display()),
+            None,
+        ),
+        _ => component(
+            "launcher",
+            ComponentState::Missing,
+            "running Thegn binary could not be resolved",
+            Some("reinstall or repair the Nix batteries package".to_string()),
+        ),
+    };
+    BatteriesReport {
+        terminal,
+        font,
+        alacritty_config,
+        launcher,
+    }
+}
+
+fn ttf_in_package(package: &Path) -> Option<PathBuf> {
+    let fonts = package.join("share/fonts");
+    let mut pending = vec![(fonts, 0u8)];
+    while let Some((dir, depth)) = pending.pop() {
+        if depth > 8 {
+            continue;
+        }
+        for entry in fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "ttf")
+                && path.is_file()
+                && !path.is_symlink()
+            {
+                return Some(path);
+            }
+            if path.is_dir() && !path.is_symlink() {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 fn read_marker(path: &Path) -> (BTreeMap<String, String>, Option<String>) {
@@ -403,6 +520,8 @@ mod tests {
             config_home: root.join("config"),
             path_alacritty: None,
             alacritty_config_env: None,
+            bundled_alacritty: None,
+            bundled_font_package: None,
             tg_on_path: None,
         }
     }
@@ -615,8 +734,41 @@ mod tests {
             &report.launcher,
         ] {
             assert_eq!(item.state, ComponentState::Unsupported);
-            assert_eq!(item.detail, "Linux-only (macOS batteries deferred)");
+            assert_eq!(item.detail, "No Nix batteries launcher context detected");
         }
+    }
+
+    #[test]
+    fn nix_batteries_context_reports_bundled_components_on_macos() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut fixture = env(root.path());
+        fixture.os = "macos";
+        let terminal = root.path().join("store/alacritty/bin/alacritty");
+        fs::create_dir_all(terminal.parent().expect("terminal parent"))
+            .expect("create terminal parent");
+        write_executable(&terminal);
+        fixture.bundled_alacritty = Some(terminal.clone());
+        let font_package = root.path().join("store/font");
+        let fonts = font_package.join("share/fonts/truetype/NerdFonts/FiraCode");
+        fs::create_dir_all(&fonts).expect("create font package");
+        fs::write(fonts.join("FiraCodeNerdFont-Regular.ttf"), "font").expect("write font fixture");
+        fixture.bundled_font_package = Some(font_package);
+        let config = root.path().join("config/thegn/alacritty.toml");
+        fs::create_dir_all(config.parent().expect("config parent")).expect("create config parent");
+        fs::write(&config, "config").expect("write config");
+        fixture.alacritty_config_env = Some(config.clone());
+
+        let report = inspect_with(&fixture);
+        assert_eq!(report.terminal.state, ComponentState::Present);
+        assert!(
+            report
+                .terminal
+                .detail
+                .contains(&terminal.display().to_string())
+        );
+        assert_eq!(report.font.state, ComponentState::Present);
+        assert_eq!(report.alacritty_config.state, ComponentState::Present);
+        assert_eq!(report.launcher.state, ComponentState::Present);
     }
 
     #[test]

@@ -65,9 +65,20 @@ terminal, unavailable Nerd Font, unwritable generated configuration, absent
 launcher component, and an invalid/unverified binary input, with path-specific
 recovery guidance.
 
+The Nix batteries launcher SHALL expose its bundled terminal and font package
+paths to `thegn doctor`, so diagnostics can inspect the composed launch on
+Linux and macOS without relying on host PATH or a standalone-installer marker.
+
 #### Scenario: Generated config is unwritable
 
 - **WHEN** the selected batteries launcher cannot create or update its
   user-local terminal configuration
 - **THEN** startup/doctor names the path and corrective action rather than
   silently falling back to an unrelated terminal configuration
+
+#### Scenario: Nix batteries is launched on macOS
+
+- **WHEN** the Nix batteries launcher starts Thegn on macOS
+- **THEN** `thegn doctor` reports the bundled Alacritty, FiraCode Nerd Font,
+  writable user-local config, and running Thegn binary rather than labeling
+  the batteries components unsupported
