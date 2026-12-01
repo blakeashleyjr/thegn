@@ -36,6 +36,26 @@ palette-new-terminal = New terminal…
 palette-new-folder = New folder…
 palette-move-to-folder = Move to folder: { $folder }
 
+help-title = help
+help-search-placeholder = search every page…
+help-no-matches = no matches
+help-hint-select = select
+help-hint-open = open
+help-hint-cancel = cancel
+help-hint-browse = browse
+help-hint-read = read
+help-hint-page = page
+help-hint-search = search
+help-hint-close = close
+help-hint-scroll = scroll
+help-hint-links = links
+help-hint-follow = follow
+help-hint-back-forward = back/fwd
+help-hint-contents = contents
+help-hint-panel = panel
+help-toc-more = +{ $count } more
+help-backlinks-label = Referenced by
+
 action-new-worktree = New worktree
 action-search-replace-open = Search & Replace — workspace-wide find and replace
 action-connect-root = Connect to root — jump to this pane's worktree

@@ -37,6 +37,26 @@ palette-new-terminal = 新しいターミナル…
 palette-new-folder = 新しいフォルダー…
 palette-move-to-folder = フォルダーへ移動: { $folder }
 
+help-title = ヘルプ
+help-search-placeholder = すべてのページを検索…
+help-no-matches = 一致なし
+help-hint-select = 選択
+help-hint-open = 開く
+help-hint-cancel = キャンセル
+help-hint-browse = 閲覧
+help-hint-read = 読む
+help-hint-page = ページ
+help-hint-search = 検索
+help-hint-close = 閉じる
+help-hint-scroll = スクロール
+help-hint-links = リンク
+help-hint-follow = 開く
+help-hint-back-forward = 戻る/進む
+help-hint-contents = 目次
+help-hint-panel = パネル
+help-toc-more = +{ $count }件
+help-backlinks-label = 参照元
+
 action-new-worktree = 新しいワークツリー
 action-search-replace-open = Search & Replace — workspace-wide find and replace
 action-connect-root = Connect to root — jump to this pane's worktree

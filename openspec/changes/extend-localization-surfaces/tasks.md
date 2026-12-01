@@ -8,6 +8,8 @@
 - [x] Enforce exact embedded-locale key parity.
 - [x] Provide pure integer/date/plural formatting primitives.
 - [x] Migrate bounded statusbar and palette proof surfaces.
+- [x] Route help-overlay chrome labels through the embedded catalogs with
+      en-US output preserved.
 - [x] Add a shrink-only raw-literal debt inventory for remaining chrome.
 
 ## Milestone 1 — native chrome
@@ -85,6 +87,16 @@
   bridge can connect.
 - Remaining: full native chrome catalog coverage and ratchet cleanup, shared
   locale-aware time/date, RTL/restart guidance and end-to-end coverage,
-  localized help, CLI locale invariance, future locale-bundle schema and
-  negotiation coverage if that contract is pursued, pseudolocale visual e2e,
-  and full workspace CI.
+  localized help pages, remaining dialogs and status/detail strings, CLI locale
+  invariance, future locale-bundle schema and negotiation coverage if that
+  contract is pursued, pseudolocale visual e2e, and full workspace CI.
+- THE-51B slice: `HelpText` in `crates/thegn-host/src/i18n_surface.rs` routes
+  help-overlay chrome through en-US and ja-JP catalogs; overlay call sites are
+  in `crates/thegn-host/src/help/{overlay,render}.rs`. The help TOC overflow
+  count and generated backlink label are included, preserving their English
+  output. Review reran host check, clippy, and focused adapter/backlink tests
+  with `macrun.sh`; none reached compilation because SSH rejected
+  `/home/blake/.ssh/config` for bad owner/permissions while shipping base
+  `7e96777df945ea6b1573e0c9b7195ef30ce8a66d`. Results remain unverified until
+  the Mac bridge can connect. Strict OpenSpec validation, rustfmt, and
+  `git diff --check` passed locally.
