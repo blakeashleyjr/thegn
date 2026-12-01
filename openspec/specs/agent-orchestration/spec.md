@@ -61,9 +61,11 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 #### Scenario: A confined native launch has a daemon-owned roster binding
 
 - **WHEN** a Lead-confined native agent launch is resolved
-- **THEN** its daemon automation origin and dispatch-row identity name the same
-  durable row, and that row owns the requested agent and worktree; otherwise
-  the launch is refused before resolution or spawn
+- **THEN** its dispatch-row identity names a durable row that owns the
+  requested agent and worktree; a stored automation rule must match the Lead
+  origin, while an initial queued stage row may carry its triggering event as
+  the origin before the rule is recorded; otherwise the launch is refused
+  before resolution or spawn
 
 #### Scenario: A Lead-confined dispatch cannot set the worktree agent binding
 

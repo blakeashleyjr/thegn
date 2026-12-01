@@ -1220,8 +1220,10 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
 }
 
 /// Lead-confined native launches need a daemon-created dispatch row before
-/// resolution or spawn. The internal automation origin and dispatch env must
-/// name the same row, and that row must own this agent/worktree pair.
+/// resolution or spawn. The row must own this agent/worktree pair. Initial
+/// stage launches carry the triggering event as their origin and have not yet
+/// recorded their automation rule; relaunches carry a `dispatch:` origin and
+/// must agree with the rule already stored on the row.
 fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
     let Some(agent) = spec.agent.as_ref() else {
         return Ok(());
@@ -1232,31 +1234,32 @@ fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()
         .automation_origin
         .as_ref()
         .context("confined native launch has no daemon roster binding")?;
-    let origin_row = origin
-        .root_event_id
-        .strip_prefix("dispatch:")
-        .context("confined native launch has no daemon roster binding")?
-        .parse::<i64>()
-        .context("confined native launch has an invalid roster binding")?;
     let env_row = dispatch_row_of(spec)
         .context("confined native launch has no daemon roster binding")?
         .map_err(|error| anyhow::anyhow!("invalid dispatch row: {error}"))?;
     anyhow::ensure!(
-        origin_row == env_row,
-        "confined native launch roster identity does not match"
+        thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id),
+        "confined native launch origin is not a Lead rule"
     );
     let dispatch = db
-        .get_dispatch(origin_row)?
+        .get_dispatch(env_row)?
         .context("confined native launch roster row is unavailable")?;
     anyhow::ensure!(
         dispatch.agent_name == agent.agent.trim() && dispatch.worktree_path == worktree,
         "confined native launch roster row does not own this agent and worktree"
     );
-    let (_, automation_rule) = db.dispatch_automation(origin_row)?;
-    anyhow::ensure!(
-        automation_rule.as_deref() == Some(origin.rule_id.as_str()),
-        "confined native launch origin does not match its roster rule"
-    );
+    let (_, automation_rule) = db.dispatch_automation(env_row)?;
+    match automation_rule.as_deref() {
+        Some(rule) => anyhow::ensure!(
+            rule == origin.rule_id.as_str(),
+            "confined native launch origin does not match its roster rule"
+        ),
+        None => anyhow::ensure!(
+            dispatch.stage.is_some()
+                && dispatch.status == thegn_core::issue::AgentDispatchStatus::Queued,
+            "confined native launch roster row has no recorded automation rule"
+        ),
+    }
     Ok(())
 }
 
@@ -7619,7 +7622,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let row = db
             .put_agent_dispatch(thegn_core::issue::NewDispatch {
-                automation_rule: Some("lead:nightly"),
+                stage: Some("build"),
                 ..thegn_core::issue::NewDispatch::new(
                     "linear:THE-2584",
                     "/tmp/confined-roster",
@@ -7647,7 +7650,9 @@ mod tests {
             ..OpenSpec::default()
         };
         spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
-            root_event_id: format!("dispatch:{row}"),
+            // Initial Lead pipeline stages retain the triggering event as
+            // their origin until a later retry/relaunch uses dispatch:<row>.
+            root_event_id: "event-1".into(),
             rule_id: "lead:nightly".into(),
             run_id: "run-1".into(),
         });
@@ -7661,6 +7666,14 @@ mod tests {
                 .contains("does not own this agent and worktree")
         );
         spec.agent.as_mut().unwrap().agent = "coder".into();
+        db.set_dispatch_automation(row, "review", "lead:other")
+            .unwrap();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match its roster rule")
+        );
         spec.env.clear();
         assert!(
             validate_confined_agent_roster(&db, &spec)
