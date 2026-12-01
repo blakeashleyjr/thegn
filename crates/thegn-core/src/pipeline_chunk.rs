@@ -547,7 +547,7 @@ pub struct AfterCandidate {
 /// Index of same-stage candidates for the `after:` admission gate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AfterIndex {
-    /// Chunk names whose governing attempt is Done or Merged.
+    /// Chunk names whose governing attempt completed successfully.
     pub done: HashSet<String>,
     /// The governing row and status for each unambiguous chunk name.
     pub governing: HashMap<String, (i64, crate::issue::AgentDispatchStatus)>,
@@ -591,7 +591,9 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
                 .insert(name.clone(), (governing.row, governing.status));
             if matches!(
                 governing.status,
-                crate::issue::AgentDispatchStatus::Done | crate::issue::AgentDispatchStatus::Merged
+                crate::issue::AgentDispatchStatus::Done
+                    | crate::issue::AgentDispatchStatus::Merged
+                    | crate::issue::AgentDispatchStatus::Landed
             ) {
                 index.done.insert(name);
             }
@@ -1147,6 +1149,21 @@ mod tests {
         assert_eq!(
             index.governing.get("chunk-1"),
             Some(&(12, crate::issue::AgentDispatchStatus::Merged))
+        );
+        assert!(index.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn after_index_landed_counts_as_done() {
+        let index = after_index(&[AfterCandidate {
+            row: 13,
+            path: "code/chunk-1.md".into(),
+            status: crate::issue::AgentDispatchStatus::Landed,
+        }]);
+        assert!(index.done.contains("chunk-1"));
+        assert_eq!(
+            index.governing.get("chunk-1"),
+            Some(&(13, crate::issue::AgentDispatchStatus::Landed))
         );
         assert!(index.ambiguous.is_empty());
     }

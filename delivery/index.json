@@ -2260,7 +2260,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Worker-authored overlap waivers are rejected; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
+      "summary": "Worker-authored overlap waivers are rejected, and landed prerequisites remain successful; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
     },
     {
       "change": "remote-daily-loop",

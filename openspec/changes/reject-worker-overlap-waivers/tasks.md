@@ -1,4 +1,5 @@
 - [x] Make `overlaps:` metadata non-authoritative in the pure scope verdict.
 - [x] Add regression coverage for a worker naming a colliding active sibling.
 - [x] Update the agent-orchestration specification and record remaining gaps.
+- [x] Treat the integrated `landed` terminal state as a successful prerequisite.
 - [ ] Run the focused core test and core clippy through the Mac build bridge.
