@@ -270,7 +270,7 @@ fn reconcile_candidates(
     limit: usize,
 ) -> anyhow::Result<(Vec<(i64, String)>, bool)> {
     let (rows, truncated) =
-        db.list_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
+        db.list_roster_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
     let candidates = rows
         .into_iter()
         .filter(|row| row.exited_at_ms.is_none())
@@ -327,7 +327,7 @@ pub(crate) async fn stamp_dispatch_exit(
 
                 let attribution = db.dispatch_for_exit("", Some(&sid))?;
                 let ExitAttribution::Exact(run) = attribution else {
-                    let (rows, truncated) = db.list_dispatches_with_status(
+                    let (rows, truncated) = db.list_roster_dispatches_with_status(
                         &[
                             AgentDispatchStatus::Queued,
                             AgentDispatchStatus::Spawning,
