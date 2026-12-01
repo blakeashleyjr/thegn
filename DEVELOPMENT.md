@@ -146,11 +146,14 @@ produce them.
   FSEvents registers in O(1), so on macOS the off-thread build is justified by
   its `git rev-parse` calls instead, not by watch registration. Don't "optimize"
   it back onto the loop after measuring on a Mac.
-- **Thread QoS (`platform::qos`) is how off-loop work stays off the performance
-  cores on Apple silicon.** The render/input loop declares `Interactive`; every
-  worker off it declares `Utility` (user-visible, not blocking — model
-  hydration) or `Background` (housekeeping — samplers, ticker, fs-watch
-  registration). On Linux, `Utility` raises the thread's nice by 5 and
+- **Thread QoS (`platform::qos`) gives the OS a scheduling hint; it does not
+  guarantee core placement on Apple silicon.** The render/input loop declares
+  `Interactive`; classified worker entrypoints declare `Utility` (user-visible,
+  not blocking — model hydration) or `Background` (housekeeping — samplers,
+  ticker, fs-watch registration). Scoped hydration children do not declare QoS
+  themselves; their effective macOS class is unverified (see
+  [the thread scheduling review](docs/thread-scheduling-review.md)). On Linux,
+  `Utility` raises the thread's nice by 5 and
   `Background` by 10 over the main thread's nice, never lowering it and capped
   at 19; `Background` also requests best-effort I/O priority 7. Those values
   are inherited by later threads and child processes, so pooled runtime threads

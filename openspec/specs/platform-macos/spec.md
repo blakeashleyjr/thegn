@@ -130,7 +130,8 @@ not from a whole-process-table refresh.
 ### Requirement: Off-loop work declares a scheduler quality-of-service
 
 Threads that do not serve the render/input loop SHALL declare a QoS class via
-`platform::qos`, so the OS can schedule them on efficiency cores.
+`platform::qos`, giving the OS a scheduling hint. The declaration does not
+guarantee a particular core type or placement.
 
 #### Scenario: The loop and its workers are classified
 
@@ -138,6 +139,8 @@ Threads that do not serve the render/input loop SHALL declare a QoS class via
 - **THEN** the event loop declares `Interactive`, model hydration declares
   `Utility`, and the samplers, refresh ticker and fs-watch builder declare
   `Background`
+- **AND** these declarations do not assert dedicated cores or
+  performance/efficiency-core placement
 
 #### Scenario: Linux applies per-thread scheduling hints
 
