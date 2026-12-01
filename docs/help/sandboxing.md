@@ -155,11 +155,12 @@ keyrings, browser profiles, `~/.claude*`, `~/.codex`, thegn's state dir,
 
 **One chokepoint enforces it.** Every launcher (panes, agents, queue agents,
 autopilot, cache probes) builds its command through `sandbox::enter_argv` (and
-`ensure` for containers; queue agents only when the queue's sandbox opt-in is
-on), which — for a sealed spec — drops every mount whose host path or
-destination lies inside the deny list, whoever added it: `[sandbox] mounts`, a
-bound identity's git ssh key / `GH_CONFIG_DIR` / `GNUPGHOME`, the profile
-credential mounts, or an agent provider home. There is no default `~/.gnupg`
+`ensure` for containers), which — for a sealed spec — drops every mount whose
+host path or destination lies inside the deny list, whoever added it:
+`[sandbox] mounts`, a bound identity's git ssh key / `GH_CONFIG_DIR` /
+`GNUPGHOME`, the profile credential mounts, or an agent provider home.
+Autonomous queue and autopilot workers additionally use the credential-free
+profile and do not inherit credential locators or runtime sockets. There is no default `~/.gnupg`
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by

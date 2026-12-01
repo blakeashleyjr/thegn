@@ -149,9 +149,11 @@ armed. Each kind runs under a single-producer lease in the database (schema
 v114: restart the daemon after upgrading), renewed every tick with a TTL of
 three cadences, at least 60 seconds. While the daemon holds it, the UI skips
 its own fetch and only reloads from the cache; if the daemon dies, the UI
-resumes after the TTL. The daemon's PR queue pass hands blockers to an agent only
-with `[pr_queue] agent_sandbox = true`; otherwise it only notifies. Not yet
-verified live; `thegn doctor` shows producer status.
+resumes after the TTL. The daemon's PR queue pass hands blockers to the
+credential-free autonomous worker profile. An explicit
+`[pr_queue] agent_sandbox = false` is an audited host opt-out and runs degraded
+(or is held when the configured floor forbids it); it does not restore ambient
+credentials. Not yet verified live; `thegn doctor` shows producer status.
 
 ## session_exited
 

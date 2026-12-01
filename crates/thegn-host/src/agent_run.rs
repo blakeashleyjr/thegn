@@ -459,6 +459,63 @@ const AGENT_GIT_CONFIG: [(&str, &str); 10] = [
     ("GIT_CONFIG_VALUE_2", "false"),
 ];
 
+// These are harmless commit metadata, not credentials. The resolver validates
+// them from the repository's effective Git identity because a sealed HOME
+// cannot read the host's global gitconfig.
+const AUTONOMOUS_ENV_BLOCK: [&str; 51] = [
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "GNUPGHOME",
+    "GPG_TTY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "GL_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "VAULT_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_ACCESS_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_CONFIG_DIR",
+    "GH_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "DOCKER_AUTH_CONFIG",
+    "KUBECONFIG",
+    "NETRC",
+    "CARGO_NETRC",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "ftp_proxy",
+    "THEGN_CONTROL_SOCKET",
+    "THEGN_DAEMON_SOCKET",
+    "THEGN_STATE_DIR",
+    "THEGN_RUNTIME_DIR",
+];
+
 /// Remove credential-bearing mounts and environment from an autonomous agent's
 /// resolved sandbox. Interactive pane specs do not pass through this helper.
 pub(crate) fn credential_free_spec(
@@ -473,9 +530,15 @@ fn credential_free_spec_at(
     home: Option<&std::path::Path>,
 ) -> thegn_core::sandbox::SandboxSpec {
     spec.env = credential_free_env(spec.env);
+    spec.env_overrides.clear();
     for (key, value) in AGENT_GIT_CONFIG {
         spec.env.retain(|(existing, _)| existing != key);
         spec.env.push((key.to_string(), value.to_string()));
+    }
+    for key in AUTONOMOUS_ENV_BLOCK {
+        if !spec.env_block.iter().any(|blocked| blocked == key) {
+            spec.env_block.push(key.to_string());
+        }
     }
     if let Some(home) = home {
         let identity_dests = thegn_core::ssh_creds::identity_mounts_at(home, &[])
@@ -1856,8 +1919,12 @@ fn credential_free_sandbox(
     // content/credential channels and are removed before resolving the spec.
     sb.profile = thegn_core::config::SandboxProfile::Sealed;
     sb.file_access = thegn_core::config::FileAccess::Worktree;
+    sb.devcontainer = thegn_core::config::DevcontainerMode::Off;
+    sb.network = thegn_core::config::Network::None;
     sb.mounts.clear();
     sb.volumes.clear();
+    sb.build = None;
+    sb.volume_owners.clear();
     sb.auto_caches = false;
     sb.compiler_cache = thegn_core::config::SandboxCompilerCache::Off;
     sb.devenv = false;
@@ -1882,7 +1949,17 @@ fn credential_free_sandbox(
 fn credential_free_key(key: &str) -> bool {
     matches!(
         key,
-        "PATH" | "TERM" | "COLORTERM" | "LANG" | "LANGUAGE" | "TZ" | "THEGN_SANDBOX"
+        "PATH"
+            | "TERM"
+            | "COLORTERM"
+            | "LANG"
+            | "LANGUAGE"
+            | "TZ"
+            | "THEGN_SANDBOX"
+            | "GIT_AUTHOR_NAME"
+            | "GIT_AUTHOR_EMAIL"
+            | "GIT_COMMITTER_NAME"
+            | "GIT_COMMITTER_EMAIL"
     ) || (key.starts_with("LC_") && !credential_shaped(key) && !credential_locator(key))
 }
 
@@ -3232,6 +3309,10 @@ mod tests {
     fn credential_free_environment_drops_credential_locators() {
         let env = credential_free_env([
             ("PATH".into(), "/bin".into()),
+            ("GIT_AUTHOR_NAME".into(), "Ada".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "ada@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Ada".into()),
+            ("GIT_COMMITTER_EMAIL".into(), "ada@example.invalid".into()),
             ("GH_CONFIG_DIR".into(), "/home/u/.config/gh".into()),
             ("GNUPGHOME".into(), "/home/u/.gnupg".into()),
             ("GIT_SSH_COMMAND".into(), "ssh -i /key".into()),
@@ -3251,6 +3332,10 @@ mod tests {
             env,
             vec![
                 ("PATH".into(), "/bin".into()),
+                ("GIT_AUTHOR_NAME".into(), "Ada".into()),
+                ("GIT_AUTHOR_EMAIL".into(), "ada@example.invalid".into()),
+                ("GIT_COMMITTER_NAME".into(), "Ada".into()),
+                ("GIT_COMMITTER_EMAIL".into(), "ada@example.invalid".into()),
                 ("THEGN_SANDBOX".into(), "1".into()),
                 ("LANG".into(), "C".into()),
             ]
@@ -3735,8 +3820,12 @@ mod tests {
         let safe = credential_free_sandbox(listed_credential_sandbox());
         assert_eq!(safe.profile, thegn_core::config::SandboxProfile::Sealed);
         assert_eq!(safe.file_access, thegn_core::config::FileAccess::Worktree);
+        assert_eq!(safe.devcontainer, thegn_core::config::DevcontainerMode::Off);
+        assert_eq!(safe.network, thegn_core::config::Network::None);
         assert!(safe.mounts.is_empty());
         assert!(safe.volumes.is_empty());
+        assert!(safe.build.is_none());
+        assert!(safe.volume_owners.is_empty());
         assert!(!safe.auto_caches);
         for name in [
             "SSH_AUTH_SOCK",
@@ -3763,6 +3852,37 @@ mod tests {
                 "retained {name}"
             );
         }
+    }
+
+    #[test]
+    fn credential_free_spec_blocks_image_credentials_and_runtime_channels() {
+        let mut spec = sandbox_spec();
+        spec.env_block = vec!["EXISTING_BLOCK".into()];
+        spec.env_overrides
+            .insert("OPENAI_API_KEY".into(), "ambient-secret".into());
+        let spec = credential_free_spec_at(spec, None);
+        assert!(spec.env_overrides.is_empty());
+        for key in AUTONOMOUS_ENV_BLOCK {
+            assert!(
+                spec.env_block.iter().any(|blocked| blocked == key),
+                "missing autonomous env block for {key}"
+            );
+        }
+        for key in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            assert!(
+                !spec.env_block.iter().any(|blocked| blocked == key),
+                "safe explicit Git setting must not be unset: {key}"
+            );
+        }
+        assert!(
+            spec.env_block
+                .iter()
+                .any(|blocked| blocked == "EXISTING_BLOCK")
+        );
     }
 
     #[test]
