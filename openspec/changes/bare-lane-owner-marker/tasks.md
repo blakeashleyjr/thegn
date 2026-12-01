@@ -10,7 +10,7 @@
 
 ## 2. Follow-up (not in this change)
 
-- [ ] 2.1 Lane creators write the marker (job or worktree id, creator path, creation and last-used times)
+- [x] 2.1 Shared target preparation writes the marker atomically with the canonical worktree ID and creation/use times
 - [x] 2.2 Verify `worktree_id` against the worktree store, not only the creator path
 - [ ] 2.3 Measure rebuild cost of a reclaimed lane (manual operator step, as before)
-- [ ] 2.4 Add a production writer at the actual bare-lane directory creation path; no such creator exists in this branch yet
+- [x] 2.4 Add a production writer at shared per-worktree target preparation and verify its marker through lane inventory
