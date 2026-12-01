@@ -1,0 +1,3 @@
+- [x] Share process-wide admission across host and sandbox tunnel runs.
+- [x] Reject and close accepted sockets when the global limit is exhausted.
+- [ ] Verify a freed permit admits a later connection through another tunnel on the Mac build bridge.
