@@ -11,6 +11,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 - `Y` in the git panel's Commits view copies selected commit subject(s) to the system clipboard. (THE-787)
 
+### Changed
+
+- Restart the daemon after upgrading: schema v123 quarantines invalid legacy pipeline lease identities and constrains new stored names and owners. (THE-506)
+
 ### Fixed
 
 - Tracked-file hydration reads a bounded NUL-framed path list and reports unsupported non-UTF-8 paths instead of replacing bytes. (THE-376)

@@ -2896,8 +2896,10 @@ pub(crate) fn migrate_v123(conn: &Connection) -> Result<()> {
              WHERE NOT (
                typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
                AND name NOT GLOB '*[^!-~]*'
+               AND instr(name, char(0)) = 0
                AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
                AND owner NOT GLOB '*[^!-~]*'
+               AND instr(owner, char(0)) = 0
              )",
             [crate::util::now_ms()],
         )?;
@@ -2906,18 +2908,22 @@ pub(crate) fn migrate_v123(conn: &Connection) -> Result<()> {
              WHERE NOT (
                typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
                AND name NOT GLOB '*[^!-~]*'
+               AND instr(name, char(0)) = 0
                AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
                AND owner NOT GLOB '*[^!-~]*'
+               AND instr(owner, char(0)) = 0
              );
              CREATE TABLE pipeline_leases_v123 (
                name TEXT PRIMARY KEY
                  CONSTRAINT lease_identity_bytes_v123 CHECK (
                    typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
                    AND name NOT GLOB '*[^!-~]*'
+                   AND instr(name, char(0)) = 0
                  ),
                owner TEXT NOT NULL CONSTRAINT lease_owner_bytes_v123 CHECK (
                  typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
                  AND owner NOT GLOB '*[^!-~]*'
+                 AND instr(owner, char(0)) = 0
                ),
                acquired_at_ms INTEGER NOT NULL,
                expires_at_ms INTEGER NOT NULL,
@@ -5901,7 +5907,9 @@ mod tests {
              INSERT INTO pipeline_leases VALUES ('bad name','lead-b',10,20,8);
              INSERT INTO pipeline_leases VALUES ('bad-owner','lead name',10,20,9);
              INSERT INTO pipeline_leases VALUES ('unicode-☃','lead-c',10,20,10);
-             INSERT INTO pipeline_leases VALUES (CAST(x'ff' AS TEXT),'lead-d',10,20,11);",
+             INSERT INTO pipeline_leases VALUES (CAST(x'ff' AS TEXT),'lead-d',10,20,11);
+             INSERT INTO pipeline_leases VALUES ('nul'||char(0)||'name','lead-e',10,20,12);
+             INSERT INTO pipeline_leases VALUES ('nul-owner','lead'||char(0)||'e',10,20,13);",
         )
         .unwrap();
 
@@ -5923,7 +5931,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(quarantined, 4);
+        assert_eq!(quarantined, 6);
         let raw_invalid_utf8: Vec<u8> = conn
             .query_row(
                 "SELECT name_bytes FROM pipeline_lease_quarantine
@@ -5933,6 +5941,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(raw_invalid_utf8, [0xff]);
+        let raw_nul_name: Vec<u8> = conn
+            .query_row(
+                "SELECT name_bytes FROM pipeline_lease_quarantine
+                 WHERE name_bytes=x'6e756c006e616d65'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_nul_name, b"nul\0name");
 
         let oversized = "n".repeat(129);
         let oversized_owner = "o".repeat(129);
@@ -5940,9 +5957,11 @@ mod tests {
             ("", "owner"),
             ("a b", "owner"),
             ("☃", "owner"),
+            ("nul\0name", "owner"),
             (oversized.as_str(), "owner"),
             ("valid", ""),
             ("valid", "owner name"),
+            ("valid", "nul\0owner"),
             ("valid", oversized_owner.as_str()),
         ] {
             assert!(
