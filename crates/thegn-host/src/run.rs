@@ -24798,6 +24798,38 @@ async fn event_loop<T: Terminal>(
                                                     model.panel.symbols.clear();
                                                     model.panel.symbols_file.clear();
                                                 }
+                                            } else if panel_ui.symbols_show_map {
+                                                if let Some(entity) = model
+                                                    .panel
+                                                    .repo_map
+                                                    .as_ref()
+                                                    .and_then(|map| {
+                                                        crate::panel::sections::symbols::selected_map_row(
+                                                            map,
+                                                            model.panel.repo_map_budget,
+                                                            panel_ui.symbols_map_file.as_deref(),
+                                                            panel_ui.symbols_cursor,
+                                                        )
+                                                    })
+                                                {
+                                                    let root = PathBuf::from(
+                                                        &model.panel.repo_map_worktree,
+                                                    );
+                                                    if open_editor(
+                                                        &mut session,
+                                                        &mut panes,
+                                                        keymap.config(),
+                                                        &entity.file,
+                                                        Some(entity.line as usize),
+                                                        Some(root.as_path()),
+                                                        chrome.center,
+                                                        None,
+                                                    ) {
+                                                        focus.zone = crate::focus::Zone::Center;
+                                                    }
+                                                    refresh_tab_model(&mut model, &session, &mut sb);
+                                                    need_relayout = true;
+                                                }
                                             } else if let Some(s) = model
                                                 .panel
                                                 .symbols

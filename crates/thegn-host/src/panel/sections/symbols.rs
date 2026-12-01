@@ -54,6 +54,15 @@ pub(crate) fn map_rows(
     file.map_or_else(|| map.rows(budget), |file| map.for_file(file).rows(budget))
 }
 
+pub(crate) fn selected_map_row(
+    map: &thegn_core::repo_map::RepoMap,
+    budget: usize,
+    file: Option<&str>,
+    cursor: usize,
+) -> Option<thegn_core::repo_map::MapRow> {
+    map_rows(map, budget, file).into_iter().nth(cursor)
+}
+
 pub(crate) fn map_json(
     worktree: &str,
     has_indexable_files: bool,
@@ -92,7 +101,7 @@ fn map_view(ctx: &SectionCtx) -> Vec<PanelRow> {
                 &data.symbols_note
             },
         )])));
-        rows.push(hint_row(&[("y", "copy JSON"), ("Esc", "outline")]));
+        rows.push(hint_row(&[("Esc", "outline")]));
         return rows;
     };
     let scope = ctx.ui.symbols_map_file.as_deref();
@@ -520,6 +529,13 @@ mod tests {
         let scoped = map_rows(&map, 20, Some("src/b.rs"));
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].name, "Beta");
+        assert_eq!(
+            selected_map_row(&map, 20, Some("src/b.rs"), 0)
+                .expect("selected scoped map row")
+                .name,
+            "Beta"
+        );
+        assert!(selected_map_row(&map, 20, Some("src/b.rs"), 1).is_none());
 
         let json = map_json("/repo/wt", true, &map, 20, Some("src/b.rs"));
         assert_eq!(json["worktree"], "/repo/wt");
@@ -544,6 +560,20 @@ mod tests {
             1,
             "scoped Symbols map renders the selected file's one typed row"
         );
+    }
+
+    #[test]
+    fn repo_map_loading_view_does_not_advertise_copy_before_data_arrives() {
+        let mut ui = PanelUi::default();
+        ui.symbols_show_map = true;
+        let rows = content(&make_ctx(&FrameModel::default(), &ui));
+        let hint = rows.last().expect("map hints");
+        let Line::Segs(segs) = &hint.line else {
+            panic!("map hint row should contain segments");
+        };
+        let hint_text = segs.iter().map(|seg| seg.text.as_str()).collect::<String>();
+        assert!(hint_text.contains("outline"));
+        assert!(!hint_text.contains("copy JSON"));
     }
 
     #[test]

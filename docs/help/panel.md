@@ -535,7 +535,8 @@ with a tree-sitter grammar, the outline falls back to that parse.
 Search for **map**, **repo map**, or **semantic.map** in the command palette to
 open the ranked, line-budgeted map for the selected worktree. In map view, `f`
 scopes to the selected row's file, `o` returns to all files, `y` copies the
-structured JSON result, and `Esc` returns to the per-file outline.
+structured JSON result, `Enter` opens the selected entity at its source line,
+and `Esc` returns to the per-file outline.
 
 {{keys:symbols}}
 
