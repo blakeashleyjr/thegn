@@ -2585,6 +2585,18 @@
       "summary": "Help pages audited against the current CLI, keys and config keys for launch."
     },
     {
+      "change": "the-2754-builder-policy",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2754",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Define optional SSH builder RAM, disk and load admission floors; runner integration and builder surfaces remain pending."
+    },
+    {
       "change": "the-2784-perf-harness-host-assumptions",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

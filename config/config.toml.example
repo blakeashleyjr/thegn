@@ -3832,7 +3832,7 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # [env.gpu-box.builder]    # optional; only valid for placement = "ssh"
 # min_free_ram_mib = 4096  # fail closed if free RAM is unknown or below 4 GiB
 # min_free_disk_mib = 10240 # fail closed if free disk is unknown or below 10 GiB
-# max_load = 8.0           # require 1-minute load below 8; 0.0 disables each gate
+# max_load = 8.0           # require 1-minute load below 8; 0.0 disables this gate
 # # data = "sshfs" FUSE-mounts [sandbox.remote] remote_dir at
 # # <thegn-dir>/mounts/<host-slug>; data = "sync" keeps a local working copy
 # # there, kept coherent with the remote via an rsync delta. BOTH now mount/sync

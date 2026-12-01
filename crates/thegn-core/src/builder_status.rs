@@ -146,6 +146,7 @@ mod tests {
             mem_total_kb: 32_768_000,
             mem_available_kb: 16_384_000,
             load1_milli: 2500,
+            load1_available: true,
             disk_free_bytes: 1,
             containers_running: 0,
         }

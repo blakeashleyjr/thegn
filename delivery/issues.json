@@ -1000,6 +1000,13 @@
       ]
     },
     {
+      "issue": "THE-2754",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2754-builder-policy"
+      ]
+    },
+    {
       "issue": "THE-2755",
       "project": "Workspace Product & Observability",
       "changes": [

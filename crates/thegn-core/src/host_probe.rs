@@ -25,6 +25,10 @@ pub struct Headroom {
     pub mem_available_kb: u64,
     /// 1-minute load average in milli (2.5 ⇒ 2500).
     pub load1_milli: u32,
+    /// Whether `LOAD1_MILLI` was present in the probe output.
+    /// A zero load is valid, so callers must distinguish it from an unavailable measurement.
+    #[serde(default)]
+    pub load1_available: bool,
     pub disk_free_bytes: u64,
     /// Running containers, when a runtime answered (`0` otherwise).
     pub containers_running: u32,
@@ -105,6 +109,7 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         mem_total_kb,
         mem_available_kb,
         load1_milli: num("LOAD1_MILLI").unwrap_or(0) as u32,
+        load1_available: num("LOAD1_MILLI").is_some(),
         disk_free_bytes: num("DISK_FREE").unwrap_or(0),
         containers_running: num("CONTAINERS").unwrap_or(0) as u32,
     })
@@ -235,9 +240,19 @@ mod tests {
             parse_headroom("# v1\nNPROC=4\nMEM_TOTAL_KB=8000000\nMEM_AVAIL_KB=4000000\nFUTURE=1\n")
                 .unwrap();
         assert_eq!(
-            (h.load1_milli, h.disk_free_bytes, h.containers_running),
-            (0, 0, 0)
+            (
+                h.load1_milli,
+                h.load1_available,
+                h.disk_free_bytes,
+                h.containers_running
+            ),
+            (0, false, 0, 0)
         );
+        let measured_zero =
+            parse_headroom("NPROC=4\nMEM_TOTAL_KB=8000000\nMEM_AVAIL_KB=4000000\nLOAD1_MILLI=0\n")
+                .unwrap();
+        assert_eq!(measured_zero.load1_milli, 0);
+        assert!(measured_zero.load1_available);
     }
 
     #[test]
@@ -343,6 +358,7 @@ mod tests {
         let sample = parse_builder_sample(&out).unwrap();
         assert_eq!(sample.headroom.cpus, 8);
         assert_eq!(sample.headroom.load1_milli, 2500);
+        assert!(sample.headroom.load1_available);
         assert_eq!(sample.headroom.disk_free_bytes, 100_000_000_000);
         assert_eq!(
             sample.jobs,

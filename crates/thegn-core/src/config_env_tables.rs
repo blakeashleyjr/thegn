@@ -136,12 +136,17 @@ impl EnvBuilderConfig {
                 self.min_free_disk_mib
             ));
         }
-        if self.max_load > 0.0 && headroom.load1_milli as f64 / 1000.0 >= self.max_load {
-            return Some(format!(
-                "one-minute load {:.3} is at or above the {:.3} limit",
-                headroom.load1_milli as f64 / 1000.0,
-                self.max_load
-            ));
+        if self.max_load > 0.0 {
+            if !headroom.load1_available {
+                return Some("one-minute load is unavailable; refusing admission".into());
+            }
+            if headroom.load1_milli as f64 / 1000.0 >= self.max_load {
+                return Some(format!(
+                    "one-minute load {:.3} is at or above the {:.3} limit",
+                    headroom.load1_milli as f64 / 1000.0,
+                    self.max_load
+                ));
+            }
         }
         None
     }
@@ -1095,6 +1100,7 @@ mod tests {
             mem_total_kb: 16 * 1024 * 1024,
             mem_available_kb: 3 * 1024 * 1024,
             load1_milli: 4000,
+            load1_available: true,
             disk_free_bytes: 9 * 1024 * 1024 * 1024,
             containers_running: 0,
         };
@@ -1122,6 +1128,17 @@ mod tests {
             ..ram_and_disk_ok
         };
         assert_eq!(limits.refusal(&all_ok), None);
+
+        let load_unknown = crate::host_probe::Headroom {
+            load1_available: false,
+            ..all_ok
+        };
+        assert!(
+            limits
+                .refusal(&load_unknown)
+                .unwrap()
+                .contains("unavailable")
+        );
         assert_eq!(EnvBuilderConfig::default().refusal(&sample), None);
     }
 

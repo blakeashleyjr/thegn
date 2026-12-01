@@ -814,6 +814,7 @@ mod tests {
             mem_total_kb: 32 * 1024 * 1024,
             mem_available_kb: 16 * 1024 * 1024,
             load1_milli: 2500,
+            load1_available: true,
             disk_free_bytes: 40 * 1024 * 1024 * 1024,
             containers_running: 3,
         };
