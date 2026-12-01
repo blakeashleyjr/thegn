@@ -289,6 +289,14 @@ pub(crate) fn load() -> Option<Box<dyn NvmlApi>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nvml_error_implements_std_error() {
+        fn assert_error<E: std::error::Error + Send + Sync + 'static>() {}
+
+        assert_error::<NvmlError>();
+        assert_eq!(NvmlError.to_string(), "NVML operation failed");
+    }
+
     struct Fake {
         hang: bool,
     }
