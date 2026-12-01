@@ -1,4 +1,4 @@
-//! Typed localization adapter for the bounded statusbar and command-palette surface.
+//! Typed localization adapter for bounded TUI chrome surfaces.
 //!
 //! This is the host's only bridge to the embedded core catalog. Draw sites pass
 //! typed concepts and data here; every returned message performs exactly one
@@ -49,6 +49,51 @@ pub(crate) enum StatusText {
     NewWorkspacePrompt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelpText {
+    Title,
+    SearchPlaceholder,
+    NoMatches,
+    Select,
+    Open,
+    Cancel,
+    Browse,
+    Read,
+    Page,
+    Search,
+    Close,
+    Scroll,
+    Links,
+    Follow,
+    BackForward,
+    Contents,
+    Panel,
+}
+
+impl HelpText {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Title => "help-title",
+            Self::SearchPlaceholder => "help-search-placeholder",
+            Self::NoMatches => "help-no-matches",
+            Self::Select => "help-hint-select",
+            Self::Open => "help-hint-open",
+            Self::Cancel => "help-hint-cancel",
+            Self::Browse => "help-hint-browse",
+            Self::Read => "help-hint-read",
+            Self::Page => "help-hint-page",
+            Self::Search => "help-hint-search",
+            Self::Close => "help-hint-close",
+            Self::Scroll => "help-hint-scroll",
+            Self::Links => "help-hint-links",
+            Self::Follow => "help-hint-follow",
+            Self::BackForward => "help-hint-back-forward",
+            Self::Contents => "help-hint-contents",
+            Self::Panel => "help-hint-panel",
+        }
+    }
+}
+
 impl StatusText {
     const fn key(self) -> &'static str {
         match self {
@@ -75,6 +120,10 @@ pub(crate) fn palette(message: PaletteText) -> String {
 }
 
 pub(crate) fn status(message: StatusText) -> String {
+    thegn_core::t!(message.key())
+}
+
+pub(crate) fn help(message: HelpText) -> String {
     thegn_core::t!(message.key())
 }
 
@@ -178,6 +227,49 @@ mod tests {
         assert_eq!(lookup("ja-JP", action.message_key), "新しいワークツリー");
         assert_eq!(lookup("ja-JP", StatusText::Offline.key()), "オフライン");
         assert_eq!(lookup("ja-JP", PaletteText::Title.key()), "ジャンプ");
+    }
+
+    #[test]
+    fn help_overlay_labels_are_present_in_each_catalog() {
+        let messages = [
+            HelpText::Title,
+            HelpText::SearchPlaceholder,
+            HelpText::NoMatches,
+            HelpText::Select,
+            HelpText::Open,
+            HelpText::Cancel,
+            HelpText::Browse,
+            HelpText::Read,
+            HelpText::Page,
+            HelpText::Search,
+            HelpText::Close,
+            HelpText::Scroll,
+            HelpText::Links,
+            HelpText::Follow,
+            HelpText::BackForward,
+            HelpText::Contents,
+            HelpText::Panel,
+        ];
+        for source in thegn_core::i18n_parity::SHIPPED_LOCALES {
+            for &message in &messages {
+                assert!(
+                    source
+                        .source
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{} =", message.key()))),
+                    "{} is absent from {}",
+                    message.key(),
+                    source.locale
+                );
+            }
+        }
+        assert_eq!(lookup("en-US", HelpText::Title.key()), "help");
+        assert_eq!(
+            lookup("en-US", HelpText::SearchPlaceholder.key()),
+            "search every page…"
+        );
+        assert_eq!(lookup("en-US", HelpText::NoMatches.key()), "no matches");
+        assert_eq!(lookup("ja-JP", HelpText::Title.key()), "ヘルプ");
     }
 
     #[test]

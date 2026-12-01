@@ -511,7 +511,7 @@ impl HelpOverlay {
 
     fn spec(&self, screen: Rect) -> LayerSpec {
         LayerSpec {
-            title: "help".into(),
+            title: crate::i18n_surface::help(crate::i18n_surface::HelpText::Title),
             badge: Some(format!(" {} ", self.badge)),
             cols: (screen.cols * 4 / 5).max(60),
             rows: (screen.rows * 4 / 5).max(16),
@@ -566,18 +566,19 @@ impl HelpOverlay {
 
         // Header row: search input, or breadcrumb + title.
         let header = if let Some(s) = &self.search {
+            let placeholder = if s.query.is_empty() {
+                format!(
+                    "  {}",
+                    crate::i18n_surface::help(crate::i18n_surface::HelpText::SearchPlaceholder)
+                )
+            } else {
+                String::new()
+            };
             Line::segs(vec![
                 seg(Tok::Slot(S::Accent), "❯ ").bold(),
                 seg(Tok::Slot(S::Text), s.query.clone()),
                 crate::seg::caret(),
-                seg(
-                    Tok::Slot(S::Ghost),
-                    if s.query.is_empty() {
-                        "  search every page…"
-                    } else {
-                        ""
-                    },
-                ),
+                seg(Tok::Slot(S::Ghost), placeholder),
             ])
         } else {
             let title = self
@@ -663,7 +664,13 @@ impl HelpOverlay {
                     inner.x,
                     body_y,
                     inner.cols,
-                    &Line::segs(vec![sp(1), seg(Tok::Slot(S::Ghost), "no matches")]),
+                    &Line::segs(vec![
+                        sp(1),
+                        seg(
+                            Tok::Slot(S::Ghost),
+                            crate::i18n_surface::help(crate::i18n_surface::HelpText::NoMatches),
+                        ),
+                    ]),
                     panel,
                 );
             }
@@ -793,29 +800,31 @@ impl HelpOverlay {
 
     /// The bottom hint row, whose set depends on what owns the keyboard.
     fn draw_footer(&self, surface: &mut Surface, inner: Rect, panel: Tok) {
-        let hints: &[(&str, &str)] = if self.search.is_some() {
-            &[("↑↓", "select"), ("↵", "open"), ("esc", "cancel")]
+        use crate::i18n_surface::HelpText as H;
+
+        let hints: &[(&str, H)] = if self.search.is_some() {
+            &[("↑↓", H::Select), ("↵", H::Open), ("esc", H::Cancel)]
         } else if self.side == Side::Toc {
             &[
-                ("↑↓", "browse"),
-                ("↵", "read"),
-                ("tab", "page"),
-                ("/", "search"),
-                ("esc", "close"),
+                ("↑↓", H::Browse),
+                ("↵", H::Read),
+                ("tab", H::Page),
+                ("/", H::Search),
+                ("esc", H::Close),
             ]
         } else {
             // Eight hints is the most this row holds; labels are kept short so
             // the set survives a typical width (it truncates on a narrow
             // terminal, as it always has).
             &[
-                ("↑↓", "scroll"),
-                ("n p", "links"),
-                ("↵", "follow"),
-                ("[ ]", "back/fwd"),
-                ("tab", "contents"),
-                ("/", "search"),
-                ("o", "panel"),
-                ("esc", "close"),
+                ("↑↓", H::Scroll),
+                ("n p", H::Links),
+                ("↵", H::Follow),
+                ("[ ]", H::BackForward),
+                ("tab", H::Contents),
+                ("/", H::Search),
+                ("o", H::Panel),
+                ("esc", H::Close),
             ]
         };
         let mut segs: Vec<Seg> = Vec::new();
@@ -824,7 +833,10 @@ impl HelpOverlay {
                 segs.push(seg(Tok::Slot(S::Ghost3), " · "));
             }
             segs.push(Seg::key(format!(" {k} ")));
-            segs.push(seg(Tok::Slot(S::Ghost2), format!(" {label}")));
+            segs.push(seg(
+                Tok::Slot(S::Ghost2),
+                format!(" {}", crate::i18n_surface::help(*label)),
+            ));
         }
         seg::draw_line(
             surface,
