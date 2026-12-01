@@ -22,6 +22,15 @@ use crate::run::SidebarState;
 use crate::session::Session;
 use thegn_core::store::{CacheStore, NotificationStore};
 
+fn split_pane_at(tab: &mut crate::session::Tab, pane: u32, new: u32) -> bool {
+    let op = crate::session::SessionOp::SplitPane {
+        pane,
+        dir: crate::center::Dir::Row,
+        new,
+    };
+    tab.apply_op(&op)
+}
+
 /// Spawn `command` into a brand-new tab in the active group.
 pub(crate) fn open_command_tab(
     session: &mut Session,
@@ -100,26 +109,17 @@ pub(crate) fn open_command_tab_id(
 pub(crate) fn open_command_pane(
     session: &mut Session,
     panes: &mut Panes,
-    focused: u32,
+    _focused: u32,
     command: &str,
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) {
-    let focused = session
-        .active_tab()
-        .map(|tab| tab.focused_pane)
-        .unwrap_or(focused);
     let argv = tool_drawer_argv(command);
     let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
         return;
     };
     if let Some(tab) = session.active_tab_mut() {
-        let op = crate::session::SessionOp::SplitPane {
-            pane: focused,
-            dir: crate::center::Dir::Row,
-            new: id,
-        };
-        if tab.apply_op(&op) {
+        if tab.split_focused(crate::center::Dir::Row, id) {
             return;
         }
     }
@@ -135,20 +135,11 @@ pub(crate) fn open_argv_pane(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) -> bool {
-    let focused = session
-        .active_tab()
-        .map(|tab| tab.focused_pane)
-        .unwrap_or(focused);
     let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
         return false;
     };
     if let Some(tab) = session.active_tab_mut() {
-        let op = crate::session::SessionOp::SplitPane {
-            pane: focused,
-            dir: crate::center::Dir::Row,
-            new: id,
-        };
-        if tab.apply_op(&op) {
+        if split_pane_at(tab, focused, id) {
             return true;
         }
     }
@@ -2775,6 +2766,24 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_argv_split_target_is_preserved_when_another_pane_is_focused() {
+        let mut tab = crate::session::Tab::new("1");
+        tab.center = crate::center::CenterTree::Leaf(1);
+        assert!(tab.split_focused(crate::center::Dir::Row, 2));
+        assert!(tab.apply_op(&crate::session::SessionOp::FocusPane { pane: 2 }));
+
+        assert!(split_pane_at(&mut tab, 1, 3));
+        assert_eq!(tab.focused_pane, 3);
+        let crate::center::CenterTree::Split { children, .. } = &tab.center else {
+            panic!("expected a split tree");
+        };
+        assert!(matches!(
+            &children[0].child,
+            crate::center::CenterTree::Split { .. }
+        ));
+    }
 
     #[test]
     fn undated_codex_keeps_existing_history_without_recording_a_poll_sample() {
