@@ -1437,6 +1437,40 @@ pub(super) async fn set_worktree_sandbox_profile(
     }
 }
 
+/// `zones.list` (read scope): available zones and the selected repo assignment.
+pub(super) async fn zone_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<super::ZoneListReq>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::ZonesList) {
+        return response;
+    }
+    match state.api.zone_list(query).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `zones.assign` (git scope): assign or clear a repository zone. Widening
+/// confirmation is checked again by the daemon in the assignment transaction.
+pub(super) async fn zone_assign(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ZoneAssignReq>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign) {
+        return response;
+    }
+    if let Err(error) = body.0.action() {
+        return error.into_response();
+    }
+    match state.api.zone_assign(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 // ── agent orchestration: issues (THE-57) ─────────────────────────────────────
 
 /// Query params for `issues.list` — a subset of `IssueFilter` a supervisor

@@ -322,6 +322,18 @@ pub const CATALOG: &[HostCapability] = &[
         "Pin a worktree's sandbox profile to standard or sealed, or clear the pin (admin; host-owned, never MCP or plugin)",
     ),
     cap(
+        "zones.list",
+        Verb::ZonesList,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "List configured workspace zones and an optional repository's current assignment",
+    ),
+    cap(
+        "zones.assign",
+        Verb::ZoneAssign,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Assign or clear a repository's workspace zone; widening policy requires confirmation",
+    ),
+    cap(
         "launch.preset",
         Verb::LaunchPreset,
         // The intents-mailbox launch is resolved by the local compositor from
@@ -1831,6 +1843,24 @@ mod tests {
             assert!(c.deprecated.is_none(), "{}", c.id);
             assert!(c.stub.is_none(), "{}", c.id);
         }
+    }
+
+    #[test]
+    fn zone_routes_use_read_and_git_scopes_on_operator_surfaces() {
+        let list = lookup("zones.list").unwrap();
+        let assign = lookup("zones.assign").unwrap();
+        let operator = SurfaceSet::of(&[Surface::Http, Surface::Cli]);
+        assert_eq!(list.surfaces, operator);
+        assert_eq!(assign.surfaces, operator);
+        assert_eq!(
+            crate::control::required_scope(list.verb),
+            crate::control::Scope::Read
+        );
+        assert_eq!(
+            crate::control::required_scope(assign.verb),
+            crate::control::Scope::Git
+        );
+        assert!(list.stub.is_none() && assign.stub.is_none());
     }
 
     #[test]

@@ -461,6 +461,10 @@ pub enum Verb {
     WorktreeSandboxProfile,
     /// Pin or clear a worktree's sandbox profile (host-owned; admin only).
     WorktreeSandboxProfileSet,
+    /// List configured zones and the selected workspace's current membership.
+    ZonesList,
+    /// Assign or clear a workspace's zone.
+    ZoneAssign,
     /// Run a workspace text/structural search (read-only; `thegn search`).
     SearchQuery,
     /// Apply a workspace search-and-replace through the guarded write path
@@ -636,6 +640,8 @@ impl Verb {
         Verb::FolderAssign,
         Verb::WorktreeSandboxProfile,
         Verb::WorktreeSandboxProfileSet,
+        Verb::ZonesList,
+        Verb::ZoneAssign,
         Verb::SearchQuery,
         Verb::SearchReplace,
         Verb::HostDiscover,
@@ -694,6 +700,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::EnvStatus
         | Verb::ListWorktrees
         | Verb::WorktreeSandboxProfile
+        | Verb::ZonesList
         | Verb::Snapshot
         | Verb::Events
         | Verb::LeaseStatus
@@ -791,6 +798,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::MergeClear
         | Verb::WorktreeCreate
         | Verb::FolderAssign => Scope::Git,
+        Verb::ZoneAssign => Scope::Git,
         // Draining the queue folds already-enqueued branches: the same narrow
         // grant as enqueueing one.
         Verb::MergeAdd | Verb::MergeDrain => Scope::MergeAdd,
@@ -1222,6 +1230,7 @@ mod tests {
             DispatchesWait,
             DispatchesStatus,
             WorktreeSandboxProfile,
+            ZonesList,
             SearchQuery,
             HostDiscover,
             ContainersList,
@@ -1291,6 +1300,7 @@ mod tests {
             MergeClear,
             WorktreeCreate,
             FolderAssign,
+            ZoneAssign,
         ];
         let merge_add = [MergeAdd, MergeDrain];
         let exec = [LaunchPreset, ToolsRun];

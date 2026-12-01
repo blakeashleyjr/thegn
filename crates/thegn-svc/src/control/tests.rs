@@ -280,6 +280,30 @@ impl ControlApi for FakeApi {
             })
         })
     }
+    fn zone_list(
+        &self,
+        req: super::ZoneListReq,
+    ) -> BoxFuture<'_, ControlResult<super::ZoneListReply>> {
+        self.record(&format!("zone_list:{:?}", req.repo));
+        Box::pin(async {
+            Ok(super::ZoneListReply {
+                zones: vec!["dev".into()],
+                current: Some("dev".into()),
+            })
+        })
+    }
+    fn zone_assign(
+        &self,
+        req: super::ZoneAssignReq,
+    ) -> BoxFuture<'_, ControlResult<super::ZoneAssignReply>> {
+        self.record(&format!("zone_assign:{}:{:?}", req.repo, req.zone));
+        Box::pin(async move {
+            Ok(super::ZoneAssignReply {
+                repo: req.repo,
+                zone: req.zone,
+            })
+        })
+    }
     fn list_skills(&self) -> BoxFuture<'_, ControlResult<super::SkillsList>> {
         self.record("list_skills");
         Box::pin(async {
@@ -3507,6 +3531,31 @@ async fn sandbox_profile_set_shape_is_strict_and_clearing_is_explicit() {
         StatusCode::OK
     );
     assert_eq!(r.api.calls(), ["sandbox_profile_set:/w:None"]);
+}
+
+#[tokio::test]
+async fn zones_list_and_assign_require_read_and_git_scopes() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    assert_eq!(
+        call(&r, "GET", "/v1/zones?repo=%2Fw", Some(&read)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["zone_list:Some(\"/w\")"]);
+    let write = token(&r, "write");
+    assert_eq!(
+        call(&r, "POST", "/v1/zones/assign", Some(&write)).await,
+        StatusCode::FORBIDDEN
+    );
+    let git = token(&r, "git");
+    assert_eq!(
+        call(&r, "POST", "/v1/zones/assign", Some(&git)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.api.calls(),
+        ["zone_list:Some(\"/w\")", "zone_assign:/w:Some(\"dev\")"]
+    );
 }
 
 // --- Lead confinement (`thegn_core::lead_confine`) ------------------------------

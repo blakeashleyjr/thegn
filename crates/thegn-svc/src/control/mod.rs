@@ -934,6 +934,66 @@ pub struct SandboxProfileReply {
     pub profile: Option<String>,
 }
 
+/// List configured zones, optionally including one repository's assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneListReq {
+    /// Absolute repository/worktree path whose membership should be returned.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// Available zone choices and the selected repository's current membership.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneListReply {
+    pub zones: Vec<String>,
+    pub current: Option<String>,
+}
+
+/// The resulting zone membership after an assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneAssignReply {
+    pub repo: String,
+    pub zone: Option<String>,
+}
+
+/// Assign or clear a repository's zone. A possible policy widening is refused
+/// unless the normal picker has obtained explicit confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneAssignReq {
+    /// Absolute repository/worktree path; resolved to its main worktree.
+    pub repo: String,
+    /// Zone to assign. Mutually exclusive with `clear`.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Explicitly remove the repository's zone assignment.
+    #[serde(default)]
+    pub clear: bool,
+    /// Explicit confirmation for a change that may widen policy.
+    #[serde(default)]
+    pub confirm_widen: bool,
+}
+
+impl ZoneAssignReq {
+    /// Validate that assignment or clearing was explicit.
+    pub fn action(&self) -> ControlResult<Option<&str>> {
+        match (self.zone.as_deref(), self.clear) {
+            (Some(zone), false) if !zone.trim().is_empty() => Ok(Some(zone)),
+            (None, true) => Ok(None),
+            (Some(_), true) => Err(ControlError::InvalidArgument(
+                "zones.assign takes either `zone` or `clear: true`, not both".into(),
+            )),
+            (None, false) => Err(ControlError::InvalidArgument(
+                "zones.assign needs `zone` (assign) or `clear: true`".into(),
+            )),
+            (Some(_), false) => Err(ControlError::InvalidArgument(
+                "zones.assign zone name must not be empty".into(),
+            )),
+        }
+    }
+}
+
 /// The validated intent of a [`FolderAssignReq`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderAction<'a> {
@@ -1894,6 +1954,21 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async {
             Err(ControlError::Unimplemented(
                 "worktree sandbox profile pinning is not available",
+            ))
+        })
+    }
+
+    /// List configured zones and optionally the selected repository's current
+    /// assignment (`zones.list`).
+    fn zone_list(&self, _req: ZoneListReq) -> BoxFuture<'_, ControlResult<ZoneListReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("zone listing is not available")) })
+    }
+
+    /// Assign or clear a repository's zone (`zones.assign`).
+    fn zone_assign(&self, _req: ZoneAssignReq) -> BoxFuture<'_, ControlResult<ZoneAssignReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "zone assignment is not available",
             ))
         })
     }

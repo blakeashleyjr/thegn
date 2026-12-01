@@ -54,6 +54,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "SandboxProfileSetReq",
         "SandboxProfileReply",
     ),
+    ("zones.list", "ZoneListReq", "ZoneListReply"),
+    ("zones.assign", "ZoneAssignReq", "ZoneAssignReply"),
     ("worktrees.open", "OpenWorktreeBody", "{opened}"),
     ("skills.list", "—", "SkillsList"),
     ("editor.open", "EditorOpenRequest", "{queued}"),

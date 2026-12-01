@@ -99,6 +99,10 @@ pub static ROUTES: &[Route] = &[
         &["worktrees.sandbox_profile_set"],
         || post(http::set_worktree_sandbox_profile),
     ),
+    route("/v1/zones", &["zones.list"], || get(http::zone_list)),
+    route("/v1/zones/assign", &["zones.assign"], || {
+        post(http::zone_assign)
+    }),
     route("/v1/editor/open", &["editor.open"], || {
         post(http::open_editor)
     }),
@@ -280,6 +284,8 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
         "POST",
         "/v1/worktrees/sandbox-profile/set",
     ),
+    ("zones.list", "GET", "/v1/zones"),
+    ("zones.assign", "POST", "/v1/zones/assign"),
     ("worktrees.open", "POST", "/v1/worktrees/open"),
     ("skills.list", "GET", "/v1/skills"),
     ("editor.open", "POST", "/v1/editor/open"),

@@ -4930,6 +4930,121 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn zone_list(
+        &self,
+        req: thegn_svc::control::ZoneListReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneListReply>> {
+        Box::pin(async move {
+            let repo = match req.repo {
+                Some(repo) => {
+                    let path = std::path::PathBuf::from(&repo);
+                    if !path.is_absolute() {
+                        return Err(ControlError::InvalidArgument(
+                            "zones.list repo path must be absolute".into(),
+                        ));
+                    }
+                    Some(
+                        tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
+                            .await
+                            .map_err(|error| {
+                                ControlError::Internal(anyhow::anyhow!("zones.list: {error}"))
+                            })?
+                            .ok_or_else(|| {
+                                ControlError::NotFound("repo is not a git repository".into())
+                            })?
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+                None => None,
+            };
+            self.with_db(move |db| {
+                use thegn_core::store::ZoneStore;
+                let zones = db.list_zones()?.into_iter().map(|row| row.name).collect();
+                let current = repo
+                    .as_deref()
+                    .map(|repo| {
+                        db.zone_of_workspace(repo)
+                            .map(|row| row.map(|row| row.name))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(thegn_svc::control::ZoneListReply { zones, current })
+            })
+            .await
+        })
+    }
+
+    fn zone_assign(
+        &self,
+        req: thegn_svc::control::ZoneAssignReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneAssignReply>> {
+        Box::pin(async move {
+            let zone = req.action()?.map(str::to_owned);
+            let path = std::path::PathBuf::from(&req.repo);
+            if !path.is_absolute() {
+                return Err(ControlError::InvalidArgument(
+                    "zones.assign repo path must be absolute".into(),
+                ));
+            }
+            let repo = tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
+                .await
+                .map_err(|error| ControlError::Internal(anyhow::anyhow!("zones.assign: {error}")))?
+                .ok_or_else(|| ControlError::NotFound("repo is not a git repository".into()))?
+                .to_string_lossy()
+                .into_owned();
+            let label = std::path::Path::new(&repo)
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repo.clone());
+            let reply_repo = repo.clone();
+            let zone_for_write = zone.clone();
+            self.with_db(move |db| {
+                use thegn_core::store::{WorkspaceStore, ZoneStore};
+                db.transaction_immediate(|db| {
+                    let current = db.zone_of_workspace(&repo)?.map(|row| row.name);
+                    let plan =
+                        crate::zone_ui::assign_plan(current.as_deref(), zone_for_write.as_deref());
+                    if plan == crate::zone_ui::AssignPlan::MayWiden && !req.confirm_widen {
+                        anyhow::bail!("zone change may widen policy; confirm_widen must be true");
+                    }
+                    let zone_id = match zone_for_write.as_deref() {
+                        Some(zone) => Some(
+                            db.list_zones()?
+                                .into_iter()
+                                .find(|row| row.name == zone)
+                                .map(|row| row.zone_id)
+                                .ok_or_else(|| anyhow::anyhow!("zone {zone} no longer exists"))?,
+                        ),
+                        None => None,
+                    };
+                    if zone_id.is_some()
+                        && !db.workspaces()?.iter().any(|row| row.repo_path == repo)
+                    {
+                        db.put_workspace(&repo, &label, "repo")?;
+                    }
+                    db.assign_workspace_zone(&repo, zone_id)
+                })
+            })
+            .await
+            .map_err(|error| match error {
+                ControlError::Internal(inner) if inner.to_string().contains("confirm_widen") => {
+                    ControlError::FailedPrecondition(inner.to_string())
+                }
+                ControlError::Internal(inner) if inner.to_string().contains("no longer exists") => {
+                    ControlError::NotFound(inner.to_string())
+                }
+                other => other,
+            })?;
+            self.views.poke(&thegn_core::view::TopicId::Sidebar);
+            self.views.poke(&thegn_core::view::TopicId::Worktrees);
+            Ok(thegn_svc::control::ZoneAssignReply {
+                repo: reply_repo,
+                zone,
+            })
+        })
+    }
+
     /// `agent.sessions`: a bounded filesystem scan of each harness's local
     /// session store. Off the runtime's worker threads (`spawn_blocking`) — it
     /// reads potentially many transcript heads. The DB supplies the tracked
@@ -8393,6 +8508,66 @@ mod tests {
         assert!(
             matches!(invalid, Err(ControlError::InvalidArgument(_))),
             "{invalid:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_assign_matches_tui_state_and_refuses_unconfirmed_widening() {
+        use thegn_core::store::ZoneStore;
+
+        let (svc, _rx) = service(0);
+        let repo = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(repo.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let repo_path = repo.path().display().to_string();
+        {
+            let db = svc.db.lock().unwrap();
+            db.create_zone("zone-a", 1).unwrap();
+            db.create_zone("zone-b", 2).unwrap();
+        }
+
+        let choices = svc
+            .zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(choices.zones, ["zone-a", "zone-b"]);
+        assert_eq!(choices.current, None);
+
+        let assigned = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-a".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(assigned.zone.as_deref(), Some("zone-a"));
+        let widening = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-b".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(widening, ControlError::FailedPrecondition(_)));
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap()
+            .current
+            .as_deref(),
+            Some("zone-a"),
+            "a cancelled TUI confirmation leaves the shared membership unchanged"
         );
     }
 
