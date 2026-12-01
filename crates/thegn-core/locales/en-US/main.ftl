@@ -57,6 +57,7 @@ help-toc-more = +{ $count } more
 help-backlinks-label = Referenced by
 
 action-new-worktree = New worktree
+action-branch-from-issue = New worktree from selected issue
 action-search-replace-open = Search & Replace — workspace-wide find and replace
 action-connect-root = Connect to root — jump to this pane's worktree
 action-clone-open = Clone and open — paste a git URL

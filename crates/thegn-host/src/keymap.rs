@@ -31,6 +31,8 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     NewWorktree,
+    /// Create a worktree from the issue selected in Issues or My Work.
+    BranchFromIssue,
     NewWorkspace,
     DeleteWorkspace,
     NewTerminal,
@@ -593,6 +595,7 @@ impl Action {
     pub fn key(&self) -> &str {
         match self {
             Action::NewWorktree => "new-worktree",
+            Action::BranchFromIssue => "branch-from-issue",
             Action::NewWorkspace => "new-project",
             Action::ConnectRoot => "connect-root",
             Action::CloneOpen => "clone-open",
@@ -768,6 +771,7 @@ impl Action {
     pub fn from_key(key: &str) -> Option<Action> {
         Some(match key {
             "new-worktree" => Action::NewWorktree,
+            "branch-from-issue" => Action::BranchFromIssue,
             "new-project" | "new-workspace" => Action::NewWorkspace,
             "connect-root" => Action::ConnectRoot,
             "clone-open" => Action::CloneOpen,

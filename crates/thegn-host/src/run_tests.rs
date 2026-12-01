@@ -363,6 +363,9 @@ fn first_hydration_refusal_is_explicit_and_mutating_actions_fail_closed() {
     assert!(banner.contains("rebuild/reinstall"), "{banner}");
     assert!(banner.contains("restart host/daemon"), "{banner}");
     assert!(!action_allowed_during_schema_refusal(&Action::NewWorktree));
+    assert!(!action_allowed_during_schema_refusal(
+        &Action::BranchFromIssue
+    ));
     assert!(action_allowed_during_schema_refusal(&Action::Help));
     assert!(action_allowed_during_schema_refusal(&Action::Quit));
 }

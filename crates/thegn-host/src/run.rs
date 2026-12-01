@@ -29901,6 +29901,59 @@ async fn event_loop<T: Terminal>(
                                     },
                                 );
                             }
+                            Action::BranchFromIssue => {
+                                // `wt new --from-issue` uses the issue already
+                                // selected in Issues or My Work. When invoked
+                                // elsewhere, land in Issues first so the same
+                                // typed tracker flow owns selection, validation,
+                                // creation and issue linking.
+                                let has_issue_context = matches!(
+                                    panel_ui.open,
+                                    crate::panel::Section::Issues | crate::panel::Section::Mine
+                                );
+                                if !has_issue_context {
+                                    panel_auto_revealed = None;
+                                    if chrome.panel.is_none() {
+                                        want_panel = true;
+                                        panel_forced = cols < layout::PANEL_MIN_COLS;
+                                        chrome = recompute_chrome!();
+                                        need_relayout = true;
+                                    }
+                                    open_panel_section(
+                                        crate::panel::Section::Issues,
+                                        &mut panel_ui,
+                                        &mut hydration_gen,
+                                        &model_tx,
+                                        &session,
+                                        &waker,
+                                        PanelDocsWiring {
+                                            generation: docs_gen,
+                                            tx: &docs_tx,
+                                        },
+                                    );
+                                    model.status =
+                                        "Select an issue, then choose this action again".into();
+                                } else {
+                                    crate::handlers::tracker::branch_from_issue(
+                                        &mut crate::handlers::tracker::TrackerCtx {
+                                            model: &mut model,
+                                            panel_ui: &mut panel_ui,
+                                            session: &session,
+                                            cfg: keymap.config(),
+                                            live_cfg: &current_config,
+                                            waker: &waker,
+                                            refresh_tx: &refresh_tx,
+                                            create_gen: &mut create_gen,
+                                            create_tx: &create_tx,
+                                            inflight: &mut inflight,
+                                            wizard_ui: &mut wizard_ui,
+                                            pending_issue_link: &mut pending_issue_link,
+                                            host_input: &mut host_input,
+                                        },
+                                    );
+                                }
+                                focus.zone = crate::focus::Zone::Panel;
+                            }
                             Action::NewWorktree
                                 if (focus.sidebar() && sb.cursor_in_terminals(&model))
                                     || session.active_group().map(|g| g.kind)
