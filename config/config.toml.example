@@ -5012,11 +5012,11 @@ failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ 
 # route = "off"   # "auto": a terminal agent's bare `cargo build`/`cargo test` runs
 #                 # on the runner via the `thegn job shim-install` wrapper
 
-# ── Issue autopilot (opt-in) ────────────────────────────────────────────────
-# Pick up issues returned by the provider's authenticated "my issues" query,
-# hand them to the configured generic coding agent, and bridge a verified
-# commit into a PR. The worker never pushes or merges; the existing PR queue
-# owns review, CI, and merge decisions. This supervisor is disabled by default.
+# ── Issue autopilot policy (opt-in) ─────────────────────────────────────────
+# Eligible issues enter through the normalized issue_matched automation rule
+# (`autopilot:<repo>` → `autopilot.run`). The configured worker bridges a
+# verified commit into a PR; it never pushes or merges. The existing PR queue
+# owns review, CI, and merge decisions. This policy is disabled by default.
 #
 # Repo-specific trusted settings belong under:
 #   [project.my-repo.autopilot]

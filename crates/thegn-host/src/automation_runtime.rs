@@ -89,7 +89,11 @@ pub fn install(cfg: &Config) {
     // so it arms the runtime even with no config rules. No DB read here.
     if !thegn_core::automation_authoring::runtime_armed(
         effective.enabled,
-        effective.rules.len(),
+        // A repo overlay may enable autopilot even when the global policy is
+        // off. Keep the runtime armed while automations are enabled so that
+        // the tracker producer can submit that repo's synthesized rule; the
+        // actual policy is still checked per event without startup I/O.
+        effective.rules.len() + 1,
         crate::lead::enabled(cfg),
     ) {
         *slot.lock().expect("automation sender lock") = None;
@@ -252,7 +256,10 @@ async fn process_event(
         event
             .validate_required_facts()
             .map_err(anyhow::Error::msg)?;
-        let rules = with_lead_rules(&db, rules);
+        let mut rules = with_lead_rules(&db, rules);
+        if let Some(rule) = synthesized_autopilot_rule(&cfg_for_budget, &event) {
+            rules.push(rule);
+        }
         let now = thegn_core::util::now();
         // One budget check per event, BEFORE admission, under a process-wide
         // lock held through admission: admission writes each planned run's
@@ -399,6 +406,54 @@ async fn process_event(
         }
     }
     Ok(())
+}
+
+/// Build the repo's `[autopilot]` policy as the same `issue_matched` rule
+/// consumed by every other intake. Keep the legacy eligibility predicate
+/// exact: tracker assignee provenance, the configured status, and the exact
+/// trigger-label spelling must all match.
+fn synthesized_autopilot_rule(
+    cfg: &Config,
+    event: &thegn_core::automation::AutomationEvent,
+) -> Option<thegn_core::automation::AutomationRule> {
+    use thegn_core::automation::{
+        ActionTemplate, AutomationEventKind, AutomationPredicate, AutomationRule,
+    };
+    use thegn_core::automation_autonomy::Autonomy;
+    let repo = event.repo.as_deref()?;
+    let repo_path = std::path::Path::new(repo);
+    let repo_root =
+        thegn_core::repo::main_worktree(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
+    let policy = cfg.repo_autopilot(&repo_root);
+    let issue = event.issue.as_ref()?;
+    if !policy.enabled
+        || event.kind != AutomationEventKind::IssueMatched
+        || !issue.assigned_to_me
+        || issue.status != policy.pickup_status.as_str()
+        || !issue
+            .labels
+            .iter()
+            .any(|label| label == &policy.trigger_label)
+    {
+        return None;
+    }
+    Some(AutomationRule {
+        id: crate::autopilot_driver::autopilot_rule_id(&repo_root),
+        enabled: true,
+        event: AutomationEventKind::IssueMatched,
+        predicate: AutomationPredicate::default(),
+        action: ActionTemplate {
+            cap: "autopilot.run".into(),
+            params: BTreeMap::new(),
+        },
+        debounce_secs: 0,
+        idle_secs: None,
+        once_per_key: true,
+        max_per_hour: u16::MAX,
+        max_action_per_hour: u16::MAX,
+        schedule: None,
+        autonomy: Autonomy::Review,
+    })
 }
 
 /// Admission behind the kill switch (THE-2192). Paused: evaluate purely and
@@ -862,7 +917,115 @@ pub fn subscribe_daemon_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::store::{NotificationStore, WorkspaceStore};
+    use thegn_core::store::{AutomationStore, AutopilotStore, NotificationStore, WorkspaceStore};
+
+    fn autopilot_fixture() -> AutomationEvent {
+        serde_json::from_str(include_str!(
+            "../../../test/fixtures/automation/autopilot_issue_matched.json"
+        ))
+        .expect("deterministic issue event fixture")
+    }
+
+    #[test]
+    fn autopilot_rule_preserves_policy_and_review_ceiling() {
+        let mut cfg = Config::default();
+        cfg.autopilot.enabled = true;
+        let event = autopilot_fixture();
+        let rule = synthesized_autopilot_rule(&cfg, &event).expect("eligible fixture issue");
+        assert_eq!(rule.id, "autopilot:autopilot-fixture");
+        assert_eq!(rule.action.cap, "autopilot.run");
+        assert_eq!(
+            rule.autonomy,
+            thegn_core::automation_autonomy::Autonomy::Review
+        );
+        assert!(rule.once_per_key);
+
+        let mut changed = event.clone();
+        changed.issue.as_mut().unwrap().labels[0] = "Agent-Ready".into();
+        assert!(synthesized_autopilot_rule(&cfg, &changed).is_none());
+        let mut unassigned = event;
+        unassigned.issue.as_mut().unwrap().assigned_to_me = false;
+        assert!(synthesized_autopilot_rule(&cfg, &unassigned).is_none());
+    }
+
+    #[test]
+    fn autopilot_fixture_replay_after_restart_is_deduplicated() {
+        let mut cfg = Config::default();
+        cfg.autopilot.enabled = true;
+        let event = autopilot_fixture();
+        let rule = synthesized_autopilot_rule(&cfg, &event).expect("eligible fixture issue");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("autopilot-fixture.db");
+        {
+            let db = thegn_core::db::Db::open_at(&path).unwrap();
+            let pending_key = thegn_core::autopilot::AutopilotIssueKey::new(
+                "linear",
+                "fixture-account",
+                "linear:fixture-pending",
+            );
+            db.claim_autopilot_slots(
+                &pending_key,
+                "/isolated/autopilot-fixture",
+                1,
+                1,
+                false,
+                1_700_000_000_000,
+            )
+            .unwrap();
+            let planned = db
+                .admit_automation_event(std::slice::from_ref(&rule), &event, 1_700_000_000)
+                .unwrap();
+            assert!(matches!(
+                planned.as_slice(),
+                [AutomationAdmission::Planned { .. }]
+            ));
+            let row = db.automation_runs(Some(&rule.id), 1).unwrap().remove(0);
+            assert_eq!(row.autonomy.as_deref(), Some("review"));
+        }
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        let replay = db
+            .admit_automation_event(std::slice::from_ref(&rule), &event, 1_700_000_001)
+            .unwrap();
+        assert!(matches!(
+            replay.as_slice(),
+            [AutomationAdmission::Skipped { .. }]
+        ));
+        let rows = db.automation_runs(Some(&rule.id), 10).unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "one scheduled run and one deduplicated replay"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.outcome == "started").count(),
+            1
+        );
+        let pending = db
+            .list_autopilot_runs("/isolated/autopilot-fixture", 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].state,
+            thegn_core::autopilot::AutopilotState::Claimed
+        );
+        let pending_key = thegn_core::autopilot::AutopilotIssueKey::new(
+            "linear",
+            "fixture-account",
+            "linear:fixture-pending",
+        );
+        assert!(matches!(
+            db.claim_autopilot_slots(
+                &pending_key,
+                "/isolated/autopilot-fixture",
+                1,
+                1,
+                false,
+                1_700_000_000_001,
+            )
+            .unwrap(),
+            thegn_core::store::ClaimOutcome::AlreadyClaimed
+        ));
+    }
 
     #[test]
     fn summaries_are_bounded() {

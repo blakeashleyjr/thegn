@@ -515,72 +515,11 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
     }
 }
 
-/// One autopilot pickup handed over by a refresh pass.
-pub(crate) struct PickupArgs<'a> {
-    pub(crate) cfg: &'a thegn_core::config::Config,
-    pub(crate) repo_root: &'a std::path::Path,
-    pub(crate) cwd: &'a std::path::Path,
-    pub(crate) account: &'a str,
-    pub(crate) provider: &'a str,
-    pub(crate) issues: &'a [thegn_core::issue::Issue],
-    pub(crate) from_assignee_me: bool,
-}
-
-fn ui_pickup(args: &PickupArgs<'_>) {
-    crate::autopilot_driver::pickup(
-        args.cfg,
-        args.repo_root,
-        args.cwd,
-        args.account,
-        args.provider,
-        args.issues,
-        args.from_assignee_me,
-    );
-}
-
-fn daemon_pickup(args: &PickupArgs<'_>) {
-    crate::daemon::producers::queues::daemon_pickup(
-        args.cfg,
-        &crate::daemon::producers::queues::PickupRequest {
-            repo_root: args.repo_root,
-            cwd: args.cwd,
-            account: args.account,
-            provider: args.provider,
-            issues: args.issues,
-            from_assignee_me: args.from_assignee_me,
-        },
-    );
-}
-
-/// Route one pickup by site. The UI keeps its own driver (which checks the
-/// repo's autopilot policy itself); the daemon hands over to the queues
-/// producer, and only for a repo whose `[autopilot]` is enabled, so a daemon
-/// tick can never start work for a repo with autopilot off.
-fn route_pickup(
-    site: RefreshSite,
-    args: &PickupArgs<'_>,
-    ui: &dyn Fn(&PickupArgs<'_>),
-    daemon: &dyn Fn(&PickupArgs<'_>),
-    autopilot_enabled: &dyn Fn(&PickupArgs<'_>) -> bool,
-) {
-    match site {
-        RefreshSite::Ui => ui(args),
-        RefreshSite::Daemon => {
-            if autopilot_enabled(args) {
-                daemon(args);
-            }
-        }
-    }
-}
-
-fn repo_autopilot_enabled(args: &PickupArgs<'_>) -> bool {
-    args.cfg.repo_autopilot(args.repo_root).enabled
-}
-
 /// Refresh one worktree's issue cache: fetch every enabled account of the
 /// repo's tracker config (`IssuesConfig::active_accounts`), diff and emit per
-/// `(cache key, provider, account)`, rewrite the cache, and run autopilot
-/// pickup for the site. Blocking (network + DB); callers are off-loop.
+/// `(cache key, provider, account)`, rewrite the cache, and submit normalized
+/// issue events to the automation runtime. Blocking (network + DB); callers
+/// are off-loop.
 ///
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
@@ -854,21 +793,19 @@ fn refresh_repo_inner(
                 summary.events += 1;
             }
         }
-        if !daemon_produces {
-            crate::automation_issue::emit_matched(
-                &db,
-                &crate::automation_issue::IssueRefresh {
-                    cfg: app_cfg,
-                    repo_key: &repo_key,
-                    provider,
-                    account: &account,
-                    assignee_me: cfg.filter_assignee_me,
-                    had_cache,
-                },
-                &old_issues,
-                &issues,
-            );
-        }
+        crate::automation_issue::emit_matched(
+            &db,
+            &crate::automation_issue::IssueRefresh {
+                cfg: app_cfg,
+                repo_key: &repo_key,
+                provider,
+                account: &account,
+                assignee_me: cfg.filter_assignee_me,
+                had_cache,
+            },
+            &old_issues,
+            &issues,
+        );
         // Overdue is re-derived (not diffed) each refresh; the store-side
         // emit-once (`put_notification_once`) keeps it to one row per
         // (issue, due date).
@@ -886,27 +823,6 @@ fn refresh_repo_inner(
             tracing::debug!(account = %account, provider, %error, "could not update issue cache");
         }
         changed = true;
-        // The UI refresh already runs on `sched::spawn_bg` (the daemon tick
-        // on `spawn_blocking`); autopilot claims here but schedules each slow
-        // agent on its own bounded background worker. It receives filter
-        // provenance rather than guessing consent from issue display fields.
-        if !daemon_produces {
-            route_pickup(
-                site,
-                &PickupArgs {
-                    cfg: app_cfg,
-                    repo_root: &repo_root,
-                    cwd: &cwd,
-                    account: &account,
-                    provider,
-                    issues: &issues,
-                    from_assignee_me: cfg.filter_assignee_me,
-                },
-                &ui_pickup,
-                &daemon_pickup,
-                &repo_autopilot_enabled,
-            );
-        }
     }
     let failure_only = !any_success && !failures.is_empty();
     if failure_only {
@@ -1981,44 +1897,6 @@ mod tests {
         assert_eq!(coalescer.begin("repo", 'C'), None);
     }
 
-    fn counting_pickup(site: RefreshSite, autopilot_on: bool) -> (usize /*ui*/, usize /*daemon*/) {
-        use std::cell::Cell;
-        let cfg = thegn_core::config::Config::default();
-        let root = std::path::Path::new("/repo");
-        let args = PickupArgs {
-            cfg: &cfg,
-            repo_root: root,
-            cwd: root,
-            account: "default",
-            provider: "linear",
-            issues: &[],
-            from_assignee_me: true,
-        };
-        let ui = Cell::new(0);
-        let daemon = Cell::new(0);
-        route_pickup(
-            site,
-            &args,
-            &|_| ui.set(ui.get() + 1),
-            &|_| daemon.set(daemon.get() + 1),
-            &|_| autopilot_on,
-        );
-        (ui.get(), daemon.get())
-    }
-
-    #[test]
-    fn daemon_site_never_calls_the_ui_autopilot_driver() {
-        assert_eq!(counting_pickup(RefreshSite::Daemon, true), (0, 1));
-        assert_eq!(counting_pickup(RefreshSite::Ui, true), (1, 0));
-    }
-
-    #[test]
-    fn daemon_site_starts_no_pickup_for_a_repo_with_autopilot_off() {
-        assert_eq!(counting_pickup(RefreshSite::Daemon, false), (0, 0));
-        // The UI driver checks the repo policy itself, as before.
-        assert_eq!(counting_pickup(RefreshSite::Ui, false), (1, 0));
-    }
-
     #[test]
     fn a_yielding_ui_pass_does_not_fetch_and_the_daemon_always_does() {
         assert!(!should_fetch(RefreshSite::Ui, true));
@@ -2048,7 +1926,7 @@ mod tests {
             concat!("block_on_", "tracker("),
             concat!("list_per_", "provider("),
             concat!("Db::", "open()"),
-            concat!("route_", "pickup("),
+            concat!("emit_", "matched("),
         ] {
             let at = body.find(call).unwrap_or_else(|| panic!("{call} missing"));
             assert!(yield_at < at && ret_at < at, "{call} runs before the yield");

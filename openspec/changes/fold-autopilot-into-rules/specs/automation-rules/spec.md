@@ -24,6 +24,36 @@ Autopilot runs and the Lead's manual spawns SHALL count against
 - **WHEN** the daily spawn limit is used up
 - **THEN** the next autopilot run is skipped as `budget`
 
+### Requirement: One issue intake and durable replay
+
+Enabled autopilot policy SHALL be evaluated as a synthesized
+`autopilot:<repo>` rule on the normalized `issue_matched` intake. Tracker
+refresh SHALL NOT dispatch a second autopilot pickup path. The synthesized
+rule SHALL preserve the existing exact trigger label, authenticated
+assignee provenance, configured pickup status, per-repo limits and worker
+policy. Existing autopilot claims and rule approval ceilings SHALL survive
+the fold.
+
+#### Scenario: Trigger replay after restart
+
+- **WHEN** a locally replayed eligible issue event is admitted, then replayed
+  after reopening the isolated state database
+- **THEN** one `autopilot.run` is scheduled, its audit autonomy is `review`,
+  and the replay is skipped by the durable once-per-issue ledger
+
+#### Scenario: Ineligible issue and pending work
+
+- **WHEN** the same fixture lacks the exact trigger label or authenticated
+  assignee provenance
+- **THEN** no synthesized rule matches, while an existing pending autopilot
+  claim remains readable after the runtime restarts
+
+#### Scenario: Cold tracker baseline
+
+- **WHEN** autopilot is enabled before the first issue cache is populated
+- **THEN** eligible issues are submitted only to their synthesized autopilot
+  rule, without making unrelated `issue_matched` rules fire on the baseline
+
 #### Scenario: Matched issue within its configured ceiling
 
 - **WHEN** an enabled repo's synthesized `autopilot:<repo>` rule matches an

@@ -217,8 +217,8 @@ pub struct AutomationEvent {
     pub occurred_at: i64,
     pub key: EventKey,
     pub kind: AutomationEventKind,
-    /// Runtime-only targeting for independently-timed idle rules. Ordinary
-    /// events leave this absent and are evaluated against every matching rule.
+    /// Runtime-only targeting for producers that must address one rule.
+    /// Ordinary events leave this absent and reach every matching rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_rule: Option<String>,
     pub workspace: Option<String>,
