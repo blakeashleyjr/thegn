@@ -78,6 +78,42 @@ shaping MUST live only inside the adapter implementation files.
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
 
+### Requirement: Cost receipts preserve versioned provider accounting
+
+The model proxy's core accounting SHALL represent usage as integer
+provider-category counters and distinguish overlapping cache counters from
+disjoint input counters. A frozen tariff revision SHALL carry a stable revision
+id, effective time and source, with per-category rational micro-USD rates for
+cache reads, 5-minute and 1-hour cache writes, output (including bundled
+reasoning), context tiers, batch usage and server-tool fees. A receipt SHALL
+keep list estimate, provider actual when known, and locally discounted billed
+amount separate. Missing counters, missing rates, invalid overlap and overflow
+MUST remain unknown or explicit errors, never appear as free usage. A lane
+MUST have an explicit input rate before it can be used for hard-budget
+accounting.
+
+#### Scenario: Equivalent overlapping and disjoint input receipts
+
+- **WHEN** the invented provider fixtures report 100 total input with 40 cache
+  tokens included, or 60 plain input with the same 40 cache tokens disjoint
+- **THEN** both receipts price to 210 micro-USD while cache reads, each cache
+  write window, bundled reasoning, context, batch and server-tool units remain
+  separately attributable
+
+#### Scenario: A tariff update does not rewrite an old receipt
+
+- **WHEN** a provider tariff revision or local discount changes after a receipt
+  is created
+- **THEN** lookup by the receipt's revision still returns the old immutable
+  tariff and its estimate/local billed amount remain unchanged
+
+#### Scenario: Unknown usage is not free
+
+- **WHEN** a rated counter is missing, a required rate is absent, counters
+  overflow or cache counters exceed an overlapping input total
+- **THEN** the receipt has no numeric estimate or local billed amount and
+  records unknown or overflow as its source
+
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
 Provider `api_key` values MUST be SecretRefs (`env:VAR` or `file:PATH`). A raw

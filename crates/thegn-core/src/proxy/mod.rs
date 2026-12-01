@@ -26,7 +26,11 @@ pub mod translate;
 pub mod usage_order;
 
 pub use classify::{FailKind, classify_response, is_auth_exhaustion_reason};
-pub use cost::{CostSource, PricePoint, PriceTable, Usage, cost_usd};
+pub use cost::{
+    CostSource, CounterSemantics, IntegerRate, PriceBook, PricePoint, PriceTable, ProviderUsage,
+    ReceiptCostSource, TariffCategory, TariffRevision, Usage, VersionedCostReceipt, cost_usd,
+    versioned_receipt,
+};
 pub use creds::{CredPool, KeyStrategy, provider_base, split_keys};
 pub use ratelimit::{InflightTracker, RateLimiter, RatePolicy, TokenBucket, parse_rate_policy};
 pub use route_select::{AutoTier, RequestFeatures, route_select};
