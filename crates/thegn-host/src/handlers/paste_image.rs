@@ -121,6 +121,7 @@ fn drop_bytes(
     name: &str,
     bytes: &[u8],
 ) -> Result<(String, bool), String> {
+    validate_png(bytes)?;
     // Match the old resolver's lossy path spelling while retaining the
     // checked DB read. `for_worktree_checked` rejects non-UTF-8 paths itself.
     let worktree_path = worktree.to_string_lossy();
@@ -134,6 +135,46 @@ fn drop_bytes(
     } else {
         local_drop(cfg, name, bytes).map(|path| (path, false))
     }
+}
+
+/// Decode the complete PNG before writing it. Bound the dimensions and decoder
+/// allocation because a small compressed image can expand into a large raster.
+fn validate_png(bytes: &[u8]) -> Result<(), String> {
+    const MAX_DIMENSION: u32 = 16_384;
+    const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+    const MAX_ALLOCATION: u64 = 256 * 1024 * 1024;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("clipboard PNG is invalid: {error}"))?;
+    if reader.format() != Some(image::ImageFormat::Png) {
+        return Err("clipboard image is not a PNG".into());
+    }
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|error| format!("clipboard PNG is invalid: {error}"))?;
+    if width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
+        return Err(format!(
+            "clipboard PNG dimensions {width}x{height} exceed the decode limit"
+        ));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("clipboard PNG is invalid: {error}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_ALLOCATION);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|_| ())
+        .map_err(|error| format!("clipboard PNG is invalid: {error}"))
 }
 
 /// The drop filename — the e2e freeze pins it (generated names are volatile);
@@ -444,7 +485,7 @@ pub(crate) fn resolve(outcome: PasteImageOutcome) -> (Option<(u32, String)>, Str
         }
         PasteImageOutcome::NoImage => (
             None,
-            "No image on the clipboard (need wl-paste / xclip / pngpaste)".to_string(),
+            "No PNG image available (clipboard reader unavailable or clipboard empty; macOS: pngpaste; Linux: wl-paste or xclip; Windows: PowerShell)".to_string(),
         ),
         PasteImageOutcome::TooLarge { bytes, cap } => (
             None,
@@ -529,11 +570,12 @@ mod tests {
         std::fs::create_dir_all(state.state_home().join("thegn/thegn.db")).unwrap();
 
         let wt = tempfile::tempdir().unwrap();
+        let bytes = valid_png();
         let result = drop_bytes(
             wt.path(),
             &ClipboardConfig::default(),
             "img-test-aa.png",
-            b"png",
+            &bytes,
         );
 
         assert!(matches!(result, Err(ref message) if message.contains("paste refused")));
@@ -545,17 +587,18 @@ mod tests {
         let _state = crate::testenv::IsolatedState::with_runtime_dir();
         let _db = thegn_core::db::Db::open().unwrap();
         let wt = tempfile::tempdir().unwrap();
+        let bytes = valid_png();
 
         let result = drop_bytes(
             wt.path(),
             &ClipboardConfig::default(),
             "img-test-aa.png",
-            b"png",
+            &bytes,
         );
 
         let (path, remote) = result.unwrap();
         assert!(!remote);
-        assert_eq!(std::fs::read(path).unwrap(), b"png");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
@@ -584,7 +627,7 @@ mod tests {
     fn resolve_failures_paste_nothing_and_name_the_cause() {
         let (p, msg) = resolve(PasteImageOutcome::NoImage);
         assert!(p.is_none());
-        assert!(msg.to_lowercase().contains("no image"));
+        assert!(msg.contains("clipboard reader unavailable") && msg.contains("Windows: PowerShell"));
 
         let (p, msg) = resolve(PasteImageOutcome::TooLarge {
             bytes: 11 * 1024 * 1024,
@@ -598,6 +641,23 @@ mod tests {
         });
         assert!(p.is_none());
         assert!(msg.contains("host unreachable"));
+    }
+
+    #[test]
+    fn signature_only_png_is_rejected_before_drop() {
+        let reason = validate_png(b"\x89PNG\r\n\x1a\n").unwrap_err();
+        let (paste, msg) = resolve(PasteImageOutcome::Failed { reason });
+        assert!(paste.is_none());
+        assert!(msg.contains("clipboard PNG is invalid"));
+        assert!(validate_png(b"not a png").is_err());
+    }
+
+    fn valid_png() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
     }
 
     #[test]
