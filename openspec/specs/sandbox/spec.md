@@ -1735,11 +1735,12 @@ runtime's verbs in order to clear the mark.
 
 thegn SHALL treat an env pair whose value equals the launcher's own environment
 as a host-sourced secret and MUST NOT place its value in any argv, local or
-remote. Delivery SHALL use the strongest carrier the placement has: a 0600
-`EnvironmentFile` for local OCI and systemd launches, the control process's
-stdin for stdin-capable remote OCI placements (ssh and Kubernetes), and no
-delivery at all for a placement that has neither. Omission MUST be reported with
-the secret keys only; a value MUST NOT appear in a warning, error or log line,
+remote. Delivery SHALL use the strongest carrier the placement has: inherited
+stdin for Unix local OCI and stdin-capable remote OCI placements (ssh and
+Kubernetes), a 0600 `EnvironmentFile` for systemd and platforms without that
+OCI carrier, and no delivery at all for a placement that has neither. Omission
+MUST be reported with the secret keys only; a value MUST NOT appear in a warning,
+error or log line,
 including runtime stderr.
 
 Before any stdin-delivered env payload is written, thegn SHALL validate every
@@ -1753,8 +1754,9 @@ pairs whose values are absent from the host environment (for example
 #### Scenario: Local launch keeps a passthrough token off argv
 
 - **WHEN** a local OCI or systemd pane inherits a host token through env passthrough
-- **THEN** the value is delivered through a private env-file and does not appear
-  in the launch argv
+- **THEN** the value does not appear in the launch argv; Unix OCI delivers it
+  through stdin as `/dev/stdin`, while systemd and platforms without that carrier
+  use a private env-file
 
 #### Scenario: Remote stdin carrier is used when available
 
