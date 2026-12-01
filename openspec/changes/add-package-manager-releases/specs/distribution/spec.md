@@ -168,10 +168,11 @@ source commit recorded by the attestation. A mismatch MUST refuse publication.
 
 ### Requirement: External publication outcomes are recorded as one resumable saga
 
-After both target publishers finish, the workflow SHALL write a read-only
-cross-target ledger from their exact receipt artifact IDs and explicit job
-outcomes. The ledger SHALL report `complete` only when both receipts verify for
-the same tag, release manifest, source, and publication workflow run. A
+During a `publish-external` operation, after both target publishers finish, the
+workflow SHALL write a read-only cross-target ledger from their exact receipt
+artifact IDs and explicit job outcomes. The ledger SHALL report `complete` only
+when both receipts verify for the same tag, release manifest, source, and
+publication workflow run. A
 successful publisher receipt from an earlier attempt of the same workflow run
 MAY be reused during a failed-job rerun; its original attempt SHALL remain
 recorded. A missing receipt when the target was ready SHALL be `unknown` and

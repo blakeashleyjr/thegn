@@ -180,10 +180,9 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    existing state.
 
 7. **Publish generated external metadata only after the draft is published.**
-   In Actions, dispatch the `release` workflow from `main`, enter the already
-   published tag, and choose `publish-release`. After the verified release is
-   published, the Homebrew publisher runs automatically and pushes the formula
-   to `blakeashleyjr/homebrew-thegn` when its protected environment is approved.
+   The `publish-release` dispatch above automatically runs the Homebrew
+   publisher after the verified release is published and pushes the formula to
+   `blakeashleyjr/homebrew-thegn` when its protected environment is approved.
    The AUR remains a separate `publish-external` dispatch; that path also
    retries Homebrew idempotently so the cross-target receipt saga stays complete.
    These operations are isolated from `create-release`, so they cannot change
