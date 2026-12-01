@@ -183,7 +183,7 @@ fn reap_running(
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
             // exit stamp are not evidence about the worker being opened.
-            match db.list_dispatches_with_status(&[AgentDispatchStatus::Running], limit) {
+            match db.reap_dispatches_with_status(&[AgentDispatchStatus::Running], limit) {
                 Ok((rows, truncated)) => {
                     if truncated {
                         tracing::warn!(
