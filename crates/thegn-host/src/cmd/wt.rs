@@ -1802,7 +1802,10 @@ pub(super) fn rm_with(
         }
     }
 
-    let workspace = thegn_core::repo::repo_slug(&root);
+    // This workspace label is passed to lifecycle hooks during teardown. It
+    // also namespaces their persisted context, so a basename fallback must
+    // not stand in for the DB-assigned identity when the slug store is broken.
+    let workspace = removal_workspace_slug(&db, &root)?;
     // Keep the CLI and TUI on the same transaction. This is synchronous so a
     // CLI exit cannot orphan provider resources, while `--force` selects the
     // explicit non-blocking hook policy.
@@ -1837,6 +1840,14 @@ pub(super) fn rm_with(
         outln!("removed {path}");
     }
     Ok(())
+}
+
+fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
+    db.repo_slug_lookup(&root.to_string_lossy())?
+        .ok_or_else(|| {
+            anyhow::anyhow!("repository identity is not registered; refusing worktree removal")
+        })
+        .context("cannot resolve the repository identity; refusing worktree removal")
 }
 
 #[cfg(test)]
@@ -1898,6 +1909,30 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn removal_identity_fails_closed_when_slug_store_is_unavailable() {
+        let db = Db::open_memory().unwrap();
+        db.conn().execute_batch("DROP TABLE repo_slugs").unwrap();
+
+        let error = removal_workspace_slug(&db, std::path::Path::new("/r/app"))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("refusing worktree removal"), "{error}");
+    }
+
+    #[test]
+    fn removal_identity_does_not_claim_an_unregistered_slug() {
+        let db = Db::open_memory().unwrap();
+
+        let error = removal_workspace_slug(&db, std::path::Path::new("/r/app"))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("refusing worktree removal"), "{error}");
+        assert_eq!(db.repo_slug_lookup("/r/app").unwrap(), None);
+    }
 
     #[test]
     fn forced_remote_removal_uses_recorded_branch_without_live_probe() {
