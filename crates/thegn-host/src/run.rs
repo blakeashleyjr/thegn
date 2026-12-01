@@ -27151,8 +27151,12 @@ async fn event_loop<T: Terminal>(
                                             match spawned {
                                                 Ok(new) => {
                                                     if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.center.split(focused, dir, new) {
-                                                            tab.focus_pane(new);
+                                                        let op = crate::session::SessionOp::SplitPane {
+                                                            pane: focused,
+                                                            dir,
+                                                            new,
+                                                        };
+                                                        if tab.apply_op(&op) {
                                                             need_relayout = true;
                                                         } else {
                                                             panes.table.remove(&new);
@@ -28799,8 +28803,12 @@ async fn event_loop<T: Terminal>(
                                 // any SpecError/halt). No on-loop launch_spec.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    if tab.center.split(focused, dir, new) {
-                                        tab.focus_pane(new);
+                                    let op = crate::session::SessionOp::SplitPane {
+                                        pane: focused,
+                                        dir,
+                                        new,
+                                    };
+                                    if tab.apply_op(&op) {
                                         need_relayout = true;
                                     } else {
                                         panes.table.remove(&new);
@@ -29070,11 +29078,15 @@ async fn event_loop<T: Terminal>(
                                 // shell off-thread + surfaces any SpecError/halt.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    if tab.center.split(focused, dir, new) {
-                                        tab.focus_pane(new);
+                                    let op = crate::session::SessionOp::SplitPane {
+                                        pane: focused,
+                                        dir,
+                                        new,
+                                    };
+                                    if tab.apply_op(&op) {
                                         need_relayout = true;
                                     } else {
-                                        // target not found (shouldn't happen); reap the pane
+                                        // Target missing or pane id already owned: reap it.
                                         panes.table.remove(&new);
                                     }
                                 } else {
