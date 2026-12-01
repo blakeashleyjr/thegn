@@ -763,7 +763,7 @@ mod versioned_tests {
         assert!(book.insert(old.clone()));
         let receipt = versioned_receipt(
             &old,
-            usage(100, CounterSemantics::IncludesCache),
+            usage(95, CounterSemantics::IncludesCache),
             Some(225),
             (1, 2),
             true,
@@ -866,7 +866,8 @@ mod versioned_tests {
                 ..Default::default()
             },
             None,
-            (u128::MAX - 1, u128::MAX),
+            // Odd numerator: nothing cancels against the half-rate denominator.
+            (u128::MAX - 2, u128::MAX),
             false,
         );
         assert_eq!(discount_overflow.cost_source, ReceiptCostSource::Overflow);

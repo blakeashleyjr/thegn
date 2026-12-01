@@ -4030,7 +4030,15 @@ timeout_secs = 5
             target: "y".repeat(10_000),
             payload: serde_json::Value::Null,
         };
+        // Reserved I/O is refused without an authorization audit record.
         assert!(runtime.io(PluginId::new("bounded-test"), request).is_err());
+        assert_eq!(runtime.audit_log().len(), 1);
+        runtime.record_host_call_decision(
+            PluginId::new("bounded-test"),
+            &long_capability_id,
+            AuditDecision::Denied,
+            Some(&"y".repeat(10_000)),
+        );
 
         for entry in runtime.audit_log() {
             assert!(entry.capability.as_str().len() <= MAX_AUDIT_STRING_BYTES);
@@ -4077,12 +4085,10 @@ timeout_secs = 5
             AuditDecision::Granted,
             None,
         );
-        let request = IoRequest {
-            scheme: "x".to_owned(),
-            target: "y".to_owned(),
-            payload: serde_json::Value::Null,
-        };
-        assert!(runtime.io(PluginId::new("p"), request).is_err());
+        // The capability-checked path (notify) records no session either.
+        runtime
+            .notify(PluginId::new("p"), Alert::new("src", "message"))
+            .unwrap();
         runtime.record_host_call_decision_in_session(
             PluginId::new("p"),
             "sessions.kill",

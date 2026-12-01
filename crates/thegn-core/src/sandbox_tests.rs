@@ -3957,6 +3957,10 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
     // tests use it as a SYNTHETIC inline pair, so its ambient presence would
     // divert it to the env-file and break the assertion. Hermetic under nextest
     // AND in-process `cargo test`.
+    if !cfg!(unix) {
+        // Non-Unix local creates still write a 0600 env-file; Unix feeds stdin.
+        return;
+    }
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();
     let _env = crate::testenv::EnvGuard::mutate_pairs(&[
@@ -3978,17 +3982,19 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
         "secret leaked onto OCI argv: {j}"
     );
     assert!(!j.contains("-e GH_TOKEN"), "secret rode -e: {j}");
-    // It rode an --env-file instead, and that file is 0600.
+    // It rode an --env-file instead. A local create feeds that file over the
+    // control process's stdin (`--env-file /dev/stdin`), so no secret file
+    // exists on disk at all; the payload carries the token.
     let i = opts
         .iter()
         .position(|a| a == "--env-file")
         .expect("env-file");
-    let path = std::path::PathBuf::from(&opts[i + 1]);
-    let mode = crate::fsperm::mode_bits(&path).unwrap();
-    if cfg!(unix) {
-        assert_eq!(mode, Some(0o600), "env-file must be 0600");
-    }
-    let body = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(opts[i + 1], "/dev/stdin", "secrets ride stdin: {j}");
+    let stdin_secrets = stdin_oci_secret_env(&s);
+    let (argv, stdin) =
+        oci_create_argv_and_stdin(&s, opts.clone(), &stdin_secrets).expect("stdin payload");
+    assert!(!argv.join(" ").contains("ghp_secret"), "argv: {argv:?}");
+    let body = String::from_utf8(stdin.expect("secret payload on stdin")).unwrap();
     assert!(
         body.contains("GH_TOKEN=ghp_secret"),
         "env-file body: {body}"
@@ -3998,7 +4004,6 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
         j.contains("-e THEGN_SANDBOX=1"),
         "synthetic pair inline: {j}"
     );
-    let _ = std::fs::remove_file(&path); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
 #[test]

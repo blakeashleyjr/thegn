@@ -721,6 +721,9 @@ mod tests {
     #[test]
     fn maintain_executes_incremental_convert_and_large_steps() {
         let (_dir, db) = temp_db();
+        // Schema migrations can leave free pages behind; start from none so the
+        // step's reclaim count is about this call alone.
+        db.incremental_vacuum(u32::MAX).unwrap();
         let incremental = db
             .maintain(2_000_000_000, MaintenanceStep::Incremental { pages: 1 })
             .unwrap();

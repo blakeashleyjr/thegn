@@ -768,7 +768,8 @@ mod tests {
                 .iter()
                 .map(|m| m.line.as_str())
                 .collect::<Vec<_>>(),
-            ["assistant working", "FAILED: request timed out"]
+            // Newest line first within a pane.
+            ["FAILED: request timed out", "assistant working"]
         );
         assert!(search.matches().iter().all(|m| m.pane_id == 2));
     }

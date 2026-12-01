@@ -2913,6 +2913,13 @@ mod tests {
                 .unwrap_err();
             assert!(err.downcast_ref::<LeaseInputError>().is_some());
         }
+        let count = |db: &Db| -> i64 {
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM pipeline_leases", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db), 0, "invalid lease admission must not write");
+        // The longest valid identity is admitted and writes exactly its row.
         let max_name = "n".repeat(128);
         let max_owner = "o".repeat(128);
         db.acquire_pipeline_lease(&max_name, &max_owner, MIN_LEASE_TTL_SECS)
@@ -2921,11 +2928,7 @@ mod tests {
         db.renew_pipeline_lease(&max_name, &max_owner, MIN_LEASE_TTL_SECS)
             .unwrap()
             .unwrap();
-        let count: i64 = db
-            .conn()
-            .query_row("SELECT COUNT(*) FROM pipeline_leases", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0, "invalid lease admission must not write");
+        assert_eq!(count(&db), 1);
     }
 
     #[test]
