@@ -441,24 +441,41 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
+            if !resolved.is_empty()
+                && !fs::symlink_metadata(worktree.join(&resolved))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return false;
+            }
             continue;
         }
         if component == ".." {
+            if !resolved.is_empty()
+                && !fs::symlink_metadata(worktree.join(&resolved))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return false;
+            }
             if !resolved.pop() {
                 return false;
             }
             continue;
         }
+        if !resolved.is_empty()
+            && !fs::symlink_metadata(worktree.join(&resolved))
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return false;
+        }
         resolved.push(component);
         if excluded(&resolved, policy) {
             return false;
         }
-        let actual_link = match fs::symlink_metadata(worktree.join(&resolved)) {
-            Ok(metadata) => metadata.file_type().is_symlink(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        let metadata = match fs::symlink_metadata(worktree.join(&resolved)) {
+            Ok(metadata) => metadata,
             Err(_) => return false,
         };
-        if actual_link {
+        if metadata.file_type().is_symlink() {
             let Some(link_target) = links.get(&resolved) else {
                 // An ignored or excluded intermediate symlink is outside the
                 // captured tree and cannot safely participate in resolution.
@@ -475,9 +492,15 @@ fn safe_link(
             }
             target_components.append(&mut pending);
             pending = target_components;
+        } else if !pending.is_empty() && !metadata.is_dir() {
+            // A file cannot be traversed as a directory, even if a later
+            // lexical `..` would otherwise make the final path look safe.
+            return false;
         }
     }
-    true
+    // A dangling final link is not a closed captured input. The loop checks
+    // every ordinary component, while a link target may itself end at root.
+    resolved.as_os_str().is_empty() || fs::symlink_metadata(worktree.join(resolved)).is_ok()
 }
 
 #[cfg(unix)]

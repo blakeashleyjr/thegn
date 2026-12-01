@@ -11,10 +11,12 @@ inputs MUST never be included.
 
 Symlink validation MUST resolve intermediate links and reject targets that
 escape the root, enter a protected or explicitly excluded path, or depend on a
-symlink omitted from the capture. The capture MUST verify object digests before
-returning the root. It MUST compare the path inventory and input metadata
-across capture and report an error when it detects a concurrent edit, so the
-caller can retry instead of using a mixed snapshot.
+symlink omitted from the capture. It MUST reject dangling targets and any path
+that traverses a regular file as an intermediate component; each component is
+validated according to its actual filesystem role. The capture MUST verify
+object digests before returning the root. It MUST compare the path inventory
+and input metadata across capture and report an error when it detects a
+concurrent edit, so the caller can retry instead of using a mixed snapshot.
 
 #### Scenario: Capture a developer's dirty worktree
 
@@ -32,4 +34,10 @@ caller can retry instead of using a mixed snapshot.
 
 - **WHEN** a workspace symlink reaches a protected or explicitly excluded
   input through an intermediate symlink
+- **THEN** capture rejects the input root
+
+#### Scenario: A link target is dangling or traverses a file
+
+- **WHEN** a workspace symlink names a missing target or places a regular file
+  before another path component
 - **THEN** capture rejects the input root
