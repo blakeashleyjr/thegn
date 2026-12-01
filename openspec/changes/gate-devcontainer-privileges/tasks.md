@@ -11,8 +11,13 @@
 
 ## WS07-P0-04
 
-- [ ] Inspect merged configuration and created-container state using the shared
-      privilege request types.
+- [x] Pure parsers `requests_from_merged`, `requests_from_inspect` and
+      `compare` in `thegn-core`, failing closed on unparseable input.
+- [ ] Capture pinned `@devcontainers/cli` transcripts and check the parsers
+      against them.
+- [ ] Host wiring: merged pre-check before `up`, `--docker-path`, digest
+      pinning, bounded `up` stdout capture, post-`up` inspect, `rm -f` on
+      mismatch, native OCI fallback; document under "CLI provider checks".
 
 ## Validation
 

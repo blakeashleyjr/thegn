@@ -35,22 +35,32 @@ pub enum PrivilegeVerdict {
     Refused,
 }
 
-/// Extract privilege requests from the CLI's `mergedConfiguration` result.
+/// Input the privilege parsers could not interpret. Callers must treat it as
+/// a refusal: an unreadable merge or inspect result is never "no requests".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeParseError {
+    /// `read-configuration` output has no `mergedConfiguration` object.
+    MissingMergedConfiguration,
+    /// `inspect` output is not exactly one object with a `HostConfig` object.
+    MissingHostConfig,
+}
+
+/// Extract privilege requests from the CLI's
+/// `read-configuration --include-merged-configuration` output.
 /// `sockets` also carries the thegn control paths supplied by the host.
 pub fn requests_from_merged(
     merged: &Value,
     sockets: &[PathBuf],
-) -> Vec<(PrivilegeRequest, RequestOrigin)> {
-    let Some(config) = merged
+) -> Result<Vec<(PrivilegeRequest, RequestOrigin)>, PrivilegeParseError> {
+    let config = merged
         .get("mergedConfiguration")
         .filter(|value| value.is_object())
-        .or_else(|| merged.as_object().map(|_| merged))
-    else {
-        return Vec::new();
-    };
+        .ok_or(PrivilegeParseError::MissingMergedConfiguration)?;
     let repo = merged.get("configuration").and_then(Value::as_object);
-    let origin = |key: &str| {
-        if repo.is_some_and(|repo| repo.contains_key(key)) {
+    // RepoFile only when the repo file itself declares this exact value;
+    // anything else came from feature or image-label metadata.
+    let origin = |key: &str, item: Option<&str>| {
+        if repo.is_some_and(|repo| declares(repo.get(key), item)) {
             RequestOrigin::RepoFile
         } else {
             RequestOrigin::Feature("merged metadata".into())
@@ -58,23 +68,32 @@ pub fn requests_from_merged(
     };
     let mut requests = Vec::new();
     if config.get("privileged").and_then(Value::as_bool) == Some(true) {
-        requests.push((PrivilegeRequest::Privileged, origin("privileged")));
+        requests.push((PrivilegeRequest::Privileged, origin("privileged", None)));
     }
     push_strings(config.get("capAdd"), |value| {
-        requests.push((PrivilegeRequest::CapAdd(value), origin("capAdd")));
+        let origin = origin("capAdd", Some(value.as_str()));
+        requests.push((PrivilegeRequest::CapAdd(value), origin));
     });
     push_strings(config.get("securityOpt"), |value| {
-        requests.push((PrivilegeRequest::SecurityOpt(value), origin("securityOpt")));
+        let origin = origin("securityOpt", Some(value.as_str()));
+        requests.push((PrivilegeRequest::SecurityOpt(value), origin));
     });
     if config.get("init").and_then(Value::as_bool) == Some(true) {
-        requests.push((PrivilegeRequest::Init, origin("init")));
+        requests.push((PrivilegeRequest::Init, origin("init", None)));
     }
-    push_strings(config.get("entrypoint"), |value| {
-        requests.push((PrivilegeRequest::Entrypoint(value), origin("entrypoint")));
-    });
+    // The CLI merges per-feature `entrypoint` values into `entrypoints`.
+    for key in ["entrypoint", "entrypoints"] {
+        push_strings(config.get(key), |value| {
+            let origin = origin("entrypoint", Some(value.as_str()));
+            requests.push((PrivilegeRequest::Entrypoint(value), origin));
+        });
+    }
     if let Some(run_args) = config.get("runArgs").and_then(Value::as_array) {
         for value in run_args.iter().filter_map(Value::as_str) {
-            requests.push((PrivilegeRequest::RunArg(value.into()), origin("runArgs")));
+            requests.push((
+                PrivilegeRequest::RunArg(value.into()),
+                origin("runArgs", Some(value)),
+            ));
         }
     }
     if let Some(mounts) = config.get("mounts").and_then(Value::as_array) {
@@ -82,18 +101,41 @@ pub fn requests_from_merged(
             if let Some(source) = mount_source(mount)
                 && protected_source(&source, sockets)
             {
-                requests.push((PrivilegeRequest::EngineSocket(source), origin("mounts")));
+                let in_repo = repo
+                    .and_then(|repo| repo.get("mounts"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|mounts| {
+                        mounts
+                            .iter()
+                            .any(|m| mount_source(m).as_ref() == Some(&source))
+                    });
+                let origin = if in_repo {
+                    RequestOrigin::RepoFile
+                } else {
+                    RequestOrigin::Feature("merged metadata".into())
+                };
+                requests.push((PrivilegeRequest::EngineSocket(source), origin));
             }
         }
     }
-    requests
+    Ok(requests)
 }
 
-/// Extract privilege requests from Docker-compatible `inspect` JSON.
-pub fn requests_from_inspect(inspect: &Value, sockets: &[PathBuf]) -> Vec<PrivilegeRequest> {
-    let Some(host) = inspect.get("HostConfig") else {
-        return Vec::new();
+/// Extract privilege requests from Docker-compatible `inspect` JSON. Accepts
+/// the engine's one-element array or the bare object.
+pub fn requests_from_inspect(
+    inspect: &Value,
+    sockets: &[PathBuf],
+) -> Result<Vec<PrivilegeRequest>, PrivilegeParseError> {
+    let inspect = match inspect {
+        Value::Array(items) if items.len() == 1 => &items[0],
+        Value::Array(_) => return Err(PrivilegeParseError::MissingHostConfig),
+        other => other,
     };
+    let host = inspect
+        .get("HostConfig")
+        .filter(|value| value.is_object())
+        .ok_or(PrivilegeParseError::MissingHostConfig)?;
     let mut requests = Vec::new();
     if host.get("Privileged").and_then(Value::as_bool) == Some(true) {
         requests.push(PrivilegeRequest::Privileged);
@@ -128,7 +170,7 @@ pub fn requests_from_inspect(inspect: &Value, sockets: &[PathBuf]) -> Vec<Privil
             }
         }
     }
-    requests
+    Ok(requests)
 }
 
 /// Refuse every request outside the approved set, with W1's benign `Init`
@@ -141,6 +183,17 @@ pub fn compare(requests: &[PrivilegeRequest], approved: &[PrivilegeRequest]) -> 
         PrivilegeVerdict::Allowed
     } else {
         PrivilegeVerdict::Refused
+    }
+}
+
+fn declares(repo_value: Option<&Value>, item: Option<&str>) -> bool {
+    match (repo_value, item) {
+        (Some(Value::Bool(true)), None) => true,
+        (Some(Value::String(value)), Some(item)) => value == item,
+        (Some(Value::Array(values)), Some(item)) => {
+            values.iter().any(|value| value.as_str() == Some(item))
+        }
+        _ => false,
     }
 }
 
@@ -182,10 +235,10 @@ mod tests {
     #[test]
     fn merged_privileged_from_feature_refused() {
         let merged = json!({
-            "configuration": { "image": "example" },
+            "configuration": { "image": "example", "privileged": false },
             "mergedConfiguration": { "privileged": true }
         });
-        let requests = requests_from_merged(&merged, &[]);
+        let requests = requests_from_merged(&merged, &[]).unwrap();
         assert_eq!(requests[0].0, PrivilegeRequest::Privileged);
         assert!(matches!(requests[0].1, RequestOrigin::Feature(_)));
         assert_eq!(
@@ -202,7 +255,7 @@ mod tests {
                 "mounts": ["type=bind,source=/run/docker.sock,target=/var/run/docker.sock"]
             }
         });
-        let requests = requests_from_merged(&merged, std::slice::from_ref(&socket));
+        let requests = requests_from_merged(&merged, std::slice::from_ref(&socket)).unwrap();
         assert!(
             requests
                 .iter()
@@ -217,7 +270,7 @@ mod tests {
     #[test]
     fn merged_capadd_sys_ptrace_needs_grant() {
         let merged = json!({ "mergedConfiguration": { "capAdd": ["SYS_PTRACE"] } });
-        let requests = requests_from_merged(&merged, &[]);
+        let requests = requests_from_merged(&merged, &[]).unwrap();
         assert_eq!(requests[0].0, PrivilegeRequest::CapAdd("SYS_PTRACE".into()));
         assert_eq!(
             compare(&[requests[0].0.clone()], &[]),
@@ -231,9 +284,43 @@ mod tests {
 
     #[test]
     fn merged_unparseable_makes_cli_ineligible() {
-        let requests = requests_from_merged(&json!({ "configuration": {} }), &[]);
-        assert!(requests.is_empty());
-        assert!(requests_from_merged(&json!(null), &[]).is_empty());
+        // Output without a merged object (old CLI lacking the flag, or
+        // garbage) must be an error, never "no requests".
+        for merged in [
+            json!({ "configuration": { "privileged": false } }),
+            json!({ "mergedConfiguration": "privileged" }),
+            json!(null),
+        ] {
+            assert_eq!(
+                requests_from_merged(&merged, &[]),
+                Err(PrivilegeParseError::MissingMergedConfiguration)
+            );
+        }
+    }
+
+    #[test]
+    fn merged_entrypoints_from_features_are_requests() {
+        let merged = json!({ "mergedConfiguration": { "entrypoints": ["/feature/start.sh"] } });
+        let requests = requests_from_merged(&merged, &[]).unwrap();
+        assert_eq!(
+            requests[0].0,
+            PrivilegeRequest::Entrypoint("/feature/start.sh".into())
+        );
+    }
+
+    #[test]
+    fn inspect_array_output_is_parsed_and_malformed_is_error() {
+        let inspect = json!([{ "HostConfig": { "Privileged": true } }]);
+        assert_eq!(
+            requests_from_inspect(&inspect, &[]),
+            Ok(vec![PrivilegeRequest::Privileged])
+        );
+        for bad in [json!([]), json!([{}, {}]), json!({}), json!(null)] {
+            assert_eq!(
+                requests_from_inspect(&bad, &[]),
+                Err(PrivilegeParseError::MissingHostConfig)
+            );
+        }
     }
 
     #[test]
@@ -242,7 +329,7 @@ mod tests {
             "Privileged": true,
             "Devices": [{ "PathOnHost": "/dev/kvm" }]
         }});
-        let requests = requests_from_inspect(&inspect, &[]);
+        let requests = requests_from_inspect(&inspect, &[]).unwrap();
         assert!(requests.contains(&PrivilegeRequest::Privileged));
         assert!(requests.contains(&PrivilegeRequest::Device("/dev/kvm".into())));
         assert_eq!(compare(&requests, &[]), PrivilegeVerdict::Refused);
