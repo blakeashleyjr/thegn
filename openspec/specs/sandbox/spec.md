@@ -990,6 +990,10 @@ lease before inspecting or publishing cache contents. Lease acquisition SHALL
 be bounded and portable across supported host shells; a busy, invalid, or
 symlinked lease SHALL fail provisioning rather than permit an unserialized
 build. The lease SHALL be released on normal exit and handled signals.
+The ready marker SHALL bind the exact synthesized `flake.nix` and
+`flake.lock` bytes as well as the content digest. Pane-entry reuse checks SHALL
+fail closed when either file is missing, symlinked, or changed since the
+generation was warmed.
 
 #### Scenario: A python repo without nix gets a devshell
 
