@@ -862,13 +862,17 @@ the title, cwd, exit status, echo latency and a leak check after close. It takes
 the env as an argument:
 
 ```
-THEGN_CHANNEL=dev test/remote-parity.sh --env <name> --i-accept-spend [--keep-going] [--samples N] [--idle-probe] [--startup-only [--fill-spare]] [--tui-probe]
+THEGN_CHANNEL=stable test/remote-parity.sh --env <name> --i-accept-spend [--keep-going] [--samples N] [--idle-probe] [--startup-only [--fill-spare]] [--tui-probe]
 ```
 
 Without flags it only prints its plan and creates nothing. `--self-test` runs
 the same cases with a local pane on both sides, using no provider and no
 network. `just remote-parity` runs it. Each case prints PASS, WARN or FAIL;
 THE-2450 is reported as a WARN.
+
+Use `THEGN_CHANNEL=stable` for an SSH or mosh environment. Provider parity
+still follows the channel's provider support, so the dev channel remains the
+default for experimental providers.
 
 - `--startup-only` measures only the cold and warm time to a first prompt.
 - `--fill-spare` (needs `--startup-only`) also measures a warm-spare claim and

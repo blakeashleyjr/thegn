@@ -10,6 +10,20 @@ mkdir -p "$TMP/bin"
 cat >"$TMP/bin/thegn" <<'STUB'
 #!/usr/bin/env bash
 printf 'thegn %s\n' "$*" >>"$STUB_LOG"
+if [ "${STABLE_STUB:-}" = 1 ]; then
+  case "$*" in
+  "doctor --json")
+    printf '%s\n' '{"remote_live":[{"env":"box","token_resolves":true,"provider":"ssh"}]}'
+    exit 0
+    ;;
+  "config get env.box --json")
+    printf '%s\n' '{"placement":"ssh","ssh":{"host":"user@example.invalid","transport":"mosh"}}'
+    exit 0
+    ;;
+  "config get daemon.socket") exit 0 ;;
+  "env down --force") exit 0 ;;
+  esac
+fi
 exit 97
 STUB
 cat >"$TMP/bin/curl" <<'STUB'
@@ -33,5 +47,18 @@ set -e
 [ "$rc" -eq 2 ]
 grep -Fq "refusing: missing --env --i-accept-spend" "$TMP/refused.out"
 [ ! -s "$TMP/calls.log" ]
+
+stable_calls="$TMP/stable-calls.log"
+: >"$stable_calls"
+set +e
+THEGN_BIN="$TMP/bin/thegn" STUB_LOG="$stable_calls" STABLE_STUB=1 \
+  THEGN_CHANNEL=stable bash "$SCRIPT" --env box --i-accept-spend \
+  >"$TMP/stable.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 97 ]
+grep -Fq "PROVIDER=ssh" "$TMP/stable.out"
+! grep -Fq "THEGN_CHANNEL=dev is required" "$TMP/stable.out"
+grep -Fq "thegn env set box" "$stable_calls"
 
 echo "remote-parity-startup-test: PASS"
