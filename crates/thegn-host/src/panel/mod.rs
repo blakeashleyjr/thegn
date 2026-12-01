@@ -1367,8 +1367,10 @@ pub struct PanelUi {
     pub tasks_cursor: usize,
     /// Active free-text filter query for the Issues section (`/` mode).
     pub issues_filter: String,
-    /// Optional project/sprint ID filter for the Issues section (`f` key cycles).
-    pub issues_project_filter: Option<String>,
+    /// Optional account/project board filter for the Issues section (`p` cycles).
+    /// Account is part of the identity because separate Kaneo instances may
+    /// reuse project IDs.
+    pub issues_project_filter: Option<(String, String)>,
     /// Team-key scope for the Issues section (`T` key cycles). `None` = the
     /// default scope (the active worktree's team, else the commonest team);
     /// `Some("")` = every team; `Some(key)` = that team only.

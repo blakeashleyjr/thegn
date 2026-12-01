@@ -130,7 +130,7 @@ pub(crate) fn next_team_scope(
 pub(crate) fn sorted_filtered_issues_scoped<'a>(
     data: &'a crate::panel::PanelData,
     query: &str,
-    project: Option<&str>,
+    project: Option<&(String, String)>,
     team: Option<&str>,
 ) -> Vec<&'a Issue> {
     let query = query.to_lowercase();
@@ -144,8 +144,10 @@ pub(crate) fn sorted_filtered_issues_scoped<'a>(
                     return false;
                 }
             }
-            if let Some(pid) = project
-                && (i.provider != "kaneo" || !i.project_ids.iter().any(|p| p == pid))
+            if let Some((account, pid)) = project
+                && (i.provider != "kaneo"
+                    || i.account.as_deref() != Some(account.as_str())
+                    || !i.project_ids.iter().any(|p| p == pid))
             {
                 return false;
             }
@@ -174,7 +176,7 @@ pub(crate) fn issue_at_cursor<'a>(
     sorted_filtered_issues_scoped(
         panel,
         &ui.issues_filter,
-        ui.issues_project_filter.as_deref(),
+        ui.issues_project_filter.as_ref(),
         effective_team(panel, ui).as_deref(),
     )
     .into_iter()
@@ -185,7 +187,7 @@ pub(super) fn sorted_issues<'a>(ctx: &'a SectionCtx) -> Vec<&'a Issue> {
     sorted_filtered_issues_scoped(
         &ctx.model.panel,
         &ctx.ui.issues_filter,
-        ctx.ui.issues_project_filter.as_deref(),
+        ctx.ui.issues_project_filter.as_ref(),
         effective_team(&ctx.model.panel, ctx.ui).as_deref(),
     )
 }
@@ -540,8 +542,8 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         let filter_tag = ctx
             .ui
             .issues_project_filter
-            .as_deref()
-            .map(|p| format!(" [{p}]"))
+            .as_ref()
+            .map(|(account, project)| format!(" [{account}/{project}]"))
             .unwrap_or_default();
         let filter_tag = format!("{filter_tag}{}", team_tag(&ctx.model.panel, ctx.ui));
         format!("{sigils} {names}  {open} open / {total}{filter_tag}")
@@ -982,17 +984,40 @@ mod tests {
         let data = panel_with(vec![
             Issue {
                 provider: "kaneo".into(),
+                account: Some("work".into()),
                 ..issue("APP-1", IssuePriority::High, IssueStatus::Todo, "proj-a")
             },
             Issue {
                 provider: "kaneo".into(),
+                account: Some("work".into()),
                 ..issue("APP-2", IssuePriority::High, IssueStatus::Todo, "proj-b")
             },
         ]);
         // Project filter narrows to a single issue.
-        let by_project = sorted_filtered_issues_scoped(&data, "", Some("proj-b"), None);
+        let by_project =
+            sorted_filtered_issues_scoped(&data, "", Some(&("work".into(), "proj-b".into())), None);
         assert_eq!(by_project.len(), 1);
         assert_eq!(by_project[0].id, "APP-2");
+        let same_project_other_account = Issue {
+            provider: "kaneo".into(),
+            account: Some("home".into()),
+            ..issue("APP-3", IssuePriority::High, IssueStatus::Todo, "proj-b")
+        };
+        let with_other_account = panel_with(
+            [
+                data.tracker_issues.clone(),
+                vec![same_project_other_account],
+            ]
+            .concat(),
+        );
+        let by_account_project = sorted_filtered_issues_scoped(
+            &with_other_account,
+            "",
+            Some(&("work".into(), "proj-b".into())),
+            None,
+        );
+        assert_eq!(by_account_project.len(), 1);
+        assert_eq!(by_account_project[0].id, "APP-2");
         // Text query matches on number/title.
         let by_query = sorted_filtered_issues_scoped(&data, "app-1", None, None);
         assert_eq!(by_query.len(), 1);
