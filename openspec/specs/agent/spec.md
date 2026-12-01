@@ -835,3 +835,25 @@ notification inbox, and in tracked dispatch history when tracking is enabled.
 - GIVEN a remote env has no `agent_failover` setting
 - WHEN a headless agent launch cannot bring up that env
 - THEN the launch fails without selecting a local env
+
+### Requirement: Agent result tolerates transient native roster gaps
+
+`agent result` SHALL retry a missing session against the same configured
+daemon for a bounded interval before reporting `unknown`. A session absent
+after that interval remains `unknown`; absence alone SHALL NOT be reported as
+a process exit.
+
+#### Scenario: Concurrent native launch becomes visible after a roster gap
+
+- GIVEN `agent run` has returned a session id and its dispatch row is visible
+- WHEN `agent result --session <id>` sees the session absent from the daemon's
+  roster, then sees it in a later roster read before the bounded deadline
+- THEN the result reports that session as `running` or `exited` according to
+  the daemon's live or terminal record
+
+#### Scenario: Session remains absent after bounded retries
+
+- WHEN every roster read within the bounded interval omits the requested
+  session
+- THEN the result reports `unknown` with a retryable exit code and does not
+  claim that the process exited
