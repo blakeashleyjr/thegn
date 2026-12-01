@@ -175,6 +175,45 @@ pub struct PreparedBinding {
     generation: u64,
 }
 
+/// Resources from the previous binding remain owned together while its panes
+/// are being reaped. Keep this value until cleanup for `generation` completes;
+/// dropping it closes that generation's storage handle.
+#[must_use = "keep the draining binding until its panes have been reaped"]
+pub struct DrainingBinding {
+    subprofile: String,
+    generation: u64,
+    panes: Vec<u32>,
+    db: Option<Db>,
+}
+
+impl DrainingBinding {
+    pub fn subprofile(&self) -> &str {
+        &self.subprofile
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pane_ids(&self) -> &[u32] {
+        &self.panes
+    }
+
+    #[cfg(test)]
+    fn storage_is_open(&self) -> bool {
+        self.db.is_some()
+    }
+}
+
+/// Result of an atomic binding commit. The new generation is active, while the
+/// optional previous binding remains owned by `draining` until the caller
+/// finishes reaping its panes.
+#[must_use = "inspect and drain the previous generation after a subprofile switch"]
+pub struct SubprofileTransition {
+    pub active_generation: u64,
+    pub draining: Option<DrainingBinding>,
+}
+
 /// A refused binding operation: the prepared binding (or pane adoption) was
 /// issued against a generation the subsystem has since left.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,14 +297,15 @@ pub trait Subsystem {
     /// Open and validate storage for a prospective binding without changing
     /// this subsystem's current identity, storage, or panes.
     fn prepare(&self, subprofile: &str) -> Result<PreparedBinding>;
-    /// Install a prepared binding and return the old pane ids for reaping.
+    /// Install a prepared binding and return the previous generation, storage,
+    /// and pane ids together for draining.
     /// Refused with [`BindingRefusal::StalePrepared`] when the binding was
     /// prepared against an older generation.
     fn commit(
         &mut self,
         subprofile: &str,
         prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal>;
+    ) -> Result<SubprofileTransition, BindingRefusal>;
     /// Relinquish this subsystem's live resources: drop its storage handle and
     /// return the pane ids the caller must reap (the loop kills them). Idempotent.
     fn teardown(&mut self) -> Vec<u32>;
@@ -308,8 +348,11 @@ impl Subsystem for WorkspaceSubsystem {
         &mut self,
         _subprofile: &str,
         _prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal> {
-        Ok(Vec::new())
+    ) -> Result<SubprofileTransition, BindingRefusal> {
+        Ok(SubprofileTransition {
+            active_generation: 0,
+            draining: None,
+        })
     }
     fn teardown(&mut self) -> Vec<u32> {
         Vec::new()
@@ -407,7 +450,7 @@ impl Subsystem for StubSubsystem {
     }
     fn bind(&mut self, subprofile: &str) -> Result<()> {
         let prepared = self.prepare(subprofile)?;
-        self.commit(subprofile, prepared)?;
+        let _transition = self.commit(subprofile, prepared)?;
         Ok(())
     }
     fn prepare(&self, subprofile: &str) -> Result<PreparedBinding> {
@@ -430,17 +473,30 @@ impl Subsystem for StubSubsystem {
         &mut self,
         subprofile: &str,
         prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal> {
+    ) -> Result<SubprofileTransition, BindingRefusal> {
         if prepared.generation != self.generation {
             return Err(BindingRefusal::StalePrepared {
                 prepared_for: prepared.generation,
                 current: self.generation,
             });
         }
-        self.db = Some(prepared.db);
+        let previous_db = self.db.replace(prepared.db);
+        let previous_subprofile = self.active.clone();
+        let previous_generation = self.generation;
+        let previous_panes = std::mem::take(&mut self.panes);
         self.active = subprofile.to_string();
         self.generation += 1;
-        Ok(std::mem::take(&mut self.panes))
+        let draining =
+            (previous_db.is_some() || !previous_panes.is_empty()).then_some(DrainingBinding {
+                subprofile: previous_subprofile,
+                generation: previous_generation,
+                panes: previous_panes,
+                db: previous_db,
+            });
+        Ok(SubprofileTransition {
+            active_generation: self.generation,
+            draining,
+        })
     }
     fn teardown(&mut self) -> Vec<u32> {
         if self.db.is_some() {
@@ -480,10 +536,14 @@ impl Subsystems {
     }
 
     /// Switch `name` to `subprofile`, in-process: prepare its storage, then
-    /// commit (returning the old pane ids the caller must kill). Every OTHER
-    /// subsystem — notably `workspace` — is untouched. Errors if the subsystem
-    /// is unknown or does not support subprofiles.
-    pub fn switch_subprofile(&mut self, name: &str, subprofile: &str) -> Result<Vec<u32>> {
+    /// commit (returning the previous generation for caller-managed draining).
+    /// Every other subsystem — notably `workspace` — is untouched. Errors if
+    /// the subsystem is unknown or does not support subprofiles.
+    pub fn switch_subprofile(
+        &mut self,
+        name: &str,
+        subprofile: &str,
+    ) -> Result<SubprofileTransition> {
         let sub = self
             .get_mut(name)
             .ok_or_else(|| anyhow::anyhow!("unknown subsystem {name:?}"))?;
@@ -491,8 +551,7 @@ impl Subsystems {
             anyhow::bail!("subsystem {name:?} does not support subprofiles");
         }
         let prepared = sub.prepare(subprofile)?;
-        let doomed = sub.commit(subprofile, prepared)?;
-        Ok(doomed)
+        Ok(sub.commit(subprofile, prepared)?)
     }
 }
 
@@ -556,7 +615,7 @@ mod tests {
             subsystems.get_mut("comms").unwrap().status(),
             SubprofileStatus::Active("work".into())
         );
-        subsystems.switch_subprofile("comms", "home").unwrap();
+        let _first = subsystems.switch_subprofile("comms", "home").unwrap();
         assert_eq!(
             subsystems.get_mut("comms").unwrap().status(),
             SubprofileStatus::Active("home".into())
@@ -577,16 +636,17 @@ mod tests {
             ],
         };
         // Bind comms to work + give it panes.
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
         // Switching to personal reaps work's panes and rebinds.
-        let doomed = subs.switch_subprofile("comms", "personal").unwrap();
-        assert_eq!(
-            doomed,
-            vec![3, 4],
-            "old subprofile's panes are returned for reaping"
-        );
+        let transition = subs.switch_subprofile("comms", "personal").unwrap();
+        assert_eq!(transition.active_generation, 2);
+        let draining = transition.draining.expect("previous binding drains");
+        assert_eq!(draining.subprofile(), "work");
+        assert_eq!(draining.generation(), 1);
+        assert_eq!(draining.pane_ids(), &[3, 4]);
+        assert!(draining.storage_is_open());
         assert_eq!(
             subs.get_mut("comms").unwrap().active_subprofile(),
             "personal"
@@ -619,7 +679,7 @@ mod tests {
                 generation: 0,
             })],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
         let broken = root
@@ -666,7 +726,7 @@ mod tests {
         let mut subs = Subsystems {
             subsystems: vec![Box::new(StubSubsystem::in_memory("comms"))],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
 
@@ -685,7 +745,7 @@ mod tests {
         let mut subs = Subsystems {
             subsystems: vec![Box::new(StubSubsystem::in_memory("comms"))],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
 
@@ -850,13 +910,13 @@ mod tests {
         // Another switch intervenes (generation 2)…
         s.bind("other").unwrap();
         // …so committing the stale prepared binding is refused.
-        assert_eq!(
+        assert!(matches!(
             s.commit("home", prepared),
             Err(BindingRefusal::StalePrepared {
                 prepared_for: 1,
                 current: 2
             })
-        );
+        ));
         assert_eq!(s.active_subprofile(), "other");
         assert_eq!(s.status(), SubprofileStatus::Active("other".into()));
         assert_eq!(s.pane_ids(), Vec::<u32>::new());
@@ -869,13 +929,13 @@ mod tests {
         s.bind("work").unwrap();
         let prepared = s.prepare("home").unwrap(); // stamped generation 1
         s.teardown(); // generation 2, storage closed
-        assert_eq!(
+        assert!(matches!(
             s.commit("home", prepared),
             Err(BindingRefusal::StalePrepared {
                 prepared_for: 1,
                 current: 2
             })
-        );
+        ));
         assert_eq!(s.status(), SubprofileStatus::Unbound);
     }
 
@@ -886,7 +946,8 @@ mod tests {
         assert!(s.adopt_pane_in_generation(1, 5).is_ok());
         assert_eq!(s.pane_ids(), vec![5]);
         // Switching to another subprofile reaps pane 5 and bumps to 2.
-        assert_eq!(s.commit("home", s.prepare("home").unwrap()), Ok(vec![5]));
+        let transition = s.commit("home", s.prepare("home").unwrap()).unwrap();
+        assert_eq!(transition.draining.as_ref().unwrap().pane_ids(), &[5]);
         assert!(s.pane_ids().is_empty());
         // A pane spawned against generation 1 is refused under generation 2.
         assert_eq!(

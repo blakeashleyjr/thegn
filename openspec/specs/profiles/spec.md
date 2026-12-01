@@ -81,11 +81,23 @@ workspace files or source-profile identity bindings.
 
 A subprofile switch SHALL re-scope a single subsystem (its storage handle, credential scope, and pane set) without touching other subsystems, and MUST NOT introduce any polling.
 
+When a switch commits, it SHALL return the previous generation's storage handle
+and pane IDs together as a draining binding. The caller SHALL retain that
+binding until cleanup of those panes completes; a preparation failure SHALL
+leave the current binding and its ownership unchanged.
+
 #### Scenario: Comms switch leaves workspace untouched
 
 - **WHEN** the comms subsystem switches from `work` to `personal`
 - **THEN** comms panes and DB handle rebind while the workspace subsystem's panes
   and state are unaffected and no idle wakeups are added
+
+#### Scenario: Previous generation remains owned during pane cleanup
+
+- **WHEN** comms commits a switch from `work` to `personal`
+- **THEN** the transition result identifies the active generation and carries
+  the `work` generation's storage handle and pane IDs until the caller finishes
+  reaping those panes
 
 ### Requirement: A session move transfers the selected worktree state cold
 
