@@ -946,6 +946,13 @@
       ]
     },
     {
+      "issue": "THE-2541",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "existing-scoped-control-origin"
+      ]
+    },
+    {
       "issue": "THE-2566",
       "project": "Workspace Product & Observability",
       "changes": [

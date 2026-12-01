@@ -1,5 +1,7 @@
 # Existing scoped control origin
 
+Linear: THE-2541 (Client API & Remote Access).
+
 ## Why
 
 The control client already accepts an explicit address and bearer token, but

@@ -1246,6 +1246,18 @@
       "summary": "LOC and disk measurement lanes sleep while unchanged, using watcher events and a ten-minute disk backoff."
     },
     {
+      "change": "existing-scoped-control-origin",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2541",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Route TUI daemon-backed panes and attach probes through the selected scoped control peer; host verification remains open."
+    },
+    {
       "change": "expand-media-surfaces",
       "lifecycle": "proposed",
       "disposition": "superseded-retire",
