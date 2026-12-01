@@ -308,6 +308,31 @@ mod tests {
     }
 
     #[test]
+    fn populate_notifications_carries_only_failed_inbox_accounts() {
+        let db = Db::open_memory().unwrap();
+        db.put_inbox_state(&thegn_core::db_inbox::InboxAccountState {
+            account: "work".into(),
+            last_error: "authentication failed".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_inbox_state(&thegn_core::db_inbox::InboxAccountState {
+            account: "personal".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+
+        assert_eq!(
+            panel.inbox_errors,
+            [("work".into(), "authentication failed".into())]
+        );
+    }
+
+    #[test]
     fn last_logged_error_count_parses_newest_first() {
         // `get_all_notifications` returns newest-first; the first `log:thegn`
         // match is authoritative.

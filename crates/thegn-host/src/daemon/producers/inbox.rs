@@ -557,6 +557,31 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_refresh_clears_the_previous_account_error() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work"]);
+        run(&cfg, 0, Ok(page(0..1)));
+        run(&cfg, 300_000, Err(InboxError::Auth("expired token".into())));
+        let db = Db::open().unwrap();
+        assert_eq!(
+            db.inbox_state("work").unwrap().unwrap().last_error,
+            "authentication failed"
+        );
+
+        run(&cfg, 600_000, Ok(page(0..1)));
+        assert!(
+            db.inbox_state("work")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_disabled_accounts_state_is_pruned() {
         let _serial = SERIAL
             .lock()
