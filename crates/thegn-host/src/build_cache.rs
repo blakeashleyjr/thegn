@@ -566,12 +566,56 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
             "{:x}",
             Sha256::digest(repo_root.as_os_str().as_encoded_bytes())
         );
+        let target = Path::new(&shared_root).join(format!("worktree-{}", &worktree_key[..16]));
+        if let Err(error) = prepare_shared_target_lane(&target, repo_root) {
+            tracing::warn!(
+                target: "thegn::build_cache",
+                path = %target.display(),
+                %error,
+                "could not write shared target owner marker; disk reclamation will retain this lane"
+            );
+        }
         out.push((
             "CARGO_TARGET_DIR".to_string(),
-            format!("{shared_root}/worktree-{}", &worktree_key[..16]),
+            target.to_string_lossy().into_owned(),
         ));
     }
     out
+}
+
+/// Create the per-worktree Cargo target lane and atomically claim it before
+/// Cargo is given the path. A bad or differently owned marker is preserved so
+/// disk reclamation cannot mistake an existing lane for this worktree's.
+fn prepare_shared_target_lane(target: &Path, repo_root: &Path) -> std::io::Result<()> {
+    let creator_path = repo_root.canonicalize()?.to_string_lossy().into_owned();
+    let lane = thegn_core::disk::read_lane_owner(target).map_err(std::io::Error::other)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let created_at = match lane {
+        Some(owner) if owner.creator_path == creator_path && owner.worktree_id == creator_path => {
+            owner.created_at
+        }
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "target lane already has a different owner",
+            ));
+        }
+        None => now,
+    };
+
+    std::fs::create_dir_all(target)?;
+    thegn_core::disk::write_lane_owner(
+        target,
+        &thegn_core::disk::LaneOwner {
+            creator_path: creator_path.clone(),
+            worktree_id: creator_path,
+            created_at,
+            last_used_at: now,
+        },
+    )
 }
 
 /// Explain target-directory settings. This is deliberately a pure config
@@ -718,45 +762,64 @@ mod tests {
 
     #[test]
     fn build_env_vars_injects_shared_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
         let mut cfg = Config::default();
         cfg.disk.shared_target_dir = "shared-target".into();
-        let env = build_env_vars(&cfg, Path::new("/repo"));
+        let env = build_env_vars(&cfg, &repo);
+        let shared_target = repo.join("shared-target").join(format!(
+            "worktree-{}",
+            &format!("{:x}", Sha256::digest(repo.as_os_str().as_encoded_bytes()))[..16]
+        ));
         // The configured shared directory provides one base, with local crate
         // outputs isolated by worktree so Cargo cannot reuse another checkout's rlib.
         assert!(env.contains(&(
             "CARGO_TARGET_DIR".to_string(),
-            format!(
-                "/repo/shared-target/worktree-{}",
-                &format!("{:x}", Sha256::digest(b"/repo"))[..16]
-            )
+            shared_target.to_string_lossy().into_owned()
         )));
         // sccache off → no RUSTC_WRAPPER regardless of PATH.
         assert!(!env.iter().any(|(k, _)| k == "RUSTC_WRAPPER"));
 
         // Absolute shared roots are also partitioned by checkout.
-        cfg.disk.shared_target_dir = "/abs/target".into();
-        let env = build_env_vars(&cfg, Path::new("/repo"));
-        assert!(env.contains(&(
-            "CARGO_TARGET_DIR".to_string(),
-            format!(
-                "/abs/target/worktree-{}",
-                &format!("{:x}", Sha256::digest(b"/repo"))[..16]
-            )
-        )));
+        let absolute_root = temp.path().join("abs-target");
+        cfg.disk.shared_target_dir = absolute_root.to_string_lossy().into_owned();
+        let env = build_env_vars(&cfg, &repo);
+        assert!(
+            env.contains(&(
+                "CARGO_TARGET_DIR".to_string(),
+                absolute_root
+                    .join(shared_target.file_name().unwrap())
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
     }
 
     #[test]
     fn shared_target_isolated_between_worktrees_but_shared_for_same_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_a = temp.path().join("repo/worktree-a");
+        let repo_b = temp.path().join("repo/worktree-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
         let mut cfg = Config::default();
-        cfg.disk.shared_target_dir = "/cache/thegn".into();
+        cfg.disk.shared_target_dir = temp
+            .path()
+            .join("cache/thegn")
+            .to_string_lossy()
+            .into_owned();
 
-        let target_a = build_env_vars(&cfg, Path::new("/repo/worktree-a"));
-        let target_a_again = build_env_vars(&cfg, Path::new("/repo/worktree-a"));
-        let target_b = build_env_vars(&cfg, Path::new("/repo/worktree-b"));
+        let target_a = build_env_vars(&cfg, &repo_a);
+        let target_a_again = build_env_vars(&cfg, &repo_a);
+        let target_b = build_env_vars(&cfg, &repo_b);
 
         assert_eq!(target_a, target_a_again);
         assert_ne!(target_a, target_b);
-        assert!(target_a[0].1.starts_with("/cache/thegn/worktree-"));
+        assert!(target_a[0].1.starts_with(&format!(
+            "{}/worktree-",
+            temp.path().join("cache/thegn").display()
+        )));
     }
 
     #[test]
