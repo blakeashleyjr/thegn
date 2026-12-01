@@ -113,6 +113,10 @@ pub(crate) enum SessionMsg {
     Kill,
 }
 
+/// Test-only: flood PTY turn counter plus (service, flood turns) samples for the quiet actor.
+#[cfg(test)]
+type FairnessObserver = (Arc<AtomicUsize>, Arc<Mutex<Vec<(&'static str, usize)>>>);
+
 /// The answer to [`SessionMsg::Probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeReply {
@@ -224,7 +228,7 @@ pub(crate) struct SessionActor {
     /// Test-only observation point for measuring a quiet actor against a
     /// flooding actor's PTY turns.
     #[cfg(test)]
-    test_fairness_observer: Option<(Arc<AtomicUsize>, Arc<Mutex<Vec<(&'static str, usize)>>>)>,
+    test_fairness_observer: Option<FairnessObserver>,
     events: broadcast::Sender<Arc<EventFrame>>,
     idle_tx: mpsc::UnboundedSender<IdleTransition>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, super::service::SessionEntry>>>,
@@ -2459,7 +2463,7 @@ mod tests {
                 "quiet {service} waited through {flood_turns} flood PTY turns; bound is {FLOOD_TURN_BOUND}"
             );
         }
-        println!("quiet session service turn counts: {observed:?}");
+        tracing::info!("quiet session service turn counts: {observed:?}");
 
         flood
             .harness
