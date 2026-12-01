@@ -101,6 +101,36 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
 
+### Requirement: Autonomous workers use one credential-free boundary
+
+Issue, merge, PR, CI, and review handoffs SHALL use the shared autonomous
+worker profile by default: credential-free environment, sealed HOME, no
+network, exact task-worktree filesystem scope plus immutable tooling, and a
+minimum `shared-kernel` isolation floor with fail-closed admission. Host HOME,
+credential files, Git global/system config, agent/keychain/control sockets,
+cloud/container credential paths, proxy tokens, unrelated repositories, and
+runtime state SHALL not be inherited. Prompt fields and checked-out content
+SHALL be treated as hostile data and SHALL not change the profile.
+
+#### Scenario: Autonomous worker has no ambient host channels
+
+- **WHEN** an autonomous handoff is admitted with default policy
+- **THEN** the worker sees only its task worktree and immutable tooling, cannot
+  reach host HOME, credential/config directories, control sockets, or network,
+  and Git uses isolated config with credential helpers disabled
+
+#### Scenario: Missing isolation holds the handoff
+
+- **WHEN** the required autonomous profile or minimum isolation floor cannot be
+  established on Unix, Windows, local, SSH, provider, or degraded paths
+- **THEN** the handoff is held as infrastructure and no host fallback runs
+
+#### Scenario: Opt-out is explicit
+
+- **WHEN** a trusted operator explicitly disables the worker sandbox or floor
+- **THEN** the run is marked as a degraded credential-free host path and the
+  opt-out cannot be supplied by checked-out repository content
+
 ### Requirement: Portable sandbox intents use a pinned, path-free wire
 
 A portable sandbox launch intent SHALL use wire version 1 until a separately

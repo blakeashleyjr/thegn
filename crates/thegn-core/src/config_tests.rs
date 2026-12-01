@@ -4080,6 +4080,9 @@ fn merge_queue_overlay_is_empty_only_when_nothing_is_set() {
 #[test]
 fn merge_queue_agent_handoff_defaults_are_inert() {
     let d = MergeQueueConfig::default();
+    assert!(d.agent_sandbox);
+    assert_eq!(d.agent_isolation_floor, IsolationFloor::SharedKernel);
+    assert_eq!(d.agent_on_floor_miss, OnFloorMiss::Fail);
     // Both empty ⇒ no agent resolves ⇒ the handoff degrades to notify, which is
     // the behavior every existing config already has.
     assert_eq!(d.agent, "");
