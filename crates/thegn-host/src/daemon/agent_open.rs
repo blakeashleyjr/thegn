@@ -240,10 +240,16 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
 }
 
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
+    let configured = cfg.agents.iter().any(|agent| agent.name == name);
+    // Bare native names resolve only through the closed harness registry and
+    // must have a headless default. A configured tool owns its name and must
+    // never become reachable through the agent launch namespace.
+    let registered_default = !cfg.tools.iter().any(|tool| tool.name == name)
+        && thegn_core::harness::harness(name)
+            .is_some_and(|harness| harness.headless_template().is_some());
     anyhow::ensure!(
-        cfg.agent_command(name).is_some(),
-        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
-         started, restart the daemon to load it)"
+        configured || registered_default,
+        "unknown configured agent or registered headless harness `{name}`"
     );
     Ok(())
 }
@@ -949,8 +955,17 @@ mod tests {
         assert!(ensure_configured_agent(&c, "same").is_err());
         assert_eq!(configured_tool_command(&c, "same").unwrap(), "codex");
 
+        // A configured tool shadows a bare harness in effective command
+        // selection; admission must refuse that name as an agent.
+        let mut c = cfg();
+        c.tools.push(named("claude", "synthetic-tool"));
+        assert!(ensure_configured_agent(&c, "claude").is_err());
+
         assert!(configured_tool_command(&cfg(), "claude").is_err());
-        assert!(ensure_configured_agent(&cfg(), "claude").is_err());
+        ensure_configured_agent(&cfg(), "claude").expect("registered harness default");
+        ensure_configured_agent(&cfg(), "pi").expect("registered harness default");
+        assert!(ensure_configured_agent(&cfg(), "antigravity").is_err());
+        assert!(ensure_configured_agent(&cfg(), "sh -c evil").is_err());
     }
 
     #[test]

@@ -49,6 +49,13 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 - **THEN** scope admission rejects the call before any session or roster row is
   created
 
+#### Scenario: A Lead-confined dispatch cannot set the worktree agent binding
+
+- **WHEN** a Lead-confined `sessions.open` request asks to bind its agent name
+  to a worktree
+- **THEN** the daemon refuses before launch resolution and preserves any
+  existing daemon-owned worktree agent binding
+
 #### Scenario: Malformed dispatch identity is refused before launch
 
 - **WHEN** a caller supplies a malformed issue identity
