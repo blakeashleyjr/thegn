@@ -150,6 +150,36 @@ fn refuses_symlinks_that_escape_or_target_protected_inputs() {
 }
 
 #[test]
+fn refuses_dangling_links_and_file_components_but_keeps_directory_chains() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("dir")).unwrap();
+    fs::write(worktree.path().join("dir/file"), b"input").unwrap();
+    fs::write(worktree.path().join("plain-file"), b"not a directory").unwrap();
+    symlink("dir", worktree.path().join("directory-link")).unwrap();
+    symlink("directory-link/file", worktree.path().join("valid-chain")).unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
+
+    symlink(
+        "plain-file/child",
+        worktree.path().join("file-as-directory"),
+    )
+    .unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+    fs::remove_file(worktree.path().join("file-as-directory")).unwrap();
+
+    symlink("missing-target", worktree.path().join("dangling")).unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+    fs::remove_file(worktree.path().join("dangling")).unwrap();
+
+    fs::write(worktree.path().join(".gitignore"), "ignored-target\n").unwrap();
+    fs::write(worktree.path().join("ignored-target"), b"outside capture").unwrap();
+    symlink("ignored-target", worktree.path().join("ignored-link")).unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[test]
 fn refuses_symlinks_that_resolve_through_an_in_tree_link_into_excluded_paths() {
     let worktree = tempdir().unwrap();
     git(worktree.path(), &["init", "-q"]);

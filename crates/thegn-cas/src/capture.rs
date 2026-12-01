@@ -116,9 +116,10 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
             Captured::File { .. } => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
     for (link, target) in &links {
         ensure!(
-            safe_link(&worktree, link, target, policy, &links),
+            safe_link(&worktree, link, target, policy, &links, &captured_paths),
             "unsafe symlink target: {}",
             link.display()
         );
@@ -410,6 +411,7 @@ fn safe_link(
     target: &str,
     policy: &CapturePolicy,
     links: &BTreeMap<PathBuf, String>,
+    captured_paths: &BTreeSet<PathBuf>,
 ) -> bool {
     fn push_components(queue: &mut VecDeque<std::ffi::OsString>, path: &Path) -> bool {
         for component in path.components() {
@@ -441,24 +443,41 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
+            if !resolved.is_empty()
+                && !fs::symlink_metadata(worktree.join(&resolved))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return false;
+            }
             continue;
         }
         if component == ".." {
+            if !resolved.is_empty()
+                && !fs::symlink_metadata(worktree.join(&resolved))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return false;
+            }
             if !resolved.pop() {
                 return false;
             }
             continue;
         }
+        if !resolved.is_empty()
+            && !fs::symlink_metadata(worktree.join(&resolved))
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return false;
+        }
         resolved.push(component);
         if excluded(&resolved, policy) {
             return false;
         }
-        let actual_link = match fs::symlink_metadata(worktree.join(&resolved)) {
-            Ok(metadata) => metadata.file_type().is_symlink(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        let metadata = match fs::symlink_metadata(worktree.join(&resolved)) {
+            Ok(metadata) => metadata,
             Err(_) => return false,
         };
-        if actual_link {
+        if metadata.file_type().is_symlink() {
             let Some(link_target) = links.get(&resolved) else {
                 // An ignored or excluded intermediate symlink is outside the
                 // captured tree and cannot safely participate in resolution.
@@ -475,9 +494,26 @@ fn safe_link(
             }
             target_components.append(&mut pending);
             pending = target_components;
+        } else if !pending.is_empty() && !metadata.is_dir() {
+            // A file cannot be traversed as a directory, even if a later
+            // lexical `..` would otherwise make the final path look safe.
+            return false;
         }
     }
-    true
+    // A final target must exist in the captured tree. Directories are implicit
+    // in the tree encoding, so any captured descendant represents the path.
+    if resolved.as_os_str().is_empty() {
+        return true;
+    }
+    let final_path = worktree.join(&resolved);
+    let Ok(metadata) = fs::symlink_metadata(final_path) else {
+        return false;
+    };
+    (metadata.is_file() && captured_paths.contains(&resolved))
+        || (metadata.is_dir()
+            && captured_paths
+                .iter()
+                .any(|path| path.starts_with(&resolved)))
 }
 
 #[cfg(unix)]
