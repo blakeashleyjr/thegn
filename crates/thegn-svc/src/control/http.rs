@@ -2500,6 +2500,14 @@ async fn pump_attach(
     } else {
         AttachKind::Interactive
     };
+    if let Err(error) = state.api.admit_layout(&ctx, &q.client_id, &session).await {
+        let _ = socket
+            .send(Message::Text(
+                json!({ "error": error.to_string() }).to_string().into(),
+            ))
+            .await;
+        return;
+    }
     let reply = match state
         .api
         .attach(
@@ -2514,6 +2522,7 @@ async fn pump_attach(
     {
         Ok(r) => r,
         Err(e) => {
+            let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
             let _ = socket // best-effort: best we can do is try to report; client may be gone
                 .send(Message::Text(
                     json!({ "error": e.to_string() }).to_string().into(),
@@ -2530,6 +2539,7 @@ async fn pump_attach(
         .is_err()
     {
         let _ = state.api.detach(&q.client_id, &session).await; // best-effort: socket already broken
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
         return;
     }
     let mut frames = reply.frames;
@@ -2571,6 +2581,7 @@ async fn pump_attach(
         }
     }
     let _ = state.api.detach(&q.client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
+    let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
 }
 
 #[cfg(test)]

@@ -427,6 +427,7 @@ pub mod series_window;
 // function, two observers -- see the module docs).
 pub mod session_activity;
 pub mod share;
+pub mod shared_layout;
 pub mod shellinv;
 pub mod snapshot_meta;
 pub mod spillover;

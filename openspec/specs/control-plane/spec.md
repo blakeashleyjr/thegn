@@ -1181,3 +1181,19 @@ respect backpressure, and stop when the pane is closed or detached.
 
 - **WHEN** the pane owner closes its control channel during attach or backoff
 - **THEN** recovery stops promptly and close-versus-detach ownership is respected
+
+### Requirement: Shared layouts bind to live authenticated sessions
+
+The daemon SHALL resolve a shared layout against a live registered workspace,
+the live pane roster, and the authenticated pairing that admitted the client
+before serving a layout read or write. Seed paths SHALL equal the registered
+workspace path and every seed pane SHALL identify a live pane in that workspace;
+client-supplied ids or paths SHALL not create authority. Layout snapshots and
+updates SHALL carry the session identity, a daemon epoch, and a monotonic
+sequence. A changed registration, missing owner admission, unknown pane, or
+stale epoch/sequence SHALL be rejected without changing the layout.
+
+#### Scenario: stale peer update
+
+- **WHEN** a peer submits an update from an older daemon epoch or sequence
+- **THEN** the daemon rejects it and the current snapshot remains unchanged
