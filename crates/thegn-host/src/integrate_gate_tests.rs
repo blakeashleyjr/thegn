@@ -858,8 +858,9 @@ fn reused_gate_removes_stale_untracked_files_from_a_prior_candidate() {
         return;
     }
     let mut first = f.config.clone();
-    first.gate_command = "printf stale > stale.txt".into();
+    first.gate_command = "true".into();
     assert!(gate_tip(&f.repo, &f.first, &first).unwrap().passed());
+    std::fs::write(f.wt().join("stale.txt"), "stale").unwrap();
     assert!(f.wt().join("stale.txt").exists());
 
     let second = MergeQueueConfig {
@@ -879,11 +880,11 @@ fn reused_gate_removes_ignored_artifacts_from_a_prior_candidate() {
     std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
     std::fs::write(f.repo.join(".git/info/exclude"), "/artifact\n").unwrap();
     let first = MergeQueueConfig {
-        gate_command: "printf stale > stale.txt; printf warm > artifact".into(),
+        gate_command: "true".into(),
         ..f.config.clone()
     };
     assert!(gate_tip(&f.repo, &f.first, &first).unwrap().passed());
-    // Simulate ignored state left by an earlier setup or gate invocation.
+    // Simulate ignored state left by an interrupted prior invocation.
     std::fs::write(f.wt().join("artifact"), "warm").unwrap();
 
     let second = MergeQueueConfig {
@@ -1374,23 +1375,21 @@ fn gate_that_retypes_a_tracked_file_is_a_gate_error() {
 }
 
 #[test]
-fn gate_creating_untracked_outputs_still_passes() {
+fn gate_creating_untracked_or_ignored_outputs_is_a_gate_error() {
     let f = Fixture::new();
     if !posix_shell_gate_only() || !f.supported_or_refused() {
         return;
     }
     let config = MergeQueueConfig {
-        gate_command: "mkdir -p out && echo x > out/build.log".into(),
+        gate_command: "mkdir -p out && echo x > out/build.log && echo y > artifact".into(),
         ..f.config.clone()
     };
+    std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+    std::fs::write(f.repo.join(".git/info/exclude"), "/artifact\n").unwrap();
     assert!(matches!(
         gate_tip(&f.repo, &f.first, &config).unwrap(),
-        GateVerdict::Passed
+        GateVerdict::Error { log, .. } if log.contains("untracked or ignored workspace inputs")
     ));
-    assert_eq!(
-        std::fs::read_to_string(f.wt().join("out/build.log")).unwrap(),
-        "x\n"
-    );
 }
 
 #[test]

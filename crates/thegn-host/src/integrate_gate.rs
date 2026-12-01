@@ -291,10 +291,9 @@ fn index_matches(root: &Path, oid: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configured setup may prepare external caches, but it cannot introduce
-/// undeclared inputs into the source checkout. Gate outputs are checked only
-/// by tracked/index identity and are discarded before a reused checkout runs
-/// another candidate.
+/// Setup and gate commands may prepare external caches, but they cannot leave
+/// undeclared inputs in the source checkout. Generated files belong in an
+/// explicitly configured output or cache root outside the worktree.
 fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
     let status = probe(
         root,
@@ -1433,6 +1432,10 @@ fn run_native_isolated(
             poisoned = true;
             return Err(error);
         }
+        if !keep && let Err(error) = workspace.verify_no_workspace_inputs() {
+            poisoned = true;
+            return Err(error);
+        }
         Ok(verdict)
     })();
     if poisoned {
@@ -1519,6 +1522,10 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
                 workspace.poison(reason);
             }
         } else if let Err(error) = workspace.verify_snapshot() {
+            poisoned = true;
+            workspace.poison(&format!("{error:#}"));
+            return Err(error);
+        } else if let Err(error) = workspace.verify_no_workspace_inputs() {
             poisoned = true;
             workspace.poison(&format!("{error:#}"));
             return Err(error);
