@@ -14,6 +14,7 @@ mod graph;
 mod heatmap;
 mod minicore;
 mod mirrored;
+mod scatter;
 mod spark;
 mod stacked;
 

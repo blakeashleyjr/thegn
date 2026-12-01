@@ -150,6 +150,28 @@ fn graph_run_strings_reuse_storage_after_run_count_falls_and_recovers() {
 }
 
 #[test]
+fn scatter_paints_stay_allocation_free_after_warmup() {
+    let points = [(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)];
+    let palette = super::default_palette();
+    let mut out = GraphOut::new();
+    for _ in 0..4 {
+        super::scatter::paint_scatter(&mut out, &points, 64, 12, RampId::Util, &palette);
+    }
+
+    let (_, counts) = crate::proc_workload_alloc::measure(|| {
+        super::scatter::paint_scatter(&mut out, &points, 64, 12, RampId::Util, &palette);
+    });
+    assert_eq!(
+        counts.allocation_calls, 0,
+        "warmed scatter paint allocated: {counts:?}"
+    );
+    assert_eq!(
+        counts.realloc_calls, 0,
+        "warmed scatter paint reallocated: {counts:?}"
+    );
+}
+
+#[test]
 fn short_sparkline_paints_keep_exact_runs_and_reuse_graph_storage() {
     let values = [0.25, 0.75];
     let mut surface = termwiz::surface::Surface::new(12, 1);
