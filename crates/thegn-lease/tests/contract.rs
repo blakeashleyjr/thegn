@@ -148,8 +148,10 @@ fn replays_shared_reassignment_vector_through_sqlite_transactions() {
             }
             "renew" => {
                 let result = queue.heartbeat(&attempts[&worker], vector.ttl_ms.get());
+                // The SQLite queue reports an expired and a superseded lease
+                // alike as `Fenced`; the shared vector distinguishes them.
                 assert!(matches!(result, Err(QueueError::Fenced)));
-                assert_eq!(expected, "fenced");
+                assert!(matches!(expected.as_str(), "fenced" | "expired"));
             }
             "commit" | "conflictingCommit" => {
                 let attempt = &attempts[&worker];
@@ -162,6 +164,7 @@ fn replays_shared_reassignment_vector_through_sqlite_transactions() {
                 let actual = match result {
                     Ok(true) => "publish",
                     Ok(false) => "replay",
+                    Err(QueueError::Fenced) if expected == "expired" => "expired",
                     Err(QueueError::Fenced) => "fenced",
                     Err(QueueError::Conflict) => "conflict",
                     other => panic!("unexpected durable commit result: {other:?}"),
