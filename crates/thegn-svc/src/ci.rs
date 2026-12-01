@@ -23,8 +23,9 @@ use thegn_core::secretref::BareAs;
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+#[cfg(test)]
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
@@ -77,7 +78,6 @@ pub(crate) const MAX_PROVIDER_FIELD_BYTES: usize = 4096;
 /// ceiling is lower; this bounds the argv a caller can build). A chosen policy
 /// ceiling, not a measured value.
 pub(crate) const MAX_TRIGGER_INPUTS: usize = 64;
-const FALLBACK_READER_GRACE: Duration = Duration::from_millis(500);
 
 /// A CI/CD backend for one provider. Read methods first; mutations are
 /// capability-gated via [`Self::caps`] so a provider can decline what it can't do.
@@ -566,9 +566,26 @@ fn run_cli_within(
     limits: crate::issue::gh_run::Limits,
     cancel: &AtomicBool,
 ) -> Result<String, CiError> {
+    require_ci_process_tree_supervision()?;
     use crate::issue::gh_run::run_blocking;
     let secrets = command_secrets(&cmd);
     run_blocking(cmd, limits, cancel).map_err(|error| ci_run_error(error, &secrets))
+}
+
+fn require_ci_process_tree_supervision() -> Result<(), CiError> {
+    require_ci_process_tree_supervision_for(
+        crate::plugin::proc::bounded_group_termination_supported(),
+    )
+}
+
+fn require_ci_process_tree_supervision_for(supported: bool) -> Result<(), CiError> {
+    if supported {
+        Ok(())
+    } else {
+        Err(CiError::Unsupported(
+            "CI provider subprocess tree termination is unavailable on this platform".into(),
+        ))
+    }
 }
 
 fn ci_run_error(error: crate::issue::gh_run::RunError, secrets: &[String]) -> CiError {
@@ -648,259 +665,6 @@ fn redact_ci_error(error: CiError, secrets: &[String]) -> CiError {
     }
 }
 
-/// Run the bounded std-only fallback used where process-tree termination is
-/// unavailable. Reader threads own the pipes, while this worker owns the child
-/// and polls a single deadline and cancellation flag.
-fn run_fallback_bounded<T, F>(
-    mut cmd: Command,
-    limits: crate::issue::gh_run::Limits,
-    cancel: &AtomicBool,
-    consume: F,
-) -> Result<(T, std::process::ExitStatus, String), CiError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut dyn Read) -> Result<T, CiError> + Send + 'static,
-{
-    use std::sync::mpsc::{self, TryRecvError};
-    use std::time::Instant;
-
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(CiError::Other("CI provider command cancelled".into()));
-    }
-    let deadline = Instant::now() + limits.timeout;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                CiError::NotInstalled
-            } else {
-                CiError::Other(format!("CI provider command failed: {error}"))
-            }
-        })?;
-    let Some(stdout) = child.stdout.take() else {
-        fallback_kill_reap(&mut child, "missing stdout pipe");
-        return Err(CiError::Other("provider stdout was not piped".into()));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        fallback_kill_reap(&mut child, "missing stderr pipe");
-        return Err(CiError::Other("provider stderr was not piped".into()));
-    };
-
-    let (out_tx, out_rx) = mpsc::channel();
-    let output_reader = thegn_core::thread_name::try_spawn_named("thegn-ci-stdout", move || {
-        let mut stdout = stdout;
-        let result = consume(&mut stdout);
-        if let Err(error) = out_tx.send(result) {
-            tracing::debug!(target: "thegn::ci", %error, "failed to return provider stdout result");
-        }
-    })
-    .map_err(|error| {
-        fallback_kill_reap(&mut child, "stdout reader setup failed");
-        CiError::Other(format!("provider stdout reader setup failed: {error}"))
-    })?;
-    let (err_tx, err_rx) = mpsc::channel();
-    let max_stderr = limits.max_stderr;
-    let error_reader = match thegn_core::thread_name::try_spawn_named(
-        "thegn-ci-stderr",
-        move || {
-            let result = read_stderr_checked(stderr, max_stderr);
-            if let Err(error) = err_tx.send(result) {
-                tracing::debug!(target: "thegn::ci", %error, "failed to return provider stderr result");
-            }
-        },
-    ) {
-        Ok(reader) => reader,
-        Err(error) => {
-            fallback_kill_reap(&mut child, "stderr reader setup failed");
-            match out_rx.recv_timeout(FALLBACK_READER_GRACE) {
-                Ok(Ok(_)) => {}
-                Ok(Err(reader_error)) => {
-                    tracing::debug!(target: "thegn::ci", %reader_error, "stdout reader failed during fallback setup cleanup")
-                }
-                Err(receive_error) => {
-                    tracing::debug!(target: "thegn::ci", %receive_error, "stdout reader cleanup grace expired")
-                }
-            }
-            drop(output_reader);
-            return Err(CiError::Other(format!(
-                "provider stderr reader setup failed: {error}"
-            )));
-        }
-    };
-
-    let mut output = None;
-    let mut stderr = None;
-    let mut status = None;
-    let mut exited_at = None;
-    let mut terminal_error = None;
-    loop {
-        if output.is_none() {
-            match out_rx.try_recv() {
-                Ok(Ok(value)) => output = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected) => {
-                    terminal_error.get_or_insert_with(|| {
-                        CiError::Other("provider stdout reader stopped".into())
-                    });
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if stderr.is_none() {
-            match err_rx.try_recv() {
-                Ok(Ok(value)) => stderr = Some(value),
-                Ok(Err(error)) => {
-                    terminal_error.get_or_insert(error);
-                }
-                Err(TryRecvError::Disconnected) => {
-                    terminal_error.get_or_insert_with(|| {
-                        CiError::Other("provider stderr reader stopped".into())
-                    });
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if terminal_error.is_some() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(exit)) => {
-                    status = Some(exit);
-                    exited_at = Some(Instant::now());
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    terminal_error = Some(CiError::Other(format!(
-                        "provider process wait failed: {error}"
-                    )));
-                    break;
-                }
-            }
-        }
-        if status.is_some() && output.is_some() && stderr.is_some() {
-            break;
-        }
-        let now = Instant::now();
-        if now >= deadline || exited_at.is_some_and(|at| now >= at + FALLBACK_READER_GRACE) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
-    let timed_out = status.is_none() && terminal_error.is_none() && !cancelled;
-    if status.is_none() {
-        match fallback_terminate(&mut child) {
-            Ok(exit) => status = Some(exit),
-            Err(error) => terminal_error = Some(error),
-        }
-    }
-
-    let grace_deadline = Instant::now() + FALLBACK_READER_GRACE;
-    while (output.is_none() || stderr.is_none()) && Instant::now() < grace_deadline {
-        if output.is_none() {
-            match out_rx.try_recv() {
-                Ok(Ok(value)) => output = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected | TryRecvError::Empty) => {}
-            }
-        }
-        if stderr.is_none() {
-            match err_rx.try_recv() {
-                Ok(Ok(value)) => stderr = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected | TryRecvError::Empty) => {}
-            }
-        }
-        if output.is_none() || stderr.is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    drop(output_reader);
-    drop(error_reader);
-    if cancelled {
-        return Err(CiError::Other("CI provider command cancelled".into()));
-    }
-    if timed_out {
-        return Err(CiError::Other("CI provider command timed out".into()));
-    }
-    if let Some(error) = terminal_error {
-        return Err(error);
-    }
-    let output =
-        output.ok_or_else(|| CiError::Other("provider stdout reader grace expired".into()))?;
-    let stderr =
-        stderr.ok_or_else(|| CiError::Other("provider stderr reader grace expired".into()))?;
-    let status =
-        status.ok_or_else(|| CiError::Other("provider process has no terminal status".into()))?;
-    Ok((output, status, stderr))
-}
-
-fn fallback_kill_reap(child: &mut std::process::Child, reason: &str) {
-    if let Err(error) = child.kill() {
-        tracing::debug!(target: "thegn::ci", %error, reason, "failed to kill fallback provider child");
-    }
-    let deadline = std::time::Instant::now() + FALLBACK_READER_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Ok(None) => {
-                tracing::debug!(target: "thegn::ci", reason, "fallback provider child reap grace expired");
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::ci", %error, reason, "failed to reap fallback provider child");
-                return;
-            }
-        }
-    }
-}
-
-fn fallback_terminate(
-    child: &mut std::process::Child,
-) -> Result<std::process::ExitStatus, CiError> {
-    if let Err(error) = child.kill() {
-        tracing::debug!(target: "thegn::ci", %error, "failed to kill fallback provider child");
-    }
-    let deadline = std::time::Instant::now() + FALLBACK_READER_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Ok(None) => return Err(CiError::Other("provider process reap grace expired".into())),
-            Err(error) => {
-                return Err(CiError::Other(format!(
-                    "provider process wait failed: {error}"
-                )));
-            }
-        }
-    }
-}
-
-fn read_stderr_checked<R: Read>(mut reader: R, max: usize) -> Result<String, CiError> {
-    let mut bytes = Vec::with_capacity(max.min(64 * 1024));
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|error| CiError::Other(format!("provider stderr read failed: {error}")))?;
-        if n == 0 {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        let retained = n.min(max.saturating_sub(bytes.len()));
-        bytes.extend_from_slice(&chunk[..retained]);
-    }
-}
-
 /// Read no more than `max` bytes, probing one additional byte only to detect
 /// that the producer exceeded the limit.
 #[cfg(test)]
@@ -954,27 +718,15 @@ fn run_bounded_log_within(
     limits: crate::issue::gh_run::Limits,
     cancel: &AtomicBool,
 ) -> Result<CiLog, CiError> {
+    require_ci_process_tree_supervision()?;
     use crate::issue::gh_run::run_blocking_streaming;
-    use crate::plugin::proc::bounded_group_termination_supported;
-
     let secrets = command_secrets(&cmd);
-    if bounded_group_termination_supported() {
-        let mut collector = LogCollector::new();
-        run_blocking_streaming(cmd, limits, cancel, &mut |bytes: &[u8]| {
-            collector.feed(bytes);
-        })
-        .map_err(|error| ci_run_error(error, &secrets))?;
-        let (text, truncated) = collector.finish();
-        return Ok(CiLog { text, truncated });
-    }
-
-    let (log_result, status, stderr) =
-        run_fallback_bounded(cmd, limits, cancel, |reader| collect_log(reader))
-            .map_err(|error| redact_ci_error(error, &secrets))?;
-    if !status.success() {
-        return Err(redact_ci_error(classify_stderr(&stderr), &secrets));
-    }
-    let (text, truncated) = log_result;
+    let mut collector = LogCollector::new();
+    run_blocking_streaming(cmd, limits, cancel, &mut |bytes: &[u8]| {
+        collector.feed(bytes);
+    })
+    .map_err(|error| ci_run_error(error, &secrets))?;
+    let (text, truncated) = collector.finish();
     Ok(CiLog { text, truncated })
 }
 
@@ -1111,6 +863,7 @@ impl LogCollector {
 }
 
 /// Read fixed-size chunks into the push collector and finish it at EOF.
+#[cfg(test)]
 fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     let mut bytes = [0u8; 8192];
     let mut collector = LogCollector::new();
@@ -3003,10 +2756,6 @@ mod tests {
         }
     }
 
-    fn shell_available() -> bool {
-        Command::new("sh").arg("-c").arg("sleep 0").output().is_ok()
-    }
-
     fn bounded_shell_available() -> bool {
         crate::plugin::proc::bounded_group_termination_supported()
             && Command::new("sh").arg("-c").arg("exit 0").output().is_ok()
@@ -3022,6 +2771,16 @@ mod tests {
 
     fn test_cancel() -> AtomicBool {
         AtomicBool::new(false)
+    }
+
+    #[test]
+    fn unsupported_platform_refuses_ci_subprocess_before_spawn() {
+        assert_eq!(
+            require_ci_process_tree_supervision_for(false),
+            Err(CiError::Unsupported(
+                "CI provider subprocess tree termination is unavailable on this platform".into()
+            ))
+        );
     }
 
     #[test]
@@ -3041,132 +2800,6 @@ mod tests {
         );
         assert!(
             matches!(result, Err(CiError::Other(message)) if message == "CI provider command timed out")
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_times_out_a_hung_provider() {
-        if !shell_available() {
-            return;
-        }
-        let start = std::time::Instant::now();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_millis(200), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        assert!(
-            matches!(result, Err(CiError::Other(message)) if message == "CI provider command timed out")
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_succeeds_after_stdout_closes_before_exit() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf ok; exec 1>&-; sleep 0.2; echo err >&2"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        let (stdout, status, stderr) = result.unwrap();
-        assert!(status.success());
-        assert_eq!(stdout, b"ok".to_vec());
-        assert_eq!(stderr, "err\n");
-    }
-
-    #[test]
-    fn fallback_runner_returns_nonzero_status_and_stderr() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "exec 1>&-; sleep 0.2; echo bad >&2; exit 3"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        let (stdout, status, stderr) = result.unwrap();
-        assert!(stdout.is_empty());
-        assert!(!status.success());
-        assert_eq!(stderr, "bad\n");
-    }
-
-    #[test]
-    fn fallback_runner_collects_multiline_log_output() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf 'first\\nsecond\\n'"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| collect_log(reader),
-        );
-        let ((text, truncated), status, stderr) = result.unwrap();
-        assert!(status.success());
-        assert_eq!(text, "first\nsecond\n");
-        assert!(!truncated);
-        assert!(stderr.is_empty());
-    }
-
-    #[test]
-    fn fallback_runner_observes_cancellation() {
-        if !shell_available() {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&cancel);
-        let start = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                signal.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "sleep 30"]);
-            let result = run_fallback_bounded(
-                cmd,
-                test_limits(Duration::from_secs(10), 1024),
-                &cancel,
-                |reader| read_capped(reader, 1024),
-            );
-            assert!(
-                matches!(result, Err(CiError::Other(message)) if message == "CI provider command cancelled")
-            );
-        });
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_bounds_a_descendant_holding_stdout() {
-        if !shell_available() {
-            return;
-        }
-        let start = std::time::Instant::now();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & echo ok"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        assert!(
-            matches!(result, Err(CiError::Other(message)) if message == "provider stdout reader grace expired")
         );
         assert!(start.elapsed() < Duration::from_secs(5));
     }
