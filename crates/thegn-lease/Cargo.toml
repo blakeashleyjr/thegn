@@ -11,9 +11,7 @@ description = "Fenced shard lease transitions for Thegn Jobs"
 workspace = true
 
 [dependencies]
-rusqlite.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 serde_json.workspace = true

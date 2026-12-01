@@ -1,5 +1,5 @@
-- [x] Test expiry, reassignment, fencing, duplicate publication, artifact recovery and per-attempt usage.
-- [ ] Test concurrent claims/publications, cancellation and storage failure boundaries.
-- [ ] Drill two service pools for eligibility, residency, fairness, budgets, dispatch recovery and standby cost.
-- [ ] Recover inputs, results and parked agents from independent storage; measure restore and standby cost.
-- [ ] Drill control-plane failure; reconcile uncertain effects and document authority failure domains.
+- [x] Test SQLite expiry, reassignment, stale-worker fencing, duplicate receipt replay after reopen, persisted artifact references and per-attempt usage.
+- [ ] Add transaction-race coverage for concurrent claims/publications, cancellation and storage failure boundaries.
+- [ ] Run a two-service-pool loss drill: verify eligible placement, residency, tenant fairness, cost ceilings, shard result selection, per-physical-attempt usage, dispatch recovery time and standby cost at the declared workload.
+- [ ] Store inputs, acknowledged result bytes and eligible parked-agent state in an independent surviving failure domain; restore and measure recovery after the execution pool is gone.
+- [ ] Run a separate control-plane authority failure drill; document single-authority failure domains and reconcile uncertain external effects before replay.

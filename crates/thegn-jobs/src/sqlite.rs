@@ -1,7 +1,8 @@
 //! Durable local authority for shard attempts. All methods perform blocking I/O;
 //! callers must run them on a bounded worker, not an event loop.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{path::Path, sync::Arc, time::SystemTime};
+use std::{num::NonZeroU64, path::Path, sync::Arc, time::SystemTime};
+use thegn_lease::{AttemptLease, Error as LeaseError};
 
 #[derive(Debug)]
 pub enum QueueError {
@@ -9,6 +10,7 @@ pub enum QueueError {
     Conflict,
     Fenced,
     Invalid,
+    Lease(LeaseError),
 }
 impl From<rusqlite::Error> for QueueError {
     fn from(error: rusqlite::Error) -> Self {
@@ -145,7 +147,9 @@ impl Queue {
         let Some((prior, deadline, state)) = row else {
             return Err(QueueError::Conflict);
         };
-        if deadline <= sql_int(now)? || state == "complete" || state == "cancelled" {
+        let prior_epoch = u64::try_from(prior).map_err(|_| QueueError::Invalid)?;
+        let deadline_ms = u64::try_from(deadline).map_err(|_| QueueError::Invalid)?;
+        if state == "complete" || state == "cancelled" {
             return Err(QueueError::Conflict);
         }
         if state == "leased" {
@@ -156,19 +160,28 @@ impl Queue {
         } else if state != "queued" {
             return Err(QueueError::Conflict);
         }
-        let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
-        let expires = now.saturating_add(ttl_ms).min(deadline as u64);
+        let lease = AttemptLease::claim(
+            prior_epoch,
+            run.into(),
+            worker.into(),
+            now,
+            NonZeroU64::new(ttl_ms).ok_or(QueueError::Invalid)?,
+            deadline_ms,
+        )
+        .map_err(QueueError::Lease)?;
+        let epoch = i64::try_from(lease.token().epoch.get()).map_err(|_| QueueError::Invalid)?;
+        let expires = sql_int(lease.expires_at_ms())?;
         tx.execute(
             "UPDATE job_run SET state='leased',epoch=?2 WHERE run_id=?1",
             params![run, epoch],
         )?;
-        tx.execute("INSERT INTO job_attempt(run_id,epoch,worker_id,pool_id,state,expires_ms) VALUES(?1,?2,?3,?4,'leased',?5)", params![run,epoch,worker,pool,sql_int(expires)?])?;
+        tx.execute("INSERT INTO job_attempt(run_id,epoch,worker_id,pool_id,state,expires_ms) VALUES(?1,?2,?3,?4,'leased',?5)", params![run,epoch,worker,pool,expires])?;
         tx.commit()?;
         Ok(Attempt {
             run_id: run.into(),
             worker_id: worker.into(),
             pool_id: pool.into(),
-            epoch: epoch as u64,
+            epoch: lease.token().epoch.get(),
         })
     }
 
