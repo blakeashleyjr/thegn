@@ -38,8 +38,8 @@ struct LifecycleEvidence<'a> {
 }
 
 /// Append one credential-free JSONL record when the operator opts in. The
-/// label is restricted to a short identifier so a pasted token cannot become
-/// durable evidence by mistake. Create the file privately on Unix.
+/// label is restricted to a short identifier and checked against the active
+/// provider token. Create the file privately on Unix.
 fn retain_evidence(evidence: &LifecycleEvidence<'_>) -> anyhow::Result<()> {
     let Ok(path) = std::env::var("THEGN_VPS_LIVE_EVIDENCE") else {
         return Ok(());
@@ -59,9 +59,21 @@ fn validate_account_label(label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_account_label_for_token(label: &str, token: &str) -> anyhow::Result<()> {
+    validate_account_label(label)?;
+    anyhow::ensure!(
+        !token.is_empty() && !label.contains(token),
+        "THEGN_VPS_LIVE_ACCOUNT_LABEL must not contain the provider token"
+    );
+    Ok(())
+}
+
 fn retain_evidence_to(path: &Path, evidence: &LifecycleEvidence<'_>) -> anyhow::Result<()> {
     validate_account_label(evidence.account_label)?;
-    if let Some(parent) = path.parent() {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
     let mut options = OpenOptions::new();
@@ -70,6 +82,7 @@ fn retain_evidence_to(path: &Path, evidence: &LifecycleEvidence<'_>) -> anyhow::
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
     #[cfg(unix)]
@@ -80,6 +93,8 @@ fn retain_evidence_to(path: &Path, evidence: &LifecycleEvidence<'_>) -> anyhow::
     serde_json::to_writer(&mut file, evidence)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()?;
     eprintln!("live lifecycle evidence appended (credential-free fields only)");
     Ok(())
 }
@@ -123,7 +138,8 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
     if std::env::var_os("THEGN_VPS_LIVE_EVIDENCE").is_some() {
         let account_label = std::env::var("THEGN_VPS_LIVE_ACCOUNT_LABEL")
             .expect("THEGN_VPS_LIVE_ACCOUNT_LABEL is required when evidence output is enabled");
-        validate_account_label(&account_label).expect("invalid live evidence account label");
+        validate_account_label_for_token(&account_label, &token)
+            .expect("invalid live evidence account label");
     }
     // Isolate the registry so the test never touches a real thegn state dir.
     let tmp = tempfile::tempdir().unwrap();
@@ -318,6 +334,8 @@ mod evidence_tests {
             lifecycle_ms: 5,
             outcome: "lifecycle_verified",
         };
+        assert!(validate_account_label(evidence.account_label).is_err());
+        assert!(validate_account_label_for_token("secret", "secret").is_err());
         assert!(retain_evidence_to(&path, &evidence).is_err());
         assert!(!path.exists());
     }
@@ -357,5 +375,33 @@ mod evidence_tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_refuses_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.jsonl");
+        std::fs::write(&target, b"leave this alone\n").unwrap();
+        let link = dir.path().join("evidence.jsonl");
+        symlink(&target, &link).unwrap();
+        let evidence = LifecycleEvidence {
+            schema_version: 1,
+            provider: "hetzner",
+            account_label: "test-account",
+            region: "fsn1",
+            size: "cx23",
+            image: "ubuntu-24.04",
+            thegn_version: "test-version",
+            verified_at_unix_secs: 1,
+            create_ms: 2,
+            teardown_ms: 3,
+            lifecycle_ms: 5,
+            outcome: "lifecycle_verified",
+        };
+        assert!(retain_evidence_to(&link, &evidence).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"leave this alone\n");
     }
 }
