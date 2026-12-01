@@ -1693,6 +1693,8 @@ async fn run(
     let svc = Arc::new(DaemonService {
         daemon_id: daemon_id.clone(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(

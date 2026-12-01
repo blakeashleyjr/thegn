@@ -6,7 +6,7 @@
 //! there is no render loop in this process, but blocking a worker thread on
 //! SQLite still starves the executor under load).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -18,6 +18,7 @@ use thegn_core::control_wire::{EventFrame, LeaseEventKind, PairingState};
 use thegn_core::db::Db;
 use thegn_core::editor::EditorTarget;
 use thegn_core::graveyard::Graveyard;
+use thegn_core::shared_layout::{self, LayoutError, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
@@ -249,6 +250,12 @@ impl Drop for CancelOnDrop {
 pub(crate) struct DaemonService {
     pub daemon_id: String,
     pub sessions: Arc<tokio::sync::Mutex<HashMap<String, SessionEntry>>>,
+    /// Volatile shared-layout authority. The daemon epoch is `daemon_id`; all
+    /// entries are disposable and are re-resolved from live sessions.
+    pub shared_layouts: Arc<Mutex<HashMap<String, LayoutSnapshot>>>,
+    /// `(session, client)` -> authenticated pairing id. Client ids alone are
+    /// not identities and never authorize a layout read or write.
+    pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Once false, no new session may be admitted.
@@ -294,6 +301,246 @@ pub(crate) struct DaemonService {
 }
 
 impl DaemonService {
+    fn layout_error(error: LayoutError) -> ControlError {
+        match error {
+            LayoutError::Invalid(reason) => ControlError::InvalidArgument(reason),
+            LayoutError::NotOwner => ControlError::NoScope {
+                need: thegn_core::control::Scope::Write,
+            },
+            LayoutError::Expired => ControlError::FailedPrecondition(
+                "shared layout binding has expired; attach the live session again".into(),
+            ),
+            LayoutError::Stale => ControlError::Conflict(
+                "shared layout update is stale; read the current epoch and sequence".into(),
+            ),
+        }
+    }
+
+    fn layout_admin(ctx: &thegn_svc::control::auth::AuthCtx) -> bool {
+        ctx.pairing_id == "local"
+            && ctx.label == "local unix-socket peer"
+            && ctx.scopes.allows(thegn_core::control::Scope::Admin)
+    }
+
+    /// Resolve the workspace root and live pane roster without trusting paths
+    /// supplied by a layout client. A daemon session's worktree/cwd must sit
+    /// below a registered workspace row.
+    async fn live_layout_context(
+        &self,
+        session: &str,
+    ) -> ControlResult<(bool, Option<String>, BTreeMap<String, String>)> {
+        let (target_path, sessions) = {
+            let sessions = self.sessions.lock().await;
+            let target = sessions.get(session).map(|entry| {
+                entry
+                    .meta
+                    .worktree
+                    .clone()
+                    .or_else(|| entry.meta.cwd.clone())
+            });
+            let paths = sessions
+                .values()
+                .filter_map(|entry| {
+                    entry
+                        .meta
+                        .worktree
+                        .clone()
+                        .or_else(|| entry.meta.cwd.clone())
+                        .map(|path| (entry.meta.id.clone(), path))
+                })
+                .collect::<Vec<_>>();
+            (target.flatten(), paths)
+        };
+        let Some(target_path) = target_path else {
+            return Ok((false, None, BTreeMap::new()));
+        };
+        let registered = self
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                Ok(db
+                    .workspaces()?
+                    .into_iter()
+                    .map(|row| row.repo_path)
+                    .filter(|root| {
+                        std::path::Path::new(&target_path).starts_with(std::path::Path::new(root))
+                    })
+                    .max_by_key(|root| root.len()))
+            })
+            .await?;
+        let Some(root) = registered else {
+            return Ok((true, None, BTreeMap::new()));
+        };
+        let roster = sessions
+            .into_iter()
+            .filter(|(_, path)| std::path::Path::new(path).starts_with(std::path::Path::new(&root)))
+            .map(|(id, _)| (id, root.clone()))
+            .collect();
+        Ok((true, Some(root), roster))
+    }
+
+    fn layout_admitted(&self, ctx: &thegn_svc::control::auth::AuthCtx, session: &str) -> bool {
+        Self::layout_admin(ctx)
+            || self
+                .layout_owners
+                .lock()
+                .expect("layout owner lock")
+                .iter()
+                .any(|((bound_session, _), owner)| {
+                    bound_session == session && owner == &ctx.pairing_id
+                })
+    }
+
+    fn layout_owner_error() -> ControlError {
+        ControlError::NoScope {
+            need: thegn_core::control::Scope::Write,
+        }
+    }
+
+    fn check_initial_layout_update(update: &LayoutUpdate, epoch: &str) -> ControlResult<()> {
+        if update.expected_epoch != epoch || update.expected_sequence != 0 {
+            return Err(ControlError::Conflict(
+                "shared layout update is stale; read the current epoch and sequence".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admit_layout(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        client_id: &str,
+        session: &str,
+    ) -> ControlResult<()> {
+        ctx.require(thegn_core::control::Scope::Write)?;
+        let (live, _, _) = self.live_layout_context(session).await?;
+        if !live {
+            return Err(Self::not_found(session));
+        }
+        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        let key = (session.to_owned(), client_id.to_owned());
+        if owners
+            .get(&key)
+            .is_some_and(|owner| owner != &ctx.pairing_id)
+        {
+            return Err(ControlError::Conflict(
+                "client id is already admitted by another authenticated owner".into(),
+            ));
+        }
+        owners.insert(key, ctx.pairing_id.clone());
+        Ok(())
+    }
+
+    pub(crate) fn release_layout(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        client_id: &str,
+        session: &str,
+    ) {
+        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        if owners
+            .get(&(session.to_owned(), client_id.to_owned()))
+            .is_some_and(|owner| owner == &ctx.pairing_id)
+        {
+            owners.remove(&(session.to_owned(), client_id.to_owned()));
+        }
+    }
+
+    async fn shared_layout_read(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        session: &str,
+    ) -> ControlResult<LayoutSnapshot> {
+        ctx.require(thegn_core::control::Scope::Read)?;
+        if !self.layout_admitted(ctx, session) {
+            return Err(Self::layout_owner_error());
+        }
+        let (live, workspace, roster) = self.live_layout_context(session).await?;
+        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        if !layouts.contains_key(session) {
+            let root = workspace.clone().ok_or_else(|| {
+                if live {
+                    ControlError::FailedPrecondition(
+                        "session is not inside a registered workspace".into(),
+                    )
+                } else {
+                    Self::not_found(session)
+                }
+            })?;
+            let seed = LayoutSeed {
+                session_id: session.to_owned(),
+                workspace: root.clone(),
+                panes: vec![session.to_owned()],
+            };
+            let snapshot =
+                shared_layout::resolve(seed, &ctx.pairing_id, &self.daemon_id, &root, &roster)
+                    .map_err(Self::layout_error)?;
+            layouts.insert(session.to_owned(), snapshot);
+        }
+        let snapshot = layouts.get(session).expect("layout inserted above");
+        shared_layout::read(
+            snapshot,
+            &ctx.pairing_id,
+            Self::layout_admin(ctx),
+            live,
+            workspace.as_deref(),
+            &roster,
+        )
+        .map_err(Self::layout_error)
+    }
+
+    async fn shared_layout_write(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> ControlResult<LayoutSnapshot> {
+        ctx.require(thegn_core::control::Scope::Write)?;
+        if !self.layout_admitted(ctx, &update.session_id) {
+            return Err(Self::layout_owner_error());
+        }
+        let (live, workspace, roster) = self.live_layout_context(&update.session_id).await?;
+        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        if !layouts.contains_key(&update.session_id) {
+            // Do not materialize a new snapshot for an update from an older
+            // daemon epoch (or a nonzero sequence). A failed stale write must
+            // leave the authority map unchanged.
+            Self::check_initial_layout_update(&update, &self.daemon_id)?;
+            let root = workspace.clone().ok_or_else(|| {
+                if live {
+                    ControlError::FailedPrecondition(
+                        "session is not inside a registered workspace".into(),
+                    )
+                } else {
+                    Self::not_found(&update.session_id)
+                }
+            })?;
+            let seed = LayoutSeed {
+                session_id: update.session_id.clone(),
+                workspace: root.clone(),
+                panes: vec![update.session_id.clone()],
+            };
+            let snapshot =
+                shared_layout::resolve(seed, &ctx.pairing_id, &self.daemon_id, &root, &roster)
+                    .map_err(Self::layout_error)?;
+            layouts.insert(update.session_id.clone(), snapshot);
+        }
+        let snapshot = layouts
+            .get(&update.session_id)
+            .expect("layout inserted above")
+            .clone();
+        let updated = shared_layout::apply(
+            snapshot,
+            update,
+            &ctx.pairing_id,
+            Self::layout_admin(ctx),
+            live,
+            workspace.as_deref(),
+            &roster,
+        )
+        .map_err(Self::layout_error)?;
+        layouts.insert(updated.binding.session_id.clone(), updated.clone());
+        Ok(updated)
+    }
+
     async fn wait_for_injected_input(&self, session: &str) {
         let held_since = std::time::Instant::now();
         let mut held = false;
@@ -2238,6 +2485,41 @@ impl DaemonService {
 }
 
 impl ControlApi for DaemonService {
+    fn admit_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(self.admit_layout(ctx, client_id, session))
+    }
+
+    fn release_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.release_layout(ctx, client_id, session);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_read(ctx, session))
+    }
+
+    fn apply_shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_write(ctx, update))
+    }
+
     fn search_sessions<'a>(
         &'a self,
         query: &'a str,
@@ -4747,6 +5029,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
+        let stale_epoch = LayoutUpdate {
+            session_id: "session".into(),
+            expected_epoch: "previous-daemon".into(),
+            expected_sequence: 0,
+            panes: vec!["session".into()],
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_epoch, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let stale_sequence = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 1,
+            ..stale_epoch.clone()
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_sequence, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let initial = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 0,
+            ..stale_epoch
+        };
+        assert!(DaemonService::check_initial_layout_update(&initial, "current-daemon").is_ok());
+    }
+
+    #[test]
     fn session_search_scope_filters_worktree() {
         assert!(session_search_scope_matches(None, Some("/one")));
         assert!(session_search_scope_matches(Some("/one"), Some("/one")));
@@ -7010,6 +7323,8 @@ mod tests {
         let svc = DaemonService {
             daemon_id: "d0".into(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shared_layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(

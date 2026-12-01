@@ -19,6 +19,7 @@ use thegn_core::control::Scope;
 pub use thegn_core::control_error::ControlErrorCode;
 use thegn_core::control_wire::{EventFrame, PairingState};
 pub use thegn_core::plugin_status::PluginStatusRow;
+pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::LeaseRow;
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -1151,6 +1152,45 @@ pub struct CalendarEventsReply {
 /// through its mpsc + `TerminalWaker` path.
 pub trait ControlApi: Send + Sync + 'static {
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>>;
+
+    /// Admit an authenticated attach client to the session's shared layout.
+    /// The daemon records the pairing identity; client ids are not identities.
+    fn admit_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn release_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Read the layout bound to this authenticated session and owner.
+    fn shared_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shared layout read")) })
+    }
+
+    /// Apply a roster update after validating identity, workspace, owner,
+    /// epoch, sequence, and every pane against the daemon's live roster.
+    fn apply_shared_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shared layout write")) })
+    }
 
     fn search_sessions<'a>(
         &'a self,

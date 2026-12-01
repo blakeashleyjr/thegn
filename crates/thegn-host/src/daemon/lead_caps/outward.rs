@@ -178,6 +178,8 @@ mod tests {
         let svc = DaemonService {
             daemon_id: "test".into(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shared_layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             accepting: AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
