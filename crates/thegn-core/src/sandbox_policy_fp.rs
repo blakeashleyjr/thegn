@@ -3,7 +3,8 @@
 //! This hashes spec inputs rather than derived runtime flags. If an unchanged
 //! input is lowered differently into create options (for example, a changed
 //! `--dns` flag form), bump the version prefix (v3: include the sealed host-home
-//! root, which selects the protected paths) before shipping that lowering change.
+//! root and canonicalize build-argument ordering) before shipping that lowering
+//! change.
 //! The encoding is pure, length-prefixed, and independent of process state.
 
 use sha2::{Digest, Sha256};
@@ -52,7 +53,9 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
         field(&mut encoded, "build", "some");
         field(&mut encoded, "build.dockerfile", &build.dockerfile);
         field(&mut encoded, "build.context", &build.context);
-        for (key, value) in &build.args {
+        let mut args: Vec<_> = build.args.iter().collect();
+        args.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (key, value) in args {
             field(&mut encoded, "build.arg.key", key);
             field(&mut encoded, "build.arg.value", value);
         }
@@ -387,6 +390,40 @@ mod tests {
         assert_ne!(
             policy_fingerprint(&original, false),
             policy_fingerprint(&vpn, false)
+        );
+    }
+
+    #[test]
+    fn fingerprint_is_stable_under_build_arg_reordering() {
+        let original = SandboxSpec {
+            build: Some(SandboxBuild {
+                dockerfile: "/repo/Dockerfile".into(),
+                context: "/repo".into(),
+                args: [
+                    ("FEATURE".into(), "on".into()),
+                    ("BASE".into(), "img".into()),
+                ]
+                .into_iter()
+                .collect(),
+                target: Some("dev".into()),
+            }),
+            ..spec()
+        };
+        let reordered = SandboxSpec {
+            build: Some(SandboxBuild {
+                args: [
+                    ("BASE".into(), "img".into()),
+                    ("FEATURE".into(), "on".into()),
+                ]
+                .into_iter()
+                .collect(),
+                ..original.build.clone().unwrap()
+            }),
+            ..original.clone()
+        };
+        assert_eq!(
+            policy_fingerprint(&original, false),
+            policy_fingerprint(&reordered, false)
         );
     }
 
