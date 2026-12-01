@@ -153,6 +153,23 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("Manual UI publication is break-glass only", releasing)
         self.assertIn("stop every queued or running workflow for that tag first", releasing)
 
+    def test_homebrew_publication_follows_verified_release(self) -> None:
+        workflow = read_workflow("release.yml")
+        homebrew = workflow["jobs"]["publish-homebrew"]
+        self.assertEqual("publish-release", homebrew["needs"])
+        self.assertIn("always()", homebrew["if"])
+        self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
+        self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
+        self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
+        dispatch_guard = next(
+            step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
+        )
+        self.assertIn("Homebrew publication must be dispatched", dispatch_guard["run"])
+        self.assertEqual(
+            "github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'",
+            workflow["jobs"]["publish-aur"]["if"],
+        )
+
     def test_release_publication_replay_is_read_only_after_verified_publish(self) -> None:
         script = (ROOT / ".github/scripts/finalize-release.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as temporary_directory:
