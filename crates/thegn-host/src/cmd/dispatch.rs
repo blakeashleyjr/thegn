@@ -7468,22 +7468,38 @@ mod tests {
     fn verify_completion_requires_trusted_gate_for_pipeline_artifacts() {
         use thegn_core::pipeline_gate_attest::TrustedGate;
 
-        let report = || pipeline_run::VerifyReport {
-            ok: true,
-            artifact: Some("artifact.md".into()),
-            exists: true,
-            tracked: true,
-            dirty: false,
-            worktree_state: Some(pipeline_run::WorktreeState::Clean),
-            report_present: true,
-            report_gate_valid: true,
-            report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
-            reasons: Vec::new(),
-            refusals: Vec::new(),
-            warnings: Vec::new(),
+        // The worker report parser accepts this command/result-shaped claim.
+        // It is useful as a claim, but only the trusted runner can make the
+        // completion verdict pass.
+        let claim = "verdict: PASS\ngate: just quick -- exit 0";
+        assert_eq!(
+            pipeline_report::verdict_of(Some(claim)),
+            pipeline_report::Verdict::Pass
+        );
+        assert!(pipeline_report::gate_evidence(claim).is_some());
+        let report = || {
+            pipeline_run::verify_report(&pipeline_run::VerifyFacts {
+                stage: Some("code".into()),
+                artifact: Some("artifact.md".into()),
+                artifact_identity: pipeline_run::ArtifactIdentity::Canonical,
+                artifact_empty: false,
+                artifact_content: pipeline_run::ArtifactContent::Valid,
+                exists: true,
+                tracked: true,
+                dirty: false,
+                worktree_state: Some(pipeline_run::WorktreeState::Clean),
+                report_present: true,
+                report_verdict: pipeline_report::verdict_of(Some(claim)),
+                report_gate_valid: pipeline_report::gate_evidence(claim).is_some(),
+                report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
+            })
         };
 
         let mut missing = report();
+        assert!(
+            missing.ok,
+            "the core layer should preserve the worker claim"
+        );
         apply_trusted_gate_verdict(42, &mut missing, &TrustedGate::Missing);
         assert!(!missing.ok);
         assert!(missing.reasons[0].contains("no trusted gate attestation"));
