@@ -7,14 +7,28 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-### Security
+## [0.1.0-alpha.154] — 2026-11-30
 
-- Plugins on macOS run under a `sandbox-exec` profile generated per plugin and load without `trusted_native = true`: only read-only system paths, the plugin's own directory, its state directory and its declared `fs:` paths are visible, the network is off unless `network:any` (IP only, never Unix sockets), and child processes stay inside.
+Plugins are sandboxed on macOS too, SSH remote worktrees clean up after themselves, and more security follow-ups.
+
+### Added
+
+- The remote parity harness accepts SSH envs, and its TUI probe gets past the first-run screen.
+
+### Changed
+
+- Lane handoff files live in thegn's per-worktree state instead of the checkout; existing in-tree handoffs are still read.
 
 ### Fixed
 
 - Removing an SSH-env worktree reaps its remote dtach or mosh shells and their sockets.
-- The remote parity harness accepts SSH envs, and its TUI probe gets past the first-run screen.
+- `wt disk` reclaims a bare build-lane target directory only when its owner marker names a registered worktree.
+
+### Security
+
+- Plugins on macOS run under a `sandbox-exec` profile generated per plugin and load without `trusted_native = true`: only read-only system paths, the plugin's own directory, its state directory and its declared `fs:` paths are readable, writes go only to its state directory, the network is off unless `network:any` (IP only), and host binaries outside the sandbox cannot be executed.
+- Devcontainer selection, references and IDs are bound to canonical repository identity; existing volume owners keep working.
+- MCP `run_command` and `start_service` route every remaining path through the command authority.
 
 ## [0.1.0-alpha.153] — 2026-11-30
 
