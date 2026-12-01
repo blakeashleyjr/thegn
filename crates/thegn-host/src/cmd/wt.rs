@@ -688,8 +688,18 @@ pub(crate) fn file_configured_default(
     repo_path: &str,
     worktree_path: &str,
 ) -> Option<String> {
+    file_configured_default_with(configured, worktree_path, |name| {
+        file_registered_worktree(db, repo_path, worktree_path, name)
+    })
+}
+
+fn file_configured_default_with(
+    configured: Option<&str>,
+    worktree_path: &str,
+    mut file: impl FnMut(&str) -> Result<()>,
+) -> Option<String> {
     let (name, _) = effective_folder(None, configured)?;
-    let filed = file_registered_worktree(db, repo_path, worktree_path, name);
+    let filed = retry_creation_folder_filing(|| file(name));
     filed.err().map(|e| {
         format!("default_folder {name:?} not applied to {worktree_path}: {e}; left unfiled")
     })
@@ -2982,6 +2992,27 @@ mod folder_tests {
             None
         );
         assert!(super::file_configured_default(&db, Some("  "), "/repo", "/repo/wt").is_some());
+    }
+
+    #[test]
+    fn configured_default_retries_transient_busy_for_the_registered_path() {
+        let mut attempts = 0;
+        let warning =
+            super::file_configured_default_with(Some("Pipelines"), "/repo/lane", |name| {
+                attempts += 1;
+                assert_eq!(name, "Pipelines");
+                if attempts == 1 {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("database is locked".into()),
+                    )
+                    .into());
+                }
+                Ok(())
+            });
+
+        assert_eq!(attempts, 2);
+        assert_eq!(warning, None);
     }
 
     #[test]

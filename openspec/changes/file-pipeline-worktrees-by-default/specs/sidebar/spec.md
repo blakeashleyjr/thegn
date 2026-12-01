@@ -90,6 +90,14 @@ via `Action::OpenPipelineBoard`.
 - **WHEN** a user files a pipeline-owned worktree into a project folder
 - **THEN** it remains in that folder instead of being moved back to Pipelines
 
+#### Scenario: A transient filing lock does not strand a newly registered lane
+
+- **WHEN** a new pipeline worktree is registered and the database is briefly
+  busy while its default Pipelines folder is assigned
+- **THEN** filing retries against that same registered worktree, preserves its
+  repo identity and environment pin, and leaves any concurrent user folder
+  move intact
+
 #### Scenario: Active pipeline worktree survives collapsed ancestors
 
 - **WHEN** the active worktree is under Pipelines and its group or lane has a
