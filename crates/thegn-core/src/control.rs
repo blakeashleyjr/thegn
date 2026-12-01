@@ -1258,6 +1258,7 @@ mod tests {
             ApprovalsList,
             McpProxyProfileEnv,
             ProducersStatus,
+            LayoutRead,
         ];
         let write = [
             OpenSession,
@@ -1299,6 +1300,7 @@ mod tests {
             // Automation kill switch (THE-2197): stopping is Write.
             AutomationsPause,
             ApprovalsRedeem,
+            LayoutWrite,
         ];
         let git = [
             GitStage,

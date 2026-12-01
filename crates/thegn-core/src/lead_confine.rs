@@ -675,6 +675,10 @@ mod tests {
         (Verb::AutomationsHalt, Refuse),
         (Verb::McpProxyProfileEnv, AllowIf),
         (Verb::ProducersStatus, Allow),
+        (Verb::ZonesList, Allow),
+        (Verb::ZoneAssign, Allow),
+        (Verb::LayoutRead, Allow),
+        (Verb::LayoutWrite, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {
