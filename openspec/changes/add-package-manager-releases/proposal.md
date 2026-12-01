@@ -18,9 +18,10 @@ intentionally narrowed to channels explicitly accepted and maintained.
 - The tag workflow validates required archive/checksum inputs, renders manager
   metadata deterministically, builds deb/rpm assets, uploads checksums, and
   emits keyless GitHub build-provenance attestations.
-- Homebrew/AUR publication is protected/manual, validates its environment and
-  narrowly scoped repository/deploy configuration, regenerates `.SRCINFO`, and
-  pushes only when content changes.
+- Homebrew publication is protected and follows verified release publication;
+  AUR publication remains a separate protected/manual operation. Both validate
+  their environment and narrowly scoped repository/deploy configuration,
+  regenerate `.SRCINFO` where applicable, and push only when content changes.
 - Renderer/artifact behavior is covered under `packaging/tests` and landed in
   `47d675cc`, `b5848513`, and `c300c51e`.
 
