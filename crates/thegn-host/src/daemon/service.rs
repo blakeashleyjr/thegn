@@ -11401,7 +11401,7 @@ mod tests {
             .await
             .insert("s-retry".into(), tomb, now_ms());
 
-        // A LIMIT exit parks immediately, at any attempt — never relaunches.
+        // A limit-looking screen is ignored; absent typed evidence parks.
         let tomb = super::super::tombstone::Tombstone {
             final_screen: EventFrame::PaneSnapshot {
                 session: "s-retry".into(),
@@ -11455,15 +11455,12 @@ mod tests {
                 .note
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("limit: ")
+                .contains("final screen is untrusted")
         );
     }
 
-    /// A verdict the Lead writes on the row DURING the backoff sleep is newer
-    /// than the retry plan and must win: the observer re-reads the row after
-    /// the sleep, skips the relaunch, and never forces the row back to
-    /// `running` (THE-86 review fix — the pre-fix race let a `done` stamped in
-    /// the backoff window be clobbered into a second agent).
+    /// A concurrent human verdict wins after unknown exit evidence parks
+    /// the row; the observer does not launch or overwrite the verdict.
     #[tokio::test]
     async fn transport_retry_relaunch_skips_a_row_re_driven_during_backoff() {
         use crate::daemon::pipeline_retry;
@@ -11474,8 +11471,7 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.pipeline.transport_retry.backoff_ms = 150;
         let (svc, _rx) = service_with_config(0, cfg);
-        // claude carries the CONTINUE cap, so a transport exit reaches the
-        // Retry arm (park → sleep → re-check → relaunch) for real.
+        // A screen hint is not consulted and cannot reach an automatic retry.
         let row_id = {
             let db = svc.db.lock().unwrap();
             let id = db
@@ -11506,9 +11502,7 @@ mod tests {
             .await
             .insert("s-race".into(), tomb, now_ms());
 
-        // The concurrent verdict: the instant the observer parks the row, the
-        // Lead closes it `done`. The park IS the signal the backoff sleep has
-        // begun.
+        // The concurrent verdict wins as soon as the observer parks the row.
         let flipper = {
             let db_handle = svc.db.clone();
             tokio::spawn(async move {
@@ -11546,11 +11540,11 @@ mod tests {
                 .unwrap()
                 .dispatch_retry_attempt(row_id)
                 .unwrap(),
-            Some(1),
-            "the Lead took the row after this exit spent one durable attempt"
+            Some(0),
+            "missing typed evidence did not spend a durable attempt"
         );
         let note = row.note.unwrap_or_default();
-        assert!(note.starts_with("transport: "), "{note}");
+        assert!(note.contains("final screen is untrusted"), "{note}");
         assert!(!note.contains("relaunch failed"), "{note}");
     }
 

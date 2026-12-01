@@ -1,0 +1,5 @@
+- [x] Ignore screen signatures as retry evidence and park without spending budget.
+- [x] Cover issue/source/log/model-like final screen strings that contain shipped transport signatures.
+- [ ] Carry authenticated typed exit categories bound to session and run generation.
+- [ ] Persist complete retry metadata and CAS the configured budget with row generation.
+- [ ] Surface typed categories consistently in CLI, TUI, API, MCP, plugins, and audit history.
