@@ -125,3 +125,30 @@ remain unaffected.
 
 - **WHEN** whole-session recording is enabled while a corner pin is active
 - **THEN** whole-session recording continues independently of per-pane replay
+
+### Requirement: The whole-session recorder reports start, finalization, and failure
+
+The native `toggle-recorder` action SHALL report when a whole-session
+asciicast recording starts and when it has been flushed and finalized. A
+recording write or finalization failure SHALL stop the recorder and be shown
+to the user in a transient status message. Each start SHALL create a fresh
+recording file.
+
+#### Scenario: Start and stop produce a playable recording
+
+- **WHEN** the user invokes `toggle-recorder` to start, records output, then
+  invokes it again
+- **THEN** the UI reports that recording started, flushes the cast, and
+  reports the finalized path
+
+#### Scenario: A recording can be repeated
+
+- **WHEN** the user completes a recording and invokes `toggle-recorder` twice
+  again
+- **THEN** the second recording has a distinct path and is independently
+  playable
+
+#### Scenario: Recording failure is visible
+
+- **WHEN** writing or finalizing a cast fails
+- **THEN** the recorder stops and the UI reports the failure
