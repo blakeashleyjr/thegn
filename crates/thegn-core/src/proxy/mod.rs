@@ -18,6 +18,7 @@ pub mod attribution;
 pub mod classify;
 pub mod cost;
 pub mod creds;
+pub mod export;
 pub mod ratelimit;
 pub mod route_select;
 pub mod stats;
