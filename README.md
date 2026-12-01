@@ -45,24 +45,8 @@ Linux x86_64 and macOS on Apple silicon are supported; Windows is deferred. On W
 
 ### 1. Install
 
-To try it without installing anything, run it straight from the flake:
-
-```sh
-nix run github:blakeashleyjr/thegn
-```
-
-That builds the stable host and starts it. The bare reference resolves the
-flake's default app, so it is the same wrapper `nix profile install` gives you;
-the first run compiles the workspace, so it is a build, not a download. See
-[One-command try](#one-command-try-nix) for the pinned-ref and dev-channel
-variants. Otherwise install it with Nix:
-
-```sh
-nix profile install github:blakeashleyjr/thegn
-```
-
-Or install a published Linux x86_64 release tarball with the same commands as
-[Prebuilt binary](#prebuilt-binary-no-nix) below. Use the musl archive on older
+The fastest path is the published Linux x86_64 release tarball (the same commands as
+[Prebuilt binary](#prebuilt-binary-no-nix) below). Use the musl archive on older
 distributions, and put `$HOME/.local/bin` on `PATH`:
 
 ```sh
@@ -83,6 +67,23 @@ Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
 page][releases]. The optional `gh attestation verify "$ARCHIVE" --repo
 blakeashleyjr/thegn` command checks build provenance and requires GitHub CLI
 authentication.
+
+With Nix, you can also run it straight from the flake. There is no public binary
+cache yet, so this compiles the workspace from source (expect a long first run):
+
+```sh
+nix run github:blakeashleyjr/thegn
+```
+
+That builds the stable host and starts it. The bare reference resolves the
+flake's default app, so it is the same wrapper `nix profile install` gives you;
+the first run compiles the workspace, so it is a build, not a download. See
+[One-command try](#one-command-try-nix) for the pinned-ref and dev-channel
+variants. Otherwise install it with Nix:
+
+```sh
+nix profile install github:blakeashleyjr/thegn
+```
 
 ### 2. Prerequisites
 

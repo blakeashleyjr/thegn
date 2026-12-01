@@ -227,7 +227,7 @@ All A/B or machine-dependent; none are in CI. They refuse a stale or debug binar
 | `bench-soak-daemon`         | `*args` | Soak with the pane daemon running.                                    | Mac   | OK     |
 | `bench-micro`               | `*args` | Criterion micro-benchmarks across the workspace.                      | Mac   | OK     |
 | `bench-micro-svc`           | `*args` | Git hot-path benches (`thegn-svc --bench git_hot`).                   | Mac   | OK     |
-| `bench-git-diff`             | `*args` | Compare gix and Git CLI working-tree status and numstat.                | Mac   | OK     |
+| `bench-git-diff`            | `*args` | Compare gix and Git CLI working-tree status and numstat.              | Mac   | OK     |
 | `perf`                      |         | Umbrella: `bench`, `bench-idle`, `bench-micro`.                       | Mac   | OK     |
 | `perf-flood`                | `*args` | Switch/input latency under an output flood.                           | Mac   | OK     |
 | `perf-compare`              | `*args` | thegn vs tmux vs zellij: startup, cat/yes, idle CPU + RSS.            | Mac   | OK     |
