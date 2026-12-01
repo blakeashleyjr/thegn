@@ -4015,9 +4015,9 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     emit(SandboxPhase::ContainerCreate {
         backend: spec.backend.label(),
     });
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
+    let stdin_secret_env = stdin_oci_secret_env(spec);
     let (argv, stdin) =
-        oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &remote_stdin_secret_env)?;
+        oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &stdin_secret_env)?;
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
@@ -4066,7 +4066,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,
-            &remote_stdin_secret_env,
+            &stdin_secret_env,
         )?;
         let retry_envfile = oci_env_file_arg(&retry);
         match stdin {
@@ -5507,8 +5507,8 @@ fn secret_keys(secret: &[(&String, &String)]) -> String {
     keys.join(",")
 }
 
-fn remote_stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
-    if !spec.placement.control_forwards_stdin() {
+fn stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
+    if !oci_create_uses_stdin(spec) {
         return Vec::new();
     }
     spec.env
@@ -5518,20 +5518,24 @@ fn remote_stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
         .collect()
 }
 
-/// Bound the env-file a remote OCI runtime reads from stdin. The input is
-/// confidential, but it still needs a strict size and record boundary before it
-/// is written to a pipe or parsed by the remote runtime.
-const MAX_REMOTE_OCI_SECRET_ENV_BYTES: usize = 64 * 1024;
-const MAX_REMOTE_OCI_SECRET_ENV_VARS: usize = 128;
+fn oci_create_uses_stdin(spec: &SandboxSpec) -> bool {
+    spec.placement.control_forwards_stdin() || (cfg!(unix) && spec.placement.is_local())
+}
 
-fn remote_oci_secret_env_payload(
+/// Bound the env-file an OCI runtime reads from inherited stdin. The input is
+/// confidential, but it still needs a strict size and record boundary before it
+/// is written to a pipe or parsed by the runtime.
+const MAX_OCI_SECRET_ENV_BYTES: usize = 64 * 1024;
+const MAX_OCI_SECRET_ENV_VARS: usize = 128;
+
+fn oci_secret_env_payload(
     secret_env: &[(&String, &String)],
 ) -> anyhow::Result<Option<Vec<u8>>> {
     if secret_env.is_empty() {
         return Ok(None);
     }
-    if secret_env.len() > MAX_REMOTE_OCI_SECRET_ENV_VARS {
-        anyhow::bail!("remote OCI secret environment exceeds the variable limit");
+    if secret_env.len() > MAX_OCI_SECRET_ENV_VARS {
+        anyhow::bail!("OCI secret environment exceeds the variable limit");
     }
 
     let mut payload = Vec::new();
@@ -5542,12 +5546,12 @@ fn remote_oci_secret_env_payload(
             .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
             && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
         if !valid_key || value.contains('\n') || value.contains('\r') {
-            anyhow::bail!("remote OCI secret environment contains an invalid record");
+            anyhow::bail!("OCI secret environment contains an invalid record");
         }
 
         let record_len = key.len().saturating_add(value.len()).saturating_add(2);
-        if payload.len().saturating_add(record_len) > MAX_REMOTE_OCI_SECRET_ENV_BYTES {
-            anyhow::bail!("remote OCI secret environment exceeds the byte limit");
+        if payload.len().saturating_add(record_len) > MAX_OCI_SECRET_ENV_BYTES {
+            anyhow::bail!("OCI secret environment exceeds the byte limit");
         }
         payload.extend_from_slice(key.as_bytes());
         payload.push(b'=');
@@ -5558,8 +5562,8 @@ fn remote_oci_secret_env_payload(
 }
 
 /// Add the final run command and wrap it for its placement. The returned stdin
-/// is present only for stdin-capable remote OCI host-sourced secrets, and is consumed by the
-/// same control call that carries the command.
+/// is present only for local or stdin-capable remote OCI host-sourced secrets,
+/// and is consumed by the same process that carries the command.
 fn oci_create_argv_and_stdin(
     spec: &SandboxSpec,
     opts: Vec<String>,
@@ -5576,7 +5580,7 @@ fn oci_create_argv_and_stdin(
     argv.extend(entrypoint_override());
     argv.push(effective_image(spec));
     argv.push("infinity".into());
-    let input = remote_oci_secret_env_payload(secret_env)?;
+    let input = oci_secret_env_payload(secret_env)?;
     Ok((spec.placement.control_argv(&argv), input))
 }
 
@@ -5985,23 +5989,23 @@ impl EnterArgv {
 /// OCI `run` options shared by the keep-alive container: mounts, network, env,
 /// and uid mapping so bind-mounted files stay host-owned.
 fn oci_create_opts(spec: &SandboxSpec) -> Result<Vec<String>, VolumeAdmissionError> {
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
-    oci_create_opts_with_remote_stdin_secrets(spec, &remote_stdin_secret_env)
+    let stdin_secret_env = stdin_oci_secret_env(spec);
+    oci_create_opts_with_stdin_secrets(spec, &stdin_secret_env)
 }
 
-fn oci_create_opts_with_remote_stdin_secrets(
+fn oci_create_opts_with_stdin_secrets(
     spec: &SandboxSpec,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     let runtime_dir = systemd_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"));
-    oci_create_opts_in(spec, remote_stdin_secret_env, runtime_dir.as_deref())
+    oci_create_opts_in(spec, stdin_secret_env, runtime_dir.as_deref())
 }
 
-/// [`oci_create_opts_with_remote_stdin_secrets`] with the host runtime dir
+/// [`oci_create_opts_with_stdin_secrets`] with the host runtime dir
 /// injected (tests pass a fixture; production reads `$XDG_RUNTIME_DIR`).
 fn oci_create_opts_in(
     spec: &SandboxSpec,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
     runtime_dir: Option<&std::path::Path>,
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     admit_volumes(spec)?;
@@ -6151,21 +6155,21 @@ fn oci_create_opts_in(
     if emits_nix_bind(spec) {
         v.extend(["-v".into(), "/nix:/nix:ro".into()]);
     }
-    // Host-sourced secrets stay off argv. Local creates use a protected file;
-    // stdin-capable remote placements feed the env-file body over the control
-    // process stdin. A placement that can carry neither (provider, or any other
+    // Host-sourced secrets stay off argv. Local and stdin-capable remote
+    // placements feed the env-file body over the control process stdin. A
+    // placement that can carry neither (provider, or any other
     // remote kind without stdin forwarding) omits them: a pane without the
     // secret is safer than a credential in a process argument.
     let (inline_env, secret_env) = partition_secret_env(spec);
-    let inline_env: EnvPairs<'_> = if remote_stdin_secret_env.is_empty() {
+    let inline_env: EnvPairs<'_> = if stdin_secret_env.is_empty() {
         inline_env
     } else {
         inline_env
             .into_iter()
-            .filter(|pair| !remote_stdin_secret_env.contains(pair))
+            .filter(|pair| !stdin_secret_env.contains(pair))
             .collect()
     };
-    if spec.placement.control_forwards_stdin() && !remote_stdin_secret_env.is_empty() {
+    if oci_create_uses_stdin(spec) && !stdin_secret_env.is_empty() {
         v.extend(["--env-file".into(), "/dev/stdin".into()]);
     } else if spec.placement.is_local() {
         if let Some(envfile) = write_secret_env_file(&spec.name, &secret_env, true) {
@@ -6340,14 +6344,14 @@ fn oci_create_opts_with_keep_id(
     spec: &SandboxSpec,
     keep_id: bool,
 ) -> Result<Vec<String>, VolumeAdmissionError> {
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
-    oci_create_opts_with_keep_id_and_remote_stdin_secrets(spec, keep_id, &remote_stdin_secret_env)
+    let stdin_secret_env = stdin_oci_secret_env(spec);
+    oci_create_opts_with_keep_id_and_stdin_secrets(spec, keep_id, &stdin_secret_env)
 }
 
-fn oci_create_opts_with_keep_id_and_remote_stdin_secrets(
+fn oci_create_opts_with_keep_id_and_stdin_secrets(
     spec: &SandboxSpec,
     keep_id: bool,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     admit_volumes(spec)?;
     let mut v = Vec::new();
@@ -6375,7 +6379,7 @@ fn oci_create_opts_with_keep_id_and_remote_stdin_secrets(
     // All other opts (network, mounts, env, volumes, gpu, limits, ports) are
     // identical to oci_create_opts — delegate by temporarily re-routing:
     // build via oci_create_opts and strip the userns flag if present.
-    let mut full = oci_create_opts_with_remote_stdin_secrets(spec, remote_stdin_secret_env)?;
+    let mut full = oci_create_opts_with_stdin_secrets(spec, stdin_secret_env)?;
     if spec.backend == Backend::Podman && !keep_id {
         // Drop "--userns" and "keep-id" (two consecutive entries).
         let mut out = Vec::with_capacity(full.len());

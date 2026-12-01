@@ -4466,8 +4466,8 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
         false,
         TransportKind::Ssh,
     ));
-    let secret_env = remote_stdin_oci_secret_env(&s);
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let j = argv.join(" ");
     assert!(!j.contains("ghp_secret"), "remote argv leaked secret: {j}");
@@ -4501,6 +4501,85 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
 }
 
 #[test]
+fn local_oci_sends_host_secrets_on_stdin_without_creating_an_env_file() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("GH_TOKEN", Some("local-fd-canary")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Podman);
+    s.env = vec![
+        ("GH_TOKEN".into(), "local-fd-canary".into()),
+        ("THEGN_SANDBOX".into(), "1".into()),
+    ];
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
+    let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
+    let joined = argv.join(" ");
+
+    assert!(
+        joined.contains("--env-file /dev/stdin"),
+        "stdin env-file: {joined}"
+    );
+    assert!(
+        !joined.contains("local-fd-canary"),
+        "argv leaked secret: {joined}"
+    );
+    assert!(
+        joined.contains("-e THEGN_SANDBOX=1"),
+        "synthetic env inline: {joined}"
+    );
+    assert_eq!(
+        String::from_utf8(input.expect("local host secret stdin")).unwrap(),
+        "GH_TOKEN=local-fd-canary\n"
+    );
+    assert!(
+        !state.path().join("thegn/sandbox-env").exists(),
+        "local OCI stdin delivery must not leave a path-addressed env-file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_oci_stdin_secret_has_no_file_after_spawn_failure_or_child_exit() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("GH_TOKEN", Some("fd-lifetime-canary")),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Podman);
+    s.env = vec![("GH_TOKEN".into(), "fd-lifetime-canary".into())];
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
+    let (argv, payload) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
+    let payload = payload.expect("host secret uses stdin");
+    assert!(!argv.join(" ").contains("fd-lifetime-canary"));
+
+    let child = vec![
+        "sh".into(),
+        "-c".into(),
+        "IFS= read -r record && test \"$record\" = 'GH_TOKEN=fd-lifetime-canary'".into(),
+    ];
+    let (success, stderr) =
+        stderr_with_timeout_stdin(&child, Duration::from_secs(2), payload.clone())
+            .expect("child starts and exits");
+    assert!(success, "stdin payload was not delivered: {stderr}");
+
+    let missing = vec!["/no/such/thegn-runtime".into()];
+    assert!(
+        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_none(),
+        "failed process creation must be reported"
+    );
+    assert!(
+        !state.path().join("thegn/sandbox-env").exists(),
+        "neither successful exit nor failed spawn leaves a secret env-file"
+    );
+}
+
+#[test]
 fn k8s_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();
@@ -4523,8 +4602,8 @@ fn k8s_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
         pod_template: None,
         image: None,
     });
-    let secret_env = remote_stdin_oci_secret_env(&s);
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let joined = argv.join(" ");
     assert!(
@@ -4575,9 +4654,9 @@ fn provider_oci_omits_host_secrets_without_stdin() {
 
     // A provider transport has no stdin carrier, so the secret must be omitted
     // rather than inlined into the create argv.
-    let secret_env = remote_stdin_oci_secret_env(&s);
+    let secret_env = stdin_oci_secret_env(&s);
     assert!(secret_env.is_empty(), "provider must not claim stdin");
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let joined = argv.join(" ");
     assert!(
@@ -4655,24 +4734,24 @@ fn remote_systemd_omits_host_secret_without_argv_or_local_file() {
 }
 
 #[test]
-fn remote_oci_secret_env_payload_rejects_invalid_records_without_echoing_values() {
+fn oci_secret_env_payload_rejects_invalid_records_without_echoing_values() {
     let key = "GOOD".to_string();
     let value = "value".to_string();
     let good = [(&key, &value)];
     assert_eq!(
-        remote_oci_secret_env_payload(&good).unwrap(),
+        oci_secret_env_payload(&good).unwrap(),
         Some(b"GOOD=value\n".to_vec())
     );
 
     let bad_key = "BAD-KEY".to_string();
-    let err = remote_oci_secret_env_payload(&[(&bad_key, &value)])
+    let err = oci_secret_env_payload(&[(&bad_key, &value)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("invalid record"), "{err}");
     assert!(!err.contains("value"), "error leaked a value: {err}");
 
     let multiline = "line1\nline2".to_string();
-    let err = remote_oci_secret_env_payload(&[(&key, &multiline)])
+    let err = oci_secret_env_payload(&[(&key, &multiline)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("invalid record"), "{err}");
@@ -4680,20 +4759,20 @@ fn remote_oci_secret_env_payload_rejects_invalid_records_without_echoing_values(
 }
 
 #[test]
-fn remote_oci_secret_env_payload_enforces_variable_and_byte_limits() {
+fn oci_secret_env_payload_enforces_variable_and_byte_limits() {
     let value = "v".to_string();
-    let keys: Vec<String> = (0..=MAX_REMOTE_OCI_SECRET_ENV_VARS)
+    let keys: Vec<String> = (0..=MAX_OCI_SECRET_ENV_VARS)
         .map(|i| format!("KEY_{i}"))
         .collect();
     let pairs: Vec<(&String, &String)> = keys.iter().map(|key| (key, &value)).collect();
-    let err = remote_oci_secret_env_payload(&pairs)
+    let err = oci_secret_env_payload(&pairs)
         .unwrap_err()
         .to_string();
     assert!(err.contains("variable limit"), "{err}");
 
     let key = "BIG".to_string();
-    let huge = "x".repeat(MAX_REMOTE_OCI_SECRET_ENV_BYTES);
-    let err = remote_oci_secret_env_payload(&[(&key, &huge)])
+    let huge = "x".repeat(MAX_OCI_SECRET_ENV_BYTES);
+    let err = oci_secret_env_payload(&[(&key, &huge)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("byte limit"), "{err}");
@@ -4748,8 +4827,8 @@ fn remote_oci_create_keeps_canary_out_of_live_process_argv() {
         false,
         TransportKind::Ssh,
     ));
-    let secret_env = remote_stdin_oci_secret_env(&s);
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (create, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let input = input.expect("SSH host secret stdin");
     assert!(
