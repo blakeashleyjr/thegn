@@ -6,6 +6,34 @@ TBD - created by archiving change add-multiplexer-parity. Update Purpose after a
 
 ## Requirements
 
+### Requirement: Normal pane intents are ordered and workspace-bound
+
+Normal split and center-focus intents, including pointer focus, SHALL pass
+through one FIFO per live workspace binding. A reply from an earlier workspace
+incarnation SHALL be ignored, including after switching away and back. A
+definite refusal SHALL be surfaced without retrying; an ambiguous result SHALL
+be reconciled from the authoritative layout snapshot without replaying the
+intent. The acknowledged leaf id SHALL remain the same through PTY
+materialization and subsequent layout snapshots, and one acknowledged split
+SHALL claim at most one PTY creation.
+
+#### Scenario: Rapid split and focus
+
+- **WHEN** a split and focus arrive in quick succession
+- **THEN** the focus is applied only after the split in input order
+
+#### Scenario: A late reply crosses a workspace switch
+
+- **WHEN** a reply from an earlier workspace binding arrives after switching
+  away, including after switching back to the same workspace
+- **THEN** the reply is ignored and cannot alter the current layout
+
+#### Scenario: Lost acknowledgement is reconciled
+
+- **WHEN** a split acknowledgement is ambiguous but the authoritative snapshot
+  contains its leaf
+- **THEN** the leaf is materialized once and the intent is not replayed
+
 ### Requirement: History search results identify their source
 
 History search result rows SHALL identify the source pane using the current

@@ -146,6 +146,7 @@ mod kitty_relay;
 mod launch_notice;
 mod layer;
 mod layout;
+mod layout_intent;
 mod layout_spec;
 mod lead;
 mod lifecycle;

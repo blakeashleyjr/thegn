@@ -8222,6 +8222,10 @@ async fn event_loop<T: Terminal>(
     // front, exactly as a cold workspace switch does, so resurrected
     // placeholders can never collide with the panes we're about to spawn.
     remap_cold_workspace_ids(&mut session, &mut panes);
+    // Normal split/focus inputs pass through one FIFO. The binding is refreshed
+    // at the top of every turn so a workspace switch invalidates replies from
+    // the previous incarnation, including a quick switch away and back.
+    let mut layout_intents = crate::layout_intent::LayoutIntents::new(session.id.clone());
     let mut need_relayout = true;
     // THE single place a new window size is adopted. Both sources funnel here:
     // the SIGWINCH-driven `InputEvent::Resized` arm and the per-iteration poll of
@@ -9667,6 +9671,7 @@ async fn event_loop<T: Terminal>(
     let mut ingress_rotation: usize = 0;
     let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
     loop {
+        layout_intents.bind(session.id.clone());
         // Input handlers may continue early after closing/pausing the view.
         // Revoke first, before unrelated hydration work; positive admission
         // below happens only after publishing the latest attribution inputs.
@@ -18152,12 +18157,14 @@ async fn event_loop<T: Terminal>(
                 let (hit_pane, frames) = match pre {
                     crate::handlers::overlay::MousePre::Consumed => continue,
                     crate::handlers::overlay::MousePre::StackBar(id) => {
-                        crate::handlers::pane_zoom::activate_stack_member(
-                            &mut session,
-                            &mut focus,
-                            id,
-                        );
-                        need_relayout = true;
+                        if let Some(tab) = session.active_tab_mut()
+                            && layout_intents.focus(&mut tab.center, &mut tab.focused_pane, id)
+                        {
+                            tab.focus_pane(id);
+                            tab.center.activate_stack_member(id);
+                            focus.zone = crate::focus::Zone::Center;
+                            need_relayout = true;
+                        }
                         dirty = true;
                         continue;
                     }
@@ -18214,7 +18221,13 @@ async fn event_loop<T: Terminal>(
                             // rule 2): focus the pane — the same two lines the
                             // content-click path uses — and clear the hint.
                             focus.zone = crate::focus::Zone::Center;
-                            if let Some(tab) = session.active_tab_mut() {
+                            if let Some(tab) = session.active_tab_mut()
+                                && layout_intents.focus(
+                                    &mut tab.center,
+                                    &mut tab.focused_pane,
+                                    dragged,
+                                )
+                            {
                                 tab.focus_pane(dragged);
                             }
                             model.status.clear();
@@ -18901,7 +18914,9 @@ async fn event_loop<T: Terminal>(
                             sb.sync(&mut model);
                         }
                         focus.zone = crate::focus::Zone::Center;
-                        if let Some(tab) = session.active_tab_mut() {
+                        if let Some(tab) = session.active_tab_mut()
+                            && layout_intents.focus(&mut tab.center, &mut tab.focused_pane, id)
+                        {
                             tab.focus_pane(id);
                         }
                         // Anchor in absolute grid lines (screen row - viewport
@@ -27075,10 +27090,25 @@ async fn event_loop<T: Terminal>(
                                             match spawned {
                                                 Ok(new) => {
                                                     if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.center.split(focused, dir, new) {
+                                                        let split = layout_intents.split(
+                                                            &mut tab.center,
+                                                            &mut tab.focused_pane,
+                                                            focused,
+                                                            dir,
+                                                            new,
+                                                        );
+                                                        let focused_new = split
+                                                            && layout_intents.focus(
+                                                                &mut tab.center,
+                                                                &mut tab.focused_pane,
+                                                                new,
+                                                            );
+                                                        if focused_new {
                                                             tab.focus_pane(new);
                                                             need_relayout = true;
                                                         } else {
+                                                            model.status =
+                                                                "split refused: focused pane changed".into();
                                                             panes.table.remove(&new);
                                                         }
                                                     } else {
@@ -28687,10 +28717,24 @@ async fn event_loop<T: Terminal>(
                                 // any SpecError/halt). No on-loop launch_spec.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    if tab.center.split(focused, dir, new) {
+                                    let split = layout_intents.split(
+                                        &mut tab.center,
+                                        &mut tab.focused_pane,
+                                        focused,
+                                        dir,
+                                        new,
+                                    );
+                                    let focused_new = split
+                                        && layout_intents.focus(
+                                            &mut tab.center,
+                                            &mut tab.focused_pane,
+                                            new,
+                                        );
+                                    if focused_new {
                                         tab.focus_pane(new);
                                         need_relayout = true;
                                     } else {
+                                        model.status = "split refused: focused pane changed".into();
                                         panes.table.remove(&new);
                                     }
                                 } else {
@@ -28958,10 +29002,24 @@ async fn event_loop<T: Terminal>(
                                 // shell off-thread + surfaces any SpecError/halt.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    if tab.center.split(focused, dir, new) {
+                                    let split = layout_intents.split(
+                                        &mut tab.center,
+                                        &mut tab.focused_pane,
+                                        focused,
+                                        dir,
+                                        new,
+                                    );
+                                    let focused_new = split
+                                        && layout_intents.focus(
+                                            &mut tab.center,
+                                            &mut tab.focused_pane,
+                                            new,
+                                        );
+                                    if focused_new {
                                         tab.focus_pane(new);
                                         need_relayout = true;
                                     } else {
+                                        model.status = "split refused: focused pane changed".into();
                                         // target not found (shouldn't happen); reap the pane
                                         panes.table.remove(&new);
                                     }
@@ -29114,11 +29172,17 @@ async fn event_loop<T: Terminal>(
                                     };
                                     match crate::focus::route(focus.zone, mv, &ctx) {
                                         FocusMove::CenterPane(n) => {
-                                            crate::handlers::pane_zoom::activate_stack_member(
-                                                &mut session,
-                                                &mut focus,
-                                                n,
-                                            );
+                                            if let Some(tab) = session.active_tab_mut()
+                                                && layout_intents.focus(
+                                                    &mut tab.center,
+                                                    &mut tab.focused_pane,
+                                                    n,
+                                                )
+                                            {
+                                                tab.focus_pane(n);
+                                                tab.center.activate_stack_member(n);
+                                                focus.zone = Zone::Center;
+                                            }
                                             // Follow-focus while grown: the newly
                                             // focused pane must fill the screen.
                                             if crate::handlers::pane_zoom::active_grow(&session)

@@ -718,6 +718,32 @@ fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestore
 }
 
 impl Panes {
+    /// Spawn into a layout leaf whose identity was already acknowledged by
+    /// the layout authority. Normal pane allocation is monotonic, so a
+    /// reserved leaf must temporarily be the allocator's next id; otherwise
+    /// materialization remaps the acknowledged tree and later snapshots to a
+    /// different pane. The high-water mark is restored afterwards.
+    pub(crate) fn spawn_for_leaf(
+        &mut self,
+        leaf: u32,
+        spawn: impl FnOnce(&mut Self) -> Result<u32>,
+    ) -> Result<u32> {
+        anyhow::ensure!(
+            !self.table.contains_key(&leaf),
+            "pane leaf {leaf} is already live"
+        );
+        let high_water = self.next_id;
+        self.next_id = leaf;
+        let result = spawn(self);
+        self.next_id = high_water.max(leaf.saturating_add(1));
+        let spawned = result?;
+        if spawned != leaf {
+            self.table.remove(&spawned);
+            anyhow::bail!("materialized pane identity changed: expected {leaf}, got {spawned}");
+        }
+        Ok(leaf)
+    }
+
     #[cfg(test)]
     pub(crate) fn new(tx: tokio_mpsc::Sender<PaneEvent>) -> Self {
         Self {
@@ -1199,7 +1225,7 @@ impl Panes {
     /// range so they cannot collide with the live panes of other resident
     /// workspaces — which, unlike before, we no longer reap on a workspace
     /// switch. The reserved ids are placeholders: `materialize_with_specs`
-    /// spawns real panes (allocating even fresher ids) and remaps onto them.
+    /// materializes real panes under those same ids.
     pub(crate) fn reserve_ids(&mut self, n: u32) -> u32 {
         let base = self.next_id;
         self.next_id += n;
@@ -1338,14 +1364,16 @@ impl Panes {
                     } else {
                         attach_target.map(|(_, t)| t.program.as_str())
                     };
-                    match self.spawn_daemon_backed(
-                        &spec.argv,
-                        spec.cwd.as_deref().or(cwd.as_deref()),
-                        &spec.env,
-                        center,
-                        Some(session),
-                        label,
-                    ) {
+                    match self.spawn_for_leaf(*old, |panes| {
+                        panes.spawn_daemon_backed(
+                            &spec.argv,
+                            spec.cwd.as_deref().or(cwd.as_deref()),
+                            &spec.env,
+                            center,
+                            Some(session),
+                            label,
+                        )
+                    }) {
                         Ok(fresh) => {
                             // Stash the restore payload the loop applies if the
                             // reattach turns out to be dead (lease expired / the
@@ -1393,7 +1421,9 @@ impl Panes {
             {
                 let exe = thegn_core::util::self_exe_str();
                 let argv = crate::agent::sprite_ssh_argv(&exe, worktree, &key, &user, &workdir);
-                match self.spawn_argv_env(&argv, cwd.as_deref(), &[], center) {
+                match self.spawn_for_leaf(*old, |panes| {
+                    panes.spawn_argv_env(&argv, cwd.as_deref(), &[], center)
+                }) {
                     Ok(fresh) => {
                         map.insert(*old, fresh);
                         continue;
@@ -1462,7 +1492,9 @@ impl Panes {
                     let (shell, args) = pane_shell_argv(cfg, "");
                     let mut argv = vec![shell];
                     argv.extend(args);
-                    match self.spawn_argv(&argv, cwd.as_deref(), center) {
+                    match self.spawn_for_leaf(*old, |panes| {
+                        panes.spawn_argv(&argv, cwd.as_deref(), center)
+                    }) {
                         Ok(fresh) => {
                             map.insert(*old, fresh);
                             continue;
@@ -1479,7 +1511,9 @@ impl Panes {
             if let Some((n, program)) = native {
                 let session = tab.pane_sessions.get(old).map(|s| s.session.clone());
                 let reattach = session.is_some();
-                match self.spawn_native_shell(n, session, program, center) {
+                match self.spawn_for_leaf(*old, |panes| {
+                    panes.spawn_native_shell(n, session, program, center)
+                }) {
                     Ok(fresh) => {
                         if reattach {
                             reattached.insert(fresh);
@@ -1511,7 +1545,9 @@ impl Panes {
                 .as_deref()
                 .or(spec.cwd.as_deref())
                 .or(cwd.as_deref());
-            match self.spawn_argv_env(&spec.argv, spawn_cwd, &spec.env, center) {
+            match self.spawn_for_leaf(*old, |panes| {
+                panes.spawn_argv_env(&spec.argv, spawn_cwd, &spec.env, center)
+            }) {
                 Ok(fresh) => {
                     // Repaint this leaf's captured scrollback so the restored pane
                     // shows its recent history before the fresh shell produces new
@@ -1803,6 +1839,22 @@ mod tests {
     use super::*;
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[test]
+    fn materialization_keeps_the_acknowledged_leaf_identity() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1);
+        let mut panes = Panes::new(tx);
+        panes.next_id = 90;
+        let id = panes
+            .spawn_for_leaf(17, |panes| {
+                let id = panes.next_id;
+                panes.next_id += 1;
+                Ok(id)
+            })
+            .expect("reserved leaf should be allocated directly");
+        assert_eq!(id, 17);
+        assert_eq!(panes.next_id, 90);
+    }
 
     #[test]
     fn local_terminal_nix_daemon_auto_default_is_nixos_only_and_explicit_values_win() {
