@@ -17,7 +17,8 @@
     "Sandbox & Remote 04",
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
-    "Host Lifecycle & Reliability"
+    "Host Lifecycle & Reliability",
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -599,6 +600,18 @@
         }
       ],
       "summary": "A versioned proxy-backed registry remains distinct from shipped embedded skills."
+    },
+    {
+      "change": "add-sqlite-attempt-recovery",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-2332",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
     },
     {
       "change": "add-terminal-presets",

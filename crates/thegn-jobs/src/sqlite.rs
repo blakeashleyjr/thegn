@@ -1,0 +1,302 @@
+//! Durable local authority for shard attempts. All methods perform blocking I/O;
+//! callers must run them on a bounded worker, not an event loop.
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{num::NonZeroU64, path::Path, sync::Arc, time::SystemTime};
+use thegn_lease::{AttemptLease, Error as LeaseError};
+
+#[derive(Debug)]
+pub enum QueueError {
+    Sql(rusqlite::Error),
+    Conflict,
+    Fenced,
+    Invalid,
+    Lease(LeaseError),
+}
+impl From<rusqlite::Error> for QueueError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub run_id: String,
+    pub worker_id: String,
+    pub pool_id: String,
+    pub epoch: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptUsage {
+    pub run_id: String,
+    pub epoch: u64,
+    pub usage_json: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub run_id: String,
+    pub epoch: u64,
+    pub worker_id: String,
+    pub pool_id: String,
+    pub state: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Published(String),
+    Replay(String),
+}
+
+pub struct Queue {
+    conn: Connection,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as u64
+}
+fn sql_int(value: u64) -> Result<i64, QueueError> {
+    i64::try_from(value).map_err(|_| QueueError::Invalid)
+}
+
+impl Queue {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, QueueError> {
+        Self::open_with_clock(path, now_ms)
+    }
+    pub fn open_with_clock(
+        path: impl AsRef<Path>,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Result<Self, QueueError> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
+              request_digest TEXT NOT NULL, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
+              deadline_ms INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS job_attempt(run_id TEXT NOT NULL REFERENCES job_run(run_id),
+              epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, pool_id TEXT NOT NULL, state TEXT NOT NULL,
+              expires_ms INTEGER NOT NULL, usage_json TEXT, fingerprint TEXT, receipt TEXT,
+              PRIMARY KEY(run_id,epoch));
+            CREATE TABLE IF NOT EXISTS job_artifact(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+              name TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(run_id,name),
+              FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));
+            CREATE TABLE IF NOT EXISTS job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+              usage_json TEXT NOT NULL, PRIMARY KEY(run_id,epoch),
+              FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));")?;
+        Ok(Self {
+            conn,
+            clock: Arc::new(clock),
+        })
+    }
+
+    pub fn admit(
+        &mut self,
+        run: &str,
+        key: &str,
+        digest: &str,
+        deadline_ms: u64,
+    ) -> Result<(), QueueError> {
+        if [run, key, digest].iter().any(|s| s.is_empty()) || deadline_ms <= (self.clock)() {
+            return Err(QueueError::Invalid);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: Option<(String, String)> = tx
+            .query_row(
+                "SELECT run_id,request_digest FROM job_run WHERE submit_key=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((old_run, old_digest)) = old {
+            if old_run != run || old_digest != digest {
+                return Err(QueueError::Conflict);
+            }
+        } else {
+            tx.execute("INSERT INTO job_run(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run,key,digest,sql_int(deadline_ms)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Expire the prior physical attempt and allocate the next epoch atomically.
+    pub fn claim(
+        &mut self,
+        run: &str,
+        pool: &str,
+        worker: &str,
+        ttl_ms: u64,
+    ) -> Result<Attempt, QueueError> {
+        if [run, pool, worker].iter().any(|s| s.is_empty()) || ttl_ms == 0 {
+            return Err(QueueError::Invalid);
+        }
+        let now = (self.clock)();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT epoch,deadline_ms,state FROM job_run WHERE run_id=?1",
+                [run],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((prior, deadline, state)) = row else {
+            return Err(QueueError::Conflict);
+        };
+        let prior_epoch = u64::try_from(prior).map_err(|_| QueueError::Invalid)?;
+        let deadline_ms = u64::try_from(deadline).map_err(|_| QueueError::Invalid)?;
+        if state == "complete" || state == "cancelled" {
+            return Err(QueueError::Conflict);
+        }
+        if state == "leased" {
+            let expired = tx.execute("UPDATE job_attempt SET state='expired' WHERE run_id=?1 AND epoch=?2 AND state='leased' AND expires_ms<=?3", params![run,prior,sql_int(now)?])?;
+            if expired != 1 {
+                return Err(QueueError::Conflict);
+            }
+        } else if state != "queued" {
+            return Err(QueueError::Conflict);
+        }
+        let lease = AttemptLease::claim(
+            prior_epoch,
+            run.into(),
+            worker.into(),
+            now,
+            NonZeroU64::new(ttl_ms).ok_or(QueueError::Invalid)?,
+            deadline_ms,
+        )
+        .map_err(QueueError::Lease)?;
+        let epoch = i64::try_from(lease.token().epoch.get()).map_err(|_| QueueError::Invalid)?;
+        let expires = sql_int(lease.expires_at_ms())?;
+        tx.execute(
+            "UPDATE job_run SET state='leased',epoch=?2 WHERE run_id=?1",
+            params![run, epoch],
+        )?;
+        tx.execute("INSERT INTO job_attempt(run_id,epoch,worker_id,pool_id,state,expires_ms) VALUES(?1,?2,?3,?4,'leased',?5)", params![run,epoch,worker,pool,expires])?;
+        tx.commit()?;
+        Ok(Attempt {
+            run_id: run.into(),
+            worker_id: worker.into(),
+            pool_id: pool.into(),
+            epoch: lease.token().epoch.get(),
+        })
+    }
+
+    /// Record measured usage for this physical execution, including a late report
+    /// from an expired attempt. The attempt identity is immutable and unique.
+    pub fn record_usage(&mut self, attempt: &Attempt, usage_json: &str) -> Result<(), QueueError> {
+        if usage_json.is_empty() {
+            return Err(QueueError::Invalid);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<(String, String)> = tx
+            .query_row(
+                "SELECT worker_id,pool_id FROM job_attempt WHERE run_id=?1 AND epoch=?2",
+                params![attempt.run_id, sql_int(attempt.epoch)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if owner != Some((attempt.worker_id.clone(), attempt.pool_id.clone())) {
+            return Err(QueueError::Fenced);
+        }
+        tx.execute("INSERT INTO job_usage(run_id,epoch,usage_json) VALUES(?1,?2,?3) ON CONFLICT(run_id,epoch) DO UPDATE SET usage_json=excluded.usage_json", params![attempt.run_id,sql_int(attempt.epoch)?,usage_json])?;
+        tx.execute(
+            "UPDATE job_attempt SET usage_json=?3 WHERE run_id=?1 AND epoch=?2",
+            params![attempt.run_id, sql_int(attempt.epoch)?, usage_json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically publish artifacts and receipt once. An identical retry returns
+    /// the acknowledged receipt after expiry or process restart.
+    pub fn publish(
+        &mut self,
+        attempt: &Attempt,
+        fingerprint: &str,
+        receipt: &str,
+        artifacts: &[(String, String)],
+    ) -> Result<CommitOutcome, QueueError> {
+        if fingerprint.is_empty()
+            || receipt.is_empty()
+            || artifacts.iter().any(|(n, d)| n.is_empty() || d.is_empty())
+        {
+            return Err(QueueError::Invalid);
+        }
+        let now = sql_int((self.clock)())?;
+        let epoch = sql_int(attempt.epoch)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((old_fp, old_receipt)) = accepted {
+            if old_fp != fingerprint || old_receipt != receipt {
+                return Err(QueueError::Conflict);
+            }
+            tx.commit()?;
+            return Ok(CommitOutcome::Replay(old_receipt));
+        }
+        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
+        if !live {
+            return Err(QueueError::Fenced);
+        }
+        for (name, digest) in artifacts {
+            tx.execute(
+                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4)",
+                params![attempt.run_id, epoch, name, digest],
+            )?;
+        }
+        tx.execute("UPDATE job_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,epoch,fingerprint,receipt])?;
+        tx.execute(
+            "UPDATE job_run SET state='complete' WHERE run_id=?1",
+            [&attempt.run_id],
+        )?;
+        tx.commit()?;
+        Ok(CommitOutcome::Published(receipt.into()))
+    }
+
+    pub fn usage(&self, run: &str) -> Result<Vec<AttemptUsage>, QueueError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT epoch,usage_json FROM job_usage WHERE run_id=?1 ORDER BY epoch")?;
+        Ok(stmt
+            .query_map([run], |r| {
+                Ok(AttemptUsage {
+                    run_id: run.into(),
+                    epoch: r.get::<_, i64>(0)? as u64,
+                    usage_json: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn history(&self, run: &str) -> Result<Vec<AttemptRecord>, QueueError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT epoch,worker_id,pool_id,state FROM job_attempt WHERE run_id=?1 ORDER BY epoch",
+        )?;
+        Ok(stmt
+            .query_map([run], |r| {
+                Ok(AttemptRecord {
+                    run_id: run.into(),
+                    epoch: r.get::<_, i64>(0)? as u64,
+                    worker_id: r.get(1)?,
+                    pool_id: r.get(2)?,
+                    state: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+    pub fn artifacts(&self, run: &str) -> Result<Vec<(String, String)>, QueueError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1 ORDER BY name")?;
+        Ok(stmt
+            .query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+}

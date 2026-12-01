@@ -7893,6 +7893,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thegn-jobs"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+ "thegn-lease",
+]
+
+[[package]]
 name = "thegn-lease"
 version = "0.1.0"
 dependencies = [

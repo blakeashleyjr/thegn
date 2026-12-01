@@ -5,6 +5,7 @@ members = [
   "crates/thegn-guest-proto",
   "crates/thegn-sandbox-proto",
   "crates/thegn-job-spec",
+  "crates/thegn-jobs",
   "crates/thegn-lease",
   "crates/thegn-core",
   "crates/thegn-svc",
