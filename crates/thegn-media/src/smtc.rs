@@ -36,10 +36,10 @@ use crate::MediaWatch;
 
 use crate::model::{LoopMode, MediaState};
 use crate::smtc_decode::{
-    BindState, ControlFlags, accepted, base_caps, decode_metadata, lock_unpoisoned,
+    BindState, ControlFlags, SessionAction, accepted, base_caps, decode_metadata, lock_unpoisoned,
     loop_from_repeat, loop_to_repeat, manager_unavailable, playback_state_from_status,
-    register_pair, relative_seek_target, session_caps, session_lookup_error, snapshot_caps,
-    ticks_from_duration, timeline,
+    register_pair, relative_seek_target, require_action, session_caps, session_lookup_error,
+    snapshot_caps, ticks_from_duration, timeline,
 };
 use crate::{MediaBackend, MediaCaps, MediaError, MediaSnapshot};
 
@@ -134,7 +134,9 @@ impl MediaBackend for Smtc {
     fn play_pause(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             run_blocking(|| {
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::PlayPause)?;
+                let was_accepted = session
                     .TryTogglePlayPauseAsync()
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -147,7 +149,9 @@ impl MediaBackend for Smtc {
     fn next(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             run_blocking(|| {
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::Next)?;
+                let was_accepted = session
                     .TrySkipNextAsync()
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -160,7 +164,9 @@ impl MediaBackend for Smtc {
     fn previous(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             run_blocking(|| {
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::Previous)?;
+                let was_accepted = session
                     .TrySkipPreviousAsync()
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -173,7 +179,9 @@ impl MediaBackend for Smtc {
     fn set_shuffle(&self, on: bool) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             run_blocking(move || {
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::Shuffle)?;
+                let was_accepted = session
                     .TryChangeShuffleActiveAsync(on)
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -186,7 +194,9 @@ impl MediaBackend for Smtc {
     fn set_loop(&self, mode: LoopMode) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             run_blocking(move || {
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::Repeat)?;
+                let was_accepted = session
                     .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode(loop_to_repeat(mode)))
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -227,6 +237,7 @@ impl MediaBackend for Smtc {
         Box::pin(async move {
             run_blocking(move || {
                 let session = current_session()?;
+                require_session_action(&session, SessionAction::Seek)?;
                 let timeline = session.GetTimelineProperties().map_err(win_err)?;
                 let cur = timeline.Position().map_err(win_err)?.Duration;
                 let end = timeline.EndTime().ok().map(|ts| ts.Duration);
@@ -257,7 +268,9 @@ impl MediaBackend for Smtc {
                 let pos = ticks_from_duration(pos).ok_or_else(|| {
                     MediaError::Backend("seek position exceeds the WinRT tick range".into())
                 })?;
-                let was_accepted = current_session()?
+                let session = current_session()?;
+                require_session_action(&session, SessionAction::Seek)?;
+                let was_accepted = session
                     .TryChangePlaybackPositionAsync(pos)
                     .and_then(|op| op.get())
                     .map_err(win_err)?;
@@ -504,6 +517,8 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
         .and_then(|r| r.Value().ok())
         .map(|m| loop_from_repeat(m.0));
     let flags = info.Controls().ok().map(|c| ControlFlags {
+        play: c.IsPlayEnabled().ok(),
+        pause: c.IsPauseEnabled().ok(),
         next: c.IsNextEnabled().ok(), // best-effort: optional read; absence is a normal condition
         previous: c.IsPreviousEnabled().ok(), // best-effort: optional read; absence is a normal condition
         position: c.IsPlaybackPositionEnabled().ok(), // best-effort: optional read; absence is a normal condition
@@ -565,6 +580,41 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
         state,
         caps: snapshot_caps(MediaBackend::caps(&Smtc), caps),
     }))
+}
+
+/// Check an operation against controls read from the same session object that
+/// will receive the mutation. A fresh session lookup per operation prevents a
+/// stale snapshot from authorizing a command after an owner switch.
+fn require_session_action(session: &Session, action: SessionAction) -> Result<(), MediaError> {
+    let info = session.GetPlaybackInfo().map_err(win_err)?;
+    let status = if action == SessionAction::PlayPause {
+        Some(info.PlaybackStatus().map_err(win_err)?.0)
+    } else {
+        None
+    };
+    let controls = info.Controls().map_err(win_err)?;
+    let mut flags = ControlFlags::default();
+    match action {
+        SessionAction::PlayPause => {
+            if status == Some(4) {
+                flags.pause = Some(controls.IsPauseEnabled().map_err(win_err)?);
+            } else if matches!(status, Some(3 | 5)) {
+                flags.play = Some(controls.IsPlayEnabled().map_err(win_err)?);
+            }
+        }
+        SessionAction::Next => flags.next = Some(controls.IsNextEnabled().map_err(win_err)?),
+        SessionAction::Previous => {
+            flags.previous = Some(controls.IsPreviousEnabled().map_err(win_err)?)
+        }
+        SessionAction::Seek => {
+            flags.position = Some(controls.IsPlaybackPositionEnabled().map_err(win_err)?)
+        }
+        SessionAction::Shuffle => {
+            flags.shuffle = Some(controls.IsShuffleEnabled().map_err(win_err)?)
+        }
+        SessionAction::Repeat => flags.repeat = Some(controls.IsRepeatEnabled().map_err(win_err)?),
+    }
+    require_action(Some(flags), status, action)
 }
 
 /// Run COM work on the single owned SMTC worker.
