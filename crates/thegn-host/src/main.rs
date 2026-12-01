@@ -54,6 +54,8 @@ mod cli_help;
 mod clipboard;
 mod close_teardown;
 mod cmd;
+#[cfg(test)]
+mod command_discoverability;
 mod command_intent;
 mod compat;
 mod complete;

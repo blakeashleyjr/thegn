@@ -75,3 +75,24 @@ Every command-palette row SHALL be either an `ActionSpec` (dispatched through `A
 
 - **WHEN** the user sets `[keybinds] connect-root = "Alt ."`
 - **THEN** that chord performs connect-to-root and the palette row shows it
+
+### Requirement: Worktree CLI aliases find their typed UI actions
+
+The command palette SHALL index the `wt new` and `wt rm` task names with their
+existing typed UI actions. Selecting either result MUST use the registered
+action dispatch and its normal context, validation, confirmation, and result
+handling; a search alias MUST NOT invoke the CLI as a subprocess. Other CLI
+task names require their own mapped-action coverage before they are claimed as
+discoverable in the palette.
+
+#### Scenario: Find worktree creation by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt new`
+- **THEN** the registered New worktree action is selectable and runs its
+  existing worktree creation flow
+
+#### Scenario: Find worktree removal by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt rm`
+- **THEN** the registered Remove worktree action is selectable and runs its
+  existing confirmation and cleanup flow

@@ -45,6 +45,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "add worktree",
             "create worktree",
             "checkout",
+            "wt new",
         ],
     },
     ActionSpec {
@@ -655,6 +656,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "prune worktree",
             "drop worktree",
             "from disk",
+            "wt rm",
         ],
     },
     ActionSpec {
