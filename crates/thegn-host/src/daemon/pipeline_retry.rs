@@ -1,14 +1,13 @@
 //! The daemon's headless exit observer and transport-error retry policy
 //! (THE-86/THE-121). `pty_drain` sees adopted panes only; every daemon session
 //! emits `SessionExit`, so this task stamps the matching roster row for both
-//! successful and failed headless workers. On a nonzero exit it additionally
-//! classifies the final screen (pure core:
-//! [`thegn_core::pipeline_exit`]) and either relaunch the row or park it.
+//! successful and failed headless workers. On a nonzero exit, terminal screen
+//! text is ignored; retries require trusted typed evidence bound to the run.
 //!
 //! # Scope rules (who the observer may act on)
 //!
-//! - **Nonzero exits only.** Exit 0 is the artifact gate's verdict to make;
-//!   substring matching must never re-read a success as a failure.
+//! - **Nonzero exits only.** Exit 0 is the artifact gate's verdict to make and
+//!   never enters this failure path.
 //! - **No attached clients at exit.** An adopted/grafted pane or a human
 //!   attach means someone was watching, and the pane path or the human owns
 //!   the verdict. The count is read from the tombstone (recorded by the actor
@@ -23,12 +22,13 @@
 //!
 //! # This observer can park a row but never finish one
 //!
-//! Every outcome stamps `waiting_human` + a `note` on the SAME roster row —
-//! never `done`, never `failed`. A retry re-stamps the row's session and
-//! artifact and moves it back to `running` in one expected-state update: one
-//! row cycling through attempts, not a chain of rows. The rule holds absolutely
-//! here, because classifying a *final screen* is inference: this task is
-//! guessing why a worker died and must never turn a guess into a verdict.
+//! An untrusted or unavailable exit category parks the SAME roster row in
+//! `waiting_human` with a note — never `done`, never `failed`. The current
+//! `SessionExit` has no typed category, so every nonzero exit takes that path.
+//! If a future trusted transport category enables retry, it re-stamps the row's
+//! session and artifact and moves it back to `running` in one expected-state
+//! update: one row cycling through attempts, not a chain of rows. This task
+//! never uses terminal text to make that decision or turn a guess into a verdict.
 //!
 //! The daemon as a whole now has exactly one narrow exception, in
 //! [`super::pipeline_reaper`]: it may close a row on `CloseDone`, which fires
@@ -53,8 +53,8 @@
 //!
 //! # Event-driven, zero timers while idle
 //!
-//! The task blocks on the event broadcast feed; no polling, no tickers. The
-//! only sleep is the backoff between a transport failure and its relaunch.
+//! The task blocks on the event broadcast feed; no polling, no tickers. A
+//! future trusted transport retry sleeps only for its configured backoff.
 //! Retry work runs in bounded per-session tasks, never inline in the receive
 //! loop (THE-266). Attempt counters are durable and fenced by dispatch run
 //! generation, so restart and duplicate exit observations cannot reset or
@@ -71,7 +71,7 @@ use std::time::Duration;
 use thegn_core::control_wire::EventFrame;
 use thegn_core::issue::AgentDispatch;
 use thegn_core::issue::AgentDispatchStatus;
-use thegn_core::pipeline_exit::{self, ExitSignatures};
+use thegn_core::pipeline_exit;
 use thegn_core::pipeline_run;
 use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, ControlApi, OpenSpec, SessionInfo};
@@ -464,25 +464,38 @@ pub(crate) async fn handle_exit(
         return Ok(());
     };
 
-    // 3. Classify the flattened final screen. `failed = true` here — the
-    //    nonzero-exit gate already ran in the caller.
-    let Some(screen) = screen_of(&tomb.final_screen) else {
-        return Ok(());
-    };
-    let tr = &svc.config.pipeline.transport_retry;
-    if !tr.enabled {
+    // A duplicate exit may arrive after this run was already parked. Preserve
+    // that decision (and its existing note) instead of trying to settle
+    // `waiting_human` a second time; the retry CAS only accepts live rows.
+    if row.status == AgentDispatchStatus::WaitingHuman {
         return Ok(());
     }
-    let sig = ExitSignatures::from(tr);
-    let mut native = native;
-    let Some(class) = retry_class(
-        pipeline_exit::classify_tail(true, &screen, &sig, pipeline_exit::CLASSIFY_TAIL_LINES),
-        &screen,
-        &mut native,
-    ) else {
-        // A plain nonzero exit that matches nothing: the supervisor's call.
+
+    // 3. SessionExit currently carries only the process code. Final screen
+    //    text is attacker-controlled worker output, so it is not consulted as
+    //    retry evidence or even as a classifier. With no typed reason bound to
+    //    this run, park for human review without spending retry budget.
+    let tr = &svc.config.pipeline.transport_retry;
+    let Some(class) = trusted_exit_class(&run) else {
+        settle(
+            svc,
+            &run,
+            row.status,
+            "unknown worker exit category; final screen is untrusted; human review required",
+        )
+        .await?;
         return Ok(());
     };
+    if !tr.enabled {
+        settle(
+            svc,
+            &run,
+            row.status,
+            "trusted worker exit category recorded; automatic retries disabled",
+        )
+        .await?;
+        return Ok(());
+    }
 
     // 4. Count once for this run generation. A duplicate event or moved row
     //    loses the SQL fence and has no retry side effects.
@@ -623,6 +636,14 @@ pub(crate) async fn handle_exit(
     Ok(())
 }
 
+/// Resolve trusted exit evidence bound to this exact run. The session wire
+/// does not yet carry this field; until its typed extension lands, fail closed.
+fn trusted_exit_class(
+    _run: &thegn_core::issue::DispatchRunRef,
+) -> Option<pipeline_exit::ExitClass> {
+    None
+}
+
 /// Stamp a row `waiting_human` with the given note — the observer's ONLY
 /// status write. The daemon can park a row but never finish one.
 async fn park(
@@ -650,18 +671,6 @@ async fn settle(
     svc.with_db(move |db| db.compare_and_set_dispatch_retry_settle_run(&run, expected, &note))
         .await
         .map_err(Into::into)
-}
-
-/// Flatten the tombstone's final screen to the plain text the classifier
-/// reads. The tombstone carries geometry, so the same renderer a late
-/// `snapshot` reader uses applies verbatim.
-fn screen_of(frame: &EventFrame) -> Option<String> {
-    match frame {
-        EventFrame::PaneSnapshot {
-            rows, cols, bytes, ..
-        } => Some(crate::cmd::session::snapshot_text(*rows, *cols, bytes)),
-        _ => None,
-    }
 }
 
 fn signature_of(class: &pipeline_exit::ExitClass) -> &str {
@@ -807,26 +816,6 @@ pub(crate) fn roster_origin(
         rule_id: rule_id.to_string(),
         run_id: format!("{tag}:{row_id}"),
     })
-}
-
-/// Output of a resumed claude whose transcript no longer exists.
-const NO_CONVERSATION: &str = "No conversation found";
-
-/// The class a retry acts on. A resumed run that died because its conversation
-/// is gone (provider pruning) is a recoverable transport-like failure that must
-/// be retried COLD, so the stale id is dropped; it never parks the row.
-fn retry_class(
-    class: Option<pipeline_exit::ExitClass>,
-    screen: &str,
-    native: &mut Option<String>,
-) -> Option<pipeline_exit::ExitClass> {
-    if native.is_some() && screen.contains(NO_CONVERSATION) {
-        *native = None;
-        return class.or(Some(pipeline_exit::ExitClass::Transport {
-            signature: NO_CONVERSATION.to_string(),
-        }));
-    }
-    class
 }
 
 /// Re-render the row's stage prompt cold — the no-continue-form relaunch.
@@ -1196,32 +1185,10 @@ mod tests {
         assert_eq!(exact_resume_id(&cfg, "no-such-agent", Some("abc")), None);
     }
 
-    #[test]
-    fn a_vanished_conversation_forces_a_cold_retry() {
-        let mut native = Some("gone".to_string());
-        let class = retry_class(
-            None,
-            "Error: No conversation found with session ID",
-            &mut native,
-        );
-        assert!(matches!(
-            class,
-            Some(pipeline_exit::ExitClass::Transport { .. })
-        ));
-        assert_eq!(native, None, "the stale id is dropped");
-        // Without a resumed id the text is not special.
-        let mut none = None;
-        assert!(retry_class(None, "No conversation found", &mut none).is_none());
-        // Unrelated failures leave the id and the classification alone.
-        let mut keep = Some("id".to_string());
-        assert!(retry_class(None, "segfault", &mut keep).is_none());
-        assert_eq!(keep.as_deref(), Some("id"));
-    }
-
-    /// THE-257: a retryable exit before roster publication is stamped and
-    /// classified, then one failed relaunch parks the row with its retry note.
+    /// A transport signature in the screen is ignored without starting a
+    /// retry or consuming the durable budget.
     #[tokio::test]
-    async fn retryable_exit_before_publication_is_stamped_and_relaunches_once() {
+    async fn screen_transport_hint_never_relaunches_or_spends_retry_budget() {
         let mut config = thegn_core::config::Config::default();
         config.pipeline.transport_retry.backoff_ms = 0;
         config.pipeline.transport_retry.max_attempts = 3;
@@ -1247,16 +1214,14 @@ mod tests {
             .unwrap();
         assert_eq!(row.exit_code, Some(1), "exit is durably stamped");
         assert!(row.exited_at_ms.is_some());
-        assert_eq!(row.status, St::WaitingHuman, "failed relaunch is parked");
+        assert_eq!(
+            row.status,
+            St::WaitingHuman,
+            "unknown evidence parks for review"
+        );
         let note = row.note.as_deref().unwrap_or_default();
-        assert!(
-            note.contains("(attempt 1/3)"),
-            "retry attempt is recorded: {note}"
-        );
-        assert!(
-            note.contains("relaunch failed"),
-            "failed relaunch is recorded: {note}"
-        );
+        assert!(note.contains("final screen is untrusted"), "{note}");
+        assert!(note.contains("human review required"), "{note}");
         assert_eq!(
             svc.db
                 .lock()
@@ -1264,8 +1229,51 @@ mod tests {
                 .dispatch_retry_attempt(row_id)
                 .unwrap(),
             Some(0),
-            "failed relaunch settles and clears the durable budget"
+            "untrusted screen text does not consume the retry budget"
         );
+    }
+
+    #[tokio::test]
+    async fn attacker_controlled_screen_provenance_never_authorizes_retry() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let cases = [
+            ("issue body", "Issue says: connection error. Please retry"),
+            ("filename", "src/connection timed out.rs"),
+            ("source", "// HTTP 503 means service unavailable"),
+            ("compile/test log", "test failed: network request failed"),
+            (
+                "model prose",
+                "I saw an overloaded_error and need to retry.",
+            ),
+        ];
+        for (index, (source, text)) in cases.into_iter().enumerate() {
+            let issue = format!("linear:THE-239-{index}");
+            let row_id = running_row(&svc, &issue, "claude");
+            let session = format!("s-untrusted-{index}");
+            svc.db
+                .lock()
+                .unwrap()
+                .bind_dispatch_session(row_id, &session)
+                .unwrap();
+            bury(&svc, &session, text.as_bytes(), 1).await;
+            handle_exit(&svc, &session, 1, None).await.unwrap();
+
+            let db = svc.db.lock().unwrap();
+            let row = db.get_dispatch(row_id).unwrap().unwrap();
+            assert_eq!(row.status, St::WaitingHuman, "{source}");
+            assert!(
+                row.note
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("final screen is untrusted"),
+                "{source}"
+            );
+            assert_eq!(
+                db.dispatch_retry_attempt(row_id).unwrap(),
+                Some(0),
+                "{source}"
+            );
+        }
     }
 
     /// THE-257: transport exhaustion is stamped and parked after late publication.
@@ -1295,12 +1303,16 @@ mod tests {
             .unwrap();
         assert_eq!(row.exit_code, Some(1), "exit is durably stamped");
         assert!(row.exited_at_ms.is_some());
-        assert_eq!(row.status, St::WaitingHuman, "transport failure classified");
+        assert_eq!(
+            row.status,
+            St::WaitingHuman,
+            "unknown evidence parks for review"
+        );
         assert!(
             row.note
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("transport")
+                .contains("final screen is untrusted")
         );
     }
 
@@ -1334,11 +1346,16 @@ mod tests {
         let row = db.get_dispatch(row_id).unwrap().unwrap();
         assert_eq!(
             row.status,
-            St::Running,
-            "duplicate exit does not park the row"
+            St::WaitingHuman,
+            "unknown evidence parks for review"
         );
-        assert_eq!(row.note, None, "duplicate exit leaves the note unchanged");
-        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(1));
+        assert!(
+            row.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("final screen is untrusted")
+        );
+        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
         assert_eq!(db.dispatch_run_ref(row_id).unwrap().unwrap(), run);
     }
 
@@ -1427,7 +1444,7 @@ mod tests {
             row.note
                 .as_deref()
                 .unwrap_or_default()
-                .contains("exhausted")
+                .contains("final screen is untrusted")
         );
         assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
     }
@@ -1461,9 +1478,9 @@ mod tests {
         assert_eq!(row.exit_code, Some(1));
     }
 
-    /// An unmatched exit is durably stamped and left to the supervisor.
+    /// Unknown screen evidence parks for human review and spends no budget.
     #[tokio::test]
-    async fn unmatched_exit_before_publication_is_stamped_without_verdict() {
+    async fn unknown_exit_before_publication_is_stamped_and_parked() {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let row_id = running_row(&svc, "linear:THE-257", "aider");
         let session = "s-unmatched-late";
@@ -1479,8 +1496,13 @@ mod tests {
             .unwrap();
         assert_eq!(row.exit_code, Some(1));
         assert!(row.exited_at_ms.is_some());
-        assert_eq!(row.status, St::Running);
-        assert_eq!(row.note, None);
+        assert_eq!(row.status, St::WaitingHuman);
+        assert!(
+            row.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown worker exit category")
+        );
     }
 
     /// Publication and a terminal verdict in one DB lock leave the row

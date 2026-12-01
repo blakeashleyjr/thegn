@@ -11353,11 +11353,9 @@ mod tests {
         assert_eq!(repeated.exited_at_ms, first.exited_at_ms);
     }
 
-    /// The transport-retry observer's contract (THE-86), driven as a stub: a
-    /// synthetic nonzero exit on a headless row's session, classified through
-    /// the real tombstone + db + pure core, with NO harness and NO relaunch.
-    /// Every outcome stamps `waiting_human` + a note; the observer NEVER
-    /// writes `done`/`failed` (it can park a row but never finish one).
+    /// The exit observer's contract (THE-86), driven as a stub: a synthetic
+    /// nonzero exit on a headless row's session. It ignores the terminal screen
+    /// and parks because the session event has no typed exit category.
     #[tokio::test]
     async fn transport_retry_observer_stamps_waiting_human_and_note_never_terminal() {
         use crate::daemon::pipeline_retry;
@@ -11382,9 +11380,8 @@ mod tests {
             id
         };
 
-        // The corpse: a transport-failure final screen, nobody attached. (The
-        // agent is aider — no CONTINUE cap — so even a retry decision cannot
-        // reach the relaunch path; the stamps are what this test pins.)
+        // The corpse has transport-looking output, but the screen is untrusted
+        // and nobody was attached. The stamps and human-review park are pinned.
         let tomb = super::super::tombstone::Tombstone {
             attached: 0,
             final_screen: EventFrame::PaneSnapshot {
@@ -11401,7 +11398,7 @@ mod tests {
             .await
             .insert("s-retry".into(), tomb, now_ms());
 
-        // A LIMIT exit parks immediately, at any attempt — never relaunches.
+        // A limit-looking screen is ignored; absent typed evidence parks.
         let tomb = super::super::tombstone::Tombstone {
             final_screen: EventFrame::PaneSnapshot {
                 session: "s-retry".into(),
@@ -11455,17 +11452,14 @@ mod tests {
                 .note
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("limit: ")
+                .contains("final screen is untrusted")
         );
     }
 
-    /// A verdict the Lead writes on the row DURING the backoff sleep is newer
-    /// than the retry plan and must win: the observer re-reads the row after
-    /// the sleep, skips the relaunch, and never forces the row back to
-    /// `running` (THE-86 review fix — the pre-fix race let a `done` stamped in
-    /// the backoff window be clobbered into a second agent).
+    /// A concurrent human verdict wins after unknown exit evidence parks
+    /// the row; the observer does not launch or overwrite the verdict.
     #[tokio::test]
-    async fn transport_retry_relaunch_skips_a_row_re_driven_during_backoff() {
+    async fn unknown_exit_preserves_a_row_closed_concurrently_after_park() {
         use crate::daemon::pipeline_retry;
         use thegn_core::control_wire::EventFrame;
         use thegn_core::issue::{AgentDispatchStatus as St, NewDispatch};
@@ -11474,8 +11468,7 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.pipeline.transport_retry.backoff_ms = 150;
         let (svc, _rx) = service_with_config(0, cfg);
-        // claude carries the CONTINUE cap, so a transport exit reaches the
-        // Retry arm (park → sleep → re-check → relaunch) for real.
+        // A screen hint is not consulted and cannot reach an automatic retry.
         let row_id = {
             let db = svc.db.lock().unwrap();
             let id = db
@@ -11506,9 +11499,7 @@ mod tests {
             .await
             .insert("s-race".into(), tomb, now_ms());
 
-        // The concurrent verdict: the instant the observer parks the row, the
-        // Lead closes it `done`. The park IS the signal the backoff sleep has
-        // begun.
+        // The concurrent verdict wins as soon as the observer parks the row.
         let flipper = {
             let db_handle = svc.db.clone();
             tokio::spawn(async move {
@@ -11546,11 +11537,11 @@ mod tests {
                 .unwrap()
                 .dispatch_retry_attempt(row_id)
                 .unwrap(),
-            Some(1),
-            "the Lead took the row after this exit spent one durable attempt"
+            Some(0),
+            "missing typed evidence did not spend a durable attempt"
         );
         let note = row.note.unwrap_or_default();
-        assert!(note.starts_with("transport: "), "{note}");
+        assert!(note.contains("final screen is untrusted"), "{note}");
         assert!(!note.contains("relaunch failed"), "{note}");
     }
 
