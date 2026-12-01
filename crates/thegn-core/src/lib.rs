@@ -102,6 +102,7 @@ pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;
 pub mod config_write;
+pub mod connections;
 pub mod connectivity;
 pub mod control;
 pub mod control_audit;
