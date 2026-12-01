@@ -11,13 +11,12 @@ spawn:
   - -c
   - |
     set -e
-    unset THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_CONTROL_SOCKET \
+    unset THEGN_NO_DAEMON THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_CONTROL_SOCKET \
       THEGN_SESSION THEGN_SESSION_ID THEGN_PROFILE THEGN_CONFIG_DIR THEGN_DB_PATH
     export HOME="$XDG_STATE_HOME/home" XDG_RUNTIME_DIR="$XDG_STATE_HOME/run" \
       XDG_CONFIG_HOME="$XDG_STATE_HOME/cfg" XDG_DATA_HOME="$XDG_STATE_HOME/data" \
       XDG_CACHE_HOME="$XDG_STATE_HOME/cache" THEGN_DIR="$XDG_STATE_HOME/thegn" \
-      GIT_CONFIG_GLOBAL="$XDG_STATE_HOME/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-      THEGN_NO_DAEMON=1
+      GIT_CONFIG_GLOBAL="$XDG_STATE_HOME/gitconfig" GIT_CONFIG_SYSTEM=/dev/null
     mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/thegn"
     chmod 700 "$XDG_RUNTIME_DIR"
     printf '[user]\nname = muse\nemail = muse@example.invalid\n' > "$GIT_CONFIG_GLOBAL"
@@ -63,7 +62,6 @@ env:
   THEGN_LOG: warn
   MUSE_READY: "1"
   TERM: xterm-256color
-  THEGN_NO_DAEMON: "1"
 sync:
   quiet_window_ms: 2000
   max_settle_ms: 12000
