@@ -1098,9 +1098,10 @@ mod tests {
         }
     }
 
-    /// Disposable command-shape fixture: interactive Claude receives the
-    /// captured UUID at launch, and one-shot print resumes that same ID with
-    /// the autonomous user-only settings profile.
+    /// Pin the harness command builders: Claude exposes assigned-ID launch
+    /// args, and one-shot print resumes that same ID with the user-only
+    /// settings profile. Host-launch wiring and native ID capture are separate
+    /// adapter work; this pure core test does not spawn a CLI.
     #[test]
     fn claude_interactive_and_print_resume_share_the_native_session_id() {
         let id = "0c1f2d3e-0000-4000-8000-000000000000";
