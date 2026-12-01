@@ -831,20 +831,22 @@ impl BridgeClient {
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
             serde_json::from_value(self.call_within("exec.batch", params, self.read_timeout)?)?;
+        anyhow::ensure!(
+            results.len() == cmds.len(),
+            "bridge exec.batch returned {} results for {} commands",
+            results.len(),
+            cmds.len()
+        );
         for result in &mut results {
-            if result.stdout_truncated || result.stderr_truncated {
-                result.exit = -1;
-                result.stderr = "bridge output exceeded capture limit".into();
-                continue;
-            }
+            anyhow::ensure!(
+                !result.stdout_truncated && !result.stderr_truncated,
+                "bridge exec.batch output exceeded the {MAX_CAPTURE_BYTES}-byte capture limit"
+            );
             match result.stdout_bytes().and_then(|bytes| {
                 String::from_utf8(bytes).context("bridge stdout is not valid UTF-8")
             }) {
                 Ok(stdout) => result.stdout = stdout,
-                Err(error) => {
-                    result.exit = -1;
-                    result.stderr = format!("bridge byte-exact stdout unavailable: {error:#}");
-                }
+                Err(error) => return Err(error.context("decode bridge exec.batch stdout")),
             }
         }
         Ok(results)
@@ -2994,13 +2996,26 @@ mod tests {
                 &[vec![
                     "sh".into(),
                     "-c".into(),
-                    "printf '\\000\\037\\377\\n'".into(),
+                    "printf 'left\\037right\\000next\\n'".into(),
                 ]],
                 &[],
             )
             .unwrap();
-        assert_eq!(batch[0].exit, -1, "invalid UTF-8 is a failed text result");
-        assert!(batch[0].stderr.contains("not valid UTF-8"));
+        assert_eq!(batch[0].exit, 0);
+        assert_eq!(batch[0].stdout.as_bytes(), b"left\x1fright\0next\n");
+
+        let malformed_batch = c.exec_batch(
+            &[vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '\\000\\037\\377\\n'".into(),
+            ]],
+            &[],
+        );
+        assert!(
+            format!("{:#}", malformed_batch.unwrap_err()).contains("not valid UTF-8"),
+            "invalid UTF-8 must reject the whole batch"
+        );
     }
 
     #[test]
