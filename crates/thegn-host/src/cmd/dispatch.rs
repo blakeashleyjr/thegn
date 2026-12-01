@@ -221,13 +221,13 @@ pub enum Action {
     Lease {
         /// What to do: `acquire` | `renew` | `release` | `show`.
         action: String,
-        /// Who is asking (a stable printable ASCII token, at most 128 bytes).
+        /// Who is asking (a stable non-whitespace printable ASCII token, at most 128 bytes).
         #[arg(long)]
         owner: Option<String>,
         /// Lease lifetime in seconds (5–86400); renew before it lapses. Out-of-range values are refused before any write.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(thegn_core::db::MIN_LEASE_TTL_SECS..=thegn_core::db::MAX_LEASE_TTL_SECS))]
         ttl: i64,
-        /// The lease name — one pipeline per name; printable ASCII, at most 128 bytes.
+        /// The lease name — one pipeline per name; non-whitespace printable ASCII, at most 128 bytes.
         #[arg(long, default_value = "lead")]
         name: String,
         #[arg(long)]
