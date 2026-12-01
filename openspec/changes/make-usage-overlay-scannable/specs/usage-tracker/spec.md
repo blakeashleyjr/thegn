@@ -66,3 +66,23 @@ contents.
 
 - **WHEN** the MCP server runs with an effective scope set lacking read
 - **THEN** the usage snapshot tool is neither listed nor callable
+
+### Requirement: Usage reloads preserve scheduled refreshes
+
+When Usage account, profile-root, or network-access configuration changes,
+the host SHALL fence gathers from the previous configuration and continue the
+shared ticker with the replacement configuration, including when the cadence
+is unchanged.
+
+#### Scenario: Same-cadence scope reload
+
+- **WHEN** an account, profile root, or network-access setting changes while
+  the host remains open and the effective poll cadence is unchanged
+- **THEN** old Usage rows are withdrawn, an in-flight old gather cannot publish,
+  and the ticker continues emitting Usage polls at the current generation
+
+#### Scenario: Cadence and scope reload together
+
+- **WHEN** a Usage scope change also changes the poll cadence
+- **THEN** one generation transition fences the old gather and the ticker emits
+  future polls with that same replacement generation

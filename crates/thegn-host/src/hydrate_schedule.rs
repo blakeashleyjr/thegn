@@ -261,17 +261,17 @@ impl ScheduleOwner {
         }
     }
 
-    pub(crate) fn reconfigure(&mut self, cfg: &Config) {
-        self.reconfigure_effective(ScheduleConfig::from_config(cfg));
-    }
-
-    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
-        if next == self.effective {
+    pub(crate) fn reconfigure_after_reload(&mut self, next: ScheduleConfig, invalidate_work: bool) {
+        if next == self.effective && !invalidate_work {
             return;
         }
         self.effective = next.clone();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.ticker.reconfigure(next, generation);
+    }
+
+    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
+        self.reconfigure_after_reload(next, false);
     }
 
     #[cfg(test)]

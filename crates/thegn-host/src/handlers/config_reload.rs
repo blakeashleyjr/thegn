@@ -313,10 +313,17 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
 /// `[bars]`, `[stats]`, `[usage]` and the `[theme]` accent.
 fn bars(ctx: &mut ReloadCtx<'_>) {
     let new = ctx.new_cfg;
+    let usage_changed =
+        serde_json::to_value(&ctx.model.usage_cfg).ok() != serde_json::to_value(&new.usage).ok();
     ctx.model.accent = new.accent_rgb();
     ctx.model.bars = new.bars.clone();
     ctx.model.stats_icons = new.stats.clone();
     ctx.model.usage_cfg = new.usage.clone();
+    if usage_changed {
+        // Rows gathered under the previous account roots/network policy must
+        // not remain visible while the replacement gather is pending.
+        ctx.model.usage.clear();
+    }
 }
 
 /// `[weather]`: a moved provider/location/units leaves the old reading on
@@ -590,6 +597,35 @@ mod tests {
                 *hook == ReloadHook::Keymap,
                 "{hook:?}: the help registry rebuilds exactly for keymap edits"
             );
+        }
+    }
+
+    #[test]
+    fn usage_scope_reload_clears_rows_from_the_previous_scope() {
+        for edit in [
+            "[usage]\nallow_network = true\n",
+            "[usage]\nprofile_roots = [\"/synthetic/usage-root\"]\n",
+            "[[usage.accounts]]\nname = \"synthetic\"\nprovider = \"codex\"\ndir = \"/synthetic/account\"\n",
+        ] {
+            let old = Config::default();
+            let new = cfg(edit);
+            let mut fx = Fixture::new(&old);
+            fx.model.usage.push(thegn_core::usage::AccountUsage::ok(
+                "codex",
+                "Previous account",
+                None,
+                Vec::new(),
+            ));
+
+            let outcome = fx.reload(&old, &new);
+
+            assert!(outcome.bars_dirty, "{edit}");
+            assert_eq!(
+                serde_json::to_value(&fx.model.usage_cfg).ok(),
+                serde_json::to_value(&new.usage).ok(),
+                "{edit}"
+            );
+            assert!(fx.model.usage.is_empty(), "{edit}");
         }
     }
 

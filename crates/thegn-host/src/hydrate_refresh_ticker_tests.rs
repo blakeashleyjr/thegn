@@ -622,11 +622,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         fleet_every_slots: Some(10),
         pr_every_slots: 40,
     };
-    let middle = ScheduleConfig {
-        ci_every_slots: 3,
-        calendar_reminders: true,
-        ..old.clone()
-    };
     let new = ScheduleConfig {
         clock_period_secs: 2,
         ci_every_slots: 4,
@@ -673,13 +668,17 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         stop,
         worker: Some(worker),
     };
-    let mut owner =
-        crate::hydrate_schedule::ScheduleOwner::from_test(ticker, old, Arc::new(AtomicU64::new(1)));
-    // Two replacements before the worker's next boundary exercise the
-    // latest-value command slot and leave only generation 3 live.
-    owner.reconfigure_effective(middle);
-    owner.reconfigure_effective(new.clone());
-    owner.reconfigure_effective(new);
+    let mut owner = crate::hydrate_schedule::ScheduleOwner::from_test(
+        ticker,
+        old.clone(),
+        Arc::new(AtomicU64::new(1)),
+    );
+    // A same-cadence scope change still replaces the ticker generation. A
+    // subsequent cadence + scope change advances it once and carries that
+    // generation to the ticker. The final no-op must not advance it again.
+    owner.reconfigure_after_reload(old.clone(), true);
+    owner.reconfigure_after_reload(new.clone(), true);
+    owner.reconfigure_after_reload(new, false);
     let stale = RefreshKind::Scheduled {
         generation: 1,
         kind: Box::new(RefreshKind::Ci { force: false }),
