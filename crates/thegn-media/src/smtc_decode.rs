@@ -7,6 +7,10 @@ use std::time::Duration;
 use crate::model::{LoopMode, MediaKind, MediaState, PlaybackState};
 use crate::{MediaCaps, MediaError};
 
+/// Largest position or delta representable by a WinRT `TimeSpan` (100 ns
+/// ticks). Inputs beyond this signed range are rejected instead of clamped.
+pub(crate) const MAX_SMTC_TICKS: u128 = i64::MAX as u128;
+
 /// Fold raw SMTC metadata into the normalized state while it is still in the
 /// pure, Linux-testable decoder. WinRT's `HSTRING` values are provider input;
 /// clip them before they cross into the rest of the media pipeline.
@@ -93,6 +97,26 @@ pub(crate) fn snapshot_caps(base: MediaCaps, session: SessionCaps) -> MediaCaps 
     }
 }
 
+/// Capabilities that are safe to report before observing a live SMTC session
+/// and successfully establishing its event subscriptions. Session-specific
+/// controls are added by `snapshot_caps`; signals remain disabled until the
+/// backend can tie that claim to live subscriptions.
+pub(crate) fn base_caps() -> MediaCaps {
+    MediaCaps {
+        shuffle: false,
+        loop_mode: false,
+        volume: false,
+        playlists: false,
+        signals: false,
+        seek: false,
+        art: false,
+        queue: false,
+        abs_volume: false,
+        chapters: false,
+        fullscreen: false,
+    }
+}
+
 /// Decode timeline ticks, dropping a corrupt position beyond a known end.
 pub(crate) fn timeline(
     position_ticks: Option<i64>,
@@ -133,6 +157,29 @@ pub(crate) fn seek_target(current: i64, delta: i64, forward: bool) -> Option<i64
     } else {
         Some(current.saturating_sub(delta).max(0))
     }
+}
+
+/// Validate a timeline before calculating relative seek. Position zero is a
+/// valid beginning-of-track position; an unreadable position is represented by
+/// `None` and must never be replaced with zero. A present end must be valid and
+/// at or after the position.
+pub(crate) fn relative_seek_target(
+    position: Option<i64>,
+    end: Option<i64>,
+    delta: i64,
+    forward: bool,
+) -> Option<i64> {
+    let position = position?;
+    if position < 0 || end.is_some_and(|end| end < position) {
+        return None;
+    }
+    seek_target(position, delta, forward)
+}
+
+/// Convert a duration to the signed WinRT tick range without saturation.
+pub(crate) fn ticks_from_duration(duration: Duration) -> Option<i64> {
+    let ticks = duration.as_nanos() / 100;
+    (ticks <= MAX_SMTC_TICKS).then_some(ticks as i64)
 }
 
 /// Map a `GlobalSystemMediaTransportControlsSessionPlaybackStatus` discriminant
@@ -402,6 +449,24 @@ mod tests {
     }
 
     #[test]
+    fn relative_seek_requires_a_valid_observed_timeline() {
+        assert_eq!(relative_seek_target(None, None, 1, true), None);
+        assert_eq!(relative_seek_target(Some(-1), None, 1, true), None);
+        assert_eq!(relative_seek_target(Some(11), Some(10), 1, true), None);
+        assert_eq!(relative_seek_target(Some(0), Some(-1), 1, true), None);
+        assert_eq!(relative_seek_target(Some(5), Some(10), 10, false), Some(0));
+        assert_eq!(relative_seek_target(Some(5), None, 2, true), Some(7));
+        assert_eq!(relative_seek_target(Some(i64::MAX), None, 1, true), None);
+    }
+
+    #[test]
+    fn duration_to_ticks_rejects_values_outside_winrt_timespan_range() {
+        let max = Duration::new(922_337_203_685, 477_580_700);
+        assert_eq!(ticks_from_duration(max), Some(i64::MAX));
+        assert_eq!(ticks_from_duration(max + Duration::from_nanos(100)), None);
+    }
+
+    #[test]
     fn status_maps_active_states() {
         assert_eq!(playback_state_from_status(4), PlaybackState::Playing);
         assert_eq!(playback_state_from_status(5), PlaybackState::Paused);
@@ -540,6 +605,11 @@ mod tests {
                 fullscreen: true,
             }
         );
+    }
+
+    #[test]
+    fn base_caps_do_not_advertise_unobserved_session_controls_or_signals() {
+        assert_eq!(base_caps(), MediaCaps::default());
     }
 
     #[test]
