@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Y` in the git panel's Commits view copies selected commit subject(s) to the system clipboard. (THE-787)
+
 ## [0.1.0-alpha.155] — 2026-12-01
 
 A faster install path in the README, owner markers for build directories, and more interface text ready for translation.
