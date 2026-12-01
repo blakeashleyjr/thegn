@@ -301,3 +301,30 @@ ordinary pane sandboxing, with a recipe in the example config and help.
   it from the picker
 - **THEN** it runs as a plain pane command in the active worktree, and no
   thegn code path interprets or executes workflow definitions itself
+
+### Requirement: GitLab CI is bound to the selected credential generation
+
+Each GitLab client SHALL resolve its credential mode once at construction and
+use that snapshot for all provider calls and cache identity. CLI-managed local
+commands MUST clear inherited `GITLAB_TOKEN`; an explicitly configured token
+that fails resolution MUST refuse every provider request. Configured token
+material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
+output SHALL identify CLI-managed account identity and remote auth placement as
+unverified where the provider cannot attest them.
+
+#### Scenario: A configured token rotates
+
+- **WHEN** a new client is constructed with a different resolved GitLab token
+- **THEN** its cache identity changes without containing either token value
+
+#### Scenario: CLI-managed local auth has an ambient token
+
+- **WHEN** GitLab CI runs in CLI-managed mode while the parent environment has
+  `GITLAB_TOKEN` set
+- **THEN** the local `glab` process receives no `GITLAB_TOKEN` value
+
+#### Scenario: CLI-managed remote placement is selected
+
+- **WHEN** GitLab CI runs through SSH or a managed provider transport
+- **THEN** the report marks remote authentication as unverified and the
+  configured token is never forwarded through a command string
