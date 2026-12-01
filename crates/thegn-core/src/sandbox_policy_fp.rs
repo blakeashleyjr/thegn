@@ -2,8 +2,9 @@
 //!
 //! This hashes spec inputs rather than derived runtime flags. If an unchanged
 //! input is lowered differently into create options (for example, a changed
-//! `--dns` flag form), bump the version prefix (v2: THE-2009 OCI runtime-dir masks)
-//! before shipping that lowering change.
+//! `--dns` flag form), bump the version prefix (v3: include the sealed host-home
+//! root and canonicalize build-argument ordering) before shipping that lowering
+//! change.
 //! The encoding is pure, length-prefixed, and independent of process state.
 
 use sha2::{Digest, Sha256};
@@ -13,7 +14,7 @@ use crate::sandbox::SandboxSpec;
 /// Return the lowercase SHA-256 fingerprint for the effective sandbox policy.
 pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
     let mut encoded = Vec::new();
-    encoded.extend_from_slice(b"v2\0");
+    encoded.extend_from_slice(b"v3\0");
 
     fn field(encoded: &mut Vec<u8>, name: &str, value: &str) {
         encoded.extend_from_slice(name.as_bytes());
@@ -52,7 +53,9 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
         field(&mut encoded, "build", "some");
         field(&mut encoded, "build.dockerfile", &build.dockerfile);
         field(&mut encoded, "build.context", &build.context);
-        for (key, value) in &build.args {
+        let mut args: Vec<_> = build.args.iter().collect();
+        args.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (key, value) in args {
             field(&mut encoded, "build.arg.key", key);
             field(&mut encoded, "build.arg.value", value);
         }
@@ -162,22 +165,14 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
         field(&mut encoded, "port", value);
     }
     optional(&mut encoded, "gpu", spec.gpu.as_deref());
-    field(
-        &mut encoded,
-        "seal_home",
-        if spec.seal_home.is_some() {
-            "true"
-        } else {
-            "false"
-        },
-    );
-    // THE-2695: the masks `standard` lays over its read-only `$HOME`. Encoded
-    // only when present, so specs without them keep their v2 identity.
+    optional(&mut encoded, "seal_home", spec.seal_home.as_deref());
+    // THE-2695: the masks `standard` lays over its read-only `$HOME`. Absent
+    // masks add no entries to the encoding.
     for value in sorted_values(spec.hidden_paths.iter().map(String::as_str)) {
         field(&mut encoded, "hidden_path", value);
     }
     // FileAccess has no stable label method yet; its Debug form is the enum's
-    // explicit variant name and is covered by the v1 bump rule above.
+    // explicit variant name. Changes to this lowering must bump the version.
     field(
         &mut encoded,
         "file_access",
@@ -199,8 +194,8 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
     // init_script is per-launch initialization, not the admitted OCI policy.
     // limits.cpu_total/memory_total are aggregate slice limits, not container policy.
     // compose specs return before the OCI reuse probe.
-    // egress is always None until WS04-P2-08, which fingerprints it (v3) when
-    // it first sets it (WS00-P1-03 pins the v2 value in the tests below).
+    // egress is always None until WS04-P2-08; that change must fingerprint its
+    // non-secret policy inputs and bump the version.
 
     let digest = Sha256::digest(encoded);
     let mut hex = String::with_capacity(64);
@@ -399,6 +394,40 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_is_stable_under_build_arg_reordering() {
+        let original = SandboxSpec {
+            build: Some(SandboxBuild {
+                dockerfile: "/repo/Dockerfile".into(),
+                context: "/repo".into(),
+                args: [
+                    ("FEATURE".into(), "on".into()),
+                    ("BASE".into(), "img".into()),
+                ]
+                .into_iter()
+                .collect(),
+                target: Some("dev".into()),
+            }),
+            ..spec()
+        };
+        let reordered = SandboxSpec {
+            build: Some(SandboxBuild {
+                args: [
+                    ("BASE".into(), "img".into()),
+                    ("FEATURE".into(), "on".into()),
+                ]
+                .into_iter()
+                .collect(),
+                ..original.build.clone().unwrap()
+            }),
+            ..original.clone()
+        };
+        assert_eq!(
+            policy_fingerprint(&original, false),
+            policy_fingerprint(&reordered, false)
+        );
+    }
+
+    #[test]
     fn fingerprint_changes_on_seal_and_vpn_join() {
         let original = spec();
         let sealed = SandboxSpec {
@@ -412,6 +441,22 @@ mod tests {
         assert_ne!(
             policy_fingerprint(&original, false),
             policy_fingerprint(&original, true)
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_sealed_host_home_changes() {
+        let original = SandboxSpec {
+            seal_home: Some("/home/alice".into()),
+            ..spec()
+        };
+        let changed = SandboxSpec {
+            seal_home: Some("/home/bob".into()),
+            ..original.clone()
+        };
+        assert_ne!(
+            policy_fingerprint(&original, false),
+            policy_fingerprint(&changed, false)
         );
     }
 
@@ -495,20 +540,6 @@ mod tests {
         assert_eq!(
             policy_fingerprint(&original, false),
             policy_fingerprint(&changed, false)
-        );
-    }
-
-    /// WS00-P1-03: adding `SandboxSpec.egress` (always `None`) must not move
-    /// any fingerprint, or every retained container would look policy-changed
-    /// and be recreated. The hex is the v2 value of `spec()` from before the
-    /// field existed.
-    #[test]
-    fn policy_fingerprint_unchanged_with_egress_none() {
-        let spec = spec();
-        assert!(spec.egress.is_none());
-        assert_eq!(
-            policy_fingerprint(&spec, false),
-            "cceb45a9c14b9028436f44518f525de0693a6e8195c5b8ca3b7e15f665256e7f"
         );
     }
 

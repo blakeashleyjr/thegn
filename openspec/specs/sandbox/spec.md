@@ -176,6 +176,11 @@ require explicit migration. Compose-managed and Apple containers remain outside
 this guarantee; Compose has a separate lifecycle path, and Apple's runtime has
 no verified label interface.
 
+The `thegn.policy` reuse label SHALL cover every static input that changes
+container isolation, including the host home root used to derive sealed-home
+masking. Secret per-launch environment values and the container locator SHALL
+remain outside the fingerprint.
+
 #### Scenario: A colliding name points to another worktree
 
 - **WHEN** a running container has matching mounts and policy but its owner
@@ -189,6 +194,12 @@ no verified label interface.
   worktree owner label
 - **THEN** the launch is refused and the container is retained for explicit
   migration
+
+#### Scenario: Sealed home root changes
+
+- **WHEN** a retained OCI container was created with a different sealed host
+  home root than the current launch
+- **THEN** the policy fingerprint differs and the container is recreated
 
 ### Requirement: Projection transports have bounded process ownership
 
