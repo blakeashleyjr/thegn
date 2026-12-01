@@ -1,5 +1,6 @@
 //! The daemon's tracker producer (THE-2208, THE-2209): polls the issue
-//! tracker for `issue_matched` rules and runs autopilot pickup while the
+//! tracker, emits normalized `issue_matched` events, and lets the automation
+//! runtime evaluate rules (including synthesized autopilot rules) while the
 //! daemon holds the tracker lease. Blocking; the owner runs it in
 //! `spawn_blocking`.
 //!
@@ -9,9 +10,8 @@
 //! cache keys, so the first daemon pass of a repo diffs against the cache the
 //! UI wrote). Repos rotate round-robin by key, and the cursor advances only
 //! past repos actually handled, so within the time budget none waits more than
-//! `ceil(repos / MAX_REPOS_PER_TICK)` ticks. Autopilot pickup inside the
-//! refresh goes through `producers::queues::daemon_pickup`, and only for a
-//! repo whose `[autopilot]` is enabled. One `ListMemo` per tick means an
+//! `ceil(repos / MAX_REPOS_PER_TICK)` ticks. Issue rules and autopilot share
+//! the normalized event intake. One `ListMemo` per tick means an
 //! account shared by several repos is listed once per tick, not once per repo.
 #![allow(dead_code, reason = "the tick is driven by the b161 lane 5 owner")]
 

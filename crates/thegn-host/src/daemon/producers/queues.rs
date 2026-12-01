@@ -1,4 +1,4 @@
-//! The daemon's PR queue producer and autopilot pickup (THE-2208, THE-2211).
+//! The daemon's PR queue producer (THE-2208).
 //!
 //! - [`tick_pr_queue`] drives every repo with queued PR rows through the same
 //!   blocking body the UI uses ([`drive_blocking`]) in
@@ -6,21 +6,10 @@
 //!   `[pr_queue] agent_sandbox` is on and the agent passes the shared-kernel
 //!   (or stricter) floor with a fail-closed miss; otherwise the blocker is
 //!   reported, never fixed (the notify degrade).
-//! - [`daemon_pickup`] is the tracker tick's autopilot pickup: refused while
-//!   the automation runtime is paused (fail-closed), otherwise the same
-//!   hold → admit → permit → durable claim path as the UI entry, with the
-//!   sealed autopilot sandbox. Admission
-//!   (`autopilot_driver::admit_pickup`, THE-2196) applies the automation
-//!   pause and budgets and writes the `autopilot:<repo>` run row.
-//!
 //! Both run on the producer owner's `spawn_blocking` worker: no new thread.
-#![allow(
-    dead_code,
-    reason = "daemon_pickup is called by the tracker producer (b161 lane 6)"
-)]
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use thegn_core::config::Config;
 use thegn_core::db::Db;
@@ -130,52 +119,6 @@ fn queued_repos<'a>(
     )
 }
 
-/// One autopilot pickup the tracker tick hands over.
-pub(crate) struct PickupRequest<'a> {
-    pub repo_root: &'a Path,
-    pub cwd: &'a Path,
-    pub account: &'a str,
-    pub provider: &'a str,
-    pub issues: &'a [thegn_core::issue::Issue],
-    pub from_assignee_me: bool,
-}
-
-/// Autopilot pickup inside the daemon. Paused automation (or an unreadable
-/// pause flag) picks nothing up.
-pub(crate) fn daemon_pickup(cfg: &Config, req: &PickupRequest<'_>) {
-    daemon_pickup_with(automation_paused(), cfg, req, |cfg, req| {
-        crate::autopilot_driver::pickup_from_daemon(
-            cfg,
-            req.repo_root,
-            req.cwd,
-            req.account,
-            req.provider,
-            req.issues,
-            req.from_assignee_me,
-        );
-    });
-}
-
-/// The pause decision around a pickup, with the pickup injected. Returns
-/// whether the pickup ran.
-fn daemon_pickup_with(
-    paused: bool,
-    cfg: &Config,
-    req: &PickupRequest<'_>,
-    pickup: impl FnOnce(&Config, &PickupRequest<'_>),
-) -> bool {
-    if paused {
-        tracing::debug!(
-            target: "thegn::autopilot",
-            repo = %req.repo_root.display(),
-            "daemon autopilot pickup skipped: automation paused"
-        );
-        return false;
-    }
-    pickup(cfg, req);
-    true
-}
-
 /// The automation pause flag, fail-closed: a DB that cannot be opened or read
 /// counts as paused.
 fn automation_paused() -> bool {
@@ -196,40 +139,8 @@ fn automation_paused() -> bool {
 mod tests {
     use super::*;
 
-    fn request<'a>(root: &'a Path, issues: &'a [thegn_core::issue::Issue]) -> PickupRequest<'a> {
-        PickupRequest {
-            repo_root: root,
-            cwd: root,
-            account: "acct",
-            provider: "linear",
-            issues,
-            from_assignee_me: true,
-        }
-    }
-
     #[test]
-    fn daemon_pickup_paused_picks_nothing_up() {
-        let root = Path::new("/nonexistent/repo");
-        let req = request(root, &[]);
-        let mut ran = false;
-        assert!(!daemon_pickup_with(
-            true,
-            &Config::default(),
-            &req,
-            |_, _| ran = true
-        ));
-        assert!(!ran, "a paused runtime must not reach the pickup");
-        assert!(daemon_pickup_with(
-            false,
-            &Config::default(),
-            &req,
-            |_, _| ran = true
-        ));
-        assert!(ran);
-    }
-
-    #[test]
-    fn daemon_pickup_reads_the_pause_flag_fail_closed() {
+    fn pr_queue_tick_respects_automation_pause_fail_closed() {
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open().unwrap();
         assert!(!automation_paused());
@@ -237,18 +148,6 @@ mod tests {
         assert!(automation_paused());
         thegn_core::automation_control::set_paused(&db, false).unwrap();
         assert!(!automation_paused());
-    }
-
-    #[test]
-    fn daemon_pickup_checks_pause_before_the_shared_pickup() {
-        let source = include_str!("queues.rs");
-        let production = source.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
-        let start = production.find("pub(crate) fn daemon_pickup(").unwrap();
-        let end = production[start..].find("\n}\n").unwrap() + start;
-        let body = &production[start..end];
-        let paused = body.find(concat!("automation_", "paused()")).unwrap();
-        let pickup = body.find(concat!("pickup_", "from_daemon(")).unwrap();
-        assert!(paused < pickup);
     }
 
     #[test]
