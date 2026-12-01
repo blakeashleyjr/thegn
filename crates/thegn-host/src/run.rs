@@ -420,8 +420,16 @@ fn toggle_recorder(
     toasts: &mut crate::toast::Toasts,
 ) {
     if let Some(r) = recorder.take() {
-        let p = r.path().display().to_string();
-        toasts.success(format!("Recording saved to {p}"), std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let path = r.path().display().to_string();
+        match r.finish() {
+            Ok(_) => toasts.success(format!("Recording saved to {path}"), now),
+            Err(error) => toasts.info_ttl(
+                format!("Failed to finalize recording at {path}: {error}"),
+                now,
+                std::time::Duration::from_secs(5),
+            ),
+        }
     } else {
         match Recorder::new(cols, rows) {
             Ok(r) => {
@@ -17883,15 +17891,18 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                if let Some(rec) = &mut recorder {
-                    let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
-                    if let Err(error) = rec.write_frame(recorded) {
-                        tracing::debug!(
-                            target: "thegn::recording",
-                            %error,
-                            "failed to record frame"
-                        );
-                    }
+                let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
+                if let Some((path, error)) = recorder.as_mut().and_then(|rec| {
+                    rec.write_frame(recorded)
+                        .err()
+                        .map(|error| (rec.path().display().to_string(), error))
+                }) {
+                    recorder.take();
+                    toasts.info_ttl(
+                        format!("Recording at {path} stopped after write failure: {error}"),
+                        std::time::Instant::now(),
+                        std::time::Duration::from_secs(5),
+                    );
                 }
                 if !writer.submit_frame(
                     bytes,
