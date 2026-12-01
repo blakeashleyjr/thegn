@@ -233,3 +233,31 @@ fn discover_argv() -> Vec<String> {
     }
     vec!["mediaremote-adapter".to_string()]
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::MediaRemote;
+    use crate::MediaBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn fake_get_helper_does_not_advertise_unreported_skip_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("mediaremote-adapter");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\ntest \"$1\" = get || exit 2\nprintf '%s\\n' '{\"title\":\"Track\",\"playing\":true}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+        let state = backend.snapshot().await.unwrap().unwrap();
+        assert!(!state.can_go_next);
+        assert!(!state.can_go_previous);
+    }
+}

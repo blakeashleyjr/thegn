@@ -1407,6 +1407,18 @@
       "summary": "Refuse devcontainer binds of container-engine sockets and thegn control/state directories outside generic mount approval."
     },
     {
+      "change": "gate-unverified-mediaremote-transport",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-498",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Hide MediaRemote skip controls until the selected session reports capability evidence; native Darwin contract verification remains open."
+    },
+    {
       "change": "harden-git-control-pins",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

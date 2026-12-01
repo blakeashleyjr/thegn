@@ -37,7 +37,7 @@ pub mod aggregate;
 #[cfg(target_os = "macos")]
 pub mod applescript;
 pub mod budget;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub mod mediaremote;
 pub mod mpd;
 mod mpd_parse;

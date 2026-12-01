@@ -412,6 +412,13 @@
       ]
     },
     {
+      "issue": "THE-498",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "gate-unverified-mediaremote-transport"
+      ]
+    },
+    {
       "issue": "THE-502",
       "project": "Distribution & Release Readiness",
       "changes": [
