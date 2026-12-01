@@ -881,6 +881,13 @@
       ]
     },
     {
+      "issue": "THE-2531",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "fix-linked-worktree-ref-watch"
+      ]
+    },
+    {
       "issue": "THE-2566",
       "project": "Workspace Product & Observability",
       "changes": [

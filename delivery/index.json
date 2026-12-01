@@ -1282,6 +1282,18 @@
       "delivered_at": "2026-11-30"
     },
     {
+      "change": "fix-linked-worktree-ref-watch",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2531",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Permit normal linked-worktree registration when private refs are absent, rearm safely when they appear, and keep ARM Linux and Darwin proof open."
+    },
+    {
       "change": "fix-macos-oci-runtimes",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
