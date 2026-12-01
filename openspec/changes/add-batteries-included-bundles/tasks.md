@@ -12,7 +12,7 @@
 
 - [x] 2.1 Publish the exact Linux Nix/non-Nix, macOS, and Windows support
       matrix, including bundled/delegated components and fallbacks.
-- [ ] 2.2 Add explicit standalone-Linux batteries mode or a deterministic
+- [x] 2.2 Add explicit standalone-Linux batteries mode or a deterministic
       package-native equivalent without implicit terminal/font replacement.
 - [ ] 2.3 Complete the macOS terminal/font/config/binary artifact and launcher.
 - [x] 2.4 Defer Windows batteries support to THE-140/THE-145 and document the
