@@ -10,3 +10,4 @@
 - [ ] Qualify native same-tab restart per CLI, OS, adapter and launch mode.
 - [ ] Compare whole-VM restore on supported dedicated guests and publish the
       1-minute, 1-hour and 48-hour measurements.
+- [ ] Run `just ci` after the qualification work lands.

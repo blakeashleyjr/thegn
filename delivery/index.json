@@ -1968,6 +1968,18 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "qualify-stock-session-park-gate",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2420",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "A pure eligibility gate is implemented; native adapters, exact-session wake and VM qualification remain follow-ups."
+    },
+    {
       "change": "quiet-agent-readonly-sandbox-noise",
       "lifecycle": "delivered-awaiting-archive",
       "delivered_at": "2026-11-29",
