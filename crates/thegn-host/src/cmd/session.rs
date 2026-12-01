@@ -695,14 +695,25 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                     let captured_at = hit
                         .captured_at_ms
                         .map_or_else(|| "unknown".to_string(), |millis| millis.to_string());
-                    outln!(
-                        "{} · session {} · pane {} · {} · {}",
-                        where_from,
-                        hit.session_id,
-                        hit.pane,
-                        captured_at,
-                        hit.line
-                    );
+                    if let Some(closed_at) = hit.closed_at_ms {
+                        outln!(
+                            "{} · session {} · pane {} · closed {} · {}",
+                            where_from,
+                            hit.session_id,
+                            hit.pane,
+                            closed_at,
+                            hit.line
+                        );
+                    } else {
+                        outln!(
+                            "{} · session {} · pane {} · {} · {}",
+                            where_from,
+                            hit.session_id,
+                            hit.pane,
+                            captured_at,
+                            hit.line
+                        );
+                    }
                 }
                 if reply.truncated {
                     outln!("results truncated (output limit reached)");
@@ -3850,6 +3861,7 @@ mod search_cli_tests {
                 pane: "s1".into(),
                 line: "matched output".into(),
                 captured_at_ms: Some(42),
+                closed_at_ms: None,
             }],
             truncated: true,
         })

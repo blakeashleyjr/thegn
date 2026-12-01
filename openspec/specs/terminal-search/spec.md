@@ -16,8 +16,11 @@ provide `thegn session search <query>` with `worktree|workspace` scope, regex
 mode, and JSON output. The local HTTP and gRPC control APIs SHALL expose the
 same operation.
 Replies SHALL include session id, worktree, pane, matching line and capture
-time; result count and serialized output bytes SHALL be bounded, and replies
-SHALL indicate truncation. Matching SHALL use rendered terminal history and
+time; hits from retained tombstones SHALL include their close time and omit
+the unavailable per-line capture time. Search SHALL include the daemon's
+bounded recent tombstone tails as well as live histories. Result count and
+serialized output bytes SHALL be bounded, and replies SHALL indicate
+truncation. Matching SHALL use rendered terminal history and
 the same core matcher as the overlay. Output lines SHALL pass through the
 existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
 true` and a client with `read` scope; it is disabled by default.
@@ -31,6 +34,13 @@ true` and a client with `read` scope; it is disabled by default.
 
 - **WHEN** matching output exceeds the result or byte limit
 - **THEN** the response is cut and reports `truncated: true`
+
+#### Scenario: Recent exited-session output remains searchable
+
+- **WHEN** a session exits while its tombstone is retained and a matching
+  line is searched
+- **THEN** the result identifies the session, includes its close time, and
+  does not claim a per-line capture time
 
 ### Requirement: Query controls and session history
 

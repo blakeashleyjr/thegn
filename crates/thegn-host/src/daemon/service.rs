@@ -2558,7 +2558,42 @@ impl ControlApi for DaemonService {
                     Ok(history) => history,
                     Err(_) => continue,
                 };
-                histories.push((session_id, worktree, history));
+                histories.push((session_id, worktree, history, None));
+            }
+            // Tombstones already retain a small, bounded plain-text tail. Add
+            // that existing memory to the same off-loop matcher; do not read
+            // recordings or create any new persistent history here.
+            let tombstones: Vec<_> = self
+                .tombs
+                .lock()
+                .await
+                .iter(now_ms())
+                .filter(|(_, tomb)| {
+                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
+                })
+                .map(|(_, tomb)| {
+                    (
+                        tomb.meta.id.clone(),
+                        tomb.meta.worktree.clone(),
+                        tomb.exited_at_ms,
+                        tomb.history_tail.clone(),
+                    )
+                })
+                .collect();
+            let existing: std::collections::HashSet<String> =
+                histories.iter().map(|(id, _, _, _)| id.clone()).collect();
+            for (session_id, worktree, closed_at_ms, lines) in tombstones {
+                if existing.contains(&session_id) {
+                    continue;
+                }
+                let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                for line in lines {
+                    // Tombstones do not retain per-line clocks. The result
+                    // reports the exact close time separately and omits the
+                    // unavailable capture time.
+                    history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
+                }
+                histories.push((session_id, worktree, history, Some(closed_at_ms)));
             }
             let query = query.to_string();
             let regex_mode = regex;
@@ -2571,12 +2606,14 @@ impl ControlApi for DaemonService {
                 let mut bytes = 0usize;
                 let mut metadata = Vec::with_capacity(histories.len());
                 let mut owned_sources = Vec::with_capacity(histories.len());
-                for (index, (session_id, worktree, history)) in histories.into_iter().enumerate() {
+                for (index, (session_id, worktree, history, closed_at_ms)) in
+                    histories.into_iter().enumerate()
+                {
                     let Ok(pane_id) = u32::try_from(index) else {
                         break;
                     };
                     let label = worktree.as_deref().unwrap_or("workspace").to_string();
-                    metadata.push((session_id, worktree));
+                    metadata.push((session_id, worktree, closed_at_ms));
                     owned_sources.push((pane_id, label, history));
                 }
                 let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
@@ -2596,21 +2633,31 @@ impl ControlApi for DaemonService {
                 }
                 let mut truncated = engine.truncated();
                 for matched in engine.matches() {
-                    let Some((session_id, worktree)) = metadata.get(matched.pane_id as usize)
+                    let Some((session_id, worktree, closed_at_ms)) =
+                        metadata.get(matched.pane_id as usize)
                     else {
                         continue;
                     };
-                    let captured_at_ms = matched
-                        .captured_at
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+                    let captured_at_ms = closed_at_ms
+                        .is_none()
+                        .then(|| {
+                            matched
+                                .captured_at
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|duration| {
+                                    duration.as_millis().min(u128::from(u64::MAX)) as u64
+                                })
+                        })
+                        .flatten();
+                    let closed_at_ms = (*closed_at_ms).and_then(|ms| u64::try_from(ms).ok());
                     let hit = SessionSearchHit {
                         session_id: session_id.clone(),
                         worktree: worktree.clone(),
                         pane: session_id.clone(),
                         line: redact_session_search_line(&matched.line),
                         captured_at_ms,
+                        closed_at_ms,
                     };
                     if !admit_session_search_hit(&mut hits, &mut bytes, hit)
                         .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
@@ -5075,6 +5122,35 @@ mod tests {
         assert!(!session_search_scope_matches(Some("/one"), None));
     }
 
+    #[tokio::test]
+    async fn session_search_includes_recent_tombstone_history() {
+        let (svc, _) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
+        tomb.exited_at_ms = now_ms();
+        tomb.history_tail = vec!["unique-marker-123".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("closed-pane".into(), tomb, now_ms());
+
+        let reply = svc
+            .search_sessions("unique-marker-123", None, false)
+            .await
+            .expect("tombstone history search");
+
+        assert_eq!(reply.hits.len(), 1);
+        assert_eq!(reply.hits[0].session_id, "closed-pane");
+        assert_eq!(reply.hits[0].line, "unique-marker-123");
+        assert_eq!(reply.hits[0].captured_at_ms, None);
+        assert!(reply.hits[0].closed_at_ms.is_some());
+
+        let other_worktree = svc
+            .search_sessions("unique-marker-123", Some("/wt/other"), false)
+            .await
+            .expect("worktree-scoped tombstone search");
+        assert!(other_worktree.hits.is_empty());
+    }
+
     #[test]
     fn session_search_redacts_secret_shaped_text() {
         let line = redact_session_search_line("Authorization: Bearer ghp_123456789012345678901234");
@@ -5094,6 +5170,7 @@ mod tests {
                 pane: "s".into(),
                 line: format!("line {index}"),
                 captured_at_ms: Some(1),
+                closed_at_ms: None,
             };
             if !admit_session_search_hit(&mut hits, &mut bytes, hit).unwrap() {
                 truncated = true;
@@ -5126,6 +5203,7 @@ mod tests {
                     pane: "s".into(),
                     line: "overflow".into(),
                     captured_at_ms: None,
+                    closed_at_ms: None,
                 },
             )
             .unwrap()
@@ -5145,6 +5223,7 @@ mod tests {
                 pane: "s".into(),
                 line: "x".repeat(SESSION_SEARCH_MAX_BYTES),
                 captured_at_ms: None,
+                closed_at_ms: None,
             },
         )
         .unwrap();

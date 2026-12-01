@@ -1391,6 +1391,8 @@ fn session_search_to_proto(reply: super::SessionSearchReply) -> proto::SessionSe
                 line: hit.line,
                 captured_at_ms: hit.captured_at_ms.unwrap_or_default(),
                 has_captured_at_ms: hit.captured_at_ms.is_some(),
+                closed_at_ms: hit.closed_at_ms.unwrap_or_default(),
+                has_closed_at_ms: hit.closed_at_ms.is_some(),
             })
             .collect(),
         truncated: reply.truncated,
@@ -1483,6 +1485,7 @@ mod tests {
                 pane: "session-a".into(),
                 line: "error: linker".into(),
                 captured_at_ms: Some(42),
+                closed_at_ms: Some(100),
             }],
             truncated: true,
         });
@@ -1491,6 +1494,8 @@ mod tests {
         assert_eq!(reply.hits[0].line, "error: linker");
         assert_eq!(reply.hits[0].captured_at_ms, 42);
         assert!(reply.hits[0].has_captured_at_ms);
+        assert_eq!(reply.hits[0].closed_at_ms, 100);
+        assert!(reply.hits[0].has_closed_at_ms);
         assert!(reply.truncated);
     }
 

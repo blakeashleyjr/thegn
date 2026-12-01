@@ -74,9 +74,11 @@ optional `--timeout <ms>`; a timeout exits 2. `session send` types text, or with
 with `--key`.
 
 `session search <query> [--scope worktree|workspace] [--regex] [--json]`
-searches the daemon's retained terminal history. Workspace is the default;
-worktree scope uses the current directory. Output is
-bounded and reports `truncated` in JSON when a limit cuts the results.
+searches the daemon's retained live history and recent exited-session tombstone
+tails. Workspace is the default; worktree scope uses the current directory.
+Closed-session hits include `closed_at_ms`; their original per-line capture
+time is unavailable. Output is bounded and reports `truncated` in JSON when a
+limit cuts the results.
 
 `session fork <id>` asks the daemon to start a new PTY from a live session.
 Use `--scrollback` for a bounded handoff, `--tab` for a new tab, and

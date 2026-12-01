@@ -188,6 +188,8 @@ pub struct SessionSearchHit {
     pub line: String,
     /// Unix milliseconds when the history line was captured.
     pub captured_at_ms: Option<u64>,
+    /// Unix milliseconds when the session exited, for a tombstone hit.
+    pub closed_at_ms: Option<u64>,
 }
 
 /// Search output is capped by both hit count and serialized byte size.
