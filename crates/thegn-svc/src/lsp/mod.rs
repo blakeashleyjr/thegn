@@ -1093,6 +1093,9 @@ pub fn path_to_uri_os(path: &Path) -> String {
             .as_encoded_bytes()
             .iter()
             .any(|byte| *byte < 0x20 || *byte == 0x7f)
+        || path
+            .to_str()
+            .is_some_and(|path| path.chars().any(char::is_control))
     {
         return String::new();
     }
@@ -1254,18 +1257,6 @@ fn windows_drive_path(path: &str) -> Option<String> {
     result.push('\\');
     result.push_str(&path[3..].replace('/', "\\"));
     Some(result)
-}
-
-fn bounded_uri_to_path(uri: &str) -> Option<String> {
-    let decoded = decoded_file_uri(uri)?;
-    if decoded
-        .authority
-        .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
-        || !valid_decoded_path(&decoded.path)
-    {
-        return None;
-    }
-    String::from_utf8(decoded.path).ok()
 }
 
 fn path_from_uri(uri: &str) -> Option<String> {
@@ -4687,6 +4678,11 @@ mod tests {
     }
 
     #[test]
+    fn path_to_uri_os_rejects_unicode_control_characters() {
+        assert_eq!(path_to_uri_os(Path::new("/tmp/a\u{0085}b.rs")), "");
+    }
+
+    #[test]
     fn initialize_refuses_a_non_utf8_root_before_writing() {
         let (client, captured, _server_writer) = capturing_client();
         let Some(root) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp")) else {
@@ -4712,11 +4708,11 @@ mod tests {
             "file:///a%00b.rs",
             "file:///bad%escape",
         ] {
-            assert_eq!(bounded_uri_to_path(uri), None, "accepted {uri}");
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
         }
         assert_eq!(
-            bounded_uri_to_path("file://localhost/tmp/a%20b.rs"),
-            Some("/tmp/a b.rs".into())
+            uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+            Some(Path::new("/tmp/a b.rs"))
         );
     }
 
@@ -5055,8 +5051,11 @@ mod tests {
             sanitize_for_terminal("ok\u{1b}]0;evil\u{7} café\n"),
             "ok café\n"
         );
-        assert_eq!(bounded_uri_to_path("file:///a%01b"), None);
-        assert_eq!(bounded_uri_to_path("file:///a%20b"), Some("/a b".into()));
+        assert_eq!(uri_to_path_os("file:///a%01b"), None);
+        assert_eq!(
+            uri_to_path_os("file:///a%20b").as_deref(),
+            Some(Path::new("/a b"))
+        );
     }
 
     #[test]
@@ -5359,7 +5358,7 @@ mod tests {
         assert!(path.len() <= limits::MAX_IDENTITY_BYTES);
         let uri = path_to_uri(&path);
         assert!(uri.len() > limits::MAX_IDENTITY_BYTES);
-        assert_eq!(bounded_uri_to_path(&uri), Some(path));
+        assert_eq!(uri_to_path_os(&uri).as_deref(), Some(Path::new(&path)));
     }
 
     #[test]
