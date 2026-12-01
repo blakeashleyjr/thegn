@@ -220,13 +220,11 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 &backend.model,
                 &backend.api_version,
             )?;
-            let resp = tokio::time::timeout(
-                deadlines.first_byte,
-                openai_compat_request(client, backend, url.as_str(), body).send(),
-            )
-            .await
-            .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
-            .with_context(|| format!("POST {url}"))?;
+            let request = azure_openai_request(client, backend, url.as_str(), body)?;
+            let resp = tokio::time::timeout(deadlines.first_byte, request.send())
+                .await
+                .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
+                .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             let mut stream = resp.bytes_stream();
@@ -266,7 +264,7 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 &backend.model,
                 &backend.api_version,
             )?;
-            openai_compat_request(client, backend, url.as_str(), body)
+            azure_openai_request(client, backend, url.as_str(), body)?
                 .send()
                 .await
                 .with_context(|| format!("POST {url}"))
@@ -281,13 +279,28 @@ fn openai_compat_request(
     body: &[u8],
 ) -> reqwest::RequestBuilder {
     let req = client.post(url).header("content-type", "application/json");
-    match backend.wire {
-        Wire::AzureOpenAi if !backend.api_key.is_empty() => {
-            req.header("api-key", &backend.api_key).body(body.to_vec())
-        }
-        _ if !backend.api_key.is_empty() => req.bearer_auth(&backend.api_key).body(body.to_vec()),
-        _ => req.body(body.to_vec()),
+    if !backend.api_key.is_empty() {
+        req.bearer_auth(&backend.api_key).body(body.to_vec())
+    } else {
+        req.body(body.to_vec())
     }
+}
+
+fn azure_openai_request(
+    client: &reqwest::Client,
+    backend: &Backend,
+    url: &str,
+    body: &[u8],
+) -> Result<reqwest::RequestBuilder> {
+    anyhow::ensure!(
+        !backend.api_key.trim().is_empty(),
+        "Azure OpenAI API key could not be resolved"
+    );
+    Ok(client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("api-key", &backend.api_key)
+        .body(body.to_vec()))
 }
 
 fn azure_chat_completions_url(
@@ -587,6 +600,36 @@ mod tests {
             assert!(request.contains(auth_header.as_str()));
             assert!(!request.contains("authorization: bearer"));
         }
+    }
+
+    #[test]
+    fn azure_openai_refuses_an_unresolved_api_key_before_building_a_request() {
+        let backend = Backend {
+            name: "azure".into(),
+            key_id: String::new(),
+            base_url: "https://resource.openai.azure.com".into(),
+            api_version: "2024-10-21".into(),
+            model: "fixture-deployment".into(),
+            api_key: String::new(),
+            wire: Wire::AzureOpenAi,
+            context_limit: 0,
+            defaults: serde_json::Map::new(),
+            rate: thegn_core::proxy::ratelimit::RatePolicy {
+                rpm: 60.0,
+                burst: 5.0,
+            },
+            inflight_cap: 0,
+            pool: None,
+        };
+        let error = azure_openai_request(
+            &reqwest::Client::new(),
+            &backend,
+            "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
+            b"{}",
+        )
+        .err()
+        .expect("unresolved Azure credentials must fail closed");
+        assert!(error.to_string().contains("API key could not be resolved"));
     }
 
     #[test]
