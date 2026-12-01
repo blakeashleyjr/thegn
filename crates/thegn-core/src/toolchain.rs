@@ -89,6 +89,10 @@ const MAX_NIX_ATTR_SEGMENTS: usize = 8;
 const MAX_SYNTH_PACKAGES: usize = 256;
 const MAX_SYNTH_PACKAGE_SCAN: usize = 512;
 const MAX_SYNTH_FLAKE_BYTES: usize = 40_000;
+const SYNTH_IDENTITY_SCHEMA: &[u8] = b"thegn-synth-identity-v3";
+const SYNTH_POLICY: &[u8] =
+    b"nix-attr-path-v1;stable-first-seen-package-order;max-packages=256;max-flake-bytes=40000";
+const SYNTH_NIX_INVOCATION: &[u8] = b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
 
 /// Parse one bounded nixpkgs attribute path, returning its trimmed form.
 pub fn parse_nix_attr_path(raw: &str) -> Result<String, String> {
@@ -265,9 +269,10 @@ pub fn synth_flake(packages: &[String]) -> String {
 }
 
 /// The stable synth directory for this generated flake: a versioned SHA-256
-/// digest of its exact bytes at `$HOME/.thegn/synth/v2-<digest>`. A literal sh
-/// string — `$HOME` expands in the sandbox (used verbatim by the pane-entry
-/// hook). The flake bytes include the nixpkgs input and system matrix.
+/// digest of its exact bytes and the policy/invocation inputs at
+/// `$HOME/.thegn/synth/v3-<digest>`. A literal sh string — `$HOME` expands in
+/// the sandbox (used verbatim by the pane-entry hook). The flake bytes include
+/// the nixpkgs input and system matrix.
 pub fn synth_dir(packages: &[String]) -> String {
     let admitted = admit_synth_packages(packages);
     format!("$HOME/.thegn/synth/{}", synth_hash(&admitted))
@@ -276,9 +281,12 @@ pub fn synth_dir(packages: &[String]) -> String {
 fn synth_hash(packages: &[String]) -> String {
     let flake = synth_flake(packages);
     let mut digest = Sha256::new();
-    digest.update(b"thegn-synth-v2\0");
-    digest.update(flake.as_bytes());
-    format!("v2-{:x}", digest.finalize())
+    digest.update(SYNTH_IDENTITY_SCHEMA);
+    for field in [SYNTH_POLICY, SYNTH_NIX_INVOCATION, flake.as_bytes()] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field);
+    }
+    format!("v3-{:x}", digest.finalize())
 }
 
 /// The in-sandbox `/bin/sh` script that materializes + warms the synthesized
@@ -627,17 +635,24 @@ mod tests {
     }
 
     #[test]
-    fn synth_dir_is_versioned_sha256_of_exact_flake_bytes() {
+    fn synth_dir_is_versioned_sha256_of_flake_policy_and_nix_invocation() {
         let pkgs = v(&["python3", "uv"]);
         let dir = synth_dir(&pkgs);
         let mut hasher = Sha256::new();
-        hasher.update(b"thegn-synth-v2\0");
-        hasher.update(synth_flake(&pkgs).as_bytes());
-        let expected = format!("v2-{:x}", hasher.finalize());
+        hasher.update(SYNTH_IDENTITY_SCHEMA);
+        for field in [
+            SYNTH_POLICY,
+            SYNTH_NIX_INVOCATION,
+            synth_flake(&pkgs).as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+        let expected = format!("v3-{:x}", hasher.finalize());
         assert_eq!(dir, format!("$HOME/.thegn/synth/{expected}"));
         let digest = dir.rsplit('/').next().unwrap();
         assert_eq!(digest.len(), 67);
-        assert!(digest.starts_with("v2-"));
+        assert!(digest.starts_with("v3-"));
         assert!(
             digest[3..]
                 .bytes()

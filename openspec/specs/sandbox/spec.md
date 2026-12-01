@@ -991,6 +991,12 @@ be bounded and portable across supported host shells; a busy, invalid, or
 symlinked lease SHALL fail provisioning rather than permit an unserialized
 build. The lease SHALL be released on normal exit and handled signals.
 
+The synthesized-cache identity SHALL be versioned and hash the exact generated
+flake bytes together with the package-admission policy and Nix invocation
+choices. The flake bytes SHALL continue to bind the nixpkgs input and supported
+system matrix. Identity fields SHALL be length-delimited before hashing so
+different field boundaries cannot produce the same encoded input.
+
 #### Scenario: A python repo without nix gets a devshell
 
 - **WHEN** a worktree of a repo with only `pyproject.toml` opens on a Ready
