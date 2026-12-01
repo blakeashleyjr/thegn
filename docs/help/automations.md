@@ -24,8 +24,10 @@ optional `--at <unix-seconds>` supplies the evaluation clock; otherwise the
 fixture's `occurred_at` is used.
 
 Rules can react to notifications, agent attention/completion/failure, PR facts,
-landed merges, worktree idleness, and disk pressure. V1 actions are the catalog
-capabilities `sessions.open`, `merge.add`, `notify.push`, and `tools.run`.
+landed merges, worktree idleness, disk pressure, inbox items and matched issues.
+Actions include the catalog capabilities `sessions.open`, `merge.add`,
+`notify.push`, and `tools.run`, plus the rule-only pipeline and autopilot
+actions described below.
 Configured names (`agent` and `name`) are resolved from trusted config. Event
 data can fill validated text templates, but never becomes an executable name,
 capability id, or shell fragment.
@@ -169,6 +171,17 @@ fires nothing. An `inbox_item` rule is capped at `review` autonomy, and a
 `pipeline.start`, `sessions.open` or `lead.wake` action on one may not use
 `{message}` in its template. Pausing automations also stops inbox polling.
 
+The checked-in normalized event `test/fixtures/automation/inbox_item.json`
+can dry-run one rule without starting its action or changing state:
+
+```sh
+thegn automations test <rule> --fixture test/fixtures/automation/inbox_item.json
+```
+
+The fixture identifies account `work`, command kind, item `item-1`, and label
+`urgent`. Even if the configured rule requests `merge`, the effective ceiling
+stays `review`; inspect `thegn automations list` for the cap note.
+
 ## Actions
 
 - `pipeline.start`: start the issue's pipeline in a new worktree. It refuses an
@@ -179,7 +192,11 @@ fires nothing. An `inbox_item` rule is capped at `review` autonomy, and a
 - `autopilot.run`: run `[autopilot]` for the matched issue (`issue_matched`
   only). Config rules only (a Lead-authored rule naming it is refused), capped
   at `review`. Enabling `[autopilot]` for a repo synthesizes an
-  `autopilot:<repo>` rule that does this.
+  `autopilot:<repo>` rule that does this. The matched event and durable claim
+  checks must admit the issue. `max_concurrent` and `max_attempts` bound claims;
+  the shared automation lane and daily spawn budgets also apply. A budget
+  refusal leaves the issue unclaimed for a later refresh; exhausted attempts
+  are not retried automatically.
 - `merge.drain`: drain the merge queue for the event's worktree. Config rules
   only; a Lead cannot author it.
 
@@ -285,11 +302,11 @@ are operator-only (admin scope, never over MCP).
 and live automation lanes. It reads the database directly, so it still answers
 with the daemon down (pending approvals then show as unavailable).
 
-## Rules vs `[autopilot]`
+## `[autopilot]` rule
 
-Both exist. `[autopilot]` is a complete UI-process supervisor with durable
-claims, worktree creation, a sealed-sandbox gate, a headless worker, PR open,
-shepherding on merge and tracker write-back. An `issue_matched` rule with
-`pipeline.start` overlaps it, so `pipeline.start` defers to an issue autopilot
-already owns. Autopilot now runs as the synthesized `autopilot:<repo>` rule using the
-`autopilot.run` action, so it shares the rule budgets and pause.
+`[autopilot]` is repo policy for the synthesized `autopilot:<repo>` rule. Its
+`autopilot.run` action uses the same durable issue claims, worktree/worker and
+PR lifecycle, while the rule runtime applies the shared budgets and pause.
+The action cannot merge: a human reviews and lands the resulting PR. A
+`pipeline.start` rule defers when a non-terminal autopilot run already owns the
+issue. For claim limits and recovery, see [[config-reference]].

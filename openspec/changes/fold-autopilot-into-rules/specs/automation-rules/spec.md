@@ -23,3 +23,12 @@ Autopilot runs and the Lead's manual spawns SHALL count against
 
 - **WHEN** the daily spawn limit is used up
 - **THEN** the next autopilot run is skipped as `budget`
+
+#### Scenario: Matched issue within its configured ceiling
+
+- **WHEN** an enabled repo's synthesized `autopilot:<repo>` rule matches an
+  issue and both its autopilot claim limits and shared automation budgets have
+  capacity
+- **THEN** the issue may be claimed and run at no more than `review` autonomy
+- **AND** a budget refusal leaves it unclaimed for a later refresh
+- **AND** an issue at `max_attempts` is not automatically claimed again
