@@ -76,7 +76,7 @@ pub(crate) enum InitFailure {
 pub(crate) fn read(api: &mut dyn NvmlApi) -> Option<GpuReading> {
     let count = match api.device_count() {
         Ok(count) => count,
-        Err(()) => return None,
+        Err(NvmlError) => return None,
     };
     let mut reading = GpuReading::default();
     for index in 0..count {
@@ -299,6 +299,7 @@ mod tests {
 
     struct Fake {
         hang: bool,
+        fail_count: bool,
     }
 
     impl NvmlApi for Fake {
@@ -309,7 +310,11 @@ mod tests {
             Ok(())
         }
         fn device_count(&mut self) -> Result<u32, NvmlError> {
-            Ok(1)
+            if self.fail_count {
+                Err(NvmlError)
+            } else {
+                Ok(1)
+            }
         }
         fn handle_by_index(&mut self, _: u32) -> Result<usize, NvmlError> {
             Ok(1)
@@ -331,7 +336,10 @@ mod tests {
 
     #[test]
     fn reading_maps_available_metrics_into_masthead_fields() {
-        let mut fake = Fake { hang: false };
+        let mut fake = Fake {
+            hang: false,
+            fail_count: false,
+        };
         assert_eq!(
             read(&mut fake),
             Some(GpuReading {
@@ -342,6 +350,16 @@ mod tests {
                 power_w: Some(85.0),
             })
         );
+    }
+
+    #[test]
+    fn failed_device_count_returns_no_reading() {
+        let mut fake = Fake {
+            hang: false,
+            fail_count: true,
+        };
+
+        assert_eq!(read(&mut fake), None);
     }
 
     #[test]
@@ -382,7 +400,13 @@ mod tests {
     #[test]
     fn init_watchdog_returns_without_waiting_for_a_stuck_driver() {
         let started = std::time::Instant::now();
-        let result = init_with_watchdog(Box::new(Fake { hang: true }), Duration::from_millis(20));
+        let result = init_with_watchdog(
+            Box::new(Fake {
+                hang: true,
+                fail_count: false,
+            }),
+            Duration::from_millis(20),
+        );
         assert!(matches!(result, Err(InitFailure::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(1));
     }
