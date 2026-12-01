@@ -2535,8 +2535,8 @@ pub static HOST_EXTENSION_SUPPORT: &[ExtensionPointSupport] = &[
 ];
 
 /// Complete plugin→host verb contract. `host.call` is resident-only because a
-/// one-shot process has no reply channel; the remaining request/notification
-/// verbs are handled by the runtime dispatcher in both modes.
+/// one-shot process has no reply channel. `emit` remains wire vocabulary only:
+/// no host consumer is exposed, so accepting it would promise an invisible effect.
 pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
     HostVerbSupport {
         verb: HostVerb::Register,
@@ -2589,10 +2589,10 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
     HostVerbSupport {
         verb: HostVerb::Emit,
         since: ApiVersion::new(0, 1, 0),
-        state: SupportState::Wired,
+        state: SupportState::Reserved,
         authority: "none",
-        modes: BOTH_MODES,
-        owner: "event bridge",
+        modes: &[],
+        owner: "THE-162 (no observable plugin event sink)",
     },
     HostVerbSupport {
         verb: HostVerb::StateGet,

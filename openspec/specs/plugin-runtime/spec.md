@@ -48,7 +48,7 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 
 ### Requirement: Verbs apply to the negotiated model
 
-Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set`/`subscribe`/`emit` behave per the plugin-api spec; junk lines are kept for diagnostics, never crash the host.
+Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.
 
 Runtime registration SHALL match a contribution's negotiated ID, extension
 point, declaration, and granted surface capability. Unmatched or changed

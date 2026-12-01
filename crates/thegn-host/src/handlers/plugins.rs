@@ -1847,8 +1847,17 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 .map(serde_json::from_value)
                 .unwrap_or_else(|| Ok(Vec::new()));
             match kinds {
-                Ok(kinds) => subscribe_kinds(&mut entry.runtime, pid, kinds)
-                    .map(|()| serde_json::Value::Null),
+                Ok(kinds) => {
+                    let can_receive_scan = entry.contributions.iter().any(|contribution| {
+                        contribution.extension_point == ExtensionPoint::WorktreeField
+                            && serde_json::from_value::<WorktreeFieldCaps>(
+                                contribution.caps.clone(),
+                            )
+                            .is_ok()
+                    });
+                    subscribe_kinds(&mut entry.runtime, pid, kinds, can_receive_scan)
+                        .map(|()| serde_json::Value::Null)
+                }
                 Err(e) => Err(RpcError::new(
                     RpcErrorCode::Invalid,
                     format!("bad events list: {e}"),
@@ -1973,12 +1982,33 @@ fn subscribe_kinds(
     runtime: &mut PluginRuntime,
     plugin: PluginId,
     kinds: Vec<EventKind>,
+    can_receive_scan: bool,
 ) -> Result<(), RpcError> {
+    if kinds.is_empty() {
+        return Err(RpcError::new(
+            RpcErrorCode::Invalid,
+            "subscribe requires at least one supported event",
+        ));
+    }
     if kinds.len() > MAX_SUBSCRIPTIONS_PER_PLUGIN {
         return Err(RpcError::new(
             RpcErrorCode::RateLimited,
             format!("subscription list exceeds {MAX_SUBSCRIPTIONS_PER_PLUGIN} events"),
         ));
+    }
+    for kind in &kinds {
+        if kind != &EventKind::Custom(thegn_core::plugin_api::WORKTREE_SCANNED_EVENT.into()) {
+            return Err(RpcError::new(
+                RpcErrorCode::Unsupported,
+                "subscribe only supports host event thegn.worktree_scanned",
+            ));
+        }
+        if !can_receive_scan {
+            return Err(RpcError::new(
+                RpcErrorCode::Denied,
+                "thegn.worktree_scanned requires an accepted WorktreeField contribution",
+            ));
+        }
     }
     for kind in kinds {
         if !runtime
@@ -3830,37 +3860,36 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_verb_caps_custom_kinds_per_plugin() {
-        let mut state = state_with(vec![seg_spec("p")]);
-        let mut model = FrameModel::default();
-        for start in [0, 40] {
-            let events = (start..start + 40)
-                .map(|i| serde_json::to_value(EventKind::Custom(format!("custom-{i}"))).unwrap())
-                .collect::<Vec<_>>();
-            drain_one(
-                &mut state,
-                &mut model,
-                PluginMsg::Event {
-                    session: 1,
-                    plugin: "p".into(),
-                    event: SessionEvent::Message(msg(
-                        "subscribe",
-                        serde_json::json!({ "events": events }),
-                    )),
-                },
-            );
-        }
-        assert_eq!(
-            state.plugins["p"].runtime.subscriptions().len(),
-            MAX_SUBSCRIPTIONS_PER_PLUGIN
-        );
+    fn subscribe_only_accepts_supported_host_scan_event_for_eligible_plugins() {
+        let spec = row_spec("p", "branch");
+        let negotiated = thegn_svc::plugin::loader::negotiate(&spec).unwrap();
+        let mut runtime = PluginRuntime::new(negotiated);
+        let plugin = PluginId::new("p");
+        let scan = EventKind::Custom(thegn_core::plugin_api::WORKTREE_SCANNED_EVENT.into());
 
-        subscribe_kinds(
-            &mut state.plugins.get_mut("p").unwrap().runtime,
-            PluginId::new("p"),
-            vec![EventKind::Custom("custom-0".into())],
-        )
-        .expect("an existing subscription is accepted at the cap");
+        subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], true)
+            .expect("eligible row plugin can subscribe to host scan events");
+        subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], true)
+            .expect("duplicate subscription is idempotent");
+        assert_eq!(runtime.subscriptions().len(), 1);
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin.clone(), vec![EventKind::Timer], true)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Unsupported
+        );
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], false)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Denied
+        );
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin, Vec::new(), true)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Invalid
+        );
     }
 
     fn subscribe_scanned(state: &mut PluginsState, plugin: &str) {
@@ -5888,6 +5917,34 @@ mod tests {
         assert_eq!(refusal.code, RpcErrorCode::Unsupported);
         assert!(refusal.message.contains("host.value"));
         assert!(refusal.message.contains("reserved"));
+    }
+
+    #[test]
+    fn emit_wire_request_is_refused_without_a_success_shaped_noop() {
+        let mut state = state_with(vec![seg_spec("p")]);
+        let mut model = FrameModel::default();
+        let (tx, mut rx) = crate::plugins::plugin_channel();
+        let line = r#"{"id":41,"method":"emit","params":{"kind":"Timer","payload":{"tick":1}}}"#;
+        let request: RpcMessage = serde_json::from_str(line).expect("public wire request");
+        tx.send(PluginMsg::Event {
+            session: 1,
+            plugin: "p".into(),
+            event: SessionEvent::Message(request),
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
+
+        assert_eq!(responses.len(), 1);
+        let error = responses[0].error.as_ref().expect("typed refusal");
+        assert_eq!(error.code, RpcErrorCode::Unsupported);
+        assert!(error.message.contains("emit"));
+        assert!(error.message.contains("reserved"));
+        assert!(state.plugins["p"].runtime.events().is_empty());
     }
 
     #[test]

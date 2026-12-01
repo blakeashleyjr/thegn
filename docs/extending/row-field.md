@@ -62,8 +62,11 @@ goes stale when the user commits. Instead of polling, subscribe to the
 host-originated `thegn.worktree_scanned` event:
 
 ```json
-{ "method": "subscribe", "params": { "events": ["thegn.worktree_scanned"] } }
+{ "id": 1, "method": "subscribe", "params": { "events": ["thegn.worktree_scanned"] } }
 ```
+
+Keep the `id` when you need to observe a typed rejection; a notification
+without an `id` has no response by the NDJSON RPC contract.
 
 The host then sends an `on_event` notification for each worktree whose git
 glyph scan (dirty, ahead/behind, line counts) landed with a changed result:

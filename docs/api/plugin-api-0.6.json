@@ -3018,13 +3018,10 @@
     },
     {
       "authority": "none",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "event bridge",
+      "modes": [],
+      "owner": "THE-162 (no observable plugin event sink)",
       "since": "0.1.0",
-      "state": "wired",
+      "state": "reserved",
       "verb": "emit"
     },
     {

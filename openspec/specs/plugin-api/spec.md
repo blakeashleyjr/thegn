@@ -204,3 +204,28 @@ manifest SHALL NOT grant trust.
 - **WHEN** the user's `[[plugins]]` entry sets `trusted_native = true`
 - **THEN** admission may start the plugin unsandboxed with the user's full OS
   authority
+
+### Requirement: Event verbs have observable direction and delivery semantics
+
+The host SHALL accept `subscribe` only for the host-to-plugin
+`thegn.worktree_scanned` event and only for plugins with an accepted
+`WorktreeField` contribution. The event carries the changed path and branch;
+delivery SHALL be coalesced per plugin and worktree in the bounded resident
+writer queue, and queue-full or closed delivery SHALL drop the event. The host
+SHALL refuse plugin-to-host `emit` with a typed `unsupported` error until a
+host consumer exists. This direction boundary prevents a plugin event from
+being fed back as a host event.
+
+#### Scenario: An eligible plugin subscribes to a scan event
+
+- **WHEN** a resident plugin with an accepted `WorktreeField` contribution
+  sends `subscribe` for `thegn.worktree_scanned`
+- **THEN** changed scans are delivered as host-to-plugin `on_event` messages,
+  with at most one pending message per plugin and worktree
+
+#### Scenario: Unsupported event verbs have no success-shaped no-op
+
+- **WHEN** a plugin subscribes to another event name, has no eligible field,
+  or sends `emit`
+- **THEN** the host returns `unsupported` or `denied` and creates no event
+  effect

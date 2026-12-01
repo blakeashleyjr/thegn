@@ -132,15 +132,24 @@ The host verb matrix is also embedded as `x-thegn-host-verb-support`, and the
 currently dispatchable catalog ids are in
 `x-thegn-host-call-capabilities` (`merge.add` is deliberately absent). The
 runtime implements `register`, `update`,
-`invalidate`, `notify`, `emit`, and `state.set` for both modes. `io` and
-`host.value` are reserved: they are in the wire vocabulary but this host does
-not implement them (it seeds no host values), so either request gets an
-`unsupported` error naming it as reserved. `subscribe`, `state.get`, and
+`invalidate`, `notify`, and `state.set` for both modes. `io`, `emit`, and
+`host.value` are reserved and receive an `unsupported` error naming the
+reserved verb. The host does not seed host values. `subscribe`, `state.get`, and
 `host.call` require a resident reply/event channel. `host.call` can reach only
 non-streaming, non-admin capabilities explicitly listed for the plugin surface
 and backed by the generic control route spine; event streams use the resident
 `on_event` bridge. In particular, `tools.run` is the current `exec`-scoped
 call, while the CLI-first `launch.preset` is excluded.
+
+The `subscribe` verb currently accepts only the host-to-plugin custom event
+`thegn.worktree_scanned`, and only for a plugin with an accepted `WorktreeField`
+contribution. Its payload contains the changed worktree path and branch.
+Subscriptions do not create a plugin-to-host event channel: `emit` is reserved
+until a host consumer exists, which prevents event feedback loops. Delivery is
+coalesced per plugin and worktree in a bounded queue; if the queue is full or
+closed the event is dropped, and a later changed scan can deliver fresh state.
+Other event names fail with `unsupported`; an ineligible subscription fails
+with `denied`.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
 the host. The process itself is contained by the plugin sandbox
@@ -173,10 +182,8 @@ directory for persistent state instead of XDG paths, which untrusted plugins do
 not receive; it is the only writable path a sandboxed plugin has by default.
 
 `state.set` keys are limited to 256 bytes, values to 64 KiB and depth 32;
-each plugin can keep 256 keys and 1 MiB total state. `emit` payloads have the
-same 64 KiB and depth limits, and at most 256 events are retained; when full,
-the oldest quarter is evicted. A rejected call keeps the previous value, and
-the request receives an `invalid` error such as
+each plugin can keep 256 keys and 1 MiB total state. A rejected state update
+keeps the previous value and receives an `invalid` error such as
 `plugin quota exceeded: <what> (<size> > <limit>)`.
 
 **Gates:** `docs/api/plugin-api-<version>.json` (a wire change without an
