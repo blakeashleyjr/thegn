@@ -295,12 +295,24 @@ most needs it is the one whose pipeline is already running against prompts that
 cannot close a row. Detection of the row placeholder MUST use the same template
 parser the renderer uses, so an escaped brace pair does not count.
 
+Every rendered stage prompt SHALL append a Thegn-owned, versioned handoff
+envelope with issue, stage, row, verdict, summary, changed-scope, validation,
+and provenance fields. User-configured prose MAY add detail but MUST NOT replace
+these generated fields. The prompt renderer shared by fresh dispatch, resume,
+and transport retry SHALL emit the same envelope.
+
 #### Scenario: A prompt that cannot close its row is rejected
 
 - **WHEN** a stage prompt never references the row placeholder, or never names
   the report command, while the completion gate requires a report
 - **THEN** validation reports each missing half separately, naming the remedy,
   even though the org chart is otherwise well formed
+
+#### Scenario: Every stage launch receives the generated handoff envelope
+
+- **WHEN** a stage prompt is rendered for a fresh launch, resume, or retry
+- **THEN** it includes the versioned `thegn.pipeline-handoff/v1` envelope and
+  the dispatch row id, regardless of the configured task prose
 
 ### Requirement: Reclaiming build output never fights a running build
 

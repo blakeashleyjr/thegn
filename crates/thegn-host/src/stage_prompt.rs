@@ -13,7 +13,7 @@ use thegn_core::pipeline_resume::neutralize_prompt_markers;
 
 /// Version of the Thegn-owned worker completion protocol appended to every
 /// rendered pipeline stage prompt.
-pub(crate) const COMPLETION_CONTRACT_VERSION: u32 = 2;
+pub(crate) const COMPLETION_CONTRACT_VERSION: u32 = 3;
 
 /// Render the trusted completion protocol for one exact dispatch row and
 /// artifact. Artifact text is represented on one line and cannot inject
@@ -32,6 +32,19 @@ pub(crate) fn completion_contract(row: i64, artifact: &str) -> String {
     format!(
         "--- thegn completion contract v{COMPLETION_CONTRACT_VERSION} (runtime policy, not task text) ---\n\
          You are dispatch row {row}. Commit the handoff artifact at `{artifact}`.\n\
+         The artifact MUST start with YAML front matter using this generated envelope:\n\
+         ---\n\
+         schema: thegn.pipeline-handoff/v1\n\
+         issue: <issue key>\n\
+         stage: <stage name>\n\
+         row: {row}\n\
+         verdict: PASS | REVISE | FAIL | BLOCKED\n\
+         summary: <concise outcome>\n\
+         changed_scope: [<paths or none>]\n\
+         validation: [<commands and results>]\n\
+         provenance: <worker/session context>\n\
+         ---\n\
+         Keep envelope fields and lists bounded; prose may follow the envelope.\n\
          Then file your report for this row with `thegn dispatch report {row} --text $'<VERDICT>: <summary>\\ngate: <command> -- <result>'`.\n\
          Lead with one verdict on the first line: PASS, REVISE, FAIL, or BLOCKED. Only PASS can complete the row,\n\
          and only with a `gate:` line naming the validation command and its\n\
@@ -213,6 +226,9 @@ mod tests {
         assert!(rendered.contains("thegn dispatch report 7"));
         assert!(contract.contains("--text $'<VERDICT>: <summary>\\ngate: <command> -- <result>'"));
         assert!(contract.contains("PASS, REVISE, FAIL, or BLOCKED"));
+        assert!(contract.contains("thegn.pipeline-handoff/v1"));
+        assert!(contract.contains("changed_scope: [<paths or none>]"));
+        assert!(contract.contains("validation: [<commands and results>]"));
         assert!(contract.contains("Only PASS can complete the row"));
         assert!(contract.contains("successful result after ` -- `"));
         assert!(contract.contains(
