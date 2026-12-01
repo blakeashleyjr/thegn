@@ -1,63 +1,93 @@
 # Design
 
-## Model
+## Existing seams
 
-A skill is a versioned `SKILL.md`-style package: `name`, semver `version`, a
-body (the injectable prose/instructions), and metadata (`triggers` — the
-task/context match hints; `requires` — optional referenced MCP servers from the
-central registry, AR 541; `harnesses` — optional render hints; `tools` —
-optional house-tool references, AR 545). The registry resolves a _registered_
-package to an _installed, pinned_ version (Orca `npx skills add` model:
-register → install-on-demand → pin). Per-scope enablement (global / workspace /
-worktree) lives in `ui_state`, like other gateway bindings; package bodies are
-cached in the DB so install-on-demand survives offline.
+The existing local registry is split by responsibility:
 
-## Selection + injection seam — `skills::select_and_render()`
+- `thegn_core::skills` parses bounded prose documents and makes pure seed
+  decisions.
+- `thegn_core::harness::Harness::skill_layout()` declares each native project
+  skill directory.
+- `thegn-host` discovers configured local packages and performs filesystem
+  seeding through its host adapter.
+- `thegn-proxy` routes and relays model traffic. It does not inject skills;
+  its OpenAI response stream is relayed without transformation, and
+  ACP/bouncer/tool interception remains explicitly absent.
 
-A single core seam (`crates/thegn-core/src/skills.rs`) takes
-`(task_context, harness, policy)` and returns an ordered list of rendered
-capability blocks. Selection is deterministic: match a skill's `triggers`
-against the task/context, filter by per-scope enablement, sort by a **stable
-key** (name, then version) so the same context always yields the same ordering.
-Rendering is **per harness**, reusing the AR 570 tool-format translation: the
-embedded termite harness gets in-process blocks; foreign agents get blocks over
-the ACP proxy (R 695) and any referenced MCP servers over MCP-over-ACP (R 696).
-The proxy calls this seam on the request path; it is never on the compositor
-event loop.
+The current model request handlers are `thegn-proxy::server::chat_completions`
+and `anthropic_messages`; neither injects skills. The current harness delivery
+boundary is `Harness::skill_layout()` followed by the host filesystem seeder.
+The registry must extend the local registry and host adapter without treating
+the proxy as an automatic interception point. Any future request/injection
+boundary must be accepted in the harness and proxy contracts before code adds
+managed delivery. Native file delivery does not imply a universal runtime
+request hook.
 
-## Policy
+## Package and pin model
 
-Injection is opt-in by policy with a **per-harness transparent-passthrough vs
-managed** mode (same shape as the proxy's other transforms). In passthrough,
-`select_and_render` returns empty and the request is untouched. In managed mode
-the selected blocks are injected. The eval hooks (AR 581) decide net value of a
-given skill set; this change only provides the deterministic, bounded transform.
+A remote catalog entry has a path-safe package name, a valid semantic version,
+bounded metadata, and a content digest. Metadata is declarative and includes
+description and deterministic context selectors. Package content is an inert
+`SKILL.md`-style document subject to the existing size, UTF-8, path, and
+frontmatter validation. Unknown metadata fields are rejected. Package content
+remains inert prose; the registry never evaluates or executes code described or
+included in a skill.
 
-## Rendering & event loop
+Catalog discovery does not install content. Only an explicit install or
+upgrade may fetch a package body and write it to the local cache. The install
+record pins `(name, version, digest)`; later resolution reads that exact
+content and never silently floats to a newer version. Selection never fetches,
+installs, upgrades, or refreshes cache state. Uninstalled catalog entries are
+not eligible for selection. Uninstall removes the pin and cached body according
+to the retention policy to be defined with the store design.
 
-None on the compositor side. Selection/rendering happen on the proxy request
-path (off the main loop). An optional panel listing registered/installed skills
-reuses the existing panel rendering (no new render-plan decisions); the
-registry adds no tick and no polling timeout.
+The remote package store/cache is separate from the embedded manifest and its
+shipping version markers. Remote installs do not change, override, or remove
+embedded skills.
 
-## Persistence
+## Deterministic selection
 
-New `skill_packages` table (name, version, body, metadata, source, content
-hash) as a registry cache + version-pin layer; per-scope enablement lives in the
-existing `ui_state`. SQLite `user_version` bumps to the next free version.
-The DB is a cache: a registered source remains the source of truth, the table is
-the resurrection/offline layer.
+Selection is a pure core operation over an explicit context value, resolved
+scope, installed package pins, and policy. Scope precedence and inheritance
+must be fixed in the accepted spec; ties resolve deterministically. A package is
+eligible only when it is installed and pinned, enabled at its resolved scope,
+allowed by policy, and its declared selectors match the supplied context.
+Results sort by `(name, semver, digest)` and have no filesystem, network,
+database, clock, randomness, or model dependency.
 
-## Invariants
+Context is supplied by the caller as bounded structured facts. The registry
+does not ask a model to classify a task and does not scan arbitrary prompt or
+conversation history. Matching rules must be explicit and covered by pure core
+tests before they are implemented.
 
-- **Cache-aware injection is mandatory.** Injected skill blocks MUST ride a
-  **stable prefix ordering** with cache breakpoints placed **after** the
-  injected blocks; selecting/adding a skill MUST NOT reorder the existing prompt
-  prefix, or it busts upstream prompt caching (the hard AR invariant).
-- **AI-additive, opt-in by policy.** Injection is gated by a per-harness
-  transparent-passthrough vs managed policy; passthrough is a true no-op.
-- **The AI-free shell MUST NOT hard-depend on the registry.** It builds and runs
-  with the registry absent or disabled; registry/injection surfaces are inert
-  (no-op, not error) when no agent or proxy is configured.
-- **Selection is deterministic and core-tested** (95% gate): same
-  context+policy ⇒ same ordered block set; off-loop; no polling.
+## Managed delivery policy
+
+Managed delivery is opt-in, with an explicit default-off setting for remote
+packages, separate from the existing `[skills].enabled` behavior for embedded
+and configured local skills. When disabled, when AI is unavailable, or when the
+request/harness is in passthrough mode, selection produces no injected content
+and has no network, cache, or model-request side effects.
+
+When enabled, delivery must use the single boundary accepted by the harness
+and proxy contracts. The current native project skill layout is a supported
+harness-facing file surface; a future request-time transform may only be added
+inside the accepted proxy request path. No second interceptor may be introduced
+in a launcher, ACP adapter, MCP path, or registry helper. No skill code is
+loaded, evaluated, or executed.
+
+## Persistence and transport decisions still open
+
+The base spec must settle catalog transport, source allowlisting, response and
+package size limits, digest/signature trust, cache retention, and schema
+migration. These choices affect trust and persistence and are intentionally not
+guessed in this blocked rewrite. Store only an explicitly installed package
+body and its exact pin; ephemeral catalog metadata may be used for a listing
+operation but must not be treated as installed content.
+
+## Verification shape
+
+The implementation follow-up should test metadata rejection and size bounds,
+explicit-install-only cache writes, exact pin resolution, deterministic
+selection across context/scope/policy, disabled and passthrough no-op behavior,
+and refusal to execute package content. Proxy tests must prove ordinary
+passthrough bytes remain unchanged and that no second interception path exists.

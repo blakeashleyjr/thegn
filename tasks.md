@@ -223,11 +223,13 @@ over-weighted to P1; this is the cross-cutting priority):**
   (THE-51), completions/config/docs (THE-36/38/4), dep hygiene (THE-61),
   GUI-lane record (THE-40).
 
-**Dead-design flags (predate the AI excision — archive or rework, do not build
-on):** `add-fleet-view` (agent/proxy-dependent, holds the `fleet` verb),
-`add-skills-registry` (`ai-gateway` capability), and the **`llm-proxy` delta of
-`add-workspace-zones`** (its `workspace`/`state-db`/`env-bundles` core is fine;
-only the proxy delta is stale). The model-proxy resurrection (THE-58) is the
+**Rework in progress:** `add-skills-registry` (THE-112) is being rewritten
+against the current local registry, harness, and model-proxy contracts. Its
+implementation remains blocked until the managed delivery boundary is accepted;
+see its `tasks.md` for follow-ups. `add-fleet-view` (agent/proxy-dependent,
+holds the `fleet` verb) and the **`llm-proxy` delta of `add-workspace-zones`**
+(its `workspace`/`state-db`/`env-bundles` core is fine; only the proxy delta is
+stale) remain dead designs. The model-proxy resurrection (THE-58) is the
 sanctioned revival path; `add-fleet-view` must re-target its data source to it.
 
 **Change → issue index** lives in each `proposal.md`; the full audit synthesis

@@ -1,93 +1,67 @@
-# Add skills registry & distribution
+# Add a versioned, proxy-backed skills registry
 
-> **⚠ STATUS 2026-08-25 — BLOCKED / needs rework (AI-excision casualty).** This
-> change builds on the **excised** `thegn-proxy` AI gateway (removed before the
-> alpha). Do **not** implement as-is. The AI-free distribution path that ships
-> today is `add-embedded-skills` (THE-20: skills embedded in the binary, synced
-> into agent dirs with managed markers). A proxy-injected registry is a later
-> layer that must wait on `resurrect-model-proxy` (THE-58) and re-scope onto it.
+> **Status: design rewrite; implementation blocked on the model-proxy request
+> contract and the harness injection contract.** The former ACP/termite design
+> is obsolete. This change must not add a second model-request interception path.
 
 ## Summary
 
-Give the AI gateway a **versioned skills registry** and a distribution UX so a
-capability — a `SKILL.md`-style package — is **registered once and injected into
-the relevant agent(s) by task/context**, instead of being hand-copied into each
-harness's prompt. This is the _distribution_ side of the gateway's capability
-injection: the proxy (`thegn-proxy`) is the single interception point all
-model traffic crosses ("configure once, every harness inherits it"), and a skill
-becomes one of the capability blocks it can inject.
+Extend the existing skills registry with an optional remote catalog and
+explicit package installation. A package is identified by a validated name,
+semantic version, metadata, and content digest. Installation pins one exact
+version and digest. Package content enters the local cache only through an
+explicit install or upgrade; selection never downloads or installs content.
 
-Four capabilities:
+The existing shipped embedded skills remain a separate source and keep their
+current worktree-seeding lifecycle. Remote skills are not shipped skills and do
+not alter the embedded registry.
 
-1. **A registry of versioned skill packages** — register / install-on-demand /
-   pin a `SKILL.md`-style package (name + semver + body + metadata), modeled on
-   Orca's `npx skills add` install UX.
-2. **Context/task-driven selection + per-harness injection** — at request time
-   the proxy selects the skills relevant to the task/context and injects them,
-   **translated per harness** (in-process for the embedded termite harness; over
-   the ACP proxy + MCP-over-ACP for foreign agents).
-3. **Cache-aware injection** — injected skill blocks ride a **stable prefix
-   ordering** with cache breakpoints **after** the injected blocks, so adding /
-   selecting a skill does not bust upstream prompt caching.
-4. **Opt-in by policy + graceful no-op when AI is off** — injection is a managed
-   transform gated by per-harness policy (transparent-passthrough vs managed),
-   and the AI-free shell builds/runs with the registry absent or disabled.
+Selection is a pure, deterministic decision over the task context, the
+global/workspace/worktree scope, and managed-injection policy. Stable ordering
+uses package name, version, and digest. Skill bodies remain inert prose: neither
+the registry nor the proxy evaluates or executes package code.
 
-Selection/injection happen on the proxy request path, not the compositor event
-loop; the AI-free shell never hard-depends on any of it.
+## Current architecture and boundary
 
-## Impact
+The host resolves an agent through `thegn_core::harness::Harness`. Its
+`skill_layout()` describes a harness-native project skill directory; the host
+filesystem adapter validates and seeds files there. This is the current
+harness-facing delivery seam. Managed delivery for the remote registry must be
+separately opted into and must not change the existing embedded-skill defaults.
 
-Roadmap items (tasks.md) this change gives concrete behavior to:
+The model proxy is an opt-in HTTP router and relay. It does not transform model
+requests to inject skills; its OpenAI response stream is explicitly relayed
+without transformation. ACP/bouncer/tool interception is out of scope.
+The current model request boundary is `thegn-proxy::server::chat_completions`
+and `anthropic_messages`; neither is a managed-skill injection seam today. The
+current harness delivery boundary is `Harness::skill_layout()` followed by the
+host filesystem seeder. Any future model-request injection requires an accepted
+proxy request contract and harness contract first, and must be implemented at
+that single named boundary. Do not add request rewriting to the registry, host
+launch path, or a parallel proxy/middleware.
 
-- **AR 774** — Skills registry & distribution: versioned `SKILL.md` packages,
-  install-on-demand, inject by task/context; the distribution UX for 544.
+With managed injection disabled, AI disabled, or the model request in
+passthrough mode, registry selection contributes no content and causes no
+network request, install, cache write, or model-request mutation.
 
-Realizes / extends / relates to:
+## Scope
 
-- **AR 544** — skill injection (this change realizes and extends it as the
-  distribution layer).
-- **AR 541** — central MCP registry (sibling registry surface; a skill may
-  reference registered MCP servers).
-- **AR 545** — house-tool injection (injected alongside skills via the same
-  cache-aware prefix discipline).
-- **AR 547** — system-prompt layering (skill blocks are layered into the
-  injected-prefix region).
-- **AR 570** — tool-format translation (per-harness translation reused for
-  per-harness skill rendering).
-- **AL 455** — MCP server (skills surface to foreign agents over MCP-over-ACP).
+- Define versioned remote package metadata, validation, explicit installation,
+  exact version/digest pins, and cache behavior.
+- Define deterministic selection over context, scope, policy, and stable order.
+- Define opt-in managed delivery at the accepted harness/proxy boundary.
+- Keep skills declarative prose. Reject executable package payloads and do not
+  provide lifecycle hooks, tools, MCP references, or code evaluation.
+- Preserve the independently shipped embedded registry.
 
-New capability introduced (ADDED specs): `ai-gateway`.
+## Follow-ups before implementation
 
-New DB state: a `skill_packages` table (registry cache + version pins). SQLite
-`user_version` bumps to the next free version.
-
-## Rationale
-
-- **The proxy is already the single chokepoint** every harness's model traffic
-  crosses, so injecting a registered capability there is "configure once, every
-  harness inherits it" — the registry only has to exist in one place.
-- **Capability injection already has two realizations** (in-process for the
-  embedded termite harness; over the ACP proxy + MCP-over-ACP for foreign
-  agents), so a skill is rendered through the existing per-harness translation
-  (AR 570) rather than a new path per harness.
-- **Cache-awareness is a hard AR invariant**: a naive inject reorders the prompt
-  prefix and busts upstream caching, so the registry must inject behind a stable
-  prefix with breakpoints after the injected blocks.
-- **Orca's `npx skills add` is the reference install UX** — versioned packages
-  installed on demand — so the distribution model is proven and familiar.
-
-## Non-goals
-
-- **No authoring/runtime for skill _logic_.** A skill is a declarative
-  `SKILL.md`-style package (prose + metadata + references); this change
-  distributes and injects it, it does not execute skill code.
-- **No new injection chokepoint.** Skills reuse the existing proxy / ACP /
-  MCP-over-ACP injection paths; this change does not add a second interception
-  point.
-- **No always-on selection model.** Context/task selection is a deterministic,
-  policy-bounded match at request time, not a separate inference service.
-- **No AI hard-dependency.** The registry is strictly additive: the AI-free
-  shell MUST build and run with the registry absent or disabled, and registry /
-  injection surfaces MUST be inert (no-op, not error) when no agent or proxy is
-  configured.
+1. Accept a harness contract that names how managed skill content is surfaced
+   to each supported native agent and how user files remain authoritative.
+2. Accept a model-proxy request contract only if request-time transformation is
+   required; establish ownership, enabled/passthrough behavior, and bounded
+   inputs there. Do not infer interception from the proxy's routing role.
+3. Choose the remote catalog transport and trust policy, including digest and
+   signature requirements, then specify their validation tests.
+4. Reconcile the accepted OpenSpec base spec, public docs, root task ledger, and
+   Linear status; archive this change only after implementation and verification.

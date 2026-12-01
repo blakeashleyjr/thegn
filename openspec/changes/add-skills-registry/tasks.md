@@ -1,37 +1,40 @@
 # Tasks
 
-## 1. Registry model + store (thegn-core)
+**Active snapshot: 0/7.** This change is a design rewrite only. The implementation
+tasks remain blocked until the model-proxy request contract and harness delivery
+contract are accepted.
 
-- [ ] 1.1 `SkillPackage` (name, semver `version`, body, metadata: `triggers`,
-      `requires`, `harnesses`, `tools`) + `[skills]` config (sources, policy,
-      per-scope enablement) in `config.rs` — **unit tests** for parse + semver
-      ordering + invalid-package rejection.
-- [ ] 1.2 `skill_packages` table + migration (`user_version` bump) with content
-      hash, version pin, per-scope enablement in `ui_state` — **unit tests** for
-      register / install-on-demand / pin-resolve round-trip and offline cache hit.
+## 1. Accept current boundaries
 
-## 2. Selection + render seam (thegn-core)
+- [ ] 1.1 Specify `Harness::skill_layout()` as the current native file-delivery
+      seam and name any future managed request/injection boundary in the accepted
+      harness and proxy contracts; keep skill injection out of the proxy absent
+      that contract and prohibit any second interception path.
 
-- [ ] 2.1 `skills.rs`: `select_and_render(task_context, harness, policy)` —
-      deterministic trigger match + scope filter + **stable (name, version)
-      ordering** — **unit tests**: same context+policy ⇒ identical ordered block
-      set; disabled scope excludes; passthrough returns empty.
-- [ ] 2.2 Per-harness rendering reusing AR 570 translation (in-process termite
-      vs ACP/MCP-over-ACP block shapes) — **unit tests** per harness shape.
+## 2. Package catalog and pins (thegn-core, thegn-host)
 
-## 3. Cache-aware injection (proxy path)
+- [ ] 2.1 Choose the remote catalog transport, source trust policy, metadata
+      schema, and size limits; add validation for path-safe names, semver,
+      metadata, and content digest with invalid-input tests.
+- [ ] 2.2 Define store migration and cache retention, then add explicit
+      install/upgrade/uninstall operations with exact `(name, version, digest)`
+      pins. Test install-only cache writes, no implicit fetch/cache on listing,
+      selection, or launch, and resolution that never floats.
 
-- [ ] 3.1 Inject rendered blocks behind a stable prefix with cache breakpoints
-      placed **after** the injected blocks — **unit tests**: prefix bytes before
-      the breakpoint are byte-identical across two requests that differ only in a
-      newly selected skill (caching preserved).
+## 3. Deterministic selection and managed delivery
 
-## 4. Policy + AI-free no-op
+- [ ] 3.1 Implement pure selection over bounded context, resolved scope, pins,
+      and policy; test stable `(name, version, digest)` ordering and scope/policy
+      exclusions without network or persistence effects; keep embedded skills
+      separate from remote install/cache state.
+- [ ] 3.2 Implement remote managed delivery as default-off through the single
+      accepted seam. Test AI-disabled and passthrough no-op behavior, unchanged
+      request bytes, and that package code is never executed.
 
-- [ ] 4.1 Per-harness transparent-passthrough vs managed policy gate; registry
-      absent/disabled and no proxy configured ⇒ inert no-op (not error) —
-      **unit tests** for passthrough no-op and AI-off inertness.
+## 4. Reconcile and verify
 
-## 5. Validate
-
-- [ ] 5.1 Run `just ci`
+- [ ] 4.1 Reconcile the accepted base spec, `docs/help/skills.md`, root `tasks.md`,
+      and Linear status; archive this active change only after implementation
+      and all acceptance checks complete.
+- [ ] 4.2 Run scoped Mac-bridge check, clippy, and targeted tests for every
+      changed crate. Do not run local cargo/just/nix builds.
