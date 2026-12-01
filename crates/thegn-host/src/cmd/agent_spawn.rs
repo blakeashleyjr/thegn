@@ -1501,8 +1501,14 @@ where
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let sessions = match tokio::time::timeout_at(deadline, list_sessions()).await {
-            Ok(sessions) => sessions?,
-            Err(_) => return Ok(ResultStatus::Unknown),
+            Ok(Ok(sessions)) => sessions,
+            Ok(Err(error)) => return Err(crate::cmd::Retryable(error).into()),
+            Err(_) => {
+                return Err(crate::cmd::Retryable(anyhow::anyhow!(
+                    "agent result timed out while reading the daemon session roster"
+                ))
+                .into());
+            }
         };
         let status = status_from_sessions(&sessions, session);
         if status != ResultStatus::Unknown {
@@ -2467,6 +2473,43 @@ mod tests {
 
         assert_eq!(status, ResultStatus::Unknown);
         assert!(reads > 1, "the roster must be retried before unknown");
+    }
+
+    #[tokio::test]
+    async fn result_status_reports_roster_failure_as_retryable_lookup_error() {
+        use super::result_status_with;
+        use std::time::Duration;
+
+        let error = result_status_with(
+            "session-a",
+            || std::future::ready(Err(anyhow::anyhow!("fixture roster failure"))),
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a failed roster read is not evidence of absence");
+
+        assert!(error.downcast_ref::<crate::cmd::Retryable>().is_some());
+        assert!(error.to_string().contains("fixture roster failure"));
+    }
+
+    #[tokio::test]
+    async fn result_status_does_not_turn_an_incomplete_roster_read_into_unknown() {
+        use super::result_status_with;
+        use std::future::pending;
+        use std::time::Duration;
+
+        let error = result_status_with(
+            "session-a",
+            || pending(),
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a timed out roster read is not evidence of absence");
+
+        assert!(error.downcast_ref::<crate::cmd::Retryable>().is_some());
+        assert!(error.to_string().contains("timed out while reading"));
     }
 
     #[test]
