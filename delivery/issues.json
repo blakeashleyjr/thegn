@@ -888,6 +888,13 @@
       ]
     },
     {
+      "issue": "THE-2571",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-bridge-remote-git-owner"
+      ]
+    },
+    {
       "issue": "THE-2583",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [

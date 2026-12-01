@@ -1091,14 +1091,31 @@ pub fn acquire_git_owner_for_worktree(
         .context("remote Git transaction owner requires an authenticated connected bridge")?;
     let expected = loc.path();
     let registration = bridge.acquire_git_owner(&expected)?;
-    ensure_owner_route(&expected, &registration)?;
-    let verified = bridge.verify_git_owner(registration.capability.as_str())?;
-    ensure_owner_registration(&expected, &registration, &verified)?;
+    let capability = registration.capability.as_str().to_owned();
+    let result = validate_owner_admission(&bridge, &loc, &expected, &registration, &capability);
+    if result.is_err() {
+        // Admission acquired the remote lock before the host-side route checks.
+        // Do not leave a failed admission holding that lock until disconnect.
+        let _ = bridge.release_git_owner(&capability);
+    }
+    result.map(|()| (bridge, registration))
+}
+
+fn validate_owner_admission(
+    bridge: &Arc<BridgeClient>,
+    loc: &GitLoc,
+    expected: &str,
+    registration: &Registration,
+    capability: &str,
+) -> Result<()> {
+    ensure_owner_route(expected, registration)?;
+    let verified = bridge.verify_git_owner(capability)?;
+    ensure_owner_registration(expected, registration, &verified)?;
     anyhow::ensure!(
-        for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&bridge, &current)),
+        for_loc(loc).is_some_and(|current| Arc::ptr_eq(bridge, &current)),
         "authenticated bridge owner changed during transaction admission"
     );
-    Ok((bridge, registration))
+    Ok(())
 }
 
 fn ensure_owner_route(expected: &str, registration: &Registration) -> Result<()> {

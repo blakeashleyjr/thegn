@@ -94,6 +94,18 @@
       "summary": "Resumable, transaction-safe release creation and multi-target publication, with break-glass retirement of a bad release."
     },
     {
+      "change": "add-bridge-remote-git-owner",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2571",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Register authenticated bridge owners against exact Git worktree generations; the parent issue still owns end-to-end remote mutation execution."
+    },
+    {
       "change": "add-builder-status-panels",
       "lifecycle": "active",
       "disposition": "verification-gated",

@@ -202,6 +202,24 @@ mod tests {
     }
 
     #[test]
+    fn registration_preserves_canonical_path_and_captured_generation() {
+        let (_temp, root, worktree) = fixture();
+        let identity = worktree::inspect_registered(&root, &worktree).unwrap();
+        let mut owners = Owners::default();
+        let registration = owners
+            .acquire(AcquireParams {
+                worktree: worktree.to_str().unwrap().into(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            registration.worktree,
+            identity.registered_path().as_path().to_str().unwrap()
+        );
+        assert_eq!(registration.generation, identity.generation());
+    }
+
+    #[test]
     fn missing_contended_replaced_and_dropped_connections_are_refused_or_released() {
         let (_temp, root, worktree) = fixture();
         let path = worktree.to_str().unwrap().to_owned();
