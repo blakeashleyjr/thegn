@@ -1892,16 +1892,45 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
     common_dir.as_os_str().as_encoded_bytes().to_vec()
 }
 
-const DIRECT_CLIENT_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "SystemRoot",
-    "WINDIR",
+#[derive(Clone, Copy)]
+enum DirectClientEnvKey {
+    Path,
+    Lang,
+    LcAll,
+    LcCtype,
+    Tmpdir,
+    Tmp,
+    Temp,
+    SystemRoot,
+    Windir,
+}
+
+impl DirectClientEnvKey {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Path => "PATH",
+            Self::Lang => "LANG",
+            Self::LcAll => "LC_ALL",
+            Self::LcCtype => "LC_CTYPE",
+            Self::Tmpdir => "TMPDIR",
+            Self::Tmp => "TMP",
+            Self::Temp => "TEMP",
+            Self::SystemRoot => "SystemRoot",
+            Self::Windir => "WINDIR",
+        }
+    }
+}
+
+const DIRECT_CLIENT_ENV_KEYS: &[DirectClientEnvKey] = &[
+    DirectClientEnvKey::Path,
+    DirectClientEnvKey::Lang,
+    DirectClientEnvKey::LcAll,
+    DirectClientEnvKey::LcCtype,
+    DirectClientEnvKey::Tmpdir,
+    DirectClientEnvKey::Tmp,
+    DirectClientEnvKey::Temp,
+    DirectClientEnvKey::SystemRoot,
+    DirectClientEnvKey::Windir,
 ];
 
 /// Keep only basic runtime locale, path, and temporary-directory settings.
@@ -1917,7 +1946,7 @@ fn direct_client_env(
             key.to_str().is_some_and(|key| {
                 DIRECT_CLIENT_ENV_KEYS
                     .iter()
-                    .any(|allowed| key.eq_ignore_ascii_case(allowed))
+                    .any(|allowed| key.eq_ignore_ascii_case(allowed.name()))
             })
         })
         .collect()

@@ -1707,7 +1707,7 @@ fn spawned_client_sees_only_allowlisted_env() {
     assert!(!dumped_env.contains("GITHUB_TOKEN="));
     let allowed_keys = DIRECT_CLIENT_ENV_KEYS
         .iter()
-        .copied()
+        .map(|key| key.name())
         .chain(["RUST_LOG", "BORE_SECRET", "PWD", "SHLVL", "_", "OLDPWD"])
         .collect::<Vec<_>>();
     for line in dumped_env.lines() {
