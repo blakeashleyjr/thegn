@@ -2845,6 +2845,8 @@ mod tests {
         );
         let loc = GitLoc::Local(repo);
         let mut cfg = CiConfig::default();
+        // A self-hosted `*.example.test` host is not auto-detected as GitLab.
+        cfg.provider = thegn_core::config::CiProviderKind::Gitlab;
         cfg.gitlab.token = "fixture-token-generation-a".into();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         cfg.gitlab.token = "fixture-token-generation-b".into();
@@ -5340,10 +5342,13 @@ esac
         let command = client
             .command(&provider_loc, &remote, &["api", "projects/g%2Fr/pipelines"])
             .unwrap();
+        // `env_remove` records the key with no value: the inherited token is
+        // cleared, never exported.
         assert!(
-            !command
+            command
                 .get_envs()
-                .any(|(key, _)| key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .filter(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .all(|(_, value)| value.is_none())
         );
     }
 
@@ -5406,10 +5411,13 @@ esac
             project: "g/r".into(),
         };
         let command = client.command(&loc, &remote, &["api"]).unwrap();
+        // `env_remove` records the key with no value: the inherited token is
+        // cleared, never exported.
         assert!(
-            !command
+            command
                 .get_envs()
-                .any(|(key, _)| key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .filter(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .all(|(_, value)| value.is_none())
         );
     }
 
@@ -5476,8 +5484,8 @@ esac
 
         let notes = credentials.map(|credential| credential.mode_note());
         assert!(notes.iter().all(|note| note.starts_with("credential: ")));
-        assert!(notes[0].contains("remote/provider worktrees use the remote glab login"));
-        assert!(notes[1].contains("remote/provider worktrees use the remote glab login"));
+        assert!(notes[0].contains("remote/provider auth state is not verified"));
+        assert!(notes[1].contains("remote/provider auth state is not verified"));
         assert!(notes[2].contains("refused for remote/provider worktrees"));
         assert!(notes[3].contains("every GitLab CI call is refused"));
         assert!(
@@ -5490,7 +5498,7 @@ esac
     #[test]
     fn gitlab_mode_notes_are_pinned_in_the_configuration_help() {
         let help = include_str!("../../../docs/help/configuration.md");
-        assert!(help.contains("the remote host's own glab login"));
+        assert!(help.contains("uses remote glab auth whose account is not verified"));
         assert!(help.contains("refused, never forwarded"));
         assert!(help.contains("--hostname"));
     }
@@ -6360,7 +6368,9 @@ esac
                             .iter()
                             .find(|(key, _)| key == "GITLAB_TOKEN")
                             .and_then(|(_, value)| value.as_deref());
-                        let has_token_key = env.iter().any(|(key, _)| key == "GITLAB_TOKEN");
+                        let has_token_key = env
+                            .iter()
+                            .any(|(key, value)| key == "GITLAB_TOKEN" && value.is_some());
                         let host = env
                             .iter()
                             .find(|(key, _)| key == "GITLAB_HOST")

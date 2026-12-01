@@ -120,8 +120,11 @@ fn non_local_locations() -> Vec<(&'static str, GitLoc)> {
     ]
 }
 
+/// Keys exported with a value. `env_remove` also lists its key (value `None`):
+/// that clears an inherited variable and exports nothing.
 fn env_keys(cmd: &Command) -> Vec<String> {
     cmd.get_envs()
+        .filter(|(_, value)| value.is_some())
         .map(|(key, _)| key.to_string_lossy().into_owned())
         .collect()
 }

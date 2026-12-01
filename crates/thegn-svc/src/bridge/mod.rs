@@ -4254,9 +4254,11 @@ mod tests {
     }
 
     #[test]
-    fn client_exec_batch_marks_truncated_entries_as_failed() {
+    fn client_exec_batch_rejects_truncated_entries() {
+        // The server marks the truncated entry failed; the client refuses to
+        // return a partial batch (a Git-mutation bridge must not act on it).
         let client = connect();
-        let results = client
+        let error = client
             .exec_batch(
                 &[vec![
                     "sh".into(),
@@ -4265,11 +4267,13 @@ mod tests {
                 ]],
                 &[],
             )
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].exit, -1);
-        assert_eq!(results[0].stderr, "bridge output exceeded capture limit");
-        assert!(results[0].stdout_truncated);
+            .expect_err("a truncated batch entry must not be returned as complete");
+        assert!(
+            error
+                .to_string()
+                .contains("exec.batch output exceeded the 1048576-byte capture limit"),
+            "{error}"
+        );
     }
 
     #[test]

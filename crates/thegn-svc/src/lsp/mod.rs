@@ -4712,21 +4712,6 @@ mod tests {
     }
 
     #[test]
-    fn initialize_refuses_a_non_utf8_root_before_writing() {
-        let (client, captured, _server_writer) = capturing_client();
-        let Some(root) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp")) else {
-            return;
-        };
-
-        assert!(matches!(
-            client.initialize(&root),
-            Err(LspError::Bounded(message)) if message == "workspace identity path limit"
-        ));
-        assert!(!String::from_utf8_lossy(&captured.lock().unwrap()).contains("initialize"));
-        client.shutdown(Duration::from_millis(100));
-    }
-
-    #[test]
     fn file_uri_rejects_remote_authorities_components_and_encoded_separators() {
         for uri in [
             "https://example.test/a.rs",

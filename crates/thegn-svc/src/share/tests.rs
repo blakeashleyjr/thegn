@@ -1305,6 +1305,7 @@ fn serve_up_reconciles_a_lost_response_on_the_recorded_sidecar() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
     let recorded = recorded_sidecar(OciRuntime::docker(), &"d".repeat(64));
     let mut calls = Vec::new();
+    let mut torn_down = false;
     let result = serve_up_with(&recorded, &plan, |runtime, target, argv| {
         calls.push((runtime.clone(), target.to_string(), argv.to_vec()));
         if argv == plan.up_argv.as_slice() {
@@ -1314,8 +1315,14 @@ fn serve_up_reconciles_a_lost_response_on_the_recorded_sidecar() {
             .map(String::as_str)
             .eq(["tailscale", "serve", "status", "--json"])
         {
-            Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            // Ingress is present until the rollback turns it off.
+            if torn_down {
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+            } else {
+                Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            }
         } else if argv == plan.down_argv.as_slice() {
+            torn_down = true;
             Ok((true, String::new()))
         } else {
             Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
@@ -1323,7 +1330,7 @@ fn serve_up_reconciles_a_lost_response_on_the_recorded_sidecar() {
     });
 
     let error = result.expect_err("lost response is reported after rollback");
-    assert!(error.to_string().contains("turned off"), "{error:#}");
+    assert!(format!("{error:#}").contains("turned off"), "{error:#}");
     assert!(
         calls
             .iter()
@@ -1352,7 +1359,12 @@ fn serve_up_rolls_back_a_partial_nonzero_start() {
             .map(String::as_str)
             .eq(["tailscale", "serve", "status", "--json"])
         {
-            Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            // Ingress is present until the rollback turns it off.
+            if down_called {
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+            } else {
+                Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            }
         } else if argv == plan.down_argv.as_slice() {
             down_called = true;
             Ok((true, String::new()))
@@ -1363,7 +1375,7 @@ fn serve_up_rolls_back_a_partial_nonzero_start() {
 
     let error = result.expect_err("a partial start is rolled back then reported");
     assert!(down_called);
-    assert!(error.to_string().contains("turned off"), "{error:#}");
+    assert!(format!("{error:#}").contains("turned off"), "{error:#}");
 }
 
 #[test]
@@ -1380,7 +1392,7 @@ fn serve_up_retains_unverified_state_after_lost_response() {
 
     let error = result.expect_err("unknown exposure must remain retryable");
     assert!(is_teardown_unverified(&error), "{error:#}");
-    assert!(error.to_string().contains("ingress state is unverified"));
+    assert!(format!("{error:#}").contains("ingress state is unverified"));
 }
 
 #[test]

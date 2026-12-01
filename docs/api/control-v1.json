@@ -1095,7 +1095,8 @@
       "type": "object"
     },
     "IssuesQuery": {
-      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor filters a batch by, plus optional repo context. Statuses is a comma-separated list of the snake_case status ids (`todo,in_progress`); unknown names are dropped. `repo`, when present, applies that repository's `[issues]` overlay (a filesystem path on the daemon host).",
+      "additionalProperties": false,
+      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor filters a batch by, plus optional repo context. Statuses is a comma-separated list of the snake_case status ids (`todo,in_progress`), or `open` for backlog, todo, and in-progress issues. Unknown query parameters and status names are rejected. `repo`, when present, applies that repository's `[issues]` overlay (a filesystem path on the daemon host).",
       "properties": {
         "limit": {
           "default": null,

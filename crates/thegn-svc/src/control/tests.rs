@@ -3603,6 +3603,17 @@ async fn plugins_status_route_requires_read_scope_and_serves_the_api_result() {
     assert_eq!(api.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+async fn post_zone_assign(r: &Rig, bearer: &str) -> StatusCode {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/zones/assign")
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"repo":"/w","zone":"dev"}"#))
+        .unwrap();
+    router(r.state.clone()).oneshot(req).await.unwrap().status()
+}
+
 async fn post_sandbox_profile_set(r: &Rig, bearer: &str, body: &'static str) -> StatusCode {
     let req = Request::builder()
         .method("POST")
@@ -3647,15 +3658,9 @@ async fn zones_list_and_assign_require_read_and_git_scopes() {
     );
     assert_eq!(r.api.calls(), ["zone_list:Some(\"/w\")"]);
     let write = token(&r, "write");
-    assert_eq!(
-        call(&r, "POST", "/v1/zones/assign", Some(&write)).await,
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(post_zone_assign(&r, &write).await, StatusCode::FORBIDDEN);
     let git = token(&r, "git");
-    assert_eq!(
-        call(&r, "POST", "/v1/zones/assign", Some(&git)).await,
-        StatusCode::OK
-    );
+    assert_eq!(post_zone_assign(&r, &git).await, StatusCode::OK);
     assert_eq!(
         r.api.calls(),
         ["zone_list:Some(\"/w\")", "zone_assign:/w:Some(\"dev\")"]

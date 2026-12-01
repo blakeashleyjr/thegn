@@ -319,10 +319,17 @@ fn unfiltered_list_query_is_well_formed() {
         q.contains("first: 250"),
         "unfiltered list must ask for a full page:\n{q}"
     );
+    // The default list shows open work only (backlog..started), so the one
+    // filter clause is the open-state set; no other condition is added.
     assert!(
-        !q.contains("filter:"),
-        "no conditions ⇒ no filter argument:\n{q}"
+        q.contains(
+            r#"filter: { state: { type: { in: ["backlog", "triage", "unstarted", "started"] } } }"#
+        ),
+        "no user conditions ⇒ only the default open-state filter:\n{q}"
     );
+    for extra in ["assignee", "team:", "labels", "project:"] {
+        assert!(!q.contains(extra), "unexpected {extra} condition:\n{q}");
+    }
 }
 
 #[test]
