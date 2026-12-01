@@ -13,3 +13,16 @@ value itself is descriptive metadata and grants no authority.
   scopes collide
 - **THEN** admission reports the collision unless a separate authorized scope
   override is supplied
+
+### Requirement: Successful chunk dependencies remain satisfied after integration
+
+When resolving `after:` against the governing attempt for a same-stage chunk,
+`done`, `merged`, and `landed` statuses MUST count as successful. In particular,
+moving an integrated chunk from `merged` to `landed` MUST NOT revoke a satisfied
+dependency.
+
+#### Scenario: An integrated prerequisite is landed
+
+- **WHEN** the newest unambiguous same-stage attempt for a prerequisite has
+  status `landed`
+- **THEN** a dependent chunk's `after:` reference is satisfied
