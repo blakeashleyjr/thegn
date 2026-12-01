@@ -2,12 +2,12 @@
 
 ## Current support matrix
 
-| Platform path      | Current state    | Bundle contract                                                                                              |
-| ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------ |
-| Nix Linux/macOS    | Shipped baseline | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config          |
-| Standalone Linux   | Partial          | Binary installer diagnoses missing Alacritty; explicit deterministic batteries install/rehearsal remains     |
-| macOS app/launcher | Partial          | App builder accepts Alacritty config; complete terminal/font/binary artifact and clean-host rehearsal remain |
-| Windows            | Undecided        | Must be implemented and rehearsed or explicitly deferred with a bounded issue and fallback                   |
+| Platform path      | Current state          | Bundle contract                                                                                              |
+| ------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Nix Linux/macOS    | Shipped baseline       | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config          |
+| Standalone Linux   | Implemented; unrehearsed | Opt-in installer mode with pinned Alacritty/font inputs, user-local destinations, preserved existing config, and fixture coverage; clean-host rehearsal remains open |
+| macOS app/launcher | Partial                | App builder accepts Alacritty config; complete terminal/font/binary artifact and clean-host rehearsal remain |
+| Windows            | Undecided              | Must be implemented and rehearsed or explicitly deferred with a bounded issue and fallback                   |
 
 The published matrix must name what is bundled, what is generated user-locally,
 and what is delegated to the host. A path is not supported merely because a
