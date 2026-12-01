@@ -30187,6 +30187,7 @@ async fn event_loop<T: Terminal>(
                                             media_player_override.as_ref(),
                                         ),
                                         players,
+                                        &media_generation,
                                         media_pick_slot.clone(),
                                         waker.clone(),
                                     );

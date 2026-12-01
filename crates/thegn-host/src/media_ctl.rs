@@ -332,6 +332,7 @@ async fn run_transport_op(
     client: &thegn_media::MediaClient,
     cfg: &thegn_core::config::MediaConfig,
     op: &MediaOp,
+    captured_generation: u64,
     still_current: &(dyn Fn() -> bool + Send + Sync),
     outcome: &Mutex<Option<MediaOpOutcome>>,
 ) -> Option<Result<Option<thegn_core::media::MediaSnapshot>, ReadFailure>> {
@@ -388,7 +389,11 @@ async fn run_transport_op(
                 let step = cfg.seek_step(kind);
                 Some(client.seek(step, matches!(op, MediaOp::SeekForward)).await)
             }
-            MediaOp::PlayQueueItem(lease) => match queue_lease_check(lease, cur.as_ref()) {
+            MediaOp::PlayQueueItem(lease) => match queue_lease_check(
+                lease,
+                captured_generation,
+                cur.as_ref(),
+            ) {
                 Ok(()) => Some(client.play_queue_item(&lease.id).await),
                 Err(refusal) => {
                     tracing::debug!(target: "thegn::media", outcome = ?refusal, "media queue item lease refused");
@@ -530,8 +535,12 @@ fn op_supported(
 
 fn queue_lease_check(
     lease: &QueueItemLease,
+    generation: u64,
     current: Option<&thegn_core::media::MediaSnapshot>,
 ) -> Result<(), MediaOpOutcome> {
+    if lease.generation != generation {
+        return Err(MediaOpOutcome::Stale);
+    }
     let Some(snapshot) = current else {
         return Err(MediaOpOutcome::Refused("queue"));
     };
@@ -545,13 +554,16 @@ fn queue_lease_check(
 pub(crate) struct PlaylistLease {
     pub(crate) id: String,
     pub(crate) player: String,
+    pub(crate) generation: u64,
 }
 
-pub(crate) fn playlist_key(player: &str, id: &str) -> String {
-    format!("media-playlist:{}:{player}{id}", player.len())
+pub(crate) fn playlist_key(generation: u64, player: &str, id: &str) -> String {
+    format!("media-playlist:{generation}:{}:{player}{id}", player.len())
 }
 
 pub(crate) fn parse_playlist_key(rest: &str) -> Option<PlaylistLease> {
+    let (generation, rest) = rest.split_once(':')?;
+    let generation = generation.parse::<u64>().ok()?;
     let (length, tail) = rest.split_once(':')?;
     let length = length.parse::<usize>().ok()?;
     let player = tail.get(..length)?;
@@ -562,17 +574,22 @@ pub(crate) fn parse_playlist_key(rest: &str) -> Option<PlaylistLease> {
     Some(PlaylistLease {
         id: id.to_string(),
         player: player.to_string(),
+        generation,
     })
 }
 
 fn playlist_lease_check(
     lease: &PlaylistLease,
+    generation: u64,
     current: Option<&thegn_core::media::MediaSnapshot>,
 ) -> Result<(), MediaOpOutcome> {
-    let current_player = current
-        .map(|snapshot| snapshot.state.player.as_str())
-        .unwrap_or("");
-    if current_player == lease.player {
+    if lease.generation != generation {
+        return Err(MediaOpOutcome::Stale);
+    }
+    let Some(current) = current else {
+        return Err(MediaOpOutcome::Stale);
+    };
+    if !lease.player.is_empty() && current.state.player == lease.player {
         Ok(())
     } else {
         Err(MediaOpOutcome::Stale)
@@ -583,6 +600,7 @@ fn playlist_lease_check(
 pub(crate) enum MediaPick {
     Playlists {
         listed_for: String,
+        generation: u64,
         page: Result<thegn_core::media::PlaylistPage, String>,
     },
     Players(Result<Vec<String>, String>),
@@ -598,13 +616,14 @@ pub(crate) fn pick_palette(pick: MediaPick) -> Result<Vec<crate::palette::Palett
         }
         MediaPick::Playlists {
             listed_for,
+            generation,
             page: Ok(page),
         } => Ok(page
             .items
             .into_iter()
             .map(|playlist| {
                 crate::palette::PaletteItem::new(
-                    playlist_key(&listed_for, &playlist.id),
+                    playlist_key(generation, &listed_for, &playlist.id),
                     format!("\u{1f3b5} {}", playlist.name),
                 )
             })
@@ -827,6 +846,7 @@ pub(crate) fn spawn_media_op(
                 &client,
                 &cfg,
                 &op,
+                captured_generation,
                 &|| generation_guard.current() == captured_generation,
                 &MEDIA_OP_OUTCOME,
             )
@@ -915,7 +935,11 @@ pub(crate) fn spawn_media_playlist(
                     }
                     match bounded_read(&client, "playlist preflight").await {
                         Ok(current) => {
-                            if let Err(outcome) = playlist_lease_check(&lease, current.as_ref()) {
+                            if let Err(outcome) = playlist_lease_check(
+                                &lease,
+                                captured_generation,
+                                current.as_ref(),
+                            ) {
                                 publish_outcome(outcome, &outcome_waker);
                                 return;
                             }
@@ -967,9 +991,11 @@ pub(crate) fn spawn_media_playlist(
 pub(crate) fn spawn_media_pick(
     cfg: thegn_core::config::MediaConfig,
     players: bool,
+    generation: &MediaGeneration,
     slot: Latest<MediaPick>,
     waker: TerminalWaker,
 ) {
+    let captured_generation = generation.current();
     let handle = tokio::spawn(async move {
         let result = within_media_budget(async {
             match crate::media_secret::client_for(&cfg).await {
@@ -983,20 +1009,33 @@ pub(crate) fn spawn_media_pick(
                             None => String::new(),
                         };
                         match client.playlist_page().await {
-                            Ok(page) => MediaPick::Playlists { listed_for, page: Ok(page) },
+                            Ok(page) => MediaPick::Playlists {
+                                listed_for,
+                                generation: captured_generation,
+                                page: Ok(page),
+                            },
                             Err(error) => {
                                 tracing::debug!(target: "thegn::media", error = %error, "media playlist fetch failed");
-                                MediaPick::Playlists { listed_for, page: Err(error.to_string()) }
+                                MediaPick::Playlists {
+                                    listed_for,
+                                    generation: captured_generation,
+                                    page: Err(error.to_string()),
+                                }
                             }
                         }
                     }
                     Err(_) => MediaPick::Playlists {
                         listed_for: String::new(),
+                        generation: captured_generation,
                         page: Err("could not read the current player".into()),
                     },
                 },
                 Err(error) if players => MediaPick::Players(Err(error.to_string())),
-                Err(error) => MediaPick::Playlists { listed_for: String::new(), page: Err(error.to_string()) },
+                Err(error) => MediaPick::Playlists {
+                    listed_for: String::new(),
+                    generation: captured_generation,
+                    page: Err(error.to_string()),
+                },
             }
         })
         .await;
@@ -1005,6 +1044,7 @@ pub(crate) fn spawn_media_pick(
             None if players => MediaPick::Players(Err("timed out".into())),
             None => MediaPick::Playlists {
                 listed_for: String::new(),
+                generation: captured_generation,
                 page: Err("timed out".into()),
             },
         };
@@ -1321,11 +1361,11 @@ mod tests {
     #[test]
     fn pick_palette_distinguishes_error_from_empty() {
         assert!(matches!(
-            pick_palette(MediaPick::Playlists { listed_for: "spotify".into(), page: Err("boom".into()) }),
+            pick_palette(MediaPick::Playlists { listed_for: "spotify".into(), generation: 0, page: Err("boom".into()) }),
             Err(text) if text.contains("could not list playlists") && text.contains("boom")
         ));
         assert!(matches!(
-            pick_palette(MediaPick::Playlists { listed_for: "spotify".into(), page: Ok(thegn_core::media::PlaylistPage::default()) }),
+            pick_palette(MediaPick::Playlists { listed_for: "spotify".into(), generation: 0, page: Ok(thegn_core::media::PlaylistPage::default()) }),
             Err(text) if text == "Media: nothing to pick"
         ));
         assert!(matches!(
@@ -1339,6 +1379,7 @@ mod tests {
 
         let playlists = pick_palette(MediaPick::Playlists {
             listed_for: "spotify".into(),
+            generation: 7,
             page: Ok(thegn_core::media::PlaylistPage::from_rows(vec![
                 thegn_core::media::Playlist {
                     id: "playlist-id".into(),
@@ -1348,7 +1389,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(playlists.len(), 1);
-        assert_eq!(playlists[0].key, playlist_key("spotify", "playlist-id"));
+        assert_eq!(playlists[0].key, playlist_key(7, "spotify", "playlist-id"));
 
         let items = pick_palette(MediaPick::Players(Ok(vec!["mpv".into()]))).unwrap();
         assert_eq!(items.len(), 1);
@@ -1359,13 +1400,14 @@ mod tests {
     fn playlist_key_round_trips_players_with_colons() {
         for player in ["spotify", "org.mpris.MediaPlayer2.vlc", "a:b", ""] {
             for id in ["p1", "x:y"] {
-                let key = playlist_key(player, id);
+                let key = playlist_key(42, player, id);
                 let rest = key.strip_prefix("media-playlist:").unwrap();
                 assert_eq!(
                     parse_playlist_key(rest),
                     Some(PlaylistLease {
                         id: id.to_string(),
                         player: player.to_string(),
+                        generation: 42,
                     })
                 );
             }
@@ -1374,7 +1416,15 @@ mod tests {
 
     #[test]
     fn parse_playlist_key_refuses_malformed_keys() {
-        for rest in ["", "x", "3:ab", "99:spotifyp1", "1:\u{e9}x", "7:spotify"] {
+        for rest in [
+            "",
+            "x",
+            "3:ab",
+            "x:3:spotifyp1",
+            "99:spotifyp1",
+            "1:\u{e9}x",
+            "7:spotify",
+        ] {
             assert_eq!(
                 parse_playlist_key(rest),
                 None,
@@ -1395,7 +1445,7 @@ mod tests {
             total: thegn_core::media::MAX_PLAYLISTS + 5,
         };
         assert!(matches!(
-            pick_note(&MediaPick::Playlists { listed_for: "spotify".into(), page: Ok(page) }),
+            pick_note(&MediaPick::Playlists { listed_for: "spotify".into(), generation: 0, page: Ok(page) }),
             Some(text) if text.contains("5 more playlists not shown")
         ));
 
@@ -1409,6 +1459,7 @@ mod tests {
         assert_eq!(
             pick_note(&MediaPick::Playlists {
                 listed_for: "spotify".into(),
+                generation: 0,
                 page: Ok(page)
             }),
             None
@@ -1417,6 +1468,7 @@ mod tests {
         assert_eq!(
             pick_note(&MediaPick::Playlists {
                 listed_for: "spotify".into(),
+                generation: 0,
                 page: Err("failed".into())
             }),
             None
@@ -1432,6 +1484,7 @@ mod tests {
         assert_eq!(
             pick_note(&MediaPick::Playlists {
                 listed_for: "spotify".into(),
+                generation: 0,
                 page: Ok(page)
             })
             .as_deref(),
@@ -1488,6 +1541,7 @@ mod tests {
                 MediaOp::PlayQueueItem(QueueItemLease {
                     id: "queue-id".into(),
                     player: "player".into(),
+                    generation: 0,
                 }),
                 |caps| caps.queue = true,
             ),
@@ -1663,6 +1717,7 @@ mod tests {
         let lease = QueueItemLease {
             id: "q1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
         let snapshot = MediaSnapshot {
             state: MediaState {
@@ -1673,7 +1728,7 @@ mod tests {
         };
 
         assert_eq!(
-            queue_lease_check(&lease, Some(&snapshot)),
+            queue_lease_check(&lease, 0, Some(&snapshot)),
             Err(MediaOpOutcome::Stale)
         );
     }
@@ -1683,10 +1738,11 @@ mod tests {
         let lease = QueueItemLease {
             id: "q1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
 
         assert_eq!(
-            queue_lease_check(&lease, None),
+            queue_lease_check(&lease, 0, None),
             Err(MediaOpOutcome::Refused("queue"))
         );
         assert!(
@@ -1701,6 +1757,7 @@ mod tests {
         let lease = QueueItemLease {
             id: "q1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
         let snapshot = MediaSnapshot {
             state: MediaState {
@@ -1710,7 +1767,28 @@ mod tests {
             caps: MediaCaps::default(),
         };
 
-        assert_eq!(queue_lease_check(&lease, Some(&snapshot)), Ok(()));
+        assert_eq!(queue_lease_check(&lease, 0, Some(&snapshot)), Ok(()));
+    }
+
+    #[test]
+    fn queue_lease_check_refuses_the_same_player_from_an_old_generation() {
+        let lease = QueueItemLease {
+            id: "q1".into(),
+            player: "spotify".into(),
+            generation: 4,
+        };
+        let snapshot = MediaSnapshot {
+            state: MediaState {
+                player: "spotify".into(),
+                ..MediaState::default()
+            },
+            caps: MediaCaps::default(),
+        };
+
+        assert_eq!(
+            queue_lease_check(&lease, 5, Some(&snapshot)),
+            Err(MediaOpOutcome::Stale)
+        );
     }
 
     #[test]
@@ -1718,6 +1796,7 @@ mod tests {
         let lease = PlaylistLease {
             id: "p1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
         let snapshot = MediaSnapshot {
             state: MediaState {
@@ -1728,7 +1807,7 @@ mod tests {
         };
 
         assert_eq!(
-            playlist_lease_check(&lease, Some(&snapshot)),
+            playlist_lease_check(&lease, 0, Some(&snapshot)),
             Err(MediaOpOutcome::Stale)
         );
         assert_eq!(
@@ -1742,9 +1821,10 @@ mod tests {
         let lease = PlaylistLease {
             id: "p1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
         assert_eq!(
-            playlist_lease_check(&lease, None),
+            playlist_lease_check(&lease, 0, None),
             Err(MediaOpOutcome::Stale)
         );
     }
@@ -1754,6 +1834,7 @@ mod tests {
         let lease = PlaylistLease {
             id: "p1".into(),
             player: "spotify".into(),
+            generation: 0,
         };
         let snapshot = MediaSnapshot {
             state: MediaState {
@@ -1763,12 +1844,37 @@ mod tests {
             caps: MediaCaps::default(),
         };
 
-        assert_eq!(playlist_lease_check(&lease, Some(&snapshot)), Ok(()));
+        assert_eq!(playlist_lease_check(&lease, 0, Some(&snapshot)), Ok(()));
         let no_player_lease = PlaylistLease {
             id: "p1".into(),
             player: String::new(),
+            generation: 0,
         };
-        assert_eq!(playlist_lease_check(&no_player_lease, None), Ok(()));
+        assert_eq!(
+            playlist_lease_check(&no_player_lease, 0, None),
+            Err(MediaOpOutcome::Stale)
+        );
+    }
+
+    #[test]
+    fn playlist_lease_check_refuses_the_same_player_from_an_old_generation() {
+        let lease = PlaylistLease {
+            id: "p1".into(),
+            player: "spotify".into(),
+            generation: 4,
+        };
+        let snapshot = MediaSnapshot {
+            state: MediaState {
+                player: "spotify".into(),
+                ..MediaState::default()
+            },
+            caps: MediaCaps::default(),
+        };
+
+        assert_eq!(
+            playlist_lease_check(&lease, 5, Some(&snapshot)),
+            Err(MediaOpOutcome::Stale)
+        );
     }
 
     #[tokio::test]
