@@ -86,6 +86,9 @@ collision-resistant IDs derived from NFC-normalized names. Human-readable names
 remain display aliases and SHALL NOT be joined directly into storage paths.
 Legacy display-name-derived database filenames SHALL be refused until a safe
 claim or migration can establish their owner.
+Legacy display-name-derived subsystem directories SHALL also be refused before
+creating the versioned subsystem directory, so changing the path scheme cannot
+silently strand an existing authoritative database.
 
 When a switch commits, it SHALL return the previous generation's storage handle
 and pane IDs together as a draining binding. The caller SHALL retain that

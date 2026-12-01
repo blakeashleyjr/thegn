@@ -72,6 +72,7 @@ pub enum SubprofileStorageRefusal {
     Symlink { file: String },
     ForeignOwner { file: String },
     HardLinked { file: String },
+    LegacySubsystemRoot { directory: String },
     LegacySlugDatabase { file: String },
     LegacyDigestDatabase { file: String },
 }
@@ -94,6 +95,10 @@ impl fmt::Display for SubprofileStorageRefusal {
             Self::HardLinked { file } => write!(
                 f,
                 "subprofile database `{file}` has multiple hard links; move it aside and retry"
+            ),
+            Self::LegacySubsystemRoot { directory } => write!(
+                f,
+                "legacy subsystem storage directory `{directory}` exists; it is not opened or migrated automatically"
             ),
             Self::LegacySlugDatabase { file } => write!(
                 f,
@@ -162,6 +167,35 @@ fn entry_exists_nofollow(dir: &Path, file: &str) -> Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("checking legacy database `{file}`")),
+    }
+}
+
+fn check_legacy_subsystem_root(dir: &Path, subsystem: &str) -> Result<()> {
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
+    let legacy_component = Path::new(subsystem);
+    // Subsystem names are normally fixed single path components. Never interpret
+    // a malformed name as a path while checking for the prior layout.
+    let mut components = legacy_component.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Ok(());
+    }
+    let legacy = parent.join(legacy_component);
+    if legacy == dir {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(_) => Err(SubprofileStorageRefusal::LegacySubsystemRoot {
+            directory: subsystem.to_string(),
+        }
+        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking legacy subsystem directory `{subsystem}`"))
+        }
     }
 }
 
@@ -495,6 +529,7 @@ impl Subsystem for StubSubsystem {
         validate_subprofile_name(subprofile)?;
         let db = match &self.db_root {
             Some(dir) => {
+                check_legacy_subsystem_root(dir, &self.name)?;
                 thegn_core::fsperm::ensure_private_dir(dir)?;
                 let file = subprofile_db_file_name(subprofile);
                 check_db_leaf(dir, &file, subprofile)?;
@@ -786,14 +821,42 @@ mod tests {
         let component = subsystem_storage_component(unsafe_label);
         assert!(component.starts_with("v1-"));
         assert!(!component.contains('/'));
-        assert_ne!(
-            component,
-            storage_identity_id("subprofile", unsafe_label)
-        );
+        assert_ne!(component, storage_identity_id("subprofile", unsafe_label));
         assert_eq!(
             subsystem_storage_component("caf\u{e9}"),
             subsystem_storage_component("cafe\u{301}")
         );
+    }
+
+    #[test]
+    fn previous_display_name_subsystem_root_is_refused() {
+        let root = private_temp_root();
+        let legacy_root = root.path().join("comms");
+        std::fs::create_dir(&legacy_root).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&legacy_root).unwrap();
+        std::fs::write(legacy_root.join("work.db"), b"legacy data").unwrap();
+
+        let current_root = root.path().join(subsystem_storage_component("comms"));
+        let mut comms = StubSubsystem {
+            name: "comms".into(),
+            db_root: Some(current_root.clone()),
+            active: "default".into(),
+            db: None,
+            panes: Vec::new(),
+            generation: 0,
+        };
+
+        let result = comms.bind("work");
+        assert!(matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<SubprofileStorageRefusal>()),
+            Some(SubprofileStorageRefusal::LegacySubsystemRoot { directory })
+                if directory == "comms"
+        ));
+        assert!(!current_root.exists());
+        assert!(legacy_root.join("work.db").is_file());
     }
 
     #[test]
