@@ -15,7 +15,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use thegn_svc::provider::RemoteProvider;
+use thegn_svc::provider::{ProviderFiles, RemoteProvider};
 use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, registry};
 
 /// Generate an ephemeral ed25519 keypair in `dir`; return `(key_path, pubkey)`.
@@ -68,16 +68,20 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
         let created = prov.create().await;
         // Always attempt teardown, even if a later assertion fails.
         let result = async {
-            let handle = created?;
-            eprintln!("[{name}] created: {:?}", handle.exec);
+            let _handle = created?;
+            eprintln!("[{name}] created");
 
             // The ledger is finalized to `ready` with the vendor id + IP.
             let rec = registry::read(&name)
                 .ok_or_else(|| anyhow::anyhow!("ledger record missing after create"))?;
-            anyhow::ensure!(rec.state == "ready", "ledger was not finalized: {rec:?}");
+            anyhow::ensure!(
+                rec.state == "ready",
+                "ledger was not finalized: state={}",
+                rec.state
+            );
             anyhow::ensure!(!rec.instance_id.is_empty(), "vendor id was not recorded");
             anyhow::ensure!(!rec.ip.is_empty(), "public IP was not recorded");
-            eprintln!("[{name}] ip={} id={}", rec.ip, rec.instance_id);
+            eprintln!("[{name}] ledger finalized (provider id and IP recorded; values withheld)");
 
             // list() is server-side scoped to thegn-managed instances.
             let names = prov.list().await?;
@@ -93,6 +97,18 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
             anyhow::ensure!(code == 0, "remote echo exited {code}; out={out}");
             anyhow::ensure!(out.contains("tg-live-ok"), "remote echo output: {out}");
             eprintln!("[{name}] exec over ssh OK");
+
+            // Exercise the provider's files capability on the same live host.
+            let remote_path = format!("/tmp/thegn-live-files-{}", std::process::id());
+            let payload = b"tg-live-files-ok";
+            ProviderFiles::write(&prov, &name, &remote_path, payload).await?;
+            let read_back = ProviderFiles::read(&prov, &name, &remote_path).await?;
+            anyhow::ensure!(
+                read_back == payload,
+                "live ProviderFiles round trip differed"
+            );
+            ProviderFiles::delete(&prov, &name, &remote_path).await?;
+            eprintln!("[{name}] ProviderFiles write/read/delete OK");
             anyhow::Ok(())
         }
         .await;
