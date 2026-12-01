@@ -55,6 +55,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 fn status(cfg: &Config, json: bool) -> Result<()> {
     let mp = &cfg.model_proxy;
     let up = mp.enabled && daemon::probe_up(mp);
+    let tgproxy_path = daemon::find_tgproxy();
+    let tgproxy = tgproxy_path.as_ref().map(|path| path.display().to_string());
+    let tgproxy_status = daemon::tgproxy_status_line(tgproxy_path.as_deref());
     let providers: Vec<serde_json::Value> = mp
         .providers
         .iter()
@@ -73,6 +76,8 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
             "listen": mp.listen,
             "loopback": mp.listen_is_loopback(),
             "up": up,
+            "tgproxy": tgproxy,
+            "tgproxy_status": tgproxy_status,
             "routing": mp.routing.as_str(),
             "usage_aware": mp.usage_aware,
             "providers": providers,
@@ -100,6 +105,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
             "down"
         }
     );
+    outln!("  tgproxy   {tgproxy_status}");
     outln!("  routing   {}", mp.routing.as_str());
     outln!("  providers {}", mp.providers.len());
     for p in &mp.providers {
