@@ -136,6 +136,8 @@ mod hydrate_weather;
 mod i18n_surface;
 mod ide_handoff;
 mod idle_poll;
+#[allow(dead_code)] // Consumed by the comparison preview integration follow-up.
+mod image_baseline;
 mod ingress_budget;
 mod input;
 mod integrate;

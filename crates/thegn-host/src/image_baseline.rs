@@ -1,0 +1,334 @@
+//! Bounded read of the image version committed at a worktree's current HEAD.
+//!
+//! This is the repository boundary for image comparison. Call it from a
+//! preview worker, never from the event loop. It resolves the worktree's HEAD
+//! once, accepts only a regular blob at the exact literal relative path in that
+//! commit, then captures only that blob with a strict byte and time budget.
+//! No checkout or index operation is performed.
+
+use std::path::{Component, Path};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// Maximum compressed image data retained from a committed baseline.
+pub(crate) const MAX_BASELINE_BYTES: usize = 32 * 1024 * 1024;
+const GIT_DEADLINE: Duration = Duration::from_secs(3);
+
+/// A committed image version, pinned to both its commit and blob identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageBaseline {
+    pub(crate) commit: String,
+    pub(crate) blob: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Read the exact committed file from this worktree's current HEAD.
+///
+/// The caller supplies the already-authorized worktree root and a UI-originated
+/// relative path. The function is synchronous because it is intended to run
+/// inside the bounded preview worker. An absent path returns `Ok(None)`, which
+/// lets the UI explicitly identify an added image.
+pub(crate) fn read_head_image(
+    worktree: &Path,
+    relative_path: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<ImageBaseline>, String> {
+    validate_relative_path(relative_path)?;
+    if thegn_core::preview::route_for(Path::new(relative_path), &[])
+        != thegn_core::preview::PreviewRoute::Image
+    {
+        return Err("comparison is available only for image paths".into());
+    }
+    let commit = git_capture(
+        worktree,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        256,
+        cancel,
+    )?;
+    let commit = trim_line(&commit)?;
+    validate_oid(commit)?;
+
+    let tree = git_capture(
+        worktree,
+        &["ls-tree", "-z", "--full-tree", commit, "--", relative_path],
+        1024,
+        cancel,
+    )?;
+    let Some(blob) = exact_regular_blob(&tree, relative_path)? else {
+        return Ok(None);
+    };
+
+    let bytes = git_capture(
+        worktree,
+        &["cat-file", "blob", blob],
+        MAX_BASELINE_BYTES + 1,
+        cancel,
+    )?;
+    if bytes.len() > MAX_BASELINE_BYTES {
+        return Err("committed image exceeds the 32 MiB comparison limit".into());
+    }
+    Ok(Some(ImageBaseline {
+        commit: commit.to_owned(),
+        blob: blob.to_owned(),
+        bytes,
+    }))
+}
+
+fn validate_relative_path(path: &str) -> Result<(), String> {
+    let parsed = Path::new(path);
+    if path.is_empty()
+        || parsed.is_absolute()
+        || parsed
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err("image comparison requires a normalized relative path".into());
+    }
+    Ok(())
+}
+
+fn git_capture(
+    worktree: &Path,
+    args: &[&str],
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "--no-lazy-fetch",
+            "-C",
+        ])
+        .arg(worktree)
+        .arg("--literal-pathspecs")
+        .args(args);
+    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap)
+        .map_err(|error| format!("committed image lookup failed: {error:?}"))
+}
+
+fn trim_line(bytes: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Git returned invalid metadata")?;
+    Ok(text.trim_end_matches(|character| character == '\r' || character == '\n'))
+}
+
+fn validate_oid(oid: &str) -> Result<(), String> {
+    if (oid.len() != 40 && oid.len() != 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Git returned an invalid object id".into());
+    }
+    Ok(())
+}
+
+fn exact_regular_blob<'a>(tree: &'a [u8], path: &str) -> Result<Option<&'a str>, String> {
+    let Some(record) = tree.strip_suffix(&[0]) else {
+        if tree.is_empty() {
+            return Ok(None);
+        }
+        return Err("Git returned malformed path metadata".into());
+    };
+    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+        return Err("Git returned malformed path metadata".into());
+    };
+    let (metadata, recorded_path) = (&record[..tab], &record[tab + 1..]);
+    if recorded_path != path.as_bytes() {
+        return Ok(None);
+    }
+    let metadata = std::str::from_utf8(metadata).map_err(|_| "Git returned invalid metadata")?;
+    let mut fields = metadata.split_ascii_whitespace();
+    let mode = fields.next().unwrap_or_default();
+    let kind = fields.next().unwrap_or_default();
+    let oid = fields.next().unwrap_or_default();
+    if fields.next().is_some() || kind != "blob" || !matches!(mode, "100644" | "100755") {
+        return Ok(None);
+    }
+    validate_oid(oid)?;
+    Ok(Some(oid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    struct Repo(tempfile::TempDir);
+
+    impl Repo {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            git(&root, &["init", "-q"]);
+            git(&root, &["config", "user.email", "test@example.invalid"]);
+            git(&root, &["config", "user.name", "Test"]);
+            Self(root)
+        }
+
+        fn put(&self, path: &str, bytes: &[u8]) {
+            let target = self.0.path().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, bytes).unwrap();
+        }
+
+        fn commit(&self) {
+            git(&self.0, &["add", "."]);
+            git(&self.0, &["commit", "-qm", "image"]);
+        }
+
+        fn root(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    fn git(repo: &tempfile::TempDir, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn resolves_and_reads_only_the_committed_blob() {
+        let repo = Repo::new();
+        repo.put("img.png", b"committed image");
+        repo.commit();
+        repo.put("img.png", b"worktree image");
+
+        let baseline = read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(baseline.bytes, b"committed image");
+        assert_eq!(baseline.blob.len(), 40);
+        assert_eq!(baseline.commit.len(), 40);
+    }
+
+    #[test]
+    fn added_or_non_repository_paths_have_no_baseline() {
+        let repo = Repo::new();
+        repo.put("other.png", b"committed");
+        repo.commit();
+        assert_eq!(
+            read_head_image(repo.root(), "new.png", &AtomicBool::new(false)).unwrap(),
+            None
+        );
+        assert!(
+            read_head_image(
+                repo.root().parent().unwrap(),
+                "new.png",
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn repository_without_history_reports_unavailable_baseline() {
+        let repo = Repo::new();
+        assert!(
+            read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("committed image lookup failed")
+        );
+    }
+
+    #[test]
+    fn renamed_path_is_absent_at_old_name_and_present_at_new_name() {
+        let repo = Repo::new();
+        repo.put("before.png", b"image");
+        repo.commit();
+        std::fs::rename(
+            repo.root().join("before.png"),
+            repo.root().join("after.png"),
+        )
+        .unwrap();
+        git(&repo.0, &["add", "-A"]);
+        git(&repo.0, &["commit", "-qm", "rename"]);
+
+        assert_eq!(
+            read_head_image(repo.root(), "before.png", &AtomicBool::new(false)).unwrap(),
+            None
+        );
+        assert!(
+            read_head_image(repo.root(), "after.png", &AtomicBool::new(false))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn another_call_after_head_changes_refreshes_the_pinned_baseline() {
+        let repo = Repo::new();
+        repo.put("img.png", b"first");
+        repo.commit();
+        let first = read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        repo.put("img.png", b"second");
+        repo.commit();
+        let refreshed = read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(first.commit, refreshed.commit);
+        assert_eq!(first.bytes, b"first");
+        assert_eq!(refreshed.bytes, b"second");
+    }
+
+    #[test]
+    fn identical_filenames_resolve_against_each_worktrees_head() {
+        let left = Repo::new();
+        left.put("img.png", b"left");
+        left.commit();
+        let right = Repo::new();
+        right.put("img.png", b"right");
+        right.commit();
+
+        let left = read_head_image(left.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let right = read_head_image(right.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_ne!(left.commit, right.commit);
+        assert_ne!(left.blob, right.blob);
+        assert_eq!(left.bytes, b"left");
+        assert_eq!(right.bytes, b"right");
+    }
+
+    #[test]
+    fn path_and_tree_parser_reject_unsafe_or_non_regular_entries() {
+        assert!(validate_relative_path("../outside.png").is_err());
+        assert!(validate_relative_path("/outside.png").is_err());
+        assert!(read_head_image(Path::new("."), "notes.txt", &AtomicBool::new(false)).is_err());
+        assert_eq!(
+            exact_regular_blob(
+                b"120000 blob 0123456789012345678901234567890123456789\ta\0",
+                "a"
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            exact_regular_blob(
+                b"100644 blob 0123456789012345678901234567890123456789\tab\0",
+                "a"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn baseline_bytes_are_capped() {
+        let repo = Repo::new();
+        repo.put("large.png", &vec![1; MAX_BASELINE_BYTES + 1]);
+        repo.commit();
+        assert!(
+            read_head_image(repo.root(), "large.png", &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("32 MiB")
+        );
+    }
+}
