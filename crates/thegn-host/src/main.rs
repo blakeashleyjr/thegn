@@ -239,6 +239,8 @@ mod predict;
 mod preview;
 mod preview_fetch;
 mod preview_gfx;
+#[allow(dead_code)] // Consumed by the comparison preview integration follow-up.
+mod image_baseline;
 mod preview_jobs;
 mod preview_pane;
 mod preview_render;
