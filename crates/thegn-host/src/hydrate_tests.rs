@@ -3646,8 +3646,8 @@ fn ls_files_nul_parser_enforces_record_and_path_budgets() {
 
 #[test]
 fn ls_files_local_and_remote_argv_is_nul_framed() {
-    assert_eq!(ls_files_args(false), &["ls-files", "-z"]);
-    assert_eq!(ls_files_args(true), &["ls-files", "-z"]);
+    assert_eq!(ls_files_args(false), &["ls-files", "-z", "--deduplicate"]);
+    assert_eq!(ls_files_args(true), &["ls-files", "-z", "--deduplicate"]);
 }
 
 #[expect(

@@ -46,11 +46,12 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
-Tracked-file hydration SHALL request `git ls-files -z` and accept only a
-complete, bounded sequence of unique, nonempty NUL-terminated paths. It SHALL
-reject malformed records and paths that the UTF-8 panel surface cannot carry
-losslessly; it MUST NOT replace invalid bytes or treat malformed output as a
-partial file list.
+Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept
+only a complete, bounded sequence of unique, nonempty NUL-terminated paths.
+Deduplication handles multiple index stages for one conflicted pathname. It
+SHALL reject malformed records and paths that the UTF-8 panel surface cannot
+carry losslessly; it MUST NOT replace invalid bytes or treat malformed output
+as a partial file list.
 
 #### Scenario: Tracked paths contain line delimiters
 

@@ -3448,7 +3448,7 @@ fn files_load_from(result: Option<Result<(), &String>>) -> crate::panel::gitui::
 }
 
 fn ls_files_args(_remote: bool) -> &'static [&'static str] {
-    &["ls-files", "-z"]
+    &["ls-files", "-z", "--deduplicate"]
 }
 
 const MAX_TRACKED_FILE_RECORDS: usize = 100_000;
