@@ -7,6 +7,24 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.155] — 2026-12-01
+
+A faster install path in the README, owner markers for build directories, and more interface text ready for translation.
+
+### Changed
+
+- The README Quickstart leads with the release tarball; `nix run` follows with a note that it compiles from source (no public binary cache yet).
+- More status-line, dialog and help-overlay text goes through the localization layer.
+
+### Fixed
+
+- Build lanes write an owner marker when they create a shared target directory, so `wt disk` can verify and reclaim it safely.
+- The daemon serves a quiet session's input and resync promptly while another session floods its terminal (covered by a new fairness test).
+
+### Added
+
+- `just bench-git-diff` compares gix and the Git CLI for working-tree status and numstat.
+
 ## [0.1.0-alpha.154] — 2026-11-30
 
 Plugins are sandboxed on macOS too, SSH remote worktrees clean up after themselves, and more security follow-ups.
