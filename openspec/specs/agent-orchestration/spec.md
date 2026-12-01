@@ -244,6 +244,20 @@ output MUST NOT be replayed into the finisher prompt.
 - **THEN** claims against that stage are refused while the rows remain open,
   and the refusal reports how many of the occupants have already exited
 
+### Requirement: Worker chunk metadata cannot waive scope collisions
+
+During chunk admission, a worker-supplied `overlaps:` entry MUST NOT suppress
+file collision checks against an active sibling. A collision can only be
+waived through the separate authorized scope-override path; the frontmatter
+value itself is descriptive metadata and grants no authority.
+
+#### Scenario: A worker names an active sibling in `overlaps:`
+
+- **WHEN** a chunk declares an active sibling in `overlaps:` and their file
+  scopes collide
+- **THEN** admission reports the collision unless a separate authorized scope
+  override is supplied
+
 ### Requirement: Pipeline issue aliases have one safe artifact identity
 
 Pipeline admission SHALL compare prefixed and unprefixed aliases as the same

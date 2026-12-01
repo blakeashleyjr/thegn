@@ -441,6 +441,13 @@
       ]
     },
     {
+      "issue": "THE-504",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "reject-worker-overlap-waivers"
+      ]
+    },
+    {
       "issue": "THE-508",
       "project": "Runtime Security & Host Architecture",
       "changes": [

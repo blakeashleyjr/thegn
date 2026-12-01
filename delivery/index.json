@@ -2215,6 +2215,18 @@
       "summary": "Config validation rejects control characters in paths and SSH destinations, and SSH usernames starting with '-'."
     },
     {
+      "change": "reject-worker-overlap-waivers",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-504",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Worker-authored overlap waivers are rejected; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
+    },
+    {
       "change": "remote-daily-loop",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
