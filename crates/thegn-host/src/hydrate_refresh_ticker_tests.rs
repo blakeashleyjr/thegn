@@ -673,12 +673,64 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         old.clone(),
         Arc::new(AtomicU64::new(1)),
     );
-    // A same-cadence scope change still replaces the ticker generation. A
-    // subsequent cadence + scope change advances it once and carries that
-    // generation to the ticker. The final no-op must not advance it again.
-    owner.reconfigure_after_reload(old.clone(), true);
-    owner.reconfigure_after_reload(new.clone(), true);
-    owner.reconfigure_after_reload(new, false);
+    // Exercise the same admission helper used after a successful host reload:
+    // a same-cadence Usage scope change still replaces the ticker generation,
+    // a cadence change advances it once, and an unchanged reload is a no-op.
+    let old_config = thegn_core::config::Config::default();
+    let mut usage_scope_configs = Vec::new();
+    let mut usage_scope_config = old_config.clone();
+    usage_scope_config.usage.allow_network = true;
+    usage_scope_configs.push(("network permission", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .profile_roots
+        .push("/synthetic/usage-root".into());
+    usage_scope_configs.push(("profile root", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .accounts
+        .push(thegn_core::usage::UsageAccount {
+            name: "synthetic".into(),
+            provider: "codex".into(),
+            dir: "/synthetic/account".into(),
+            ..Default::default()
+        });
+    usage_scope_configs.push(("account", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .providers
+        .push("synthetic-provider".into());
+    usage_scope_configs.push(("provider", usage_scope_config));
+
+    let mut cadence_config = usage_scope_configs.last().unwrap().1.clone();
+    cadence_config.ci.poll_interval_secs += 30;
+    let mut previous_usage = old_config.usage.clone();
+    for (label, scope_config) in &usage_scope_configs {
+        assert_eq!(
+            ScheduleConfig::from_config(&old_config),
+            ScheduleConfig::from_config(scope_config),
+            "{label} edit changed the effective ticker cadence"
+        );
+        owner.reconfigure_after_config_reload(
+            old.clone(),
+            &previous_usage,
+            &scope_config.usage,
+            false,
+        );
+        previous_usage.clone_from(&scope_config.usage);
+    }
+    assert_ne!(
+        ScheduleConfig::from_config(&usage_scope_configs.last().unwrap().1),
+        ScheduleConfig::from_config(&cadence_config),
+        "CI cadence edit did not change the effective ticker cadence"
+    );
+    owner.reconfigure_after_config_reload(
+        new.clone(),
+        &cadence_config.usage,
+        &cadence_config.usage,
+        true,
+    );
+    owner.reconfigure_after_config_reload(new, &cadence_config.usage, &cadence_config.usage, false);
     let stale = RefreshKind::Scheduled {
         generation: 1,
         kind: Box::new(RefreshKind::Ci { force: false }),
@@ -727,8 +779,8 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         .collect()
     );
     assert!(
-        owner.is_current(3),
-        "unchanged effective schedule restarted"
+        owner.is_current(1 + usage_scope_configs.len() as u64 + 1),
+        "scope changes and cadence replacement must each advance exactly once"
     );
 
     // Disable all optional ticker classes while the same production worker is
