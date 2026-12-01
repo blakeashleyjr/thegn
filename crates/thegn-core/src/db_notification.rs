@@ -932,7 +932,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, false, false)
     }
 
     /// List bounded dispatch status rows without reading report or note bodies.
@@ -943,7 +943,19 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, true)
+        self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+    }
+
+    /// List bounded reaper candidates with the report prefix needed for
+    /// classification. Reports accepted by the write path are capped at
+    /// `REPORT_MAX_CHARS`; applying the same cap in SQL also bounds legacy or
+    /// manually-written rows. Notes are never read by the reaper.
+    pub fn reap_dispatches_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, false, true, true)
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
@@ -994,7 +1006,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true, false)
+        self.dispatches_with_status_ordered(statuses, limit, true, false, false)
     }
 
     fn dispatches_with_status_ordered(
@@ -1003,6 +1015,7 @@ impl Db {
         limit: usize,
         newest_first: bool,
         roster_projection: bool,
+        reap_projection: bool,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
@@ -1022,13 +1035,22 @@ impl Db {
         } else {
             "dispatched_at_ms ASC, id ASC"
         };
-        let columns = if roster_projection {
-            ROSTER_DISPATCH_COLS
+        let columns = if reap_projection {
+            format!(
+                "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
+                 stage, parent_id, session_id, artifact_path, chunk_path, \
+                 substr(report, 1, {}), exit_code, exited_at_ms",
+                crate::pipeline_report::REPORT_MAX_CHARS
+            )
+        } else if roster_projection {
+            ROSTER_DISPATCH_COLS.to_owned()
         } else {
-            DISPATCH_COLS
+            DISPATCH_COLS.to_owned()
         };
         let mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> =
-            if roster_projection {
+            if reap_projection {
+                map_reap_dispatch
+            } else if roster_projection {
                 map_roster_dispatch
             } else {
                 map_dispatch
@@ -1284,6 +1306,15 @@ fn map_roster_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::
     dispatch.chunk_path = r.get(10)?;
     dispatch.exit_code = r.get(11)?;
     dispatch.exited_at_ms = r.get(12)?;
+    Ok(dispatch)
+}
+
+fn map_reap_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> {
+    let mut dispatch = map_dispatch_base(r)?;
+    dispatch.chunk_path = r.get(10)?;
+    dispatch.report = r.get(11)?;
+    dispatch.exit_code = r.get(12)?;
+    dispatch.exited_at_ms = r.get(13)?;
     Ok(dispatch)
 }
 
@@ -1897,6 +1928,52 @@ mod tests {
         assert!(
             rows.iter()
                 .all(|row| row.report.is_none() && row.note.is_none())
+        );
+    }
+
+    #[test]
+    fn reaper_status_projection_caps_legacy_report_and_omits_note() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/reaper",
+                agent_name: "codex",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: Some("reaper-session"),
+                artifact_path: Some("handoff.md"),
+                chunk_path: None,
+            })
+            .unwrap();
+        db.update_dispatch_status(id, S::Running).unwrap();
+        let oversized = format!(
+            "PASS\n{}",
+            "é".repeat(crate::pipeline_report::REPORT_MAX_CHARS)
+        );
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET report=?1, note=?2 WHERE id=?3",
+                rusqlite::params![oversized, "unneeded note", id],
+            )
+            .unwrap();
+
+        let (rows, truncated) = db.reap_dispatches_with_status(&[S::Running], 1).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].status, S::Running);
+        assert!(rows[0].note.is_none());
+        let report = rows[0].report.as_deref().unwrap();
+        assert_eq!(
+            report.chars().count(),
+            crate::pipeline_report::REPORT_MAX_CHARS
+        );
+        assert_eq!(
+            crate::pipeline_report::verdict_of(Some(report)),
+            crate::pipeline_report::Verdict::Pass
         );
     }
 

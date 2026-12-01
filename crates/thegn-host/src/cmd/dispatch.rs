@@ -2528,7 +2528,7 @@ fn reap_plan_limited(
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
     bool,
 )> {
-    let (rows, truncated) = db.list_dispatches_with_status(
+    let (rows, truncated) = db.reap_dispatches_with_status(
         &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
         limit,
     )?;

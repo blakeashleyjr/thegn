@@ -359,6 +359,11 @@ alongside the lifecycle states, every writer MUST go through the typed status
 strings by presenting them visibly rather than erroring — the
 never-reset-user-data contract applies.
 
+Operational reaper reads SHALL select only candidate statuses and SHALL have
+an explicit row limit. Because classification depends on the worker report,
+those reads MAY include its bounded prefix up to the report write limit, but
+MUST omit progress-note bodies.
+
 #### Scenario: A finished worker's row is parseable
 
 - **WHEN** a dispatched agent's pane exits and the exit handler records the
@@ -378,6 +383,12 @@ never-reset-user-data contract applies.
   status string
 - **THEN** listing still succeeds, presenting the raw value as unknown rather
   than failing the read
+
+#### Scenario: Reaper candidates do not materialize the full roster payload
+
+- **WHEN** the reaper reads active candidate rows
+- **THEN** the query is status scoped and row limited, reads at most the
+  supported report length for each candidate, and does not read progress notes
 
 ### Requirement: The dispatch roster records pipeline structure
 
