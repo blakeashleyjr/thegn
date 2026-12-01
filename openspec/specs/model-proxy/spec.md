@@ -6,6 +6,84 @@ An opt-in, supervised local model proxy that routes agent requests through named
 
 ## Requirements
 
+### Requirement: Gateway hooks use a separately negotiated, capability-limited contract
+
+Gateway hooks SHALL use a dedicated, versioned NDJSON subprocess contract and
+the existing OS sandbox launch machinery. They SHALL NOT be ordinary plugin
+contributions, SHALL NOT allow `trusted_native`, and SHALL receive no provider
+credentials, ambient network, inherited shell environment or ungranted content.
+Negotiation SHALL require an exact supported major version and explicit
+capabilities; unknown versions, fields or capabilities SHALL fail validation
+before launch. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
+remain unchanged and SHALL NOT be migrated implicitly. There is no prior
+gateway-hook configuration; any future conversion MUST show an explicit grant
+diff.
+
+The only v1 hook classes are `request.redact`, `route.advise`,
+`response.observe` and `completion.sink`. Request redaction sees only selected
+fields and content covered by its policy grant, and may replace/remove only
+those fields. Route advice sees a model alias, protocol/features and opaque
+IDs for currently eligible lanes; it may return only an ordering/subset of
+those IDs. Response observation sees status, allowlisted headers, usage and
+event kinds; body content requires a separate grant and is redacted before
+delivery. Completion sinks receive a retention-filtered envelope and
+explicitly granted redacted content. No hook may see raw provider credentials,
+change mandatory policy, loosen egress, select a prohibited lane, bypass a
+hold, mutate a receipt, or own settlement.
+
+After any permitted request mutation or route advice, the trusted gateway
+SHALL recheck secret scanning, mandatory policy, route eligibility, cost and
+budget/hold validity against the final candidate before dispatch. The host
+commits settlement before enqueueing completion delivery. Hooks SHALL run off
+the event loop under bounded frame, deadline and memory limits. Initial limits
+are 250 ms/32 MiB for redaction, 50 ms/8 MiB for advice and observation, and
+2 s/32 MiB for sinks. Failures SHALL be deterministic by class: mandatory
+redaction fails closed; optional redaction discards its result and continues
+through trusted scanning/policy; advice falls back to trusted route order;
+observation is skipped; sink delivery retries independently in a bounded
+queue and then dead-letters with a content-free diagnostic. No sink failure
+may delay a response or alter durable settlement.
+
+Third-party delivery SHALL remain disabled until executable fixtures cover a
+minimal route advisor and redacted sink, including success, timeout, crash,
+incompatible major version, capability denial, content/credential isolation,
+prohibited-lane rejection, trusted final revalidation, slow sink and durable
+settlement. Qualification is per supported sandbox backend. A WASM component
+ABI is not supported by the current host: it lacks a component runtime,
+capability mapping and fuel/deadline compatibility evidence. A separate
+prototype and published compatibility evidence are prerequisites to revisiting
+that decision.
+
+#### Scenario: Advice cannot introduce an unapproved lane or bypass a hold
+
+- **WHEN** a hook returns a lane ID outside the supplied eligible set, or
+  advice arrives for a request whose durable budget hold was refused
+- **THEN** the advice is rejected, trusted route order is used where dispatch
+  remains eligible, and a refused hold never dispatches
+
+#### Scenario: Final validation covers a permitted mutation
+
+- **WHEN** a redaction hook changes a granted request field so the final
+  request violates secret, route, cost or mandatory policy
+- **THEN** the trusted final check rejects dispatch before provider I/O and
+  no hook can override that result
+
+#### Scenario: Hook failure follows its class policy
+
+- **WHEN** redaction, route advice, observation or a completion sink crashes,
+  times out, exceeds memory, or negotiates an incompatible API version
+- **THEN** mandatory redaction fails closed, optional redaction uses the
+  unchanged request under trusted policy, advice falls back to trusted order,
+  observation is skipped, and sink delivery is retried/dead-lettered without
+  delaying response or settlement
+
+#### Scenario: Existing plugins do not acquire gateway authority
+
+- **WHEN** an existing API 0.6 plugin is present but no explicit gateway hook
+  entry has been configured and granted
+- **THEN** it receives no gateway callback or gateway content, and its
+  existing lifecycle/configuration behavior is unchanged
+
 ### Requirement: The model proxy is opt-in and the shell never depends on it
 
 thegn SHALL provide a local model-proxy daemon (`tgproxy`) that is disabled by
