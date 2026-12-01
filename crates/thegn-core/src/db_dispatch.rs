@@ -230,7 +230,7 @@ impl std::fmt::Display for LeaseInputError {
 impl std::error::Error for LeaseInputError {}
 
 fn validate_lease_text(field: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
+    if value.is_empty() {
         return Err(anyhow::Error::new(LeaseInputError {
             field,
             reason: "must not be empty",
@@ -242,10 +242,13 @@ fn validate_lease_text(field: &'static str, value: &str) -> Result<()> {
             reason: "must be at most 128 bytes",
         }));
     }
-    if value.chars().any(char::is_control) {
+    // These values are identity tokens copied into CLI diagnostics, JSON and
+    // persisted keys. Require a single printable ASCII spelling so whitespace,
+    // control sequences and visually equivalent Unicode cannot create aliases.
+    if !value.bytes().all(|byte| (b'!'..=b'~').contains(&byte)) {
         return Err(anyhow::Error::new(LeaseInputError {
             field,
-            reason: "must not contain control characters",
+            reason: "must contain only printable non-whitespace ASCII",
         }));
     }
     Ok(())
@@ -2892,6 +2895,10 @@ mod tests {
         for (name, owner) in [
             ("", "owner"),
             ("valid", "  "),
+            (" leading", "owner"),
+            ("valid", "trailing "),
+            ("valid", "lead-☃"),
+            ("café", "owner"),
             (oversized_name.as_str(), "owner"),
             ("valid", oversized_owner.as_str()),
             ("bad\nname", "owner"),
@@ -2899,6 +2906,10 @@ mod tests {
         ] {
             let err = db
                 .acquire_pipeline_lease(name, owner, MIN_LEASE_TTL_SECS)
+                .unwrap_err();
+            assert!(err.downcast_ref::<LeaseInputError>().is_some());
+            let err = db
+                .renew_pipeline_lease(name, owner, MIN_LEASE_TTL_SECS)
                 .unwrap_err();
             assert!(err.downcast_ref::<LeaseInputError>().is_some());
         }
