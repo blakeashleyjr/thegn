@@ -49,6 +49,22 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "branch-from-issue",
+        label: "New worktree from selected issue",
+        message_key: "action-branch-from-issue",
+        hint: "worktree from issue",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "branch from issue",
+            "worktree from issue",
+            "wt new --from-issue",
+            "from issue",
+            "issue branch",
+            "issue worktree",
+        ],
+    },
+    ActionSpec {
         id: "search-replace-open",
         label: "Search & Replace — workspace-wide find and replace",
         message_key: "action-search-replace-open",

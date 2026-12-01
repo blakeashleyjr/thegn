@@ -78,12 +78,12 @@ Every command-palette row SHALL be either an `ActionSpec` (dispatched through `A
 
 ### Requirement: Worktree CLI aliases find their typed UI actions
 
-The command palette SHALL index the `wt new` and `wt rm` task names with their
-existing typed UI actions. Selecting either result MUST use the registered
-action dispatch and its normal context, validation, confirmation, and result
-handling; a search alias MUST NOT invoke the CLI as a subprocess. Other CLI
-task names require their own mapped-action coverage before they are claimed as
-discoverable in the palette.
+The command palette SHALL index the `wt new`, `wt new --from-issue`, and `wt rm`
+task names with their typed UI actions. Selecting a result MUST use the
+registered action dispatch and its normal context, validation, confirmation,
+and result handling; a search alias MUST NOT invoke the CLI as a subprocess.
+Other CLI task names require their own mapped-action coverage before they are
+claimed as discoverable in the palette.
 
 #### Scenario: Find worktree creation by its CLI spelling
 
@@ -96,6 +96,13 @@ discoverable in the palette.
 - **WHEN** the user searches the palette for `wt rm`
 - **THEN** the registered Remove worktree action is selectable and runs its
   existing confirmation and cleanup flow
+
+#### Scenario: Find issue-based worktree creation by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt new --from-issue`
+- **THEN** the registered action uses the selected issue in Issues or My Work
+  and runs the existing linked-worktree creation flow; from another screen it
+  opens Issues and asks the user to select an issue before running it again
 
 ### Requirement: System CLI names find their existing read-only sections
 

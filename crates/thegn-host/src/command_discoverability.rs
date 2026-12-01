@@ -102,7 +102,11 @@ mod tests {
     fn worktree_cli_task_names_search_to_existing_typed_actions() {
         let config = thegn_core::config::Config::default();
         let items = crate::palette::build_command_palette_items(&config);
-        for (query, action) in [("wt new", "new-worktree"), ("wt rm", "close-worktree")] {
+        for (query, action) in [
+            ("wt new", "new-worktree"),
+            ("wt new --from-issue", "branch-from-issue"),
+            ("wt rm", "close-worktree"),
+        ] {
             let mut session = crate::search_everywhere::PaletteSession::new(items.clone());
             for ch in query.chars() {
                 session.push_char(ch);

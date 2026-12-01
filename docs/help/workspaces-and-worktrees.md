@@ -5,6 +5,7 @@ order: 2
 actions:
   [
     new-worktree,
+    branch-from-issue,
     new-project,
     new-workspace,
     delete-project,
@@ -28,6 +29,12 @@ actions:
 The two core objects. A **project** is a repo; a **worktree** is a git
 worktree inside it, shown as a tab. git is the source of truth — thegn's
 database only caches and resurrects what git already knows.
+
+To create a worktree linked to an issue, select that issue in **Issues** or
+**My Work** and choose **New worktree from selected issue** in the command
+palette. This is the UI route for `wt new --from-issue` and uses the same
+branch derivation and issue-linking flow as the `b` action in those sections.
+From another screen, the action opens Issues so you can select a row first.
 
 During background hydration, the sidebar also notices linked worktrees added
 outside thegn. It checks the repository's shared Git worktree metadata first,

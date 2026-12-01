@@ -58,6 +58,7 @@ help-toc-more = +{ $count }件
 help-backlinks-label = 参照元
 
 action-new-worktree = 新しいワークツリー
+action-branch-from-issue = 選択した issue から新しいワークツリー
 action-search-replace-open = Search & Replace — workspace-wide find and replace
 action-connect-root = Connect to root — jump to this pane's worktree
 action-clone-open = Clone and open — paste a git URL
