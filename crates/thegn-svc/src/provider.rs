@@ -349,7 +349,8 @@ pub(crate) fn validate_api_base(raw: &str) -> Result<String> {
     Ok(base)
 }
 
-pub(crate) fn authority_key(base: &str) -> Result<String> {
+/// Return the credential-free `scheme://host:port` identity of an API base.
+pub fn authority_key(base: &str) -> Result<String> {
     let url = reqwest::Url::parse(base).map_err(|_| anyhow!("invalid provider api_base"))?;
     let host = url
         .host_str()

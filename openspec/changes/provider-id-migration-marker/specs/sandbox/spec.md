@@ -1,0 +1,35 @@
+# Sandbox Specification Delta
+
+## ADDED Requirements
+
+### Requirement: Generated provider identities are durably reserved
+
+Before a generated or token-expanded provider identity is used, the host SHALL
+resolve it through a durable marker keyed by the exact worktree, provider kind,
+credential-free account authority, derivation version, and identity template.
+The marker and reservation of its canonical ID MUST publish atomically under a
+serialized no-follow update. A canonical ID reserved for another key, or
+missing, malformed, unreadable, or conflicting ownership evidence, MUST be
+rejected before provider I/O.
+
+#### Scenario: Existing marker is stable
+
+- **WHEN** the same exact identity is resolved after the candidate derivation
+  changes
+- **THEN** the previously published provider ID is returned unchanged
+
+#### Scenario: Canonical allocation collides
+
+- **WHEN** a different identity key attempts to reserve an already-reserved ID
+- **THEN** resolution fails locally and leaves the existing marker unchanged
+
+#### Scenario: Marker authority is unavailable
+
+- **WHEN** the marker or local ownership evidence is malformed, unreadable, or
+  unavailable
+- **THEN** provider construction and billable lifecycle calls are refused
+
+#### Scenario: Explicit static IDs remain shared
+
+- **WHEN** a configured ID has no expansion token
+- **THEN** it bypasses the per-worktree marker and keeps its existing semantics
