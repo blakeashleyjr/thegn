@@ -8,6 +8,28 @@ use thegn_guest_proto::{
 };
 
 const GOLDEN: &[u8] = include_bytes!("fixtures/hello.frame");
+const ASSIGNMENT_GOLDEN: &[u8] = include_bytes!("fixtures/assignment.frame");
+
+#[test]
+fn assignment_has_a_stable_golden_frame() {
+    let message = Envelope {
+        body: Some(Body::Assignment(Assignment {
+            run_id: "r".into(),
+            attempt_id: "a".into(),
+            worker_id: "w".into(),
+            epoch: 1,
+            lease_deadline_ms: 2,
+            authenticator: Vec::new(),
+        })),
+    };
+    let mut out = Vec::new();
+    write_frame(&mut out, &message, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(out, ASSIGNMENT_GOLDEN);
+    assert_eq!(
+        read_frame(&mut &ASSIGNMENT_GOLDEN[..], MAX_FRAME_BYTES).unwrap(),
+        message
+    );
+}
 
 #[test]
 fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
@@ -56,6 +78,13 @@ fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
             .iter()
             .any(|m| m.field == "capabilities" && m.detail.contains("pty"))
     );
+    hello.spec_versions.clear();
+    hello.agent_version.clear();
+    local.max_frame_bytes = 0;
+    let mismatch = hello.negotiate(&local).unwrap_err();
+    for field in ["spec_versions", "agent_version", "max_frame_bytes"] {
+        assert!(mismatch.iter().any(|m| m.field == field), "missing {field}");
+    }
     assert_eq!(
         hello.negotiate_v0(2000).unwrap_err().kind(),
         ErrorKind::Unsupported
@@ -80,7 +109,7 @@ fn assignment_authentication_binds_attempt_and_epoch() {
 }
 
 #[test]
-fn lost_commit_ack_reconnect_returns_the_same_receipt() {
+fn synthetic_endpoint_replays_receipt_after_commit_reconnect() {
     const RECEIPT: &str = "receipt-7";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
