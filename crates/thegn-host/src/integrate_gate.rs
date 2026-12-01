@@ -302,7 +302,7 @@ fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
-            "--ignored=all",
+            "--ignored=traditional",
         ],
     )?;
     ensure!(
