@@ -3451,23 +3451,53 @@ fn files_load_from(result: Option<Result<(), &String>>) -> crate::panel::gitui::
 }
 
 fn ls_files_args(_remote: bool) -> &'static [&'static str] {
-    &["ls-files", "-z"]
+    &["ls-files", "-z", "--deduplicate"]
 }
 
-fn tracked_files_from_ls_files(stdout: &[u8], nul_framed: bool) -> Vec<String> {
-    if nul_framed {
-        stdout
-            .split(|byte| *byte == b'\0')
-            .filter(|record| !record.is_empty())
-            .map(|record| String::from_utf8_lossy(record).into_owned())
-            .collect()
-    } else {
-        String::from_utf8_lossy(stdout)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect()
+const MAX_TRACKED_FILE_RECORDS: usize = 100_000;
+const MAX_TRACKED_FILE_PATH_BYTES: usize = 32 * 1024;
+const MAX_TRACKED_FILE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse `git ls-files -z`. This panel currently exposes paths as UTF-8 JSON
+/// strings, so reject unsupported native paths instead of replacing bytes and
+/// accidentally joining two distinct files under one display identity.
+fn tracked_files_from_ls_files(stdout: &[u8]) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        stdout.len() <= MAX_TRACKED_FILE_OUTPUT_BYTES,
+        "git ls-files output exceeds the path-list byte limit"
+    );
+    if stdout.is_empty() {
+        return Ok(Vec::new());
     }
+    anyhow::ensure!(
+        stdout.last() == Some(&0),
+        "git ls-files returned a truncated NUL-framed path list"
+    );
+
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for record in stdout[..stdout.len() - 1].split(|byte| *byte == 0) {
+        anyhow::ensure!(!record.is_empty(), "git ls-files returned an empty path");
+        anyhow::ensure!(
+            record.len() <= MAX_TRACKED_FILE_PATH_BYTES,
+            "git ls-files path exceeds the path byte limit"
+        );
+        anyhow::ensure!(
+            paths.len() < MAX_TRACKED_FILE_RECORDS,
+            "git ls-files returned too many paths"
+        );
+        anyhow::ensure!(
+            seen.insert(record),
+            "git ls-files returned a duplicate path"
+        );
+        let path = std::str::from_utf8(record).map_err(|_| {
+            anyhow::anyhow!(
+                "git ls-files returned a non-UTF-8 path; this panel cannot represent it losslessly"
+            )
+        })?;
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
 }
 
 /// Build just the right-side panel for a worktree directory. This is the
@@ -3685,7 +3715,7 @@ pub(crate) fn build_panel(
                 match loc.git_command(ls_files_args(loc.is_remote())).output() {
                     Err(error) => Err(ls_files_spawn_error(&error.to_string())),
                     Ok(out) if out.status.success() => {
-                        Ok(tracked_files_from_ls_files(&out.stdout, true))
+                        tracked_files_from_ls_files(&out.stdout).map_err(|error| error.to_string())
                     }
                     Ok(out) => Err(ls_files_exit_error(out.status.code(), &out.stderr)),
                 }

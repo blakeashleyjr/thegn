@@ -44,6 +44,26 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 - **WHEN** a write operation (e.g. commit, branch creation) is invoked
 - **THEN** it is executed through the git CLI
 
+### Requirement: Tracked-file hydration parses NUL-framed paths strictly
+
+Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept
+only a complete, bounded sequence of unique, nonempty NUL-terminated paths.
+Deduplication handles multiple index stages for one conflicted pathname. It
+SHALL reject malformed records and paths that the UTF-8 panel surface cannot
+carry losslessly; it MUST NOT replace invalid bytes or treat malformed output
+as a partial file list.
+
+#### Scenario: Tracked paths contain line delimiters
+
+- **WHEN** `git ls-files -z` reports a tracked path containing a newline
+- **THEN** hydration retains it as one path record
+
+#### Scenario: The panel cannot represent a native path
+
+- **WHEN** a tracked path is not valid UTF-8 or the record stream is malformed
+- **THEN** hydration reports the file list unavailable with an explicit error
+  instead of substituting bytes or returning a partial list
+
 ### Requirement: git is the source of truth for worktrees
 
 The set of worktrees SHALL be derived from git, and the SQLite DB MUST act only as a cache/resurrection layer that never overrides what git reports.
