@@ -210,7 +210,7 @@ pub enum Containment {
     /// while retaining a safe group identity for signalling; Linux uses reap-then-probe plus a
     /// `/proc` fallback, while macOS excludes zombie-only members through libproc.
     ProcessGroup,
-    /// Direct child only (non-unix until THE-274 Job Objects).
+    /// Direct child only (non-unix platforms without a native process container).
     DirectChildOnly,
 }
 
