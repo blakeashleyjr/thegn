@@ -162,8 +162,8 @@ The release path:
    gh workflow run release.yml --ref main -f tag=v<version> -f operation=publish-release
    ```
 
-8. The `publish-release` operation automatically publishes the formula to the
-   Homebrew tap (`blakeashleyjr/homebrew-thegn`); approve
+8. Dispatch `operation=publish-external` for the Homebrew tap
+   (`blakeashleyjr/homebrew-thegn`) and approve
    `package-publication-homebrew` when prompted.
 
 Hard rules, all from RELEASING.md:

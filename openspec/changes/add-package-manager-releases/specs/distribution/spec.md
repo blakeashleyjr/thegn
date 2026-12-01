@@ -123,9 +123,7 @@ download command runs.
 
 Homebrew/AUR publication SHALL run only through the protected publication
 environment after validating public-repository and narrowly scoped deploy-key
-configuration. Homebrew publication SHALL follow the verified release
-publication operation; AUR publication MAY remain a separate manual dispatch.
-It SHALL publish the exact rendered metadata, regenerate AUR
+configuration. It SHALL publish the exact rendered metadata, regenerate AUR
 `.SRCINFO`, avoid exposing credentials through argv/logs/artifacts, and push
 only when content differs. SSH endpoints SHALL match committed, reviewed
 `known_hosts` keys. Failure MUST NOT alter/retract release assets and a same-tag

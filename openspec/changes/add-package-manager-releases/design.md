@@ -33,14 +33,13 @@ for built artifacts; no long-lived artifact-signing key is introduced.
 
 ## Protected publication
 
-Publishing Homebrew metadata follows the protected verified-release job;
-publishing AUR metadata remains a separate protected/manual job. Both validate
-that the public repositories and narrowly scoped deploy credentials are
-configured, handle key files outside argv/log output, regenerate AUR
-`.SRCINFO`, and commit/push only when the rendered content changes. Failure
+Publishing Homebrew and AUR metadata is a separate protected/manual job. It
+validates that the public repositories and narrowly scoped deploy credentials
+are configured, handles key files outside argv/log output, regenerates AUR
+`.SRCINFO`, and commits/pushes only when the rendered content changes. Failure
 does not retract release assets. Re-running the same tag must be idempotent.
 
-After the relevant publishers finish, a credential-free, read-only job downloads their
+After both publishers finish, a credential-free, read-only job downloads their
 receipts by immutable artifact ID and writes one saga ledger. The artifact IDs
 preserve the successful publisher output when GitHub reruns only a failed job;
 the ledger records each receipt's original publication attempt. A missing
