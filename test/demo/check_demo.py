@@ -111,11 +111,25 @@ def parse_feature_clips(text: str) -> list[FeatureClip]:
 def check_feature_clips(clips: list[FeatureClip], root: Path) -> list[str]:
     problems: list[str] = []
     seen: set[str] = set()
+    resolved_root = root.resolve()
     for clip in clips:
         if clip.slug in seen:
             problems.append(f"feature-clips.tsv:{clip.line}: duplicate clip {clip.slug!r}")
         seen.add(clip.slug)
-        if not (root / clip.source).is_file():
+        try:
+            resolved_source = (root / clip.source).resolve()
+        except (OSError, RuntimeError):
+            problems.append(
+                f"feature-clips.tsv:{clip.line}: source must stay inside the repository: "
+                f"{clip.source}"
+            )
+            continue
+        if not resolved_source.is_relative_to(resolved_root):
+            problems.append(
+                f"feature-clips.tsv:{clip.line}: source must stay inside the repository: "
+                f"{clip.source}"
+            )
+        elif not resolved_source.is_file():
             problems.append(f"feature-clips.tsv:{clip.line}: source does not exist: {clip.source}")
     missing = FEATURE_SLUGS - seen
     extra = seen - FEATURE_SLUGS
@@ -235,9 +249,28 @@ def selftest() -> list[str]:
     if check(committed_steps, readme_path.read_text(encoding="utf-8")):
         failures.append("committed-steps-parse")
     clips_path = root / "test/demo/feature-clips.tsv"
-    committed_clips = parse_feature_clips(clips_path.read_text(encoding="utf-8"))
+    clips_text = clips_path.read_text(encoding="utf-8")
+    committed_clips = parse_feature_clips(clips_text)
     if check_feature_clips(committed_clips, root):
         failures.append("committed-feature-clips-parse")
+    duplicate_clips = parse_feature_clips(clips_text + clips_text.splitlines()[1] + "\n")
+    if not any(
+        "duplicate clip" in problem
+        for problem in check_feature_clips(duplicate_clips, root)
+    ):
+        failures.append("duplicate-feature-clip")
+    unknown_clips = parse_feature_clips(clips_text.replace("worktrees-tabs\t", "unknown\t", 1))
+    if not any(
+        "unknown feature clips" in problem
+        for problem in check_feature_clips(unknown_clips, root)
+    ):
+        failures.append("unknown-feature-clip")
+    outside = FeatureClip("worktrees-tabs", 7, "caption", "beat", "../README.md", 1)
+    if not any(
+        "inside the repository" in problem
+        for problem in check_feature_clips([outside], root)
+    ):
+        failures.append("feature-source-escapes-repository")
     bash = shutil.which("bash")
     if bash is None:
         failures.append("dry-run-needs-neither-muse-nor-thegn (bash unavailable)")
