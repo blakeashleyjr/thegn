@@ -268,6 +268,14 @@ tempfile = "3"
 # thegn-core's kani proofs are behind `#[cfg(kani)]`; declare it as a known cfg
 # so `clippy -D warnings` doesn't flag it (no dependency — Kani injects its own).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+# Style-guide lints already clean in the 2026-11-18 audit; enable them so they
+# stay clean. `just lint` promotes warnings to errors.
+# Unsafe operations inside `unsafe fn` still need an explicit unsafe block.
+unsafe_op_in_unsafe_fn = "deny"
+# Keep the idiom group except for elided_lifetimes_in_paths, which is not a
+# style-guide rule and has substantial existing usage.
+rust_2018_idioms = { level = "warn", priority = -1 }
+elided_lifetimes_in_paths = "allow"
 
 [workspace.lints.clippy]
 # Ignored Results must be deliberate (CLAUDE.md): a dropped future never ran,
@@ -276,6 +284,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # idiom itself.) The `let _ =` discipline is the file-level ratchet in
 # test/ignored-result-ratchet.txt.
 let_underscore_future = "deny"
+# Style-guide lints at zero findings (2026-11-18 audit).
+todo = "warn"
+iter_without_into_iter = "warn"
+into_iter_without_iter = "warn"
+should_panic_without_expect = "warn"
+ignore_without_reason = "warn"
 # Builder-style methods (`fn with_x(self, ..) -> Self`) are pure: dropping the
 # result silently discards the configuration. Public ones carry `#[must_use]`.
 return_self_not_must_use = "deny"
