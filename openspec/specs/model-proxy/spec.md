@@ -31,14 +31,14 @@ keeps its existing tolerated-and-warned behavior.
 
 ### Requirement: The alpha proxy is source-build-only and resolved beside the host or on PATH
 
-This release's supported `tgproxy` distribution is a source install using
-`cargo install --path crates/thegn-proxy`. The host SHALL resolve an executable
-`tgproxy` beside the running `thegn` binary before searching `PATH`. This
-source-only decision does not claim a packaged release; choosing a packaged
+This release's selected `tgproxy` distribution is source-only, using
+`cargo install --path crates/thegn-proxy`; the alpha release tarball and Nix
+flake contain only `thegn`. The host SHALL resolve an executable `tgproxy`
+beside the running `thegn` binary before searching `PATH`. Choosing a packaged
 release reopens the distribution decision recorded by THE-174. The release
-owner accepts the source-install qualification through THE-2267. A source
-install qualifies only when a clean-checkout install and executable discovery
-are evidenced there.
+owner owns source-install qualification through THE-2267; that qualification
+remains open until a clean-checkout install and executable discovery are
+evidenced there.
 
 #### Scenario: Source-installed proxy is found beside the host or on PATH
 
