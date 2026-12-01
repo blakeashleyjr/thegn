@@ -3,7 +3,7 @@
 //! UI reads); `clean` removes a worktree's regenerable `target/` while keeping
 //! the checkout.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use thegn_core::config::Config;
 use thegn_core::db::Db;

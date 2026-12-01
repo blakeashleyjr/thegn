@@ -1210,10 +1210,11 @@ mod unix {
         let h = harness("exit 0");
         let config_path = h.fixture.config_path.clone();
         let retired = config_path.with_extension("retired");
+        let retired_in_hook = retired.clone();
         let content = h.fixture.content.clone();
         *h.fixture.controller.hooks.callback.lock().unwrap() = Some(Arc::new(move |point| {
             if point == Point::BeforeSpawnClaim {
-                std::fs::rename(&config_path, &retired).unwrap();
+                std::fs::rename(&config_path, &retired_in_hook).unwrap();
                 std::fs::write(&config_path, &content).unwrap();
             }
         }));

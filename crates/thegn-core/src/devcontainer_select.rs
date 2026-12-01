@@ -313,7 +313,7 @@ pub fn select_and_parse(worktree: &Path, selector: Option<&str>) -> SelectionRes
                 config: Some(config),
                 error: None,
                 raw_content: Some(read),
-                identity,
+                identity: Some(identity),
             }
         }
         Err(error) => SelectionResult {

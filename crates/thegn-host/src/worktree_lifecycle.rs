@@ -1335,13 +1335,6 @@ fn teardown_runtime(
 
 /// Stop dtach/mosh masters whose command tree belongs to this remote worktree.
 /// This is intentionally bounded: a dead host must not hold up local removal.
-fn reap_ssh_worktree_sessions(
-    target: &thegn_core::remote::SshTarget,
-    remote_path: &str,
-) -> Result<(), String> {
-    reap_ssh_worktree_sessions_with_program(target, remote_path, "ssh")
-}
-
 fn reap_ssh_sessions_for_teardown(
     placement: &thegn_core::placement::Placement,
     loc: &thegn_core::remote::GitLoc,
@@ -1362,6 +1355,10 @@ fn reap_ssh_sessions_for_teardown(
         .map_err(|error| (remote_path.clone(), error))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded 3 s ssh call on the removal path; wait() only reaps a child already killed"
+)]
 fn reap_ssh_worktree_sessions_with_program(
     target: &thegn_core::remote::SshTarget,
     remote_path: &str,

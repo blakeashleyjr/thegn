@@ -1206,7 +1206,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
-            workspace_folder: ws,
+            workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),
             config_digest: digest,

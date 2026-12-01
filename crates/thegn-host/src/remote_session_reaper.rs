@@ -47,7 +47,7 @@ fn reap_script(remote_path: &str) -> String {
             kill -TERM "$pid" 2>/dev/null || :
             case "$socket" in
               "$HOME"/.cache/thegn/dtach/*) rm -f -- "$socket" ;;
-              "${XDG_RUNTIME_DIR:-/nonexistent}"/thegn/dtach/*) rm -f -- "$socket" ;;
+              "${{XDG_RUNTIME_DIR:-/nonexistent}}"/thegn/dtach/*) rm -f -- "$socket" ;;
             esac
           done"#,
         worktree = thegn_core::util::sh_quote(remote_path),
