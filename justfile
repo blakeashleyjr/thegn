@@ -471,10 +471,14 @@ perf-echo *args: release _perf-guard
 bench-micro *args:
     cargo bench --workspace {{args}}
 
-# Just the git hot-path benches (is_dirty / ahead_behind / current_branch,
-# gix vs CLI, scaled by worktree count) — the dominant idle cost.
+# Just the git hot-path benches plus the gix-vs-CLI working-tree diff suite.
 bench-micro-svc *args:
     cargo bench -p thegn-svc --bench git_hot {{args}}
+
+# Compare worktree status and numstat on a medium fixture; also measure the
+# current CLI-backed inline file preview. Advisory, machine-dependent, not CI.
+bench-git-diff *args:
+    cargo bench -p thegn-svc --bench git_hot -- diff_operations {{args}}
 
 # Umbrella: startup (hyperfine) + idle CPU + micro-benches. Self-describing
 # (each sub-recipe prints its binary/profile). Machine-dependent — not in CI.

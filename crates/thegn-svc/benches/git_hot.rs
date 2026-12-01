@@ -8,11 +8,12 @@
 //!   * parametrized by worktree count (1 / 4 / 14) to expose scaling;
 //!   * gix-native (`GixGit`) vs subprocess (`CliGit`) so the provider choice is
 //!     a measured number, not folklore.
-//!   * worktree-vs-HEAD diff entry collection (`diff_files`) at 40 / 2,000
-//!     files, with gix-native vs CLI timings.
+//!   * worktree status, file preview, and numstat on a 2,000-file repo. The
+//!     status and numstat groups compare gix-native reads with the CLI; file
+//!     previews currently use the CLI through both backends.
 //!
 //! Run all groups with `cargo bench -p thegn-svc --bench git_hot`; run only the
-//! diff comparison with `cargo bench -p thegn-svc --bench git_hot -- diff_files`.
+//! diff comparisons with `cargo bench -p thegn-svc --bench git_hot -- diff_operations`.
 //! Debug-vs-release is `cargo bench` (release) vs `cargo bench --profile dev`.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -83,54 +84,75 @@ fn bench_git_hot(c: &mut Criterion) {
     }
     scan.finish();
 
-    // Compare uncommitted worktree edits against HEAD through both backends.
-    // GixGit falls back to git on native errors, so hide git from PATH during
-    // its count check and timing; failures then surface instead of timing CLI.
-    // Criterion's warm iterations hit native_diff's stat-keyed memo.
-    let mut diffs = c.benchmark_group("diff_files");
-    for n in [40, 2_000] {
-        let f = fixture::build_diff(n);
-        let loc = &f.worktrees[0];
-        let cli_count = CliGit.diff_files(loc, "HEAD").unwrap().len();
-        let empty_bin = f.dir.path().join("empty-bin");
-        std::fs::create_dir(&empty_bin).unwrap();
+    // A medium repository exercises the actual working-tree paths without
+    // spending most of the run constructing fixtures.
+    let n = 2_000;
+    let f = fixture::build_diff(n);
+    let loc = &f.worktrees[0];
+    let empty_bin = f.dir.path().join("empty-bin");
+    std::fs::create_dir(&empty_bin).unwrap();
+    let original_path = std::env::var_os("PATH");
 
-        let path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", &empty_bin);
-        }
-        let gix_count = gix.diff_files(loc, "HEAD").unwrap().len();
-        unsafe {
-            match path {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
-        assert_eq!(
-            gix_count, cli_count,
-            "diff entry count differs for {n} files"
-        );
-
-        let path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", &empty_bin);
-        }
-        diffs.bench_with_input(BenchmarkId::new("gix", n), &n, |b, _| {
-            b.iter(|| black_box(gix.diff_files(loc, "HEAD").unwrap().len()))
-        });
-        unsafe {
-            match path {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
-        diffs.bench_with_input(BenchmarkId::new("cli", n), &n, |b, _| {
-            b.iter(|| black_box(CliGit.diff_files(loc, "HEAD").unwrap().len()))
-        });
+    let cli_status = CliGit.dirty_and_count(loc, u32::MAX).unwrap();
+    unsafe {
+        std::env::set_var("PATH", &empty_bin);
     }
-    diffs.finish();
+    let gix_status = gix.dirty_and_count(loc, u32::MAX).unwrap();
+    unsafe {
+        match &original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    assert_eq!(gix_status, cli_status, "native status differs from CLI");
+
+    let cli_rows = CliGit.diff_files(loc, "HEAD").unwrap();
+    unsafe {
+        std::env::set_var("PATH", &empty_bin);
+    }
+    let gix_rows = gix.diff_files(loc, "HEAD").unwrap();
+    assert_eq!(gix_rows, cli_rows, "native numstat rows differ from CLI");
+
+    let mut operations = c.benchmark_group("diff_operations");
+    operations.bench_function("worktree_status/gix_native", |b| {
+        b.iter(|| black_box(gix.dirty_and_count(loc, u32::MAX).unwrap()))
+    });
+    unsafe {
+        match &original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    operations.bench_function("worktree_status/git_cli", |b| {
+        b.iter(|| black_box(CliGit.dirty_and_count(loc, u32::MAX).unwrap()))
+    });
+    // `diff_hunks` is the inline file preview. GitBackend's default method
+    // uses `git diff` even on GixGit, so measure the real CLI route once.
+    operations.bench_function("file_diff/git_cli", |b| {
+        b.iter(|| {
+            black_box(
+                CliGit
+                    .diff_hunks(loc, "HEAD", "src/0/f_0.txt", 200)
+                    .unwrap(),
+            )
+        })
+    });
+    unsafe {
+        std::env::set_var("PATH", &empty_bin);
+    }
+    operations.bench_function("numstat/gix_native_warm", |b| {
+        b.iter(|| black_box(gix.diff_files(loc, "HEAD").unwrap()))
+    });
+    unsafe {
+        match original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    operations.bench_function("numstat/git_cli", |b| {
+        b.iter(|| black_box(CliGit.diff_files(loc, "HEAD").unwrap()))
+    });
+    operations.finish();
 }
 
 criterion_group!(benches, bench_git_hot);
