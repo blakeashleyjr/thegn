@@ -1041,6 +1041,26 @@ impl IssueRouter {
         self.inner.iter().find_map(|b| b.inner.as_kaneo())
     }
 
+    /// Resolve the Kaneo backend owned by one exact configured account.
+    pub fn kaneo_for_account(&self, account: &str) -> Result<&kaneo::KaneoBackend, IssueError> {
+        let matches: Vec<_> = self
+            .inner
+            .iter()
+            .filter(|b| b.account == account && b.inner.provider_id() == "kaneo")
+            .collect();
+        match matches.as_slice() {
+            [backend] => backend.inner.as_kaneo().ok_or(IssueError::NotConfigured),
+            [] => Err(IssueError::UnknownAccount {
+                provider: "kaneo".into(),
+                account: account.into(),
+            }),
+            _ => Err(IssueError::AmbiguousAccount {
+                provider: "kaneo".into(),
+                accounts: matches.iter().map(|b| b.account.clone()).collect(),
+            }),
+        }
+    }
+
     /// Search across all accounts concurrently with bounded reads, then
     /// interleave ranked rows in configuration order with one global cap.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Issue>, IssueError> {

@@ -1,6 +1,37 @@
 use super::*;
 use thegn_core::config::{Config, IssueProviderKind, IssuesConfig};
 
+#[test]
+fn kaneo_project_cycle_and_create_scope_follow_the_visible_row() {
+    let task = thegn_core::issue::Issue {
+        id: "kaneo:task-7".into(),
+        provider: "kaneo".into(),
+        account: Some("work".into()),
+        project_ids: vec!["board-a".into()],
+        ..Default::default()
+    };
+    let other = thegn_core::issue::Issue {
+        project_ids: vec!["board-b".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        next_issue_project_filter(None, &[task.clone(), other]),
+        Some(Some("board-a".into()))
+    );
+    assert_eq!(
+        next_issue_project_filter(Some("board-a"), &[task.clone()]),
+        Some(None)
+    );
+    assert_eq!(
+        kaneo_create_scope(&task, Some("board-a")).unwrap(),
+        ("work".into(), "board-a".into())
+    );
+    assert!(matches!(
+        kaneo_create_scope(&task, Some("stale")),
+        Err(thegn_svc::issue::IssueError::Policy(_))
+    ));
+}
+
 struct RecordingBackend {
     account: &'static str,
     calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,

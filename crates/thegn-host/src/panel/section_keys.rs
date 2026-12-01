@@ -135,6 +135,11 @@ const FILES: &[SectionKey] = &[
 // The strip fits six: `j/k`, `D` (dispatch) and `r` (refresh) still work; the
 // half and full views' hint rows list `D` and `r`.
 const ISSUES: &[SectionKey] = &[
+    k('p', "p", "project/board"),
+    k('n', "n", "new Kaneo task"),
+    k('c', "c", "comment"),
+    k('L', "L", "label"),
+    k('m', "m", "move"),
     nav("↵", "details"),
     k('l', "l", "link"),
     k('T', "T", "team"),

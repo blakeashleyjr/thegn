@@ -1116,7 +1116,8 @@ mod tests {
                     route_calls.lock().unwrap().push(method_path.clone());
                     let (_, status, body) = route_responses
                         .iter()
-                        .find(|(route, _, _)| route == &path)
+                        .find(|(route, _, _)| route == &method_path)
+                        .or_else(|| route_responses.iter().find(|(route, _, _)| route == &path))
                         .cloned()
                         .unwrap_or_else(|| {
                             (
@@ -1600,6 +1601,76 @@ mod tests {
         assert!(!recorded.iter().any(|call| call.starts_with("POST ")));
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn selected_kaneo_account_reads_and_mutates_only_its_synthetic_board() {
+        let response = vec![
+            ("GET /api/task/tasks/p1?limit=100".into(), StatusCode::OK, json!({"data":{"workspaceId":"ws-1","columns":[{"slug":"todo","name":"To Do","tasks":[{"id":"t1","title":"Task","status":"todo","projectId":"p1"}]}]}}).to_string()),
+            ("GET /api/task/tasks/p1?limit=1".into(), StatusCode::OK, json!({"data":{"workspaceId":"ws-1","columns":[{"slug":"todo","name":"To Do","tasks":[{"id":"t1","title":"Task","status":"todo","projectId":"p1"}]}]}}).to_string()),
+            ("/api/task/p1".into(), StatusCode::OK, json!({"id":"created-1","title":"Created","status":"todo","projectId":"p1"}).to_string()),
+            ("/api/comment/t1".into(), StatusCode::OK, "{}".into()),
+            ("/api/label/workspace/ws-1".into(), StatusCode::OK, "[]".into()),
+            ("/api/label".into(), StatusCode::OK, "{}".into()),
+            ("/api/label/task/t1".into(), StatusCode::OK, json!([{"id":"label-1","name":"bug"}]).to_string()),
+            ("/api/label/label-1/task".into(), StatusCode::OK, "{}".into()),
+            ("/api/task/move/t1".into(), StatusCode::OK, "{}".into()),
+        ];
+        let (home, home_server, home_calls) =
+            kaneo_fixture(response.clone(), Some("p1".into())).await;
+        let (work, work_server, work_calls) = kaneo_fixture(response, Some("p1".into())).await;
+        let mut router =
+            crate::issue::IssueRouter::from_config(&thegn_core::config::IssuesConfig::default());
+        router.push_backend("home".into(), Box::new(home)).unwrap();
+        router.push_backend("work".into(), Box::new(work)).unwrap();
+        let board = router
+            .kaneo_for_account("work")
+            .unwrap()
+            .board("p1")
+            .await
+            .unwrap();
+        assert_eq!(board[0].issues[0].id, "kaneo:t1");
+        let issue_ref = thegn_core::issue::IssueRef::new("kaneo", "work", "kaneo:t1").unwrap();
+        {
+            router
+                .create_issue_on(
+                    &crate::issue::CreateTarget {
+                        provider: "kaneo".into(),
+                        account: Some("work".into()),
+                    },
+                    &IssueDraft {
+                        title: "Created".into(),
+                        project_id: Some("p1".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            router
+                .add_comment_ref(&issue_ref, "synthetic")
+                .await
+                .unwrap();
+            router.attach_label_ref(&issue_ref, "bug").await.unwrap();
+            router.detach_label_ref(&issue_ref, "bug").await.unwrap();
+            router
+                .kaneo_for_account("work")
+                .unwrap()
+                .move_task("t1", "p2", None)
+                .await
+                .unwrap();
+        }
+        assert!(home_calls.lock().unwrap().is_empty());
+        assert!(
+            work_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "PUT /api/task/move/t1")
+        );
+        for server in [home_server, work_server] {
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test]

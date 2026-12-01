@@ -69,6 +69,213 @@ pub(crate) struct TrackerCtx<'a> {
     pub inflight: &'a mut crate::handlers::creating::InFlight,
     pub wizard_ui: &'a mut Option<crate::wizard::NewWorktreeWizard>,
     pub pending_issue_link: &'a mut Option<(u64, String)>,
+    pub host_input: &'a mut Option<(crate::menu::InputOverlay, crate::run::HostInputKind)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KaneoPanelAction {
+    Create { account: String, project: String },
+    Comment(thegn_core::issue::IssueRef),
+    Label(thegn_core::issue::IssueRef),
+    Move(thegn_core::issue::IssueRef),
+}
+
+fn kaneo_issue_ref(issue: &thegn_core::issue::Issue) -> Option<thegn_core::issue::IssueRef> {
+    (issue.provider == "kaneo")
+        .then(|| thegn_core::issue::IssueRef::of(issue))
+        .flatten()
+}
+
+pub(crate) fn kaneo_create_scope(
+    issue: &thegn_core::issue::Issue,
+    project_filter: Option<&str>,
+) -> Result<(String, String), thegn_svc::issue::IssueError> {
+    let issue_ref = kaneo_issue_ref(issue).ok_or(thegn_svc::issue::IssueError::Policy(
+        "Kaneo create requires a selected Kaneo task with an account",
+    ))?;
+    let project = match project_filter {
+        Some(project) if issue.project_ids.iter().any(|id| id == project) => project,
+        Some(_) => {
+            return Err(thegn_svc::issue::IssueError::Policy(
+                "selected project does not match the Kaneo task",
+            ));
+        }
+        None => issue.project_ids.first().map(String::as_str).ok_or(
+            thegn_svc::issue::IssueError::Policy("selected Kaneo task has no project"),
+        )?,
+    };
+    Ok((issue_ref.account, project.to_owned()))
+}
+
+fn start_kaneo_action(action: KaneoPanelAction, ctx: &mut TrackerCtx<'_>) {
+    let title = match &action {
+        KaneoPanelAction::Create { .. } => "Kaneo create — title",
+        KaneoPanelAction::Comment(_) => "Kaneo comment",
+        KaneoPanelAction::Label(_) => "Kaneo label (prefix - to remove)",
+        KaneoPanelAction::Move(_) => "Kaneo move — project [status]",
+    };
+    *ctx.host_input = Some((
+        crate::menu::InputOverlay::new(title, ""),
+        crate::run::HostInputKind::KaneoTaskAction(action),
+    ));
+}
+
+/// Execute a selected-row Kaneo action once on a blocking worker.
+pub(crate) fn submit_kaneo_action(
+    action: KaneoPanelAction,
+    text: String,
+    cfg: thegn_core::config::Config,
+    cwd: PathBuf,
+    refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: TerminalWaker,
+) {
+    tokio::task::spawn_blocking(move || {
+        use thegn_core::issue::{IssueDraft, IssuePriority};
+        let root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
+        let router = panel_issue_router(&cfg, &root, &cwd);
+        let result = thegn_svc::issue::block_on_tracker(async {
+            match action {
+                KaneoPanelAction::Create { account, project } => {
+                    if text.trim().is_empty() {
+                        return Err(thegn_svc::issue::IssueError::Parse(
+                            "title is required".into(),
+                        ));
+                    }
+                    router
+                        .create_issue_on(
+                            &thegn_svc::issue::CreateTarget {
+                                provider: "kaneo".into(),
+                                account: Some(account),
+                            },
+                            &IssueDraft {
+                                title: text.trim().into(),
+                                project_id: Some(project),
+                                priority: IssuePriority::None,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map(Some)
+                }
+                KaneoPanelAction::Comment(issue_ref) => {
+                    if text.trim().is_empty() {
+                        return Err(thegn_svc::issue::IssueError::Parse(
+                            "comment is empty".into(),
+                        ));
+                    }
+                    router
+                        .add_comment_ref(&issue_ref, text.trim())
+                        .await
+                        .map(|_| None)
+                }
+                KaneoPanelAction::Label(issue_ref) => {
+                    let label = text.trim();
+                    if label.is_empty() {
+                        return Err(thegn_svc::issue::IssueError::Parse("label is empty".into()));
+                    }
+                    if let Some(label) = label.strip_prefix('-') {
+                        router
+                            .detach_label_ref(&issue_ref, label.trim())
+                            .await
+                            .map(|_| None)
+                    } else {
+                        router
+                            .attach_label_ref(&issue_ref, label)
+                            .await
+                            .map(|_| None)
+                    }
+                }
+                KaneoPanelAction::Move(issue_ref) => {
+                    let mut fields = text.split_whitespace();
+                    let project = fields.next().ok_or_else(|| {
+                        thegn_svc::issue::IssueError::Parse(
+                            "destination project is required".into(),
+                        )
+                    })?;
+                    let status = fields.next();
+                    if fields.next().is_some() {
+                        return Err(thegn_svc::issue::IssueError::Parse(
+                            "enter project and optional status".into(),
+                        ));
+                    }
+                    router
+                        .kaneo_for_account(&issue_ref.account)?
+                        .move_task(&issue_ref.id, project, status)
+                        .await
+                        .map(|_| None)
+                }
+            }
+        });
+        match result {
+            Ok(Ok(created)) => {
+                crate::hydrate_tracker::send_tracker_toast(
+                    &refresh_tx,
+                    &waker,
+                    created.map_or_else(
+                        || "Kaneo task action completed".into(),
+                        |i| format!("Created Kaneo task {}", i.number),
+                    ),
+                    thegn_core::notification::Priority::Info,
+                );
+                let _ = crate::hydrate_tracker::request_issue_refresh(
+                    cwd,
+                    cfg,
+                    Some(waker.clone()),
+                    Some(crate::hydrate_tracker::RefreshReportTarget {
+                        tx: refresh_tx,
+                        waker,
+                    }),
+                );
+            }
+            Ok(Err(error)) | Err(error) => crate::hydrate_tracker::send_tracker_toast(
+                &refresh_tx,
+                &waker,
+                format!("Kaneo task action failed: {error}"),
+                thegn_core::notification::Priority::Alert,
+            ),
+        }
+    });
+}
+
+pub(crate) fn next_issue_project_filter(
+    current: Option<&str>,
+    issues: &[thegn_core::issue::Issue],
+) -> Option<Option<String>> {
+    let mut projects = Vec::new();
+    for issue in issues {
+        if issue.provider != "kaneo" {
+            continue;
+        }
+        for project in &issue.project_ids {
+            if !projects.contains(project) {
+                projects.push(project.clone());
+            }
+        }
+    }
+    if projects.is_empty() {
+        return current.map(|_| None);
+    }
+    let next = current
+        .and_then(|c| projects.iter().position(|p| p == c))
+        .map_or(0, |i| (i + 1) % (projects.len() + 1));
+    Some((next < projects.len()).then(|| projects[next].clone()))
+}
+
+fn cycle_issue_project(ctx: &mut TrackerCtx<'_>) {
+    match next_issue_project_filter(
+        ctx.panel_ui.issues_project_filter.as_deref(),
+        &ctx.model.panel.tracker_issues,
+    ) {
+        Some(next) => {
+            ctx.panel_ui.issues_project_filter = next.clone();
+            ctx.panel_ui.cursor = 0;
+            ctx.model.status = next.map_or_else(
+                || "Issues: all projects".into(),
+                |p| format!("Issues: project/board {p}"),
+            );
+        }
+        None => ctx.model.status = "Issues: no project boards in the loaded rows".into(),
+    }
 }
 
 /// The issue under the Issues-section cursor, selected from the same
@@ -326,6 +533,41 @@ pub(crate) fn branch_root(
 /// key was consumed.
 pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
     match key {
+        'p' => {
+            cycle_issue_project(ctx);
+            true
+        }
+        'n' => {
+            let Some(issue) = cursor_issue(ctx) else {
+                ctx.model.status = "Kaneo create requires a selected project/board".into();
+                return true;
+            };
+            match kaneo_create_scope(&issue, ctx.panel_ui.issues_project_filter.as_deref()) {
+                Ok((account, project)) => {
+                    start_kaneo_action(KaneoPanelAction::Create { account, project }, ctx)
+                }
+                Err(error) => ctx.model.status = format!("Kaneo create refused: {error}"),
+            }
+            true
+        }
+        'c' | 'L' | 'm' => {
+            let Some(issue) = cursor_issue(ctx) else {
+                return true;
+            };
+            let Some(issue_ref) = kaneo_issue_ref(&issue) else {
+                ctx.model.status = "Kaneo actions require a selected Kaneo task".into();
+                return true;
+            };
+            start_kaneo_action(
+                match key {
+                    'c' => KaneoPanelAction::Comment(issue_ref),
+                    'L' => KaneoPanelAction::Label(issue_ref),
+                    _ => KaneoPanelAction::Move(issue_ref),
+                },
+                ctx,
+            );
+            true
+        }
         'l' => {
             toggle_link(ctx);
             true
