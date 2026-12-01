@@ -86,14 +86,20 @@ pub fn wt_slug(path: &Path) -> String {
     if path.as_os_str().is_empty() {
         return String::new();
     }
-    let label = path
+    // Resolve existing filesystem aliases before deriving the tag. In
+    // particular, a checkout opened through a symlink must share the same log
+    // scope as its registered path. Keep the lexical spelling as a bounded
+    // fallback for paths that are not currently resolvable (for example, a
+    // removed checkout mentioned by a diagnostic).
+    let identity_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let label = identity_path
         .file_name()
         .map(|name| crate::util::slugify(&name.to_string_lossy()))
         .filter(|label| !label.is_empty())
         .unwrap_or_else(|| "worktree".to_string());
     let label: String = label.chars().take(32).collect();
     let max_path_bytes = crate::identity::MAX_IDENTITY_BYTES - 64;
-    let normalized_path: PathBuf = path.components().collect();
+    let normalized_path: PathBuf = identity_path.components().collect();
     match crate::util::native_path_bytes_bounded(&normalized_path, max_path_bytes).and_then(
         |bytes| {
             crate::identity::digest_parts(
@@ -1123,6 +1129,22 @@ mod tests {
             wt_slug(Path::new("/repos/a/wt/")),
             wt_slug(Path::new("/repos/a/wt"))
         );
+    }
+
+    #[test]
+    fn wt_slug_resolves_existing_symlink_aliases() {
+        let root = tmp("wt-alias");
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let alias = root.join("alias");
+        if let Err(error) = crate::fsperm::create_symlink(&checkout, &alias, true) {
+            tracing::debug!(%error, "skipping worktree symlink alias test");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        assert_eq!(wt_slug(&checkout), wt_slug(&alias));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
