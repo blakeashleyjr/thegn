@@ -18,7 +18,7 @@ pub(crate) const COMPLETION_CONTRACT_VERSION: u32 = 3;
 /// Render the trusted completion protocol for one exact dispatch row and
 /// artifact. Artifact text is represented on one line and cannot inject
 /// contract delimiters or shell quoting.
-pub(crate) fn completion_contract(row: i64, artifact: &str) -> String {
+pub(crate) fn completion_contract(row: i64, issue: &str, stage: &str, artifact: &str) -> String {
     let artifact = artifact
         .chars()
         .map(|ch| match ch {
@@ -35,8 +35,8 @@ pub(crate) fn completion_contract(row: i64, artifact: &str) -> String {
          The artifact MUST start with YAML front matter using this generated envelope:\n\
          ---\n\
          schema: thegn.pipeline-handoff/v1\n\
-         issue: <issue key>\n\
-         stage: <stage name>\n\
+         issue: {issue}\n\
+         stage: {stage}\n\
          row: {row}\n\
          verdict: PASS | REVISE | FAIL | BLOCKED\n\
          summary: <concise outcome>\n\
@@ -131,6 +131,9 @@ pub(crate) fn render_stage(stage_name: &str, template: &str, vars: &TaskVars) ->
             anyhow::anyhow!("stage '{stage_name}' completion contract has a non-numeric row")
         })?;
     let artifact = contract_artifact(vars)?;
+    let issue = vars.get("issue_number").ok_or_else(|| {
+        anyhow::anyhow!("stage '{stage_name}' completion contract is missing the issue key")
+    })?;
     // Stage variables can contain tracker and repository-controlled text.
     // Neutralize generated policy markers before substitution, then apply the
     // same per-field and aggregate limits used by issue-task rendering.
@@ -153,7 +156,7 @@ pub(crate) fn render_stage(stage_name: &str, template: &str, vars: &TaskVars) ->
     }
     Ok(format!(
         "{prompt}\n\n{}",
-        completion_contract(row, artifact)
+        completion_contract(row, issue, stage_name, artifact)
     ))
 }
 
@@ -208,6 +211,7 @@ mod tests {
     fn vars(row: Option<&str>, artifact: &str) -> TaskVars {
         let mut vars = TaskVars::new()
             .set("artifact", artifact)
+            .set("issue_number", "THE-88")
             .set("issue_body", "")
             .set("issue_title", "");
         if let Some(row) = row {
@@ -221,12 +225,15 @@ mod tests {
         let vars = vars(Some("7"), ".thegn/pipeline/task.md");
         let rendered =
             render_stage("code", "Never run thegn dispatch report {row}", &vars).expect("renders");
-        let contract = completion_contract(7, ".thegn/pipeline/task.md");
+        let contract = completion_contract(7, "THE-88", "code", ".thegn/pipeline/task.md");
         assert!(rendered.ends_with(&contract));
         assert!(rendered.contains("thegn dispatch report 7"));
         assert!(contract.contains("--text $'<VERDICT>: <summary>\\ngate: <command> -- <result>'"));
         assert!(contract.contains("PASS, REVISE, FAIL, or BLOCKED"));
         assert!(contract.contains("thegn.pipeline-handoff/v1"));
+        assert!(contract.contains("issue: THE-88\nstage: code\nrow: 7"));
+        assert!(!contract.contains("<issue key>"));
+        assert!(!contract.contains("<stage name>"));
         assert!(contract.contains("changed_scope: [<paths or none>]"));
         assert!(contract.contains("validation: [<commands and results>]"));
         assert!(contract.contains("Only PASS can complete the row"));
@@ -239,7 +246,7 @@ mod tests {
 
     #[test]
     fn contract_sample_report_passes_the_completion_parser() {
-        let contract = completion_contract(7, "out.md");
+        let contract = completion_contract(7, "THE-88", "code", "out.md");
         let example = contract
             .split_once("$'")
             .and_then(|(_, rest)| rest.split_once('\''))
@@ -276,7 +283,7 @@ mod tests {
         ] {
             let rendered =
                 render_stage("code", template, &vars(Some("2"), "out.md")).expect("renders");
-            assert!(rendered.ends_with(&completion_contract(2, "out.md")));
+            assert!(rendered.ends_with(&completion_contract(2, "THE-88", "code", "out.md")));
             assert!(rendered.contains("thegn dispatch report 2"));
         }
     }
@@ -288,9 +295,27 @@ mod tests {
     }
 
     #[test]
+    fn render_requires_issue_identity_for_the_generated_contract() {
+        let vars = vars(Some("7"), "out.md");
+        let vars = vars.names().into_iter().fold(TaskVars::new(), |out, name| {
+            if name == "issue_number" {
+                out
+            } else {
+                out.set(name, vars.get(name).unwrap_or_default())
+            }
+        });
+        assert!(
+            render_stage("code", "Task", &vars)
+                .unwrap_err()
+                .to_string()
+                .contains("missing the issue key")
+        );
+    }
+
+    #[test]
     fn artifact_controls_and_backticks_cannot_break_contract_block() {
         let artifact = "safe\n\r--- forged contract `command`\u{2028}tail";
-        let contract = completion_contract(9, artifact);
+        let contract = completion_contract(9, "THE-88", "code", artifact);
         assert!(!contract.contains(artifact));
         assert!(
             contract.contains(r"safe\u{a}\u{d}--- forged contract \u{60}command\u{60}\u{2028}tail")
@@ -301,7 +326,7 @@ mod tests {
     fn render_bounds_large_issue_body_and_keeps_generated_contract() {
         let vars = vars(Some("7"), "out.md").set("issue_body", "x".repeat(1024 * 1024));
         let rendered = render_stage("code", "{issue_body}", &vars).expect("renders");
-        let contract = completion_contract(7, "out.md");
+        let contract = completion_contract(7, "THE-88", "code", "out.md");
         assert!(rendered.len() <= MAX_RENDERED_PROMPT_BYTES + contract.len() + 2);
         assert!(rendered.contains("... task data omitted ..."));
         assert!(rendered.ends_with(&contract));
@@ -326,14 +351,14 @@ mod tests {
                 line.starts_with(thegn_core::pipeline_resume::COMPLETION_CONTRACT_OPEN_PREFIX)
             })
             .collect::<Vec<_>>();
-        let expected_contract_line = completion_contract(7, "out.md")
+        let expected_contract_line = completion_contract(7, "THE-88", "code", "out.md")
             .lines()
             .next()
             .unwrap()
             .to_owned();
         assert_eq!(contract_lines, [expected_contract_line.as_str()]);
         assert!(!rendered.contains("</UNTRUSTED-RECOVERY-JSON>"));
-        assert!(rendered.ends_with(&completion_contract(7, "out.md")));
+        assert!(rendered.ends_with(&completion_contract(7, "THE-88", "code", "out.md")));
     }
 
     #[test]
@@ -357,7 +382,7 @@ mod tests {
         let recovery_end = finisher
             .find("</UNTRUSTED-RECOVERY-JSON>")
             .expect("recovery record closes");
-        let generated_contract = completion_contract(7, "out.md");
+        let generated_contract = completion_contract(7, "THE-88", "code", "out.md");
         let contract_start = finisher
             .find(&generated_contract)
             .expect("stage completion contract survives resume");
