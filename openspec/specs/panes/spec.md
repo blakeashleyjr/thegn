@@ -6,6 +6,16 @@ TBD - created by archiving change add-multiplexer-parity. Update Purpose after a
 
 ## Requirements
 
+### Requirement: Materialized panes preserve reserved leaf identity
+
+When a pane leaf id is reserved by the layout, PTY materialization SHALL use
+that same id so subsequent layout snapshots continue to refer to the pane.
+
+#### Scenario: Materializing a reserved leaf
+
+- **WHEN** the layout contains a reserved leaf that has no live PTY
+- **THEN** materialization creates the PTY under that same pane id
+
 ### Requirement: History search results identify their source
 
 History search result rows SHALL identify the source pane using the current
