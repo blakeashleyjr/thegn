@@ -34,7 +34,7 @@ use std::fmt;
 pub struct ChunkScope {
     /// Exact paths or globs (`*` within a segment, `**` across segments).
     pub files: Vec<String>,
-    /// Sibling chunk names whose scopes may intersect this one.
+    /// Legacy sibling-name hints. Worker-authored values never waive collisions.
     pub overlaps: Vec<String>,
     /// Sibling chunks that must be `done` before this one dispatches.
     pub after: Vec<String>,
@@ -658,19 +658,15 @@ pub enum ScopeVerdict {
 /// Decide whether `new` may dispatch alongside `active`, given the set of
 /// sibling chunk names that are already `done`.
 ///
-/// A sibling conflicts only when its name is NOT in `new.overlaps` (the
-/// architect's blessing suppresses the refusal for that sibling only) and a
-/// file collides. Overlap conflicts are checked against every active sibling
-/// before the `after:` axis, and everything on the winning axis is reported —
-/// the gate is all-or-nothing per dispatch, and the message is the whole
-/// picture.
+/// A sibling conflicts whenever a file collides. Worker-authored `overlaps:`
+/// names are descriptive only and cannot suppress the refusal. Overlap
+/// conflicts are checked against every active sibling before the `after:`
+/// axis, and everything on the winning axis is reported — the gate is
+/// all-or-nothing per dispatch, and the message is the whole picture.
 pub fn verdict(new: &ChunkScope, active: &[ActiveScope], done: &HashSet<String>) -> ScopeVerdict {
     let mut overlaps = Vec::new();
     let mut work = 0usize;
     for (i, sib) in active.iter().enumerate() {
-        if new.overlaps.iter().any(|o| o == &sib.name) {
-            continue;
-        }
         let pairs = match paths_overlap_with_work(&new.files, &sib.files, &mut work) {
             Ok(pairs) => pairs,
             Err(error) => return ScopeVerdict::Unknown(error),
@@ -1238,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overlaps_blessing_suppresses_only_that_sibling() {
+    fn worker_authored_overlaps_do_not_suppress_collisions() {
         let new = ChunkScope {
             files: s(&["lib.rs"]),
             overlaps: s(&["chunk-2"]),
@@ -1250,10 +1246,11 @@ mod tests {
         ];
         match verdict(&new, &actives, &done(&[])) {
             ScopeVerdict::Conflict { overlaps } => {
-                // Only chunk-3 (index 1) is reported; the blessed chunk-2 is
-                // not.
-                assert_eq!(overlaps.len(), 1);
-                assert_eq!(overlaps[0].0, 1);
+                // The worker supplied the exact active sibling name in
+                // frontmatter, but both collisions remain enforced.
+                assert_eq!(overlaps.len(), 2);
+                assert_eq!(overlaps[0].0, 0);
+                assert_eq!(overlaps[1].0, 1);
             }
             other => panic!("expected Conflict, got {other:?}"),
         }

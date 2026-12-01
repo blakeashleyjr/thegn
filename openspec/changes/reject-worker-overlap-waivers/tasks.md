@@ -1,0 +1,4 @@
+- [x] Make `overlaps:` metadata non-authoritative in the pure scope verdict.
+- [x] Add regression coverage for a worker naming a colliding active sibling.
+- [x] Update the agent-orchestration specification and record remaining gaps.
+- [ ] Run the focused core test and core clippy through the Mac build bridge.
