@@ -1630,6 +1630,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn system_key_and_log_cli_terms_open_their_existing_views() {
+        let items = build_command_palette_items(&thegn_core::config::Config::default());
+        for (terms, action) in [
+            (
+                &["keys list", "keys validate", "keys hints"][..],
+                "open-keys",
+            ),
+            (&["logs tail", "logs count"][..], "open-logs"),
+        ] {
+            for term in terms {
+                let mut palette = Palette::new(items.clone());
+                palette.set_query(term);
+                assert!(
+                    palette.matches().iter().any(|item| item.key == action),
+                    "searching {term:?} should offer {action}"
+                );
+            }
+        }
+    }
+
     /// Every palette row is either an `Action` (by `ACTION_SPECS` id) or a
     /// user `[[actions]]` entry — no string-keyed back door that bypasses the
     /// keymap registry, `thegn keys list`, the help ratchet and rebinding.

@@ -28485,6 +28485,34 @@ async fn event_loop<T: Terminal>(
                                 );
                                 focus.zone = crate::focus::Zone::Panel;
                             }
+                            Action::OpenKeys | Action::OpenLogs => {
+                                panel_auto_revealed = None;
+                                if chrome.panel.is_none() {
+                                    want_panel = true;
+                                    panel_forced = cols < layout::PANEL_MIN_COLS;
+                                    chrome = recompute_chrome!();
+                                    need_relayout = true;
+                                }
+                                panel_ui.switch_tab(crate::panel::PanelTab::System);
+                                let section = if matches!(action, Action::OpenKeys) {
+                                    crate::panel::Section::Keys
+                                } else {
+                                    crate::panel::Section::Logs
+                                };
+                                open_panel_section(
+                                    section,
+                                    &mut panel_ui,
+                                    &mut hydration_gen,
+                                    &model_tx,
+                                    &session,
+                                    &waker,
+                                    PanelDocsWiring {
+                                        generation: docs_gen,
+                                        tx: &docs_tx,
+                                    },
+                                );
+                                focus.zone = crate::focus::Zone::Panel;
+                            }
                             Action::Integrate => {
                                 crate::handlers::merge_queue::dispatch_integrate(
                                     current_config.merge_queue.enabled,
@@ -31106,6 +31134,8 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
             | Action::OpenPipelineBoard
             | Action::OpenCalendar
             | Action::OpenShares
+            | Action::OpenKeys
+            | Action::OpenLogs
             | Action::Diff
             | Action::ScrollUp
             | Action::ScrollDown

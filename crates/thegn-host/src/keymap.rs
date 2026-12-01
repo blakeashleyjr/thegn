@@ -241,6 +241,10 @@ pub enum Action {
     StopWorktreeShare,
     /// Open the right panel to the System ▸ Share section and focus it.
     OpenShares,
+    /// Open the System ▸ Keys section and focus it.
+    OpenKeys,
+    /// Open the System ▸ Logs section and focus it.
+    OpenLogs,
     /// Batch-fold the queued worktree branches into the repo's target branch
     /// (`[merge_queue]`, the fold-actor). No agent — the batch path.
     Integrate,
@@ -691,6 +695,8 @@ impl Action {
             Action::ShareWorktreePort => "share-worktree-port",
             Action::StopWorktreeShare => "stop-worktree-share",
             Action::OpenShares => "open-shares",
+            Action::OpenKeys => "open-keys",
+            Action::OpenLogs => "open-logs",
             Action::ToggleNotifications => "toggle-notifications",
             Action::Integrate => "integrate",
             Action::SweepMerged => "sweep-merged",
@@ -864,6 +870,8 @@ impl Action {
             "share-worktree-port" => Action::ShareWorktreePort,
             "stop-worktree-share" => Action::StopWorktreeShare,
             "open-shares" => Action::OpenShares,
+            "open-keys" => Action::OpenKeys,
+            "open-logs" => Action::OpenLogs,
             "toggle-notifications" => Action::ToggleNotifications,
             "integrate" => Action::Integrate,
             "sweep-merged" => Action::SweepMerged,

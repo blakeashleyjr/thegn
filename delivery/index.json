@@ -2686,6 +2686,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-strict-state-host-capture/"
     },
     {
+      "change": "system-diagnostics-discovery",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2536",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Expose keybindings and diagnostic logs in System; Doctor report and confirmed support-bundle UI remain open."
+    },
+    {
       "change": "terminal-lane-dispositions",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
