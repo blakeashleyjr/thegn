@@ -21,6 +21,8 @@ in
       fi
 
       export THEGN_ALACRITTY_CONFIG="$config_file"
+      export THEGN_BATTERIES_ALACRITTY="${alacritty}/bin/alacritty"
+      export THEGN_BATTERIES_FONT_PACKAGE="${firaCodeNerdFont}"
       export FONTCONFIG_FILE="${fontconfig}"
 
       exec "${alacritty}/bin/alacritty" \
