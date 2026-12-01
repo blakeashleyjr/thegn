@@ -29,10 +29,9 @@ __pycache__/
 
 # Machine-local secrets sourced by .envrc (e.g. SPRITES_TOKEN); never committed.
 .envrc.local
-# Local-CI (act) secrets — NIX_GITHUB_TOKEN etc.; see .secrets.example.
+# Local-CI (act) secrets — NIX_GITHUB_TOKEN etc.
 .secrets
 .secrets.*
-!.secrets.example
 # Machine-local provider tokens (e.g. VERCEL_TOKEN for test/vercel-live.sh) and
 # any variant of them, at any depth; only checked-in examples are allowed.
 .env

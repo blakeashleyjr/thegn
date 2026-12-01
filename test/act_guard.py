@@ -669,7 +669,7 @@ def self_test() -> int:
     cases.append(
         (
             "user-actrc-image-must-match-repository-pin",
-            effective_image_refusal(good, [], platform_mappings(actrc_tokens(good))) is None
+            effective_image_refusal(good, [], actrc_tokens(good)) is None
             and "not admitted"
             in (
                 effective_image_refusal(
@@ -730,7 +730,7 @@ def self_test() -> int:
     cases.append(
         (
             "image-pin-refuses-a-different-digest-for-a-pinned-label",
-            "differs from the pin"
+            "not admitted by the pin"
             in (
                 image_refusal(
                     good, ["-P", "ubuntu-latest=img/y:t@sha256:" + "b" * 64]
