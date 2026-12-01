@@ -1091,6 +1091,33 @@ async fn shared_layout_routes_enforce_read_and_write_scopes() {
 }
 
 #[tokio::test]
+async fn shared_layout_update_must_match_the_route_session() {
+    let r = rig(false);
+    let write = token(&r, "write");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout")
+        .header("authorization", format!("Bearer {write}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s2","expected_epoch":"epoch","expected_sequence":0,"panes":["s2"]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "mismatched session must not reach the API"
+    );
+}
+
+#[tokio::test]
 async fn folder_assignment_requires_git_scope_and_reaches_the_control_api() {
     let r = rig(false);
     let read = token(&r, "read");

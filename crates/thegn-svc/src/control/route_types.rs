@@ -27,6 +27,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "—",
         "{session, seq, cols, rows, ansi_b64}",
     ),
+    ("sessions.layout", "—", "LayoutSnapshot"),
+    ("sessions.layout_update", "LayoutUpdate", "LayoutSnapshot"),
     ("sessions.input", "InputBody", "{sent}"),
     ("sessions.resize", "ResizeBody", "{resized}"),
     ("sessions.wait", "WaitBody", "WaitOutcome"),
