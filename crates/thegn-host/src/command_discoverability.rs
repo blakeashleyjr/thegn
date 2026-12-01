@@ -73,7 +73,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn every_public_cli_root_has_a_route_or_explicit_owner() {
+    fn every_public_cli_root_is_classified_for_ui_follow_up() {
         let command = crate::Cli::command();
         let visible: BTreeSet<_> = command
             .get_subcommands()
