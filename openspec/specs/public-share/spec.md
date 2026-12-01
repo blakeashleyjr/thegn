@@ -95,3 +95,57 @@ The planner SHALL serialize server, optional token authentication and one proxy 
 - **AND** IPv6 is unbracketed in the FRP server field and bracketed in a derived host-port URL
 - **AND** a zero configured virtual-host port retains the existing omitted URL suffix behavior
 - **AND** a 63-byte worktree label remains accepted for a TCP proxy name
+
+### Requirement: Isolate public-share client credentials and environment
+
+Direct share clients SHALL start with an empty environment and receive only the
+typed runtime allowlist plus provider-specific values declared by their plan.
+The ambient allowlist SHALL be limited to executable lookup, locale and
+temporary-directory settings; host credentials, home directories, IPC sockets,
+cloud/runtime connection settings and control-plane variables SHALL NOT pass to
+the client. Plan environment and generated credential-file contents SHALL use
+redacted, zeroizing secret wrappers where practical, and credential files SHALL
+be private and removed during failed-start or normal-stop cleanup.
+
+Provider credentials SHALL use a provider-supported non-argv channel. Bore
+secrets SHALL use its `BORE_SECRET` environment variable. FRP tokens SHALL be
+written only to the private generated client configuration file. A provider
+that cannot accept credentials through a supported environment, file, stdin or
+file-descriptor channel SHALL fail closed unless a future explicit unsafe mode
+is approved. Share diagnostics and debug formatting SHALL not include resolved
+credentials.
+
+#### Scenario: Launching a client does not inherit host credentials
+
+- **WHEN** a share client is launched with ambient tracker, model, Git, cloud,
+  signing, IPC or control credentials present
+- **THEN** its environment contains only typed allowlisted runtime keys and
+  provider-specific plan keys
+- **AND** captured argv, environment and diagnostic output contain no unrelated
+  ambient credential
+
+#### Scenario: Provider credential uses its supported channel
+
+- **WHEN** a Bore client is configured with a secret
+- **THEN** its argv contains no secret flag or secret value and the secret is
+  supplied through `BORE_SECRET`
+- **WHEN** an FRP client is configured with a token
+- **THEN** its argv and environment contain no token and the token is present
+  only in its private generated configuration file
+
+#### Scenario: Legacy secret argv configuration is migrated safely
+
+- **WHEN** legacy Bore `extra_args` contains `--secret`, `--secret=…`, `-s` or
+  `-s…`
+- **THEN** planning refuses to launch without echoing the supplied value
+- **AND** the error directs the operator to the dedicated `secret` setting,
+  which resolves to `BORE_SECRET`
+- **AND** an installed Bore client must support `BORE_SECRET`; the client is not
+  retried with an argv secret if the environment channel is unavailable
+
+#### Scenario: Credential files follow share lifecycle
+
+- **WHEN** a generated provider credential file is needed by the client
+- **THEN** it is materialized with private permissions before spawn and removed
+  after a failed start or normal stop
+- **AND** the serialized plan and cleanup diagnostics redact its contents
