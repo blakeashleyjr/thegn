@@ -2221,9 +2221,14 @@ mod spec {
             cols: 39,
             rows: 28,
         };
-        // The empty state names the key that adds one (the old text pointed
-        // only at config.toml while `n` sat undiscoverable two rows below).
-        assert!(text(&content(Section::Hosts, &ctx)).contains("no hosts — n adds one"));
+        // The empty state still exposes placement inspection: plans can help
+        // explain why a worktree has no eligible host, even with no [host.*]
+        // entries configured yet.
+        let rendered = text(&content(Section::Hosts, &ctx));
+        assert!(rendered.contains("no hosts — n adds one"), "{rendered}");
+        for hint in ["n new host", "P worktree plan", "E last decision"] {
+            assert!(rendered.contains(hint), "{hint}: {rendered}");
+        }
     }
 
     #[test]
