@@ -1172,7 +1172,7 @@ jobs:
             fi
           done
   publish-homebrew:
-    if: |
+    if: >-
       always() && github.event_name == 'workflow_dispatch' &&
       (inputs.operation == 'publish-external' ||
       (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
@@ -1193,7 +1193,7 @@ jobs:
           DISPATCH_REF: ${{ github.ref }}
         run: |
           if [ "$DISPATCH_REF" != refs/heads/main ]; then
-            echo "::error::Homebrew publication must be dispatched from the main branch."
+            echo "::error::External publication must be dispatched from the main branch."
             exit 1
           fi
       - name: Validate release tag syntax
