@@ -29,6 +29,29 @@ keeps its existing tolerated-and-warned behavior.
 - **THEN** the section is dropped with the existing one-line config warning and
   the proxy stays disabled
 
+### Requirement: The alpha proxy is source-build-only and resolved beside the host or on PATH
+
+This release's supported `tgproxy` distribution is a source install using
+`cargo install --path crates/thegn-proxy`. The host SHALL resolve an executable
+`tgproxy` beside the running `thegn` binary before searching `PATH`. This
+source-only decision does not claim a packaged release; choosing a packaged
+release reopens the distribution decision recorded by THE-174. The release
+owner accepts the source-install qualification through THE-2267. A source
+install qualifies only when a clean-checkout install and executable discovery
+are evidenced there.
+
+#### Scenario: Source-installed proxy is found beside the host or on PATH
+
+- **WHEN** `tgproxy` is installed beside `thegn`, or is executable on `PATH`
+- **THEN** host launch resolves that executable, preferring the usable sibling
+  to a PATH copy
+
+#### Scenario: Source-only alpha has no installed proxy
+
+- **WHEN** neither location contains an executable `tgproxy`
+- **THEN** proxy status and doctor report that it is not installed and show the
+  source-install command and placement options
+
 ### Requirement: Supervised reloads retain the last working proxy on failure
 
 When an enabled `[model_proxy]` configuration changes, the host supervisor
@@ -307,6 +330,38 @@ The default is off, and entries without the flag are never touched.
 - **WHEN** the same entry launches while the proxy is unreachable
 - **THEN** the agent starts with its normal direct-provider environment and a
   warning notes the skipped routing
+
+### Requirement: Signed attribution protects inference dispatch
+
+OpenAI Chat Completions and Anthropic Messages SHALL accept the attribution key
+from `Authorization: Bearer` or `x-api-key`, verify its host HMAC signature and
+expiry, and reject missing, invalid, or expired keys before budget evaluation
+or upstream dispatch. The host SHALL mint keys for opted-in launches only after
+a challenge response proves the listener's HMAC identity and matching identity
+protocol version. These keys establish the current caller attribution boundary;
+issuer, audience, session revocation, and provenance changes remain separately
+owned work and are not implied here. Health, model-listing, token-estimate,
+metrics, resolved-route, stats, and usage-snapshot endpoints do not consume this
+request attribution key in the current implementation. The sandbox owner
+accepts each enforced backend against THE-2255 evidence; no backend is accepted
+as enforced by this contract alone. The listener defaults to loopback; a
+non-loopback address is currently accepted with a doctor/config warning, so
+these auxiliary routes have no remote access-control guarantee. A release
+MUST NOT advertise remote exposure as protected without a separate access
+control boundary and backend-specific evidence.
+
+#### Scenario: Invalid attribution never reaches an upstream
+
+- **WHEN** an inference request omits its attribution key or presents a
+  malformed, incorrectly signed, or expired key
+- **THEN** the proxy rejects it and does not dispatch to a provider
+
+#### Scenario: Host refuses an untrusted or incompatible listener
+
+- **WHEN** an opted-in agent launch probes a listener that cannot prove the
+  host secret or reports a different identity protocol version
+- **THEN** the host skips proxy environment injection and launches the agent
+  with its normal direct-provider environment
 
 ### Requirement: Proxy spend is visible in the usage surfaces
 
