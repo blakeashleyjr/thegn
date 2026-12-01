@@ -144,15 +144,36 @@ if [[ ! -x $bin ]]; then
 fi
 
 app="$dest/$name.app"
-version_output="$("$bin" --version 2>/dev/null)" || {
+version_output="$(
+  python3 - "$bin" 2>/dev/null <<'PY'
+import re
+import subprocess
+import sys
+
+try:
+    output = subprocess.run(
+        [sys.argv[1], "--version"], check=True, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ).stdout
+except (OSError, subprocess.CalledProcessError):
+    raise SystemExit(1)
+
+# The executable emits one line, normally terminated by one LF. Remove only
+# that protocol newline so extra blank lines and NUL bytes cannot disappear in
+# shell command substitution and turn malformed output into a valid version.
+if output.endswith(b"\n"):
+    output = output[:-1]
+if b"\n" in output or b"\r" in output:
+    raise SystemExit(1)
+if not re.fullmatch(rb"thegn ([0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?)", output):
+    raise SystemExit(1)
+sys.stdout.buffer.write(output)
+PY
+)" || {
   echo "make-app.sh: could not read version from $bin" >&2
   exit 1
 }
-if [[ ! $version_output =~ ^thegn\ ([0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?)$ ]]; then
-  echo "make-app.sh: unsupported version output from $bin" >&2
-  exit 1
-fi
-version="${BASH_REMATCH[1]}"
+version="${version_output#thegn }"
 # CFBundleVersion must be numeric-dotted; a pre-release suffix (0.1.0-alpha.2)
 # is only legal in CFBundleShortVersionString.
 short_version="$version"

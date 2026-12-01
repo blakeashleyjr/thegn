@@ -366,6 +366,7 @@ fi
 for bad_version in \
   'thegn 1.2.3</string><key>Injected</key><string>yes' \
   $'thegn 1.2.3\n2.0' \
+  $'thegn 1.2.3\n' \
   'thegn 1.2.3-alpha</string>'; do
   version_dest="$tmp/rejected-version-${RANDOM}"
   if FAKE_VERSION="$bad_version" run_make_app --bin "$mac_bin/versioned-thegn" --dest "$version_dest" >/dev/null 2>&1; then
