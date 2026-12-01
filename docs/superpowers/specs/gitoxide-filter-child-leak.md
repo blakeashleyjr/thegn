@@ -1,72 +1,29 @@
-# Upstream report draft — gix-filter leaks a filter-driver child
+# Upstream follow-up draft — `handle_io_err` still drops a filter child
 
-**Status:** drafted, not submitted. Intended for
-<https://github.com/GitoxideLabs/gitoxide/issues>. See THE-701.
+**Status:** drafted, not submitted. Intended as a follow-up to
+[gitoxide issue #2947](https://github.com/GitoxideLabs/gitoxide/issues/2947),
+which was closed by [PR #2946](https://github.com/GitoxideLabs/gitoxide/pull/2946).
+Blake owns posting it.
 
-Submitting this is a call for a human: it posts to another project's tracker
-under your name. The text below is ready to paste.
+Posting to another project's tracker is an external action. The text below is
+ready to paste as a comment on #2947, or as a new issue if maintainers prefer a
+separate report.
 
 ---
 
-## Title
+## Suggested title
 
-`gix-filter`: a long-running `process` driver's child is never waited on, leaving a zombie per use
+`gix-filter`: `handle_io_err` still drops a process-filter child without waiting
 
-## Body
+## Suggested body
 
-### Summary
-
-`gix_filter::driver` leaks its child processes in two distinct places. A caller
-that diffs or checks out paths through a `filter.<name>.process` driver
-accumulates one zombie per operation, for the life of the process.
-
-Found in production: a long-running TUI that diffs worktrees against `HEAD`
-accumulated **4,408 zombie `git-lfs` processes over three days**, taking the
-machine's process table to 5,274 entries. System load sat at 10–13 while `top`
-reported 45% idle, because processes were queuing rather than competing for CPU.
-I/O pressure `full avg10` was 7.94; closing the one process dropped it to 0.00
-and the process table to 906.
-
-The global git config in question is the ordinary one git-lfs installs:
-
-```ini
-[filter "lfs"]
-	clean = git-lfs clean -- %f
-	smudge = git-lfs smudge -- %f
-	process = git-lfs filter-process
-	required = true
-```
-
-Versions: `gix` 0.84, `gix-filter` 0.31, `gix-diff` 0.64. Linux.
-
-### Leak 1 — `State` drop does not wait
-
-`driver::State::running` holds `process::Client`s, each owning a
-`std::process::Child`. Dropping the `State` drops the clients, and **`Child` does
-not wait on drop** — so each child is left unreaped.
-
-The doc comment on that field states the opposite:
+Thanks for fixing the general `State` drop path in #2946. I checked the current
+upstream `main` after that change: the `State` lifecycle docs now describe
+best-effort waiting on drop, but `driver::apply::handle_io_err` still removes
+and drops a `process::Client` directly ([current source](https://github.com/GitoxideLabs/gitoxide/blob/main/gix-filter/src/driver/apply.rs#L1526)):
 
 ```rust
-/// Note that these processes are expected to shut-down once their stdin/stdout are dropped, so nothing else
-/// needs to be done to clean them up after drop.
-running: HashMap<BString, process::Client>,
-```
-
-Closing the pipes makes the child **exit**; it does not make it **waited on**. An
-exited, unwaited child is a zombie. The comment reads as an assurance that no
-cleanup is required, which is how a caller ends up not calling `shutdown()`.
-
-This one is at least reachable from outside: `State::shutdown(Mode::WaitForProcesses)`
-does the right thing, and a caller who knows to call it is fine. Worth correcting
-the comment either way, since it currently says they don't need to.
-
-### Leak 2 — `handle_io_err` drops the client on the floor
-
-`src/driver/apply.rs`:
-
-```rust
-pub(crate) fn handle_io_err(err: &std::io::Error, running: &mut HashMap<BString, process::Client>, process: &BStr) {
+pub(super) fn handle_io_err(err: &std::io::Error, running: &mut ProcessMap, process: &BStr) {
     if matches!(
         err.kind(),
         std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
@@ -76,60 +33,55 @@ pub(crate) fn handle_io_err(err: &std::io::Error, running: &mut HashMap<BString,
 }
 ```
 
-The client is removed from `running` and dropped. It can therefore never reach
-`shutdown()`, so **this path is not fixable by the caller at all** — there is no
-API that reaches the client once it has been removed.
+`Client` owns a `std::process::Child`, and `Child` does not wait on drop. Since
+the entry is removed before it is dropped, it is no longer present for the
+process-map drop fallback added in #2946 or for `State::shutdown()`. On Unix,
+the failed filter can therefore remain as an unreaped zombie. This path is
+particularly relevant for drivers that implement only `process`, or whose
+`process` is used instead of a non-required one-shot filter.
 
-This is the path a misbehaving or mismatched filter takes, which is exactly when
-the leak rate is highest.
+This is separate from the general state-drop leak fixed by #2946. In the thegn
+worktree, `gix-filter` 0.31.0 reproduced five zombies after five worktree diffs
+with a deliberately invalid `cat` process filter. Calling
+`shutdown(WaitForProcesses)` during cache drop reaped zero: the state had
+already lost those clients in `handle_io_err`.
 
-### Reproduction
+### Minimal reproduction
 
-A driver that fails the long-running handshake exercises leak 2 directly. `cat`
-is enough:
+In a disposable repository, configure a process-only filter:
 
 ```sh
+printf 'tracked content\n' > tracked.txt
+git add tracked.txt
+git commit -m seed
 git config filter.tgtest.process cat
-git config filter.tgtest.required true
-echo 'tracked.txt filter=tgtest' > .gitattributes
+printf 'tracked.txt filter=tgtest\n' > .gitattributes
+printf 'changed content\n' > tracked.txt
 ```
 
-Then run five worktree diffs through `gix`'s `diff_resource_cache(Mode::ToGit, …)`
-and count children of the test process. Observed, with
-`State::shutdown(Mode::WaitForProcesses)` called on drop of the resource cache:
+Run five worktree diffs using gix's `diff_resource_cache(Mode::ToGit, …)` and
+inspect the test process's children on Linux. `cat` exits without completing
+the long-running filter handshake, driving the `UnexpectedEof` handling path.
+With gix-filter 0.31.0, the observed result was five unreaped `cat` children in
+state `Z`; shutting down the resource cache afterwards reported zero reaped.
 
-```
-5 unreaped child process(es): [("Z", "cat"), ("Z", "cat"), ("Z", "cat"), ("Z", "cat"), ("Z", "cat")]
-```
+### Requested change
 
-The shutdown itself reports `reaped 0 process(es): []` — the state is already
-empty, because `handle_io_err` took the client first.
+Please retire the client's protocol pipes and wait on its child, or transfer it
+to a reaper that will do both, instead of dropping the removed client. A
+regression test should exercise both `BrokenPipe` and `UnexpectedEof` cleanup
+and verify that the removed child is eventually waited on.
 
-### Suggested fix
+The broader leak from dropping a populated state and its misleading lifecycle
+comment appear addressed by #2946; this report is only for the still-untracked
+client removed on the I/O-error path.
 
-1. `handle_io_err` should wait on the client (or hand it to something that will)
-   rather than dropping it.
-2. Correct the `State::running` doc comment: closing the pipes is not waiting,
-   and `shutdown()` is required.
+---
 
-Optionally, making `State`'s `Drop` wait would close the general case for callers
-who forget, at the cost of blocking in a destructor — reasonable to reject, but
-then the comment above really has to change.
+## Downstream follow-up
 
-### Workaround in use
-
-Prefer the one-shot program when a driver declares both, which is the shape
-git-lfs installs. `gix` keeps and waits that child
-(`driver.required.then_some((child, command))` in `driver::apply`), so no
-persistent process is spawned and neither leak applies:
-
-```rust
-for driver in &mut cache.filter.worktree_filter.options_mut().drivers {
-    if driver.required && driver.clean.is_some() {
-        driver.process = None;
-    }
-}
-```
-
-Only safe for a `required` driver — for a non-required one the one-shot child is
-discarded unwaited too, which trades one leak per _diff_ for one per _blob_.
+After a gix release includes a fix for this I/O-error path, revisit
+`prefer_oneshot_filters` in `crates/thegn-svc/src/git/native_diff.rs`. It is a
+real behavior choice because it gives up `delay` batching; the thegn workaround
+was added to avoid the filter-child leaks. Preserve or remove it based on the
+released gix behavior and diff semantics.
