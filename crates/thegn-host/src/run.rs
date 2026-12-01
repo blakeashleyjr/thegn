@@ -2550,6 +2550,23 @@ pub(crate) enum SwitchStart {
     NeedsCold,
 }
 
+/// Resolve the region's synthetic `tab:<worktree-name>` key through the same
+/// active-worktree selection used by the host loop and isolated workload.
+pub(crate) fn activate_worktree_tab_key(session: &mut crate::session::Session, key: &str) -> bool {
+    let Some(name) = key.strip_prefix("tab:") else {
+        return false;
+    };
+    let Some(index) = session
+        .worktrees
+        .iter()
+        .position(|group| group.name == name)
+    else {
+        return false;
+    };
+    session.switch_to(index);
+    true
+}
+
 /// Switch the active workspace to `target` (optionally landing on the named
 /// group), keeping the outgoing workspace's panes alive in `pool`.
 ///
@@ -23392,15 +23409,11 @@ async fn event_loop<T: Terminal>(
                                             chrome.center,
                                         );
                                     }
-                                } else if let Some(name) = key.strip_prefix("tab:")
-                                    && let Some(i) =
-                                        session.worktrees.iter().position(|g| g.name == name)
-                                {
+                                } else if activate_worktree_tab_key(&mut session, &key) {
                                     switch_at = Some((
                                         std::time::Instant::now(),
                                         crate::perf::SwitchKind::Worktree,
                                     ));
-                                    session.switch_to(i);
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
                                     reconcile_drawer_runtime(
