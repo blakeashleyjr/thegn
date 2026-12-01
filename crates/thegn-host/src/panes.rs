@@ -718,11 +718,10 @@ fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestore
 }
 
 impl Panes {
-    /// Spawn into a layout leaf whose identity was already acknowledged by
-    /// the layout authority. Normal pane allocation is monotonic, so a
-    /// reserved leaf must temporarily be the allocator's next id; otherwise
-    /// materialization remaps the acknowledged tree and later snapshots to a
-    /// different pane. The high-water mark is restored afterwards.
+    /// Spawn a PTY under its reserved layout leaf id. Normal pane allocation
+    /// is monotonic, so a reserved leaf must temporarily be the allocator's
+    /// next id; otherwise materialization would bind the tree to a different
+    /// pane. The high-water mark is restored afterwards.
     pub(crate) fn spawn_for_leaf(
         &mut self,
         leaf: u32,
@@ -1254,7 +1253,7 @@ impl Panes {
     }
 
     /// Finish materialization with pre-resolved launch specs: spawn a pane per
-    /// missing leaf and remap the tree's leaf ids + focused id onto them. Spec
+    /// missing leaf under that leaf's existing id. Spec
     /// resolution (sandbox ensure, DB lookups — potentially SLOW: a wedged
     /// podman pulls an image) happens off-thread via the loop's spec channel;
     /// this half is openpty+exec only, safe on the loop. `worktree` is the
@@ -1322,7 +1321,7 @@ impl Panes {
         let mut reattached: std::collections::HashSet<u32> = std::collections::HashSet::new();
         // A leaf explicitly closed while its spec batch was in flight is no
         // longer in the tree: spawning for its departed id would orphan the
-        // fresh pane (the remap below would find no leaf to attach it to).
+        // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
         for (old, spec) in specs {
             if !leaves.contains(old) {
@@ -1588,9 +1587,9 @@ impl Panes {
                         "materialize spawn failed: {line}"
                     );
                     // Roll back the panes this call already spawned for earlier
-                    // leaves (THE-2004): the tree is not remapped on this path,
-                    // so no leaf references them and they would be orphaned live
-                    // shells. A pane that reattached a pre-existing daemon or
+                    // leaves (THE-2004): the materialization batch did not
+                    // complete, so the caller can retry the still-unbacked
+                    // leaves. A pane that reattached a pre-existing daemon or
                     // native session is detached (`detach_pane`), so that
                     // session stays alive for the next reattach; a freshly
                     // opened pane takes the explicit-close teardown
@@ -1616,7 +1615,7 @@ impl Panes {
         );
         // The fork happened: move each spawned leaf's pending tracker (keyed
         // by the missing leaf id) into the pane-keyed map, so the card
-        // follows the pane — the leaf id becomes the pane id on remap below.
+        // follows the pane. The leaf id is also the pane id.
         // `started` is kept, so the 30 s bound still counts from the kick.
         // A fresh SHELL pane without a pending tracker (a prewarm fork skipped
         // the kick) still waits for its first prompt as far as the user can
@@ -1839,22 +1838,6 @@ mod tests {
     use super::*;
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
-
-    #[test]
-    fn materialization_keeps_the_acknowledged_leaf_identity() {
-        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1);
-        let mut panes = Panes::new(tx);
-        panes.next_id = 90;
-        let id = panes
-            .spawn_for_leaf(17, |panes| {
-                let id = panes.next_id;
-                panes.next_id += 1;
-                Ok(id)
-            })
-            .expect("reserved leaf should be allocated directly");
-        assert_eq!(id, 17);
-        assert_eq!(panes.next_id, 90);
-    }
 
     #[test]
     fn local_terminal_nix_daemon_auto_default_is_nixos_only_and_explicit_values_win() {
@@ -2321,17 +2304,16 @@ mod tests {
     #[test]
     fn materialize_mid_batch_spawn_failure_errs_and_leaves_tree_and_focus_untouched() {
         // Leaf 0 has a valid spec, leaf 1 names a program that cannot exec. The
-        // failure returns before the post-loop remap, so the tree and focus must
-        // be the original ids. Materialize reads the remembered agent from
+        // failure must roll back the first live PTY and leave the tree and focus
+        // on their reserved ids. Materialize reads the remembered agent from
         // the state DB, so keep that read off the real state root.
         let _state = crate::testenv::IsolatedState::new();
         let mut session = one_tab_session();
         let path = session.worktrees[0].path.clone();
         let tab = &mut session.worktrees[0].tabs[0];
         let first = tab.center.pane_ids()[0];
-        // Far from `Panes::new`'s first fresh id (1): an adjacent leaf id
-        // collides with the id the first leaf's pane is given, and the batch
-        // then skips this leaf as "raced a direct spawn" instead of failing it.
+        // Keep the second id far from the allocator's initial high-water mark
+        // to exercise materialization of a reserved leaf id.
         let second = first + 1000;
         assert!(tab.center.split(first, crate::center::Dir::Row, second));
         tab.focused_pane = first;
@@ -2363,7 +2345,7 @@ mod tests {
         assert_eq!(
             tab.center.pane_ids(),
             vec![first, second],
-            "the tree is not remapped after a partial batch"
+            "the tree keeps its reserved ids after a partial batch"
         );
         assert_eq!(tab.focused_pane, first, "focus is not remapped");
         // THE-2004: the first leaf's freshly spawned pane is rolled back, not
@@ -2403,10 +2385,8 @@ mod tests {
         assert_eq!(panes.table.len(), 1);
         let ids = tab.center.pane_ids();
         assert_eq!(ids.len(), 1);
-        assert!(
-            panes.table.contains_key(&ids[0]),
-            "leaf maps to a live pane"
-        );
+        assert_eq!(ids[0], leaf, "materialization keeps the reserved leaf id");
+        assert!(panes.table.contains_key(&leaf), "leaf maps to a live pane");
     }
 
     #[test]
@@ -2532,7 +2512,7 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.sandbox.enabled = false;
         // Two-phase materialize: resolve a shell launch spec per missing leaf
-        // (the loop does this off-thread), then spawn + remap on the tree.
+        // (the loop does this off-thread), then spawn under the leaf's id.
         let specs: Vec<(u32, crate::agent::LaunchSpec)> = panes
             .missing_leaves(&session.worktrees[0].tabs[0])
             .into_iter()

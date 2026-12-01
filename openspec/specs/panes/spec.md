@@ -6,33 +6,15 @@ TBD - created by archiving change add-multiplexer-parity. Update Purpose after a
 
 ## Requirements
 
-### Requirement: Normal pane intents are ordered and workspace-bound
+### Requirement: Materialized panes preserve reserved leaf identity
 
-Normal split and center-focus intents, including pointer focus, SHALL pass
-through one FIFO per live workspace binding. A reply from an earlier workspace
-incarnation SHALL be ignored, including after switching away and back. A
-definite refusal SHALL be surfaced without retrying; an ambiguous result SHALL
-be reconciled from the authoritative layout snapshot without replaying the
-intent. The acknowledged leaf id SHALL remain the same through PTY
-materialization and subsequent layout snapshots, and one acknowledged split
-SHALL claim at most one PTY creation.
+When a pane leaf id is reserved by the layout, PTY materialization SHALL use
+that same id so subsequent layout snapshots continue to refer to the pane.
 
-#### Scenario: Rapid split and focus
+#### Scenario: Materializing a reserved leaf
 
-- **WHEN** a split and focus arrive in quick succession
-- **THEN** the focus is applied only after the split in input order
-
-#### Scenario: A late reply crosses a workspace switch
-
-- **WHEN** a reply from an earlier workspace binding arrives after switching
-  away, including after switching back to the same workspace
-- **THEN** the reply is ignored and cannot alter the current layout
-
-#### Scenario: Lost acknowledgement is reconciled
-
-- **WHEN** a split acknowledgement is ambiguous but the authoritative snapshot
-  contains its leaf
-- **THEN** the leaf is materialized once and the intent is not replayed
+- **WHEN** the layout contains a reserved leaf that has no live PTY
+- **THEN** materialization creates the PTY under that same pane id
 
 ### Requirement: History search results identify their source
 
