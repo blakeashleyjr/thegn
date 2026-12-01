@@ -713,6 +713,23 @@ pub(crate) fn status_note(status: PreviewStatus) -> &'static str {
     }
 }
 
+/// Remote placements do not yet have a client-reachable private preview
+/// transport. Never hand their loopback URLs to the local browser or clipboard
+/// as though they referred to the browser client's loopback interface.
+pub(crate) fn unavailable_action_message(
+    preview_selected: bool,
+    placement: Option<&str>,
+) -> Option<String> {
+    if !preview_selected {
+        return None;
+    }
+    placement.map(|kind| {
+        format!(
+            "Private browser preview is unavailable for {kind} placement; open the app from a browser on that host"
+        )
+    })
+}
+
 /// Whether this local worktree's pane can be reached through host loopback.
 /// An empty observed backend is the ordinary never-sandboxed host case when
 /// sandboxing is disabled; with sandboxing enabled it is trusted only after a
@@ -893,6 +910,18 @@ mod tests {
         ));
         assert!(!probe_allowed("", Some("ssh"), false, Network::Host, true));
         assert!(!probe_allowed("bwrap", None, true, Network::None, true));
+    }
+
+    #[test]
+    fn remote_preview_actions_explain_that_loopback_is_not_client_reachable() {
+        assert_eq!(
+            unavailable_action_message(true, Some("ssh")).as_deref(),
+            Some(
+                "Private browser preview is unavailable for ssh placement; open the app from a browser on that host"
+            )
+        );
+        assert_eq!(unavailable_action_message(false, Some("ssh")), None);
+        assert_eq!(unavailable_action_message(true, None), None);
     }
 
     #[test]

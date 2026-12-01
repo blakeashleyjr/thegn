@@ -24835,44 +24835,64 @@ async fn event_loop<T: Terminal>(
                                             // Enter copies the focused preview/forward URL.
                                             // Snapshot the preview before re-arming so the
                                             // copied target keeps the status the user saw.
-                                            if panel_ui.cursor == 0 {
-                                                let worktree = model
-                                                    .preview
-                                                    .as_ref()
-                                                    .map(|preview| preview.worktree.clone());
-                                                if let Some(worktree) = worktree {
-                                                    // A missing supervisor target is
-                                                    // unavailable: do not leave a stale
-                                                    // preview that would open anyway.
-                                                    model.preview =
-                                                        preview_supervisor.open_view(&worktree);
-                                                }
-                                            }
-                                            if let Some(url) =
-                                                forward_url_at(&model, panel_ui.cursor)
-                                                    .map(str::to_owned)
+                                            if panel_ui.cursor == 0
+                                                && let Some(message) =
+                                                    crate::preview::unavailable_action_message(
+                                                        model.preview.is_some(),
+                                                        model.active_placement_kind.as_deref(),
+                                                    )
                                             {
-                                                pending_clipboard_oob
-                                                    .offer(crate::copymode::osc52(&url), |bytes| {
-                                                        writer.try_submit_host_clipboard(bytes)
-                                                    });
-                                                model.status = match crate::clipboard::copy(&url) {
-                                                    Ok(()) => "Copying link to clipboard…".into(),
-                                                    Err(error) => {
-                                                        format!("Clipboard copy failed: {error}")
+                                                model.status = message;
+                                            } else {
+                                                if panel_ui.cursor == 0 {
+                                                    let worktree = model
+                                                        .preview
+                                                        .as_ref()
+                                                        .map(|preview| preview.worktree.clone());
+                                                    if let Some(worktree) = worktree {
+                                                        // A missing supervisor target is
+                                                        // unavailable: do not leave a stale
+                                                        // preview that would open anyway.
+                                                        model.preview =
+                                                            preview_supervisor.open_view(&worktree);
                                                     }
-                                                };
-                                                if panel_ui.cursor == 0
-                                                    && let Some(preview) = &model.preview
-                                                {
-                                                    model.status.push_str(
-                                                        crate::preview::status_note(preview.status),
-                                                    );
                                                 }
-                                            } else if model.preview.is_some()
-                                                && panel_ui.cursor == 0
-                                            {
-                                                model.status = "Preview target unavailable".into();
+                                                if let Some(url) =
+                                                    forward_url_at(&model, panel_ui.cursor)
+                                                        .map(str::to_owned)
+                                                {
+                                                    pending_clipboard_oob.offer(
+                                                        crate::copymode::osc52(&url),
+                                                        |bytes| {
+                                                            writer.try_submit_host_clipboard(bytes)
+                                                        },
+                                                    );
+                                                    model.status =
+                                                        match crate::clipboard::copy(&url) {
+                                                            Ok(()) => {
+                                                                "Copying link to clipboard…".into()
+                                                            }
+                                                            Err(error) => {
+                                                                format!(
+                                                                    "Clipboard copy failed: {error}"
+                                                                )
+                                                            }
+                                                        };
+                                                    if panel_ui.cursor == 0
+                                                        && let Some(preview) = &model.preview
+                                                    {
+                                                        model.status.push_str(
+                                                            crate::preview::status_note(
+                                                                preview.status,
+                                                            ),
+                                                        );
+                                                    }
+                                                } else if model.preview.is_some()
+                                                    && panel_ui.cursor == 0
+                                                {
+                                                    model.status =
+                                                        "Preview target unavailable".into();
+                                                }
                                             }
                                         }
                                         Section::Ci => {
@@ -25838,41 +25858,51 @@ async fn event_loop<T: Terminal>(
                         }
                         // -- forward: open the focused preview in the browser --
                         (Section::Forward, KeyCode::Char('o')) => {
-                            // Re-arm after snapshotting: the opened URL and its
-                            // feedback keep the source/status of the selected
-                            // target, while a fresh probe may update them later.
-                            if panel_ui.cursor == 0 {
-                                let worktree = model
-                                    .preview
-                                    .as_ref()
-                                    .map(|preview| preview.worktree.clone());
-                                if let Some(worktree) = worktree {
-                                    // A missing supervisor target is unavailable: do
-                                    // not leave a stale preview that would open.
-                                    model.preview = preview_supervisor.open_view(&worktree);
-                                }
-                            }
-                            if let Some(url) =
-                                forward_url_at(&model, panel_ui.cursor).map(str::to_owned)
+                            if panel_ui.cursor == 0
+                                && let Some(message) = crate::preview::unavailable_action_message(
+                                    model.preview.is_some(),
+                                    model.active_placement_kind.as_deref(),
+                                )
                             {
-                                model.status = crate::actions::open_status(
-                                    crate::actions::open_url_with(
-                                        &url,
-                                        &current_config.forward.browser,
-                                    ),
-                                    || "Opened preview in browser".to_string(),
-                                );
-                                if panel_ui.cursor == 0
-                                    && let Some(preview) = &model.preview
-                                {
-                                    model
-                                        .status
-                                        .push_str(crate::preview::status_note(preview.status));
-                                }
+                                model.status = message;
+                                true
                             } else {
-                                model.status = "No preview selected".into();
+                                // Re-arm after snapshotting: the opened URL and its
+                                // feedback keep the source/status of the selected
+                                // target, while a fresh probe may update them later.
+                                if panel_ui.cursor == 0 {
+                                    let worktree = model
+                                        .preview
+                                        .as_ref()
+                                        .map(|preview| preview.worktree.clone());
+                                    if let Some(worktree) = worktree {
+                                        // A missing supervisor target is unavailable: do
+                                        // not leave a stale preview that would open.
+                                        model.preview = preview_supervisor.open_view(&worktree);
+                                    }
+                                }
+                                if let Some(url) =
+                                    forward_url_at(&model, panel_ui.cursor).map(str::to_owned)
+                                {
+                                    model.status = crate::actions::open_status(
+                                        crate::actions::open_url_with(
+                                            &url,
+                                            &current_config.forward.browser,
+                                        ),
+                                        || "Opened preview in browser".to_string(),
+                                    );
+                                    if panel_ui.cursor == 0
+                                        && let Some(preview) = &model.preview
+                                    {
+                                        model
+                                            .status
+                                            .push_str(crate::preview::status_note(preview.status));
+                                    }
+                                } else {
+                                    model.status = "No preview selected".into();
+                                }
+                                true
                             }
-                            true
                         }
                         // -- share: open in browser / stop the highlighted one.
                         (Section::Share, KeyCode::Char('o')) => {
