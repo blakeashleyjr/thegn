@@ -19,7 +19,7 @@ contexts:
     panel:telemetry,
     panel:keys#share-forward-media-telemetry-keys,
   ]
-actions: [focus-panel, toggle-panel, open-repo-map]
+actions: [focus-panel, toggle-panel, open-repo-map, open-keys, open-logs]
 ---
 
 # Right panel
@@ -143,6 +143,9 @@ default, and to "all worktrees" when widened. Global (untagged) entries always
 show; entries with a legacy or unbound worktree tag appear only when widened,
 and the detail view labels them (legacy tag, not tied to any worktree; unbound,
 path too long to identify).
+
+Use the command palette to search `keys` or `logs` to open the corresponding
+System section directly (`open-keys` and `open-logs`).
 
 The header's error and warning counts use the same scope as the rows shown, so
 another worktree's errors no longer appear in this worktree's header. Widened to
