@@ -1351,10 +1351,15 @@ _apply-backend backend="":
 demo-script *args:
     bash test/demo/demo.sh {{args}}
 
+# Post-process a Muse/asciinema capture with the checked-in overlay recipe.
+demo-postprocess *args:
+    python3 test/demo/postprocess.py {{args}}
+
 # Hermetic: validate the demo steps file and driver WITHOUT launching thegn or muse.
 demo-script-check:
     python3 -B test/demo/check_demo.py --selftest
     python3 -B test/demo/check_demo.py
+    python3 -B test/demo/postprocess.py --selftest
 
 # Dogfood the local merge queue (the fold-actor): same isolated state root as
 # `start`, but with `[merge_queue]` switched on via --set overrides (no daily
