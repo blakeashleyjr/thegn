@@ -1,9 +1,10 @@
 //! Git backend seam. `gix` serves local reads: status, diff totals and per-file
 //! entries through `native_diff`, refs, and log. The git CLI serves writes and
 //! every remote/provider `GitLoc` (gix is local-only), and falls back when
-//! native diff cannot represent a path. The `model_scan` and `diff_files`
-//! groups in `benches/git_hot.rs` measure gix against the CLI; this doc reports
-//! no benchmark numbers.
+//! native diff cannot represent a path. The `model_scan` and `diff_operations`
+//! groups in `benches/git_hot.rs` compare gix with the CLI for status and
+//! numstat; file preview measures the CLI-backed route used by both backends.
+//! This doc reports no benchmark numbers.
 
 use anyhow::{Context, Result};
 use std::path::Path;

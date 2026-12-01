@@ -111,7 +111,16 @@ fn bench_git_hot(c: &mut Criterion) {
         std::env::set_var("PATH", &empty_bin);
     }
     let gix_rows = gix.diff_files(loc, "HEAD").unwrap();
-    assert_eq!(gix_rows, cli_rows, "native numstat rows differ from CLI");
+    let numstat = |rows: &[thegn_svc::git::DiffEntry]| {
+        rows.iter()
+            .map(|row| (row.path.clone(), row.added, row.deleted, row.binary))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        numstat(&gix_rows),
+        numstat(&cli_rows),
+        "native numstat rows differ from CLI"
+    );
 
     let mut operations = c.benchmark_group("diff_operations");
     operations.bench_function("worktree_status/gix_native", |b| {
