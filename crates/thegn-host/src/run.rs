@@ -18317,7 +18317,8 @@ async fn event_loop<T: Terminal>(
                             // content-click path uses — and clear the hint.
                             focus.zone = crate::focus::Zone::Center;
                             if let Some(tab) = session.active_tab_mut() {
-                                tab.focus_pane(dragged);
+                                let op = crate::session::SessionOp::FocusPane { pane: dragged };
+                                let _ = tab.apply_op(&op);
                             }
                             model.status.clear();
                         } else {
@@ -19004,7 +19005,8 @@ async fn event_loop<T: Terminal>(
                         }
                         focus.zone = crate::focus::Zone::Center;
                         if let Some(tab) = session.active_tab_mut() {
-                            tab.focus_pane(id);
+                            let op = crate::session::SessionOp::FocusPane { pane: id };
+                            let _ = tab.apply_op(&op);
                         }
                         // Anchor in absolute grid lines (screen row - viewport
                         // offset) so the selection stays glued to its content as
@@ -27344,12 +27346,7 @@ async fn event_loop<T: Terminal>(
                                             match spawned {
                                                 Ok(new) => {
                                                     if let Some(tab) = session.active_tab_mut() {
-                                                        let op = crate::session::SessionOp::SplitPane {
-                                                            pane: focused,
-                                                            dir,
-                                                            new,
-                                                        };
-                                                        if tab.apply_op(&op) {
+                                                        if tab.split_focused(dir, new) {
                                                             need_relayout = true;
                                                         } else {
                                                             panes.table.remove(&new);
@@ -29052,13 +29049,17 @@ async fn event_loop<T: Terminal>(
                                     dirty = true;
                                     continue;
                                 }
+                                let split_target = session
+                                    .active_tab()
+                                    .map(|t| t.focused_pane)
+                                    .unwrap_or(focused);
                                 let dir = session
                                     .active_tab()
                                     .and_then(|t| {
                                         t.center
                                             .layout(chrome.center)
                                             .into_iter()
-                                            .find(|(id, _)| *id == focused)
+                                            .find(|(id, _)| *id == split_target)
                                             .map(|(_, r)| smart_split_dir(r.cols, r.rows))
                                     })
                                     .unwrap_or(crate::center::Dir::Row);
@@ -29067,12 +29068,7 @@ async fn event_loop<T: Terminal>(
                                 // any SpecError/halt). No on-loop launch_spec.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    let op = crate::session::SessionOp::SplitPane {
-                                        pane: focused,
-                                        dir,
-                                        new,
-                                    };
-                                    if tab.apply_op(&op) {
+                                    if tab.split_focused(dir, new) {
                                         need_relayout = true;
                                     } else {
                                         panes.table.remove(&new);
@@ -29342,12 +29338,7 @@ async fn event_loop<T: Terminal>(
                                 // shell off-thread + surfaces any SpecError/halt.
                                 let new = panes.reserve_ids(1);
                                 if let Some(tab) = session.active_tab_mut() {
-                                    let op = crate::session::SessionOp::SplitPane {
-                                        pane: focused,
-                                        dir,
-                                        new,
-                                    };
-                                    if tab.apply_op(&op) {
+                                    if tab.split_focused(dir, new) {
                                         need_relayout = true;
                                     } else {
                                         // Target missing or pane id already owned: reap it.

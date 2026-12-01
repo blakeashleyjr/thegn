@@ -105,6 +105,10 @@ pub(crate) fn open_command_pane(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) {
+    let focused = session
+        .active_tab()
+        .map(|tab| tab.focused_pane)
+        .unwrap_or(focused);
     let argv = tool_drawer_argv(command);
     let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
         return;
@@ -131,6 +135,10 @@ pub(crate) fn open_argv_pane(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) -> bool {
+    let focused = session
+        .active_tab()
+        .map(|tab| tab.focused_pane)
+        .unwrap_or(focused);
     let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
         return false;
     };

@@ -190,6 +190,18 @@ tab's level. A full-window tab whose focus moves to the sidebar or panel SHALL
 show that chrome until focus returns to the center. The level is not
 persisted: a restart comes back tiled.
 
+Normal split operations SHALL resolve their anchor against the tab's current
+focus when applied, so earlier split and focus inputs in the same input drain
+are observed. Pointer focus changes SHALL pass through the same typed session
+operation as keyboard focus changes.
+
+#### Scenario: Rapid split and focus inputs retain their order
+
+- **WHEN** the user splits a pane, focuses another pane, then splits again
+  before the compositor renders
+- **THEN** the second split is anchored beside the pane focused by the preceding
+  focus input
+
 #### Scenario: Returning to a zoomed worktree
 
 - **WHEN** the user zooms the second pane of a split in worktree A, switches
