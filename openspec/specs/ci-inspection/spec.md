@@ -103,6 +103,20 @@ optional agent handoff consumes the scan's output and never replaces it.
 - **WHEN** the host fetches runs from `spawn_blocking`
 - **THEN** it calls the provider directly with no `block_on`
 
+### Requirement: CI subprocesses require shared process-tree supervision
+
+CLI-backed CI operations SHALL use the shared bounded subprocess runner. A
+platform without process-tree termination support SHALL refuse the operation
+before spawning a provider process; it MUST NOT fall back to direct-child-only
+termination.
+
+#### Scenario: Process-tree supervision is unavailable
+
+- **WHEN** a CLI-backed CI operation is requested on a platform where the
+  shared runner cannot terminate the complete process tree
+- **THEN** the operation returns an explicit unsupported error before spawn
+- **AND** no provider process is started
+
 ### Requirement: CI run JSON reports degraded provider results
 
 `thegn ci runs --json` SHALL emit a JSON array when the provider returns a
