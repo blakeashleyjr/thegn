@@ -1,7 +1,7 @@
 //! Git-aware capture of a developer's current worktree into verified objects.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -54,6 +54,7 @@ impl CapturedRoot {
 /// Capture the current contents of a Git worktree. Changes detected during
 /// capture return an error so callers can retry instead of admitting a mixed cut.
 pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<CapturedRoot> {
+    validate_policy(policy)?;
     let worktree = fs::canonicalize(worktree).context("resolve worktree")?;
     let before_paths = git_paths(&worktree)?;
     let mut files = BTreeMap::<PathBuf, Captured>::new();
@@ -88,11 +89,6 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
                 .to_str()
                 .context("non-UTF-8 symlink target")?
                 .to_owned();
-            ensure!(
-                safe_link(relative, &target, policy),
-                "unsafe symlink target: {}",
-                relative.display()
-            );
             Captured::Symlink { target, signature }
         } else if metadata.is_file() {
             let bytes = fs::read(&path).with_context(|| format!("read {}", relative.display()))?;
@@ -111,6 +107,21 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
             bail!("unsupported workspace input kind: {}", relative.display());
         };
         files.insert(relative.clone(), input);
+    }
+
+    let links = files
+        .iter()
+        .filter_map(|(path, input)| match input {
+            Captured::Symlink { target, .. } => Some((path.clone(), target.clone())),
+            Captured::File { .. } => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    for (link, target) in &links {
+        ensure!(
+            safe_link(&worktree, link, target, policy, &links),
+            "unsafe symlink target: {}",
+            link.display()
+        );
     }
 
     ensure!(
@@ -147,20 +158,22 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
     Ok(captured)
 }
 
-fn normalized_link_target(link: &Path, target: &str) -> Result<PathBuf> {
-    let mut resolved = link.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    for component in Path::new(target).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => ensure!(resolved.pop(), "symlink escapes workspace"),
-            Component::Normal(value) => resolved.push(value),
-            Component::Prefix(_) | Component::RootDir => bail!("absolute symlink target"),
-        }
+fn validate_policy(policy: &CapturePolicy) -> Result<()> {
+    for excluded in &policy.excluded {
+        ensure!(
+            !excluded.as_os_str().is_empty() && !excluded.is_absolute(),
+            "capture exclusions must be non-empty relative paths"
+        );
+        ensure!(
+            excluded
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+            "capture exclusions cannot escape the worktree"
+        );
     }
-    Ok(resolved)
+    Ok(())
 }
 
-#[derive(Clone)]
 enum Captured {
     File {
         bytes: Vec<u8>,
@@ -320,34 +333,151 @@ fn git_paths(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
-    path.components().any(|component| {
-        let value = component.as_os_str().to_string_lossy();
+    let components = path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    const SECRET_PATHS: &[&[&str]] = &[
+        &[".config", "git", "credentials"],
+        &[".config", "hub"],
+        &[".config", "glab-cli"],
+        &[".config", "doctl"],
+        &[".config", "hcloud"],
+        &[".config", "op"],
+        &[".config", "sops"],
+        &[".config", "age"],
+        &[".config", "rclone"],
+        &[".cargo", "credentials"],
+        &[".cargo", "credentials.toml"],
+        &[".terraform.d"],
+        &[".password-store"],
+        &[".vault-token"],
+        &[".local", "share", "keyrings"],
+        &[".local", "share", "atuin"],
+        &[".local", "share", "thegn"],
+        &[".local", "state", "thegn"],
+        &[".mozilla"],
+        &[".config", "google-chrome"],
+        &[".config", "chromium"],
+        &[".config", "BraveSoftware"],
+    ];
+    components.iter().any(|value| {
         value == ".git"
             || value == ".ssh"
             || value == ".claude"
+            || value == ".claude-profiles"
             || value == ".codex"
+            || value == ".gemini"
             || value == ".env"
             || value.starts_with(".env")
             || matches!(
-                value.as_ref(),
-                ".netrc" | ".npmrc" | ".pypirc" | ".aws" | ".azure"
+                value.as_str(),
+                ".netrc"
+                    | ".git-credentials"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".aws"
+                    | ".azure"
+                    | ".kube"
+                    | ".docker"
+                    | ".secrets"
+                    | ".gnupg"
+                    | "credentials"
+                    | "credentials.json"
+                    | "credentials.toml"
+                    | "credentials.tfrc.json"
+                    | "id_rsa"
+                    | "id_ed25519"
             )
-    }) || policy
-        .excluded
-        .iter()
-        .any(|excluded| path == excluded || path.starts_with(excluded))
+    }) || SECRET_PATHS.iter().any(|pattern| {
+        components.windows(pattern.len()).any(|window| {
+            window
+                .iter()
+                .map(String::as_str)
+                .eq(pattern.iter().copied())
+        })
+    }) || components.windows(2).any(|pair| {
+        (pair[0] == ".config" && matches!(pair[1].as_str(), "gh" | "gcloud" | "containers"))
+            || (pair[0] == ".gnupg" && pair[1] == "private-keys-v1.d")
+    }) || policy.excluded.iter().any(|excluded| {
+        excluded == Path::new(".") || path == excluded || path.starts_with(excluded)
+    })
 }
 
-fn safe_link(link: &Path, target: &str, policy: &CapturePolicy) -> bool {
-    let target = Path::new(target);
-    if target.is_absolute()
-        || target
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-    {
+fn safe_link(
+    worktree: &Path,
+    link: &Path,
+    target: &str,
+    policy: &CapturePolicy,
+    links: &BTreeMap<PathBuf, String>,
+) -> bool {
+    fn push_components(queue: &mut VecDeque<std::ffi::OsString>, path: &Path) -> bool {
+        for component in path.components() {
+            match component {
+                Component::CurDir | Component::Normal(_) | Component::ParentDir => {
+                    queue.push_back(component.as_os_str().to_owned());
+                }
+                Component::Prefix(_) | Component::RootDir => return false,
+            }
+        }
+        true
+    }
+
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
         return false;
     }
-    normalized_link_target(link, target).is_ok_and(|resolved| !excluded(&resolved, policy))
+    let Some(parent) = link.parent() else {
+        return false;
+    };
+    let mut resolved = parent.to_path_buf();
+    let mut pending = VecDeque::new();
+    if !push_components(&mut pending, target_path) {
+        return false;
+    }
+
+    // Follow links in any target prefix as the host filesystem would. The hop
+    // bound rejects cycles and mirrors the usual filesystem symlink limit.
+    let mut hops = 0;
+    while let Some(component) = pending.pop_front() {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            if !resolved.pop() {
+                return false;
+            }
+            continue;
+        }
+        resolved.push(component);
+        if excluded(&resolved, policy) {
+            return false;
+        }
+        let actual_link = match fs::symlink_metadata(worktree.join(&resolved)) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return false,
+        };
+        if actual_link {
+            let Some(link_target) = links.get(&resolved) else {
+                // An ignored or excluded intermediate symlink is outside the
+                // captured tree and cannot safely participate in resolution.
+                return false;
+            };
+            hops += 1;
+            if hops > 40 {
+                return false;
+            }
+            resolved.pop();
+            let mut target_components = VecDeque::new();
+            if !push_components(&mut target_components, Path::new(link_target)) {
+                return false;
+            }
+            target_components.append(&mut pending);
+            pending = target_components;
+        }
+    }
+    true
 }
 
 #[cfg(unix)]

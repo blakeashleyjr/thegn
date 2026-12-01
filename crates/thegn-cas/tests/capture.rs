@@ -5,6 +5,12 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use tempfile::tempdir;
@@ -36,6 +42,13 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
     fs::write(worktree.path().join("src/tracked"), b"base").unwrap();
     fs::write(worktree.path().join("deleted"), b"remove").unwrap();
     fs::write(worktree.path().join(".env"), b"secret").unwrap();
+    fs::write(worktree.path().join(".git-credentials"), b"token").unwrap();
+    fs::create_dir_all(worktree.path().join(".cargo")).unwrap();
+    fs::write(
+        worktree.path().join(".cargo/credentials.toml"),
+        b"cargo-token",
+    )
+    .unwrap();
     git(worktree.path(), &["add", "."]);
     git(worktree.path(), &["commit", "-qm", "fixture"]);
 
@@ -55,14 +68,14 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
 
     let captured = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
     assert_ne!(
+        before_mode.root(),
+        without_link.root(),
+        "executable bit changes the root"
+    );
+    assert_ne!(
         without_link.root(),
         captured.root(),
         "symlink changes the root"
-    );
-    assert_ne!(
-        before_mode.root(),
-        captured.root(),
-        "executable bit changes the root"
     );
     captured.verify().unwrap();
     assert!(
@@ -95,6 +108,12 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
             .objects()
             .contains_key(Digest::of(b"secret too").hash())
     );
+    assert!(!captured.objects().contains_key(Digest::of(b"token").hash()));
+    assert!(
+        !captured
+            .objects()
+            .contains_key(Digest::of(b"cargo-token").hash())
+    );
 
     let changed = capture_worktree(
         worktree.path(),
@@ -109,6 +128,13 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
             .contains_key(Digest::of(b"untracked").hash())
     );
     assert_ne!(captured.root(), changed.root());
+
+    for invalid in ["../outside", "/absolute/path"] {
+        let policy = CapturePolicy {
+            excluded: vec![invalid.into()],
+        };
+        assert!(capture_worktree(worktree.path(), &policy).is_err());
+    }
 }
 
 #[test]
@@ -121,4 +147,64 @@ fn refuses_symlinks_that_escape_or_target_protected_inputs() {
     fs::write(worktree.path().join(".env"), b"secret").unwrap();
     symlink(".env", worktree.path().join("secret-link")).unwrap();
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[test]
+fn refuses_symlinks_that_resolve_through_an_in_tree_link_into_excluded_paths() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("nested")).unwrap();
+    fs::write(worktree.path().join("nested/.env"), b"secret").unwrap();
+    symlink("nested", worktree.path().join("portal")).unwrap();
+    symlink("portal/.env", worktree.path().join("indirect-secret-link")).unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[test]
+fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    let input = worktree.path().join("editor-buffer");
+    let scratch = tempdir().unwrap();
+    let replacement = scratch.path().join("replacement");
+    const SIZE: usize = 256 * 1024;
+    let old = vec![b'a'; SIZE];
+    let new = vec![b'b'; SIZE];
+    fs::write(&input, &old).unwrap();
+
+    let running = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let editor_running = Arc::clone(&running);
+    let editor_writes = Arc::clone(&writes);
+    let editor_old = old.clone();
+    let editor_new = new.clone();
+    let editor = thread::spawn(move || {
+        for index in 0..100 {
+            let bytes = if index % 2 == 0 {
+                &editor_new
+            } else {
+                &editor_old
+            };
+            fs::write(&replacement, bytes).unwrap();
+            fs::rename(&replacement, &input).unwrap();
+            editor_writes.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(1));
+        }
+        editor_running.store(false, Ordering::Release);
+    });
+
+    while running.load(Ordering::Acquire) {
+        if let Ok(root) = capture_worktree(worktree.path(), &CapturePolicy::default()) {
+            assert!(
+                root.objects()
+                    .values()
+                    .any(|bytes| bytes.as_slice() == old.as_slice()
+                        || bytes.as_slice() == new.as_slice()),
+                "successful capture contains a partial editor write"
+            );
+        }
+    }
+    editor.join().unwrap();
+    assert_eq!(writes.load(Ordering::Relaxed), 100);
 }

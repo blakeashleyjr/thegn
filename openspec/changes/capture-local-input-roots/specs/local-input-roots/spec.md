@@ -9,10 +9,12 @@ explicit capture exclusions MUST omit untracked inputs. Protected Git metadata,
 credential files, and symlinks that escape the root or resolve into excluded
 inputs MUST never be included.
 
-The capture MUST verify object digests before returning the root. It MUST
-compare the path inventory and input metadata across capture and report an
-error when it detects a concurrent edit, so the caller can retry instead of
-using a mixed snapshot.
+Symlink validation MUST resolve intermediate links and reject targets that
+escape the root, enter a protected or explicitly excluded path, or depend on a
+symlink omitted from the capture. The capture MUST verify object digests before
+returning the root. It MUST compare the path inventory and input metadata
+across capture and report an error when it detects a concurrent edit, so the
+caller can retry instead of using a mixed snapshot.
 
 #### Scenario: Capture a developer's dirty worktree
 
@@ -25,3 +27,9 @@ using a mixed snapshot.
 
 - **WHEN** capture detects a changed path inventory or input metadata
 - **THEN** it returns an error and publishes no root
+
+#### Scenario: A link resolves through another link into an excluded path
+
+- **WHEN** a workspace symlink reaches a protected or explicitly excluded
+  input through an intermediate symlink
+- **THEN** capture rejects the input root
