@@ -80,6 +80,9 @@ server processes at 64 host-wide, 32 per worktree root, and 16 per registry
 key across roots. A start refused by any instance cap SHALL fail promptly
 with a bounded error and SHALL NOT invoke the process starter. Closing or
 evicting a slot SHALL release its instance capacity.
+Callers coalesced behind a start SHALL be released with not-available when
+that slot is closed, its root is retired, or its registry entry is reconfigured,
+even if the initializer has not returned yet.
 
 #### Scenario: First use spawns off the loop
 
@@ -92,6 +95,13 @@ evicting a slot SHALL release its instance capacity.
 - **WHEN** a registry entry's command is not found at spawn
 - **THEN** the failure is cached for that `(root, key)` and later requests
   fail fast to their fallbacks without a new spawn attempt
+
+#### Scenario: Retiring a start releases coalesced callers
+
+- **WHEN** callers are waiting for one server start and its worktree closes
+  before initialization finishes
+- **THEN** the waiting callers fail with not-available immediately, and a
+  late initializer result cannot restore the retired slot
 
 #### Scenario: An idle server for another worktree is evicted
 
