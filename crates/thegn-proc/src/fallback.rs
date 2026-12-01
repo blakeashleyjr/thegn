@@ -14,6 +14,197 @@ use std::{
     time::Instant,
 };
 
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
+
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        },
+        Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+    },
+};
+
+#[cfg(windows)]
+struct GroupGuard(HANDLE);
+
+#[cfg(not(windows))]
+struct GroupGuard;
+
+#[cfg(not(windows))]
+impl GroupGuard {
+    fn terminate(&self) {}
+    fn is_empty(&self) -> bool {
+        true
+    }
+    fn detach(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(windows)]
+impl GroupGuard {
+    fn terminate(&self) {
+        // SAFETY: the job handle remains owned by this guard for the call.
+        unsafe { TerminateJobObject(self.0, 1) };
+    }
+
+    fn is_empty(&self) -> bool {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a correctly-sized writable output buffer.
+        unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            ) != 0
+                && info.ActiveProcesses == 0
+        }
+    }
+
+    fn detach(&self) -> bool {
+        let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: resetting the owned job's limits removes kill-on-close for a
+        // deliberate LeaderExit::Detach run.
+        unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        // SAFETY: this guard uniquely owns the job handle. KILL_ON_JOB_CLOSE
+        // terminates any process still in the group.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
+    // Create and configure the job before spawning; no user code can escape
+    // between process creation and assignment because the child starts paused.
+    // SAFETY: the handle is either transferred to GroupGuard or closed below.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `info` is the documented structure for this information class.
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        unsafe { CloseHandle(job) };
+        return Err(error);
+    }
+    cmd.creation_flags(CREATE_SUSPENDED);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            unsafe { CloseHandle(job) };
+            return Err(error);
+        }
+    };
+    // SAFETY: the child is still suspended and its process handle is live.
+    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) } == 0 {
+        let error = io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        unsafe { CloseHandle(job) };
+        return Err(error);
+    }
+    let guard = GroupGuard(job);
+    if let Err(error) = resume_initial_thread(child.id()) {
+        guard.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, guard))
+}
+
+#[cfg(not(windows))]
+fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
+    cmd.spawn().map(|child| (child, GroupGuard))
+}
+
+#[cfg(windows)]
+fn active_containment() -> Containment {
+    Containment::ProcessGroup
+}
+
+#[cfg(not(windows))]
+fn active_containment() -> Containment {
+    Containment::DirectChildOnly
+}
+
+#[cfg(windows)]
+fn resume_initial_thread(pid: u32) -> io::Result<()> {
+    // SAFETY: snapshot is an owned kernel handle and is closed on every path.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `entry` has the required size and is writable.
+    let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut thread_id = None;
+    while found {
+        if entry.th32OwnerProcessID == pid {
+            if thread_id.replace(entry.th32ThreadID).is_some() {
+                unsafe { CloseHandle(snapshot) };
+                return Err(io::Error::other(
+                    "suspended process has multiple startup threads",
+                ));
+            }
+        }
+        found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    let thread_id =
+        thread_id.ok_or_else(|| io::Error::other("suspended startup thread not found"))?;
+    // SAFETY: open and resume the unique startup thread, then close its handle.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+    if thread.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let previous = unsafe { ResumeThread(thread) };
+    unsafe { CloseHandle(thread) };
+    if previous == u32::MAX {
+        Err(io::Error::last_os_error())
+    } else if previous != 1 {
+        Err(io::Error::other("unexpected startup thread suspend count"))
+    } else {
+        Ok(())
+    }
+}
+
 enum Message {
     Bytes(Which, Vec<u8>),
     Eof(Which),
@@ -268,8 +459,8 @@ fn run_inner(
         Stream::Null => Stdio::null(),
         _ => Stdio::piped(),
     });
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let (mut child, group) = match spawn_owned(cmd) {
+        Ok(children) => children,
         Err(error) => {
             return (
                 Run {
@@ -347,7 +538,7 @@ fn run_inner(
         leader_exited_first: false,
         stdout: Capture::default(),
         stderr: Capture::default(),
-        containment: Containment::DirectChildOnly,
+        containment: active_containment(),
         idle_expired: false,
     };
     let mut status = None;
@@ -369,6 +560,14 @@ fn run_inner(
             if limits.leader_exit == LeaderExit::Detach {
                 // Detach: the leader's exit ends the run; the reader grace below bounds the wait
                 // for EOF and nothing is signalled.
+                let detached = group.detach();
+                run.group = if group.is_empty() {
+                    GroupState::Drained
+                } else if detached {
+                    GroupState::Detached
+                } else {
+                    GroupState::Terminated
+                };
                 break;
             }
             if cancel.load(Ordering::Acquire) {
@@ -382,7 +581,7 @@ fn run_inner(
             {
                 break;
             }
-            if streams_done(&run, limits) {
+            if streams_done(&run, limits) && group.is_empty() {
                 break;
             }
         } else if cancel.load(Ordering::Acquire) {
@@ -424,6 +623,7 @@ fn run_inner(
         &run.end,
         End::TimedOut | End::Cancelled | End::OutputLimit(_) | End::Supervise(_)
     ) {
+        group.terminate();
         let kill_result = child.as_mut().expect("child retained until reap").kill();
         if let Err(error) = kill_result
             && error.kind() != io::ErrorKind::InvalidInput
@@ -431,6 +631,7 @@ fn run_inner(
             run.leader = Leader::ReapFailed(error);
         }
         let settle = Instant::now();
+        let mut leader_reaped = false;
         loop {
             match child
                 .as_mut()
@@ -439,20 +640,25 @@ fn run_inner(
             {
                 Ok(Some(exit)) => {
                     status = Some(exit);
-                    run.group = GroupState::Terminated;
-                    break;
+                    leader_reaped = true;
                 }
-                Ok(None) if settle.elapsed() < limits.kill_settle => thread::sleep(POLL_INTERVAL),
-                Ok(None) => {
-                    run.group = GroupState::Survivors;
-                    break;
-                }
+                Ok(None) => {}
                 Err(error) => {
                     run.leader = Leader::ReapFailed(error);
                     run.group = GroupState::Survivors;
                     break;
                 }
             }
+            let group_empty = group.is_empty();
+            if leader_reaped && group_empty {
+                run.group = GroupState::Terminated;
+                break;
+            }
+            if settle.elapsed() >= limits.kill_settle {
+                run.group = GroupState::Survivors;
+                break;
+            }
+            thread::sleep(POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())));
         }
     }
     if let Some(exit) = status {
@@ -465,9 +671,16 @@ fn run_inner(
             wait(child)
         };
     }
-    if !matches!(run.group, GroupState::Unknown | GroupState::Survivors) {
+    if !matches!(
+        run.group,
+        GroupState::Unknown | GroupState::Survivors | GroupState::Detached
+    ) {
         run.group = if matches!(&run.end, End::LeaderExited) {
-            GroupState::Drained
+            if group.is_empty() {
+                GroupState::Drained
+            } else {
+                GroupState::Terminated
+            }
         } else {
             GroupState::Terminated
         };
@@ -527,6 +740,25 @@ fn run_inner(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn job_object_contains_a_descendant_after_the_leader_exits() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "start /B ping -n 30 127.0.0.1 >NUL"]);
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 64 },
+            stderr: Stream::Tail { cap: 64 },
+            kill_settle: Duration::from_secs(3),
+            ..Limits::silent(Duration::from_millis(500))
+        };
+        let started = Instant::now();
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert_eq!(result.containment, Containment::ProcessGroup);
+        assert!(matches!(result.end, End::LeaderExited));
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn head_append_keeps_first_bytes_and_drains_without_limiting() {

@@ -22,3 +22,16 @@ reaper.
   that does not exit promptly
 - **THEN** the run caller does not wait for that helper indefinitely and the
   helper child is handed to a background reaper
+
+### Requirement: Windows subprocesses own their process trees
+
+The subprocess runner SHALL assign Windows children to an owned Job Object
+before allowing them to run. Timeout, cancellation, and output-limit
+termination SHALL terminate the job and wait within the configured settlement
+budget for both the leader and the job to exit.
+
+#### Scenario: Windows leader exits while a descendant holds a pipe
+
+- **WHEN** a Windows leader exits while a descendant remains in its Job Object
+- **THEN** the runner terminates the remaining job members at the configured
+  deadline and reports the group as terminated only after the job is empty
