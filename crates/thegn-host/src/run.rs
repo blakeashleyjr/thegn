@@ -15364,6 +15364,13 @@ async fn event_loop<T: Terminal>(
                         crate::compositor::Rect::full(cols, rows),
                     )
                 }
+                RefreshKind::Placement(p) => {
+                    dirty |= crate::detail::placement::apply(
+                        &mut bar_detail,
+                        *p,
+                        crate::compositor::Rect::full(cols, rows),
+                    )
+                }
                 RefreshKind::Onboarding(r) => {
                     dirty |=
                         crate::handlers::onboarding::apply_probe(&mut onboarding, *r, &mut model)
@@ -26642,7 +26649,46 @@ async fn event_loop<T: Terminal>(
                             );
                             true
                         }
-                        // -- hosts: p/r/c/x act on the host; m menu, n add-host.
+                        // -- hosts: P/E inspect placement for the selected
+                        // worktree; p/r/c/x act on the host; m menu, n add-host.
+                        (Section::Hosts, key @ KeyCode::Char('P' | 'E')) => {
+                            let selected = focus
+                                .sidebar()
+                                .then(|| sb.selected_row(&model))
+                                .flatten()
+                                .filter(|row| row.kind.is_worktree())
+                                .and_then(|row| row.worktree_path.clone());
+                            let active = session
+                                .active_group()
+                                .map(|group| group.path.clone())
+                                .filter(|path| !path.is_empty());
+                            if let Some(worktree) =
+                                crate::detail::placement::selected_or_active_worktree(
+                                    selected, active,
+                                )
+                            {
+                                let KeyCode::Char(shortcut) = key else {
+                                    unreachable!("guarded by hosts placement shortcut");
+                                };
+                                let view =
+                                    crate::detail::placement::view_for_hosts_shortcut(shortcut)
+                                        .expect("hosts placement shortcut must resolve");
+                                let screen = crate::compositor::Rect::full(cols, rows);
+                                bar_detail = Some(crate::detail::placement::loading(
+                                    view, &worktree, screen,
+                                ));
+                                crate::detail::placement::spawn(
+                                    refresh_tx.clone(),
+                                    waker.clone(),
+                                    current_config.clone(),
+                                    worktree,
+                                    view,
+                                );
+                            } else {
+                                model.status = "Select a worktree to inspect placement".into();
+                            }
+                            true
+                        }
                         (Section::Hosts, key)
                             if matches!(key, KeyCode::Char('p' | 'r' | 'c' | 'x' | 'm' | 'n')) =>
                         {
@@ -28097,6 +28143,42 @@ async fn event_loop<T: Terminal>(
                                         model.status =
                                             "Info covers project and worktree rows".into();
                                     }
+                                }
+                            }
+                            Action::PlacementPlan | Action::PlacementExplain => {
+                                let selected = focus
+                                    .sidebar()
+                                    .then(|| sb.selected_row(&model))
+                                    .flatten()
+                                    .filter(|row| row.kind.is_worktree())
+                                    .and_then(|row| row.worktree_path.clone());
+                                let active = session
+                                    .active_group()
+                                    .map(|group| group.path.clone())
+                                    .filter(|path| !path.is_empty());
+                                if let Some(worktree) =
+                                    crate::detail::placement::selected_or_active_worktree(
+                                        selected, active,
+                                    )
+                                {
+                                    let view = if matches!(action, Action::PlacementPlan) {
+                                        crate::detail::placement::PlacementView::Plan
+                                    } else {
+                                        crate::detail::placement::PlacementView::LastDecision
+                                    };
+                                    let screen = crate::compositor::Rect::full(cols, rows);
+                                    bar_detail = Some(crate::detail::placement::loading(
+                                        view, &worktree, screen,
+                                    ));
+                                    crate::detail::placement::spawn(
+                                        refresh_tx.clone(),
+                                        waker.clone(),
+                                        current_config.clone(),
+                                        worktree,
+                                        view,
+                                    );
+                                } else {
+                                    model.status = "Select a worktree to inspect placement".into();
                                 }
                             }
                             Action::MarkUnread => {
@@ -30738,6 +30820,8 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
             | Action::OpenMergeQueue
             | Action::OpenPrQueue
             | Action::OpenUsage
+            | Action::PlacementPlan
+            | Action::PlacementExplain
             | Action::OpenMonitor
             | Action::OpenPipelineBoard
             | Action::OpenCalendar

@@ -96,6 +96,8 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     // advertise different key sets.
     rows.push(hint_row(&[
         ("n", "add host"),
+        ("P", "worktree plan"),
+        ("E", "last decision"),
         ("p", "provision"),
         ("r", "re-probe"),
         ("m", "more"),
@@ -159,6 +161,8 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     ));
     rows.push(hint_row(&[
         ("n", "add host"),
+        ("P", "worktree plan"),
+        ("E", "last decision"),
         ("p", "provision"),
         ("r", "re-probe"),
         ("m", "more"),

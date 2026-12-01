@@ -141,6 +141,26 @@ time, never via idle polling (the 0%-idle invariant).
 - **THEN** the fits decision still evaluates against declared floors and the
   spec ceiling (measured is display + ranking hints only)
 
+### Requirement: Selected worktrees expose read-only placement evidence
+
+thegn SHALL expose the typed broker's dry-run plan and the newest recorded
+decision trace for the selected worktree from the Hosts or Fleet UI entry and
+the searchable command palette. The detail MUST show the exact worktree,
+chosen placement, and candidate eligibility or exclusion reasons; planning,
+recorded history, and unavailable data MUST be visually distinct. A result
+whose worktree no longer matches the selected detail MUST be ignored.
+
+#### Scenario: Disabled engine and empty history are explicit
+
+- **WHEN** the selected worktree has placement disabled or no recorded decision
+- **THEN** the detail labels the unavailable state instead of presenting it as
+  a fresh plan or an inferred decision
+
+#### Scenario: A late result cannot cross worktree selection
+
+- **WHEN** a plan for worktree A arrives after the user selected worktree B
+- **THEN** the UI keeps B's detail and discards A's result
+
 ### Requirement: Warm-pool spares occupy capacity for their whole life
 
 thegn SHALL reserve tenancy for a pool spare when it is minted, rebind the

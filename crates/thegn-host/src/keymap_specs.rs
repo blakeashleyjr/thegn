@@ -1484,6 +1484,31 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "placement-plan",
+        label: "Placement plan for selected worktree",
+        message_key: "action-placement-plan",
+        hint: "placement plan",
+        default_chords: &[],
+        palette: true,
+        keywords: &["placement", "plan", "capacity", "eligible host", "dry run"],
+    },
+    ActionSpec {
+        id: "placement-explain",
+        label: "Last placement decision for selected worktree",
+        message_key: "action-placement-explain",
+        hint: "placement decision",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "placement",
+            "decision",
+            "reason",
+            "why",
+            "history",
+            "explain",
+        ],
+    },
+    ActionSpec {
         id: "mark-unread",
         label: "Mark worktree unread",
         message_key: "action-mark-unread",
@@ -2522,6 +2547,18 @@ mod tests {
                 "action `{}` has an empty/whitespace keyword",
                 spec.id
             );
+        }
+    }
+
+    #[test]
+    fn placement_views_are_searchable_palette_actions() {
+        for id in ["placement-plan", "placement-explain"] {
+            let spec = ACTION_SPECS
+                .iter()
+                .find(|spec| spec.id == id)
+                .unwrap_or_else(|| panic!("missing placement palette action `{id}`"));
+            assert!(spec.palette);
+            assert!(!spec.keywords.is_empty());
         }
     }
 

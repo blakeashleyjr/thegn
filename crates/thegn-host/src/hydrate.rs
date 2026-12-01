@@ -464,6 +464,9 @@ pub(crate) enum RefreshKind {
     /// The Info screen's report, built off the loop when it opens (applied iff
     /// that screen is still open).
     Info(Box<crate::detail::info::InfoPayload>),
+    /// A read-only placement plan or recorded decision, built off-loop and
+    /// applied only while the same worktree detail remains open.
+    Placement(Box<crate::detail::placement::PlacementPayload>),
     /// Time to consider a weather refresh: read the cache, and fetch if stale.
     /// Emitted by the ticker on `[weather] refresh_interval_secs` (floored at
     /// 600) plus a one-shot slot shortly after launch. No slot at all when

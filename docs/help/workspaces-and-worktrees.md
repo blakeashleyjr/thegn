@@ -18,6 +18,8 @@ actions:
     next-project,
     prev-project,
     new-worktree-from-template,
+    placement-plan,
+    placement-explain,
   ]
 ---
 
@@ -301,6 +303,15 @@ The target is the row under the sidebar cursor when the sidebar is focused,
 otherwise the active worktree. The CLI defaults to the worktree you are in. The
 screen opens at once and fills in when the report is gathered; it reads the
 database, so it is not available while the schema is being refused.
+
+## Placement detail
+
+From the Hosts panel, `P` opens the read-only **placement plan** and `E` opens
+the **last placement decision** for the selected worktree. Both are also
+available as the palette actions `placement-plan` and `placement-explain`.
+The plan shows the chosen placement plus every candidate's eligibility reason;
+the recorded view shows the last broker trace. Disabled placement and empty
+history are labeled as unavailable data rather than presented as a fresh plan.
 
 `--json` prints the same report the screen renders, with `"schema": 1`. The
 shape is a stable API: changes are additive only.
