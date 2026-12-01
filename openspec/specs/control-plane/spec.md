@@ -1219,3 +1219,22 @@ stale epoch/sequence SHALL be rejected without changing the layout.
 
 - **WHEN** a peer submits an update from an older daemon epoch or sequence
 - **THEN** the daemon rejects it and the current snapshot remains unchanged
+
+### Requirement: Shared layouts are reachable through scoped control routes
+
+After attaching to a live session, an authenticated client SHALL be able to
+read its shared layout with read scope and submit an epoch- and sequence-fenced
+update with write scope. The update's session identity SHALL match the session
+in the route before the daemon API is called.
+
+#### Scenario: Thin client reconciles a layout after daemon restart
+
+- **WHEN** a client reads a layout after attaching to a restarted daemon
+- **THEN** the reply contains the current daemon epoch and sequence for that
+  session, allowing the client to replace its stale layout view
+
+#### Scenario: Layout update is scoped and session-bound
+
+- **WHEN** a client without write scope submits a layout update, or the update
+  names a different session than the route
+- **THEN** the request is rejected before the daemon layout API is called

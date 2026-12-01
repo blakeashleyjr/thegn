@@ -33,8 +33,8 @@ use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
 use super::{
-    AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec, OpenSpec,
-    PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
+    AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec,
+    LayoutUpdate, OpenSpec, PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
@@ -1045,6 +1045,43 @@ pub(super) async fn snapshot(
         Ok(_) => ControlError::Internal(anyhow::anyhow!("snapshot returned a non-snapshot frame"))
             .into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+pub(super) async fn shared_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutRead, &session) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    match state.api.shared_layout(&ctx, &session).await {
+        Ok(layout) => axum::Json(layout).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn apply_shared_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    body: axum::Json<LayoutUpdate>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutWrite, &session) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if body.session_id != session {
+        return ControlError::InvalidArgument(
+            "layout session_id must match the session path".into(),
+        )
+        .into_response();
+    }
+    match state.api.apply_shared_layout(&ctx, body.0).await {
+        Ok(layout) => axum::Json(layout).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 

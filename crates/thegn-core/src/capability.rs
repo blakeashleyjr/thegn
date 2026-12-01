@@ -258,6 +258,18 @@ pub const CATALOG: &[HostCapability] = &[
         "Current emulator screen of a session",
     ),
     cap(
+        "sessions.layout",
+        Verb::LayoutRead,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Read the authenticated owner's pane layout for a live session",
+    ),
+    cap(
+        "sessions.layout_update",
+        Verb::LayoutWrite,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Apply an epoch- and sequence-fenced pane layout update",
+    ),
+    cap(
         "sessions.kill",
         Verb::KillSession,
         SurfaceSet::ALL,

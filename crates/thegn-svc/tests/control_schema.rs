@@ -75,6 +75,8 @@ fn wire_schema() -> serde_json::Value {
         SessionRecord,
         ErrorBody,
         FeedFilter,
+        thegn_core::shared_layout::LayoutSnapshot,
+        thegn_core::shared_layout::LayoutUpdate,
     );
     // HTTP-only request DTOs. These exist solely as axum extractor types in
     // `control::http`, so they never reached the published contract even

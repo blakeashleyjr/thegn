@@ -1138,6 +1138,84 @@
       },
       "type": "object"
     },
+    "LayoutBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "epoch",
+        "owner",
+        "session_id",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "LayoutSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/definitions/LayoutBinding"
+        },
+        "panes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "binding",
+        "panes",
+        "sequence"
+      ],
+      "type": "object"
+    },
+    "LayoutUpdate": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_epoch": {
+          "type": "string"
+        },
+        "expected_sequence": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "panes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected_epoch",
+        "expected_sequence",
+        "panes",
+        "session_id"
+      ],
+      "type": "object"
+    },
     "MergeBody": {
       "description": "POST body for the merge add/clear verbs — scoped to one worktree's repo.",
       "properties": {
@@ -2565,6 +2643,16 @@
       "path": "/v1/sessions/{s}/snapshot"
     },
     {
+      "cap": "sessions.layout",
+      "method": "GET",
+      "path": "/v1/sessions/{s}/layout"
+    },
+    {
+      "cap": "sessions.layout_update",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/layout"
+    },
+    {
       "cap": "sessions.input",
       "method": "POST",
       "path": "/v1/sessions/{s}/input"
@@ -3009,6 +3097,12 @@
     },
     "IssuesQuery": {
       "$ref": "#/definitions/IssuesQuery"
+    },
+    "LayoutSnapshot": {
+      "$ref": "#/definitions/LayoutSnapshot"
+    },
+    "LayoutUpdate": {
+      "$ref": "#/definitions/LayoutUpdate"
     },
     "MergeBody": {
       "$ref": "#/definitions/MergeBody"

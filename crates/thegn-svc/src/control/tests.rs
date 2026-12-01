@@ -153,6 +153,44 @@ impl ControlApi for FakeApi {
         self.record("list_sessions");
         Box::pin(async { Ok(vec![]) })
     }
+    fn shared_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::LayoutSnapshot>> {
+        self.record(&format!("shared_layout:{session}"));
+        Box::pin(async move {
+            Ok(super::LayoutSnapshot {
+                binding: super::LayoutBinding {
+                    session_id: session.to_owned(),
+                    workspace: "/w".into(),
+                    owner: "owner".into(),
+                    epoch: "epoch".into(),
+                },
+                sequence: 0,
+                panes: vec![session.to_owned()],
+            })
+        })
+    }
+    fn apply_shared_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        update: super::LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<super::LayoutSnapshot>> {
+        self.record(&format!("apply_shared_layout:{}", update.session_id));
+        Box::pin(async move {
+            Ok(super::LayoutSnapshot {
+                binding: super::LayoutBinding {
+                    session_id: update.session_id,
+                    workspace: "/w".into(),
+                    owner: "owner".into(),
+                    epoch: update.expected_epoch,
+                },
+                sequence: update.expected_sequence + 1,
+                panes: update.panes,
+            })
+        })
+    }
     fn fleet_list(&self) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         self.record("fleet_list");
         Box::pin(async {
@@ -827,6 +865,8 @@ fn default_body(path: &str) -> &'static str {
         r#"{"text":"x"}"#
     } else if path.contains("/resize") {
         r#"{"rows":24,"cols":80}"#
+    } else if path.contains("/layout") {
+        r#"{"session_id":"s1","expected_epoch":"epoch","expected_sequence":0,"panes":["s1"]}"#
     } else if path.contains("/detach") {
         r#"{"client_id":"c"}"#
     } else if path.contains("/record") {
@@ -1011,6 +1051,43 @@ async fn worktrees_list_needs_read_and_is_rejected_before_the_api() {
         StatusCode::OK
     );
     assert_eq!(r.api.calls(), vec!["list_worktrees".to_string()]);
+}
+
+#[tokio::test]
+async fn shared_layout_routes_enforce_read_and_write_scopes() {
+    let r = rig(false);
+    let none = token(&r, "");
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/layout", Some(&none)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/sessions/s1/layout", Some(&none)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "scope denial must precede the API"
+    );
+
+    let read = token(&r, "read");
+    assert_eq!(
+        call(&r, "POST", "/v1/sessions/s1/layout", Some(&read)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/layout", Some(&read)).await,
+        StatusCode::OK
+    );
+    let write = token(&r, "write");
+    assert_eq!(
+        call(&r, "POST", "/v1/sessions/s1/layout", Some(&write)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.api.calls(),
+        ["shared_layout:s1", "apply_shared_layout:s1"]
+    );
 }
 
 #[tokio::test]
