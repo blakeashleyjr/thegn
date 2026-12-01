@@ -946,6 +946,13 @@
       ]
     },
     {
+      "issue": "THE-2507",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "expose-zone-configuration-control"
+      ]
+    },
+    {
       "issue": "THE-2525",
       "project": "Workspace Product & Observability",
       "changes": [
