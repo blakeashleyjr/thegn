@@ -211,7 +211,10 @@ fn valid_path(path: &str) -> bool {
 mod tests {
     use super::*;
     fn fixture() -> (LayoutSeed, BTreeMap<String, String>) {
-        let w = "/tmp/tg-layout-fixture".into();
+        let w = std::env::temp_dir()
+            .join("tg-layout-fixture")
+            .display()
+            .to_string();
         let r = BTreeMap::from([("root".into(), w.clone()), ("peer".into(), w.clone())]);
         (
             LayoutSeed {
@@ -225,21 +228,15 @@ mod tests {
     #[test]
     fn ownership_fixture_rejects_a_different_authenticated_owner() {
         let (seed, roster) = fixture();
-        let a = resolve(
-            seed,
-            "owner-a",
-            "epoch-a",
-            "/tmp/tg-layout-fixture",
-            &roster,
-        )
-        .unwrap();
+        let workspace = seed.workspace.clone();
+        let a = resolve(seed, "owner-a", "epoch-a", workspace.as_str(), &roster).unwrap();
         assert_eq!(
             read(
                 &a,
                 "owner-b",
                 false,
                 true,
-                Some("/tmp/tg-layout-fixture"),
+                Some(workspace.as_str()),
                 &roster
             ),
             Err(LayoutError::NotOwner)
@@ -248,23 +245,18 @@ mod tests {
     #[test]
     fn expired_binding_is_not_readable_after_registration_changes() {
         let (seed, roster) = fixture();
-        let a = resolve(seed, "owner", "epoch", "/tmp/tg-layout-fixture", &roster).unwrap();
+        let workspace = seed.workspace.clone();
+        let a = resolve(seed, "owner", "epoch", workspace.as_str(), &roster).unwrap();
         assert_eq!(
-            read(
-                &a,
-                "owner",
-                false,
-                false,
-                Some("/tmp/tg-layout-fixture"),
-                &roster
-            ),
+            read(&a, "owner", false, false, Some(workspace.as_str()), &roster),
             Err(LayoutError::Expired)
         );
     }
     #[test]
     fn stale_update_does_not_change_the_snapshot() {
         let (seed, roster) = fixture();
-        let a = resolve(seed, "owner", "epoch", "/tmp/tg-layout-fixture", &roster).unwrap();
+        let workspace = seed.workspace.clone();
+        let a = resolve(seed, "owner", "epoch", workspace.as_str(), &roster).unwrap();
         let u = LayoutUpdate {
             session_id: "root".into(),
             expected_epoch: "old".into(),
@@ -278,22 +270,15 @@ mod tests {
                 "owner",
                 false,
                 true,
-                Some("/tmp/tg-layout-fixture"),
+                Some(workspace.as_str()),
                 &roster
             ),
             Err(LayoutError::Stale)
         );
         assert_eq!(
-            read(
-                &a,
-                "owner",
-                false,
-                true,
-                Some("/tmp/tg-layout-fixture"),
-                &roster
-            )
-            .unwrap()
-            .sequence,
+            read(&a, "owner", false, true, Some(workspace.as_str()), &roster)
+                .unwrap()
+                .sequence,
             0
         );
     }

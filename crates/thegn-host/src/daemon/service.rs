@@ -396,6 +396,15 @@ impl DaemonService {
         }
     }
 
+    fn check_initial_layout_update(update: &LayoutUpdate, epoch: &str) -> ControlResult<()> {
+        if update.expected_epoch != epoch || update.expected_sequence != 0 {
+            return Err(ControlError::Conflict(
+                "shared layout update is stale; read the current epoch and sequence".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn admit_layout(
         &self,
         ctx: &thegn_svc::control::auth::AuthCtx,
@@ -491,6 +500,10 @@ impl DaemonService {
         let (live, workspace, roster) = self.live_layout_context(&update.session_id).await?;
         let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
         if !layouts.contains_key(&update.session_id) {
+            // Do not materialize a new snapshot for an update from an older
+            // daemon epoch (or a nonzero sequence). A failed stale write must
+            // leave the authority map unchanged.
+            Self::check_initial_layout_update(&update, &self.daemon_id)?;
             let root = workspace.clone().ok_or_else(|| {
                 if live {
                     ControlError::FailedPrecondition(
@@ -4994,6 +5007,37 @@ fn redact_session_search_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
+        let stale_epoch = LayoutUpdate {
+            session_id: "session".into(),
+            expected_epoch: "previous-daemon".into(),
+            expected_sequence: 0,
+            panes: vec!["session".into()],
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_epoch, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let stale_sequence = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 1,
+            ..stale_epoch.clone()
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_sequence, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let initial = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 0,
+            ..stale_epoch
+        };
+        assert!(DaemonService::check_initial_layout_update(&initial, "current-daemon").is_ok());
+    }
 
     #[test]
     fn session_search_scope_filters_worktree() {
