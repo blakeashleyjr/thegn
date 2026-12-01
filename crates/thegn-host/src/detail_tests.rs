@@ -250,6 +250,19 @@ fn ci_badge_detail_is_actionable_with_a_hint() {
     .expect("ci badge opens a detail overlay");
     assert!(ov.actionable());
     assert!(ov.hint.is_some());
+    assert_eq!(
+        ov.action_for('t'),
+        Some(DetailAction::CiTrigger {
+            workflow: "CI".into()
+        })
+    );
+    assert!(
+        DetailAction::CiTrigger {
+            workflow: "CI".into()
+        }
+        .keeps_overlay(),
+        "triggering a workflow must keep its selected target visible"
+    );
     // `c` cancels the running run (still on the list, before drilling).
     assert_eq!(
         ov.action_for('c'),

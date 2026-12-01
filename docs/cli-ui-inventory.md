@@ -12,11 +12,11 @@ have CLI parity.
 
 ## Mapped slice
 
-| CLI task names | Palette action                     | Context and behavior                                                        |
-| -------------- | ---------------------------------- | --------------------------------------------------------------------------- |
-| `wt new`       | New worktree (`new-worktree`)      | Existing wizard uses the active repo and its normal validation/result flow. |
+| CLI task names        | Palette action                                         | Context and behavior                                                                                                                      |
+| --------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `wt new`              | New worktree (`new-worktree`)                          | Existing wizard uses the active repo and its normal validation/result flow.                                                               |
 | `wt new --from-issue` | New worktree from selected issue (`branch-from-issue`) | Uses Issues/My Work selection, existing branch derivation, worktree creation and issue-linking flow; opens Issues when invoked elsewhere. |
-| `wt rm`        | Remove worktree (`close-worktree`) | Existing selected/active worktree context, confirmation and cleanup flow.   |
+| `wt rm`               | Remove worktree (`close-worktree`)                     | Existing selected/active worktree context, confirmation and cleanup flow.                                                                 |
 
 Aliases are search-only `ActionSpec` keywords. Palette selection resolves the
 registered action key; it does not invoke the CLI. The discoverability test
