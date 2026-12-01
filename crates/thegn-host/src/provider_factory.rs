@@ -753,10 +753,108 @@ pub(crate) fn provider_sandbox_name_checked(
             // spare's name (a DB binding), which overrides the derived id — so all
             // lifecycle/exec calls target the handed-over sandbox. Else the derived
             // `effective_provider_id`.
-            Ok(Some(bound.unwrap_or(p.id)))
+            let mut id = bound.clone().unwrap_or(p.id);
+            let Some(pc) = cfg.env.get(env_name).map(|config| &config.provider) else {
+                return Err(anyhow::anyhow!(
+                    "provider env '{env_name}' has no provider config"
+                ));
+            };
+            if bound.is_none()
+                && is_generated_provider_id(&pc.id)
+                && let Some(provider_kind) = durable_identity_provider_kind(pc)
+            {
+                let account = provider_identity_account(pc, provider_kind)?;
+                let key = crate::provider_identity_marker::IdentityKey {
+                    derivation_version: 1,
+                    worktree_path: worktree.to_owned(),
+                    provider_kind: provider_kind.to_owned(),
+                    account_fingerprint: account.clone(),
+                    identity_template: pc.id.clone(),
+                };
+                id = crate::provider_identity_marker::resolve_or_reserve(key, &id, || {
+                    verify_generated_candidate(provider_kind, &account, &id, worktree)
+                })?;
+            }
+            Ok(Some(id))
         }
         _ => Ok(None),
     }
+}
+
+fn is_generated_provider_id(configured: &str) -> bool {
+    configured.trim().is_empty() || configured.contains('{')
+}
+
+fn durable_identity_provider_kind(
+    pc: &thegn_core::config::EnvProviderConfig,
+) -> Option<&'static str> {
+    use thegn_core::config::EnvProviderKind as K;
+    match K::of(&pc.provider) {
+        K::Hetzner => Some("hetzner"),
+        K::DigitalOcean => Some("digitalocean"),
+        K::Fly => Some("fly"),
+        K::Sprites => Some("sprites"),
+        K::Vercel => Some("vercel"),
+        _ => None,
+    }
+}
+
+fn provider_identity_account(
+    pc: &thegn_core::config::EnvProviderConfig,
+    provider_kind: &str,
+) -> anyhow::Result<String> {
+    let default_base = match provider_kind {
+        "hetzner" => thegn_svc::vps::VpsKind::Hetzner.api_base_default(),
+        "digitalocean" => thegn_svc::vps::VpsKind::DigitalOcean.api_base_default(),
+        "fly" => thegn_svc::fly::machines::DEFAULT_API_BASE,
+        "sprites" => "https://api.sprites.dev/v1",
+        "vercel" => thegn_core::vercel::api::DEFAULT_API_BASE,
+        _ => anyhow::bail!("provider has no local ownership ledger"),
+    };
+    let authority = if pc.api_base.trim().is_empty() {
+        default_base
+    } else {
+        pc.api_base.trim()
+    };
+    let authority = thegn_svc::provider::authority_key(authority)
+        .context("provider account authority is unavailable")?;
+    let scope = if provider_kind == "vercel" {
+        format!("{authority}/{}/{}", pc.team_id.trim(), pc.project_id.trim())
+    } else {
+        authority
+    };
+    let credential_ref = token_ref(pc).unwrap_or_default();
+    Ok(thegn_svc::vps::registry::account_fingerprint(
+        provider_kind,
+        &scope,
+        &credential_ref,
+    ))
+}
+
+fn verify_generated_candidate(
+    provider_kind: &str,
+    account: &str,
+    candidate: &str,
+    worktree: &str,
+) -> anyhow::Result<()> {
+    let Some(record) = thegn_svc::vps::registry::read_checked(candidate)? else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        record.provider == provider_kind,
+        "canonical provider id {candidate} is already recorded for {}",
+        record.provider
+    );
+    let expected_owner = if provider_kind == "sprites" {
+        thegn_svc::vps::controller::controller_id()?
+    } else {
+        thegn_svc::vps::registry::worktree_owner(worktree.as_bytes())
+    };
+    anyhow::ensure!(
+        record.owner == expected_owner && record.account == account,
+        "canonical provider id {candidate} has no matching local ownership evidence"
+    );
+    Ok(())
 }
 
 pub(crate) fn provider_sandbox_owner(

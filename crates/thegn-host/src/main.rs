@@ -253,6 +253,7 @@ mod proc_workload_alloc;
 mod producer_yield;
 mod profile;
 mod provider_factory;
+mod provider_identity_marker;
 mod provider_git;
 mod provider_workdir;
 mod provision_bg;
