@@ -673,12 +673,40 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         old.clone(),
         Arc::new(AtomicU64::new(1)),
     );
-    // A same-cadence scope change still replaces the ticker generation. A
-    // subsequent cadence + scope change advances it once and carries that
-    // generation to the ticker. The final no-op must not advance it again.
-    owner.reconfigure_after_reload(old.clone(), true);
-    owner.reconfigure_after_reload(new.clone(), true);
-    owner.reconfigure_after_reload(new, false);
+    // Exercise the same admission helper used after a successful host reload:
+    // a same-cadence Usage scope change still replaces the ticker generation,
+    // a cadence change advances it once, and an unchanged reload is a no-op.
+    let old_config = thegn_core::config::Config::default();
+    let mut usage_scope_config = old_config.clone();
+    usage_scope_config
+        .usage
+        .providers
+        .push("synthetic-provider".into());
+    let mut cadence_config = usage_scope_config.clone();
+    cadence_config.ci.poll_interval_secs += 30;
+    assert_eq!(
+        ScheduleConfig::from_config(&old_config),
+        ScheduleConfig::from_config(&usage_scope_config),
+        "Usage scope edit changed the effective ticker cadence"
+    );
+    assert_ne!(
+        ScheduleConfig::from_config(&usage_scope_config),
+        ScheduleConfig::from_config(&cadence_config),
+        "CI cadence edit did not change the effective ticker cadence"
+    );
+    owner.reconfigure_after_config_reload(
+        old.clone(),
+        &old_config.usage,
+        &usage_scope_config.usage,
+        false,
+    );
+    owner.reconfigure_after_config_reload(
+        new.clone(),
+        &usage_scope_config.usage,
+        &cadence_config.usage,
+        true,
+    );
+    owner.reconfigure_after_config_reload(new, &cadence_config.usage, &cadence_config.usage, false);
     let stale = RefreshKind::Scheduled {
         generation: 1,
         kind: Box::new(RefreshKind::Ci { force: false }),

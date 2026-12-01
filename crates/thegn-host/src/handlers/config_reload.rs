@@ -63,7 +63,7 @@ pub(crate) struct ReloadOutcome {
     /// Something visible changed: paint a frame.
     pub(crate) dirty: bool,
     /// Re-arm the refresh ticker from the new config
-    /// (`ScheduleOwner::reconfigure_after_reload`, a no-op when the cadences,
+    /// (`ScheduleOwner::reconfigure_after_config_reload`, a no-op when the cadences,
     /// i.e. `ScheduleConfig::from_config`, did not move).
     pub(crate) reschedule: bool,
     /// Republish notification routing + rebuild the push workers

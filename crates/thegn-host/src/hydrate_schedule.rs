@@ -303,6 +303,23 @@ impl ScheduleOwner {
         self.ticker.reconfigure(next, generation);
     }
 
+    /// Apply the same admission rule used by the host's successful config
+    /// reload path. Usage scope changes invalidate in-flight work even when
+    /// no effective ticker cadence moved; cadence-only changes replace the
+    /// ticker generation through `reschedule`.
+    pub(crate) fn reconfigure_after_config_reload(
+        &mut self,
+        next: ScheduleConfig,
+        old_usage: &thegn_core::config::UsageConfig,
+        new_usage: &thegn_core::config::UsageConfig,
+        reschedule: bool,
+    ) {
+        let usage_scope_changed = usage_config_changed(old_usage, new_usage);
+        if reschedule || usage_scope_changed {
+            self.reconfigure_after_reload(next, usage_scope_changed);
+        }
+    }
+
     pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
         self.reconfigure_after_reload(next, false);
     }
