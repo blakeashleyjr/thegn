@@ -87,7 +87,7 @@ The helper MUST verify every required systemd property attestation from inside t
 
 ### Requirement: A Landlock-only backend exists for hosts without user namespaces and cannot satisfy sealed
 
-The runtime SHALL provide `Backend::Landlock` in family `Confined`, reporting `HomeView::Denied` and `FsIsolation::AccessControlled`. Since this backend cannot provide a private `/tmp`, it MUST refuse a `sealed` launch and name `private-tmp` as the missing capability.
+The runtime SHALL provide `Backend::Landlock` in family `Confined`, reporting `HomeView::Denied` and `FsIsolation::AccessControlled`. Since this backend cannot provide a private `/tmp`, it MUST refuse a `sealed` launch and name `private-tmp` as the missing capability. Without user namespaces it provides no filesystem boundary, so it MUST remain an interactive-pane backend and MUST NOT qualify an untrusted launch class.
 
 #### Scenario: User namespaces are unavailable
 
@@ -175,8 +175,13 @@ Every local bwrap launch SHALL build its child environment with the pure `confin
 
 #### Scenario: Repository denies nested sandboxing
 
-- **WHEN** a repository config requests nested sandboxing with `deny`
+- **WHEN** a repository config sets `nested_sandbox = "deny"`
 - **THEN** nested launches are denied regardless of `agent_nesting`
+
+#### Scenario: Repository cannot widen nested sandboxing
+
+- **WHEN** a repository config sets `nested_sandbox` to `auto` or `allow`, or sets `agent_nesting = "both"` while user config does not set `nested_sandbox = "allow"`
+- **THEN** the repository value does not widen nesting and the user-config policy applies
 
 #### Scenario: User permits repository agent nesting
 
@@ -199,10 +204,29 @@ The containment backend reported for a pane SHALL be derived from the argv that 
 - **WHEN** a pane executes `/usr/bin/sandbox-exec`
 - **THEN** containment identifies Seatbelt
 
-#### Scenario: Runtime name appears only as an argument
+#### Scenario: A requested runtime is not running
 
-- **WHEN** a host shell argument or path contains a runtime name but no runtime occurs in command position
-- **THEN** containment remains `host`
+- **WHEN** a terminal is created with an explicit `podman-rootless` pick on a host with no podman
+  machine running
+- **THEN** the pane is labelled `host`
+- **AND** the user is warned that the pane is running on the host with no kernel boundary
+
+#### Scenario: A path named after a runtime
+
+- **WHEN** a host shell is launched in a worktree whose path contains a segment named `docker`
+- **THEN** the pane is labelled `host`
+
+#### Scenario: Rootless and rootful podman stay distinct
+
+- **WHEN** containment is derived for a rootless podman argv and a rootful (`sudo -n podman`) argv
+- **THEN** the two produce different labels, matching their respective backends
+
+#### Scenario: Containment invisible to the argv
+
+- **WHEN** the backend contains through the spawn syscall rather than the argv (the native-Windows
+  job-object and AppContainer backends)
+- **THEN** the requested backend is reported, because argv inspection can neither confirm nor deny
+  it, and this exception is documented at the derivation site
 
 ### Requirement: Backend availability diagnostics state observed evidence
 
