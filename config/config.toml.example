@@ -5370,10 +5370,10 @@ idle_timeout_secs = 120
 heartbeat_secs = 10
 
 # Provider registry — declare each upstream once. `kind` is the wire protocol:
-# `anthropic` (/v1/messages) or `openai` (/v1/chat/completions, which also
-# covers openai-compatible local runtimes like Ollama/vLLM). Other kinds
-# (gemini, bedrock, vertex) are reserved and excluded from routing until their
-# adapters land.
+# `anthropic` (/v1/messages), `openai` (/v1/chat/completions, including local
+# OpenAI-compatible runtimes), or `azure-openai` (deployment-scoped Chat
+# Completions with a required API version). Other kinds (gemini, bedrock,
+# vertex) are reserved and excluded from routing until their adapters land.
 # [[model_proxy.providers]]
 # name = "anthropic"
 # kind = "anthropic"
@@ -5399,6 +5399,13 @@ heartbeat_secs = 10
 # kind = "openai"
 # base_url = "http://127.0.0.1:11434/v1"
 # subscription = true
+#
+# [[model_proxy.providers]]
+# name = "azure"
+# kind = "azure-openai"
+# base_url = "https://RESOURCE.openai.azure.com" # resource endpoint, without /openai
+# api_version = "2024-10-21"
+# api_key = "env:AZURE_OPENAI_API_KEY" # SecretRef only
 
 # Route/tier table — each route is a named priority list of (provider, model)
 # backends. A client selects it by `model-proxy/<name>` or through the aliases

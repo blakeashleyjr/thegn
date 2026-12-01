@@ -154,6 +154,7 @@ fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
     let keys = resolve_keys(p);
     let wire = match p.kind {
         thegn_core::config_model_proxy::ModelProviderKind::Anthropic => Wire::Anthropic,
+        thegn_core::config_model_proxy::ModelProviderKind::AzureOpenai => Wire::AzureOpenAi,
         _ => Wire::OpenAi, // openai and openai-compat (reserved kinds already dropped)
     };
     let rate = RatePolicy {
@@ -169,6 +170,7 @@ fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
         name: p.name.clone(),
         key_id,
         base_url: p.base_url.clone(),
+        api_version: p.api_version.clone(),
         model: model.to_string(),
         api_key,
         wire,

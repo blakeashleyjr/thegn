@@ -1356,6 +1356,7 @@ mod tests {
             name: name.into(),
             key_id: key_id.into(),
             base_url: "http://x".into(),
+            api_version: String::new(),
             model: "m".into(),
             api_key: "k".into(),
             wire: crate::model::Wire::OpenAi,
