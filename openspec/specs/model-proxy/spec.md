@@ -137,6 +137,15 @@ accounting.
 - **THEN** the receipt has no numeric estimate or local billed amount and
   records unknown or overflow as its source
 
+#### Scenario: Provider usage normalization preserves overlap and cache windows
+
+- **WHEN** an OpenAI-compatible receipt reports prompt tokens with cached
+  tokens nested beneath them, or an Anthropic receipt reports plain input beside
+  cache-read and cache-creation counters
+- **THEN** normalization marks the former counters as overlapping and the
+  latter as disjoint, keeps separate 5-minute and 1-hour writes when supplied,
+  and leaves an aggregate cache-write count unknown when its window is absent
+
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
 Provider `api_key` values MUST be SecretRefs (`env:VAR` or `file:PATH`). A raw

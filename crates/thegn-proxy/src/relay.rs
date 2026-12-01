@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
-use thegn_core::proxy::cost::Usage;
+use thegn_core::proxy::cost::{ProviderUsage, Usage};
 use tokio::time::{Instant, timeout};
 
 /// Tunables for the relay (Go-compatible defaults).
@@ -125,23 +125,20 @@ pub fn parse_sse_data_line(line: &[u8]) -> Option<OpenAiChunk> {
 /// the upstream seam threads through. Shared by the relay sinks and the router's
 /// non-streaming usage parse so both surfaces account cache tokens identically.
 pub fn parse_openai_usage(usage: &serde_json::Value) -> Usage {
-    let u64_at = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let cache_read = {
-        let translated = u64_at(usage, "cache_read_tokens");
-        if translated > 0 {
-            translated
-        } else {
-            usage
-                .get("prompt_tokens_details")
-                .map(|d| u64_at(d, "cached_tokens"))
-                .unwrap_or(0)
-        }
-    };
+    let normalized = ProviderUsage::from_openai_usage(usage);
+    let cache_creation = [
+        normalized.cache_write_5m,
+        normalized.cache_write_1h,
+        normalized.cache_write_unclassified,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0u64, u64::saturating_add);
     Usage {
-        prompt_tokens: u64_at(usage, "prompt_tokens"),
-        completion_tokens: u64_at(usage, "completion_tokens"),
-        cache_read_tokens: cache_read,
-        cache_creation_tokens: u64_at(usage, "cache_creation_tokens"),
+        prompt_tokens: normalized.input.unwrap_or(0),
+        completion_tokens: normalized.output.unwrap_or(0),
+        cache_read_tokens: normalized.cache_read.unwrap_or(0),
+        cache_creation_tokens: cache_creation,
     }
 }
 
@@ -500,6 +497,26 @@ mod tests {
         .unwrap();
         assert_eq!(c.finish_reason.as_deref(), Some("stop"));
         assert_eq!(c.usage.unwrap().total(), 7);
+    }
+
+    #[test]
+    fn parses_normalized_cache_reads_and_windowed_writes() {
+        let usage = parse_openai_usage(&serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 10},
+            "cache_write_5m_tokens": 3,
+            "cache_write_1h_tokens": 4
+        }));
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, 10);
+        assert_eq!(usage.cache_creation_tokens, 7);
+
+        let aggregate = parse_openai_usage(&serde_json::json!({
+            "prompt_tokens": 100,
+            "cache_creation_tokens": 7
+        }));
+        assert_eq!(aggregate.cache_creation_tokens, 7);
     }
 
     #[test]

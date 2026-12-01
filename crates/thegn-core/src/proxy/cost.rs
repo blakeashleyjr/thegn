@@ -268,6 +268,10 @@ pub struct ProviderUsage {
     pub cache_read: Option<u64>,
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
+    /// Cache writes reported only as an aggregate, with no billable window.
+    /// Retained so receipt pricing can mark the estimate unknown rather than
+    /// silently dropping a provider-reported charge.
+    pub cache_write_unclassified: Option<u64>,
     pub reasoning: Option<u64>,
     pub context_128k: Option<u64>,
     pub context_200k: Option<u64>,
@@ -276,6 +280,83 @@ pub struct ProviderUsage {
     pub server_tool_calls: Option<u64>,
     pub input_semantics: CounterSemantics,
     pub reasoning_bundled: bool,
+}
+
+impl ProviderUsage {
+    /// Normalize an OpenAI-compatible `usage` object. OpenAI prompt tokens
+    /// include cached input, and completion tokens include reasoning tokens.
+    /// Provider-specific write-window extensions are kept when present.
+    pub fn from_openai_usage(value: &serde_json::Value) -> Self {
+        let count = |object: &serde_json::Value, key: &str| {
+            object.get(key).and_then(serde_json::Value::as_u64)
+        };
+        let prompt_details = value.get("prompt_tokens_details");
+        let completion_details = value.get("completion_tokens_details");
+        let cache_read = count(value, "cache_read_tokens")
+            .filter(|count| *count > 0)
+            .or_else(|| prompt_details.and_then(|d| count(d, "cached_tokens")))
+            .or_else(|| count(value, "cache_read_tokens"));
+        let cache_write_5m = count(value, "cache_write_5m_tokens");
+        let cache_write_1h = count(value, "cache_write_1h_tokens");
+        let aggregate_write = count(value, "cache_creation_tokens");
+        let cache_write_unclassified = if cache_write_5m.is_some() && cache_write_1h.is_some() {
+            None
+        } else {
+            aggregate_write
+        };
+        Self {
+            input: count(value, "prompt_tokens"),
+            output: count(value, "completion_tokens"),
+            cache_read,
+            cache_write_5m,
+            cache_write_1h,
+            cache_write_unclassified,
+            reasoning: completion_details.and_then(|d| count(d, "reasoning_tokens")),
+            context_128k: count(value, "context_128k_tokens"),
+            context_200k: count(value, "context_200k_tokens"),
+            batch_input: count(value, "batch_input_tokens"),
+            batch_output: count(value, "batch_output_tokens"),
+            server_tool_calls: count(value, "server_tool_calls"),
+            input_semantics: CounterSemantics::IncludesCache,
+            reasoning_bundled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Normalize an Anthropic Messages `usage` object. Its `input_tokens`
+    /// excludes cache reads and writes, so those counters are disjoint. When
+    /// the provider reports only aggregate cache creation, preserve it as
+    /// unclassified instead of guessing between the 5-minute and 1-hour rates.
+    pub fn from_anthropic_usage(value: &serde_json::Value) -> Self {
+        let count = |object: &serde_json::Value, key: &str| {
+            object.get(key).and_then(serde_json::Value::as_u64)
+        };
+        let cache_creation = value.get("cache_creation");
+        let cache_write_5m = cache_creation.and_then(|c| count(c, "ephemeral_5m_input_tokens"));
+        let cache_write_1h = cache_creation.and_then(|c| count(c, "ephemeral_1h_input_tokens"));
+        let aggregate_write = count(value, "cache_creation_input_tokens");
+        let cache_write_unclassified = if cache_write_5m.is_some() && cache_write_1h.is_some() {
+            None
+        } else {
+            aggregate_write
+        };
+        Self {
+            input: count(value, "input_tokens"),
+            output: count(value, "output_tokens"),
+            cache_read: count(value, "cache_read_input_tokens"),
+            cache_write_5m,
+            cache_write_1h,
+            cache_write_unclassified,
+            context_128k: count(value, "context_128k_tokens"),
+            context_200k: count(value, "context_200k_tokens"),
+            batch_input: count(value, "batch_input_tokens"),
+            batch_output: count(value, "batch_output_tokens"),
+            server_tool_calls: count(value, "server_tool_calls"),
+            input_semantics: CounterSemantics::Disjoint,
+            reasoning_bundled: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for CounterSemantics {
@@ -428,6 +509,11 @@ pub fn versioned_receipt(
         list_n = next_n;
         list_d = next_d;
     }
+    // Aggregate cache writes cannot be priced accurately against separate
+    // window rates. Keep their presence as an unknown estimate.
+    missing |= usage
+        .cache_write_unclassified
+        .is_some_and(|count| count > 0);
     let local = if overflow || missing {
         None
     } else {
@@ -555,6 +641,72 @@ mod versioned_tests {
             assert_eq!(receipt.estimate_micro_usd, Some(210));
             assert_eq!(receipt.list_micro_usd, Some(210));
             assert_eq!(receipt.local_billed_micro_usd, Some(210));
+        }
+    }
+
+    #[test]
+    fn provider_usage_normalizers_preserve_billable_semantics_and_reconcile_cost() {
+        let openai = serde_json::json!({
+            "prompt_tokens": 95,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 20},
+            "completion_tokens_details": {"reasoning_tokens": 5},
+            "cache_write_5m_tokens": 10,
+            "cache_write_1h_tokens": 10,
+            "context_128k_tokens": 5,
+            "context_200k_tokens": 5,
+            "batch_input_tokens": 10,
+            "batch_output_tokens": 10,
+            "server_tool_calls": 1
+        });
+        let anthropic = serde_json::json!({
+            "input_tokens": 55,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 20,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 10,
+                "ephemeral_1h_input_tokens": 10
+            },
+            "context_128k_tokens": 5,
+            "context_200k_tokens": 5,
+            "batch_input_tokens": 10,
+            "batch_output_tokens": 10,
+            "server_tool_calls": 1
+        });
+        let openai_usage = ProviderUsage::from_openai_usage(&openai);
+        let anthropic_usage = ProviderUsage::from_anthropic_usage(&anthropic);
+        assert_eq!(
+            openai_usage.input_semantics,
+            CounterSemantics::IncludesCache
+        );
+        assert_eq!(openai_usage.reasoning, Some(5));
+        assert!(openai_usage.reasoning_bundled);
+        assert_eq!(anthropic_usage.input_semantics, CounterSemantics::Disjoint);
+
+        for usage in [openai_usage, anthropic_usage] {
+            let priced = versioned_receipt(&tariff(1, 100), usage, None, (1, 1), true);
+            assert_eq!(priced.estimate_micro_usd, Some(210));
+        }
+    }
+
+    #[test]
+    fn aggregate_cache_writes_stay_unknown_until_the_window_is_known() {
+        let openai = ProviderUsage::from_openai_usage(&serde_json::json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "cache_creation_tokens": 4
+        }));
+        let anthropic = ProviderUsage::from_anthropic_usage(&serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 1,
+            "cache_creation_input_tokens": 4
+        }));
+        for usage in [openai, anthropic] {
+            assert_eq!(usage.cache_write_unclassified, Some(4));
+            let receipt = versioned_receipt(&tariff(1, 100), usage, None, (1, 1), false);
+            assert_eq!(receipt.estimate_micro_usd, None);
+            assert_eq!(receipt.local_billed_micro_usd, None);
+            assert_eq!(receipt.cost_source, ReceiptCostSource::Unknown);
         }
     }
 
