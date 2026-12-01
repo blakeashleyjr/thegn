@@ -8,13 +8,18 @@ An opt-in, supervised local model proxy that routes agent requests through named
 
 ### Requirement: Gateway hooks use a separately negotiated, capability-limited contract
 
-Gateway hooks SHALL use a dedicated, versioned NDJSON subprocess contract and
+Gateway hooks are not implemented or qualified in the current runtime. Any
+future implementation SHALL meet this requirement, and third-party hook
+delivery SHALL remain disabled until the qualification gate below passes.
+Hooks SHALL use a dedicated, versioned NDJSON subprocess contract and
 the existing OS sandbox launch machinery. They SHALL NOT be ordinary plugin
 contributions, SHALL NOT allow `trusted_native`, and SHALL receive no provider
 credentials, ambient network, inherited shell environment or ungranted content.
 Negotiation SHALL require an exact supported major version and explicit
 capabilities; unknown versions, fields or capabilities SHALL fail validation
-before launch. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
+before launch. This behavior contract is not a finalized wire ABI: exact JSON
+schemas, field paths, error codes and a compatibility snapshot MUST be
+published before accepting a hook implementation. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
 remain unchanged and SHALL NOT be migrated implicitly. There is no prior
 gateway-hook configuration; any future conversion MUST show an explicit grant
 diff.
@@ -34,19 +39,24 @@ hold, mutate a receipt, or own settlement.
 After any permitted request mutation or route advice, the trusted gateway
 SHALL recheck secret scanning, mandatory policy, route eligibility, cost and
 budget/hold validity against the final candidate before dispatch. The host
-commits settlement before enqueueing completion delivery. Hooks SHALL run off
-the event loop under bounded frame, deadline and memory limits. Initial limits
-are 250 ms/32 MiB for redaction, 50 ms/8 MiB for advice and observation, and
-2 s/32 MiB for sinks. Failures SHALL be deterministic by class: mandatory
+commits settlement before enqueueing completion delivery. Hook calls SHALL run
+off the event loop under bounded frame, deadline and memory limits. Proposed v1
+ceilings are 250 ms/32 MiB for redaction, 50 ms/8 MiB for advice and
+observation, and 2 s/32 MiB for sinks; these are unqualified targets until
+fixtures prove enforcement on each supported sandbox backend. Failures SHALL
+be deterministic by class: mandatory
 redaction fails closed; optional redaction discards its result and continues
 through trusted scanning/policy; advice falls back to trusted route order;
 observation is skipped; sink delivery retries independently in a bounded
-queue and then dead-letters with a content-free diagnostic. No sink failure
-may delay a response or alter durable settlement.
+best-effort queue and then dead-letters with a content-free diagnostic. Queued
+sink deliveries may be lost on host restart; retries and dead-lettering do not
+promise durable delivery. No sink failure may delay a response or alter
+durable settlement.
 
-Third-party delivery SHALL remain disabled until executable fixtures cover a
-minimal route advisor and redacted sink, including success, timeout, crash,
-incompatible major version, capability denial, content/credential isolation,
+Third-party delivery SHALL remain disabled until a hook runtime exists and
+executable fixtures cover a minimal route advisor and redacted sink, including
+success, timeout, crash, incompatible major version, capability denial,
+content/credential isolation,
 prohibited-lane rejection, trusted final revalidation, slow sink and durable
 settlement. Qualification is per supported sandbox backend. A WASM component
 ABI is not supported by the current host: it lacks a component runtime,
