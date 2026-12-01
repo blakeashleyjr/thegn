@@ -50,6 +50,10 @@ fn system_now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+fn sqlite_integer(value: u64) -> Result<i64, QueueError> {
+    i64::try_from(value).map_err(|_| QueueError::Invalid)
+}
+
 impl CommandQueue {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, QueueError> {
         Self::open_with_clock(path, system_now_ms)
@@ -63,6 +67,7 @@ impl CommandQueue {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS command_queue (
               run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
               request_digest TEXT NOT NULL, state TEXT NOT NULL,
@@ -119,7 +124,7 @@ impl CommandQueue {
         if deadline_ms <= (self.clock)() {
             return Err(QueueError::Invalid);
         }
-        tx.execute("INSERT INTO command_queue(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run_id, submit_key, request_digest, deadline_ms as i64])?;
+        tx.execute("INSERT INTO command_queue(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run_id, submit_key, request_digest, sqlite_integer(deadline_ms)?])?;
         tx.commit()?;
         Ok(run_id.to_owned())
     }
@@ -137,14 +142,15 @@ impl CommandQueue {
         }
         let limit = limit.min(MAX_CLAIMS);
         let now = (self.clock)();
+        let now_sql = sqlite_integer(now)?;
+        let ttl_ms = sqlite_integer(ttl_ms)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE command_attempt SET state='expired', failure='lease expired' WHERE state='leased' AND expires_ms<=?1", [now as i64])?;
-        tx.execute("UPDATE command_queue SET state='queued' WHERE state='leased' AND NOT EXISTS (SELECT 1 FROM command_attempt a WHERE a.run_id=command_queue.run_id AND a.state='leased')", [])?;
+        Self::sweep_expired(&tx, now_sql)?;
         let ids = {
             let mut stmt = tx.prepare("SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
-            stmt.query_map(params![now as i64, limit as i64], |r| {
+            stmt.query_map(params![now_sql, limit as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -156,9 +162,10 @@ impl CommandQueue {
         let mut claimed = Vec::with_capacity(ids.len());
         for (run, prior, deadline) in ids {
             let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
-            let expiry = now.saturating_add(ttl_ms).min(deadline as u64);
+            let expiry = now.saturating_add(ttl_ms as u64).min(deadline as u64);
+            let expiry_sql = sqlite_integer(expiry)?;
             tx.execute("UPDATE command_queue SET state='leased',epoch=?2 WHERE run_id=?1 AND state='queued'", params![run, epoch])?;
-            tx.execute("INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)", params![run, epoch, worker_id, expiry as i64])?;
+            tx.execute("INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)", params![run, epoch, worker_id, expiry_sql])?;
             claimed.push(QueuedAttempt {
                 run_id: run,
                 worker_id: worker_id.to_owned(),
@@ -170,19 +177,58 @@ impl CommandQueue {
         Ok(claimed)
     }
 
-    pub fn heartbeat(&mut self, attempt: &QueuedAttempt, ttl_ms: u64) -> Result<u64, QueueError> {
-        let now = (self.clock)();
+    fn sweep_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<usize, QueueError> {
+        tx.execute(
+            "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'expired','{}' FROM command_attempt
+             WHERE state='leased' AND expires_ms<=?1",
+            [now_ms],
+        )?;
+        let expired = tx.execute(
+            "UPDATE command_attempt SET state='expired', failure='lease expired'
+             WHERE state='leased' AND expires_ms<=?1",
+            [now_ms],
+        )?;
+        tx.execute(
+            "UPDATE command_queue SET state='queued' WHERE state='leased'
+             AND NOT EXISTS (SELECT 1 FROM command_attempt a
+               WHERE a.run_id=command_queue.run_id AND a.state='leased')",
+            [],
+        )?;
+        Ok(expired)
+    }
+
+    /// Close expired physical attempts and make eligible commands visible to
+    /// the scheduler. Claim also runs this sweep transactionally.
+    pub fn reap_expired(&mut self) -> Result<usize, QueueError> {
+        let now = sqlite_integer((self.clock)())?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deadline: Option<i64> = tx.query_row("SELECT q.deadline_ms FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND a.worker_id=?3 AND a.state='leased' AND a.expires_ms>?4", params![attempt.run_id, attempt.epoch as i64, attempt.worker_id, now as i64], |r| r.get(0)).optional()?;
+        let expired = Self::sweep_expired(&tx, now)?;
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    pub fn heartbeat(&mut self, attempt: &QueuedAttempt, ttl_ms: u64) -> Result<u64, QueueError> {
+        if ttl_ms == 0 {
+            return Err(QueueError::Invalid);
+        }
+        let now = (self.clock)();
+        let now_sql = sqlite_integer(now)?;
+        let epoch = sqlite_integer(attempt.epoch)?;
+        let ttl = sqlite_integer(ttl_ms)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deadline: Option<i64> = tx.query_row("SELECT q.deadline_ms FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND q.deadline_ms>?4 AND a.worker_id=?3 AND a.state='leased' AND a.expires_ms>?4", params![attempt.run_id, epoch, attempt.worker_id, now_sql], |r| r.get(0)).optional()?;
         let Some(deadline) = deadline else {
             return Err(QueueError::Fenced);
         };
-        let expires = now.saturating_add(ttl_ms).min(deadline as u64);
+        let expires = now.saturating_add(ttl as u64).min(deadline as u64);
         tx.execute(
             "UPDATE command_attempt SET expires_ms=?3 WHERE run_id=?1 AND epoch=?2",
-            params![attempt.run_id, attempt.epoch as i64, expires as i64],
+            params![attempt.run_id, epoch, sqlite_integer(expires)?],
         )?;
         tx.commit()?;
         Ok(expires)
@@ -200,10 +246,12 @@ impl CommandQueue {
             return Err(QueueError::Invalid);
         }
         let now = (self.clock)();
+        let now_sql = sqlite_integer(now)?;
+        let epoch = sqlite_integer(attempt.epoch)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old: Option<(String, String)> = tx.query_row("SELECT fingerprint,receipt FROM command_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='committed'", params![attempt.run_id, attempt.epoch as i64, attempt.worker_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let old: Option<(String, String)> = tx.query_row("SELECT fingerprint,receipt FROM command_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='committed'", params![attempt.run_id, epoch, attempt.worker_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((accepted, prior_receipt)) = old {
             if accepted != fingerprint || prior_receipt != receipt {
                 return Err(QueueError::Conflict);
@@ -211,11 +259,11 @@ impl CommandQueue {
             tx.commit()?;
             return Ok(false);
         }
-        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND q.deadline_ms>?3 AND a.worker_id=?4 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,attempt.epoch as i64,now as i64,attempt.worker_id], |r| r.get(0))?;
+        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND q.deadline_ms>?3 AND a.worker_id=?4 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now_sql,attempt.worker_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);
         }
-        tx.execute("UPDATE command_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,attempt.epoch as i64,fingerprint,receipt])?;
+        tx.execute("UPDATE command_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,epoch,fingerprint,receipt])?;
         tx.execute(
             "UPDATE command_queue SET state='complete' WHERE run_id=?1",
             [&attempt.run_id],
@@ -253,11 +301,16 @@ impl CommandQueue {
         reason: &str,
         outcome_unknown: bool,
     ) -> Result<(), QueueError> {
+        if reason.is_empty() {
+            return Err(QueueError::Invalid);
+        }
+        let now_sql = sqlite_integer((self.clock)())?;
+        let epoch = sqlite_integer(attempt.epoch)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state = if outcome_unknown { "hold" } else { "failed" };
-        let changed = tx.execute("UPDATE command_attempt SET state=?4,failure=?5 WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='leased'", params![attempt.run_id,attempt.epoch as i64,attempt.worker_id,state,reason])?;
+        let changed = tx.execute("UPDATE command_attempt SET state=?4,failure=?5 WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='leased' AND expires_ms>?6 AND EXISTS (SELECT 1 FROM command_queue q WHERE q.run_id=command_attempt.run_id AND q.epoch=command_attempt.epoch AND q.state='leased' AND q.deadline_ms>?6)", params![attempt.run_id,epoch,attempt.worker_id,state,reason,now_sql])?;
         if changed != 1 {
             return Err(QueueError::Fenced);
         }
@@ -276,14 +329,25 @@ impl CommandQueue {
         Ok(())
     }
 
-    pub fn wake_scan(&self, limit: usize) -> Result<Vec<String>, QueueError> {
+    pub fn wake_scan(&mut self, limit: usize) -> Result<Vec<String>, QueueError> {
+        self.reap_expired()?;
+        let now = sqlite_integer((self.clock)())?;
         let mut stmt = self.conn.prepare("SELECT run_id FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
         Ok(stmt
-            .query_map(
-                params![(self.clock)() as i64, limit.min(MAX_CLAIMS) as i64],
-                |r| r.get(0),
-            )?
+            .query_map(params![now, limit.min(MAX_CLAIMS) as i64], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Read the durable logical command state, including an ambiguous-effect hold.
+    pub fn state(&self, run_id: &str) -> Result<Option<String>, QueueError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state FROM command_queue WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxEvent>, QueueError> {
@@ -313,7 +377,7 @@ impl CommandQueue {
     ) -> Result<Option<String>, QueueError> {
         let receipt = self.conn.query_row(
             "SELECT receipt FROM command_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='committed' AND fingerprint=?4",
-            params![attempt.run_id, attempt.epoch as i64, attempt.worker_id, fingerprint],
+            params![attempt.run_id, sqlite_integer(attempt.epoch)?, attempt.worker_id, fingerprint],
             |row| row.get(0),
         ).optional()?;
         Ok(receipt)
@@ -386,11 +450,99 @@ mod tests {
             .collect();
         let claims: Vec<_> = workers.drain(..).flat_map(|w| w.join().unwrap()).collect();
         assert_eq!(claims.len(), 1);
-        let mut store = queue(&path, now);
+        let mut store = queue(&path, now.clone());
         store
             .fail(&claims[0], "remote response lost", true)
             .unwrap();
         assert!(store.claim("c", 1, 10).unwrap().is_empty());
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("hold"));
         assert_eq!(store.pending_outbox(10).unwrap()[0].kind, "hold");
+    }
+
+    #[test]
+    fn sqlite_rejects_expired_heartbeat_and_failure_and_invalid_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        assert!(matches!(
+            store.heartbeat(&attempt, 0),
+            Err(QueueError::Invalid)
+        ));
+        now.store(11, Ordering::SeqCst);
+        assert!(matches!(
+            store.heartbeat(&attempt, 10),
+            Err(QueueError::Fenced)
+        ));
+        assert!(matches!(
+            store.fail(&attempt, "late failure", true),
+            Err(QueueError::Fenced)
+        ));
+        assert!(matches!(
+            store.admit("too-late", "late", "body", u64::MAX),
+            Err(QueueError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn sqlite_cancel_and_commit_have_one_serialized_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        drop(store);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let cancel = {
+            let path = path.clone();
+            let now = now.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                let mut queue = queue(&path, now);
+                barrier.wait();
+                queue.cancel("run")
+            })
+        };
+        let commit = {
+            let barrier = barrier.clone();
+            let path = path.clone();
+            let now = now.clone();
+            thread::spawn(move || {
+                let mut queue = queue(&path, now);
+                barrier.wait();
+                queue.commit(&attempt, "fp", "receipt")
+            })
+        };
+        let cancelled = cancel.join().unwrap().is_ok();
+        let committed = matches!(commit.join().unwrap(), Ok(true));
+        assert_ne!(cancelled, committed);
+        let queue = queue(&path, now);
+        let state = queue.state("run").unwrap().unwrap();
+        assert!(matches!(state.as_str(), "cancelled" | "complete"));
+        assert_eq!(queue.pending_outbox(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wake_scan_reaps_expired_work_after_restart_and_outbox_ack_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        assert_eq!(attempt.epoch, 1);
+        drop(store);
+
+        now.store(11, Ordering::SeqCst);
+        let mut restarted = queue(&path, now);
+        assert_eq!(restarted.wake_scan(10).unwrap(), vec!["run".to_owned()]);
+        let event = restarted.pending_outbox(10).unwrap().remove(0);
+        assert_eq!(event.kind, "expired");
+        assert_eq!(restarted.pending_outbox(10).unwrap()[0].id, event.id);
+        restarted.acknowledge_outbox(event.id).unwrap();
+        assert!(restarted.pending_outbox(10).unwrap().is_empty());
     }
 }
