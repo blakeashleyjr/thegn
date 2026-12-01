@@ -23,8 +23,9 @@ use thegn_core::secretref::BareAs;
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+#[cfg(test)]
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
@@ -862,6 +863,7 @@ impl LogCollector {
 }
 
 /// Read fixed-size chunks into the push collector and finish it at EOF.
+#[cfg(test)]
 fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     let mut bytes = [0u8; 8192];
     let mut collector = LogCollector::new();
