@@ -132,15 +132,15 @@ const FILES: &[SectionKey] = &[
     k('O', "O", "editor"),
     k('y', "y", "yazi"),
 ];
-// The strip fits six: `j/k`, `D` (dispatch) and `r` (refresh) still work; the
-// half and full views' hint rows list `D` and `r`.
+// The strip fits six. Keep board selection and all task mutations visible;
+// the Issues body's hint row also lists the existing navigation actions.
 const ISSUES: &[SectionKey] = &[
+    k('p', "p", "project/board"),
+    k('n', "n", "new Kaneo task"),
+    k('c', "c", "comment"),
+    k('L', "L", "label"),
+    k('m', "m", "move"),
     nav("↵", "details"),
-    k('l', "l", "link"),
-    k('T', "T", "team"),
-    k('o', "o", "browser"),
-    k('a', "a", "assign me"),
-    k('b', "b", "branch"),
 ];
 const NOTIFICATIONS: &[SectionKey] = &[
     // `x`, not `r` — the old hint advertised a key that did nothing. Labels

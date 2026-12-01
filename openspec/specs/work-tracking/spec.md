@@ -42,3 +42,25 @@ network round trip. Standalone doctor need not start live resident plugins.
 
 - **WHEN** doctor builds a probe report for a configured issue account
 - **THEN** the report includes its declared capabilities without reading credentials or making a network request
+
+### Requirement: Kaneo tasks are managed from the selected Issues board
+
+The Issues view SHALL show project identifiers on Kaneo rows and let the user
+cycle the visible project board. Create SHALL use the selected row's exact
+Kaneo account and a project present on that row. Comment, label, and move SHALL
+use the selected row's account and task identity. Provider work SHALL run off
+the UI event loop, report failures or unavailable operations, and preserve the
+current selection.
+
+#### Scenario: A selected board task is mutated
+
+- **WHEN** the user creates, comments, labels, or moves from the Issues view
+- **THEN** the request reaches only the selected Kaneo account and selected
+  project/task, and the view reports completion or failure without changing
+  the selection
+
+#### Scenario: The selected board scope is stale or unavailable
+
+- **WHEN** the selected row has no account/project or the provider refuses an
+  operation
+- **THEN** the view shows the refusal and retains the current project and row

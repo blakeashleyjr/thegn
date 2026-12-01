@@ -3916,6 +3916,8 @@ enum GitInputKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostInputKind {
+    /// Create/comment/label/move a Kaneo task from the selected Issues row.
+    KaneoTaskAction(crate::handlers::tracker::KaneoPanelAction),
     /// Add a `[host.*]` machine from typed input (the wizard's "+ add host…"
     /// row); re-opens the worktree wizard for `repo_root` on success.
     NewHost { repo_root: std::path::PathBuf },
@@ -20990,12 +20992,27 @@ async fn event_loop<T: Terminal>(
                             let kind = host_input.take().map(|(_, k)| k);
                             model.status = match kind {
                                 Some(HostInputKind::AddHost) => "add host cancelled".into(),
+                                Some(HostInputKind::KaneoTaskAction(_)) => {
+                                    "Kaneo task action cancelled".into()
+                                }
                                 _ => "project creation cancelled".into(),
                             };
                         }
                         menu::InputOutcome::Submit(text) => {
                             if let Some((_, kind)) = host_input.take() {
                                 match kind {
+                                    HostInputKind::KaneoTaskAction(action) => {
+                                        let cwd = active_tab_path(&session);
+                                        crate::handlers::tracker::submit_kaneo_action(
+                                            action,
+                                            text,
+                                            current_config.clone(),
+                                            cwd,
+                                            refresh_tx.clone(),
+                                            waker.clone(),
+                                        );
+                                        model.status = "Kaneo task action running…".into();
+                                    }
                                     HostInputKind::NewHost { repo_root } => {
                                         match crate::handlers::wizard::add_host_from_input(
                                             &text,
@@ -24586,6 +24603,7 @@ async fn event_loop<T: Terminal>(
                                                     inflight: &mut inflight,
                                                     wizard_ui: &mut wizard_ui,
                                                     pending_issue_link: &mut pending_issue_link,
+                                                    host_input: &mut host_input,
                                                 },
                                             );
                                         }
@@ -26036,6 +26054,7 @@ async fn event_loop<T: Terminal>(
                                     inflight: &mut inflight,
                                     wizard_ui: &mut wizard_ui,
                                     pending_issue_link: &mut pending_issue_link,
+                                    host_input: &mut host_input,
                                 },
                             );
                             true
@@ -26043,7 +26062,10 @@ async fn event_loop<T: Terminal>(
                         // -- issues: open URL, refresh, self-assign, dispatch --
                         (
                             Section::Issues,
-                            KeyCode::Char(c @ ('o' | 'r' | 'a' | 'D' | 'l' | 'T')),
+                            KeyCode::Char(
+                                c @ ('o' | 'r' | 'a' | 'D' | 'l' | 'T' | 'p' | 'n' | 'c' | 'L'
+                                | 'm'),
+                            ),
                         ) => crate::handlers::tracker::issues_key(
                             c,
                             &mut crate::handlers::tracker::TrackerCtx {
@@ -26059,6 +26081,7 @@ async fn event_loop<T: Terminal>(
                                 inflight: &mut inflight,
                                 wizard_ui: &mut wizard_ui,
                                 pending_issue_link: &mut pending_issue_link,
+                                host_input: &mut host_input,
                             },
                         ),
                         // `y` / `n` approve / reject the cursor row when it is an

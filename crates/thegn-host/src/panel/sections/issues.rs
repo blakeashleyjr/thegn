@@ -145,7 +145,7 @@ pub(crate) fn sorted_filtered_issues_scoped<'a>(
                 }
             }
             if let Some(pid) = project
-                && !i.project_ids.iter().any(|p| p == pid)
+                && (i.provider != "kaneo" || !i.project_ids.iter().any(|p| p == pid))
             {
                 return false;
             }
@@ -290,11 +290,18 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         let number_width = UnicodeWidthStr::width(number_part.as_str());
         let account_tag = account_tag(shared.contains(issue.id.as_str()), issue.account.as_deref());
         let account_width = UnicodeWidthStr::width(account_tag.as_str());
+        let project_tag = (issue.provider == "kaneo")
+            .then(|| issue.project_ids.first())
+            .flatten()
+            .map(|project| format!(" [{}]", display_clip(project, 12)))
+            .unwrap_or_default();
+        let project_width = UnicodeWidthStr::width(project_tag.as_str());
         let budget = cols
             .saturating_sub(1) // glyph
             .saturating_sub(1) // space
             .saturating_sub(number_width)
             .saturating_sub(account_width)
+            .saturating_sub(project_width)
             .saturating_sub(1) // space
             .saturating_sub(link_mark.len());
         let title = display_clip(&issue.title, budget);
@@ -314,6 +321,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             seg(g2(), account_tag),
             seg(g(), " "),
             seg(t(), title),
+            seg(g2(), project_tag),
         ]))
         .with_hit(PanelHit::Row(Section::Issues, i));
 
@@ -328,6 +336,11 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     // are two or more teams to switch between, and the full set would
     // overflow the 60-column view. Labels match the statusbar table.
     rows.push(hint_row(&[
+        ("p", "project/board"),
+        ("n", "new"),
+        ("c", "comment"),
+        ("L", "label"),
+        ("m", "move"),
         ("↵", "details"),
         ("l", "link"),
         ("o", "browser"),
@@ -967,8 +980,14 @@ mod tests {
     #[test]
     fn sorted_filtered_issues_applies_query_and_project_filters() {
         let data = panel_with(vec![
-            issue("APP-1", IssuePriority::High, IssueStatus::Todo, "proj-a"),
-            issue("APP-2", IssuePriority::High, IssueStatus::Todo, "proj-b"),
+            Issue {
+                provider: "kaneo".into(),
+                ..issue("APP-1", IssuePriority::High, IssueStatus::Todo, "proj-a")
+            },
+            Issue {
+                provider: "kaneo".into(),
+                ..issue("APP-2", IssuePriority::High, IssueStatus::Todo, "proj-b")
+            },
         ]);
         // Project filter narrows to a single issue.
         let by_project = sorted_filtered_issues_scoped(&data, "", Some("proj-b"), None);
