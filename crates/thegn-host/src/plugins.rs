@@ -294,7 +294,13 @@ fn report_poll_start_failure(
     true
 }
 
-type Sessions = Arc<Mutex<BTreeMap<String, ResidentSession>>>;
+#[derive(Debug)]
+struct OwnedSession<T> {
+    generation: SessionGen,
+    session: T,
+}
+
+type Sessions = Arc<Mutex<BTreeMap<String, OwnedSession<ResidentSession>>>>;
 type Disabled = Arc<Mutex<std::collections::BTreeSet<String>>>;
 
 const RESPAWN_IDLE_WAIT: Duration = Duration::from_secs(60);
@@ -384,15 +390,25 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
         Ok(launch) => match spawn_session(&ctx.supervisor, &plugin, &launch, &ctx.tx, &ctx.waker) {
             Ok((session, generation)) => {
                 let writer = session.writer();
-                if let Err(session) =
-                    admit_unless_stopped(&ctx.sessions, &ctx.stop.flag, id.clone(), session)
-                {
-                    session.kill();
-                    return;
+                let replaced = match admit_session(
+                    &ctx.sessions,
+                    &ctx.stop.flag,
+                    id.clone(),
+                    generation,
+                    session,
+                ) {
+                    Ok(replaced) => replaced,
+                    Err(session) => {
+                        session.kill();
+                        return;
+                    }
+                };
+                if let Some(replaced) = replaced {
+                    replaced.session.kill();
                 }
                 let disabled = lock(&ctx.disabled).contains(&id);
                 if disabled {
-                    if let Some(session) = lock(&ctx.sessions).remove(&id) {
+                    if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
                         session.kill();
                     }
                     return;
@@ -422,7 +438,10 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
         writer,
     }) {
         tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish; closing the respawned session");
-        if admitted && let Some(session) = lock(&ctx.sessions).remove(&id) {
+        if admitted
+            && let Some(session) =
+                session_gen.and_then(|generation| remove_session(&ctx.sessions, &id, generation))
+        {
             session.kill();
         }
         return;
@@ -522,18 +541,44 @@ impl LateResultGuard {
 
 /// Admit a live session only while shutdown has not begun. Checking under the
 /// same lock used by shutdown makes insertion atomic with the final drain.
-fn admit_unless_stopped<T>(
-    map: &Mutex<BTreeMap<String, T>>,
+fn admit_session<T>(
+    map: &Mutex<BTreeMap<String, OwnedSession<T>>>,
     stop: &AtomicBool,
     id: String,
+    generation: SessionGen,
     value: T,
-) -> Result<(), T> {
+) -> Result<Option<OwnedSession<T>>, T> {
     let mut map = lock(map);
-    if stop.load(Ordering::SeqCst) {
+    if stop.load(Ordering::SeqCst)
+        || map
+            .get(&id)
+            .is_some_and(|current| current.generation >= generation)
+    {
         Err(value)
     } else {
-        map.insert(id, value);
-        Ok(())
+        Ok(map.insert(
+            id,
+            OwnedSession {
+                generation,
+                session: value,
+            },
+        ))
+    }
+}
+
+fn remove_session<T>(
+    map: &Mutex<BTreeMap<String, OwnedSession<T>>>,
+    id: &str,
+    generation: SessionGen,
+) -> Option<T> {
+    let mut map = lock(map);
+    if map
+        .get(id)
+        .is_some_and(|current| current.generation == generation)
+    {
+        map.remove(id).map(|owned| owned.session)
+    } else {
+        None
     }
 }
 
@@ -789,7 +834,7 @@ impl PluginsHost {
         lock(&self.disabled).insert(plugin.to_string());
         self.respawns.cancel(plugin);
         if let Some(session) = lock(&self.sessions).get(plugin) {
-            session.kill();
+            session.session.kill();
         }
     }
 
@@ -800,12 +845,13 @@ impl PluginsHost {
             return;
         }
         let sessions = std::mem::take(&mut *lock(&self.sessions));
-        for (id, session) in sessions {
+        for (id, owned) in sessions {
             // Admission only: the supervisor owns termination and reaping.
-            let _ = session
+            let _ = owned
+                .session
                 .writer()
                 .notify(PluginCallback::Deactivate, serde_json::json!({}));
-            session.kill();
+            owned.session.kill();
             tracing::debug!(target: "thegn::plugin", plugin = %id, "session close requested; awaiting owned lifecycle receipt");
         }
     }
@@ -994,7 +1040,7 @@ fn run_due(
                 // fresh writer is picked up; a dead/missing session skips.
                 let writer = lock(sessions)
                     .get(&entry.plugin)
-                    .map(|session| session.writer());
+                    .map(|owned| owned.session.writer());
                 if let Some(writer) = writer {
                     // best-effort: a mid-exit session errors; Exit handles it.
                     let _ = writer.notify(
@@ -1200,7 +1246,7 @@ fn setup_and_schedule_with_waker(
         tracing::warn!(target: "thegn::plugin", error = %problem, "native plugin refused without explicit trust");
     }
     let mut loaded: Vec<LoadedState> = Vec::new();
-    let mut registered: Vec<String> = Vec::new();
+    let mut registered: Vec<(String, SessionGen)> = Vec::new();
     let mut resolved_launches: BTreeMap<String, thegn_svc::plugin::PluginLaunch> = BTreeMap::new();
     let now = Instant::now();
     for (plugin, negotiated) in discovered {
@@ -1225,14 +1271,18 @@ fn setup_and_schedule_with_waker(
             ) {
                 Ok((session, generation)) => {
                     let w = session.writer();
-                    if let Err(session) =
-                        admit_unless_stopped(&sessions, &stop.flag, id.clone(), session)
-                    {
-                        session.kill();
-                        (None, None)
-                    } else {
-                        registered.push(id.clone());
-                        (Some(w), Some(generation))
+                    match admit_session(&sessions, &stop.flag, id.clone(), generation, session) {
+                        Err(session) => {
+                            session.kill();
+                            (None, None)
+                        }
+                        Ok(replaced) => {
+                            if let Some(replaced) = replaced {
+                                replaced.session.kill();
+                            }
+                            registered.push((id.clone(), generation));
+                            (Some(w), Some(generation))
+                        }
                     }
                 }
                 Err(e) => {
@@ -1294,8 +1344,13 @@ fn setup_and_schedule_with_waker(
     if let Err(error) = tx.send(PluginMsg::Loaded(loaded)) {
         tracing::warn!(target: "thegn::plugin", %error, closing = registered.len(), "plugin loop is gone before startup publish; closing the sessions this setup started");
         let mut map = lock(&sessions);
-        for id in &registered {
-            if let Some(session) = map.remove(id) {
+        for (id, generation) in &registered {
+            if map
+                .get(id)
+                .is_some_and(|owned| owned.generation == *generation)
+                && let Some(owned) = map.remove(id)
+            {
+                let session = owned.session;
                 session.kill();
             }
         }
@@ -2090,10 +2145,34 @@ mod tests {
     fn stopped_host_rejects_session_admission() {
         let sessions = Mutex::new(BTreeMap::new());
         let stop = AtomicBool::new(true);
-        let result = admit_unless_stopped(&sessions, &stop, "p".into(), 7_u32);
+        let result = admit_session(&sessions, &stop, "p".into(), 1, 7_u32);
 
-        assert_eq!(result, Err(7));
+        assert!(matches!(result, Err(7)));
         assert!(lock(&sessions).is_empty());
+    }
+
+    #[test]
+    fn session_admission_and_cleanup_are_generation_conditional() {
+        let sessions = Mutex::new(BTreeMap::new());
+        let stop = AtomicBool::new(false);
+
+        assert!(
+            admit_session(&sessions, &stop, "p".into(), 1, "old")
+                .unwrap()
+                .is_none()
+        );
+        let replaced = admit_session(&sessions, &stop, "p".into(), 2, "new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.session, "old");
+
+        assert!(matches!(
+            admit_session(&sessions, &stop, "p".into(), 1, "stale"),
+            Err("stale")
+        ));
+        assert_eq!(remove_session(&sessions, "p", 1), None);
+        assert_eq!(lock(&sessions).get("p").unwrap().session, "new");
+        assert_eq!(remove_session(&sessions, "p", 2), Some("new"));
     }
 
     #[test]
