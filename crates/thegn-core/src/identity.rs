@@ -15,6 +15,7 @@ use crate::config::{Config, IdentityConfig};
 use crate::db::Db;
 use crate::store::WorkspaceStore;
 use crate::util;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -359,7 +360,8 @@ impl WorktreeId {
 
 /// Stable identity for one Git administrative worktree instance. It changes
 /// when Git replaces the admin directory and remains stable across a rename.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WorktreeGeneration([u8; WORKTREE_GENERATION_BYTES]);
 
 impl WorktreeGeneration {

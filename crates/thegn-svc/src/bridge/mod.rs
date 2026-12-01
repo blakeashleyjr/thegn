@@ -31,6 +31,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use crate::lsp::framing::{self, FramedReader};
 use thegn_core::remote::GitLoc;
 
+mod git_owner;
+pub use git_owner::{GitOwnerCapability, Registration};
+
 /// Maximum concurrent stateless bridge RPCs across all connections.
 const MAX_BRIDGE_WORK: usize = 8;
 /// Bounded FIFO for short bursts that arrive while all workers are occupied.
@@ -736,6 +739,35 @@ impl BridgeClient {
         Ok(result)
     }
 
+    /// Register and verify one exact remote Git worktree on this authenticated
+    /// bridge connection. The bridge retains the mutation lock until release
+    /// or connection teardown; this RPC never accepts arbitrary Git commands.
+    pub fn acquire_git_owner(&self, worktree: &str) -> Result<Registration> {
+        let params = serde_json::to_value(git_owner::AcquireParams {
+            worktree: worktree.to_owned(),
+        })?;
+        Ok(serde_json::from_value(
+            self.call("git.owner.acquire", params)?,
+        )?)
+    }
+
+    pub fn verify_git_owner(&self, capability: &str) -> Result<Registration> {
+        let params = serde_json::to_value(git_owner::VerifyParams {
+            capability: git_owner::GitOwnerCapability::from_token(capability)?,
+        })?;
+        Ok(serde_json::from_value(
+            self.call("git.owner.verify", params)?,
+        )?)
+    }
+
+    pub fn release_git_owner(&self, capability: &str) -> Result<()> {
+        let params = serde_json::to_value(git_owner::VerifyParams {
+            capability: git_owner::GitOwnerCapability::from_token(capability)?,
+        })?;
+        let _: serde_json::Value = self.call("git.owner.release", params)?;
+        Ok(())
+    }
+
     /// Run several commands in the env in **one** round-trip, returning each one's
     /// captured output in order. Semantically N sequential [`exec`](Self::exec)s
     /// (same shared `env`, no per-command cwd — pass `git -C <path> …` argv), but a
@@ -1044,6 +1076,54 @@ pub fn for_loc(loc: &GitLoc) -> Option<Arc<BridgeClient>> {
     registry().lock().unwrap().get(&key).cloned()
 }
 
+/// Resolve a remote placement through the existing location registry, then
+/// bind its authenticated bridge to Git's canonical registered worktree.
+pub fn acquire_git_owner_for_worktree(
+    worktree: &Path,
+) -> Result<(Arc<BridgeClient>, Registration)> {
+    let loc = GitLoc::for_worktree_op(worktree, "remote Git transaction owner")
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        loc.is_remote(),
+        "remote Git owner requires a remote placement"
+    );
+    let bridge = for_loc(&loc)
+        .context("remote Git transaction owner requires an authenticated connected bridge")?;
+    let expected = loc.path();
+    let registration = bridge.acquire_git_owner(&expected)?;
+    ensure_owner_route(&expected, &registration)?;
+    let verified = bridge.verify_git_owner(registration.capability.as_str())?;
+    ensure_owner_registration(&expected, &registration, &verified)?;
+    anyhow::ensure!(
+        for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&bridge, &current)),
+        "authenticated bridge owner changed during transaction admission"
+    );
+    Ok((bridge, registration))
+}
+
+fn ensure_owner_route(expected: &str, registration: &Registration) -> Result<()> {
+    anyhow::ensure!(
+        registration.worktree == expected,
+        "remote Git bridge registered a sibling worktree; refusing transaction owner"
+    );
+    Ok(())
+}
+
+fn ensure_owner_registration(
+    expected: &str,
+    admitted: &Registration,
+    verified: &Registration,
+) -> Result<()> {
+    ensure_owner_route(expected, admitted)?;
+    anyhow::ensure!(
+        verified.worktree == expected
+            && verified.capability == admitted.capability
+            && verified.generation == admitted.generation,
+        "remote Git owner registration changed during verification"
+    );
+    Ok(())
+}
+
 fn reader_loop(
     reader: impl Read,
     pending: Pending,
@@ -1296,6 +1376,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
     let mut watchers: Vec<RecommendedWatcher> = Vec::new();
     // Live streaming processes (proc.spawn), keyed by channel id.
     let procs: ProcRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let git_owners = Arc::new(Mutex::new(git_owner::Owners::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let mut reader = FramedReader::new(reader);
     loop {
@@ -1312,6 +1393,70 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                 continue;
             };
             match req.method.as_str() {
+                "git.owner.acquire" | "git.owner.verify" | "git.owner.release" => {
+                    let (w, owners) = (writer.clone(), git_owners.clone());
+                    let req_id = req.id;
+                    let expiry_writer = w.clone();
+                    let method = req.method.clone();
+                    let result = bridge_admission().submit_expiring(
+                        cancel.clone(),
+                        move || {
+                            let response = (|| -> Result<serde_json::Value> {
+                                let mut owners =
+                                    owners.lock().unwrap_or_else(PoisonError::into_inner);
+                                match method.as_str() {
+                                    "git.owner.acquire" => {
+                                        Ok(serde_json::to_value(owners.acquire(
+                                            serde_json::from_value::<git_owner::AcquireParams>(
+                                                req.params,
+                                            )?,
+                                        )?)?)
+                                    }
+                                    "git.owner.verify" => {
+                                        Ok(serde_json::to_value(owners.verify(
+                                            serde_json::from_value::<git_owner::VerifyParams>(
+                                                req.params,
+                                            )?,
+                                        )?)?)
+                                    }
+                                    _ => {
+                                        owners.release(serde_json::from_value::<
+                                            git_owner::VerifyParams,
+                                        >(
+                                            req.params
+                                        )?)?;
+                                        Ok(serde_json::json!({"released": true}))
+                                    }
+                                }
+                            })();
+                            let response = match response {
+                                Ok(value) => resp_ok(req_id, value),
+                                Err(error) => resp_err(req_id, format!("{error:#}")),
+                            };
+                            write_frame(&w, &response);
+                        },
+                        move || {
+                            write_frame(
+                                &expiry_writer,
+                                &resp_err(
+                                    req_id,
+                                    "bridge busy: queued past admission deadline".into(),
+                                ),
+                            )
+                        },
+                    );
+                    match result {
+                        Ok(()) => {}
+                        Err(AdmissionError::Busy) => write_frame(
+                            &writer,
+                            &resp_err(req_id, "bridge busy: execution capacity exhausted".into()),
+                        ),
+                        Err(AdmissionError::Spawn(error)) => write_frame(
+                            &writer,
+                            &resp_err(req_id, format!("spawn Git owner worker: {error}")),
+                        ),
+                    }
+                }
                 // Stateless + potentially slow: run off the read loop so concurrent
                 // host requests parallelize (restores the pre-bridge parallel-
                 // subprocess behavior instead of serializing every git read
@@ -1386,6 +1531,10 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
         }
     }
     cancel.store(true, Ordering::Release);
+    git_owners
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     // Connection closed: terminate and reap every owned process tree, bounded.
     teardown_procs(&procs);
 }
@@ -2205,6 +2354,26 @@ mod tests {
 
     const TOKEN: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaa";
     const SECRET_OUTPUT_SCRIPT: &str = "printf '%s\\n' 'fatal: GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaa' 'remote: https://user:hunter2pass@example.com/x.git' >&2; printf '%s\\n' 'ghp_aaaaaaaaaaaaaaaaaaaaaaaa'";
+
+    #[test]
+    fn owner_rpc_uses_the_supported_duplex_bridge_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let client = connect();
+        client
+            .exec(&["git", "init", "-q"], Some(&path), &[])
+            .unwrap();
+        let registration = client.acquire_git_owner(&path).unwrap();
+        assert_eq!(
+            client
+                .verify_git_owner(registration.capability.as_str())
+                .unwrap(),
+            registration
+        );
+        client
+            .release_git_owner(registration.capability.as_str())
+            .unwrap();
+    }
 
     #[test]
     fn fs_coalescer_emits_leading_and_trailing_notes_with_bounded_paths() {

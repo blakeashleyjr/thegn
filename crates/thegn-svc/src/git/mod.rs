@@ -2598,6 +2598,7 @@ pub struct GlyphReads {
 /// hang the background thread that mutations run on.
 #[track_caller]
 pub(crate) fn run_w(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     // Route mutations through the resident bridge when connected (it runs in the
     // env, which owns its own locking — the local lock below is for local locs).
     if let Some(b) = crate::bridge::for_loc(loc) {
@@ -2674,6 +2675,7 @@ fn run_w_unlocked_with(
 /// locking protects.
 #[track_caller]
 pub(crate) fn run_w_network(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     if let Some(b) = crate::bridge::for_loc(loc) {
         let mut env: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
         env.extend(envs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
@@ -2691,7 +2693,21 @@ pub(crate) fn run_w_locked(
     args: &[&str],
     _held: &thegn_core::util::GitLock,
 ) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     run_w_unlocked(loc, envs, args)
+}
+
+/// Remote Git writes remain fail-closed until a parent transaction runner
+/// composes an owner capability and generation check around the whole logical
+/// operation. A bridge connection alone is not mutation authority.
+pub(crate) fn require_remote_mutation_transaction(loc: &GitLoc, args: &[&str]) -> Result<()> {
+    if loc.is_remote() {
+        anyhow::bail!(
+            "refusing git {}: owned remote mutation transaction with generation verification is unavailable",
+            args.join(" ")
+        );
+    }
+    Ok(())
 }
 
 /// [`run_w`] with bytes piped to stdin (`git apply -`, `git commit -F -`).
@@ -2720,6 +2736,7 @@ fn run_stdin_with(
     stdin: &[u8],
     timeout: Option<std::time::Duration>,
 ) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     let _lock = if loc.is_remote() {
         None
     } else {
@@ -3422,6 +3439,17 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_git_writes_refuse_without_a_registered_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = GitLoc::provider(
+            vec!["synthetic-provider".into()],
+            dir.path().to_string_lossy(),
+        );
+        let error = super::run_w(&loc, &[], &["branch", "not-authorized"]).unwrap_err();
+        assert!(error.to_string().contains("generation verification"));
+    }
+
     fn repo_with_unavailable_mutation_lock() -> (tempfile::TempDir, GitLoc) {
         let dir = tempfile::tempdir().unwrap();
         testutil::git_in(dir.path(), &["init", "-q", "-b", "main"]);

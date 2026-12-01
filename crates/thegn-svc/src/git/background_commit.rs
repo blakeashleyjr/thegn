@@ -164,6 +164,7 @@ pub(crate) fn run_with_timeout(
     stdin: &[u8],
     timeout: Duration,
 ) -> Result<String> {
+    super::require_remote_mutation_transaction(loc, args)?;
     if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
         return Err(BackgroundCommitFailure::MessageTooLarge {
             len: stdin.len(),
