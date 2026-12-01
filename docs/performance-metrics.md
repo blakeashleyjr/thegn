@@ -6,6 +6,28 @@ represents 0–1 µs samples. Always use the sample count. **interval_seconds**
 reports the actual interval, which can exceed configured cadence because
 diagnostics add no timer or wake.
 
+## Published measurements (THE-2617)
+
+These are release-profile measurements from commit
+`c3a28ee06c429aba1b5cad20e238c5794cd356c4`, run remotely on 2026-11-30 on
+the Mac arm64 builder. `just bench` used an isolated XDG state directory and
+the `script(1)` PTY wrapper; its figures are Hyperfine mean ± standard
+deviation, not physical-paint latency. `just bench-idle` used the default
+14-worktree fixture and an 8-second settled window.
+
+| Recipe / boundary | Result |
+| --- | ---: |
+| `thegn --version` process baseline (n=116) | 12.2 ± 2.3 ms |
+| Cold launch → first frame submitted (n=22) | 116.8 ± 23.0 ms (94.6–171.1 ms) |
+| Warm launch → first frame submitted (n=38) | 85.5 ± 22.5 ms (62.4–128.1 ms) |
+| Idle process CPU (`bench-idle`) | 0.0210 cores |
+| `net-trace` on the Mac builder | Not applicable: recipe exits 3 on Darwin (`Linux only; needs strace`) |
+
+These numbers describe this machine, commit, PTY and fixture; they are not
+universal performance guarantees. Darwin does not provide the harness's
+per-thread/resource breakdown. The Linux trace verdict remains a release
+follow-up; do not infer network behavior from the Mac-only run.
+
 `*_p95_us` keys (render, input, writer completion, writer input) are additive in
 version 2. A window with fewer than 20 samples is sparse: its p95 is the maximum
 and its p99 describes one or two samples, so the status dashboard shows the

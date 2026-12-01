@@ -504,11 +504,11 @@ and diff-flushes to your terminal. Panes are owned by a background **pane
 daemon**, so quitting the UI detaches your sessions and the next launch
 reattaches them, scrollback intact (tmux semantics — disable with `[daemon]
 enabled = false`). A bundled SQLite store keeps repo history, worktree state,
-session layout, and a PR cache. These are design targets, not measured
-results; no benchmark is published yet — measured numbers, with the machines
-and commands that produced them, live in
-[performance results](docs/performance-results.md). Contributors can measure
-with `just bench` and `just bench-idle`.
+session layout, and a PR cache. On the Mac arm64 builder, the release-profile
+binary reached its first submitted frame in 116.8 ± 23.0 ms cold and 85.5 ±
+22.5 ms warm; the same 14-worktree fixture measured 0.0210 CPU cores while
+idle. See the [published measurements](docs/performance-metrics.md) for the
+machine, boundary and reproduction details.
 
 - **A small Rust workspace.** `thegn-core` (substrate-agnostic domain logic:
   layered config, SQLite, keymap registry, theme, sandbox backends),
@@ -519,9 +519,9 @@ with `just bench` and `just bench-idle`.
 - **Fully event-driven.** The loop blocks on terminal input with no tick or
   timeout; PTY readers, hydration, and fs-watchers wake it over channels. A
   damage-region render planner repaints only what changed — pane output costs
-  a bounded diff, not a chrome recompose. Idle cost is therefore near zero
-  (a design goal checked with `just bench-idle`; no published measurement
-  yet — see [performance results](docs/performance-results.md)).
+  a bounded diff, not a chrome recompose. In the published Mac arm64 run,
+  `just bench-idle` measured 0.0210 CPU cores on the 14-worktree fixture;
+  other machines and workloads may differ.
 - **State.** SQLite at `$XDG_STATE_HOME/thegn/thegn.db` (WAL): repos,
   workspaces, worktrees, PR cache, layouts, session state. **git is the source
   of truth** for worktrees; the DB is a cache + resurrection layer. Restarting
