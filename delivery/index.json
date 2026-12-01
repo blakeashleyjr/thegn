@@ -2573,6 +2573,18 @@
       "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
     },
     {
+      "change": "the-2596-connection-owner-actions",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-2596",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Value-free exact-target Connections action authorization is shipped; UI wiring and provider/policy owner adapters remain."
+    },
+    {
       "change": "the-2612-docs-help-audit",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

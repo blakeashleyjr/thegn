@@ -133,6 +133,7 @@ fn action_name(action: ActionKind) -> &'static str {
 pub enum ActionError {
     InvalidLabel(&'static str),
     TargetNotFound,
+    AmbiguousTarget,
     TargetChanged,
     Unsupported { owner: String, action: ActionKind },
     OwnerUnavailable(String),
@@ -144,6 +145,7 @@ impl fmt::Display for ActionError {
         match self {
             Self::InvalidLabel(what) => write!(f, "invalid {what}"),
             Self::TargetNotFound => f.write_str("selected connection no longer exists"),
+            Self::AmbiguousTarget => f.write_str("selected connection is ambiguous"),
             Self::TargetChanged => f.write_str("selected connection or permission scope changed"),
             Self::Unsupported { owner, action } => {
                 write!(f, "{owner} does not support {}", action_name(*action))
@@ -197,16 +199,24 @@ pub struct ConnectionInventory {
 }
 
 impl ConnectionInventory {
+    fn target(&self, identity: &ConnectionIdentity) -> Result<&ConnectionTarget, ActionError> {
+        let mut matches = self
+            .targets
+            .iter()
+            .filter(|target| &target.identity == identity);
+        let target = matches.next().ok_or(ActionError::TargetNotFound)?;
+        if matches.next().is_some() {
+            return Err(ActionError::AmbiguousTarget);
+        }
+        Ok(target)
+    }
+
     pub fn confirm(
         &self,
         identity: &ConnectionIdentity,
         action: ActionKind,
     ) -> Result<ActionConfirmation, ActionError> {
-        self.targets
-            .iter()
-            .find(|target| &target.identity == identity)
-            .ok_or(ActionError::TargetNotFound)?
-            .confirmation(action)
+        self.target(identity)?.confirmation(action)
     }
 
     pub fn dispatch(
@@ -215,11 +225,7 @@ impl ConnectionInventory {
         provider: Option<&dyn ActionOwnerAdapter>,
         policy: Option<&dyn ActionOwnerAdapter>,
     ) -> Result<(), ActionError> {
-        let target = self
-            .targets
-            .iter()
-            .find(|target| target.identity == confirmation.identity)
-            .ok_or(ActionError::TargetNotFound)?;
+        let target = self.target(&confirmation.identity)?;
         if target.owner != confirmation.owner || target.scope != confirmation.scope {
             return Err(ActionError::TargetChanged);
         }
@@ -278,7 +284,7 @@ mod tests {
         let inventory = ConnectionInventory {
             targets: vec![target(
                 "work",
-                ActionOwner::Provider("linear-token-owner".into()),
+                ActionOwner::Provider("linear-provider-owner".into()),
                 vec![ActionKind::Reconnect, ActionKind::ReplaceCredential],
             )],
         };
@@ -286,17 +292,32 @@ mod tests {
         let confirmation = inventory
             .confirm(&identity, ActionKind::ReplaceCredential)
             .unwrap();
-        let encoded = serde_json::to_string(&confirmation).unwrap();
+        let encoded = serde_json::to_value(&confirmation).unwrap();
         let summary = confirmation.summary();
         assert!(summary.contains("linear / work via linear-owner"));
         assert!(summary.contains("team:thegn [issues:read, issues:write]"));
-        assert!(!encoded.contains("token") && !encoded.contains("secret"));
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "identity": {
+                    "provider": "linear",
+                    "account": "work",
+                    "client": "linear-owner"
+                },
+                "owner": {"kind": "provider", "id": "linear-provider-owner"},
+                "scope": {
+                    "label": "team:thegn",
+                    "capabilities": ["issues:read", "issues:write"]
+                },
+                "action": "replace_credential"
+            })
+        );
     }
 
     #[test]
     fn supported_actions_route_to_the_configured_owner() {
         let provider = FixtureOwner {
-            name: "linear-token-owner",
+            name: "linear-provider-owner",
             ..Default::default()
         };
         let policy = FixtureOwner {
@@ -347,7 +368,7 @@ mod tests {
     #[test]
     fn changed_account_and_denied_owner_fail_closed() {
         let provider = FixtureOwner {
-            name: "linear-token-owner",
+            name: "linear-provider-owner",
             deny: true,
             ..Default::default()
         };
@@ -355,7 +376,7 @@ mod tests {
         let mut inventory = ConnectionInventory {
             targets: vec![target(
                 "work",
-                ActionOwner::Provider("linear-token-owner".into()),
+                ActionOwner::Provider("linear-provider-owner".into()),
                 vec![ActionKind::Reconnect],
             )],
         };
@@ -366,6 +387,13 @@ mod tests {
             Err(ActionError::TargetNotFound)
         );
         inventory.targets[0].identity = identity;
+        inventory.targets[0].scope.capabilities.pop();
+        assert_eq!(
+            inventory.dispatch(&confirmation, Some(&provider), None),
+            Err(ActionError::TargetChanged)
+        );
+        inventory.targets[0].scope =
+            PermissionScope::new("team:thegn", ["issues:read", "issues:write"]).unwrap();
         assert_eq!(
             inventory.dispatch(&confirmation, Some(&provider), None),
             Err(ActionError::Denied)
@@ -373,7 +401,7 @@ mod tests {
         assert_eq!(
             inventory.confirm(&identity, ActionKind::Grant),
             Err(ActionError::Unsupported {
-                owner: "linear-token-owner".into(),
+                owner: "linear-provider-owner".into(),
                 action: ActionKind::Grant,
             })
         );
@@ -384,7 +412,32 @@ mod tests {
         };
         assert_eq!(
             inventory.dispatch(&confirmation, None, Some(&policy)),
-            Err(ActionError::OwnerUnavailable("linear-token-owner".into()))
+            Err(ActionError::OwnerUnavailable(
+                "linear-provider-owner".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn duplicate_identity_is_rejected_before_confirmation_or_dispatch() {
+        let inventory = ConnectionInventory {
+            targets: vec![
+                target(
+                    "work",
+                    ActionOwner::Provider("linear-provider-owner".into()),
+                    vec![ActionKind::Reconnect],
+                ),
+                target(
+                    "work",
+                    ActionOwner::Provider("other-provider-owner".into()),
+                    vec![ActionKind::Reconnect],
+                ),
+            ],
+        };
+        let identity = inventory.targets[0].identity.clone();
+        assert_eq!(
+            inventory.confirm(&identity, ActionKind::Reconnect),
+            Err(ActionError::AmbiguousTarget)
         );
     }
 }
