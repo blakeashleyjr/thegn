@@ -874,23 +874,30 @@ mod usage_actions_regressions {
     }
 
     #[test]
-    fn refresh_preserves_scroll_when_the_visible_range_still_exists() {
+    fn refresh_preserves_the_history_trend_viewport() {
+        let now = thegn_core::util::now();
         let accounts = (0..12)
             .map(|index| {
                 AccountUsage::ok(
                     &format!("codex-{index}"),
                     &format!("Codex {index}"),
                     Some("plus".into()),
-                    vec![
-                        UsageWindow::new("session", 20.0, None),
-                        UsageWindow::new("weekly", 45.0, None),
-                    ],
+                    vec![if index == 0 {
+                        UsageWindow::with_len("session", 30.0, Some(now + 86_400), Some(300))
+                    } else {
+                        UsageWindow::new("session", 20.0, None)
+                    }],
                 )
             })
             .collect::<Vec<_>>();
+        let history = [(
+            history_key("codex-0", "session"),
+            vec![(now - 600, 10.0), (now, 30.0)],
+        )]
+        .into();
         let mut slot = Some(usage_overlay(
             &accounts,
-            &Default::default(),
+            &history,
             None,
             &cfg(),
             false,
@@ -898,20 +905,41 @@ mod usage_actions_regressions {
             8,
         ));
         let overlay = slot.as_mut().unwrap();
-        overlay.scroll = 2;
+        let DetailContent::Sections(sections) = &overlay.content else {
+            panic!("expected sections");
+        };
+        let graph_index = sections
+            .sections
+            .iter()
+            .position(|section| matches!(section, Section::Sparkrow { .. }))
+            .expect("usage history forecast should render a graph row");
+        let graph_offset = sections.sections[..graph_index]
+            .iter()
+            .map(Section::height)
+            .sum::<usize>();
+        overlay.scroll = graph_offset;
         assert!(overlay.scroll_max() >= overlay.scroll);
+
+        let render = |overlay: &DetailOverlay| {
+            let mut surface = termwiz::surface::Surface::new(40, 8);
+            overlay.render(&mut surface, crate::compositor::Rect::full(40, 8));
+            surface.screen_chars_to_string()
+        };
+        assert!(render(overlay).contains("runs out in"));
 
         assert!(apply_usage(
             &mut slot,
             &accounts,
-            &Default::default(),
+            &history,
             None,
             &cfg(),
             false,
             40,
             8,
         ));
-        assert_eq!(slot.as_ref().unwrap().scroll, 2);
+        let refreshed = slot.as_ref().unwrap();
+        assert_eq!(refreshed.scroll, graph_offset);
+        assert!(render(refreshed).contains("runs out in"));
     }
 
     #[test]
