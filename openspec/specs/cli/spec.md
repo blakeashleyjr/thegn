@@ -17,7 +17,9 @@ thegn SHALL expose a `wt` noun-verb namespace (`wt list|new|rm|diff|disk|clean`)
 whose `new` and `rm` verbs create and remove worktrees headlessly, reusing the
 same core pipeline as the TUI wizard (branch naming, base resolution, git
 worktree add/remove under the serial git-mutation lock, DB registration and
-cleanup). `wt new` MUST NOT provision sandboxes (the compositor prepares
+cleanup). New worktree registrations MUST record their creation time; `wt list`
+MUST display `?` for rows whose creation time is unknown (`created_at = 0`).
+`wt new` MUST NOT provision sandboxes (the compositor prepares
 lazily), MUST print the created worktree's absolute path as its only plain
 output, and MUST roll back the git worktree if registration fails. `wt rm`
 MUST refuse to remove a main worktree, MUST prompt unless `--force`, and MUST
@@ -28,7 +30,13 @@ worktree is never resurrected at next launch.
 
 - **WHEN** `thegn wt new fix-parser --repo <root>` runs with no TUI
 - **THEN** a new branch + worktree exist under the configured worktrees dir,
-  the worktree is registered in the DB, and stdout is exactly the new path
+  the worktree is registered in the DB with a recent `created_at`, and stdout
+  is exactly the new path
+
+#### Scenario: Unknown creation time
+
+- **WHEN** `thegn wt list` displays a row with `created_at = 0`
+- **THEN** its AGE column is `?`
 
 #### Scenario: Removal cleans resurrection state
 

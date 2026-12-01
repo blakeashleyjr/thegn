@@ -4269,6 +4269,33 @@ fn put_worktree_records_folder_id_and_remote_location() {
 }
 
 #[test]
+fn put_worktree_repairs_an_unknown_creation_timestamp() {
+    let db = db();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    db.conn
+        .execute(
+            "UPDATE worktrees SET created_at=0 WHERE worktree=?1",
+            params!["/wt/feat"],
+        )
+        .unwrap();
+
+    let before = crate::util::now();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    let created_at: i64 = db
+        .conn
+        .query_row(
+            "SELECT created_at FROM worktrees WHERE worktree=?1",
+            params!["/wt/feat"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let after = crate::util::now();
+    assert!(created_at >= before && created_at <= after);
+}
+
+#[test]
 fn env_name_set_get_and_effective_precedence() {
     let db = db();
     db.put_workspace("/x/app", "app", "repo").unwrap();

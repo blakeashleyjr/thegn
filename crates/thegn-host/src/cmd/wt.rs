@@ -2542,9 +2542,17 @@ mod folder_tests {
             )
             .unwrap()
         };
+        let create_started_at = thegn_core::util::now();
         let (first_path, filing_error) = create(&first_repo, "tg/default-one", None);
         assert!(filing_error.is_none());
         let first_record = db.worktree_record(&first_path).unwrap().unwrap();
+        let checked_at = thegn_core::util::now();
+        assert!(first_record.created_at > 0, "created_at should be recorded");
+        assert!(
+            first_record.created_at >= create_started_at && first_record.created_at <= checked_at,
+            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
+            first_record.created_at,
+        );
         let first_folder_id = first_record.folder_id.expect("configured default applied");
 
         let (repeat_path, filing_error) = create(&first_repo, "tg/default-two", None);
