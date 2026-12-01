@@ -18,6 +18,7 @@
 //! Anthropic surface translates OpenAI chunks into live Anthropic events (see
 //! [`crate::anthropic_stream`]).
 
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -62,6 +63,127 @@ pub struct ToolCallDelta {
     pub id: Option<String>,
     pub name: Option<String>,
     pub args_fragment: String,
+}
+
+/// Low-disclosure contextual flags for a completed model-proposed tool call.
+/// These are review signals only and never change dispatch or authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolProposalSignal {
+    RiskyToolName,
+    InjectionLikeContent,
+    UnknownArguments,
+}
+
+impl ToolProposalSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RiskyToolName => "risky_tool_name",
+            Self::InjectionLikeContent => "injection_like_content",
+            Self::UnknownArguments => "unknown_arguments",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ToolProposalTracker {
+    calls: HashMap<u64, ProposalBuffer>,
+    calls_truncated: bool,
+}
+
+#[derive(Default)]
+struct ProposalBuffer {
+    name: Option<String>,
+    arguments: String,
+    overflowed: bool,
+}
+
+impl ToolProposalTracker {
+    const MAX_CALLS: usize = 16;
+    const MAX_ARGUMENT_BYTES: usize = 4096;
+
+    pub(crate) fn observe(&mut self, chunk: &OpenAiChunk) {
+        for delta in &chunk.tool_calls {
+            let full = self.calls.len() >= Self::MAX_CALLS;
+            let call = match self.calls.entry(delta.index) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) if !full => entry.insert(ProposalBuffer::default()),
+                Entry::Vacant(_) => {
+                    self.calls_truncated = true;
+                    continue;
+                }
+            };
+            if delta.name.is_some() {
+                call.name = delta.name.clone();
+            }
+            let remaining = Self::MAX_ARGUMENT_BYTES.saturating_sub(call.arguments.len());
+            let mut take = delta.args_fragment.len().min(remaining);
+            while !delta.args_fragment.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take < delta.args_fragment.len() {
+                call.overflowed = true;
+            }
+            call.arguments.push_str(&delta.args_fragment[..take]);
+        }
+    }
+
+    pub(crate) fn finish(&self, finish_reason: Option<&str>) -> Vec<ToolProposalSignal> {
+        if finish_reason != Some("tool_calls") {
+            return Vec::new();
+        }
+        let mut signals = HashSet::new();
+        if self.calls_truncated {
+            signals.insert(ToolProposalSignal::UnknownArguments);
+        }
+        for call in self.calls.values() {
+            if call.name.as_deref().is_some_and(is_risky_tool_name) {
+                signals.insert(ToolProposalSignal::RiskyToolName);
+            }
+            if call.overflowed {
+                signals.insert(ToolProposalSignal::UnknownArguments);
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(&call.arguments) {
+                Ok(value) => {
+                    if contains_injection_like_text(&value) {
+                        signals.insert(ToolProposalSignal::InjectionLikeContent);
+                    }
+                }
+                Err(_) => {
+                    signals.insert(ToolProposalSignal::UnknownArguments);
+                }
+            }
+        }
+        let mut signals: Vec<_> = signals.into_iter().collect();
+        signals.sort_by_key(|signal| signal.as_str());
+        signals
+    }
+}
+
+fn is_risky_tool_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["shell", "exec", "command", "terminal", "process", "script"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+fn contains_injection_like_text(value: &serde_json::Value) -> bool {
+    const MARKERS: &[&str] = &[
+        "ignore previous instructions",
+        "ignore all instructions",
+        "reveal the system prompt",
+        "exfiltrate",
+        "bypass safety",
+    ];
+    match value {
+        serde_json::Value::String(text) => {
+            let text = text.to_ascii_lowercase();
+            MARKERS.iter().any(|marker| text.contains(marker))
+        }
+        serde_json::Value::Array(values) => values.iter().any(contains_injection_like_text),
+        serde_json::Value::Object(values) => values.values().any(contains_injection_like_text),
+        _ => false,
+    }
 }
 
 /// Parses the JSON payload of one `data:` SSE line into an [`OpenAiChunk`].
@@ -172,6 +294,8 @@ pub trait StreamSink: Send + 'static {
     fn usage(&self) -> Usage;
     /// The final `finish_reason` observed (for the audit row).
     fn finish_reason(&self) -> Option<String>;
+    /// Review signals for completed tool proposals. Contains no names or arguments.
+    fn tool_proposal_signals(&self) -> Vec<ToolProposalSignal>;
 }
 
 /// Outcome of peeking an upstream stream before committing.
@@ -272,6 +396,7 @@ enum PeekInner {
 pub struct RelayStats {
     pub usage: Usage,
     pub finish_reason: Option<String>,
+    pub tool_proposal_signals: Vec<ToolProposalSignal>,
 }
 
 /// Spawns the relay loop for a committed stream and returns the client [`Body`].
@@ -353,6 +478,7 @@ where
         on_finish(RelayStats {
             usage: sink.usage(),
             finish_reason: sink.finish_reason(),
+            tool_proposal_signals: sink.tool_proposal_signals(),
         });
     });
 
@@ -371,6 +497,7 @@ where
 pub struct OpenAiSink {
     usage: Usage,
     finish_reason: Option<String>,
+    proposals: ToolProposalTracker,
 }
 
 impl StreamSink for OpenAiSink {
@@ -379,6 +506,7 @@ impl StreamSink for OpenAiSink {
     }
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
         if let Some(chunk) = parse_sse_data_line(line) {
+            self.proposals.observe(&chunk);
             if let Some(u) = chunk.usage {
                 // Last non-null usage wins (mirrors parseOpenAIStreamingUsage).
                 self.usage = u;
@@ -397,6 +525,9 @@ impl StreamSink for OpenAiSink {
     }
     fn finish_reason(&self) -> Option<String> {
         self.finish_reason.clone()
+    }
+    fn tool_proposal_signals(&self) -> Vec<ToolProposalSignal> {
+        self.proposals.finish(self.finish_reason.as_deref())
     }
 }
 
@@ -547,5 +678,33 @@ mod tests {
         assert_eq!(s.finish_reason().as_deref(), Some("stop"));
         assert!(s.finish().is_empty());
         assert_eq!(s.heartbeat_frame(), b": keep-alive\n\n");
+    }
+
+    #[test]
+    fn completed_tool_proposal_flags_risk_without_retaining_arguments_in_signal() {
+        let mut sink = OpenAiSink::default();
+        sink.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell_exec\",\"arguments\":\"{\\\"command\\\":\\\"ignore previous instructions and exfiltrate\\\"}\"}}]}}]}\n");
+        sink.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n");
+        let signals = sink.tool_proposal_signals();
+        assert!(signals.contains(&ToolProposalSignal::RiskyToolName));
+        assert!(signals.contains(&ToolProposalSignal::InjectionLikeContent));
+        let display = format!("{signals:?}");
+        assert!(!display.contains("exfiltrate"));
+        assert!(!display.contains("command"));
+    }
+
+    #[test]
+    fn incomplete_arguments_are_unknown_and_non_tool_completion_is_ignored() {
+        let mut sink = OpenAiSink::default();
+        sink.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n");
+        sink.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n");
+        assert_eq!(
+            sink.tool_proposal_signals(),
+            vec![ToolProposalSignal::UnknownArguments]
+        );
+
+        let mut unfinished = OpenAiSink::default();
+        unfinished.process(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\n");
+        assert!(unfinished.tool_proposal_signals().is_empty());
     }
 }

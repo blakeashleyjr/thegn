@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use thegn_core::proxy::cost::Usage;
 use thegn_core::proxy::translate::map_stop_reason;
 
-use crate::relay::{OpenAiChunk, StreamSink, parse_sse_data_line};
+use crate::relay::{
+    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, parse_sse_data_line,
+};
 
 #[derive(PartialEq)]
 enum Block {
@@ -40,6 +42,7 @@ pub struct AnthropicSink {
     tool_block: HashMap<u64, u64>,
     usage: Usage,
     finish_reason: Option<String>,
+    proposals: ToolProposalTracker,
     done: bool,
 }
 
@@ -60,6 +63,7 @@ impl AnthropicSink {
             tool_block: HashMap::new(),
             usage: Usage::default(),
             finish_reason: None,
+            proposals: ToolProposalTracker::default(),
             done: false,
         }
     }
@@ -196,6 +200,7 @@ impl StreamSink for AnthropicSink {
         let Some(chunk) = parse_sse_data_line(line) else {
             return Vec::new();
         };
+        self.proposals.observe(&chunk);
         let mut out = Vec::new();
         self.handle_chunk(chunk, &mut out);
         out
@@ -231,6 +236,10 @@ impl StreamSink for AnthropicSink {
 
     fn finish_reason(&self) -> Option<String> {
         self.finish_reason.clone()
+    }
+
+    fn tool_proposal_signals(&self) -> Vec<ToolProposalSignal> {
+        self.proposals.finish(self.finish_reason.as_deref())
     }
 }
 

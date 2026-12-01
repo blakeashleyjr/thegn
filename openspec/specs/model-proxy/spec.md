@@ -470,3 +470,39 @@ rollup enforces the config-declared caps.
 
 - **WHEN** a zone budget cap is synced over a scope that already has spend
 - **THEN** the limits are updated and the recorded spend is preserved
+
+### Requirement: Completed tool proposals produce bounded review signals
+
+For streamed OpenAI-compatible completions, the proxy SHALL inspect tool-call
+names and JSON string values only after a `tool_calls` completion. A known
+shell/command-like tool name SHALL produce a `risky_tool_name` signal, and
+heuristic injection-like phrases in parsed string values SHALL produce an
+`injection_like_content` signal. Missing, malformed, or size-truncated
+arguments SHALL produce `unknown_arguments`; unfinished streams SHALL not be
+classified as completed proposals. The proxy SHALL emit at most one structured
+signal event per completion and at most 20 events per process-wide minute,
+reporting the number suppressed in the next window. Signal data SHALL contain
+only the worktree, route, and signal categories; argument values and tool-call
+names MUST NOT be logged. Signals are review context only: they MUST NOT
+dispatch a tool, change sandbox permissions, or authorize a proposal. The
+process-local log cap resets on proxy restart; it does not bound signal
+generation or provide durable notification delivery.
+
+#### Scenario: Completed injection-like proposal is flagged without disclosure
+
+- **WHEN** a completed streamed tool call has a recognized risky name or
+  injection-like text in a JSON string value
+- **THEN** the proxy emits the corresponding category signal without arguments
+  or tool-call name and leaves execution and authorization unchanged
+
+#### Scenario: Unknown and incomplete arguments stay bounded
+
+- **WHEN** completed arguments are malformed or exceed the inspection bound
+- **THEN** the proxy emits `unknown_arguments`; an interrupted stream emits no
+  completion signal
+
+#### Scenario: A signal storm is capped
+
+- **WHEN** more than 20 completions produce signals in one process-local minute
+- **THEN** only 20 events are logged in that window and the next emitted event
+  reports the suppressed count
