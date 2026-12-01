@@ -695,7 +695,12 @@ fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) 
         automation_origin: None,
         argv: Vec::new(),
         cwd: None,
-        env: Vec::new(),
+        // The row exists before a retry is opened. Carry its identity so the
+        // daemon can verify and rebind the new session at the same boundary.
+        env: vec![(
+            thegn_core::issue::DISPATCH_ROW_ENV.into(),
+            row.id.to_string(),
+        )],
         rows: 24,
         cols: 80,
         worktree: Some(row.worktree_path.clone()),
@@ -1140,6 +1145,9 @@ mod tests {
             });
 
         let spec = retry_spec_for(&cfg, &row, "task".into(), None).expect("retry spec");
+        assert!(spec.env.iter().any(|(key, value)| {
+            key == thegn_core::issue::DISPATCH_ROW_ENV && value == &row.id.to_string()
+        }));
         let presented = spec
             .env
             .iter()

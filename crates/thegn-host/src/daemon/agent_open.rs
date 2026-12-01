@@ -69,6 +69,10 @@ pub(crate) fn resolve(
     launch: &AgentLaunch,
     branch: Option<String>,
 ) -> Result<LaunchSpec> {
+    // Keep direct callers on the same admission boundary as sessions.open.
+    // A tools-only name must not become an agent merely because this resolver
+    // can otherwise find a command for it.
+    ensure_configured_agent(cfg, launch.agent.trim())?;
     if launch.backend.is_some() {
         anyhow::ensure!(
             !launch.fork
@@ -240,11 +244,12 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
 }
 
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
-    let configured = cfg.agents.iter().any(|agent| agent.name == name);
+    let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
+    let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
     // Bare native names resolve only through the closed harness registry and
     // must have a headless default. A configured tool owns its name and must
     // never become reachable through the agent launch namespace.
-    let registered_default = !cfg.tools.iter().any(|tool| tool.name == name)
+    let registered_default = !tool_name
         && thegn_core::harness::harness(name)
             .is_some_and(|harness| harness.headless_template().is_some());
     anyhow::ensure!(
@@ -964,6 +969,11 @@ mod tests {
         assert!(configured_tool_command(&c, "same").is_err());
         ensure_configured_agent(&c, "same").expect("configured agent");
 
+        // A duplicate tool name owns the name across both namespaces; the
+        // effective command resolver must not pick the agent entry instead.
+        c.tools.push(named("same", "synthetic-tool"));
+        assert!(ensure_configured_agent(&c, "same").is_err());
+
         let mut c = cfg();
         c.tools.push(named("same", "codex"));
         assert!(ensure_configured_agent(&c, "same").is_err());
@@ -980,6 +990,32 @@ mod tests {
         ensure_configured_agent(&cfg(), "pi").expect("registered harness default");
         assert!(ensure_configured_agent(&cfg(), "antigravity").is_err());
         assert!(ensure_configured_agent(&cfg(), "sh -c evil").is_err());
+    }
+
+    #[test]
+    fn ordinary_resolver_rejects_a_configured_tool_name_before_resolution() {
+        let mut c = cfg();
+        c.tools.push(named("tool-only", "codex"));
+        let db = Db::open_memory().expect("in-memory db");
+        let mut launch = thegn_svc::control::AgentLaunch {
+            agent: "tool-only".into(),
+            backend: None,
+            prompt: String::new(),
+            headless: None,
+            bind_worktree: false,
+            resume: None,
+            continue_last: false,
+            stage: None,
+            permissions: Vec::new(),
+            widen_permissions: false,
+            fork: false,
+            native_session_id: None,
+        };
+        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None)
+            .expect_err("tool names are not native agents");
+        assert!(err.to_string().contains("unknown configured agent"));
+        launch.agent = "claude".into();
+        assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
     }
 
     #[test]

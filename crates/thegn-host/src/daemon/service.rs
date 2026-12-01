@@ -1219,6 +1219,50 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
         .map(|(_, value)| value.parse::<i64>().map_err(|error| error.to_string()))
 }
 
+/// Lead-confined native launches need a daemon-created dispatch row before
+/// resolution or spawn. The row must own this agent/worktree pair. Initial
+/// stage launches carry the triggering event as their origin and have not yet
+/// recorded their automation rule; relaunches carry a `dispatch:` origin and
+/// must agree with the rule already stored on the row.
+fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
+    let Some(agent) = spec.agent.as_ref() else {
+        return Ok(());
+    };
+    let worktree =
+        super::agent_open::spec_worktree(spec).context("confined native launch has no worktree")?;
+    let origin = spec
+        .automation_origin
+        .as_ref()
+        .context("confined native launch has no daemon roster binding")?;
+    let env_row = dispatch_row_of(spec)
+        .context("confined native launch has no daemon roster binding")?
+        .map_err(|error| anyhow::anyhow!("invalid dispatch row: {error}"))?;
+    anyhow::ensure!(
+        thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id),
+        "confined native launch origin is not a Lead rule"
+    );
+    let dispatch = db
+        .get_dispatch(env_row)?
+        .context("confined native launch roster row is unavailable")?;
+    anyhow::ensure!(
+        dispatch.agent_name == agent.agent.trim() && dispatch.worktree_path == worktree,
+        "confined native launch roster row does not own this agent and worktree"
+    );
+    let (_, automation_rule) = db.dispatch_automation(env_row)?;
+    match automation_rule.as_deref() {
+        Some(rule) => anyhow::ensure!(
+            rule == origin.rule_id.as_str(),
+            "confined native launch origin does not match its roster rule"
+        ),
+        None => anyhow::ensure!(
+            dispatch.stage.is_some()
+                && dispatch.status == thegn_core::issue::AgentDispatchStatus::Queued,
+            "confined native launch roster row has no recorded automation rule"
+        ),
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundRowKind {
     Stage,
@@ -2030,6 +2074,7 @@ impl DaemonService {
                     let snapshot = (*self.config).clone();
                     let mut launch = launch.clone();
                     let spec2 = spec.clone();
+                    let require_roster = confine.is_some();
                     // Live branch read happens before the DB lock is taken.
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
@@ -2043,6 +2088,9 @@ impl DaemonService {
                         let fresh = crate::config_source::fresh(&snapshot)
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
+                        if require_roster {
+                            validate_confined_agent_roster(db, &spec2)?;
+                        }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
@@ -6205,6 +6253,25 @@ mod tests {
         assert!(svc.list_sessions().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn lead_authored_native_open_without_roster_is_refused_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = repo.join("feature");
+        let svc = service_with_registered(&repo, &worktree).await;
+        let worktree = worktree.to_string_lossy().into_owned();
+        let mut spec = lead_agent_spec(&worktree);
+        spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
+            root_event_id: "event-1".into(),
+            rule_id: "lead:nightly".into(),
+            run_id: "run-1".into(),
+        });
+
+        let error = svc.open(spec).await.expect_err("roster is mandatory");
+        assert!(error.to_string().contains("no daemon roster binding"));
+        assert!(svc.list_sessions().await.unwrap().is_empty());
+    }
+
     #[test]
     fn lead_rule_caller_keys_off_the_lead_rule_prefix_only() {
         let mut spec = lead_agent_spec("/w");
@@ -7627,6 +7694,72 @@ mod tests {
             "x".into(),
         )]);
         assert!(matches!(dispatch_row_of(&invalid), Some(Err(_))));
+    }
+
+    #[test]
+    fn confined_native_launch_requires_a_matching_roster_owner() {
+        let db = Db::open_memory().unwrap();
+        let row = db
+            .put_agent_dispatch(thegn_core::issue::NewDispatch {
+                stage: Some("build"),
+                ..thegn_core::issue::NewDispatch::new(
+                    "linear:THE-2584",
+                    "/tmp/confined-roster",
+                    "coder",
+                )
+            })
+            .unwrap();
+        let mut spec = OpenSpec {
+            worktree: Some("/tmp/confined-roster".into()),
+            env: vec![(thegn_core::issue::DISPATCH_ROW_ENV.into(), row.to_string())],
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "coder".into(),
+                backend: None,
+                prompt: "task".into(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..OpenSpec::default()
+        };
+        spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
+            // Initial Lead pipeline stages retain the triggering event as
+            // their origin until a later retry/relaunch uses dispatch:<row>.
+            root_event_id: "event-1".into(),
+            rule_id: "lead:nightly".into(),
+            run_id: "run-1".into(),
+        });
+        validate_confined_agent_roster(&db, &spec).expect("matching daemon roster row");
+
+        spec.agent.as_mut().unwrap().agent = "other-agent".into();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("does not own this agent and worktree")
+        );
+        spec.agent.as_mut().unwrap().agent = "coder".into();
+        db.set_dispatch_automation(row, "review", "lead:other")
+            .unwrap();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match its roster rule")
+        );
+        spec.env.clear();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("no daemon roster binding")
+        );
     }
 
     #[test]
