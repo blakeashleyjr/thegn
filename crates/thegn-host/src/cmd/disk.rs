@@ -1625,6 +1625,49 @@ mod lane_tests {
     }
 
     #[test]
+    fn shared_build_target_is_marked_and_disk_verifies_its_worktree_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("owner-worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        let owner_path = worktree
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = "target/lanes".into();
+
+        let env = crate::build_cache::build_env_vars(&cfg, &worktree);
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "CARGO_TARGET_DIR")
+            .map(|(_, value)| std::path::PathBuf::from(value))
+            .expect("shared build env sets CARGO_TARGET_DIR");
+        let marker = thegn_core::disk::read_lane_owner(&target)
+            .expect("marker is readable")
+            .expect("lane creation writes an owner marker");
+        assert_eq!(marker.creator_path, owner_path);
+        assert_eq!(marker.worktree_id, owner_path);
+        assert!(marker.created_at > 0);
+        assert!(marker.last_used_at > 0);
+
+        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        fs::write(target.join("debug/artifact.bin"), b"built").unwrap();
+        let root = worktree.join("target/lanes");
+        let now = marker.last_used_at.saturating_add(60 * 60 * 24);
+        let live_worktrees = [owner_path.clone()].into_iter().collect();
+        let lanes = lane_report(&root, now, &live_worktrees).unwrap();
+        let row = lanes
+            .iter()
+            .find(|row| row.path == target.to_string_lossy().as_ref())
+            .expect("wt disk inventories the lane-created target");
+        assert_eq!(row.kind, "bare target dir");
+        assert_eq!(row.eligibility, "unknown");
+        assert!(row.reason.contains("still exists"), "{}", row.reason);
+    }
+
+    #[test]
     fn a_marked_bare_lane_with_a_relative_or_unrooted_owner_is_kept() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("target").join("lanes");
