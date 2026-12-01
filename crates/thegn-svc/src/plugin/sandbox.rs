@@ -504,6 +504,7 @@ const SANDBOX_EXEC_BASE: &str = r#"(version 1)
     (literal "/dev/zero")
 )
 (allow file-read*
+    (literal "/")
     (literal "/dev/random")
     (literal "/dev/urandom")
     (literal "/private/var/select/sh")
@@ -534,20 +535,34 @@ pub fn sandbox_exec_profile(
     writable: &[PathBuf],
     network: bool,
 ) -> Result<String, String> {
+    // Seatbelt matches the symlink-resolved path (`/var` is `/private/var`
+    // on macOS), so every grant also lists its canonical form.
+    let with_canonical = |paths: &[PathBuf]| -> Vec<PathBuf> {
+        paths
+            .iter()
+            .flat_map(|path| [Some(path.clone()), path.canonicalize().ok()])
+            .flatten()
+            .collect()
+    };
+    let readable = with_canonical(readable);
+    let writable = with_canonical(writable);
     let mut granted: Vec<PathBuf> = SANDBOX_EXEC_SYSTEM_PATHS
         .iter()
         .map(PathBuf::from)
-        .chain(readable.iter().cloned())
+        .chain(readable)
         .chain(writable.iter().cloned())
         .collect();
     granted.sort();
     granted.dedup();
+    let mut writable = writable;
+    writable.sort();
+    writable.dedup();
     let mut profile = String::from(SANDBOX_EXEC_BASE);
     profile.push_str(&sbpl_paths(
         "file-read* file-map-executable process-exec",
         &granted,
     )?);
-    profile.push_str(&sbpl_paths("file-write*", writable)?);
+    profile.push_str(&sbpl_paths("file-write*", &writable)?);
     if network {
         profile.push_str(SANDBOX_EXEC_NETWORK);
     }

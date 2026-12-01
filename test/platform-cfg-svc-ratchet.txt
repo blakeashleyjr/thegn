@@ -57,3 +57,7 @@ vpn/tests.rs
 vps/ssh_shim.rs
 
 snapshot/fs_tests.rs
+# TEST-ONLY cfg, not per-OS production code (THE-536D): one macOS-only test
+# asserts the live backend there is sandbox-exec; the shared live isolation tests
+# run on every platform. Production backend selection is in plugin/sandbox.rs.
+plugin/sandbox_tests.rs

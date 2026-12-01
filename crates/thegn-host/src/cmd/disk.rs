@@ -1762,15 +1762,19 @@ mod lane_tests {
         let lane = bare_lane(&root, "bare");
         fs::create_dir_all(lane.join(".git")).unwrap();
         fs::write(lane.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, 1);
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
         backdate(&root, three_days_ago());
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        let report = report_for(&root, now);
+        let report = report_for_with_worktrees(&root, now, &worktrees);
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains(".git"), "{}", bare.reason);
         assert!(
-            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+            apply_lane_plan(&root, &report, now, &worktrees)
                 .removed
                 .is_empty()
         );
@@ -1785,15 +1789,19 @@ mod lane_tests {
         let lane = bare_lane(&root, "bare");
         fs::create_dir_all(lane.join("src")).unwrap();
         fs::write(lane.join("src/main.rs"), "fn main() {}\n").unwrap();
-        write_marker(&lane, &temp.path().join("deleted-worktree"), 1);
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, 1);
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
         backdate(&root, three_days_ago());
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        let report = report_for(&root, now);
+        let report = report_for_with_worktrees(&root, now, &worktrees);
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("source files"), "{}", bare.reason);
         assert!(
-            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+            apply_lane_plan(&root, &report, now, &worktrees)
                 .removed
                 .is_empty()
         );
@@ -1807,14 +1815,18 @@ mod lane_tests {
         let root = temp.path().join("target").join("lanes");
         let lane = bare_lane(&root, "bare");
         let now = u64::try_from(thegn_core::util::now()).unwrap();
-        write_marker(&lane, &temp.path().join("deleted-worktree"), now);
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, now);
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
         backdate(&root, three_days_ago());
-        let report = report_for(&root, now);
+        let report = report_for_with_worktrees(&root, now, &worktrees);
         let bare = row(&report.lanes, "bare");
         assert_ne!(bare.eligibility, "eligible");
         assert!(bare.reason.contains("shows use"), "{}", bare.reason);
         assert!(
-            apply_lane_plan(&root, &report, now, &std::collections::HashSet::new())
+            apply_lane_plan(&root, &report, now, &worktrees)
                 .removed
                 .is_empty()
         );

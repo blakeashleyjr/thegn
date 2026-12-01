@@ -639,12 +639,12 @@ mod tests {
         let provider = &rows.as_array().unwrap()[0];
         assert_eq!(provider["placement_warning"], "");
 
-        cfg.env.get_mut("remote").unwrap().placement = thegn_core::config::PlacementMode::Ssh;
+        cfg.env.get_mut("remote").unwrap().placement = thegn_core::config::PlacementMode::Local;
         let rows = json_with(&cfg, None, &[], 0, &[]);
         let remote = &rows.as_array().unwrap()[0];
         assert_eq!(
             remote["placement_warning"],
-            "[env.remote] has a provider table but placement = \"ssh\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\""
+            "[env.remote] has a provider table but placement = \"local\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\""
         );
     }
 

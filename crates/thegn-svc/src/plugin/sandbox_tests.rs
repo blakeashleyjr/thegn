@@ -411,7 +411,7 @@ fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
     let data = fx.home.join("data");
     std::fs::create_dir_all(&data).unwrap();
     let secret = data.join("secret.txt");
-    std::fs::write(&secret, "TOP-SECRET").unwrap();
+    std::fs::write(&secret, "TOP-SECRET\n").unwrap();
     let script =
         r#"if IFS= read -r value < "$1"; then echo "$value"; echo READ; else echo DENIED; fi"#;
     let secret_arg = secret.display().to_string();

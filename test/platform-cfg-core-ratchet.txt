@@ -64,3 +64,7 @@ remote.rs
 # production identity code routes platform bytes through util.rs.
 repo.rs
 worktree.rs
+# TEST-ONLY cfg, not per-OS production code: the canonical-repository-root
+# devcontainer id regression builds a Unix symlink alias of one checkout to prove
+# both spellings hash identically. The id derivation itself is platform-free.
+devcontainer.rs

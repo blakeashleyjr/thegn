@@ -144,3 +144,8 @@ handlers/worktree_launch.rs
 # destination regression creates a Unix symlink to prove an existing destination
 # symlink is never reused. Destination admission itself is platform-free.
 workspace_create.rs
+# TEST-ONLY cfg, not per-OS production code: these fixtures write executable fake
+# ssh/shell scripts (Unix mode bits) to prove remote-session reaping; the reaper
+# and lifecycle code under test are platform-free.
+remote_session_reaper.rs
+worktree_lifecycle.rs
