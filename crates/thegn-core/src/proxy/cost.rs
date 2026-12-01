@@ -184,8 +184,8 @@ impl IntegerRate {
     }
 }
 
-/// A frozen tariff revision. Rates are immutable after construction; the
-/// revision digest is independent of source/effective time metadata.
+/// A frozen tariff revision. Rates and the metadata that identifies their
+/// validity window are immutable after construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TariffRevision {
     revision: String,
@@ -202,7 +202,7 @@ impl TariffRevision {
     ) -> Self {
         use sha2::{Digest, Sha256};
         let rates: std::collections::BTreeMap<_, _> = rates.into_iter().collect();
-        let canonical = rates
+        let canonical_rates = rates
             .iter()
             .map(|(category, rate)| {
                 format!(
@@ -212,11 +212,13 @@ impl TariffRevision {
             })
             .collect::<Vec<_>>()
             .join("|");
+        let source = source.into();
+        let canonical = format!("{effective_at_ms}\n{source}\n{canonical_rates}");
         let revision = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
         Self {
             revision,
             effective_at_ms,
-            source: source.into(),
+            source,
             rates,
         }
     }
@@ -315,9 +317,35 @@ fn add_cost_ratio((a, ad): (u128, u128), (b, bd): (u128, u128)) -> Option<(u128,
 }
 
 fn rounded_micro_usd((numerator, denominator): (u128, u128)) -> Option<u128> {
-    numerator
-        .checked_add(denominator / 2)?
-        .checked_div(denominator)
+    if denominator == 0 {
+        return None;
+    }
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let half_up_threshold = denominator / 2 + denominator % 2;
+    if remainder >= half_up_threshold {
+        quotient.checked_add(1)
+    } else {
+        Some(quotient)
+    }
+}
+
+fn multiply_ratio(
+    (numerator, denominator): (u128, u128),
+    (factor, divisor): (u128, u128),
+) -> Option<(u128, u128)> {
+    if denominator == 0 || divisor == 0 {
+        return None;
+    }
+    let cancel_discount = num_gcd(factor, divisor);
+    let factor = factor / cancel_discount;
+    let divisor = divisor / cancel_discount;
+    let cancel_num = num_gcd(numerator, divisor);
+    let cancel_factor = num_gcd(factor, denominator);
+    Some((
+        (numerator / cancel_num).checked_mul(factor / cancel_factor)?,
+        (denominator / cancel_factor).checked_mul(divisor / cancel_num)?,
+    ))
 }
 
 /// Price a receipt with an immutable revision. `local_discount` is a rational
@@ -371,6 +399,10 @@ pub fn versioned_receipt(
             missing = true;
             continue;
         };
+        if rate.unit_denominator == 0 {
+            overflow = true;
+            continue;
+        }
         let count = if category == Input && usage.input_semantics == CounterSemantics::IncludesCache
         {
             match cache_total.and_then(|cache| count.checked_sub(cache)) {
@@ -396,18 +428,20 @@ pub fn versioned_receipt(
         list_n = next_n;
         list_d = next_d;
     }
+    let local = if overflow || missing {
+        None
+    } else {
+        multiply_ratio((list_n, list_d), local_discount).and_then(rounded_micro_usd)
+    };
+    // A failed local multiplication/rounding is arithmetic overflow, not an
+    // unknown counter. Keep every derived amount unavailable in that case.
+    if !overflow && !missing && local.is_none() {
+        overflow = true;
+    }
     let estimate = if overflow || missing {
         None
     } else {
         rounded_micro_usd((list_n, list_d))
-    };
-    let local = if overflow || missing {
-        None
-    } else {
-        list_n
-            .checked_mul(local_discount.0)
-            .zip(list_d.checked_mul(local_discount.1))
-            .and_then(|(n, d)| rounded_micro_usd((n, d)))
     };
     let source = if overflow {
         ReceiptCostSource::Overflow
@@ -474,7 +508,7 @@ mod versioned_tests {
             (CacheWrite1h, 3),
             (Reasoning, 2),
             (Context128k, 1),
-            (Context200k, 1),
+            (Context200k, 2),
             (BatchInput, 1),
             (BatchOutput, 1),
             (ServerToolCall, 10),
@@ -497,8 +531,8 @@ mod versioned_tests {
             cache_write_5m: Some(10),
             cache_write_1h: Some(10),
             reasoning: Some(5),
-            context_128k: Some(10),
-            context_200k: Some(0),
+            context_128k: Some(5),
+            context_200k: Some(5),
             batch_input: Some(10),
             batch_output: Some(10),
             server_tool_calls: Some(1),
@@ -511,12 +545,12 @@ mod versioned_tests {
     fn provider_shaped_overlapping_and_disjoint_receipts_both_total_210_micro_usd() {
         let book = tariff(1, 100);
         for counters in [
-            usage(100, CounterSemantics::IncludesCache),
-            usage(60, CounterSemantics::Disjoint),
+            usage(95, CounterSemantics::IncludesCache),
+            usage(55, CounterSemantics::Disjoint),
         ] {
             let receipt = versioned_receipt(&book, counters, None, (1, 1), true);
-            // 60 plain + 20 read + 20 five-minute write + 30 hourly write +
-            // 40 output + 10 context + 10 batch input + 10 batch output +
+            // 55 plain + 20 read + 20 five-minute write + 30 hourly write +
+            // 40 output + 5 128k-context + 10 200k-context + 10 batch input + 10 batch output +
             // 10 server-tool fee. Five reasoning tokens are bundled in output.
             assert_eq!(receipt.estimate_micro_usd, Some(210));
             assert_eq!(receipt.list_micro_usd, Some(210));
@@ -550,6 +584,12 @@ mod versioned_tests {
             100
         );
         assert_eq!(receipt.estimate_micro_usd, Some(210));
+        let same_rates_new_window = TariffRevision::new(
+            300,
+            "invented-fixture",
+            old.rates.iter().map(|(category, rate)| (*category, *rate)),
+        );
+        assert_ne!(old.revision(), same_rates_new_window.revision());
     }
 
     #[test]
@@ -564,6 +604,8 @@ mod versioned_tests {
             versioned_receipt(&half, one, None, (1, 1), false).estimate_micro_usd,
             Some(1)
         );
+        assert_eq!(rounded_micro_usd((u128::MAX, 1)), Some(u128::MAX));
+        assert_eq!(multiply_ratio((u128::MAX, 1), (1, u128::MAX)), Some((1, 1)));
 
         one.input = None;
         assert_eq!(
@@ -604,6 +646,33 @@ mod versioned_tests {
             versioned_receipt(&huge, huge_usage, None, (1, 1), false).cost_source,
             ReceiptCostSource::Overflow
         );
+        let invalid_rate = TariffRevision::new(
+            0,
+            "invalid-rate",
+            [(
+                Input,
+                IntegerRate {
+                    micro_usd_numerator: 1,
+                    unit_denominator: 0,
+                },
+            )],
+        );
+        assert_eq!(
+            versioned_receipt(&invalid_rate, huge_usage, None, (1, 1), false).cost_source,
+            ReceiptCostSource::Overflow
+        );
+        let discount_overflow = versioned_receipt(
+            &half,
+            ProviderUsage {
+                input: Some(1),
+                ..Default::default()
+            },
+            None,
+            (u128::MAX - 1, u128::MAX),
+            false,
+        );
+        assert_eq!(discount_overflow.cost_source, ReceiptCostSource::Overflow);
+        assert_eq!(discount_overflow.estimate_micro_usd, None);
         let absent = ProviderUsage::default();
         assert_eq!(
             versioned_receipt(&half, absent, None, (1, 1), false).estimate_micro_usd,

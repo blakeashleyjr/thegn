@@ -94,8 +94,8 @@ accounting.
 
 #### Scenario: Equivalent overlapping and disjoint input receipts
 
-- **WHEN** the invented provider fixtures report 100 total input with 40 cache
-  tokens included, or 60 plain input with the same 40 cache tokens disjoint
+- **WHEN** the invented provider fixtures report 95 total input with 40 cache
+  tokens included, or 55 plain input with the same 40 cache tokens disjoint
 - **THEN** both receipts price to 210 micro-USD while cache reads, each cache
   write window, bundled reasoning, context, batch and server-tool units remain
   separately attributable
