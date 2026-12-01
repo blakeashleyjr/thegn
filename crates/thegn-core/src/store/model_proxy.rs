@@ -13,6 +13,10 @@ use anyhow::Result;
 /// audit path (which fills only the fields it knows).
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct ModelProxyRequestRow {
+    /// Canonical SQLite usage row ID. Set when loaded from the store; absent
+    /// for a row that has not yet been persisted.
+    #[serde(skip)]
+    pub id: Option<i64>,
     /// Wall-clock timestamp (epoch millis).
     pub ts_ms: i64,
     /// Client-facing wire surface: `openai` | `anthropic`.

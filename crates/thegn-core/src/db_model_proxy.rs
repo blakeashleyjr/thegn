@@ -103,7 +103,7 @@ impl ModelProxyStore for Db {
     ) -> Result<Vec<ModelProxyRequestRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            r#"SELECT ts_ms, protocol, route, agent, worktree, workspace, client_model,
+            r#"SELECT id, ts_ms, protocol, route, agent, worktree, workspace, client_model,
                       backend, backend_model, input_tokens, output_tokens,
                       cache_read_tokens, cache_creation_tokens, cost_usd, cost_source,
                       outcome, error_code, duration_ms, ttfb_ms
@@ -115,25 +115,26 @@ impl ModelProxyStore for Db {
         let rows = stmt
             .query_map(params![since_ms, limit.max(0)], |r| {
                 Ok(ModelProxyRequestRow {
-                    ts_ms: r.get(0)?,
-                    protocol: r.get(1)?,
-                    route: r.get(2)?,
-                    agent: r.get(3)?,
-                    worktree: r.get(4)?,
-                    workspace: r.get(5)?,
-                    client_model: r.get(6)?,
-                    backend: r.get(7)?,
-                    backend_model: r.get(8)?,
-                    input_tokens: r.get(9)?,
-                    output_tokens: r.get(10)?,
-                    cache_read_tokens: r.get(11)?,
-                    cache_creation_tokens: r.get(12)?,
-                    cost_usd: r.get(13)?,
-                    cost_source: r.get(14)?,
-                    outcome: r.get(15)?,
-                    error_code: r.get(16)?,
-                    duration_ms: r.get(17)?,
-                    ttfb_ms: r.get(18)?,
+                    id: Some(r.get(0)?),
+                    ts_ms: r.get(1)?,
+                    protocol: r.get(2)?,
+                    route: r.get(3)?,
+                    agent: r.get(4)?,
+                    worktree: r.get(5)?,
+                    workspace: r.get(6)?,
+                    client_model: r.get(7)?,
+                    backend: r.get(8)?,
+                    backend_model: r.get(9)?,
+                    input_tokens: r.get(10)?,
+                    output_tokens: r.get(11)?,
+                    cache_read_tokens: r.get(12)?,
+                    cache_creation_tokens: r.get(13)?,
+                    cost_usd: r.get(14)?,
+                    cost_source: r.get(15)?,
+                    outcome: r.get(16)?,
+                    error_code: r.get(17)?,
+                    duration_ms: r.get(18)?,
+                    ttfb_ms: r.get(19)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -272,8 +273,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].ts_ms, 2000);
         assert_eq!(rows[0].backend, "codex");
+        assert_eq!(rows[0].id, Some(2));
         assert_eq!(rows[0].cache_read_tokens, 3);
         assert_eq!(rows[1].ts_ms, 1000);
+        assert_eq!(rows[1].id, Some(1));
         // limit caps.
         assert_eq!(db.model_proxy_requests_since(0, 1).unwrap().len(), 1);
     }

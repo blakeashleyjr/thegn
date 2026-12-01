@@ -2,7 +2,7 @@
 //!
 //! This defines a stable row shape for readers. It deliberately does not open
 //! a sink or query the database: callers must authorize and scope rows before
-//! constructing them, and must provide the canonical persisted request ID.
+//! constructing them. Rows loaded from the store carry the canonical request ID.
 
 use serde::Serialize;
 
@@ -26,7 +26,7 @@ pub enum ReceiptStatus {
 pub struct AnalyticsRowV1 {
     pub schema_version: u16,
     pub record_type: &'static str,
-    pub request_id: String,
+    pub request_id: i64,
     pub correction_of: Option<String>,
     pub ts_ms: i64,
     pub protocol: String,
@@ -55,19 +55,24 @@ impl AnalyticsRowV1 {
     /// Build a version 1 row from the current metadata receipt. Historical
     /// price provenance is absent from legacy rows, so `tariff_revision` stays
     /// null and an unknown cost stays null rather than being exported as zero.
-    pub fn from_request(request_id: impl Into<String>, row: &ModelProxyRequestRow) -> Self {
-        let receipt_status = if row.cost_source == "unknown" {
-            ReceiptStatus::Unknown
-        } else if row.outcome == "all_failed" {
+    pub fn from_request(row: &ModelProxyRequestRow) -> Option<Self> {
+        let request_id = row.id?;
+        let cost_unknown = !matches!(
+            row.cost_source.as_str(),
+            "subscription" | "header" | "estimate"
+        );
+        let receipt_status = if row.outcome == "all_failed" {
             ReceiptStatus::Partial
+        } else if cost_unknown {
+            ReceiptStatus::Unknown
         } else {
             ReceiptStatus::Complete
         };
-        let cost_usd = (receipt_status != ReceiptStatus::Unknown).then_some(row.cost_usd);
-        Self {
+        let cost_usd = (!cost_unknown).then_some(row.cost_usd);
+        Some(Self {
             schema_version: JSONL_SCHEMA_VERSION,
             record_type: "model_proxy.usage",
-            request_id: request_id.into(),
+            request_id,
             correction_of: None,
             ts_ms: row.ts_ms,
             protocol: row.protocol.clone(),
@@ -83,14 +88,18 @@ impl AnalyticsRowV1 {
             cache_read_tokens: row.cache_read_tokens,
             cache_creation_tokens: row.cache_creation_tokens,
             cost_usd,
-            cost_source: row.cost_source.clone(),
+            cost_source: if cost_unknown {
+                "unknown".into()
+            } else {
+                row.cost_source.clone()
+            },
             tariff_revision: None,
             receipt_status,
             outcome: row.outcome.clone(),
             error_code: row.error_code.clone(),
             duration_ms: row.duration_ms,
             ttfb_ms: row.ttfb_ms,
-        }
+        })
     }
 
     /// Encode one newline-delimited JSON record.
@@ -123,12 +132,12 @@ mod tests {
 
     #[test]
     fn jsonl_v1_round_trips_canonical_id_and_metadata_without_content() {
-        let jsonl = AnalyticsRowV1::from_request("usage-42", &row())
-            .to_jsonl()
-            .unwrap();
+        let mut row = row();
+        row.id = Some(42);
+        let jsonl = AnalyticsRowV1::from_request(&row).to_jsonl().unwrap();
         let value: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
         assert_eq!(value["schema_version"], JSONL_SCHEMA_VERSION);
-        assert_eq!(value["request_id"], "usage-42");
+        assert_eq!(value["request_id"], 42);
         assert_eq!(value["receipt_status"], "complete");
         assert_eq!(value["cost_usd"], 0.0002);
         assert_eq!(value["tariff_revision"], serde_json::Value::Null);
@@ -137,17 +146,28 @@ mod tests {
     }
 
     #[test]
+    fn cannot_export_an_unpersisted_row_without_its_canonical_id() {
+        assert!(AnalyticsRowV1::from_request(&row()).is_none());
+    }
+
+    #[test]
     fn unknown_and_partial_receipts_remain_distinguishable() {
         let mut unknown = row();
         unknown.cost_source = "unknown".into();
-        let unknown = serde_json::to_value(AnalyticsRowV1::from_request("u1", &unknown)).unwrap();
+        unknown.id = Some(1);
+        let unknown =
+            serde_json::to_value(AnalyticsRowV1::from_request(&unknown).unwrap()).unwrap();
         assert_eq!(unknown["receipt_status"], "unknown");
         assert_eq!(unknown["cost_usd"], serde_json::Value::Null);
 
         let mut partial = row();
         partial.outcome = "all_failed".into();
-        let partial = serde_json::to_value(AnalyticsRowV1::from_request("u2", &partial)).unwrap();
+        partial.cost_source.clear();
+        partial.id = Some(2);
+        let partial =
+            serde_json::to_value(AnalyticsRowV1::from_request(&partial).unwrap()).unwrap();
         assert_eq!(partial["receipt_status"], "partial");
-        assert_eq!(partial["cost_usd"], 0.0002);
+        assert_eq!(partial["cost_usd"], serde_json::Value::Null);
+        assert_eq!(partial["cost_source"], "unknown");
     }
 }

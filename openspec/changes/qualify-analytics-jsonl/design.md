@@ -7,8 +7,9 @@ cost source, outcome and timing. It contains no prompt, message, tool, or
 response content. The type performs no database reads and creates no network
 connection, queue, or sink.
 
-The caller must supply a canonical persisted ID and authorize/scope rows before
-serialization. Unknown cost serializes as JSON null. Failed requests are
+Rows must be loaded from persistence so the serializer can use the canonical
+SQLite request ID; unpersisted rows cannot be exported. The caller must still
+authorize/scope rows before serialization. Unknown cost serializes as JSON null. Failed requests are
 marked partial. The current storage model has no tariff revision or correction
 link, so those fields are null in this slice; this must not be presented as a
 historically priced or corrected ledger.

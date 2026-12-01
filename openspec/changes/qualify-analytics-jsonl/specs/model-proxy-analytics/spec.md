@@ -11,9 +11,9 @@ be null and MUST NOT be represented as zero. Failed/incomplete requests MUST
 remain distinguishable from complete receipts.
 
 The serializer MUST be pure: it MUST NOT open network connections, enable a
-sink, read the database, or authorize a scope. Callers MUST supply the
-canonical persisted request ID and enforce authorization and scope before
-serialization.
+sink, read the database, or authorize a scope. It MUST take the canonical
+persisted request ID from the loaded receipt and reject an unpersisted row.
+Callers MUST enforce authorization and scope before serialization.
 
 #### Scenario: Unknown receipt stays unknown
 
