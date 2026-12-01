@@ -249,7 +249,8 @@ pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
             .is_some_and(|harness| harness.headless_template().is_some());
     anyhow::ensure!(
         configured || registered_default,
-        "unknown configured agent or registered headless harness `{name}`"
+        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
+         started, restart the daemon to load it)"
     );
     Ok(())
 }
@@ -266,6 +267,10 @@ pub(crate) fn resolve_fork(
     source_command: &str,
     branch: Option<String>,
 ) -> Result<LaunchSpec> {
+    // Forks enter this resolver directly, without the ordinary sessions.open
+    // admission in service.rs. Keep configured tools out of the native agent
+    // namespace on that route as well.
+    ensure_configured_agent(cfg, launch.agent.trim())?;
     validate_fork_harness(cfg, &launch.agent, source_harness)?;
     resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
 }
@@ -1430,6 +1435,26 @@ mod tests {
                 .contains("configured for harness `codex`")
         );
         validate_fork_harness(&c, "worker", "codex").expect("matching native harness");
+    }
+
+    #[test]
+    fn native_fork_keeps_configured_tools_out_of_the_agent_namespace() {
+        let mut c = cfg();
+        c.tools.push(named("tool-only", "codex"));
+        let db = Db::open_memory().expect("in-memory db");
+        let mut launch = launch("tool-only", "");
+        launch.fork = true;
+        let err = resolve_fork(
+            &c,
+            &db,
+            &OpenSpec::default(),
+            &launch,
+            "codex",
+            "codex --resume native-codex",
+            None,
+        )
+        .expect_err("a configured tool is not a native agent");
+        assert!(err.to_string().contains("unknown configured agent"));
     }
 
     #[test]
