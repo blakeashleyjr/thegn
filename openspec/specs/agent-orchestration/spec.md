@@ -288,7 +288,16 @@ thegn SHALL provide a durable, expiring lease that a supervising process takes
 before driving a pipeline. A second process MUST be refused while the lease is
 live and MUST be told who holds it. The holder MUST be able to renew its own
 lease, and a lease whose holder has crashed MUST become available again without
-human intervention once it expires. Releasing MUST be owner-scoped.
+human intervention once it expires. Releasing MUST be owner-scoped. Lease names
+and owners MUST be 1..128 bytes of printable non-whitespace ASCII, and the
+database API MUST reject invalid values before writing.
+
+#### Scenario: Noncanonical lease tokens are rejected
+
+- **WHEN** a caller supplies an empty, oversized, whitespace-bearing, control
+  character, or non-ASCII lease name or owner
+- **THEN** acquisition and renewal fail validation without changing the lease
+  table
 
 #### Scenario: A second Lead is refused
 
