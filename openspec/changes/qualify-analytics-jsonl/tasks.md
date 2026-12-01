@@ -1,0 +1,8 @@
+- [x] Define versioned metadata JSONL row and pure serializer.
+- [x] Test ID, schema, cost, content exclusion, and partial/unknown states.
+- [x] Carry canonical SQLite request IDs through recent usage reads and require them for JSONL rows.
+- [ ] Add an authorized exact-worktree export query before serialization.
+- [ ] Preserve immutable tariff revisions and corrected receipt links in storage.
+- [ ] Round-trip approved fixtures through Parquet/SQL readers and a fixture OTLP/Langfuse receiver.
+- [ ] Add bounded opt-in delivery queue, retention/deletion behavior, cancellation, cursor resume, and duplicate-delivery contract.
+- [ ] Add authorized HTTP/gRPC session-tree, model-switch, and spend projections sharing CLI/TUI query and cursor semantics.
