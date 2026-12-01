@@ -300,13 +300,17 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: symlinked cache path'; \
          mkdir -p \"$d\" || fail 'thegn-synth: mkdir failed'; \
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: cache path changed'; \
-         lk=\"$HOME/.thegn/synth/.{digest}.lock\"; \
-         if command -v flock >/dev/null 2>&1; then \
-           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lock'; \
-           exec 9>>\"$lk\" || fail 'thegn-synth: lock open failed'; \
-           [ ! -L \"$lk\" ] && [ \"$lk\" -ef /dev/fd/9 ] || fail 'thegn-synth: lock path changed'; \
-           flock -w 900 9 || fail 'thegn-synth: lock busy'; \
-         else echo 'thegn-synth: flock unavailable; running unserialized' >&2; fi; \
+         lk=\"$HOME/.thegn/synth/.{digest}.lease\"; \
+         acquired=0; tries=0; \
+         while [ \"$tries\" -lt 900 ]; do \
+           if mkdir \"$lk\" 2>/dev/null; then acquired=1; break; fi; \
+           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
+           [ -d \"$lk\" ] || fail 'thegn-synth: invalid lease'; \
+           tries=$((tries + 1)); sleep 1; \
+         done; \
+         [ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; \
+         trap 'rmdir \"$lk\" 2>/dev/null || true' 0; \
+         trap 'exit 1' HUP INT TERM; \
          ready=\"$d/.thegn-ready\"; \
          manifest=\"$d/thegn-synth.digest\"; \
          if [ -e \"$manifest\" ] || [ -L \"$manifest\" ]; then \
@@ -699,10 +703,10 @@ mod tests {
     }
 
     #[test]
-    fn synth_dir_script_serializes_and_marks_ready_last() {
+    fn synth_dir_script_uses_portable_exclusive_lease_and_marks_ready_last() {
         let s = synth_dir_script(&v(&["nodejs_22"]));
         let mkdir = s.find("mkdir -p \"$d\"").expect("cache mkdir");
-        let lock_open = s.find("exec 9>>\"$lk\"").expect("lock open");
+        let lease = s.find("mkdir \"$lk\"").expect("exclusive lease");
         let flake_stage = s.find("mktemp \"$d/.flake.nix").expect("flake staging");
         let ready_reset = s.find("rm -f \"$ready\"").expect("ready reset");
         let flake_publish = s
@@ -714,11 +718,13 @@ mod tests {
         let ready_publish = s
             .find("mv \"$ready_tmp\" \"$ready\"")
             .expect("ready publish");
-        assert!(s.contains("flock -w 900 9"), "{s}");
-        assert!(mkdir < lock_open && lock_open < flake_stage, "{s}");
+        assert!(s.contains(".lease\"") && s.contains("tries=0"), "{s}");
+        assert!(s.contains("lease busy") && s.contains("invalid lease"), "{s}");
+        assert!(s.contains("trap 'rmdir \"$lk\""), "{s}");
+        assert!(!s.contains("flock unavailable"), "{s}");
+        assert!(mkdir < lease && lease < flake_stage, "{s}");
         assert!(ready_reset < flake_publish, "{s}");
         assert!(warm < ready_publish, "{s}");
-        assert!(s.contains("thegn-synth: flock unavailable"), "{s}");
     }
 
     #[test]
