@@ -1,0 +1,4 @@
+- [x] Add an idempotent schema migration that quarantines invalid legacy rows.
+- [x] Enforce non-empty, 128-byte, printable non-whitespace ASCII identities in SQLite.
+- [x] Verify migrated schema on current-version opens and test legacy quarantine and write rejection.
+- [ ] Run `cargo check`, Clippy, and the targeted migration test through the Mac build bridge.

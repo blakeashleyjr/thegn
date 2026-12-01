@@ -1144,6 +1144,14 @@
       "summary": "Only successful target CAS authorizes landed persistence and lifecycle; failed folds retain bounded diagnostics."
     },
     {
+      "change": "constrain-pipeline-lease-identities",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [],
+      "untracked_rationale": "THE-506 is a terminal historical child issue outside the reviewed active delivery inventory; its supplied acceptance criteria still identify lease identity persistence as unfinished.",
+      "summary": "SQLite quarantine and identity constraints are implemented; Mac bridge validation and the broader canonical-scope and live-name retention work remain."
+    },
+    {
       "change": "decide-plugin-ui-extension-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
