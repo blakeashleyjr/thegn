@@ -5,6 +5,51 @@ Measured numbers only. Nothing here is a target; targets live in
 section records the machine, versions and command, so a number can be reproduced
 or discarded.
 
+## gix native diff vs Git CLI (THE-673)
+
+### Method
+
+Run `just bench-git-diff` on an otherwise idle machine. The Criterion group uses
+a hermetic temporary repository with 2,000 tracked text files and 1,000 modified
+files. It checks parity before timing and measures:
+
+| Operation                              | gix/native route                                                | Git CLI route             |
+| -------------------------------------- | --------------------------------------------------------------- | ------------------------- |
+| Worktree status and dirty-file count   | `GixGit::dirty_and_count`                                       | `CliGit::dirty_and_count` |
+| Inline file preview, one modified file | The API currently delegates to the CLI, so no gix timing exists | `CliGit::diff_hunks`      |
+| Per-file numstat rows against `HEAD`   | `GixGit::diff_files`                                            | `CliGit::diff_files`      |
+
+The benchmark hides `git` from `PATH` during native status and numstat checks
+and samples, so an unexpected native fallback fails instead of being timed as
+gix. Numstat is explicitly a warm gix measurement: the parity check primes the
+stat-keyed native diff memo before Criterion samples. CLI calls still spawn git
+for each iteration. File previews are measured as a CLI baseline because
+`diff_hunks` is CLI-backed even when called on `GixGit`; it is not evidence of
+native file-preview performance.
+
+Reproduction command:
+
+```sh
+cargo bench -p thegn-svc --bench git_hot -- diff_operations \
+  --sample-size 20 --measurement-time 5 --warm-up-time 2
+```
+
+### Results
+
+No timing results are available yet. The Mac build bridge could not resolve its
+configured build host (`ws-mac-1`: temporary DNS failure) after the local SSH
+configuration was isolated in a private temporary directory. The bridge failed
+before shipping the worktree, so the benchmark did not run. Do not infer timings
+from this attempt. Rerun the command above through the Mac bridge and add the
+host CPU, OS, toolchain, commit, and Criterion output here.
+
+### Recommendation
+
+Keep the current gix native status and numstat paths for now, and keep the Git
+CLI fallback. The parity assertions and benchmark make the comparison
+reproducible, but a measurement on the target host is still needed before making
+a performance claim or considering dependency changes.
+
 ## thegn vs tmux vs zellij (THE-2661)
 
 Command: `just perf-compare` (harness in `test/perf/compare/`). Run it on each OS
