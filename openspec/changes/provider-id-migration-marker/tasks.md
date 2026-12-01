@@ -4,7 +4,7 @@
       reject duplicate owners before provider I/O.
 - [x] Add marker round-trip, duplicate reservation, missing-evidence, and
       corrupt-record tests.
-- [ ] Widen the generated digest only after legacy adoption can prove the old
-      object mapping and preserve existing sandbox names.
+- [x] Widen generated digests and preserve existing names through marker
+      migration or verified legacy lifecycle-record adoption.
 - [ ] Add cross-platform race/reparse-point fixtures and full lifecycle
       round-trip evidence for every provider/reaper/SSH surface.

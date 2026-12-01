@@ -744,7 +744,7 @@ pub(crate) fn provider_sandbox_name_checked(
     worktree: &str,
     env_name: &str,
 ) -> anyhow::Result<Option<String>> {
-    let Some((env, bound)) = resolve_provider_env(cfg, worktree, env_name)? else {
+    let Some((env, bound, repo_name)) = resolve_provider_env(cfg, worktree, env_name)? else {
         return Ok(None);
     };
     match env.placement {
@@ -770,16 +770,32 @@ pub(crate) fn provider_sandbox_name_checked(
                 && let Some(provider_kind) = durable_identity_provider_kind(pc)
             {
                 let account = provider_identity_account(pc, provider_kind)?;
+                let legacy_id = thegn_core::envbuild::legacy_effective_provider_id(
+                    &pc.id,
+                    std::path::Path::new(worktree),
+                    repo_name.as_deref(),
+                )
+                .to_string();
                 let key = crate::provider_identity_marker::IdentityKey {
-                    derivation_version: 1,
+                    derivation_version: 2,
                     worktree_path: worktree.to_owned(),
                     provider_kind: provider_kind.to_owned(),
                     account_fingerprint: account.clone(),
                     identity_template: pc.id.clone(),
                 };
-                id = crate::provider_identity_marker::resolve_or_reserve(key, &id, || {
-                    verify_generated_candidate(provider_kind, &account, &id, worktree)
-                })?;
+                let legacy_key = crate::provider_identity_marker::IdentityKey {
+                    derivation_version: 1,
+                    ..key.clone()
+                };
+                id = crate::provider_identity_marker::resolve_or_reserve(
+                    key,
+                    legacy_key,
+                    &id,
+                    &legacy_id,
+                    |candidate| {
+                        verify_generated_candidate(provider_kind, &account, candidate, worktree)
+                    },
+                )?;
             }
             Ok(Some(id))
         }
@@ -846,9 +862,9 @@ fn verify_generated_candidate(
     account: &str,
     candidate: &str,
     worktree: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some(record) = thegn_svc::vps::registry::read_checked(candidate)? else {
-        return Ok(());
+        return Ok(false);
     };
     anyhow::ensure!(
         record.provider == provider_kind,
@@ -864,7 +880,7 @@ fn verify_generated_candidate(
         record.owner == expected_owner && record.account == account,
         "canonical provider id {candidate} has no matching local ownership evidence"
     );
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn provider_sandbox_owner(
@@ -872,7 +888,7 @@ pub(crate) fn provider_sandbox_owner(
     worktree: &str,
     env_name: &str,
 ) -> Option<String> {
-    let (env, bound) = match resolve_provider_env(cfg, worktree, env_name) {
+    let (env, bound, _) = match resolve_provider_env(cfg, worktree, env_name) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => return None,
         Err(error) => {
@@ -895,7 +911,7 @@ fn resolve_provider_env(
     cfg: &thegn_core::config::Config,
     worktree: &str,
     env_name: &str,
-) -> anyhow::Result<Option<(thegn_core::env::Environment, Option<String>)>> {
+) -> anyhow::Result<Option<(thegn_core::env::Environment, Option<String>, Option<String>)>> {
     use std::path::{Path, PathBuf};
     use thegn_core::store::{PoolStore, WorkspaceStore};
     let loc = match thegn_core::remote::GitLoc::for_worktree_op(
@@ -928,6 +944,11 @@ fn resolve_provider_env(
         None => thegn_core::repo::main_worktree(Path::new(worktree))
             .unwrap_or_else(|| PathBuf::from(worktree)),
     };
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     let env = cfg.resolve_env(
         &repo_root,
         &loc,
@@ -944,7 +965,7 @@ fn resolve_provider_env(
     let bound = db
         .worktree_provider_sandbox(worktree)
         .context(UNREADABLE_BINDING_CONTEXT)?;
-    Ok(Some((env, bound)))
+    Ok(Some((env, bound, repo_name)))
 }
 
 pub(crate) fn bound_provider_sandbox(worktree: &str) -> anyhow::Result<Option<String>> {

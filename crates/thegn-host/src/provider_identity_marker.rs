@@ -40,8 +40,10 @@ struct Reservation {
 
 pub(crate) fn resolve_or_reserve(
     key: IdentityKey,
+    legacy_key: IdentityKey,
     candidate: &str,
-    verify_candidate: impl FnOnce() -> anyhow::Result<()>,
+    legacy_candidate: &str,
+    verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<String> {
     let state_home = thegn_core::util::xdg_state_home();
     let directory = thegn_core::fsperm::ensure_private_dir_beneath(
@@ -49,14 +51,23 @@ pub(crate) fn resolve_or_reserve(
         Path::new("thegn/vps/provider-identities"),
     )
     .context("open private provider identity registry")?;
-    resolve_or_reserve_at(&directory, key, candidate, verify_candidate)
+    resolve_or_reserve_at(
+        &directory,
+        key,
+        legacy_key,
+        candidate,
+        legacy_candidate,
+        verify_candidate,
+    )
 }
 
 fn resolve_or_reserve_at(
     directory: &thegn_core::fsperm::PrivateDir,
     key: IdentityKey,
+    legacy_key: IdentityKey,
     candidate: &str,
-    verify_candidate: impl FnOnce() -> anyhow::Result<()>,
+    legacy_candidate: &str,
+    verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<String> {
     thegn_core::envbuild::ProviderId::parse(candidate)
         .map_err(|_| anyhow::anyhow!("provider identity candidate is not canonical"))?;
@@ -81,16 +92,62 @@ fn resolve_or_reserve_at(
         return Ok(marker.provider_id.clone());
     }
 
-    verify_candidate().context("provider-local candidate ownership evidence is unavailable")?;
-    ensure_reservation(&index, candidate, &digest)?;
+    // Upgrade an existing v1 marker in place. The reserved provider ID remains
+    // authoritative, so its sandbox name does not change during migration.
+    let legacy_matches = index
+        .markers
+        .iter()
+        .enumerate()
+        .filter(|(_, marker)| marker.key == legacy_key)
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        legacy_matches.len() <= 1,
+        "legacy provider identity marker is ambiguous for this exact owner"
+    );
+    if let Some(position) = legacy_matches.first().copied() {
+        let provider_id = index.markers[position].provider_id.clone();
+        let old_digest = key_digest(&legacy_key)?;
+        let new_digest = key_digest(&key)?;
+        let reservation = index
+            .reservations
+            .iter_mut()
+            .find(|reservation| reservation.provider_id == provider_id)
+            .context("legacy marker has no canonical reservation")?;
+        anyhow::ensure!(
+            reservation.key_digest == old_digest,
+            "legacy marker reservation does not match its owner"
+        );
+        reservation.key_digest = new_digest;
+        index.markers[position].key = key;
+        write_index(directory, &index)?;
+        return Ok(provider_id);
+    }
+
+    let selected = if legacy_candidate != candidate
+        && verify_candidate(legacy_candidate)
+            .context("legacy provider-local ownership evidence is unavailable")?
+    {
+        legacy_candidate
+    } else {
+        let _ = verify_candidate(candidate)
+            .context("provider-local candidate ownership evidence is unavailable")?;
+        candidate
+    };
+    ensure_reservation(&index, selected, &digest)?;
     index.markers.push(Marker {
         key,
-        provider_id: candidate.to_owned(),
+        provider_id: selected.to_owned(),
     });
     index.reservations.push(Reservation {
-        provider_id: candidate.to_owned(),
+        provider_id: selected.to_owned(),
         key_digest: digest,
     });
+    write_index(directory, &index)?;
+    Ok(selected.to_owned())
+}
+
+fn write_index(directory: &thegn_core::fsperm::PrivateDir, index: &Index) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(&index).context("serialize provider identity index")?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_INDEX_BYTES,
@@ -99,7 +156,7 @@ fn resolve_or_reserve_at(
     directory
         .write_owner_only_atomic(INDEX, &bytes)
         .context("atomically publish provider identity marker and reservation")?;
-    Ok(candidate.to_owned())
+    Ok(())
 }
 
 fn ensure_reservation(index: &Index, provider_id: &str, key_digest: &str) -> anyhow::Result<()> {
@@ -165,7 +222,7 @@ fn read_index(directory: &thegn_core::fsperm::PrivateDir) -> anyhow::Result<Inde
     );
     for marker in &index.markers {
         anyhow::ensure!(
-            marker.key.derivation_version == VERSION
+            matches!(marker.key.derivation_version, 1 | 2)
                 && !marker.key.worktree_path.is_empty()
                 && !marker.key.provider_kind.is_empty()
                 && !marker.key.account_fingerprint.is_empty()
@@ -250,9 +307,14 @@ mod tests {
             thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("identity"))
                 .unwrap();
         assert_eq!(
-            resolve_or_reserve_at(&directory, key("/synthetic/worktree"), "candidate", || Ok(
-                ()
-            ))
+            resolve_or_reserve_at(
+                &directory,
+                key("/synthetic/worktree"),
+                key("/synthetic/worktree"),
+                "candidate",
+                "legacy-candidate",
+                |_| Ok(false),
+            )
             .unwrap(),
             "candidate"
         );
@@ -260,8 +322,10 @@ mod tests {
             resolve_or_reserve_at(
                 &directory,
                 key("/synthetic/worktree"),
+                key("/synthetic/worktree"),
                 "changed-candidate",
-                || bail!("existing marker should bypass evidence"),
+                "legacy-candidate",
+                |_| bail!("existing marker should bypass evidence"),
             )
             .unwrap(),
             "candidate"
@@ -277,10 +341,82 @@ mod tests {
         let directory =
             thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("identity"))
                 .unwrap();
-        resolve_or_reserve_at(&directory, key("/synthetic/one"), "same-id", || Ok(())).unwrap();
-        let error = resolve_or_reserve_at(&directory, key("/synthetic/two"), "same-id", || Ok(()))
-            .unwrap_err();
+        resolve_or_reserve_at(
+            &directory,
+            key("/synthetic/one"),
+            key("/synthetic/one"),
+            "same-id",
+            "old-id",
+            |_| Ok(false),
+        )
+        .unwrap();
+        let error = resolve_or_reserve_at(
+            &directory,
+            key("/synthetic/two"),
+            key("/synthetic/two"),
+            "same-id",
+            "old-id",
+            |_| Ok(false),
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("reserved by a different exact owner"));
+    }
+
+    #[test]
+    fn legacy_marker_and_proven_legacy_id_are_adopted_without_renaming() {
+        let root = tempfile::tempdir().unwrap();
+        let directory =
+            thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("identity"))
+                .unwrap();
+        let legacy_key = key("/synthetic/worktree");
+        resolve_or_reserve_at(
+            &directory,
+            legacy_key.clone(),
+            legacy_key.clone(),
+            "old-id",
+            "old-id",
+            |_| Ok(true),
+        )
+        .unwrap();
+        let current_key = IdentityKey {
+            derivation_version: 2,
+            ..legacy_key.clone()
+        };
+        assert_eq!(
+            resolve_or_reserve_at(
+                &directory,
+                current_key.clone(),
+                legacy_key.clone(),
+                "new-id",
+                "old-id",
+                |_| bail!("existing marker must remain authoritative"),
+            )
+            .unwrap(),
+            "old-id"
+        );
+        let migrated = read_index(&directory).unwrap();
+        assert_eq!(migrated.markers[0].key, current_key);
+
+        let second_legacy_key = IdentityKey {
+            worktree_path: "/synthetic/second".into(),
+            ..legacy_key
+        };
+        let second_key = IdentityKey {
+            derivation_version: 2,
+            ..second_legacy_key.clone()
+        };
+        assert_eq!(
+            resolve_or_reserve_at(
+                &directory,
+                second_key,
+                second_legacy_key,
+                "new-second-id",
+                "old-second-id",
+                |id| Ok(id == "old-second-id"),
+            )
+            .unwrap(),
+            "old-second-id"
+        );
     }
 
     #[test]
@@ -289,20 +425,28 @@ mod tests {
         let directory =
             thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("identity"))
                 .unwrap();
-        let error =
-            resolve_or_reserve_at(&directory, key("/synthetic/worktree"), "candidate", || {
-                bail!("missing owner authority")
-            })
-            .unwrap_err();
+        let error = resolve_or_reserve_at(
+            &directory,
+            key("/synthetic/worktree"),
+            key("/synthetic/worktree"),
+            "candidate",
+            "legacy-candidate",
+            |_| bail!("missing owner authority"),
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("ownership evidence is unavailable"));
         directory
             .write_owner_only_atomic(INDEX, b"not-json")
             .unwrap();
-        let error =
-            resolve_or_reserve_at(&directory, key("/synthetic/worktree"), "candidate", || {
-                Ok(())
-            })
-            .unwrap_err();
+        let error = resolve_or_reserve_at(
+            &directory,
+            key("/synthetic/worktree"),
+            key("/synthetic/worktree"),
+            "candidate",
+            "legacy-candidate",
+            |_| Ok(false),
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("parse provider identity index"));
     }
 }
