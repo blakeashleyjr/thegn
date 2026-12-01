@@ -938,6 +938,38 @@ fn workspace_list_uses_home_prefix_when_db_slug_is_unavailable() {
     let rows = workspace_list(&session, None);
 
     assert!(rows.iter().any(|row| row.0 == "app-2"));
+    assert!(
+        rows.iter()
+            .find(|row| row.0 == "app-2")
+            .unwrap()
+            .3
+            .is_empty(),
+        "without an identity store, the known tab prefix is presentation only"
+    );
+}
+
+#[test]
+fn workspace_list_does_not_fabricate_slug_when_db_lookup_fails() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_workspace("/r/app", "app", "repo").unwrap();
+    db.conn().execute_batch("DROP TABLE repo_slugs").unwrap();
+    let session = Session {
+        id: "/r/app".into(),
+        worktrees: vec![WorktreeGroup::new("app-2/home", GroupKind::Home, "/r/app")],
+        active: 0,
+    };
+
+    let rows = workspace_list(&session, Some(&db));
+
+    assert_eq!(rows.len(), 1, "only the known live tab remains: {rows:?}");
+    assert_eq!(
+        rows[0].0, "app-2",
+        "do not invent the ambiguous basename slug"
+    );
+    assert!(
+        rows[0].3.is_empty(),
+        "an unresolved DB identity must not authorize operations on the repo path"
+    );
 }
 
 #[test]
