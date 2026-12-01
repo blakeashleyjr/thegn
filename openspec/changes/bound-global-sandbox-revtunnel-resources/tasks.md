@@ -1,0 +1,3 @@
+- [x] Add process-wide sandbox connection admission shared across tunnel runs.
+- [x] Reject and close accepted sockets when the global limit is exhausted.
+- [x] Verify a freed permit admits a later connection through another tunnel.

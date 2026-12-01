@@ -115,6 +115,10 @@ pub struct HostLimits {
 
 static GLOBAL_HOST_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_TUNNEL_CONNS)));
+/// Process-wide sandbox ceiling: each permit owns one accepted socket and its
+/// connection worker, bounding both descriptors and tasks across tunnel runs.
+static GLOBAL_SANDBOX_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_TUNNEL_CONNS)));
 static REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static REJECTION_COUNTS: RejectionCounters = RejectionCounters::new();
 static LAST_REJECTION_WARNING: LazyLock<StdMutex<HashMap<&'static str, Instant>>> =
@@ -961,8 +965,28 @@ where
 
 async fn run_sandbox_with_limit<S>(
     stream: S,
+    listener: impl TunnelListener,
+    max_connections: usize,
+    deadlines: TunnelDeadlines,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_sandbox_with_admission(
+        stream,
+        listener,
+        max_connections,
+        GLOBAL_SANDBOX_PERMITS.clone(),
+        deadlines,
+    )
+    .await
+}
+
+async fn run_sandbox_with_admission<S>(
+    stream: S,
     mut listener: impl TunnelListener,
     max_connections: usize,
+    global_permits: Arc<Semaphore>,
     deadlines: TunnelDeadlines,
 ) -> io::Result<()>
 where
@@ -1007,11 +1031,24 @@ where
                 }
             };
             reap_finished(&acc_tasks).await;
+            let global_permit = match global_permits.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    report_rejection(
+                        &acc_rejections,
+                        "sandbox",
+                        RejectionReason::GlobalConnectionLimit,
+                    );
+                    drop(sock);
+                    continue;
+                }
+            };
             let permit = match acc_permits.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
                     report_rejection(&acc_rejections, "sandbox", RejectionReason::ConnectionLimit);
                     drop(sock);
+                    drop(global_permit);
                     continue;
                 }
             };
@@ -1033,6 +1070,7 @@ where
             let sink = acc_sink.clone();
             let conns = acc_conns.clone();
             acc_tasks.lock().await.spawn(async move {
+                let _global_permit = global_permit;
                 let _permit = permit;
                 pump_conn(id, sock, in_rx, sink, deadlines).await;
                 let mut routes = conns.lock().await;
@@ -1837,6 +1875,91 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
             .expect("sandbox did not stop after tunnel disconnect")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sandbox_global_cap_is_shared_across_tunnel_runs() {
+        let global_permits = Arc::new(Semaphore::new(1));
+        let before = rejection_counts().global_connection_limit;
+        let (sandbox_a, mut peer_a) = tokio::io::duplex(4096);
+        let (accept_a, receive_a) = tokio::sync::mpsc::unbounded_channel();
+        let (sandbox_b, mut peer_b) = tokio::io::duplex(4096);
+        let (accept_b, receive_b) = tokio::sync::mpsc::unbounded_channel();
+        let task_a = tokio::spawn(run_sandbox_with_admission(
+            sandbox_a,
+            DuplexListener {
+                accepted: receive_a,
+            },
+            4,
+            global_permits.clone(),
+            TunnelDeadlines::default(),
+        ));
+        let task_b = tokio::spawn(run_sandbox_with_admission(
+            sandbox_b,
+            DuplexListener {
+                accepted: receive_b,
+            },
+            4,
+            global_permits.clone(),
+            TunnelDeadlines::default(),
+        ));
+        let mut sync = vec![0u8; SYNC_MAGIC.len()];
+        peer_a.read_exact(&mut sync).await.unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+        peer_b.read_exact(&mut sync).await.unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+
+        let (sandbox_socket, mut client_a) = tokio::io::duplex(1024);
+        accept_a.send(sandbox_socket).unwrap();
+        let mut decoder_a = FrameDecoder::new();
+        assert_eq!(
+            next_frame(&mut peer_a, &mut decoder_a).await,
+            Frame::Open(1)
+        );
+
+        let (sandbox_socket, mut rejected_client) = tokio::io::duplex(1024);
+        accept_b.send(sandbox_socket).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                rejected_client.read(&mut byte),
+            )
+            .await
+            .expect("global cap retained an excess accepted socket")
+            .unwrap(),
+            0
+        );
+        assert!(rejection_counts().global_connection_limit > before);
+
+        drop(client_a);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while global_permits.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closed connection did not release its global permit");
+        let (sandbox_socket, _client_b) = tokio::io::duplex(1024);
+        accept_b.send(sandbox_socket).unwrap();
+        let mut decoder_b = FrameDecoder::new();
+        assert_eq!(
+            next_frame(&mut peer_b, &mut decoder_b).await,
+            Frame::Open(1)
+        );
+
+        drop(peer_a);
+        drop(peer_b);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task_b)
+            .await
+            .unwrap()
             .unwrap()
             .unwrap();
     }
