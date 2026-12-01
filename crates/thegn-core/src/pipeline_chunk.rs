@@ -1161,6 +1161,7 @@ mod tests {
             status: crate::issue::AgentDispatchStatus::Landed,
         }]);
         assert!(index.done.contains("chunk-1"));
+        assert!(after_unmet(&s(&["chunk-1"]), &index.done).is_empty());
         assert_eq!(
             index.governing.get("chunk-1"),
             Some(&(13, crate::issue::AgentDispatchStatus::Landed))
