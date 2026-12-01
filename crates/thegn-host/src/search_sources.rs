@@ -126,6 +126,25 @@ pub(crate) fn build_search_sources<'a>(
     out
 }
 
+/// Pane ids classified as agent CLI panes for the search overlay. This uses
+/// the same configurable program predicate as agent activity detection.
+pub(crate) fn agent_pane_ids(
+    sources: &[(u32, String, &thegn_core::history::HistoryBuffer)],
+    panes: &Panes,
+    config: &thegn_core::config::Config,
+) -> Vec<u32> {
+    sources
+        .iter()
+        .filter_map(|(id, _, _)| {
+            panes
+                .table
+                .get(id)
+                .filter(|pane| config.activity.is_agent_program(pane.program()))
+                .map(|_| *id)
+        })
+        .collect()
+}
+
 /// What a search jump did: the line to select and whether it switched worktree group.
 pub(crate) struct SearchJump {
     /// The found line as a selection in absolute lines (copymode::Selection).

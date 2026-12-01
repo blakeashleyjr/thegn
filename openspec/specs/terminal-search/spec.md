@@ -81,6 +81,30 @@ be recallable with `Ctrl+r`.
 - **WHEN** the user reopens terminal search and presses `Ctrl+r`
 - **THEN** the most recent non-empty query from this session is restored
 
+### Requirement: Category filters identify errors and agent panes
+
+The history overlay SHALL provide `all`, `errors`, `agents` and `commands`
+category chips. `Alt+e` SHALL toggle error lines, including common build error
+prefixes and the existing agent error signatures; `Alt+a` SHALL toggle output
+from panes whose configured program is an agent CLI. Commands SHALL be shown as
+unavailable with the reason `OSC 133` until prompt-mark capture is supported.
+
+#### Scenario: Error filter finds failed build lines
+
+- **WHEN** the user selects errors in a pane containing compiler output
+- **THEN** matching error lines are listed and ordinary output is excluded
+
+#### Scenario: Agent filter excludes plain shells
+
+- **WHEN** the user selects agents in a scope containing agent and shell panes
+- **THEN** only lines from configured agent CLI panes are listed
+
+#### Scenario: Commands explain missing shell integration
+
+- **WHEN** shell prompt marks are unavailable
+- **THEN** the commands chip is visibly unavailable and names `OSC 133` as the
+  missing capability
+
 ### Requirement: Search feedback explains empty and capped results
 
 A pane-scoped search with no matches SHALL suggest widening the scope with
