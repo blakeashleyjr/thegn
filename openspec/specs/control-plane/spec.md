@@ -427,6 +427,28 @@ a wildcard origin MUST be rejected at config validation.
 - **THEN** its `/v1` calls succeed under exactly the token's scopes — no new
   policy surface exists for browsers
 
+### Requirement: Serve can mount a configured static browser bundle
+
+`thegn serve` MAY serve public browser assets from `[serve].browser_bundle_dir`.
+The empty default SHALL disable static asset serving. A
+configured path MUST resolve to an existing directory before the TCP listener
+starts; an invalid path MUST refuse startup. Static fallback routing MUST leave
+the existing control and pairing routes in place, including their existing
+authentication requirements.
+
+#### Scenario: A configured bundle serves public assets
+
+- **WHEN** `browser_bundle_dir` points to a bundle containing an index and
+  nested asset
+- **THEN** the TCP listener serves both assets without a token while `/v1/me`
+  continues to require one
+
+#### Scenario: An invalid bundle path refuses serving
+
+- **WHEN** `browser_bundle_dir` names a missing path or a regular file
+- **THEN** `thegn serve` exits with a path diagnostic before announcing or
+  opening the TCP listener
+
 ### Requirement: Mutating control calls emit audit records
 
 Every control invocation whose required scope is `write`, `git`, `exec` or `admin`,

@@ -92,6 +92,8 @@ tokio = { workspace = true }
 # the host /nix/store to sprites over the reverse tunnel. tokio-util streams the
 # `nix-store --dump` NAR with constant memory; futures provides the Stream trait.
 axum = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures = { workspace = true }
 portable-pty.workspace = true

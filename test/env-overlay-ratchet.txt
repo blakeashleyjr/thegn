@@ -62,6 +62,8 @@
 # local-admin/CORS/pairing policy, and especially the plaintext escape hatch in
 # reviewed global config (or the dedicated CLI flags) rather than ambient
 # process environment that a repository shell/direnv could inherit and widen.
+# browser_bundle_dir is an explicit packaging override: it only selects the
+# public static files mounted by `thegn serve`, so it has its own env knob.
 # tools.drawer_* — structured per-entry drawer metadata; list entries have no
 # stable index-addressable THEGN_* environment override.
 # Voice is an explicit, structured consent surface. In particular, argv

@@ -1878,6 +1878,7 @@ fn env_overlay_covers_every_knob() {
             "THEGN_DATABASE_MIGRATION_EXECUTABLE",
             "/opt/thegn/bin/thegn",
         ),
+        ("THEGN_SERVE_BROWSER_BUNDLE_DIR", "/opt/thegn/gui/dist"),
         ("THEGN_SANDBOX_BACKEND", "docker"),
         ("THEGN_SANDBOX_NETWORK", "host"),
         ("THEGN_SANDBOX_IMAGE", "img:9"),
@@ -1967,6 +1968,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.diagnostics.ring_size, 128);
     assert_eq!(c.database.migration_authority, MigrationAuthority::Disabled);
     assert_eq!(c.database.migration_executable, "/opt/thegn/bin/thegn");
+    assert_eq!(c.serve.browser_bundle_dir, "/opt/thegn/gui/dist");
     assert_eq!(c.sandbox.backend, SandboxBackend::Docker);
     assert_eq!(c.sandbox.network, Network::Host);
     assert_eq!(c.sandbox.image, "img:9");

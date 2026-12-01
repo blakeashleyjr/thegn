@@ -1407,6 +1407,56 @@ fn lead_token_ttl_secs(cfg: &Config) -> u64 {
     cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs)
 }
 
+fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
+    if configured.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = std::fs::canonicalize(configured)
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))?;
+    let metadata = std::fs::metadata(&path)
+        .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
+    if !metadata.is_dir() {
+        anyhow::bail!(
+            "serve.browser_bundle_dir must name an existing directory: {}",
+            path.display()
+        );
+    }
+    Ok(Some(path))
+}
+
+fn with_browser_bundle(app: axum::Router, bundle: Option<PathBuf>) -> axum::Router {
+    match bundle {
+        Some(dir) => {
+            app.fallback_service(tower::service_fn(move |request: axum::extract::Request| {
+                let dir = dir.clone();
+                async move {
+                    if request
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.starts_with("application/grpc"))
+                    {
+                        let (parts, body) = tonic::Status::unimplemented("")
+                            .into_http::<axum::body::Body>()
+                            .into_parts();
+                        Ok::<_, std::convert::Infallible>(axum::response::Response::from_parts(
+                            parts, body,
+                        ))
+                    } else {
+                        use tower::ServiceExt as _;
+
+                        tower_http::services::ServeDir::new(dir)
+                            .oneshot(request)
+                            .await
+                            .map(|response| response.map(axum::body::Body::new))
+                    }
+                }
+            }))
+        }
+        None => app,
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn direct_control_secret() -> Result<[u8; 32]> {
     const ACCOUNT: &str = "iroh-control-node";
@@ -1499,6 +1549,11 @@ async fn run(
         .transpose()
         .map_err(anyhow::Error::msg)
         .context("invalid remote control transport")?;
+    let browser_bundle_dir = if serve.is_some() {
+        configured_browser_bundle_dir(&cfg.serve.browser_bundle_dir)?
+    } else {
+        None
+    };
     // The pane daemon and `thegn serve` are long-lived sweep owners.
     thegn_core::db::enable_semantic_sweep();
     let db: service::SharedDb = Arc::new(Mutex::new(Db::open()?));
@@ -1876,6 +1931,7 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(grpc))
                 .into_axum_router(),
         );
+        let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
         #[cfg(feature = "iroh")]
         if opts.iroh_direct {
             let endpoint = thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;

@@ -5966,6 +5966,7 @@ pub struct ConfigOverlay {
     pub diagnostics_ring_size: Option<usize>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
+    pub serve_browser_bundle_dir: Option<String>,
     pub disk_show_sizes: Option<bool>,
     pub disk_warn_threshold_gb: Option<u64>,
     pub activity_runaway_core_fraction: Option<f64>,
@@ -6076,6 +6077,7 @@ impl ConfigOverlay {
             base.database.migration_executable,
             self.database_migration_executable
         );
+        set!(base.serve.browser_bundle_dir, self.serve_browser_bundle_dir);
         set!(base.disk.show_sizes, self.disk_show_sizes);
         set!(base.disk.warn_threshold_gb, self.disk_warn_threshold_gb);
         set!(
@@ -6366,6 +6368,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         );
     }
     o.database_migration_executable = env.get("THEGN_DATABASE_MIGRATION_EXECUTABLE");
+    o.serve_browser_bundle_dir = env.get("THEGN_SERVE_BROWSER_BUNDLE_DIR");
 
     // [disk]
     if let Some(v) = env.get("THEGN_DISK_SHOW_SIZES") {

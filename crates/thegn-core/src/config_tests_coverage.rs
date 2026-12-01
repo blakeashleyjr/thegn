@@ -1136,6 +1136,7 @@ fn config_overlay_apply_sets_every_field() {
         diagnostics_ring_size: Some(64),
         database_migration_authority: Some(MigrationAuthority::Disabled),
         database_migration_executable: Some("/opt/thegn/bin/thegn".into()),
+        serve_browser_bundle_dir: Some("/opt/thegn/gui/dist".into()),
         disk_show_sizes: Some(false),
         disk_warn_threshold_gb: Some(250),
         activity_runaway_core_fraction: Some(0.75),
@@ -1220,6 +1221,7 @@ fn config_overlay_apply_sets_every_field() {
         MigrationAuthority::Disabled
     );
     assert_eq!(cfg.database.migration_executable, "/opt/thegn/bin/thegn");
+    assert_eq!(cfg.serve.browser_bundle_dir, "/opt/thegn/gui/dist");
     assert!(!cfg.disk.show_sizes);
     assert_eq!(cfg.disk.warn_threshold_gb, 250);
     assert_eq!(cfg.activity.runaway_core_fraction, 0.75);
