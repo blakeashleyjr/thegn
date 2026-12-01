@@ -2,9 +2,9 @@
 //!
 //! A coder's chunk file (`.thegn/pipeline/<ISSUE>/code/chunk-N.md`) may open
 //! with a frontmatter block declaring the paths that chunk may touch
-//! (`files:`), the sibling chunks it is allowed to share a file with
-//! (`overlaps:` — the architect's blessing), and the siblings that must be
-//! `done` first (`after:`). This module parses that block and decides whether
+//! (`files:`), legacy sibling names listed in `overlaps:` (metadata that does
+//! not authorize exceptions), and the siblings that must be `done` first
+//! (`after:`). This module parses that block and decides whether
 //! a new scope collides with active siblings; the host (`cmd/dispatch.rs`)
 //! owns every byte of I/O and builds the refusal text from the verdict data.
 //!
