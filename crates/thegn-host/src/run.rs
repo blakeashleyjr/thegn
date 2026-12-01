@@ -13355,6 +13355,9 @@ async fn event_loop<T: Terminal>(
             if let Some(states) = lsp_supervisor.handle().slot_states(&swapped_root) {
                 lsp_diags.set_slot_states(&swapped_root, states);
             }
+            if let Some(resource_counts) = lsp_supervisor.handle().resource_counts() {
+                lsp_diags.set_resource_counts(Some(resource_counts));
+            }
             lsp_diags.merge_into(&swapped_root, &mut model.panel.diagnostics);
             lsp_visible.rebuilt(&swapped_root);
             // Shares live on the supervisor (loop-local), not in hydration; a
