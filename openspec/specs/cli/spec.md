@@ -382,7 +382,9 @@ status SHALL behave exactly as before.
 `thegn dispatch verify <id>` SHALL report the run-completion verdict for one
 roster row — ok, the artifact path, exists / tracked / dirty flags and the
 refusal reasons — without mutating the row, and SHALL be drivable in JSON for a
-supervisor's consumption.
+supervisor's consumption. For artifact-bearing rows, the verdict SHALL also
+require a current trusted pipeline gate attestation; worker-authored PASS and
+`gate:` text are claims and SHALL NOT satisfy this requirement.
 
 #### Scenario: A supervisor checks a claim before recording it
 
@@ -390,6 +392,14 @@ supervisor's consumption.
   untracked
 - **THEN** the verdict is not-ok with the same reasons the gated
   `set-status done` would print, and the row is unchanged
+
+#### Scenario: A worker gate claim without an attestation does not verify
+
+- **WHEN** `dispatch verify` runs against an artifact-bearing row whose report
+  claims PASS and cites a successful-looking `gate:` command but has no current
+  trusted attestation
+- **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
+  unchanged
 
 ### Requirement: Dispatch wait blocks on live workers
 

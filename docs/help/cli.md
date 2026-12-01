@@ -877,9 +877,10 @@ when `[merge_queue] gate_on = false`; that switch controls automatic fold gating
 It is refused under a worker dispatch capability, when no gate is configured,
 or when the row's worktree is missing, detached, or dirty. `dispatch set-status done`
 on an artifact-bearing row, `dispatch reap`, and the daemon's periodic reap require
-a satisfied attestation for the row's current HEAD; `dispatch verify` shows its
-state. The worker's own `gate:` line is a claim, not evidence. `--force --why`
-remains the recorded override.
+a satisfied attestation for the row's current HEAD; `dispatch verify` includes
+that same requirement in its completion verdict and shows the attestation state.
+The worker's own `gate:` line is a claim, not evidence. `--force --why` remains
+the recorded override.
 
 Merge-queue admission consumes the same trusted gate attestation for the enqueued
 commit.

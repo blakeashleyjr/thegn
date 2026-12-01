@@ -293,6 +293,7 @@ pub enum VerifyRefusal {
     VerdictNotPass,
     ReportStale,
     ReportBindingUnknown,
+    TrustedGateUnproven,
 }
 
 /// Classify whether a report filed at `report_head` still describes `head`.
