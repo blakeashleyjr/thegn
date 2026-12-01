@@ -29,3 +29,11 @@ Base checked first: `HEAD == origin/main == 51f84e5d2a502e623eb67be2fef4f3d5c99a
 AgentMemory: saved project=`thegn` memory `mem_mx4f713b_90f0fd541d75`, citing base commit `51f84e5d2a502e623eb67be2fef4f3d5c99a8629` and source paths.
 
 The configured per-worktree state directory printed by `just agent-context THE-2434` is currently on a read-only filesystem, so this handoff is stored beside the OpenSpec change instead.
+
+## Review pass
+
+- Base `51f84e5d2a502e623eb67be2fef4f3d5c99a8629` is `origin/main`; it has no image-comparison implementation.
+- Review changed `trim_line` to use an explicit character predicate and added a test for a repository with no commits (unavailable history).
+- Added the active OpenSpec delivery entry. `delivery_state.py validate` now reports only the pre-existing expired `add-egress-policy-core` archive window.
+- Required Mac bridge check, clippy, and targeted nextest were each attempted; each failed before shipment because `ws-mac-1` did not resolve. Compilation and tests remain unverified.
+- The delivered reader is still unconnected to a comparison action. Follow-ups above remain required for full acceptance.

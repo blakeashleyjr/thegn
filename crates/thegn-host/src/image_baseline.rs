@@ -111,7 +111,7 @@ fn git_capture(
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Git returned invalid metadata")?;
-    Ok(text.trim_end_matches(['\r', '\n']))
+    Ok(text.trim_end_matches(|character| character == '\r' || character == '\n'))
 }
 
 fn validate_oid(oid: &str) -> Result<(), String> {
@@ -220,6 +220,16 @@ mod tests {
                 &AtomicBool::new(false)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn repository_without_history_reports_unavailable_baseline() {
+        let repo = Repo::new();
+        assert!(
+            read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("committed image lookup failed")
         );
     }
 

@@ -1053,6 +1053,14 @@
       "archive_path": "openspec/changes/archive/2026-09-30-centralize-tracker-http-policy/"
     },
     {
+      "change": "compare-worktree-image",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [],
+      "untracked_rationale": "Task-supplied THE-2434 is outside the reviewed active issue inventory; the lane has no Linear connector to establish its project owner.",
+      "summary": "Bounded HEAD image-blob lookup is implemented; the user-facing comparison workflow and Mac bridge verification remain."
+    },
+    {
       "change": "complete-devcontainer-support",
       "archive_path": "openspec/changes/archive/2026-10-21-complete-devcontainer-support/",
       "lifecycle": "archived",
