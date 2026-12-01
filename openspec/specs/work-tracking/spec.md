@@ -46,11 +46,12 @@ network round trip. Standalone doctor need not start live resident plugins.
 ### Requirement: Kaneo tasks are managed from the selected Issues board
 
 The Issues view SHALL show project identifiers on Kaneo rows and let the user
-cycle the visible project board. Create SHALL use the selected row's exact
-Kaneo account and a project present on that row. Comment, label, and move SHALL
-use the selected row's account and task identity. Provider work SHALL run off
-the UI event loop, report failures or unavailable operations, and preserve the
-current selection.
+cycle the visible project board, scoped by the exact Kaneo account and project
+identity. Create SHALL use the selected board, including when no task rows are
+visible, or the selected row's account and project when no board is selected.
+Comment, label, and move SHALL use the selected row's account and task identity.
+Provider work SHALL run off the UI event loop, report failures or unavailable
+operations, and preserve the current selection.
 
 #### Scenario: A selected board task is mutated
 
@@ -64,3 +65,9 @@ current selection.
 - **WHEN** the selected row has no account/project or the provider refuses an
   operation
 - **THEN** the view shows the refusal and retains the current project and row
+
+#### Scenario: Two accounts contain the same project identifier
+
+- **WHEN** the user cycles project boards from Issues
+- **THEN** each account/project pair remains a distinct board, and creating
+  from the selected board targets that account even if it has no visible tasks

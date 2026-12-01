@@ -87,24 +87,34 @@ fn kaneo_issue_ref(issue: &thegn_core::issue::Issue) -> Option<thegn_core::issue
 }
 
 pub(crate) fn kaneo_create_scope(
-    issue: &thegn_core::issue::Issue,
-    project_filter: Option<&str>,
+    issue: Option<&thegn_core::issue::Issue>,
+    project_filter: Option<&(String, String)>,
 ) -> Result<(String, String), thegn_svc::issue::IssueError> {
-    let issue_ref = kaneo_issue_ref(issue).ok_or(thegn_svc::issue::IssueError::Policy(
-        "Kaneo create requires a selected Kaneo task with an account",
-    ))?;
-    let project = match project_filter {
-        Some(project) if issue.project_ids.iter().any(|id| id == project) => project,
-        Some(_) => {
+    if let Some((account, project)) = project_filter {
+        if let Some(issue) = issue
+            && (issue.provider != "kaneo"
+                || issue.account.as_deref() != Some(account.as_str())
+                || !issue.project_ids.iter().any(|id| id == project))
+        {
             return Err(thegn_svc::issue::IssueError::Policy(
                 "selected project does not match the Kaneo task",
             ));
         }
-        None => issue.project_ids.first().map(String::as_str).ok_or(
-            thegn_svc::issue::IssueError::Policy("selected Kaneo task has no project"),
-        )?,
-    };
-    Ok((issue_ref.account, project.to_owned()))
+        return Ok((account.clone(), project.clone()));
+    }
+    let issue = issue.ok_or(thegn_svc::issue::IssueError::Policy(
+        "Kaneo create requires a selected project/board",
+    ))?;
+    let issue_ref = kaneo_issue_ref(issue).ok_or(thegn_svc::issue::IssueError::Policy(
+        "Kaneo create requires a selected Kaneo task with an account",
+    ))?;
+    let project = issue
+        .project_ids
+        .first()
+        .ok_or(thegn_svc::issue::IssueError::Policy(
+            "selected Kaneo task has no project",
+        ))?;
+    Ok((issue_ref.account, project.clone()))
 }
 
 fn start_kaneo_action(action: KaneoPanelAction, ctx: &mut TrackerCtx<'_>) {
@@ -238,17 +248,18 @@ pub(crate) fn submit_kaneo_action(
 }
 
 pub(crate) fn next_issue_project_filter(
-    current: Option<&str>,
+    current: Option<&(String, String)>,
     issues: &[thegn_core::issue::Issue],
-) -> Option<Option<String>> {
+) -> Option<Option<(String, String)>> {
     let mut projects = Vec::new();
     for issue in issues {
-        if issue.provider != "kaneo" {
+        if issue.provider != "kaneo" || issue.account.is_none() {
             continue;
         }
         for project in &issue.project_ids {
-            if !projects.contains(project) {
-                projects.push(project.clone());
+            let board = (issue.account.clone().unwrap(), project.clone());
+            if !projects.contains(&board) {
+                projects.push(board);
             }
         }
     }
@@ -263,7 +274,7 @@ pub(crate) fn next_issue_project_filter(
 
 fn cycle_issue_project(ctx: &mut TrackerCtx<'_>) {
     match next_issue_project_filter(
-        ctx.panel_ui.issues_project_filter.as_deref(),
+        ctx.panel_ui.issues_project_filter.as_ref(),
         &ctx.model.panel.tracker_issues,
     ) {
         Some(next) => {
@@ -271,7 +282,7 @@ fn cycle_issue_project(ctx: &mut TrackerCtx<'_>) {
             ctx.panel_ui.cursor = 0;
             ctx.model.status = next.map_or_else(
                 || "Issues: all projects".into(),
-                |p| format!("Issues: project/board {p}"),
+                |(account, project)| format!("Issues: project/board {account}/{project}"),
             );
         }
         None => ctx.model.status = "Issues: no project boards in the loaded rows".into(),
@@ -538,11 +549,8 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
             true
         }
         'n' => {
-            let Some(issue) = cursor_issue(ctx) else {
-                ctx.model.status = "Kaneo create requires a selected project/board".into();
-                return true;
-            };
-            match kaneo_create_scope(&issue, ctx.panel_ui.issues_project_filter.as_deref()) {
+            let issue = cursor_issue(ctx);
+            match kaneo_create_scope(issue.as_ref(), ctx.panel_ui.issues_project_filter.as_ref()) {
                 Ok((account, project)) => {
                     start_kaneo_action(KaneoPanelAction::Create { account, project }, ctx)
                 }

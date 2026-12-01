@@ -14,22 +14,48 @@ fn kaneo_project_cycle_and_create_scope_follow_the_visible_row() {
         project_ids: vec!["board-b".into()],
         ..Default::default()
     };
+    let work_board = ("work".into(), "board-a".into());
     assert_eq!(
         next_issue_project_filter(None, &[task.clone(), other]),
-        Some(Some("board-a".into()))
+        Some(Some(work_board.clone()))
     );
     assert_eq!(
-        next_issue_project_filter(Some("board-a"), &[task.clone()]),
+        next_issue_project_filter(Some(&work_board), &[task.clone()]),
         Some(None)
     );
     assert_eq!(
-        kaneo_create_scope(&task, Some("board-a")).unwrap(),
+        kaneo_create_scope(Some(&task), Some(&work_board)).unwrap(),
         ("work".into(), "board-a".into())
     );
     assert!(matches!(
-        kaneo_create_scope(&task, Some("stale")),
+        kaneo_create_scope(Some(&task), Some(&("work".into(), "stale".into()))),
         Err(thegn_svc::issue::IssueError::Policy(_))
     ));
+    assert_eq!(
+        kaneo_create_scope(None, Some(&work_board)).unwrap(),
+        ("work".into(), "board-a".into()),
+        "a selected board remains a valid create target when it has no visible tasks"
+    );
+}
+
+#[test]
+fn kaneo_project_cycle_keeps_same_project_ids_from_different_accounts_distinct() {
+    let home = thegn_core::issue::Issue {
+        provider: "kaneo".into(),
+        account: Some("home".into()),
+        project_ids: vec!["p1".into()],
+        ..Default::default()
+    };
+    let mut work = home.clone();
+    work.account = Some("work".into());
+    assert_eq!(
+        next_issue_project_filter(None, &[home.clone(), work.clone()]),
+        Some(Some(("home".into(), "p1".into())))
+    );
+    assert_eq!(
+        next_issue_project_filter(Some(&("home".into(), "p1".into())), &[home, work]),
+        Some(Some(("work".into(), "p1".into())))
+    );
 }
 
 struct RecordingBackend {
