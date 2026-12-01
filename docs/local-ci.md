@@ -86,9 +86,9 @@ cold-builds from scratch.
 1. `act` ships in the dev shell — enter it (`nix develop` / `direnv allow`).
 2. Start a container engine: Docker, or podman with the socket exported —
    `export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"`.
-3. No secrets file is needed for an anonymous run. All current flake inputs are
-   public. If you create `.secrets`, act loads it by default, so the guard treats
-   every `just act` run as credentialed while that file exists.
+3. No secrets file is needed. All current flake inputs are public. The guard
+   masks act's implicit `.secrets` discovery; do not store credentials in a
+   repository secrets file.
 
 ### Run
 
@@ -97,40 +97,49 @@ just act-list           # list the jobs act sees
 just act-job name=lint  # run one job (start here — lint is the quickest)
 just act                # run the whole workflow (push event)
 just act -- --verbose   # pass extra flags through to act
-just act -- --secret-file .secrets  # explicitly expose credentials for this run
-just act -- --reuse     # explicitly retain the act job container
-just act-clean          # remove act containers if one wedges
+just act -- --secret "NIX_GITHUB_TOKEN=$NIX_GITHUB_TOKEN"  # trusted-workflow debugging only
+just act-clean          # remove containers if one wedges
 ```
 
 Defaults live in `.actrc`: the `catthehacker/ubuntu:act-latest` runner image is
 pinned by its index digest, and `linux/amd64` keeps runs identical on Apple
-silicon. To update the image, resolve and review the tag's new digest, then
-replace the pin in `.actrc` in one commit. `just act` and `just act-job` refuse
-any run whose runner image (from `.actrc` or a `-P`/`--platform` flag) is not
-pinned by digest, and refuse a flag that swaps the image `.actrc` pins for the
-same platform label. Without `.secrets` or explicit secret flags, the run is
-anonymous and does not reuse its job container. Act loads `.secrets`
-automatically when that file exists; it gives the checked-out workflow and
-composite-action code access to the token, so use it only on code you trust. A
-credentialed run refuses unless `.github/` and the repository's `.actrc` match
-HEAD, and prints the HEAD it is bound to. Those are the only paths the guard
-checks; other uncommitted working-tree files still run, so use credentials only
-on commits you trust. The guard sees flags passed to `just`, the repository's
-`.secrets`, and the user actrc files at `~/.actrc` and
+silicon. The current guard admits only the exact digest in `.actrc`, including
+for user actrc and command-line mappings. Wiring this local image to THE-413's
+shared digest-admission/update mechanism remains follow-up work; the guard does
+not stop a clean but unreviewed revision from changing `.actrc` itself.
+`just act` and `just act-job` refuse runs unless every selected image matches
+the pinned digest, and reject overrides that change or add platform mappings.
+Runs are anonymous by default, even
+when a legacy `.secrets` file exists: the guard passes the OS null device as
+act's secret file. Credentialed debugging accepts only a non-empty,
+per-invocation `NIX_GITHUB_TOKEN` via `--secret`; secret files, other secret
+names, env files, host-token injection through `--env`, and credentials
+configured in either actrc are refused. The workflow
+and local composite actions receive this token, so use it only when you trust
+the exact workflow code. The guard checks the secret name, but cannot inspect
+the token's GitHub permission set; use the narrowest token suitable for public
+read rate-limit access. A credentialed run refuses unless `.github/` and the
+repository's `.actrc` match HEAD, and prints the HEAD it is bound to. That is a
+clean-checkout boundary, not an approved revision identity; the guard does not
+verify a revision against a trusted branch or admission record. Other
+uncommitted files still run. The guard reads the user actrc files at `~/.actrc` and
 `$XDG_CONFIG_HOME/act/actrc` (default `~/.config/act/actrc`), where act can also
 read secret or reuse flags. An existing user actrc that cannot be read refuses
-the run and names only its path.
-Credentials cannot be combined with `--reuse`. A credentialed run also refuses
-`-W`/`--workflows`, `-C`/`--directory`, `--local-repository`,
-`--action-cache-path` and `--action-offline-mode`, and a value-taking flag left
-without its value, because the guard only checks this checkout's `.github/` and
-`.actrc`. The guard reads clustered short flags such as `-vsNAME=x` the way act
+the run and names only its path. Every run uses `--rm`, and the guard refuses
+`--reuse` even when explicitly requested or configured in an actrc. Runs also
+refuse `--action-cache-path` and `--action-offline-mode` so an action cache
+cannot cross runs or revisions. A credentialed run also refuses
+`-W`/`--workflows`, `-C`/`--directory`, `--local-repository`, and a value-taking
+flag left without its value, because the guard only checks this checkout's
+`.github/` and `.actrc`. The guard reads clustered short flags such as
+`-vsNAME=x` the way act
 does, counts the repository `.actrc` flags as if passed on the command line,
 and refuses an unrecognised short letter on a credentialed run. Every run
-passes `--rm` unless `--reuse` is given, so act removes its containers after a
-failed run. The token is unnecessary for anonymous access to current public
-flake inputs. `--reuse` explicitly retains the container and its mutable `/nix`
-state; avoid carrying it across revisions or trust domains.
+passes `--rm`, so act removes its containers after a failed run. The token is
+unnecessary for anonymous access to current public flake inputs. Disposable
+containers limit cross-run state retention, but act still relies on the local
+container engine and its host configuration; this is not a VM boundary or a
+proof that untrusted workflow code is harmless to the developer machine.
 
 ### Caveats
 
@@ -156,8 +165,8 @@ repository needs one, add it under `[[tools]]` and invoke it as a reproduction
 helper; keep forge-backed CI inspection on the normal provider path.
 
 - `act` reproduces GitHub Actions locally; the commands above use the checked-in
-  workflow anonymously by default. Credentials and reuse require explicit
-  flags for an individual invocation.
+  workflow anonymously by default. Credentialed debugging requires an explicit
+  per-invocation `NIX_GITHUB_TOKEN`. Reuse is refused so each run is disposable.
 - `gama` can be added as a configured command for a repository's local workflow
   reproduction.
 - `wrkflw` can be added as a configured command for a repository-specific local

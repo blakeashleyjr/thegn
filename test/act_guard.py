@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # act 0.2.89 `act --help`: bool shorthands pflag skips inside a cluster (-h is help),
 # and the value-taking shorthands that swallow the rest of the arg.
 _SHORT_BOOL = set("bghlnpqrvw")
-_SHORT_VALUE = set("aCejPsW")
+_SHORT_VALUE = set("aCejPsW") | {"s"}
 _REUSE_TRUE = {"1", "t", "T", "true", "TRUE", "True"}
 
 
@@ -142,6 +142,85 @@ def has_credentials(args: list[str]) -> bool:
     return any(
         arg.startswith("--secret") or _short_cluster(arg)[1] == "s" for arg in _scannable(args)
     )
+
+
+def secret_values(args: list[str]) -> list[str]:
+    """Return explicit --secret/-s values without interpreting or logging their contents."""
+    values: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in _LONG_VALUE:
+            if arg == "--secret" and i + 1 < len(args):
+                values.append(args[i + 1])
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if arg.startswith("--secret="):
+            values.append(arg.partition("=")[2])
+        else:
+            short = _short_value_flag(arg)
+            if short and short[0] == "s":
+                if short[1]:
+                    values.append(short[1])
+                elif i + 1 < len(args):
+                    values.append(args[i + 1])
+                    i += 1
+            elif _short_value_takes_next(arg):
+                i += 1
+        i += 1
+    return values
+
+
+def credential_refusal(args: list[str], actrc_args: list[str]) -> str | None:
+    """Admit only an invocation-level NIX_GITHUB_TOKEN; never load secret files."""
+    if has_credentials(actrc_args):
+        return "act: credentials in actrc are refused; pass the secret explicitly for this invocation"
+    tokens = _scannable([*actrc_args, *args])
+    if any(arg == "--env-file" or arg.startswith("--env-file=") for arg in tokens):
+        return "act: --env-file is refused because it can expose credentials outside explicit admission"
+    if any(arg.startswith("--secret-file") for arg in tokens):
+        return "act: --secret-file is refused; use the explicit --secret NIX_GITHUB_TOKEN=<token> option"
+    if any(arg.startswith("--secret") and arg != "--secret" and not arg.startswith("--secret=") for arg in tokens):
+        return "act: unrecognised secret option; use --secret NIX_GITHUB_TOKEN=<token>"
+    if env_exposes_nix_token([*actrc_args, *args]):
+        return "act: pass NIX_GITHUB_TOKEN with --secret; do not inject it through --env"
+    values = secret_values(args)
+    if has_credentials(args) and not values and _dangling_value_flag(args) is None:
+        return "act: only a non-empty NIX_GITHUB_TOKEN may be supplied with --secret"
+    if len(values) > 1:
+        return "act: supply only one NIX_GITHUB_TOKEN secret per invocation"
+    for value in values:
+        name, separator, secret = value.partition("=")
+        if name != "NIX_GITHUB_TOKEN" or not separator or not secret:
+            return "act: only a non-empty NIX_GITHUB_TOKEN may be supplied with --secret"
+    return None
+
+
+def env_exposes_nix_token(args: list[str]) -> bool:
+    """Whether act's env flags inject NIX_GITHUB_TOKEN into a job."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        value: str | None = None
+        if arg == "--env" and i + 1 < len(args):
+            value = args[i + 1]
+            i += 1
+        elif arg.startswith("--env="):
+            value = arg.partition("=")[2]
+        else:
+            short = _short_value_flag(arg)
+            if short and short[0] == "e":
+                if short[1]:
+                    value = short[1]
+                elif i + 1 < len(args):
+                    value = args[i + 1]
+                    i += 1
+            elif _short_value_takes_next(arg):
+                i += 1
+        if value is not None and value.partition("=")[0] == "NIX_GITHUB_TOKEN":
+            return True
+        i += 1
+    return False
 
 
 def has_reuse(args: list[str]) -> bool:
@@ -330,10 +409,29 @@ def image_refusal(actrc: str | None, args: list[str]) -> str | None:
     for label, image in platform_mappings(args):
         if not _DIGEST.search(image):
             return f"act: the {label} runner image override is not pinned by digest: {image}"
-        if label in pinned and pinned[label] != image:
+        if label not in pinned or pinned[label] != image:
             return (
-                f"act: the {label} runner image override differs from the pin in .actrc "
-                f"({pinned[label]}); change .actrc in a reviewed commit instead"
+                f"act: the {label} runner image override is not admitted by the pin in .actrc "
+                f"({pinned.get(label, 'no repository pin')}); change .actrc in a reviewed commit instead"
+            )
+    return None
+
+
+def effective_image_refusal(
+    actrc: str | None, args: list[str], user_actrc_args: list[str]
+) -> str | None:
+    """Reject user-actrc mappings that replace or add runner images."""
+    refusal = image_refusal(actrc, args)
+    if refusal:
+        return refusal
+    pinned = dict(platform_mappings(actrc_tokens(actrc or "")))
+    for label, image in platform_mappings(user_actrc_args):
+        if not _DIGEST.search(image):
+            return f"act: user actrc runner image override for {label} is not pinned by digest"
+        if label not in pinned or pinned[label] != image:
+            return (
+                f"act: user actrc runner image override for {label} is not admitted by .actrc; "
+                "remove the override or update the repository pin"
             )
     return None
 
@@ -343,7 +441,6 @@ def plan(
     args: list[str],
     dirty: list[str] | None,
     head: str | None,
-    implicit_secrets: bool = False,
     actrc_args: list[str] | None = None,
 ) -> tuple[list[str] | None, str]:
     """Build guarded act argv, or return a refusal message.
@@ -354,32 +451,51 @@ def plan(
     value flag at the end of the combined config consumes the next token.
     """
     effective = [*(actrc_args or []), event, *args]
-    credentialed = has_credentials(effective) or implicit_secrets
-    credential_source = " (including default .secrets)" if implicit_secrets else ""
+    configured_args = actrc_args or []
+    credentialed = has_credentials(effective)
     reuse = has_reuse(effective)
 
-    if credentialed and reuse:
+    refusal = credential_refusal(args, configured_args)
+    if refusal:
+        return None, refusal
+
+    if reuse:
         return None, (
-            f"act: --reuse cannot be combined with credentials{credential_source} "
-            "(the retained container would carry them into later runs)"
+            "act: --reuse is disabled for local CI because it retains mutable job state "
+            "across runs; each run must use a disposable container"
+        )
+    caches = [
+        flag
+        for flag in _scannable(effective)
+        if flag.startswith("--action-cache-path")
+        or flag == "--action-offline-mode"
+        or (
+            flag.startswith("--action-offline-mode=")
+            and flag.partition("=")[2] in _REUSE_TRUE
+        )
+    ]
+    if caches:
+        return None, (
+            f"act: {', '.join(sorted(set(caches)))} is refused because local CI runs "
+            "must not share an action cache across revisions"
         )
     dangling = _dangling_value_flag(effective)
     if credentialed and dangling:
         return None, (
-            f"act: credentialed runs cannot end on {dangling} without a value{credential_source}: "
+            f"act: credentialed runs cannot end on {dangling} without a value: "
             "act would take the next token as its value"
         )
     ambiguous = ambiguous_short_args(effective)
     if credentialed and ambiguous:
         return None, (
             f"act: credentialed runs cannot use unrecognised short flags "
-            f"{', '.join(ambiguous)}{credential_source}: cannot tell what they enable"
+            f"{', '.join(ambiguous)}: cannot tell what they enable"
         )
     redirects = redirect_flags(effective)
     if credentialed and redirects:
         flags = ", ".join(sorted(set(redirects)))
         return None, (
-            f"act: credentialed runs cannot use {flags}{credential_source}: "
+            f"act: credentialed runs cannot use {flags}: "
             "the clean-HEAD check only covers .github/ and .actrc of this checkout"
         )
     if credentialed and (dirty is None or head is None):
@@ -392,15 +508,18 @@ def plan(
             paths += ", ..."
         return None, (
             f"act: credentialed runs require .github/ and .actrc to match HEAD {head}"
-            f"{credential_source}; "
+            "; "
             f"uncommitted: {paths}. Commit or stash them, or run without credentials."
         )
 
     command = ["act", event, *args]
-    if not reuse and "--rm" not in _scannable(args):
+    if "--rm" not in _scannable(args):
         command.append("--rm")
+    # Suppress act's implicit `.secrets` discovery on every run. A caller may
+    # still pass the one admitted token via --secret for this invocation.
+    command.extend(["--secret-file", os.devnull])
     message = (
-        f"act: credentialed run{credential_source} bound to HEAD {head}"
+        f"act: credentialed run bound to HEAD {head}"
         if credentialed
         else ""
     )
@@ -462,76 +581,104 @@ def self_test() -> int:
     cases: list[tuple[str, bool]] = []
 
     argv, _ = plan("push", [], None, None)
-    cases.append(("anonymous-adds-rm", argv == ["act", "push", "--rm"]))
+    cases.append(
+        (
+            "anonymous-adds-rm-and-masks-default-secrets",
+            argv == ["act", "push", "--rm", "--secret-file", os.devnull],
+        )
+    )
 
     argv, _ = plan("push", ["--rm"], None, None)
-    cases.append(("anonymous-keeps-existing-rm", argv == ["act", "push", "--rm"]))
+    cases.append(
+        (
+            "anonymous-keeps-existing-rm-and-masks-default-secrets",
+            argv == ["act", "push", "--rm", "--secret-file", os.devnull],
+        )
+    )
 
-    argv, _ = plan("push", ["--reuse"], None, None)
-    cases.append(("anonymous-reuse-skips-rm", argv == ["act", "push", "--reuse"]))
+    argv, message = plan("push", ["--reuse"], None, None)
+    cases.append(("anonymous-reuse-refused", argv is None and "disposable container" in message))
+    revision_reuse = [plan("push", ["--reuse"], [], revision)[0] for revision in ("rev-a", "rev-b")]
+    cases.append(("cross-revision-container-reuse-refused", revision_reuse == [None, None]))
+    configured_reuse, configured_reuse_message = plan("push", [], None, None, ["--reuse"])
+    cases.append(("actrc-container-reuse-refused", configured_reuse is None and "disposable container" in configured_reuse_message))
 
     argv, message = plan("push", ["--secret-file", ".secrets"], [], "abc123")
+    cases.append(("secret-file-opt-in-refused", argv is None and "--secret-file is refused" in message))
+
+    argv, message = plan("push", ["--secret-file=.secrets"], [], "abc123")
+    cases.append(("secret-file-equals-form-refused", argv is None and "--secret-file is refused" in message))
+
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], [], "abc123")
     cases.append(
         (
             "credential-clean-binds-head",
-            argv == ["act", "push", "--secret-file", ".secrets", "--rm"]
+            argv
+            == ["act", "push", "--secret", "NIX_GITHUB_TOKEN=abc", "--rm", "--secret-file", os.devnull]
             and "abc123" in message,
         )
     )
 
-    argv, message = plan("push", ["--secret-file=.secrets"], [], "abc123")
-    cases.append(("credential-equals-form", argv is not None and "abc123" in message))
-
-    argv, message = plan("push", ["-s", "GITHUB_TOKEN"], [], "abc123")
+    argv, message = plan("push", ["-s", "NIX_GITHUB_TOKEN=abc"], [], "abc123")
     cases.append(("credential-short-flag", argv is not None and "abc123" in message))
 
-    argv, message = plan("push", ["--secret-file", ".secrets"], [" M .github/workflows/ci.yml"], "abc123")
-    cases.append(
-        (
-            "credential-dirty-refused",
-            argv is None
-            and ".github/workflows/ci.yml" in message
-            and "abc123" in message,
-        )
-    )
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], [" M .github/workflows/ci.yml"], "abc123")
+    cases.append(("credential-dirty-refused", argv is None and ".github/workflows/ci.yml" in message and "abc123" in message))
 
-    argv, message = plan("push", ["--secret", "TOKEN=x"], ["?? .github/actions/evil/action.yml"], "abc123")
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], ["?? .github/actions/evil/action.yml"], "abc123")
     cases.append(("credential-untracked-action-refused", argv is None and ".github/actions/evil/action.yml" in message))
 
-    argv, message = plan("push", ["--secret", "TOKEN=x"], None, "abc123")
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], None, "abc123")
     cases.append(("credential-without-git-refused", argv is None and "need git" in message))
 
-    argv, message = plan("push", ["--secret", "TOKEN=x", "-r"], [], "abc123")
-    cases.append(("credential-with-reuse-refused", argv is None and "--reuse cannot" in message))
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "-r"], [], "abc123")
+    cases.append(("credential-with-reuse-refused", argv is None and "disposable container" in message))
 
-    argv, message = plan("push", ["--secret-file="], [], "abc123")
-    cases.append(("blank-secret-file-value-still-credential", argv is not None and "abc123" in message))
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN="], [], "abc123")
+    cases.append(("blank-token-refused", argv is None and "non-empty NIX_GITHUB_TOKEN" in message))
+    argv, message = plan("push", ["-s="], [], "abc123")
+    cases.append(("empty-short-token-refused", argv is None and "non-empty NIX_GITHUB_TOKEN" in message))
 
-    dirty_argv, dirty_message = plan(
-        "push", [], [" M .github/workflows/ci.yml"], "abc123", True
-    )
-    reuse_argv, reuse_message = plan("push", ["--reuse"], [], "abc123", True)
-    clean_argv, clean_message = plan("push", [], [], "abc123", True)
+    argv, message = plan("push", ["--secret", "OTHER_TOKEN=abc"], [], "abc123")
+    cases.append(("non-minimum-secret-refused", argv is None and "only a non-empty NIX_GITHUB_TOKEN" in message))
+    argv, message = plan("push", ["--env", "NIX_GITHUB_TOKEN"], [], "abc123")
+    cases.append(("host-token-env-injection-refused", argv is None and "with --secret" in message))
+    argv, message = plan("push", ["--env-file", ".env"], [], "abc123")
+    cases.append(("env-file-refused", argv is None and "--env-file is refused" in message))
+
+    dirty_argv, dirty_message = plan("push", [], [" M .github/workflows/ci.yml"], "abc123")
+    reuse_argv, reuse_message = plan("push", ["--reuse"], [], "abc123")
+    clean_argv, clean_message = plan("push", [], [], "abc123")
     cases.append(
         (
-            "implicit-default-secrets-is-credential",
-            dirty_argv is None
-            and ".secrets" in dirty_message
-            and ".github/workflows/ci.yml" in dirty_message
+            "default-secret-file-is-masked",
+            dirty_argv == ["act", "push", "--rm", "--secret-file", os.devnull]
+            and dirty_message == ""
             and reuse_argv is None
-            and ".secrets" in reuse_message
-            and "--reuse cannot" in reuse_message
-            and clean_argv == ["act", "push", "--rm"]
-            and ".secrets" in clean_message
-            and "abc123" in clean_message,
+            and "disposable container" in reuse_message
+            and clean_argv == ["act", "push", "--rm", "--secret-file", os.devnull]
+            and clean_message == "",
         )
     )
 
     argv, _ = plan("push", ["-j", "lint"], None, None)
-    cases.append(("job-flag-passthrough", argv == ["act", "push", "-j", "lint", "--rm"]))
+    cases.append(("job-flag-passthrough", argv == ["act", "push", "-j", "lint", "--rm", "--secret-file", os.devnull]))
 
     good = "-P ubuntu-latest=img/x:t@sha256:" + "a" * 64 + "\n"
     cases.append(("image-pin-accepts-pinned-actrc", image_refusal(good, []) is None))
+    cases.append(
+        (
+            "user-actrc-image-must-match-repository-pin",
+            effective_image_refusal(good, [], platform_mappings(actrc_tokens(good))) is None
+            and "not admitted"
+            in (
+                effective_image_refusal(
+                    good, [], ["-P", "ubuntu-latest=img/y:t@sha256:" + "b" * 64]
+                )
+                or ""
+            ),
+        )
+    )
     cases.append(
         (
             "image-pin-ignores-comments-and-blank-lines",
@@ -594,11 +741,10 @@ def self_test() -> int:
     )
     cases.append(
         (
-            "image-pin-allows-the-identical-override-and-a-new-pinned-label",
+            "image-pin-allows-only-identical-admitted-mappings",
             image_refusal(good, ["-P", "ubuntu-latest=img/x:t@sha256:" + "a" * 64])
             is None
-            and image_refusal(good, ["-P", "ubuntu-22.04=img/z:t@sha256:" + "c" * 64])
-            is None,
+            and "not admitted" in (image_refusal(good, ["-P", "ubuntu-22.04=img/z:t@sha256:" + "c" * 64]) or ""),
         )
     )
     cases.append(
@@ -608,7 +754,7 @@ def self_test() -> int:
         )
     )
 
-    argv, message = plan("push", ["-sGITHUB_TOKEN=x"], [], "abc123")
+    argv, message = plan("push", ["-sNIX_GITHUB_TOKEN=abc"], [], "abc123")
     cases.append(
         (
             "credential-glued-short-flag",
@@ -617,7 +763,7 @@ def self_test() -> int:
     )
 
     argv, message = plan(
-        "push", ["-sGITHUB_TOKEN=x"], [" M .github/workflows/ci.yml"], "abc123"
+        "push", ["-sNIX_GITHUB_TOKEN=abc"], [" M .github/workflows/ci.yml"], "abc123"
     )
     cases.append(
         (
@@ -638,15 +784,16 @@ def self_test() -> int:
     ]
     redirect_ok = True
     for form, flag in redirect_forms:
-        argv, message = plan("push", ["--secret", "T=x", *form], [], "abc123")
+        argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", *form], [], "abc123")
         redirect_ok = redirect_ok and argv is None and flag in message
     cases.append(("credential-redirect-refused-in-all-forms", redirect_ok))
 
-    argv, message = plan("push", ["-W", "/tmp/w"], [], "abc123", True)
+    argv, message = plan("push", ["-W", "/tmp/w"], [], "abc123")
     cases.append(
         (
-            "implicit-secrets-redirect-refused",
-            argv is None and ".secrets" in message,
+            "anonymous-redirect-is-allowed",
+            argv == ["act", "push", "-W", "/tmp/w", "--rm", "--secret-file", os.devnull]
+            and message == "",
         )
     )
 
@@ -655,17 +802,16 @@ def self_test() -> int:
         (
             "anonymous-redirect-allowed",
             plan("push", ["-W", "/tmp/w"], None, None)
-            == (["act", "push", "-W", "/tmp/w", "--rm"], ""),
+            == (["act", "push", "-W", "/tmp/w", "--rm", "--secret-file", os.devnull], ""),
         )
     )
 
     reuse_ok = True
     for form in (["--reuse=1"], ["--reuse=TRUE"], ["-r=true"], ["-r=t"]):
-        argv, _ = plan("push", form, None, None)
-        reuse_ok = reuse_ok and argv is not None and "--rm" not in argv
-        reuse_ok = reuse_ok and form[0] in argv
-        argv, message = plan("push", ["--secret", "T=x", form[0]], [], "abc123")
-        reuse_ok = reuse_ok and argv is None and "--reuse cannot" in message
+        argv, message = plan("push", form, None, None)
+        reuse_ok = reuse_ok and argv is None and "disposable container" in message
+        argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", form[0]], [], "abc123")
+        reuse_ok = reuse_ok and argv is None and "disposable container" in message
     cases.append(("reuse-truthy-equals-forms", reuse_ok))
 
     # positive control: also passes before this lane's fix
@@ -673,35 +819,35 @@ def self_test() -> int:
     cases.append(
         (
             "reuse-false-equals-keeps-rm",
-            argv is not None and argv[-1] == "--rm",
+            argv is not None and argv[-3:] == ["--rm", "--secret-file", os.devnull],
         )
     )
 
     cases.append(
         (
             "credential-clustered-short-flag",
-            all(has_credentials([f]) for f in ("-vsT=x", "-bsX=y", "-qsX"))
+            all(has_credentials([f]) for f in ("-vsNIX_GITHUB_TOKEN=abc", "-bsX=y", "-qsX"))
             and not has_credentials(["-vq", "-vr"]),
         )
     )
 
-    argv, _ = plan("push", ["-vr"], None, None)
-    argv2, message = plan("push", ["--secret", "T=x", "-vr"], [], "abc123")
+    argv, message = plan("push", ["-vr"], None, None)
+    argv2, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "-vr"], [], "abc123")
     cases.append(
         (
-            "reuse-clustered-short-flag",
-            argv is not None and "--rm" not in argv
-            and argv2 is None and "--reuse cannot" in message,
+            "reuse-clustered-short-flag-refused",
+            argv is None and "disposable container" in message
+            and argv2 is None and "disposable container" in message,
         )
     )
 
     clustered_ok = True
     for form, flag in ((["-vW/tmp/w"], "-W"), (["-bC/tmp/c"], "-C")):
-        argv, message = plan("push", ["--secret", "T=x", *form], [], "abc123")
+        argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", *form], [], "abc123")
         clustered_ok = clustered_ok and argv is None and flag in message
     cases.append(("redirect-clustered-short-flag", clustered_ok))
 
-    argv, message = plan("push", ["--secret", "T=x", "-vZ"], [], "abc123")
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "-vZ"], [], "abc123")
     argv2, _ = plan("push", ["-vZ"], None, None)
     cases.append(
         (
@@ -711,18 +857,15 @@ def self_test() -> int:
     )
 
     actrc_ok = True
-    for tokens, needle in (
-        (["-s", "GITHUB_TOKEN"], ""),
-        (["--secret-file", "x"], ""),
-    ):
-        argv, message = plan("push", [], ["?? .actrc"], "abc123", False, tokens)
-        actrc_ok = actrc_ok and argv is None and "uncommitted" in message
-    argv, message = plan("push", [], [], "abc123", False, ["--reuse", "-s", "T=x"])
-    actrc_ok = actrc_ok and argv is None and "--reuse cannot" in message
-    argv, message = plan("push", ["-W", "/tmp/w"], [], "abc123", False, ["-s", "T=x"])
-    actrc_ok = actrc_ok and argv is None and "-W" in message
-    argv, _ = plan("push", [], None, None, False, ["-P", "ubuntu-latest=img@sha256:" + "0" * 64])
-    actrc_ok = actrc_ok and argv == ["act", "push", "--rm"]
+    for tokens in (["-s", "NIX_GITHUB_TOKEN=abc"], ["--secret-file", "x"]):
+        argv, message = plan("push", [], ["?? .actrc"], "abc123", tokens)
+        actrc_ok = actrc_ok and argv is None and "actrc are refused" in message
+    argv, message = plan("push", [], [], "abc123", ["--reuse", "-s", "NIX_GITHUB_TOKEN=abc"])
+    actrc_ok = actrc_ok and argv is None and "actrc are refused" in message
+    argv, message = plan("push", ["-W", "/tmp/w"], [], "abc123", ["-s", "NIX_GITHUB_TOKEN=abc"])
+    actrc_ok = actrc_ok and argv is None and "actrc are refused" in message
+    argv, _ = plan("push", [], None, None, ["-P", "ubuntu-latest=img@sha256:" + "0" * 64])
+    actrc_ok = actrc_ok and argv == ["act", "push", "--rm", "--secret-file", os.devnull]
     cases.append(("actrc-tokens-feed-guard-checks", actrc_ok))
 
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -783,80 +926,79 @@ def self_test() -> int:
         )
 
         user_actrc = xdg / "act" / "actrc"
-        user_actrc.write_text("--secret T=x\n")
+        user_actrc.write_text("--secret NIX_GITHUB_TOKEN=abc\n")
         user_tokens = user_actrc_tokens(user_env)
         argv, message = plan(
-            "push", [], [" M .github/workflows/ci.yml"], "abc123", False, user_tokens
+            "push", [], [" M .github/workflows/ci.yml"], "abc123", user_tokens
         )
         cases.append(
             (
                 "user-actrc-credential-dirty-refused",
-                user_tokens == ["--secret", "T=x"]
+                user_tokens == ["--secret", "NIX_GITHUB_TOKEN=abc"]
                 and argv is None
-                and ".github/workflows/ci.yml" in message,
+                and "actrc are refused" in message,
             )
         )
         identical_argv, identical_message = plan(
             "push",
-            ["--secret", "T=x"],
+            ["--secret", "NIX_GITHUB_TOKEN=abc"],
             [" M .github/workflows/ci.yml"],
             "abc123",
-            False,
             user_tokens,
         )
         cases.append(
             (
                 "identical-user-and-cli-credential-flags-are-refused",
-                user_tokens == ["--secret", "T=x"]
-                and has_credentials([*user_tokens, "--secret", "T=x"])
+                user_tokens == ["--secret", "NIX_GITHUB_TOKEN=abc"]
+                and has_credentials([*user_tokens, "--secret", "NIX_GITHUB_TOKEN=abc"])
                 and identical_argv is None
-                and ".github/workflows/ci.yml" in identical_message,
+                and "actrc are refused" in identical_message,
             )
         )
 
-        user_actrc.write_text("--env A=1 --env\n-s T=x\n")
+        user_actrc.write_text("--env A=1 --env\n-s NIX_GITHUB_TOKEN=abc\n")
         two_line_tokens = user_actrc_tokens(user_env)
         argv, message = plan(
-            "push", [], [" M .github/workflows/ci.yml"], "abc123", False, two_line_tokens
+            "push", [], [" M .github/workflows/ci.yml"], "abc123", two_line_tokens
         )
         cases.append(
             (
                 "user-actrc-matches-act-two-field-tokenizer",
-                two_line_tokens == ["--env", "A=1 --env", "-s", "T=x"]
+                two_line_tokens == ["--env", "A=1 --env", "-s", "NIX_GITHUB_TOKEN=abc"]
                 and argv is None
-                and ".github/workflows/ci.yml" in message,
+                and "actrc are refused" in message,
             )
         )
 
-        expanded_env = {**user_env, "ACT_SECRET_VALUE": "T=x"}
+        expanded_env = {**user_env, "ACT_SECRET_VALUE": "NIX_GITHUB_TOKEN=abc"}
         user_actrc.write_text("--secret $ACT_SECRET_VALUE\n")
         cases.append(
             (
                 "user-actrc-expands-environment-values",
-                user_actrc_tokens(expanded_env) == ["--secret", "T=x"],
+                user_actrc_tokens(expanded_env) == ["--secret", "NIX_GITHUB_TOKEN=abc"],
             )
         )
 
         flag_env = {**user_env, "ACT_SECRET_FLAG": "-s"}
-        unset_tokens = actrc_tokens("$NOPE-s T=x\n", user_env)
-        direct_tokens = actrc_tokens("-s T=x\n", user_env)
-        set_tokens = actrc_tokens("$ACT_SECRET_FLAG T=x\n", flag_env)
+        unset_tokens = actrc_tokens("$NOPE-s NIX_GITHUB_TOKEN=abc\n", user_env)
+        direct_tokens = actrc_tokens("-s NIX_GITHUB_TOKEN=abc\n", user_env)
+        set_tokens = actrc_tokens("$ACT_SECRET_FLAG NIX_GITHUB_TOKEN=abc\n", flag_env)
         unset_argv, unset_message = plan(
-            "push", [], [" M .github/workflows/ci.yml"], "abc123", False, unset_tokens
+            "push", [], [" M .github/workflows/ci.yml"], "abc123", unset_tokens
         )
         direct_argv, direct_message = plan(
-            "push", [], [" M .github/workflows/ci.yml"], "abc123", False, direct_tokens
+            "push", [], [" M .github/workflows/ci.yml"], "abc123", direct_tokens
         )
         cases.append(
             (
                 "actrc-expands-before-flag-check-with-unset-and-set-vars",
-                unset_tokens == ["-s", "T=x"]
-                and direct_tokens == ["-s", "T=x"]
-                and set_tokens == ["-s", "T=x"]
+                unset_tokens == ["-s", "NIX_GITHUB_TOKEN=abc"]
+                and direct_tokens == ["-s", "NIX_GITHUB_TOKEN=abc"]
+                and set_tokens == ["-s", "NIX_GITHUB_TOKEN=abc"]
                 and unset_argv is None
                 and direct_argv is None
-                and ".github/workflows/ci.yml" in unset_message
-                and ".github/workflows/ci.yml" in direct_message,
+                and "actrc are refused" in unset_message
+                and "actrc are refused" in direct_message,
             )
         )
 
@@ -875,10 +1017,10 @@ def self_test() -> int:
             os.environ.update(saved_env)
         cases.append(
             (
-                "user-actrc-image-pin-is-not-checked",
+                "user-actrc-unadmitted-image-is-refused",
                 user_actrc_tokens(user_env) == ["-P", "ubuntu-latest=img/x:latest"]
-                and image_result == 127
-                and executed == [("act", ["act", "push", "--rm"])],
+                and image_result == 1
+                and executed == [],
             )
         )
 
@@ -908,52 +1050,52 @@ def self_test() -> int:
         home_actrc.rmdir()
 
         user_actrc.write_text("--env\n")
-        repo_tokens = ["--secret", "T=x"]
+        repo_tokens = ["--secret", "NIX_GITHUB_TOKEN=abc"]
         combined_tokens = [*user_actrc_tokens(user_env), *repo_tokens]
         cases.append(
             (
                 "user-actrc-tokens-precede-repo-actrc",
-                combined_tokens == ["--env", "--secret", "T=x"]
+                combined_tokens == ["--env", "--secret", "NIX_GITHUB_TOKEN=abc"]
                 and not has_credentials([*combined_tokens, "push"]),
             )
         )
 
     argv, message = plan(
-        "push", ["--secret", "T=x", "--container-options", "-v /a:/b"], [], "abc123"
+        "push", ["--secret", "NIX_GITHUB_TOKEN=abc", "--container-options", "-v /a:/b"], [], "abc123"
     )
-    argv2, _ = plan("push", ["--secret", "T=x", "--env", "-r"], [], "abc123")
+    argv2, _ = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "--env", "-r"], [], "abc123")
     cases.append(
         (
             "long-flag-value-is-not-scanned-as-a-cluster",
             argv is not None and "abc123" in message and argv2 is not None,
         )
     )
-    argv, _ = plan("push", ["--secret", "T=x", "-e", "-vr"], [], "abc123")
+    argv, _ = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "-e", "-vr"], [], "abc123")
     cases.append(("separate-short-value-is-not-scanned", argv is not None))
     argv, message = plan("push", ["-vj", "-s"], [], "abc123")
     cases.append(
         (
             "clustered-short-value-skips-next-token",
-            argv == ["act", "push", "-vj", "-s", "--rm"]
+            argv == ["act", "push", "-vj", "-s", "--rm", "--secret-file", os.devnull]
             and message == ""
             and not has_credentials(["-vj", "-s"]),
         )
     )
-    argv, message = plan("push", ["-vs", "T=x"], [], "abc123")
+    argv, message = plan("push", ["-vs", "NIX_GITHUB_TOKEN=abc"], [], "abc123")
     cases.append(
         (
             "clustered-credential-flag-keeps-separate-value",
-            argv is not None and has_credentials(["-vs", "T=x"]) and "abc123" in message,
+            argv is not None and has_credentials(["-vs", "NIX_GITHUB_TOKEN=abc"]) and "abc123" in message,
         )
     )
-    argv, message = plan("push", ["-vsT=x", "--secret"], [], "abc123")
+    argv, message = plan("push", ["-vsNIX_GITHUB_TOKEN=abc", "--secret"], [], "abc123")
     cases.append(
         (
             "clustered-glued-value-does-not-skip-next-flag",
             argv is None and "--secret without a value" in message,
         )
     )
-    argv, message = plan("push", ["--secret", "T=x", "-vj"], [], "abc123")
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "-vj"], [], "abc123")
     cases.append(
         (
             "clustered-trailing-value-flag-is-refused",
@@ -965,20 +1107,20 @@ def self_test() -> int:
     cases.append(
         (
             "credential-flag-still-detected-with-separate-value",
-            has_credentials(["--secret", "T=x"])
+            has_credentials(["--secret", "NIX_GITHUB_TOKEN=abc"])
             and has_credentials(["-s", "T"])
             and not has_credentials(["--env", "--secret-file"])
             and not has_credentials(["--container-options", "-s"]),
         )
     )
-    argv, message = plan("push", ["--secret", "T=x"], [" M .actrc"], "abc123", False, ["--env"])
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], [" M .actrc"], "abc123", ["--env"])
     cases.append(
         (
             "actrc-trailing-value-flag-does-not-hide-cli-credentials",
             argv is None and ".actrc" in message,
         )
     )
-    argv, message = plan("push", ["--secret", "T=x", "--env"], [], "abc123")
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "--env"], [], "abc123")
     cases.append(
         (
             "credentialed-trailing-value-flag-refused",
@@ -986,12 +1128,12 @@ def self_test() -> int:
         )
     )
     argv, _ = plan("push", ["--env", "--rm"], None, None)
-    cases.append(("value-rm-is-not-the-rm-flag", argv == ["act", "push", "--env", "--rm", "--rm"]))
-    argv, message = plan("push", ["--secret", "T=x", "--env", "A=b", "-r"], [], "abc123")
+    cases.append(("value-rm-is-not-the-rm-flag", argv == ["act", "push", "--env", "--rm", "--rm", "--secret-file", os.devnull]))
+    argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", "--env", "A=b", "-r"], [], "abc123")
     cases.append(
         (
             "real-flag-after-a-value-is-still-scanned",
-            argv is None and "--reuse cannot" in message,
+            argv is None and "disposable container" in message,
         )
     )
     pinned = "img/x@sha256:" + "a" * 64
@@ -1016,11 +1158,15 @@ def self_test() -> int:
         ("--action-cache-path", ["--action-cache-path=/tmp/c"]),
         ("--action-offline-mode", ["--action-offline-mode"]),
     ):
-        argv, message = plan("push", ["--secret", "T=x", *form], [], "abc123")
+        argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc", *form], [], "abc123")
         cache_ok = cache_ok and argv is None and flag in message
     anon = plan("push", ["--action-offline-mode"], None, None)
-    cache_ok = cache_ok and anon == (["act", "push", "--action-offline-mode", "--rm"], "")
-    cases.append(("action-cache-flags-refused-when-credentialed", cache_ok))
+    cache_path = plan("push", ["--action-cache-path", "/tmp/cache"], None, None)
+    cache_equals = plan("push", ["--action-offline-mode=true"], None, None)
+    cache_ok = cache_ok and anon[0] is None and "action cache" in anon[1]
+    cache_ok = cache_ok and cache_path[0] is None and "action cache" in cache_path[1]
+    cache_ok = cache_ok and cache_equals[0] is None and "action cache" in cache_equals[1]
+    cases.append(("action-cache-flags-always-refused", cache_ok))
 
     for label, passed in cases:
         if not check(label, passed):
@@ -1049,19 +1195,18 @@ def main(argv: list[str]) -> int:
         actrc_text: str | None = (ROOT / ".actrc").read_text()
     except OSError:
         actrc_text = None
-    refusal = image_refusal(actrc_text, args)
+    refusal = effective_image_refusal(actrc_text, args, user_actrc_args)
     if refusal:
         print(refusal, file=sys.stderr)
         return 1
-    implicit_secrets = (ROOT / ".secrets").exists()
     actrc_args = [*user_actrc_args, *(actrc_tokens(actrc_text) if actrc_text else [])]
-    if has_credentials([*actrc_args, event, *args]) or implicit_secrets:
+    if has_credentials([*actrc_args, event, *args]):
         dirty = dirty_paths()
         head = head_sha()
     else:
         dirty = None
         head = None
-    command, message = plan(event, args, dirty, head, implicit_secrets, actrc_args)
+    command, message = plan(event, args, dirty, head, actrc_args)
     if message:
         print(message, file=sys.stderr)
     if command is None:
