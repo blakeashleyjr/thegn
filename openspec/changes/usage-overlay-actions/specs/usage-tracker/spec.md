@@ -44,3 +44,20 @@ provider and the window closest to its limit, formatted as
 - **WHEN** multiple accounts or windows report usage
 - **THEN** the badge shows the provider, percentage, and window with the highest
   usage percentage, and uses the configured severity thresholds for its color
+
+### Requirement: Usage refresh preserves the reading position
+
+When new account data rebuilds an open Usage overlay, the overlay SHALL retain
+its current scroll offset while that offset remains valid. If the refreshed
+content is shorter, the offset SHALL be clamped to the final valid viewport.
+
+#### Scenario: Refreshed Usage content still covers the current viewport
+
+- **WHEN** a usage poll refreshes the open overlay without removing the
+  displayed section
+- **THEN** the overlay remains at the same scroll offset
+
+#### Scenario: Refreshed Usage content no longer reaches the current viewport
+
+- **WHEN** a usage poll shortens the content below the current scroll offset
+- **THEN** the overlay moves only to the final valid scroll offset

@@ -196,7 +196,9 @@ pub fn apply_usage(
         let refreshed = usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows);
         ov.content = refreshed.content;
         ov.rows = refreshed.rows;
-        ov.scroll = 0;
+        // Keep the reading position across a poll. If the refreshed content is
+        // shorter, clamp only as far as needed to keep the final section visible.
+        ov.scroll = ov.scroll.min(ov.scroll_max());
         return true;
     }
     false
@@ -869,6 +871,83 @@ mod usage_actions_regressions {
         // And an empty slot (user closed it) is a no-op.
         let mut none = None;
         assert!(!apply(&mut none, &payload()));
+    }
+
+    #[test]
+    fn refresh_preserves_scroll_when_the_visible_range_still_exists() {
+        let accounts = (0..12)
+            .map(|index| {
+                AccountUsage::ok(
+                    &format!("codex-{index}"),
+                    &format!("Codex {index}"),
+                    Some("plus".into()),
+                    vec![
+                        UsageWindow::new("session", 20.0, None),
+                        UsageWindow::new("weekly", 45.0, None),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut slot = Some(usage_overlay(
+            &accounts,
+            &Default::default(),
+            None,
+            &cfg(),
+            false,
+            40,
+            8,
+        ));
+        let overlay = slot.as_mut().unwrap();
+        overlay.scroll = 2;
+        assert!(overlay.scroll_max() >= overlay.scroll);
+
+        assert!(apply_usage(
+            &mut slot,
+            &accounts,
+            &Default::default(),
+            None,
+            &cfg(),
+            false,
+            40,
+            8,
+        ));
+        assert_eq!(slot.as_ref().unwrap().scroll, 2);
+    }
+
+    #[test]
+    fn refresh_clamps_scroll_when_the_content_shrinks() {
+        let accounts = (0..12)
+            .map(|index| {
+                AccountUsage::ok(
+                    &format!("codex-{index}"),
+                    &format!("Codex {index}"),
+                    Some("plus".into()),
+                    vec![UsageWindow::new("session", 20.0, None)],
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut slot = Some(usage_overlay(
+            &accounts,
+            &Default::default(),
+            None,
+            &cfg(),
+            false,
+            40,
+            8,
+        ));
+        slot.as_mut().unwrap().scroll = usize::MAX;
+
+        assert!(apply_usage(
+            &mut slot,
+            &[],
+            &Default::default(),
+            None,
+            &cfg(),
+            false,
+            40,
+            8,
+        ));
+        assert_eq!(slot.as_ref().unwrap().scroll, 0);
     }
 
     #[test]
