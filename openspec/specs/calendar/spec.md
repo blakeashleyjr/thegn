@@ -374,6 +374,17 @@ A reminder MUST be raised once and not repeat, including across a restart. A
 cancelled event MUST NOT raise one. A large jump in the system clock MUST NOT
 cause a backlog of reminders to be raised at once.
 
+The firing identity MUST include the calendar source/account, series and
+recurrence instance, occurrence start, and trigger lead, independent of event
+text and inbox rows. A durable claim MUST be committed before routing; a failed
+claim MUST suppress delivery. Claims are retained for 30 days, longer than the
+maximum supported lead and catch-up window. Delivery is at-most-once: a crash
+after claim commit can lose the reminder, and a crash during multi-channel
+delivery can leave only some channels notified. A committed claim is not
+retried, even when routing suppresses inbox recording. Claim, inbox insertion,
+automation submission, and transient channel delivery are not yet one
+recoverable transaction; adding a durable outbox is a follow-up requirement.
+
 The due check MUST NOT require its own timer and MUST NOT run at all when no
 account is configured or reminders are disabled.
 
@@ -388,6 +399,13 @@ account is configured or reminders are disabled.
 - **WHEN** thegn is restarted and the due check runs again for the same
   occurrence
 - **THEN** no duplicate notification is raised
+
+#### Scenario: A crash after claim commit
+
+- **WHEN** the process stops after committing a reminder claim and before
+  completing routing or channel delivery
+- **THEN** a later check does not retry that reminder; delivery is at-most-once
+  and may be lost or partially delivered
 
 #### Scenario: Reminders are disabled
 
