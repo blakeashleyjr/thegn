@@ -39,3 +39,11 @@ argument error on the HTTP and gRPC control surfaces.
 - **WHEN** an HTTP caller supplies an unrecognized `issues.list` query
   parameter
 - **THEN** the request returns a client error instead of silently ignoring it
+
+#### Scenario: A caller limit does not claim a truncated listing is complete
+
+- **WHEN** Linear reports another page after the requested issue limit is
+  reached
+- **THEN** `issues.list` returns the bounded rows with `complete: false` and a
+  partial-list reason
+- **AND** the CLI retains those rows and reports the partial result on stderr
