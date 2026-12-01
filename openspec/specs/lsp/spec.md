@@ -275,12 +275,22 @@ Inbound identities SHALL be bounded absolute `file:` URIs; unsupported schemes,
 remote Unix authorities, credentials, ports, query/fragment components,
 invalid escapes, encoded separators, and control bytes SHALL be rejected.
 Returned locations SHALL retain their lexical worktree scope classification.
+Decoded locations and diagnostic document identities SHALL retain OS paths
+losslessly in service projections and publications; conversion to display
+text SHALL occur only when projecting into string-based UI models.
 
 #### Scenario: Non-UTF-8 Unix path round trip
 
 - **WHEN** an absolute Unix path contains a non-UTF-8 filename byte
 - **THEN** its file URI percent-encodes that byte and typed decoding restores
   the original OS path bytes
+
+#### Scenario: Server results retain non-UTF-8 paths
+
+- **WHEN** a server returns a location or diagnostics publication for an
+  absolute Unix file URI containing a percent-encoded non-UTF-8 filename byte
+- **THEN** the service location and diagnostic publication retain the decoded
+  OS path bytes, even when a later UI projection needs display text
 
 #### Scenario: Platform file URI handling
 

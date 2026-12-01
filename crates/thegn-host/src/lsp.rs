@@ -1468,7 +1468,7 @@ impl LspDiagnostics {
         if pd.root.as_os_str().is_empty()
             || pd.root.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
             || pd.server_identity.len() > limits::MAX_IDENTITY_BYTES
-            || pd.path.len() > limits::MAX_IDENTITY_BYTES
+            || pd.path.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
         {
             self.health.invalid = self.health.invalid.saturating_add(1);
             return None;
@@ -2123,11 +2123,12 @@ fn to_panel_item(file: &str, d: thegn_svc::lsp::LspDiagnostic) -> DiagnosticItem
 }
 
 /// Strip `root` from `path` when `path` is under it; otherwise return `path`.
-fn relativize(path: &str, root: &Path) -> String {
-    if let Ok(rel) = Path::new(path).strip_prefix(root) {
+fn relativize(path: impl AsRef<Path>, root: &Path) -> String {
+    let path = path.as_ref();
+    if let Ok(rel) = path.strip_prefix(root) {
         return rel.to_string_lossy().into_owned();
     }
-    path.to_string()
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -2152,7 +2153,7 @@ mod tests {
     fn pd(root: &str, path: &str, diags: Vec<LspDiagnostic>) -> PublishedDiagnostics {
         PublishedDiagnostics {
             root: PathBuf::from(root),
-            path: path.to_string(),
+            path: PathBuf::from(path),
             scope: thegn_svc::lsp::LocationScope::InWorktree,
             diagnostics: diags,
             server_identity: "test".into(),
@@ -3788,7 +3789,7 @@ mod tests {
                 root: PathBuf::from("/p"),
                 server_identity: "rust".into(),
                 generation: 1,
-                path: format!("/p/{long}{index}.rs"),
+                path: PathBuf::from(format!("/p/{long}{index}.rs")),
             };
             store.mark_incomplete([key], Path::new("/p"));
             marked += 1;

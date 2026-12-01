@@ -67,7 +67,7 @@ fn initialize_handshake_and_pushed_diagnostics() {
 
     let pd = recv_timeout(&diag_rx, Duration::from_secs(3))
         .expect("diagnostics pushed after initialize");
-    assert_eq!(pd.path, "/proj/src/lib.rs");
+    assert_eq!(pd.path, std::path::Path::new("/proj/src/lib.rs"));
     assert_eq!(pd.diagnostics.len(), 1);
     assert_eq!(pd.diagnostics[0].message, "fake error");
     assert_eq!(pd.diagnostics[0].code.as_deref(), Some("F001"));
@@ -90,7 +90,10 @@ fn requests_return_mapped_results() {
 
     let ws = client.workspace_symbols("gr").expect("workspace/symbol");
     assert_eq!(ws.len(), 1);
-    assert_eq!(ws[0].location.path, "/proj/src/lib.rs");
+    assert_eq!(
+        ws[0].location.path,
+        std::path::Path::new("/proj/src/lib.rs")
+    );
 
     let defs = client
         .definition(
@@ -252,7 +255,7 @@ fn fake_server_unique_document_flood_is_bounded_and_accounted() {
     assert!(
         drained
             .iter()
-            .any(|pd| pd.path == format!("/proj/flood/{}.rs", flood - 1)),
+            .any(|pd| pd.path == std::path::PathBuf::from(format!("/proj/flood/{}.rs", flood - 1))),
         "the newest document is retained, the oldest were evicted"
     );
     let f = rx.footprint();

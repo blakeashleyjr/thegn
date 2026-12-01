@@ -366,7 +366,7 @@ impl LspHealth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedDiagnostics {
     pub root: PathBuf,
-    pub path: String,
+    pub path: PathBuf,
     pub scope: LocationScope,
     pub diagnostics: Vec<LspDiagnostic>,
     pub server_identity: String,
@@ -499,7 +499,7 @@ pub enum LocationScope {
 /// A resolved location: a repo/abs file path plus a range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
-    pub path: String,
+    pub path: PathBuf,
     pub range: Range,
     pub scope: LocationScope,
 }
@@ -1259,8 +1259,8 @@ fn windows_drive_path(path: &str) -> Option<String> {
     Some(result)
 }
 
-fn path_from_uri(uri: &str) -> Option<String> {
-    uri_to_path_os(uri)?.into_os_string().into_string().ok()
+fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    uri_to_path_os(uri)
 }
 
 /// Classify a path using only normalized path components. In particular,
@@ -1339,9 +1339,9 @@ fn range_from_json(v: &Value) -> Option<Range> {
 }
 
 fn location_from_json(v: &Value, root: Option<&Path>) -> Option<Location> {
-    let location = |path: String, range: Range| Location {
+    let location = |path: PathBuf, range: Range| Location {
         scope: root
-            .map(|root| classify_location(root, Path::new(&path)))
+            .map(|root| classify_location(root, &path))
             .unwrap_or(LocationScope::Outside),
         path,
         range,
@@ -1417,7 +1417,7 @@ fn parse_locations_limited_with_root(
 /// hierarchical `DocumentSymbol[]` and the flat `SymbolInformation[]` shapes.
 pub fn parse_symbols(result: &Value, fallback_path: &str) -> Vec<SymbolInfo> {
     let mut health = ProjectionHealth::default();
-    project_symbols(result, fallback_path, &mut health, None)
+    project_symbols(result, Path::new(fallback_path), &mut health, None)
 }
 
 /// Parse symbols and classify their resolved locations against `root`.
@@ -1427,12 +1427,12 @@ pub fn parse_symbols_with_root(
     root: &Path,
 ) -> Vec<SymbolInfo> {
     let mut health = ProjectionHealth::default();
-    project_symbols(result, fallback_path, &mut health, Some(root))
+    project_symbols(result, Path::new(fallback_path), &mut health, Some(root))
 }
 
 fn project_symbols(
     result: &Value,
-    fallback_path: &str,
+    fallback_path: &Path,
     health: &mut ProjectionHealth,
     root: Option<&Path>,
 ) -> Vec<SymbolInfo> {
@@ -1478,10 +1478,10 @@ fn project_symbols(
                 continue;
             };
             Location {
-                path: fallback_path.to_string(),
+                path: fallback_path.to_path_buf(),
                 range,
                 scope: root
-                    .map(|root| classify_location(root, Path::new(fallback_path)))
+                    .map(|root| classify_location(root, fallback_path))
                     .unwrap_or(LocationScope::Outside),
             }
         };
@@ -1497,7 +1497,7 @@ fn project_symbols(
         let item_bytes = name
             .len()
             .saturating_add(container_name.as_ref().map_or(0, String::len))
-            .saturating_add(location.path.len())
+            .saturating_add(location.path.as_os_str().as_encoded_bytes().len())
             .saturating_add(std::mem::size_of::<SymbolInfo>());
         if projected_bytes.saturating_add(item_bytes) > limits::MAX_PROJECTED_RESPONSE_BYTES {
             health.truncated = true;
@@ -1710,7 +1710,7 @@ fn parse_published_diagnostics_with_context(
             },
         );
     };
-    let scope = classify_location(root, Path::new(&path));
+    let scope = classify_location(root, &path);
     let Some(raw_diagnostics) = params.get("diagnostics").and_then(Value::as_array) else {
         return (
             Some(PublishedDiagnostics {
@@ -1735,6 +1735,8 @@ fn parse_published_diagnostics_with_context(
     // Count everything the publication will own (root, server identity, path
     // and the struct itself) before admitting any item.
     let mut bytes = path
+        .as_os_str()
+        .as_encoded_bytes()
         .len()
         .saturating_add(root.as_os_str().as_encoded_bytes().len())
         .saturating_add(server_identity.len())
@@ -3057,7 +3059,8 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
             .params_uri
             .and_then(|(start, end)| unescape_solidus(&body[start..end]))
             .as_deref()
-            .and_then(path_from_uri);
+            .and_then(path_from_uri)
+            .and_then(|path| path.to_str().map(str::to_owned));
         ctx.diag_tx.mark_lost(
             &ctx.root,
             &ctx.server_identity,
@@ -4597,6 +4600,31 @@ mod tests {
     }
 
     #[test]
+    fn parsed_locations_and_diagnostics_retain_non_utf8_paths() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
+        else {
+            return;
+        };
+        let location = json!({
+            "uri": "file:///tmp/proj/src-%FF.rs",
+            "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}}
+        });
+        let locations = parse_locations_with_root(&location, Path::new("/tmp/proj"));
+        assert_eq!(locations.len(), 1);
+        assert_eq!(
+            locations[0].path.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+
+        let params = json!({"uri":"file:///tmp/proj/src-%FF.rs","diagnostics":[]});
+        let publication = parse_published_diagnostics(&params, Path::new("/tmp/proj")).unwrap();
+        assert_eq!(
+            publication.path.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+    }
+
+    #[test]
     fn windows_uri_path_handles_drive_and_unc_forms() {
         for (uri, expected) in [
             ("file:///C:/work/src.rs", Some(r"C:\work\src.rs")),
@@ -4760,7 +4788,7 @@ mod tests {
             "start": { "line": 4, "character": 2 }, "end": { "line": 4, "character": 9 } } });
         let locs = parse_locations(&v);
         assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].path, "/x/y.rs");
+        assert_eq!(locs[0].path, Path::new("/x/y.rs"));
         assert_eq!(locs[0].line_1based(), 5);
     }
 
@@ -4784,7 +4812,7 @@ mod tests {
         ]);
         let locs = parse_locations(&v);
         assert_eq!(locs.len(), 2);
-        assert_eq!(locs[1].path, "/b.rs");
+        assert_eq!(locs[1].path, Path::new("/b.rs"));
         assert_eq!(locs[1].line_1based(), 10);
     }
 
@@ -4807,7 +4835,7 @@ mod tests {
         assert_eq!(syms[1].name, "bar");
         assert_eq!(syms[1].kind, SymbolKind::Method);
         assert_eq!(syms[1].container.as_deref(), Some("Foo"));
-        assert_eq!(syms[1].location.path, "/src/foo.rs");
+        assert_eq!(syms[1].location.path, Path::new("/src/foo.rs"));
     }
 
     #[test]
@@ -4820,7 +4848,7 @@ mod tests {
         ]);
         let syms = parse_symbols(&v, "");
         assert_eq!(syms.len(), 1);
-        assert_eq!(syms[0].location.path, "/pkg/x.go");
+        assert_eq!(syms[0].location.path, Path::new("/pkg/x.go"));
         assert_eq!(syms[0].container.as_deref(), Some("pkg"));
     }
 
@@ -4875,7 +4903,7 @@ mod tests {
         });
         let pd = parse_published_diagnostics(&params, Path::new("/wt")).unwrap();
         assert_eq!(pd.root, Path::new("/wt"));
-        assert_eq!(pd.path, "/src/lib.rs");
+        assert_eq!(pd.path, Path::new("/src/lib.rs"));
         assert_eq!(pd.diagnostics.len(), 2);
         assert_eq!(pd.diagnostics[0].severity, LspSeverity::Error);
         assert_eq!(pd.diagnostics[0].line, 6);
@@ -5241,7 +5269,7 @@ mod tests {
             .map(|s| {
                 s.name.len()
                     + s.container.as_ref().map_or(0, String::len)
-                    + s.location.path.len()
+                    + s.location.path.as_os_str().as_encoded_bytes().len()
                     + std::mem::size_of::<SymbolInfo>()
             })
             .sum();
@@ -5346,7 +5374,7 @@ mod tests {
         );
         let marks = diag_rx.take_loss_marks();
         assert_eq!(marks.documents.len(), 1);
-        assert_eq!(marks.documents[0].path, "/fixture/a.rs");
+        assert_eq!(marks.documents[0].path, Path::new("/fixture/a.rs"));
         let health = diag_rx.health();
         assert_eq!((health.invalid, health.dropped), (1, 1));
     }
