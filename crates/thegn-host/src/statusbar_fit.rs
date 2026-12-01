@@ -240,12 +240,18 @@ mod tests {
             "statusbar fitting must share the UI-core cell contract"
         );
         let fitted = fit(vec![item], 17);
+        assert_eq!(cluster_width(&fitted), 17);
         let rendered_text = fitted[0]
             .1
             .iter()
             .map(|seg| seg.text.as_str())
             .collect::<String>();
-        assert!(thegn_core::ui_text::text_cells(&rendered_text) <= 17);
+        assert!(
+            rendered_text.contains("你好"),
+            "wide text survives: {rendered_text:?}"
+        );
+        assert_ne!(rendered_text, text, "status is clipped to fit");
+        assert_eq!(thegn_core::ui_text::text_cells(&rendered_text), 16);
     }
 
     /// The documented shed order (docs/help/bars.md): widgets first, quiet
