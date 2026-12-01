@@ -185,11 +185,13 @@ fn list_tracker_issues(
     let mut failed = 0usize;
     let mut issues = Vec::new();
     for (account, provider, result) in per_provider {
-        match result {
-            Ok(mut v) => issues.append(&mut v),
-            Err(e) => {
-                failed += 1;
-                msg::warn(&format!("{provider}/{account}: {e}"));
+        match append_tracker_listing(result, &mut issues) {
+            Ok(()) => {}
+            Err((partial, reason)) => {
+                if !partial {
+                    failed += 1;
+                }
+                msg::warn(&format!("{provider}/{account}: {reason}"));
             }
         }
     }
@@ -211,6 +213,28 @@ fn list_tracker_issues(
         }
     }
     Ok(())
+}
+
+/// Keep rows from a bounded provider listing while preserving the distinction
+/// between a partial answer and an account that returned no usable answer.
+fn append_tracker_listing(
+    result: Result<Vec<thegn_core::issue::Issue>, thegn_svc::issue::IssueError>,
+    issues: &mut Vec<thegn_core::issue::Issue>,
+) -> Result<(), (bool, String)> {
+    match result {
+        Ok(mut rows) => {
+            issues.append(&mut rows);
+            Ok(())
+        }
+        Err(thegn_svc::issue::IssueError::PartialList {
+            issues: mut rows,
+            reason,
+        }) => {
+            issues.append(&mut rows);
+            Err((true, format!("partial listing: {reason}")))
+        }
+        Err(error) => Err((false, error.to_string())),
+    }
 }
 
 /// The router `issue list` queries: built from the `[issues]` config as
@@ -513,6 +537,29 @@ mod repo_scope_tests {
                 .provider_ids()
                 .len(),
             global
+        );
+    }
+
+    #[test]
+    fn partial_tracker_listing_keeps_rows_without_counting_as_failed_account() {
+        let row = thegn_core::issue::Issue {
+            id: "linear:THE-1".into(),
+            number: "THE-1".into(),
+            ..Default::default()
+        };
+        let mut issues = Vec::new();
+        let result = append_tracker_listing(
+            Err(thegn_svc::issue::IssueError::PartialList {
+                issues: vec![row.clone()],
+                reason: "caller limit reached",
+            }),
+            &mut issues,
+        );
+
+        assert_eq!(issues, [row]);
+        assert_eq!(
+            result,
+            Err((true, "partial listing: caller limit reached".into()))
         );
     }
 

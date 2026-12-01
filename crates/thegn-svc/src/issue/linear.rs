@@ -857,9 +857,7 @@ impl IssueBackend for LinearBackend {
                 filter.limit,
                 &LIST_REASONS,
                 Some(LIST_LIMIT_REASON),
-                |after, first| {
-                    build_list_page_query(filter, self.team_id.as_deref(), after, first)
-                },
+                |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
             )
             .await
         })
@@ -1901,8 +1899,12 @@ mod tests {
     #[tokio::test]
     async fn list_reports_partial_when_caller_limit_hides_another_page() {
         let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}});
-        let (result, queries) =
-            run_list(2, vec![response], Arc::new(TrackerHttpBudget::with_permits(1))).await;
+        let (result, queries) = run_list(
+            2,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
         match result {
             Err(IssueError::PartialList { issues, reason }) => {
                 assert_eq!(issues.len(), 2);
@@ -1916,8 +1918,12 @@ mod tests {
     #[tokio::test]
     async fn list_at_limit_is_complete_when_provider_has_no_more_pages() {
         let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
-        let (result, _) =
-            run_list(2, vec![response], Arc::new(TrackerHttpBudget::with_permits(1))).await;
+        let (result, _) = run_list(
+            2,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
         assert_eq!(result.unwrap().len(), 2);
     }
 
