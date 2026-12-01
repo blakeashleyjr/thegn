@@ -287,6 +287,38 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Native touch snapshots reduce to stable terminal gestures
+
+The frontend-neutral input boundary SHALL reduce timestamped contact snapshots
+to taps, long presses, two-finger scrollback, and pinches without platform
+types or a platform clock. A tap SHALL require release before the long-press
+threshold and movement within the tap slop. A long press SHALL fire once after
+the threshold while the contact remains held. Two-finger vertical movement
+SHALL emit positive deltas toward older output; separation changes SHALL emit
+frame-to-frame pinch scale, with values above one meaning the contacts moved
+apart. A multi-touch gesture SHALL never also produce a tap or long press.
+
+#### Scenario: A short stationary contact taps once
+
+- **WHEN** one contact begins, remains within tap slop, and releases before
+  the long-press threshold
+- **THEN** the reducer emits one tap at the initial contact position
+
+#### Scenario: A held contact long-presses once
+
+- **WHEN** one contact remains within tap slop through the long-press threshold
+- **THEN** the reducer emits one long press and does not emit a tap on release
+
+#### Scenario: Two fingers scroll terminal history
+
+- **WHEN** two contacts move vertically together without changing separation
+- **THEN** the reducer emits scrollback deltas, positive toward older output
+
+#### Scenario: Two fingers pinch
+
+- **WHEN** two contacts change separation
+- **THEN** the reducer emits the frame-to-frame separation ratio and center
+
 ### Requirement: A starting pane shows what it is waiting on
 
 A pane that exists but has produced no output yet SHALL show its startup
