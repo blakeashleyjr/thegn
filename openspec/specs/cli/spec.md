@@ -41,6 +41,36 @@ worktree is never resurrected at next launch.
 - **WHEN** `wt rm` is given a target matching no known worktree or branch
 - **THEN** it lists candidates and exits with code 3
 
+### Requirement: Worktree creation filing retries locks against the registered identity
+
+When `wt new` files a newly registered worktree into an explicit or configured
+folder, it SHALL retry transient SQLite busy/locked failures only around the
+folder filing step. The retry SHALL use the exact registered worktree path and
+repo identity, and SHALL leave a worktree in any different folder assigned by
+another actor untouched. If filing still fails, the command SHALL report the
+created worktree path and provide a `wt folder <path> <name>` recovery command;
+it MUST NOT repeat checkout creation or setup.
+
+#### Scenario: Concurrent lane creates share a folder
+
+- **WHEN** multiple isolated `wt new` calls create worktrees into the same
+  repo-scoped folder concurrently
+- **THEN** each call registers and files its own exact worktree path into the
+  shared folder without duplicate setup
+
+#### Scenario: Filing recovers after a transient lock
+
+- **WHEN** the folder database write is briefly locked after checkout
+  registration
+- **THEN** filing retries for that registered path, preserving a folder
+  assignment made concurrently by a user
+
+#### Scenario: Filing remains recoverable after a persistent lock
+
+- **WHEN** folder filing remains locked past its retry budget
+- **THEN** creation reports the exact created path and `wt folder <path>
+  <name>` can complete filing later
+
 ### Requirement: Legacy bare verbs remain functional but hidden
 
 thegn SHALL keep the legacy top-level verbs `list`, `diff`, `disk`,

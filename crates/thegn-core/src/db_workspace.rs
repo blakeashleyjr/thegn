@@ -1047,6 +1047,7 @@ impl WorkspaceStore for Db {
         let changed = self.conn().execute(
             "UPDATE worktrees SET folder_id = ?1
              WHERE worktree = ?2 AND repo_path = ?3
+               AND (folder_id IS NULL OR folder_id = ?1)
                AND EXISTS (
                    SELECT 1 FROM folders
                    WHERE folder_id = ?1 AND repo_path = ?3 AND name = ?4

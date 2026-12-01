@@ -647,25 +647,34 @@ fn create_and_register(
     // its branch) over one is far worse than an unfiled row. The error is held
     // so the env pin and hooks above have already run.
     let filing_error = folder.and_then(|folder_name| {
-        file_registered_worktree(db, &root_s, &path_s, &folder_name)
-            .err()
-            .and_then(|e| {
-                let err = anyhow::anyhow!(
-                    "{e}; the worktree at {path_s} was created, registered and set up, \
+        retry_creation_folder_filing(|| {
+            file_registered_worktree(db, &root_s, &path_s, &folder_name)
+        })
+        .err()
+        .and_then(|e| {
+            let err = anyhow::anyhow!(
+                "{e}; the worktree at {path_s} was created, registered and set up, \
                      but NOT filed into {folder_name:?}; retry the filing with \
                      `thegn wt folder {path_s:?} {folder_name:?}` once the cause above is fixed"
-                );
-                // A configured default never fails the command: surface it as
-                // a warning and let the caller print the path and exit 0.
-                if folder_source == FolderSource::Configured {
-                    msg::warn(&err.to_string());
-                    None
-                } else {
-                    Some(err)
-                }
-            })
+            );
+            // A configured default never fails the command: surface it as
+            // a warning and let the caller print the path and exit 0.
+            if folder_source == FolderSource::Configured {
+                msg::warn(&err.to_string());
+                None
+            } else {
+                Some(err)
+            }
+        })
     });
     Ok((path_s, filing_error))
+}
+
+/// Retry only the final filing operation. Checkout creation, registration and
+/// setup have already completed, so a transient SQLite lock must never rerun
+/// them or make the caller guess which worktree was created.
+fn retry_creation_folder_filing<T>(f: impl FnMut() -> Result<T>) -> Result<T> {
+    thegn_core::db::retry_transient(f)
 }
 
 /// Soft-file a freshly registered worktree into the configured `default_folder`
@@ -2335,6 +2344,133 @@ mod folder_tests {
             effective_folder(Some("Review"), Some("Agents")),
             Some(("Review", FolderSource::Explicit))
         );
+    }
+
+    #[test]
+    fn registered_folder_filing_retries_busy_without_overwriting_a_move() {
+        let db = db();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/lane", "/repo", "/repo/lane", "tg/lane", None, None)
+            .unwrap();
+        let manual = db.ensure_folder("/repo", "Manual", "repo", "repo").unwrap();
+        let mut attempts = 0;
+
+        let result = retry_creation_folder_filing(|| {
+            attempts += 1;
+            if attempts == 1 {
+                db.set_worktree_folder("/repo/lane", Some(manual))?;
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                )
+                .into());
+            }
+            file_registered_worktree(&db, "/repo", "/repo/lane", "Pipelines")
+        });
+
+        assert!(result.is_err(), "a concurrent manual move wins over retry");
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            db.worktree_record("/repo/lane").unwrap().unwrap().folder_id,
+            Some(manual)
+        );
+    }
+
+    #[test]
+    fn registered_folder_filing_recovers_busy_for_the_same_worktree() {
+        let db = db();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/lane", "/repo", "/repo/lane", "tg/lane", None, None)
+            .unwrap();
+        db.set_worktree_env("/repo/lane", "pipeline").unwrap();
+        let mut attempts = 0;
+
+        retry_creation_folder_filing(|| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                )
+                .into());
+            }
+            file_registered_worktree(&db, "/repo", "/repo/lane", "Pipelines")
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        let row = db.worktree_record("/repo/lane").unwrap().unwrap();
+        assert_eq!(row.repo_root, "/repo");
+        assert_eq!(row.env_name.as_deref(), Some("pipeline"));
+        let folders = db.folders_for_workspace("/repo").unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(row.folder_id, Some(folders[0].folder_id));
+    }
+
+    #[test]
+    fn concurrent_pipeline_creates_file_each_registered_worktree_once() {
+        let scratch = std::env::temp_dir().join(format!("tg-wt-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db_path = scratch.join("state.sqlite");
+        let setup_db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        setup_db
+            .put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        drop(setup_db);
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut workers = Vec::new();
+        for lane in 0..8 {
+            let repo = repo.clone();
+            let db_path = db_path.clone();
+            let cfg = cfg.clone();
+            let start = start.clone();
+            workers.push(std::thread::spawn(move || {
+                let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+                start.wait();
+                create_and_register(
+                    &cfg,
+                    &repo,
+                    &format!("tg/pipeline-{lane}"),
+                    "main",
+                    WorktreeCreateOptions {
+                        env: Some("pipeline"),
+                        profile: None,
+                        folder: Some("Pipelines"),
+                    },
+                    &db,
+                )
+                .unwrap()
+            }));
+        }
+        let created: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        let folders = db.folders_for_workspace(&repo.to_string_lossy()).unwrap();
+        assert_eq!(folders.len(), 1);
+        let filed_paths: Vec<_> = created
+            .iter()
+            .map(|(path, filing_error)| {
+                assert!(filing_error.is_none(), "{filing_error:?}");
+                let row = db.worktree_record(path).unwrap().unwrap();
+                assert_eq!(row.folder_id, Some(folders[0].folder_id));
+                assert_eq!(row.env_name.as_deref(), Some("pipeline"));
+                path
+            })
+            .collect();
+        assert_eq!(filed_paths.len(), 8);
+        assert_eq!(
+            filed_paths
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            8
+        );
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     #[test]
