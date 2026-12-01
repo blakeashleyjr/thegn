@@ -568,7 +568,7 @@ mod tests {
         let db = Db::open().unwrap();
         assert_eq!(
             db.inbox_state("work").unwrap().unwrap().last_error,
-            "authentication failed"
+            "authentication failed: expired token"
         );
 
         run(&cfg, 600_000, Ok(page(0..1)));

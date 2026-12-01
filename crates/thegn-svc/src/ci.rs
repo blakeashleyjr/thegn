@@ -2844,9 +2844,11 @@ mod tests {
                 .success()
         );
         let loc = GitLoc::Local(repo);
-        let mut cfg = CiConfig::default();
         // A self-hosted `*.example.test` host is not auto-detected as GitLab.
-        cfg.provider = thegn_core::config::CiProviderKind::Gitlab;
+        let mut cfg = CiConfig {
+            provider: thegn_core::config::CiProviderKind::Gitlab,
+            ..CiConfig::default()
+        };
         cfg.gitlab.token = "fixture-token-generation-a".into();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         cfg.gitlab.token = "fixture-token-generation-b".into();
