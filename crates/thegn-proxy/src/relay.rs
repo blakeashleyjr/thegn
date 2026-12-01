@@ -512,6 +512,12 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 10);
         assert_eq!(usage.cache_creation_tokens, 7);
 
+        let partial_aggregate = parse_openai_usage(&serde_json::json!({
+            "cache_write_5m_tokens": 3,
+            "cache_creation_tokens": 7
+        }));
+        assert_eq!(partial_aggregate.cache_creation_tokens, 7);
+
         let aggregate = parse_openai_usage(&serde_json::json!({
             "prompt_tokens": 100,
             "cache_creation_tokens": 7

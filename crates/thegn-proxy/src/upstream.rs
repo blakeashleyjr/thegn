@@ -307,9 +307,15 @@ fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::V
         .unwrap_or(0);
     let create = usage
         .get("cache_creation_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    if read == 0 && create == 0 {
+        .and_then(serde_json::Value::as_u64);
+    let cache_creation = usage.get("cache_creation");
+    let write_5m = cache_creation
+        .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+        .and_then(serde_json::Value::as_u64);
+    let write_1h = cache_creation
+        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+        .and_then(serde_json::Value::as_u64);
+    if read == 0 && create.unwrap_or(0) == 0 && write_5m.is_none() && write_1h.is_none() {
         return;
     }
     if let Some(u) = openai
@@ -317,7 +323,15 @@ fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::V
         .and_then(serde_json::Value::as_object_mut)
     {
         u.insert("cache_read_tokens".into(), serde_json::json!(read));
-        u.insert("cache_creation_tokens".into(), serde_json::json!(create));
+        if let Some(count) = create {
+            u.insert("cache_creation_tokens".into(), serde_json::json!(count));
+        }
+        if let Some(count) = write_5m {
+            u.insert("cache_write_5m_tokens".into(), serde_json::json!(count));
+        }
+        if let Some(count) = write_1h {
+            u.insert("cache_write_1h_tokens".into(), serde_json::json!(count));
+        }
     }
 }
 
@@ -353,10 +367,18 @@ mod tests {
 
     #[test]
     fn merges_anthropic_cache_tokens() {
-        let raw = br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":3}}"#;
+        let raw = br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}}"#;
         let mut openai = serde_json::json!({"usage":{"prompt_tokens":10,"completion_tokens":5}});
         merge_anthropic_cache_tokens(raw, &mut openai);
         assert_eq!(openai["usage"]["cache_read_tokens"], 40);
-        assert_eq!(openai["usage"]["cache_creation_tokens"], 3);
+        assert_eq!(openai["usage"]["cache_creation_tokens"], 7);
+        assert_eq!(openai["usage"]["cache_write_5m_tokens"], 3);
+        assert_eq!(openai["usage"]["cache_write_1h_tokens"], 4);
+
+        let raw_without_aggregate = br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":3}}}"#;
+        let mut openai = serde_json::json!({"usage":{"prompt_tokens":13,"completion_tokens":5}});
+        merge_anthropic_cache_tokens(raw_without_aggregate, &mut openai);
+        assert_eq!(openai["usage"]["cache_write_5m_tokens"], 3);
+        assert!(openai["usage"].get("cache_creation_tokens").is_none());
     }
 }

@@ -272,6 +272,8 @@ pub struct ProviderUsage {
     /// Retained so receipt pricing can mark the estimate unknown rather than
     /// silently dropping a provider-reported charge.
     pub cache_write_unclassified: Option<u64>,
+    /// The aggregate cache-write count could not be reconciled with its windows.
+    pub cache_write_counts_inconsistent: bool,
     pub reasoning: Option<u64>,
     pub context_128k: Option<u64>,
     pub context_200k: Option<u64>,
@@ -299,11 +301,8 @@ impl ProviderUsage {
         let cache_write_5m = count(value, "cache_write_5m_tokens");
         let cache_write_1h = count(value, "cache_write_1h_tokens");
         let aggregate_write = count(value, "cache_creation_tokens");
-        let cache_write_unclassified = if cache_write_5m.is_some() && cache_write_1h.is_some() {
-            None
-        } else {
-            aggregate_write
-        };
+        let (cache_write_unclassified, cache_write_counts_inconsistent) =
+            normalize_cache_writes(aggregate_write, cache_write_5m, cache_write_1h);
         Self {
             input: count(value, "prompt_tokens"),
             output: count(value, "completion_tokens"),
@@ -311,6 +310,7 @@ impl ProviderUsage {
             cache_write_5m,
             cache_write_1h,
             cache_write_unclassified,
+            cache_write_counts_inconsistent,
             reasoning: completion_details.and_then(|d| count(d, "reasoning_tokens")),
             context_128k: count(value, "context_128k_tokens"),
             context_200k: count(value, "context_200k_tokens"),
@@ -335,11 +335,8 @@ impl ProviderUsage {
         let cache_write_5m = cache_creation.and_then(|c| count(c, "ephemeral_5m_input_tokens"));
         let cache_write_1h = cache_creation.and_then(|c| count(c, "ephemeral_1h_input_tokens"));
         let aggregate_write = count(value, "cache_creation_input_tokens");
-        let cache_write_unclassified = if cache_write_5m.is_some() && cache_write_1h.is_some() {
-            None
-        } else {
-            aggregate_write
-        };
+        let (cache_write_unclassified, cache_write_counts_inconsistent) =
+            normalize_cache_writes(aggregate_write, cache_write_5m, cache_write_1h);
         Self {
             input: count(value, "input_tokens"),
             output: count(value, "output_tokens"),
@@ -347,6 +344,7 @@ impl ProviderUsage {
             cache_write_5m,
             cache_write_1h,
             cache_write_unclassified,
+            cache_write_counts_inconsistent,
             context_128k: count(value, "context_128k_tokens"),
             context_200k: count(value, "context_200k_tokens"),
             batch_input: count(value, "batch_input_tokens"),
@@ -356,6 +354,23 @@ impl ProviderUsage {
             reasoning_bundled: true,
             ..Self::default()
         }
+    }
+}
+
+fn normalize_cache_writes(
+    aggregate: Option<u64>,
+    write_5m: Option<u64>,
+    write_1h: Option<u64>,
+) -> (Option<u64>, bool) {
+    let Some(aggregate) = aggregate else {
+        return (None, false);
+    };
+    let Some(classified) = write_5m.unwrap_or(0).checked_add(write_1h.unwrap_or(0)) else {
+        return (None, true);
+    };
+    match aggregate.checked_sub(classified) {
+        Some(remainder) => ((remainder > 0).then_some(remainder), false),
+        None => (None, true),
     }
 }
 
@@ -511,9 +526,10 @@ pub fn versioned_receipt(
     }
     // Aggregate cache writes cannot be priced accurately against separate
     // window rates. Keep their presence as an unknown estimate.
-    missing |= usage
-        .cache_write_unclassified
-        .is_some_and(|count| count > 0);
+    missing |= usage.cache_write_counts_inconsistent
+        || usage
+            .cache_write_unclassified
+            .is_some_and(|count| count > 0);
     let local = if overflow || missing {
         None
     } else {
@@ -616,6 +632,8 @@ mod versioned_tests {
             cache_read: Some(20),
             cache_write_5m: Some(10),
             cache_write_1h: Some(10),
+            cache_write_unclassified: None,
+            cache_write_counts_inconsistent: false,
             reasoning: Some(5),
             context_128k: Some(5),
             context_200k: Some(5),
@@ -708,6 +726,40 @@ mod versioned_tests {
             assert_eq!(receipt.local_billed_micro_usd, None);
             assert_eq!(receipt.cost_source, ReceiptCostSource::Unknown);
         }
+    }
+
+    #[test]
+    fn aggregate_cache_writes_only_retain_the_unclassified_remainder() {
+        let openai = ProviderUsage::from_openai_usage(&serde_json::json!({
+            "cache_write_5m_tokens": 3,
+            "cache_creation_tokens": 7
+        }));
+        let anthropic = ProviderUsage::from_anthropic_usage(&serde_json::json!({
+            "cache_creation": {"ephemeral_5m_input_tokens": 3},
+            "cache_creation_input_tokens": 7
+        }));
+
+        for usage in [openai, anthropic] {
+            assert_eq!(usage.cache_write_5m, Some(3));
+            assert_eq!(usage.cache_write_unclassified, Some(4));
+            let receipt = versioned_receipt(&tariff(1, 100), usage, None, (1, 1), false);
+            assert_eq!(receipt.estimate_micro_usd, None);
+        }
+
+        let fully_classified = ProviderUsage::from_openai_usage(&serde_json::json!({
+            "cache_write_5m_tokens": 3,
+            "cache_write_1h_tokens": 4,
+            "cache_creation_tokens": 7
+        }));
+        assert_eq!(fully_classified.cache_write_unclassified, None);
+
+        let inconsistent = ProviderUsage::from_anthropic_usage(&serde_json::json!({
+            "cache_creation": {"ephemeral_5m_input_tokens": 8},
+            "cache_creation_input_tokens": 7
+        }));
+        assert!(inconsistent.cache_write_counts_inconsistent);
+        let receipt = versioned_receipt(&tariff(1, 100), inconsistent, None, (1, 1), false);
+        assert_eq!(receipt.estimate_micro_usd, None);
     }
 
     #[test]
