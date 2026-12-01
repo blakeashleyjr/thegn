@@ -5013,6 +5013,20 @@ fn handle_git_msg(
             };
             return GitAfter::Clipboard(shas.join("\n"));
         }
+        GitMsg::CopySubject => {
+            let subjects = gitui::selected_commit_subjects(&panel_ui.git, &model.panel);
+            panel_ui.git.sel_anchor = None;
+            if subjects.is_empty() {
+                model.status = "no commit selected".into();
+                return GitAfter::None;
+            }
+            model.status = if subjects.len() == 1 {
+                "Copied commit subject".into()
+            } else {
+                format!("Copied {} commit subjects", subjects.len())
+            };
+            return GitAfter::Clipboard(subjects.join("\n"));
+        }
         GitMsg::CopyCommits => {
             let shas: Vec<String> = gitui::selected_sources(&panel_ui.git, &model.panel)
                 .into_iter()
