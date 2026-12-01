@@ -21,3 +21,9 @@ appears during registration before publishing the initial claim.
 
 This does not weaken coverage for an unreadable or non-directory path, change
 the linked-worktree fixture to hide a real failure, or alter ledger ownership.
+
+## Impact
+
+The normal linked-worktree generation claim becomes available when only the
+private gitdir's optional `refs/` directory is absent. Shared refs, watcher
+errors, and registrations that exceed the watch cap remain fail-closed.

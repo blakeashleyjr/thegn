@@ -1,5 +1,7 @@
 # Event loop: linked-worktree ref coverage
 
+## ADDED Requirements
+
 ### Requirement: tolerate an absent private refs directory
 
 The diff watcher SHALL require recursive coverage of the shared common-dir

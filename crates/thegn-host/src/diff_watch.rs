@@ -37,9 +37,13 @@ use crate::hydrate::RefreshKind;
 /// snapshot from an earlier watcher on the same path can never match a later
 /// one's.
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+/// Registration order is separate from event generations: a slower original
+/// build must not replace a newer rearm that already published coverage.
+static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
 /// One watcher's claim to cover its worktree.
 pub(crate) struct Coverage {
+    registration: u64,
     generation: AtomicU64,
     /// Bumped only by branch/tag/packed-refs moves: lets the loop notice, in O(1)
     /// on its existing model tick, that a ref moved even when the event's own
@@ -92,8 +96,9 @@ impl Rules {
 }
 
 impl Coverage {
-    fn new() -> Self {
+    fn new(registration: u64) -> Self {
         Self {
+            registration,
             generation: AtomicU64::new(NEXT_GEN.fetch_add(1, Ordering::SeqCst)),
             ref_generation: AtomicU64::new(NEXT_GEN.fetch_add(1, Ordering::SeqCst)),
             live: AtomicBool::new(false),
@@ -260,16 +265,23 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Coverage>>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn publish(path: &Path, cov: &Arc<Coverage>) {
+fn publish(path: &Path, cov: &Arc<Coverage>) -> bool {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if cov.withdrawn.load(Ordering::SeqCst)
+        || reg
+            .get(path)
+            .is_some_and(|current| current.registration > cov.registration)
+    {
+        return false;
+    }
     cov.live.store(true, Ordering::SeqCst);
     // A withdrawal racing the store above (or seen during registration) wins.
     if cov.withdrawn.load(Ordering::SeqCst) {
         cov.live.store(false, Ordering::SeqCst);
+        return false;
     }
-    registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf(), cov.clone());
+    reg.insert(path.to_path_buf(), cov.clone());
+    true
 }
 
 /// A point in a worktree's change history: equal prints mean no event and no
@@ -401,6 +413,25 @@ fn plan_children_covered(plan: &[crate::git_watch::WatchPlanEntry], ignore: &Ign
         }
     }
     true
+}
+
+/// Count the actual directory watches represented by a plan, including the
+/// descendants of recursive entries. The plan is bounded when built, but the
+/// tree can grow before registration; failure keeps the watcher conservative.
+fn count_plan_watches(plan: &[crate::git_watch::WatchPlanEntry]) -> Option<usize> {
+    let mut count = 0usize;
+    for entry in plan {
+        let added = if entry.recursive {
+            crate::git_watch::count_recursive_watches(
+                &entry.path,
+                crate::git_watch::MAX_DIFF_WATCHES.saturating_sub(count),
+            )?
+        } else {
+            1
+        };
+        count = count.checked_add(added)?;
+    }
+    Some(count)
 }
 
 /// No tracked file matches an ignore rule (`git ls-files -ci`). Any failure to
@@ -738,6 +769,7 @@ pub(crate) fn watcher_config() -> notify::Config {
 /// the tree and runs git commands — call it off the loop). `None` when no usable
 /// watcher could be attached or the directory-watch cap selects ticker fallback.
 pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<RecommendedWatcher> {
+    let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst);
     let cwd = cwd.to_path_buf();
     let RefreshSink { tx, wake, revive } = sink;
     // Resolve this worktree's gitdir + common dir. For a *linked* worktree
@@ -838,6 +870,15 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
         );
         return None;
     };
+    let Some(plan_watch_count) = count_plan_watches(&plan) else {
+        tracing::warn!(
+            target: "thegn::hydrate",
+            worktree = %cwd.display(),
+            cap = crate::git_watch::MAX_DIFF_WATCHES,
+            "diff fs-watch plan grew past the directory cap — using the diff ticker"
+        );
+        return None;
+    };
     let nonrec: std::collections::HashSet<PathBuf> = plan
         .iter()
         .filter(|e| !e.recursive)
@@ -863,7 +904,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     };
     let kick_tx = tx.clone();
     let kick_wake = wake.clone();
-    let cov = Arc::new(Coverage::new());
+    let cov = Arc::new(Coverage::new(registration));
     let guard = CoverGuard {
         cov: cov.clone(),
         path: cwd.clone(),
@@ -1121,7 +1162,21 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     if let Some(refs) = private_refs {
         match std::fs::metadata(&refs) {
             Ok(metadata) if metadata.is_dir() && !private_refs_watched => {
-                if let Err(error) = nw.watch(&refs, RecursiveMode::Recursive) {
+                let remaining = crate::git_watch::MAX_DIFF_WATCHES
+                    .saturating_sub(external_watch_count)
+                    .saturating_sub(plan_watch_count);
+                let refs_fit =
+                    crate::git_watch::count_recursive_watches(&refs, remaining).is_some();
+                if !refs_fit {
+                    external_ok = false;
+                    tracing::debug!(
+                        target: "thegn::hydrate",
+                        worktree = %cwd.display(),
+                        path = %refs.display(),
+                        cap = crate::git_watch::MAX_DIFF_WATCHES,
+                        "private Git refs appeared during registration and exceed the watch cap"
+                    );
+                } else if let Err(error) = nw.watch(&refs, RecursiveMode::Recursive) {
                     external_ok = false;
                     tracing::debug!(
                         target: "thegn::hydrate",
@@ -1130,10 +1185,41 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                         %error,
                         "private Git refs watch registration failed during reconciliation"
                     );
+                } else {
+                    private_refs_watched = true;
+                    // Adding this watch may restart a Darwin FSEvents stream;
+                    // verify that the directory still exists afterward.
+                    match std::fs::metadata(&refs) {
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            private_refs_watched = false;
+                        }
+                        Err(error) => {
+                            external_ok = false;
+                            tracing::debug!(
+                                target: "thegn::hydrate",
+                                worktree = %cwd.display(),
+                                path = %refs.display(),
+                                %error,
+                                "private Git refs metadata failed after reconciliation"
+                            );
+                        }
+                        Ok(_) => {
+                            external_ok = false;
+                            tracing::debug!(
+                                target: "thegn::hydrate",
+                                worktree = %cwd.display(),
+                                path = %refs.display(),
+                                "private Git refs path is not a directory after reconciliation"
+                            );
+                        }
+                    }
                 }
             }
             Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                private_refs_watched = false;
+            }
             Err(error) => {
                 external_ok = false;
                 tracing::debug!(
@@ -1186,7 +1272,15 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
             "no change-generation claim"
         );
     } else {
-        publish(&cwd, &cov);
+        if !publish(&cwd, &cov) {
+            tracing::debug!(
+                target: "thegn::watch",
+                worktree = %cwd.display(),
+                registration,
+                "stale or withdrawn watcher registration was not published"
+            );
+            return None;
+        }
         // Registration completing is an EVENT: everything before it was seen by
         // pre-watcher passes (startup heal, crawl, commit refresh) and anything
         // that changed between those passes and now went unobserved. Ask for the
@@ -1868,6 +1962,30 @@ mod tests {
     }
 
     #[test]
+    fn an_older_registration_cannot_replace_a_newer_claim() {
+        let base = scratch("registration-order");
+        let path = base.join("repo");
+        let older = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        let newer = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        assert!(publish(&path, &newer));
+        assert!(!publish(&path, &older));
+        assert_eq!(
+            current_print(&path).map(|p| p.generation),
+            Some(newer.generation.load(Ordering::SeqCst)),
+            "a late initial build must not replace the rearm claim"
+        );
+        newer.withdraw();
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+    }
+
+    #[test]
     fn seen_marked_reports_a_completed_pass() {
         let seen = Seen::new();
         let p = Path::new("/tmp/tg-seen-marked");
@@ -1881,7 +1999,7 @@ mod tests {
     // ---- classifier: staleness proofs (pure; no inotify) -------------------
 
     fn live_cov() -> Coverage {
-        let c = Coverage::new();
+        let c = Coverage::new(NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst));
         c.live.store(true, Ordering::SeqCst);
         c
     }
@@ -2087,7 +2205,9 @@ mod tests {
         let rules = rules_for(&base);
         let path = base.join("wt");
         for early in 0..3 {
-            let c = Arc::new(Coverage::new());
+            let c = Arc::new(Coverage::new(
+                NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+            ));
             match early {
                 0 => c.observe(&Err(notify::Error::generic("limit")), &rules),
                 1 => c.observe(
