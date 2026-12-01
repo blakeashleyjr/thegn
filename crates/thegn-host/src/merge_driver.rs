@@ -2716,6 +2716,9 @@ mod tests {
                 target_branch: "main".into(),
                 gate_on: false,
                 gate_sandbox: thegn_core::config::GateSandbox::Off,
+                // The fixtures drive a host fixer under `uncontained_config()`; a
+                // contained agent needs a container runtime these tests do not have.
+                agent_sandbox: false,
                 gate_command: String::new(),
                 agent_command: agent_command.into(),
                 agent_max_attempts: max,

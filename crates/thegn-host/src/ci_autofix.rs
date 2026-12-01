@@ -1112,6 +1112,8 @@ mod tests {
         config.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         config.ci.autofix.mode = mode;
         config.pr_queue.enabled = true;
+        // Uncontained fixture agent: a contained one needs a container runtime.
+        config.pr_queue.agent_sandbox = false;
         config.pr_queue.agent_command = format!("touch {}", sentinel.display());
         let mut forge = fixture.forge(vec![fixture.proof.clone()]);
         forge.pr.status_check_rollup = vec![

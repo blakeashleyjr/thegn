@@ -1709,6 +1709,9 @@ mod tests {
     fn cfg() -> PrQueueConfig {
         PrQueueConfig {
             enabled: true,
+            // Fixture agents run uncontained (`uncontained_config()`); a
+            // contained agent needs a container runtime these tests lack.
+            agent_sandbox: false,
             ..PrQueueConfig::default()
         }
     }
