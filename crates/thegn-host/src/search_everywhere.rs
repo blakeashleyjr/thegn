@@ -1444,10 +1444,12 @@ fn lsp_workspace_symbols(
             continue;
         };
         for s in syms {
-            let path = std::path::Path::new(&s.location.path)
+            let path = s
+                .location
+                .path
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| s.location.path.clone());
+                .unwrap_or_else(|_| s.location.path.to_string_lossy().into_owned());
             hits.push(SymbolMatch {
                 path,
                 line_no: s.location.line_1based() as u64,

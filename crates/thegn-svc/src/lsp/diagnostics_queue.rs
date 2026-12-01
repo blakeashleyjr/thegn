@@ -46,7 +46,7 @@ pub struct DiagnosticKey {
     pub root: PathBuf,
     pub server_identity: String,
     pub generation: u64,
-    pub path: String,
+    pub path: PathBuf,
 }
 
 /// One authority stream: a root, a server identity and its minted generation.
@@ -195,7 +195,7 @@ pub fn published_diagnostics_bytes(pd: &PublishedDiagnostics) -> usize {
             .saturating_add(std::mem::size_of::<LspDiagnostic>())
     });
     path_bytes(&pd.root)
-        .saturating_add(pd.path.len())
+        .saturating_add(pd.path.as_os_str().as_encoded_bytes().len())
         .saturating_add(pd.server_identity.len())
         .saturating_add(diagnostic_bytes)
         .saturating_add(std::mem::size_of::<PublishedDiagnostics>())
@@ -205,14 +205,14 @@ pub fn published_diagnostics_bytes(pd: &PublishedDiagnostics) -> usize {
 pub fn diagnostic_key_bytes(key: &DiagnosticKey) -> usize {
     path_bytes(&key.root)
         .saturating_add(key.server_identity.len())
-        .saturating_add(key.path.len())
+        .saturating_add(key.path.as_os_str().as_encoded_bytes().len())
         .saturating_add(std::mem::size_of::<DiagnosticKey>())
 }
 
 fn key_bytes_of(pd: &PublishedDiagnostics) -> usize {
     path_bytes(&pd.root)
         .saturating_add(pd.server_identity.len())
-        .saturating_add(pd.path.len())
+        .saturating_add(pd.path.as_os_str().as_encoded_bytes().len())
         .saturating_add(std::mem::size_of::<DiagnosticKey>())
 }
 
@@ -527,7 +527,7 @@ impl DiagnosticsSender {
                     root: root.to_path_buf(),
                     server_identity: identity.to_string(),
                     generation,
-                    path: path.to_string(),
+                    path: PathBuf::from(path),
                 };
                 state.remove_pending(&key); // superseded by the lost publication
                 state.mark_loss(key);
@@ -1315,7 +1315,7 @@ mod tests {
         tx.publish(pd("/b", "s", b, 2, "/b/1", vec![]));
         let marks = rx.take_loss_marks();
         assert_eq!(marks.documents.len(), 1);
-        assert_eq!(marks.documents[0].path, "/a/0");
+        assert_eq!(marks.documents[0].path, Path::new("/a/0"));
     }
 
     #[test]
@@ -1338,7 +1338,12 @@ mod tests {
         tx.publish(pd("/r", "rust", g, total as u64 + 1, "/r/0", vec![]));
         let marks = rx.take_loss_marks();
         assert_eq!(marks.documents.len(), limits::MAX_LOSS_MARKS - 1);
-        assert!(!marks.documents.iter().any(|key| key.path == "/r/0"));
+        assert!(
+            !marks
+                .documents
+                .iter()
+                .any(|key| key.path == Path::new("/r/0"))
+        );
         assert_eq!(marks.streams.len(), 1, "overflow escalated to the stream");
         assert!(
             rx.take_loss_marks().is_empty(),

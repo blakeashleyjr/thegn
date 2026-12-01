@@ -2747,10 +2747,11 @@ fn reference_symbol_row(
     root: &Path,
 ) -> crate::panel::SymbolRow {
     let outside = location.scope == thegn_svc::lsp::LocationScope::Outside;
-    let rel = Path::new(&location.path)
+    let rel = location
+        .path
         .strip_prefix(root)
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| location.path.clone());
+        .unwrap_or_else(|_| location.path.to_string_lossy().into_owned());
     let line = location.line_1based() as u64;
     crate::panel::SymbolRow {
         kind: "→".to_string(),
