@@ -1441,10 +1441,12 @@ pub(super) async fn set_worktree_sandbox_profile(
 
 /// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
 /// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`);
-/// unknown names are dropped. `repo`, when present, applies that repository's
-/// `[issues]` overlay (a filesystem path on the daemon host).
+/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
+/// `open` for backlog, todo, and in-progress issues. Unknown query parameters
+/// and status names are rejected. `repo`, when present, applies that
+/// repository's `[issues]` overlay (a filesystem path on the daemon host).
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
     status: Option<String>,
@@ -1545,6 +1547,16 @@ mod issue_status_filter_tests {
             Err("unknown issue status `unknown`".into())
         );
         assert!(parse_issue_statuses("").is_err());
+    }
+
+    #[test]
+    fn unsupported_issue_list_parameters_are_rejected() {
+        assert!(
+            serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+                "team": "THE"
+            }))
+            .is_err()
+        );
     }
 }
 

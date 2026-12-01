@@ -33,3 +33,9 @@ argument error on the HTTP and gRPC control surfaces.
   does not recognize
 - **THEN** the request returns an invalid argument error without listing
   issues
+
+#### Scenario: An unsupported HTTP list parameter is rejected
+
+- **WHEN** an HTTP caller supplies an unrecognized `issues.list` query
+  parameter
+- **THEN** the request returns a client error instead of silently ignoring it
