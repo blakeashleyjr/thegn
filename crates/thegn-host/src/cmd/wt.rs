@@ -2377,6 +2377,37 @@ mod folder_tests {
     }
 
     #[test]
+    fn registered_folder_filing_recovers_busy_for_the_same_worktree() {
+        let db = db();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/lane", "/repo", "/repo/lane", "tg/lane", None, None)
+            .unwrap();
+        db.set_worktree_env("/repo/lane", "pipeline").unwrap();
+        let mut attempts = 0;
+
+        retry_creation_folder_filing(|| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                )
+                .into());
+            }
+            file_registered_worktree(&db, "/repo", "/repo/lane", "Pipelines")
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        let row = db.worktree_record("/repo/lane").unwrap().unwrap();
+        assert_eq!(row.repo_root, "/repo");
+        assert_eq!(row.env_name.as_deref(), Some("pipeline"));
+        let folders = db.folders_for_workspace("/repo").unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(row.folder_id, Some(folders[0].folder_id));
+    }
+
+    #[test]
     fn concurrent_pipeline_creates_file_each_registered_worktree_once() {
         let scratch = std::env::temp_dir().join(format!("tg-wt-parallel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
