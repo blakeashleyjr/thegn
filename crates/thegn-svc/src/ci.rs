@@ -2124,7 +2124,9 @@ impl GitlabCredential {
     /// token itself never enters cache metadata or diagnostics.
     fn cache_generation(&self) -> String {
         match self {
-            Self::CliManaged => "cli-managed-account-unresolved".into(),
+            // The account, when a context is emitted, is already represented
+            // by its separately probed principal component.
+            Self::CliManaged => "cli-managed".into(),
             Self::Configured { token, explicit } => {
                 let mut digest = Sha256::new();
                 digest.update(b"thegn-ci-gitlab-credential-generation-v1\0");
@@ -2151,7 +2153,7 @@ impl GitlabCredential {
     fn mode_note(&self) -> &'static str {
         match self {
             Self::CliManaged => {
-                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; selected account identity is unavailable to the provider; remote/provider auth state is not verified"
+                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; account identity is bound by the per-operation probe when available; remote/provider auth state is not verified by the local doctor"
             }
             Self::Configured {
                 explicit: false, ..
@@ -6466,7 +6468,7 @@ esac
         let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
         assert_eq!(
             context.as_deref(),
-            Some("gitlab:gitlab.example.test/group/repo#account:41")
+            Some("gitlab:gitlab.example.test/group/repo#account:41#credential:cli-managed")
         );
         assert!(
             thegn_core::util::git_cmd(repo.path())
