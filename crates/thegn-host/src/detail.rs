@@ -244,12 +244,13 @@ pub enum DetailAction {
 
 impl DetailAction {
     /// True for actions that mutate the overlay *in place* and must NOT close it
-    /// when they fire (the CI in-place drill, the per-row `x` dismiss/quiet).
+    /// when they fire (the CI in-place drill/trigger, the per-row `x` dismiss/quiet).
     /// Every other action closes the overlay. Read by the loop's Act dispatch.
     pub fn keeps_overlay(&self) -> bool {
         matches!(
             self,
             DetailAction::DrillCiRun { .. }
+                | DetailAction::CiTrigger { .. }
                 | DetailAction::AckAttention { .. }
                 | DetailAction::DismissNotification { .. }
                 | DetailAction::DismissBatch { .. }
@@ -2407,7 +2408,9 @@ fn badge_detail(
                 })
                 .collect();
             let mut ov = list("CI runs", rows, "no CI runs", 60, 14);
-            ov.hint = Some("↵ view · o open · t trigger · r/R rerun failed/all · c cancel · g refresh".into());
+            ov.hint = Some(
+                "↵ view · o open · t trigger · r/R rerun failed/all · c cancel · g refresh".into(),
+            );
             Some(ov)
         }
         BarBadge::Ingress => {
