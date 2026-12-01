@@ -109,6 +109,20 @@ impl RepoMap {
         self.partial
     }
 
+    /// Return the same ranked map narrowed to one repo-relative file. The
+    /// source partial-index bit is preserved because the file view still comes
+    /// from that worktree-wide crawl.
+    pub fn for_file(&self, file: &str) -> Self {
+        Self::new(
+            self.entities
+                .iter()
+                .filter(|entity| entity.file == file)
+                .cloned()
+                .collect(),
+            self.partial,
+        )
+    }
+
     /// Group the ranked entities by file, preserving global rank order: the file
     /// whose top entity ranks highest comes first, and within a file entities
     /// stay in rank order. One pass, so a large index stays cheap.

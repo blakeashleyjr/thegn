@@ -19,7 +19,7 @@ contexts:
     panel:telemetry,
     panel:keys#share-forward-media-telemetry-keys,
   ]
-actions: [focus-panel, toggle-panel]
+actions: [focus-panel, toggle-panel, open-repo-map]
 ---
 
 # Right panel
@@ -531,6 +531,12 @@ The server executable is checked again just before it starts; if it was
 replaced, retargeted or had its mode changed, it is refused. Paths that are not
 valid UTF-8 are refused rather than sent as lossy names to a language server;
 with a tree-sitter grammar, the outline falls back to that parse.
+
+Search for **map**, **repo map**, or **semantic.map** in the command palette to
+open the ranked, line-budgeted map for the selected worktree. In map view, `f`
+scopes to the selected row's file, `o` returns to all files, `y` copies the
+structured JSON result, `Enter` opens the selected entity at its source line,
+and `Esc` returns to the per-file outline.
 
 {{keys:symbols}}
 

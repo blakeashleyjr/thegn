@@ -21,6 +21,9 @@ use super::{PanelHit, PanelRow, Section, SectionCtx, d, g2, g3, hint_row, rule, 
 
 pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     let data = &ctx.model.panel;
+    if ctx.ui.symbols_show_map {
+        return map_view(ctx);
+    }
     if picker_open(ctx.ui, data) {
         return picker_view(ctx);
     }
@@ -41,6 +44,131 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     } else {
         list_view(ctx, ctx.deep())
     }
+}
+
+pub(crate) fn map_rows(
+    map: &thegn_core::repo_map::RepoMap,
+    budget: usize,
+    file: Option<&str>,
+) -> Vec<thegn_core::repo_map::MapRow> {
+    file.map_or_else(|| map.rows(budget), |file| map.for_file(file).rows(budget))
+}
+
+pub(crate) fn selected_map_row(
+    map: &thegn_core::repo_map::RepoMap,
+    budget: usize,
+    file: Option<&str>,
+    cursor: usize,
+) -> Option<thegn_core::repo_map::MapRow> {
+    map_rows(map, budget, file).into_iter().nth(cursor)
+}
+
+pub(crate) fn map_json(
+    worktree: &str,
+    has_indexable_files: bool,
+    map: &thegn_core::repo_map::RepoMap,
+    budget: usize,
+    file: Option<&str>,
+) -> serde_json::Value {
+    let scoped = file.map(|file| map.for_file(file));
+    let selected = scoped.as_ref().unwrap_or(map);
+    let rows = selected.rows(budget);
+    serde_json::json!({
+        "worktree": worktree,
+        "has_indexable_files": has_indexable_files,
+        "partial": selected.partial(),
+        "total": selected.total(),
+        "shown": rows.len(),
+        "rows": rows,
+    })
+}
+
+fn map_view(ctx: &SectionCtx) -> Vec<PanelRow> {
+    let data = &ctx.model.panel;
+    let mut rows = vec![PanelRow::plain(Line::segs(vec![seg(d(), "REPO MAP")]))];
+    if !data.repo_map_worktree.is_empty() {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            g3(),
+            display_cell(&data.repo_map_worktree),
+        )])));
+    }
+    let Some(map) = data.repo_map.as_ref() else {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            g2(),
+            if data.symbols_note.is_empty() {
+                "loading worktree map…"
+            } else {
+                &data.symbols_note
+            },
+        )])));
+        rows.push(hint_row(&[("Esc", "outline")]));
+        return rows;
+    };
+    let scope = ctx.ui.symbols_map_file.as_deref();
+    let scoped_map = scope.map(|file| map.for_file(file));
+    let shown_map = scoped_map.as_ref().unwrap_or(map);
+    let budget = data.repo_map_budget.max(1);
+    rows.push(PanelRow::plain(Line::segs(vec![seg(
+        g3(),
+        format!(
+            "{} lines · {} entities{}{}",
+            budget,
+            shown_map.total(),
+            if shown_map.partial() {
+                " · partial index"
+            } else {
+                ""
+            },
+            scope
+                .map(|file| format!(" · {}", display_cell(file)))
+                .unwrap_or_default()
+        ),
+    )])));
+    if !data.repo_map_has_indexable_files {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            g2(),
+            "no indexable files",
+        )])));
+    } else {
+        let shown = map_rows(map, budget, scope);
+        if shown.is_empty() {
+            rows.push(PanelRow::plain(Line::segs(vec![seg(
+                g2(),
+                if scope.is_some() {
+                    "no entities in this file"
+                } else {
+                    "no named entities indexed"
+                },
+            )])));
+        }
+        for (index, entity) in shown.iter().enumerate() {
+            let selected = index == ctx.ui.symbols_cursor;
+            let line = Line::segs(vec![
+                seg(
+                    g3(),
+                    format!("{}:{} ", display_cell(&entity.file), entity.line),
+                ),
+                seg(
+                    if selected { t() } else { d() },
+                    display_cell(&format!("{} {}", entity.kind, entity.name)),
+                ),
+            ]);
+            let row = PanelRow::plain(line).with_hit(PanelHit::Row(Section::Symbols, index));
+            rows.push(if selected {
+                row.with_bg(crate::seg::Tok::SelAccent)
+            } else {
+                row
+            });
+        }
+    }
+    rows.push(hint_row(&[
+        ("f", "scope file"),
+        ("o", "all files"),
+        ("y", "copy JSON"),
+        ("Esc", "outline"),
+        ("j/k", "select"),
+    ]));
+    rows
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -374,6 +502,78 @@ mod tests {
             col: 0,
             depth,
         }
+    }
+
+    #[test]
+    fn repo_map_scope_and_json_use_the_typed_ranked_map() {
+        let map = thegn_core::repo_map::RepoMap::new(
+            vec![
+                thegn_core::repo_map::MapEntity {
+                    kind: thegn_core::semantic::EntityKind::Function,
+                    name: "alpha".into(),
+                    file: "src/a.rs".into(),
+                    line: 3,
+                    degree: 4,
+                },
+                thegn_core::repo_map::MapEntity {
+                    kind: thegn_core::semantic::EntityKind::Struct,
+                    name: "Beta".into(),
+                    file: "src/b.rs".into(),
+                    line: 8,
+                    degree: 0,
+                },
+            ],
+            true,
+        );
+        assert_eq!(map_rows(&map, 20, None).len(), 2);
+        let scoped = map_rows(&map, 20, Some("src/b.rs"));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].name, "Beta");
+        assert_eq!(
+            selected_map_row(&map, 20, Some("src/b.rs"), 0)
+                .expect("selected scoped map row")
+                .name,
+            "Beta"
+        );
+        assert!(selected_map_row(&map, 20, Some("src/b.rs"), 1).is_none());
+
+        let json = map_json("/repo/wt", true, &map, 20, Some("src/b.rs"));
+        assert_eq!(json["worktree"], "/repo/wt");
+        assert_eq!(json["partial"], true);
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["shown"], 1);
+        assert_eq!(json["rows"][0]["file"], "src/b.rs");
+
+        let mut model = FrameModel::default();
+        model.panel.repo_map = Some(std::sync::Arc::new(map));
+        model.panel.repo_map_has_indexable_files = true;
+        model.panel.repo_map_worktree = "/repo/wt".into();
+        model.panel.repo_map_budget = 20;
+        let mut ui = PanelUi::default();
+        ui.symbols_show_map = true;
+        ui.symbols_map_file = Some("src/b.rs".into());
+        let view = content(&make_ctx(&model, &ui));
+        assert_eq!(
+            view.iter()
+                .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Symbols, _))))
+                .count(),
+            1,
+            "scoped Symbols map renders the selected file's one typed row"
+        );
+    }
+
+    #[test]
+    fn repo_map_loading_view_does_not_advertise_copy_before_data_arrives() {
+        let mut ui = PanelUi::default();
+        ui.symbols_show_map = true;
+        let rows = content(&make_ctx(&FrameModel::default(), &ui));
+        let hint = rows.last().expect("map hints");
+        let Line::Segs(segs) = &hint.line else {
+            panic!("map hint row should contain segments");
+        };
+        let hint_text = segs.iter().map(|seg| seg.text.as_str()).collect::<String>();
+        assert!(hint_text.contains("outline"));
+        assert!(!hint_text.contains("copy JSON"));
     }
 
     #[test]
