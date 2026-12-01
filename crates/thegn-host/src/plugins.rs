@@ -316,6 +316,52 @@ struct RespawnTimers<P> {
     cv: Condvar,
 }
 
+#[derive(Default)]
+struct RetryTimers {
+    next_id: AtomicU64,
+    pending: Mutex<BTreeMap<String, RetryTimer>>,
+}
+
+struct RetryTimer {
+    id: u64,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+impl RetryTimers {
+    fn replace(&self, plugin: &str) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel, canceled) = tokio::sync::oneshot::channel();
+        if let Some(previous) =
+            lock(&self.pending).insert(plugin.to_string(), RetryTimer { id, cancel })
+        {
+            let _ = previous.cancel.send(());
+        }
+        (id, canceled)
+    }
+
+    fn cancel(&self, plugin: &str) {
+        if let Some(timer) = lock(&self.pending).remove(plugin) {
+            let _ = timer.cancel.send(());
+        }
+    }
+
+    fn close(&self) {
+        for timer in std::mem::take(&mut *lock(&self.pending)).into_values() {
+            let _ = timer.cancel.send(());
+        }
+    }
+
+    fn finish(&self, plugin: &str, id: u64) -> bool {
+        let mut pending = lock(&self.pending);
+        if pending.get(plugin).is_some_and(|timer| timer.id == id) {
+            pending.remove(plugin);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl<P> Default for RespawnTimers<P> {
     fn default() -> Self {
         Self {
@@ -596,6 +642,7 @@ pub(crate) struct PluginsHost {
     one_shot_gate: OneShotGate,
     state_anchor: PathBuf,
     respawns: Arc<RespawnTimers<LoadedPlugin>>,
+    retry_timers: Arc<RetryTimers>,
     retry_runtime: tokio::runtime::Handle,
 }
 
@@ -618,6 +665,7 @@ pub(crate) fn spawn_plugins_host(
     let disabled: Disabled = Arc::new(Mutex::new(Default::default()));
     let one_shot_gate = OneShotGate::default();
     let respawns = Arc::new(RespawnTimers::default());
+    let retry_timers = Arc::new(RetryTimers::default());
     let state_anchor = thegn_core::util::xdg_state_home().join("thegn");
     let host = PluginsHost {
         generation,
@@ -630,6 +678,7 @@ pub(crate) fn spawn_plugins_host(
         one_shot_gate: one_shot_gate.clone(),
         state_anchor: state_anchor.clone(),
         respawns,
+        retry_timers,
         retry_runtime: tokio::runtime::Handle::current(),
     };
     let spawn = thegn_core::thread_name::try_spawn_named("thegn-plugins", move || {
@@ -703,10 +752,36 @@ impl PluginsHost {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let stop = self.stop.clone();
+        let disabled = self.disabled.clone();
+        let retry_timers = self.retry_timers.clone();
+        let id = plugin.spec.manifest.id.as_str().to_string();
+        let (timer_id, canceled) = {
+            let disabled = lock(&disabled);
+            if stop.is_stopped() || disabled.contains(&id) {
+                return;
+            }
+            retry_timers.replace(&id)
+        };
+        // Pair registration with the check above: shutdown/disable may have
+        // started while this timer was being installed.
+        if stop.is_stopped() || lock(&disabled).contains(&id) {
+            retry_timers.cancel(&id);
+            return;
+        }
         self.retry_runtime.spawn(async move {
-            tokio::time::sleep(delay).await;
-            if stop.is_stopped() {
-                tracing::debug!(target: "thegn::plugin", "delayed restart canceled because plugin host stopped");
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = canceled => {
+                    tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart canceled");
+                    return;
+                },
+            }
+            if !retry_timers.finish(&id, timer_id) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart superseded by a newer retry");
+                return;
+            }
+            if stop.is_stopped() || lock(&disabled).contains(&id) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart canceled because plugin is disabled or host stopped");
                 return;
             }
             if let Err(send_error) = tx.send(PluginMsg::RetryRespawn { plugin }) {
@@ -833,6 +908,7 @@ impl PluginsHost {
     pub(crate) fn set_disabled(&self, plugin: &str) {
         lock(&self.disabled).insert(plugin.to_string());
         self.respawns.cancel(plugin);
+        self.retry_timers.cancel(plugin);
         if let Some(session) = lock(&self.sessions).get(plugin) {
             session.session.kill();
         }
@@ -840,8 +916,10 @@ impl PluginsHost {
 
     /// Best-effort `deactivate` + kill on every resident session. Idempotent.
     pub(crate) fn shutdown(&self) {
+        let was_stopped = self.stop.stop();
         self.respawns.close();
-        if self.stop.stop() {
+        self.retry_timers.close();
+        if was_stopped {
             return;
         }
         let sessions = std::mem::take(&mut *lock(&self.sessions));
@@ -1714,6 +1792,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();
@@ -1781,6 +1860,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime,
         };
         let mut spec = example_spec();
@@ -1817,6 +1897,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime,
         };
         let mut spec = example_spec();
@@ -1833,6 +1914,60 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
 
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn superseded_retry_timer_cannot_claim_completion() {
+        let timers = RetryTimers::default();
+        let (first_id, _first_canceled) = timers.replace("p");
+        let (second_id, _second_canceled) = timers.replace("p");
+
+        assert!(!timers.finish("p", first_id));
+        assert_eq!(
+            lock(&timers.pending).get("p").map(|timer| timer.id),
+            Some(second_id)
+        );
+        assert!(timers.finish("p", second_id));
+        assert!(lock(&timers.pending).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_plugin_cancels_pending_worker_start_retry() {
+        let runtime = tokio::runtime::Handle::current();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = plugin_channel();
+        let host = PluginsHost {
+            generation: 0,
+            stop: Arc::new(StopSignal::default()),
+            supervisor: ResidentSupervisor::new(runtime.clone()),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            disabled: Arc::new(Mutex::new(Default::default())),
+            tx,
+            waker,
+            one_shot_gate: OneShotGate::default(),
+            state_anchor: PathBuf::new(),
+            respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
+            retry_runtime: runtime,
+        };
+        let mut spec = example_spec();
+        spec.manifest.id = PluginId::new("p");
+        let plugin = LoadedPlugin {
+            spec,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+
+        host.retry_respawn_after_worker_start_failure(plugin, Duration::from_secs(5));
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&host.retry_timers.pending).len(), 1);
+
+        host.set_disabled("p");
+        tokio::task::yield_now().await;
+        assert!(lock(&host.retry_timers.pending).is_empty());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
     }
 
@@ -2114,6 +2249,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         });
 
@@ -2473,6 +2609,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();
@@ -2522,6 +2659,7 @@ mod tests {
             one_shot_gate: gate.clone(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let tickets: Vec<_> = (0..MAX_INFLIGHT_ONE_SHOTS)
@@ -3518,6 +3656,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();
