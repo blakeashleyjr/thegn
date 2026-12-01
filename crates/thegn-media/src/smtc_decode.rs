@@ -93,6 +93,26 @@ pub(crate) fn snapshot_caps(base: MediaCaps, session: SessionCaps) -> MediaCaps 
     }
 }
 
+/// Capabilities that are safe to report before observing a live SMTC session
+/// and successfully establishing its event subscriptions. Session-specific
+/// controls are added by `snapshot_caps`; signals remain disabled until the
+/// backend can tie that claim to live subscriptions.
+pub(crate) fn base_caps() -> MediaCaps {
+    MediaCaps {
+        shuffle: false,
+        loop_mode: false,
+        volume: false,
+        playlists: false,
+        signals: false,
+        seek: false,
+        art: false,
+        queue: false,
+        abs_volume: false,
+        chapters: false,
+        fullscreen: false,
+    }
+}
+
 /// Decode timeline ticks, dropping a corrupt position beyond a known end.
 pub(crate) fn timeline(
     position_ticks: Option<i64>,
@@ -540,6 +560,11 @@ mod tests {
                 fullscreen: true,
             }
         );
+    }
+
+    #[test]
+    fn base_caps_do_not_advertise_unobserved_session_controls_or_signals() {
+        assert_eq!(base_caps(), MediaCaps::default());
     }
 
     #[test]

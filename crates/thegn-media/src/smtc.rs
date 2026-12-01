@@ -37,8 +37,8 @@ use crate::MediaWatch;
 use crate::model::{LoopMode, MediaState};
 use crate::smtc_decode::{
     BindState, ControlFlags, accepted, decode_metadata, lock_unpoisoned, loop_from_repeat,
-    loop_to_repeat, manager_unavailable, playback_state_from_status, register_pair, seek_target,
-    session_caps, session_lookup_error, snapshot_caps, timeline,
+    base_caps, loop_to_repeat, manager_unavailable, playback_state_from_status, register_pair,
+    seek_target, session_caps, session_lookup_error, snapshot_caps, timeline,
 };
 use crate::{MediaBackend, MediaCaps, MediaError, MediaSnapshot};
 
@@ -82,12 +82,11 @@ fn worker() -> Result<&'static crate::smtc_worker::OpWorker, MediaError> {
 pub struct Smtc;
 
 impl Smtc {
-    /// Probe that the session manager is obtainable; `None` ⇒ media inert.
+    /// Create the backend without probing the manager. Manager failures must be
+    /// returned by snapshot/control operations instead of being collapsed into
+    /// an absent backend during resolution.
     pub async fn connect() -> Option<Self> {
-        let ok = run_blocking(|| Ok(manager().is_ok()))
-            .await
-            .unwrap_or(false);
-        ok.then_some(Smtc)
+        Some(Smtc)
     }
 
     /// Subscribe to SMTC session/playback events for push updates. Rebinds to the
@@ -275,22 +274,11 @@ impl MediaBackend for Smtc {
         })
     }
 
-    /// Static pre-snapshot upper bound; `snapshot_with_caps` reports live
-    /// session shuffle, repeat and seek support.
+    /// Static pre-snapshot capabilities are conservative. The snapshot adds
+    /// controls read from its exact current session; signals are not advertised
+    /// here because this synchronous method cannot prove subscriptions are live.
     fn caps(&self) -> MediaCaps {
-        MediaCaps {
-            shuffle: true,
-            loop_mode: true,
-            volume: false,
-            playlists: false,
-            signals: true, // push via CurrentSessionChanged/PlaybackInfoChanged
-            seek: true,
-            art: false,
-            queue: false,
-            abs_volume: false,
-            chapters: false,
-            fullscreen: false,
-        }
+        base_caps()
     }
 }
 
