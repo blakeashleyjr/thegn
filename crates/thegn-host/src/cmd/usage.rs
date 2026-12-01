@@ -1,10 +1,12 @@
-//! `thegn usage [--json] [--tokens]` — the per-account AI usage snapshot the
-//! overlay and statusbar badge show, for scripts and terminals.
+//! `thegn usage [--json] [--tokens]` — an offline per-account AI usage
+//! snapshot, for scripts and terminals.
 //!
-//! Read-only client of [`thegn_svc::usage::gather`], the same call the UI
-//! makes: it obeys `[usage] enabled` and `[usage] allow_network` and never
-//! errors (an unreadable account is a row with a note). No credential is read
-//! or printed here; every field below already lives on `AccountUsage`.
+//! Read-only, offline client of [`thegn_svc::usage::gather`]. It obeys
+//! `[usage] enabled` and never makes live provider requests, even when the UI
+//! has `[usage] allow_network` enabled. Network-only providers therefore show
+//! unavailable unless their usage is available from a local source. No
+//! credential is printed here; every field below already lives on
+//! `AccountUsage`.
 //!
 //! `--json` emits one document (`UsageReport`) with these stable fields:
 //! - `generated_ms`: epoch ms of the snapshot.
@@ -214,6 +216,19 @@ fn render_tokens(t: &TokensRow) -> String {
     line
 }
 
+/// Gather the CLI snapshot without allowing provider network requests. The UI
+/// may make those requests when the user has opted in, but a read-only CLI
+/// projection must remain safe to run from scripts and shells.
+fn gather_local_snapshot(cfg: &thegn_core::config::UsageConfig) -> Vec<AccountUsage> {
+    thegn_svc::usage::gather(&local_usage_config(cfg))
+}
+
+fn local_usage_config(cfg: &thegn_core::config::UsageConfig) -> thegn_core::config::UsageConfig {
+    let mut local_cfg = cfg.clone();
+    local_cfg.allow_network = false;
+    local_cfg
+}
+
 pub fn run(cfg: &Config, args: Args) -> Result<()> {
     let now_ms = thegn_core::util::now_ms();
     if !cfg.usage.enabled {
@@ -223,7 +238,7 @@ pub fn run(cfg: &Config, args: Args) -> Result<()> {
         outln!("{DISABLED_NOTE}");
         return Ok(());
     }
-    let accounts = thegn_svc::usage::gather(&cfg.usage);
+    let accounts = gather_local_snapshot(&cfg.usage);
     let tokens = if args.tokens {
         thegn_svc::usage::token_rollup(&cfg.usage)
             .as_ref()
@@ -375,5 +390,16 @@ mod tests {
         assert!(!a.json && a.tokens);
         let a = parse(&["thegn", "usage", "--json", "--tokens"]);
         assert!(a.json && a.tokens);
+    }
+
+    #[test]
+    fn cli_snapshot_disables_network_even_when_ui_consent_is_enabled() {
+        let cfg = thegn_core::config::UsageConfig {
+            allow_network: true,
+            ..thegn_core::config::UsageConfig::default()
+        };
+        let local_cfg = local_usage_config(&cfg);
+        assert!(cfg.allow_network, "the configured UI consent is preserved");
+        assert!(!local_cfg.allow_network, "the CLI gather is always offline");
     }
 }

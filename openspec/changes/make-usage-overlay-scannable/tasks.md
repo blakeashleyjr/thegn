@@ -37,9 +37,11 @@
       `cap(...)` + `ControlApi` method + HTTP route; gRPC mirror or recorded
       `SURFACE_GAPS` entry; catalog ratchet tests green.
 - [x] 3.2 `thegn usage [--json] [--tokens]`: plain aligned table default, full
-      payload JSON via the one-emitter convention; gather runs via
-      `thegn_svc::usage::gather` (no live fetch flag). Done in
-      `crates/thegn-host/src/cmd/usage.rs` (b150).
+      payload JSON via the one-emitter convention; CLI gather must remain
+      offline even when UI network consent is enabled. Network-only providers
+      report unavailable rather than fetching with saved credentials. Done in
+      `crates/thegn-host/src/cmd/usage.rs` (b150, offline policy tightened in
+      this lane).
 - [ ] 3.3 MCP: the snapshot tool lists under read scope on the write-tools
       branch's gating.
 

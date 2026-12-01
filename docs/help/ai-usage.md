@@ -173,12 +173,18 @@ coarser number and are labelled as such.
 
 ## From the command line
 
-`thegn usage [--json] [--tokens]` prints the same per-account snapshot the
-overlay shows, without the UI. The default is an aligned table: provider,
+`thegn usage [--json] [--tokens]` prints an offline per-account snapshot for
+scripts and terminals. The default is an aligned table: provider,
 account, plan, state, the busiest window's `used %`, and its reset countdown
-(an unavailable account shows its note instead). It gathers exactly as the UI
-does, so `[usage] enabled` and `[usage] allow_network` apply; there is no
-separate live-fetch flag.
+(an unavailable account shows its note instead). `[usage] enabled` applies;
+the command is always offline regardless of `[usage] allow_network`.
+
+Unlike the UI refresh, the CLI is always offline, even when
+`[usage] allow_network = true`: it reads locally available usage sources but
+does not send saved credentials to provider endpoints. Providers whose usage
+is only available from a live endpoint are reported as unavailable. This makes
+the command safe to invoke from scripts without changing the UI's network
+consent setting.
 
 `--tokens` appends the host-wide token totals, with `(floor: N transcripts
 skipped)` when the transcript cap was hit and the totals are a lower bound.
