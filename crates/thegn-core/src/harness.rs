@@ -1098,6 +1098,27 @@ mod tests {
         }
     }
 
+    /// Disposable command-shape fixture: interactive Claude receives the
+    /// captured UUID at launch, and one-shot print resumes that same ID with
+    /// the autonomous user-only settings profile.
+    #[test]
+    fn claude_interactive_and_print_resume_share_the_native_session_id() {
+        let id = "0c1f2d3e-0000-4000-8000-000000000000";
+        let claude = harness("claude").unwrap();
+        let interactive = format!("--session-id {id}");
+        let print_resume = format!(
+            "claude -p {{prompt}} --resume {id} --permission-mode acceptEdits --setting-sources user"
+        );
+        assert_eq!(
+            claude.assign_session_args(id).as_deref(),
+            Some(interactive.as_str())
+        );
+        assert_eq!(
+            claude.headless_resume_template(id).as_deref(),
+            Some(print_resume.as_str())
+        );
+    }
+
     /// The CONTINUE impls yield the id-free continue forms (THE-86) — and no
     /// session id is interpolated anywhere, because there is no id to hold.
     #[test]

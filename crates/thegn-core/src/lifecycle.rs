@@ -865,6 +865,41 @@ mod tests {
     }
 
     #[test]
+    fn stock_session_live_work_scenarios_veto_retirement() {
+        // A Stop hook can still be doing work after the UI appears idle; a
+        // pending draft, approval, or background tool is independently unsafe.
+        let mut stop_hook_working = park_candidate();
+        stop_hook_working.turn_active = true;
+        stop_hook_working.outstanding_work = true;
+        assert_eq!(
+            stock_session_park_blockers(&stop_hook_working),
+            vec![
+                StockSessionParkBlocker::TurnActive,
+                StockSessionParkBlocker::OutstandingWork,
+            ]
+        );
+
+        for (field, expected) in [
+            ("draft", StockSessionParkBlocker::DraftOrPromptPending),
+            ("approval", StockSessionParkBlocker::ApprovalPending),
+            ("background tool", StockSessionParkBlocker::OutstandingWork),
+        ] {
+            let mut candidate = park_candidate();
+            match field {
+                "draft" => candidate.draft_or_prompt_pending = true,
+                "approval" => candidate.approval_pending = true,
+                "background tool" => candidate.outstanding_work = true,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                stock_session_park_blockers(&candidate),
+                vec![expected],
+                "{field} must veto retirement"
+            );
+        }
+    }
+
+    #[test]
     fn focused_terminal_vetoes_automatic_sleep_but_allows_deliberate_park() {
         let mut candidate = park_candidate();
         candidate.terminal_focused = true;
