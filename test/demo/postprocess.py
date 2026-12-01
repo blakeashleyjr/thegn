@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import shlex
 import shutil
 import subprocess
@@ -44,11 +45,15 @@ def parse_recipe(path: Path) -> list[Cue]:
             values = [float(value) for value in fields[1:3]]
         except ValueError as error:
             raise RecipeError(f"{path}:{line_number}: numeric fields are invalid") from error
+        if not all(math.isfinite(value) for value in values):
+            raise RecipeError(f"{path}:{line_number}: numeric fields must be finite")
         if kind == "zoom":
             try:
                 pan_y = float(fields[3])
             except ValueError as error:
                 raise RecipeError(f"{path}:{line_number}: zoom pan-y is invalid") from error
+            if not math.isfinite(pan_y):
+                raise RecipeError(f"{path}:{line_number}: zoom pan-y must be finite")
             zoom, pan_x = values
             if not 1.0 <= zoom <= 3.0:
                 raise RecipeError(f"{path}:{line_number}: zoom must be between 1 and 3")
@@ -76,10 +81,40 @@ def parse_size(value: str) -> tuple[int, int]:
 
 
 def filter_escape(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:").replace("%", "\\%")
+    return text.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
 
 
-def build_filter(cues: list[Cue], width: int, height: int, font_file: str | None) -> str:
+def filter_quote(text: str) -> str:
+    if "'" not in text:
+        return f"'{filter_escape(text)}'"
+    if '"' in text:
+        raise RecipeError("filter values cannot contain both quote characters")
+    escaped = text.replace("\\", "\\\\").replace(":", "\\:")
+    return f'"{escaped}"'
+
+
+def cue_text(cue: Cue) -> str:
+    return cue.text if cue.kind == "caption" else f"KEY  {cue.text}"
+
+
+def write_cue_files(cues: list[Cue], directory: Path) -> dict[int, Path]:
+    files: dict[int, Path] = {}
+    for index, cue in enumerate(cues):
+        if cue.kind == "zoom":
+            continue
+        path = directory / f"cue-{index}.txt"
+        path.write_text(cue_text(cue), encoding="utf-8")
+        files[index] = path
+    return files
+
+
+def build_filter(
+    cues: list[Cue],
+    width: int,
+    height: int,
+    font_file: str | None,
+    text_files: dict[int, Path],
+) -> str:
     zoom = next((cue for cue in cues if cue.kind == "zoom"), Cue())
     filters = [
         f"scale={width}:{height}:force_original_aspect_ratio=decrease",
@@ -92,18 +127,18 @@ def build_filter(cues: list[Cue], width: int, height: int, font_file: str | None
                 f"crop={width}:{height}:x=(iw-ow)*{zoom.pan_x}:y=(ih-oh)*{zoom.pan_y}",
             ]
         )
-    font = f"fontfile='{filter_escape(font_file)}'" if font_file else "font='DejaVu Sans'"
-    for cue in cues:
+    font = f"fontfile={filter_quote(font_file)}" if font_file else "font='DejaVu Sans'"
+    for index, cue in enumerate(cues):
         if cue.kind == "zoom":
             continue
-        text = cue.text if cue.kind == "caption" else f"KEY  {cue.text}"
         colour = "white" if cue.kind == "caption" else "#ffe08a"
         position = "x=80:y=H-th-72" if cue.kind == "caption" else "x=W-tw-80:y=64"
+        text_option = f"textfile={filter_quote(str(text_files[index]))}:expansion=none"
         filters.append(
             "drawtext="
             f"{font}:fontsize={42 if cue.kind == 'caption' else 36}:fontcolor={colour}:"
             f"{position}:box=1:boxcolor=black@0.70:boxborderw=24:"
-            f"text='{filter_escape(text)}':enable='between(t,{cue.start},{cue.end})'"
+            f"{text_option}:enable='between(t,{cue.start},{cue.end})'"
         )
     return ",".join(filters)
 
@@ -136,11 +171,16 @@ def run(args: argparse.Namespace) -> int:
     recipe = Path(args.recipe)
     cues = parse_recipe(recipe)
     width, height = parse_size(args.size)
-    video_filter = build_filter(cues, width, height, args.font_file)
     source = Path(args.input)
     output = Path(args.output)
     if args.dry_run:
         source_label = "<temporary.gif>" if source.suffix.lower() == ".cast" else str(source)
+        text_files = {
+            index: Path("<temporary.cues>") / f"cue-{index}.txt"
+            for index, cue in enumerate(cues)
+            if cue.kind != "zoom"
+        }
+        video_filter = build_filter(cues, width, height, args.font_file, text_files)
         if source.suffix.lower() == ".cast":
             print(f"agg {shlex.quote(str(source))} <temporary.gif>")
         print(" ".join(shlex.quote(part) for part in ffmpeg_command(Path(source_label), output, video_filter)))
@@ -159,6 +199,8 @@ def run(args: argparse.Namespace) -> int:
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             raise RecipeError("ffmpeg is required for post-processing")
+        text_files = write_cue_files(cues, Path(temporary))
+        video_filter = build_filter(cues, width, height, args.font_file, text_files)
         command = ffmpeg_command(source, output, video_filter)
         command[0] = ffmpeg
         subprocess.run(command, check=True)
@@ -176,14 +218,34 @@ def selftest() -> int:
     if [cue.kind for cue in parsed] != ["zoom", "caption", "key", "caption", "key"]:
         print("postprocess selftest failed: checked-in recipe shape changed", file=sys.stderr)
         return 1
+    with tempfile.TemporaryDirectory(prefix="thegn-demo-recipe-selftest-") as directory:
+        invalid = Path(directory) / "invalid.tsv"
+        invalid.write_text("caption\tnan\t1\tbad\n", encoding="utf-8")
+        try:
+            parse_recipe(invalid)
+        except RecipeError as error:
+            if "finite" not in str(error):
+                print("postprocess selftest failed: non-finite cue was misreported", file=sys.stderr)
+                return 1
+        else:
+            print("postprocess selftest failed: non-finite cue was accepted", file=sys.stderr)
+            return 1
     sample = [
         Cue("zoom", zoom=1.08, pan_x=0.5, pan_y=0.4),
         Cue("caption", start=0, end=2, text="A:B 100%"),
         Cue("key", start=0, end=1, text="Alt+W"),
     ]
-    rendered = build_filter(sample, 1280, 720, None)
-    checks = ["crop=1280:720", "drawtext=font='DejaVu Sans'", "A\\:B 100\\%", "KEY  Alt+W"]
-    if any(check not in rendered for check in checks):
+    with tempfile.TemporaryDirectory(prefix="thegn-demo-selftest-") as directory:
+        text_files = write_cue_files(sample, Path(directory))
+        rendered = build_filter(sample, 1280, 720, None, text_files)
+        checks = [
+            "crop=1280:720",
+            "drawtext=font='DejaVu Sans'",
+            "textfile=",
+            "expansion=none",
+        ]
+        file_contents = [path.read_text(encoding="utf-8") for path in text_files.values()]
+    if any(check not in rendered for check in checks) or file_contents != ["A:B 100%", "KEY  Alt+W"]:
         print("postprocess selftest failed", file=sys.stderr)
         return 1
     print("postprocess selftest ok")
