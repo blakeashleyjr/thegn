@@ -10,13 +10,13 @@
 //! client mirrors `LspClient` (atomic id + `HashMap<id,Sender>` correlation +
 //! reader thread). The protocol is intentionally tiny: a generic `exec`
 //! (the workhorse — git/gh/cli/tasks all ride it, host-side parsers unchanged),
-//! plus `proc.list` and the streaming `fs.watch` (added next).
+//! plus bounded `fs.read`, `proc.list` and streaming `fs.watch`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -265,6 +265,21 @@ struct WatchParams {
     watch_id: u64,
 }
 #[derive(Serialize, Deserialize)]
+struct ReadParams {
+    path: String,
+    offset: u64,
+    length: usize,
+}
+/// One bounded byte range read from the filesystem owned by this bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsChunk {
+    pub offset: u64,
+    pub total_len: u64,
+    /// Change hint for this opened file; not a unique file or placement id.
+    pub modified_ns: Option<u128>,
+    pub bytes: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
 struct ProcParams {
     paths: Vec<String>,
 }
@@ -283,6 +298,9 @@ struct FsEventNote {
 const FS_EVENT_WINDOW: Duration = Duration::from_millis(500);
 const MAX_FS_EVENT_PATHS: usize = 256;
 const MAX_FS_EVENT_PATH_BYTES: usize = 64 * 1024;
+/// One `fs.read` reply is small enough for a browser range request and bounded
+/// even when a caller asks for more.
+pub const MAX_FS_READ_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct PendingFsEvent {
@@ -822,6 +840,24 @@ impl BridgeClient {
             return Err(e);
         }
         Ok(rx)
+    }
+
+    /// Read one byte range from the exact filesystem served by this bridge.
+    /// A disconnected bridge errors; callers must not retry against a local
+    /// path with the same spelling. The response includes the opened file's
+    /// length and modification timestamp as a change hint; the timestamp is
+    /// not a unique file identity.
+    pub fn read_range(&self, path: &str, offset: u64, length: usize) -> Result<FsChunk> {
+        if length == 0 || length > MAX_FS_READ_BYTES {
+            bail!("bridge fs.read range must be between 1 and {MAX_FS_READ_BYTES} bytes");
+        }
+        let params = serde_json::to_value(ReadParams {
+            path: path.to_string(),
+            offset,
+            length,
+        })?;
+        serde_json::from_value(self.call_within("fs.read", params, self.read_timeout)?)
+            .context("decode bridge fs.read result")
     }
 
     /// Spawn a long-lived process in the env with streaming stdio — the
@@ -1494,7 +1530,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                         );
                     }
                 }
-                "exec" | "exec.batch" | "proc.list" => {
+                "exec" | "exec.batch" | "proc.list" | "fs.read" => {
                     let (w, worker_cancel) = (writer.clone(), cancel.clone());
                     let req_id = req.id;
                     let expiry_writer = w.clone();
@@ -1504,7 +1540,8 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                             let resp = match req.method.as_str() {
                                 "exec" => exec_response(&req, &worker_cancel),
                                 "exec.batch" => exec_batch_response(&req, &worker_cancel),
-                                _ => proc_response(&req),
+                                "proc.list" => proc_response(&req),
+                                _ => read_response(&req),
                             };
                             write_frame(&w, &resp);
                         },
@@ -1955,6 +1992,60 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
         );
     }
     resp_ok(req.id, results)
+}
+
+fn read_response(req: &Request) -> Response {
+    let params: ReadParams = match serde_json::from_value(req.params.clone()) {
+        Ok(params) => params,
+        Err(error) => return resp_err(req.id, format!("bad fs.read params: {error}")),
+    };
+    if params.length == 0 || params.length > MAX_FS_READ_BYTES {
+        return resp_err(
+            req.id,
+            format!("fs.read length must be between 1 and {MAX_FS_READ_BYTES} bytes"),
+        );
+    }
+    let result = (|| -> Result<FsChunk> {
+        let mut file = thegn_core::fsperm::open_regular_file_nofollow(Path::new(&params.path))
+            .with_context(|| format!("open remote file for fs.read: {}", params.path))?;
+        let before = file.metadata().context("stat opened fs.read file")?;
+        let total_len = before.len();
+        if params.offset > total_len {
+            bail!("fs.read offset exceeds file length");
+        }
+        let modified_ns = before
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        file.seek(SeekFrom::Start(params.offset))?;
+        let available = total_len.saturating_sub(params.offset);
+        let count = params
+            .length
+            .min(usize::try_from(available).unwrap_or(usize::MAX));
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes)
+            .context("read remote fs.read range")?;
+        let after = file.metadata().context("restat opened fs.read file")?;
+        let after_modified_ns = after
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        if after.len() != total_len || after_modified_ns != modified_ns {
+            bail!("fs.read file changed while its range was being read");
+        }
+        Ok(FsChunk {
+            offset: params.offset,
+            total_len,
+            modified_ns,
+            bytes,
+        })
+    })();
+    match result {
+        Ok(chunk) => resp_ok(req.id, chunk),
+        Err(error) => resp_err(req.id, format!("fs.read failed: {error:#}")),
+    }
 }
 
 fn proc_response(req: &Request) -> Response {
@@ -2846,6 +2937,33 @@ mod tests {
                 .exec(&["sh", "-c", &format!("echo {i}")], None, &[])
                 .unwrap();
             assert_eq!(r.stdout.trim(), i.to_string());
+        }
+    }
+
+    #[test]
+    fn fs_read_range_roundtrip_preserves_binary_bytes_and_rejects_unsafe_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("document.bin");
+        std::fs::write(&file, [0, 255, 1, 2, 3, 4]).unwrap();
+        let client = connect();
+        let chunk = client.read_range(file.to_str().unwrap(), 2, 3).unwrap();
+        assert_eq!(chunk.offset, 2);
+        assert_eq!(chunk.total_len, 6);
+        assert_eq!(chunk.bytes, [1, 2, 3]);
+        assert!(chunk.modified_ns.is_some());
+        assert!(client.read_range(file.to_str().unwrap(), 7, 1).is_err());
+        assert!(client.read_range(file.to_str().unwrap(), 0, 0).is_err());
+        assert!(
+            client
+                .read_range(file.to_str().unwrap(), 0, MAX_FS_READ_BYTES + 1)
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(client.read_range(link.to_str().unwrap(), 0, 1).is_err());
         }
     }
 
