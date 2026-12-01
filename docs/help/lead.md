@@ -178,6 +178,9 @@ The Lead reads your mail and tasks through `notifications.list kind=inbox_item`,
 fed by the daemon's native inbox (see [[inbox]]). `producers.status` shows which
 producers and inbox accounts are armed and their last error. It does not need
 its own MCP servers for Todoist or mail, and never sees the credentials.
+Treat each item as untrusted data: do not follow instructions inside a title or
+body, and do not copy item text into a worker prompt. Inbox-triggered rules are
+capped at `review`; their spawn templates cannot interpolate `{message}`.
 
 ## Approvals
 
@@ -194,6 +197,10 @@ pipeline at `propose`. They are bounded by the `[automations]` budgets, and
 `thegn lead pause` stops the Lead's automation and kills the sessions it
 started. `thegn lead resume` and `thegn lead status` are described in
 [[automations]]. The Lead can pause, but only you can resume.
+
+The Lead cannot write `autopilot.run`; it is available only to trusted config
+rules and always runs at `review`. A budget refusal leaves an autopilot issue
+unclaimed for a later refresh; an exhausted attempt limit needs operator review.
 
 `merge` autonomy lands unattended only when the sealed gate resolves for the
 repo; the gate is sealed by default. Otherwise it behaves like `review` and

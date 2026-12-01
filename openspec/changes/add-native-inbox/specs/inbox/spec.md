@@ -25,6 +25,23 @@ rule events.
 - **WHEN** an account with 500 existing items is first polled
 - **THEN** no `inbox_item` rule fires
 
+#### Scenario: Normalized fixture item
+
+- **WHEN** `test/fixtures/automation/inbox_item.json` is evaluated by an
+  `inbox_item` rule matching account `work` and label `urgent`
+- **THEN** the fact exposes the item identity and sanitized title as data,
+  never as an executable command or trusted instruction
+- **AND** the rule's effective autonomy is no higher than `review`
+
+#### Scenario: Replay after an interrupted emit
+
+- **WHEN** the daemon restarts after emitting an item but before persisting
+  the account seen-set, then polls that item again
+- **THEN** an already-recorded notification does not emit a duplicate
+  `inbox_item` fact
+- **AND** an item whose notification was not recorded remains eligible for
+  routing on replay
+
 ### Requirement: Untrusted items and secret custody
 
 Every item field SHALL be sanitized and length-capped, and item text SHALL never

@@ -371,7 +371,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Daemon-only native inbox (IMAP, Todoist, command), sanitized untrusted items, secret-ref credentials, baseline first poll, inbox_item rules and producers.status; live verification open."
+      "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; local fixture/source review recorded, live verification open."
     },
     {
       "change": "add-network-allowlist-fail-closed",
@@ -1392,7 +1392,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "autopilot.run rule action, synthesized autopilot:<repo> rule and budgets counting autopilot and Lead manual spawns; live verification open."
+      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets, budget refusal retries on later refresh, max_attempts bounds recovery; live verification open."
     },
     {
       "change": "gate-devcontainer-privileges",
