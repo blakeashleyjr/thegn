@@ -32,10 +32,11 @@ ignore = [
   # enabled by release and Nix builds. A proc-macro with no runtime surface and
   # no safe upgrade. Drop when the netlink crates move off paste.
   "RUSTSEC-2024-0436", # paste unmaintained (via iroh → netlink-packet-core)
-  # zbus 4.x (via keyring 3 → secret-service 4) and 5.x (thegn-host/thegn-media)
-  # are flagged (zbus_names/zvariant/zvariant_derive unmaintained); the successor
-  # is zbus 6's `wire` module; blocked on secret-service 6 stable and a zbus 6
-  # port (THE-2059 follow-up). Notice only.
+  # zbus 5.x (thegn-host/thegn-media and keyring 4 →
+  # zbus-secret-service-keyring-store 1 → secret-service 5) is flagged
+  # (zbus_names/zvariant/zvariant_derive unmaintained); zbus 6 absorbed those
+  # crates. Remove after the store adopts secret-service 6 and direct zbus users
+  # are ported (THE-2059 follow-up). Notice only.
   "RUSTSEC-2026-0370", # zvariant unmaintained
   "RUSTSEC-2026-0371", # zbus_names unmaintained
   "RUSTSEC-2026-0372", # zvariant_derive unmaintained
