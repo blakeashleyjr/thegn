@@ -3564,10 +3564,7 @@ timeout_secs = 5
                 },
             )
             .unwrap_err();
-        assert_eq!(
-            unsupported_io,
-            PluginApiError::UnsupportedIo("file".into())
-        );
+        assert_eq!(unsupported_io, PluginApiError::UnsupportedIo("file".into()));
         assert_eq!(
             runtime.audit_log().len(),
             audit_entries_before_io,
@@ -3611,13 +3608,12 @@ timeout_secs = 5
         );
 
         let audit = runtime.audit_log();
-        assert!(audit.iter().any(|entry| {
-            entry.plugin == plugin
-                && entry.capability == Capability::new("network", "api.example.com")
-                && entry.operation == "io.network"
-                && entry.decision == AuditDecision::Granted
-                && entry.timestamp_ms > 0
-        }));
+        assert!(
+            audit
+                .iter()
+                .all(|entry| !entry.operation.starts_with("io.")),
+            "unsupported I/O must not create an audit entry: {audit:?}"
+        );
         assert!(audit.iter().any(|entry| {
             entry.capability == Capability::new("host", "sessions.kill")
                 && entry.operation == "host.call"
