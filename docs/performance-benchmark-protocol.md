@@ -11,6 +11,9 @@ remaining fixtures and release-profile numbers still require human-run compariso
 THE-667 will integrate the regression gate, and THE-668 will freeze the comparison
 baseline and set final values.
 
+THE-665's current scheduling findings, platform limits, and remaining measurements
+are recorded in [the thread scheduling review](thread-scheduling-review.md).
+
 The existing metric definitions in [performance-metrics.md](performance-metrics.md)
 remain authoritative. In particular, rollup histogram percentiles are lower bucket
 edges, zero represents 0–1 µs, and sample counts must be reported. Do not compare
