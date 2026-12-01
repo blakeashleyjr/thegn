@@ -67,3 +67,25 @@ x86_64-pc-windows-gnu` passes and compiles the non-Unix `taskkill` branch. It
   warning.
 - Review commit creation was retried and remains blocked by the read-only
   shared Git worktree index.
+
+## THE-251D review follow-up
+
+- Base `4946e4af27` contains the Unix `thegn-proc` lifecycle runner,
+  projection mount/refresh/unmount integration, and projection
+  cancellation/rollback tests described in the previous lane report.
+- Review found that Windows post-termination settlement marked the group
+  `Terminated` once only the leader was reaped, even when Job Object members
+  remained. The runner now waits within `Limits::kill_settle` for both leader
+  reap and Job Object emptiness, otherwise reporting `Survivors`.
+- Updated the `Containment` API docs and this change's sandbox delta spec for
+  Windows Job Object ownership and bounded settlement.
+- `rustfmt --edition 2024 --check`, `git diff --check`, and
+  `python3 scripts/delivery_state.py validate` pass.
+- Mac bridge check, clippy, and targeted nextest attempts could not ship the
+  base because `ws-mac-1` did not resolve. No local Cargo/Nix build was run.
+  Windows-target compilation and runtime behavior remain unverified.
+- Strict OpenSpec validation is unavailable (`openspec` is not installed).
+  CodeGraph index sync failed (extractor changed / SQLite lock); callers were
+  traced with `rg`. AgentMemory was not exposed in this session.
+- The state directory printed by `just agent-context THE-251` is on a
+  read-only filesystem, so this review note is retained here.

@@ -631,6 +631,7 @@ fn run_inner(
             run.leader = Leader::ReapFailed(error);
         }
         let settle = Instant::now();
+        let mut leader_reaped = false;
         loop {
             match child
                 .as_mut()
@@ -639,20 +640,25 @@ fn run_inner(
             {
                 Ok(Some(exit)) => {
                     status = Some(exit);
-                    run.group = GroupState::Terminated;
-                    break;
+                    leader_reaped = true;
                 }
-                Ok(None) if settle.elapsed() < limits.kill_settle => thread::sleep(POLL_INTERVAL),
-                Ok(None) => {
-                    run.group = GroupState::Survivors;
-                    break;
-                }
+                Ok(None) => {}
                 Err(error) => {
                     run.leader = Leader::ReapFailed(error);
                     run.group = GroupState::Survivors;
                     break;
                 }
             }
+            let group_empty = group.is_empty();
+            if leader_reaped && group_empty {
+                run.group = GroupState::Terminated;
+                break;
+            }
+            if settle.elapsed() >= limits.kill_settle {
+                run.group = GroupState::Survivors;
+                break;
+            }
+            thread::sleep(POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())));
         }
     }
     if let Some(exit) = status {

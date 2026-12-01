@@ -206,9 +206,10 @@ fn aggregate_fit(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Containment {
-    /// Own process group (unix). The supervisor proves emptiness using platform process state
-    /// while retaining a safe group identity for signalling; Linux uses reap-then-probe plus a
-    /// `/proc` fallback, while macOS excludes zombie-only members through libproc.
+    /// Own process container (Unix process group or Windows Job Object). The supervisor proves
+    /// emptiness using platform process state while retaining a safe container identity for
+    /// signalling; Linux uses reap-then-probe plus a `/proc` fallback, while macOS excludes
+    /// zombie-only members through libproc.
     ProcessGroup,
     /// Direct child only (non-unix platforms without a native process container).
     DirectChildOnly,
