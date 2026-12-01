@@ -4202,6 +4202,7 @@ config_enum! {
         Warn = "warn",
     } default = Fail;
 }
+impl std::error::Error for ShareOnError {}
 config_enum! {
     /// Who a share is for — the intent the reach-picker offers. Each maps to a
     /// provider via the `[share] public`/`team`/`peer` keys.

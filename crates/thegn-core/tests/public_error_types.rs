@@ -14,6 +14,8 @@ fn public_error_types_implement_std_error() {
     assert_error::<thegn_core::proxy::attribution::AttrError>();
     assert_error::<thegn_core::mcp::protocol::JsonRpcError>();
     assert_error::<thegn_core::config_repo::RepoOverlayParseError>();
+    assert_error::<thegn_core::config::ShareOnError>();
+    assert_error::<thegn_core::config::VpnOnError>();
 }
 
 #[test]
