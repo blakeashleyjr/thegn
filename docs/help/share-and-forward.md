@@ -104,9 +104,16 @@ secret passed through `extra_args` to `[share.bore] secret` instead.
 ## Auto port forwards (`[forward]`)
 
 For sandboxed worktrees ([[sandboxing]]), dev-server ports detected inside
-the local container sandbox (podman or docker) are forwarded to the host for
-local browser preview. `bind` defaults to loopback; a non-loopback bind is
-refused unless `[forward] allow_external_bind = true`. The **system → forward** section lists the
+the local container sandbox (podman or docker) are forwarded to the Thegn
+process host for local browser preview. `bind` defaults to loopback; a
+non-loopback bind is refused unless `[forward] allow_external_bind = true`.
+This route is supported for local container sandboxes only. SSH/Mosh,
+Kubernetes, and managed-provider worktrees do not currently get a private
+browser-client forward from their placement to the reviewer’s machine. A
+`localhost` URL always names the machine where the browser runs; a service’s
+remote loopback URL is not a client-reachable preview. Use the provider’s own
+authorized forwarding workflow or open the app from a browser on that host.
+The **system → forward** section lists the
 active forwards: `↵` copies the preview URL, `o` opens it, `n` starts
 watching a port, `a` adds a container port (the host port is auto-picked within
 `[forward]`'s range and the bind host follows `[forward]`), and `x` removes a
