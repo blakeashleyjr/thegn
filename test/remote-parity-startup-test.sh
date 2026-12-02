@@ -58,7 +58,7 @@ rc=$?
 set -e
 [ "$rc" -eq 97 ]
 grep -Fq "PROVIDER=ssh" "$TMP/stable.out"
-! grep -Fq "THEGN_CHANNEL=dev is required" "$TMP/stable.out"
+if grep -Fq "THEGN_CHANNEL=dev is required" "$TMP/stable.out"; then exit 1; fi
 grep -Fq "thegn env set box" "$stable_calls"
 
 echo "remote-parity-startup-test: PASS"

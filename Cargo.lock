@@ -3593,6 +3593,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7741,6 +7747,7 @@ dependencies = [
  "schemars",
  "serde",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -7800,9 +7807,11 @@ dependencies = [
 name = "thegn-guest-proto"
 version = "0.1.0"
 dependencies = [
+ "hmac 0.12.1",
  "prost",
  "prost-build",
  "protox",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7885,7 +7894,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-jobs"
-version = "0.1.0"
+version = "0.1.0-alpha.155"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -7896,8 +7905,10 @@ dependencies = [
 name = "thegn-lease"
 version = "0.1.0"
 dependencies = [
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -8479,10 +8490,19 @@ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "bitflags 2.13.1",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
