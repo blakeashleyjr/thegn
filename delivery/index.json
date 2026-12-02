@@ -538,12 +538,12 @@
     },
     {
       "change": "add-safe-upgrade",
-      "lifecycle": "delivered-awaiting-archive",
+      "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
       "summary": "Explain a stale daemon that blocks a schema migration, offer a safe restart, and back up the database before every forward migration.",
-      "delivered_at": "2026-11-24"
+      "archive_path": "openspec/changes/archive/2026-12-02-add-safe-upgrade/"
     },
     {
       "change": "add-sandbox-policy-engine",
@@ -2652,12 +2652,12 @@
     },
     {
       "change": "ship-release-bridge",
-      "lifecycle": "delivered-awaiting-archive",
+      "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
       "summary": "Ship the static Linux musl resident bridge with every release archive and package so Sprites and Vercel panes work from a release install.",
-      "delivered_at": "2026-11-24"
+      "archive_path": "openspec/changes/archive/2026-12-02-ship-release-bridge/"
     },
     {
       "change": "ship-sprites-vercel-on-stable",
@@ -2751,12 +2751,12 @@
     },
     {
       "change": "stable-fleet-and-env-wizard",
-      "lifecycle": "delivered-awaiting-archive",
+      "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
       "summary": "Stable-channel fleet list/cost/inspect for Sprites and Vercel, and a new-environment wizard that offers only channel-allowed providers.",
-      "delivered_at": "2026-11-24"
+      "archive_path": "openspec/changes/archive/2026-12-02-stable-fleet-and-env-wizard/"
     },
     {
       "change": "stable-ssh-env-host-resolution",
