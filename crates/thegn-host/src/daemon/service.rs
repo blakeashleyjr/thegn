@@ -1860,6 +1860,14 @@ impl DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
+            if let Some(launch) = spec.agent.as_ref() {
+                thegn_core::identity::validate_path_identity_name(
+                    &launch.agent,
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
@@ -4657,6 +4665,14 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
         let cfg = self.config.clone();
         Box::pin(async move {
+            if let Some(env_name) = req.env_name.as_deref() {
+                thegn_core::identity::validate_path_identity_name(
+                    env_name,
+                    "execution env name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             if let Some(env_name) = req.env_name.as_deref()
                 && !cfg.env.contains_key(env_name)
             {
@@ -4708,6 +4724,8 @@ impl ControlApi for DaemonService {
                     ));
                 }
             };
+            thegn_core::git_operand::branch_name(&seed)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
             let join = |e: tokio::task::JoinError| {
                 ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
@@ -6976,6 +6994,21 @@ mod tests {
             }
             error => panic!("expected plugin issue refusal, got {error:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn worktree_create_rejects_option_like_branch_before_repository_work() {
+        let (svc, _rx) = service(0);
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                branch: Some("--help".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name")),
+            "option-like branch reached repository lookup: {result:?}"
+        );
     }
 
     #[tokio::test]

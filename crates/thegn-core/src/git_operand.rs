@@ -9,10 +9,6 @@
 
 use std::fmt;
 
-/// Longest operand accepted (git's own ref-path limit is far larger; this is
-/// a sanity bound against pathological input).
-const MAX_LEN: usize = 1024;
-
 /// Why an operand was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperandError {
@@ -40,19 +36,9 @@ fn err(kind: &'static str, s: &str, reason: &'static str) -> OperandError {
 
 /// Checks shared by every operand kind.
 fn common(kind: &'static str, s: &str) -> Result<(), OperandError> {
-    if s.is_empty() {
-        return Err(err(kind, s, "empty"));
-    }
-    if s.len() > MAX_LEN {
-        return Err(err(kind, s, "too long"));
-    }
-    if s.starts_with('-') {
-        return Err(err(kind, s, "begins with '-' (would be read as an option)"));
-    }
-    if s.chars().any(|c| c.is_control()) {
-        return Err(err(kind, s, "contains a control character"));
-    }
-    Ok(())
+    crate::identity::validate_path_identity_name(s, kind, true)
+        .map(|_| ())
+        .map_err(|_| err(kind, s, "is not a safe path/process operand"))
 }
 
 /// `git check-ref-format` rules for a short branch/tag/remote-branch name.

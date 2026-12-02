@@ -30,6 +30,41 @@ pub const REPOSITORY_ID_BYTES: usize = 32;
 pub const WORKTREE_ID_BYTES: usize = 32;
 pub const WORKTREE_GENERATION_BYTES: usize = 16;
 
+/// Maximum size of an externally supplied path or name identity, in bytes.
+pub const MAX_PATH_IDENTITY_NAME_BYTES: usize = 1024;
+
+/// Validate an untrusted name before it is used to construct a path or a
+/// process operand. Hierarchical names are reserved for Git branch refs.
+pub fn validate_path_identity_name<'a>(
+    name: &'a str,
+    kind: &'static str,
+    hierarchical: bool,
+) -> Result<&'a str, IdentityError> {
+    let invalid = |reason| IdentityError::InvalidInput { kind, reason };
+    if name.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if name.len() > MAX_PATH_IDENTITY_NAME_BYTES {
+        return Err(IdentityError::InputTooLong { kind });
+    }
+    if name.starts_with('-') {
+        return Err(invalid("must not begin with '-'"));
+    }
+    if name.starts_with('/') || std::path::Path::new(name).is_absolute() {
+        return Err(invalid("must not be an absolute path"));
+    }
+    if name.contains("..") {
+        return Err(invalid("must not contain '..'"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid("must not contain control characters"));
+    }
+    if !hierarchical && (name.contains('/') || name.contains('\\')) {
+        return Err(invalid("must be a single path component"));
+    }
+    Ok(name)
+}
+
 /// A bounded, exact byte component in a canonical identity encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BytePart<'a>(&'a [u8]);
@@ -629,6 +664,44 @@ pub fn resolved(id: &IdentityConfig) -> Resolved {
 mod tests {
     use super::*;
     use crate::config::{IdentityConfig, IdentityGh, IdentityGit, IdentityGpg};
+
+    #[test]
+    fn path_identity_name_property_rejects_unsafe_inputs_and_bounds_valid_names() {
+        let valid = ["feature-42", "env_prod", "agent.v2"];
+        for name in valid {
+            assert_eq!(validate_path_identity_name(name, "test", false), Ok(name));
+        }
+
+        for name in [
+            "",
+            "../escape",
+            "a..b",
+            "/tmp/wt",
+            "-branch",
+            "bad\0name",
+            "line\nbreak",
+        ] {
+            assert!(
+                validate_path_identity_name(name, "test", false).is_err(),
+                "accepted unsafe name {name:?}"
+            );
+        }
+        let overlong = "x".repeat(MAX_PATH_IDENTITY_NAME_BYTES + 1);
+        assert!(validate_path_identity_name(&overlong, "test", false).is_err());
+        assert_eq!(
+            validate_path_identity_name("feature/topic", "branch", true),
+            Ok("feature/topic")
+        );
+        assert!(validate_path_identity_name("feature/topic", "agent", false).is_err());
+
+        for control in (0..=31).chain(std::iter::once(127)) {
+            let name = format!("safe{}name", char::from(control));
+            assert!(
+                validate_path_identity_name(&name, "test", false).is_err(),
+                "accepted control byte {control}"
+            );
+        }
+    }
 
     #[test]
     fn resolve_finds_defined_and_misses_unknown() {

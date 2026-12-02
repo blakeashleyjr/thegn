@@ -328,6 +328,10 @@ pub(crate) fn new_core(
         exact_branch,
         folder,
     } = options;
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let profile = profile
         .as_deref()
         .map(thegn_core::sandbox_pin::parse_pin)
@@ -375,6 +379,7 @@ pub(crate) fn new_core(
         None => worktree::branch_name_checked(&root, name.as_deref(), cfg)
             .map_err(anyhow::Error::msg)?,
     };
+    thegn_core::git_operand::branch_name(&branch).map_err(anyhow::Error::new)?;
     let base = match base.filter(|b| !b.trim().is_empty()) {
         Some(base) => base,
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
@@ -2338,6 +2343,26 @@ mod folder_tests {
         assert!(exact_branch_name(Some("-x"), |_| false).is_err());
         let e = exact_branch_name(Some("tg/x"), |b| b == "tg/x").unwrap_err();
         assert!(e.to_string().contains("conflicts with an existing branch"));
+    }
+
+    #[test]
+    fn wt_new_rejects_unsafe_environment_name_before_repository_lookup() {
+        let error = new_core(
+            &Config::default(),
+            NewOptions {
+                name: Some("feature".into()),
+                repo: None,
+                base: None,
+                env: Some("../outside".into()),
+                profile: None,
+                from_issue: None,
+                exact_branch: false,
+                folder: None,
+            },
+            std::path::Path::new("/"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
     }
 
     #[test]

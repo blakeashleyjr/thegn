@@ -530,6 +530,8 @@ fn agent_dispatch_admit<'a>(
         return Err("`worktree` must be an absolute path".to_string());
     }
     let agent = str_arg(args, "agent").ok_or("missing `agent`")?;
+    thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+        .map_err(|error| error.to_string())?;
     let issue_id = str_arg(args, "issue_id").ok_or("missing `issue_id`")?;
     let prompt = str_arg(args, "prompt").ok_or("missing `prompt`")?;
     let stage = str_arg(args, "stage");
@@ -556,6 +558,8 @@ fn agent_dispatch_admit<'a>(
 }
 
 fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+        .map_err(|error| error.to_string())?;
     if !cfg.env.contains_key(env_name) {
         return Err(format!("unknown execution env `{env_name}`"));
     }
@@ -571,6 +575,12 @@ fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn admit_create_branch(branch: &str) -> Result<(), String> {
+    thegn_core::git_operand::branch_name(branch)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The control call for an issue write. The route reads `repo` and `account`
@@ -798,6 +808,9 @@ async fn fetch_state(
         None
     };
     let create_env = if cap == "worktrees.create" {
+        if let Some(branch) = str_arg(args, "branch") {
+            admit_create_branch(branch)?;
+        }
         str_arg(args, "env")
             .map(|env_name| {
                 admit_exec_env(cfg, env_name)?;
@@ -2235,6 +2248,11 @@ api_key = "mcp-token-sentinel-9e0"
             "issue_id": "linear:THE 2586",
             "prompt": "private task text"
         });
+        let mut unsafe_agent = ok.clone();
+        unsafe_agent["agent"] = serde_json::json!("../worker");
+        let err = super::agent_dispatch_admit(&cfg, &unsafe_agent, false)
+            .expect_err("unsafe agent name");
+        assert!(err.contains("agent name"), "got {err}");
         let err = super::agent_dispatch_admit(&cfg, &ok, false).expect_err("bad identity");
         assert!(err.contains("invalid pipeline issue id"), "got {err}");
         assert!(!err.contains("private task text"), "got {err}");
@@ -2257,6 +2275,8 @@ api_key = "mcp-token-sentinel-9e0"
     fn selected_execution_env_requires_owner_allowlist_and_known_env() {
         let mut cfg = thegn_core::config::Config::default();
         cfg.env.insert("build".into(), Default::default());
+        let unsafe_name = super::admit_exec_env(&cfg, "../build").expect_err("unsafe env name");
+        assert!(unsafe_name.contains("execution env name"), "{unsafe_name}");
         let denied = super::admit_exec_env(&cfg, "build").expect_err("empty allowlist");
         assert!(denied.contains("not allowed"), "{denied}");
         cfg.mcp.serve.allowed_envs.push("build".into());
@@ -2289,6 +2309,13 @@ api_key = "mcp-token-sentinel-9e0"
         assert_eq!(admitted.5, Some("build"));
         assert_eq!(admitted.6.0, "linear:THE-2586");
         assert_eq!(admitted.6.1, root.to_string_lossy());
+    }
+
+    #[test]
+    fn mcp_worktree_create_refuses_option_like_branch_names() {
+        let error = super::admit_create_branch("--help").expect_err("option-like branch");
+        assert!(error.contains("branch name"), "{error}");
+        assert!(super::admit_create_branch("feature/topic").is_ok());
     }
 
     #[test]

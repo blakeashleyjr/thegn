@@ -6,6 +6,28 @@ Adding, discovering, and removing workspaces (git repos and plain directories): 
 
 ## Requirements
 
+### Requirement: Validate worktree creation identities at every entry
+
+The CLI and control API SHALL use one shared validator for externally supplied
+worktree, branch, execution-environment, and agent names before using them to
+construct paths or launch processes. The validator MUST reject empty or
+overlong names, parent traversal (`..`), absolute paths, leading dashes, NUL,
+and newline/control characters. Git branch names MAY contain hierarchy
+separators but MUST also satisfy Git ref-name rules.
+
+#### Scenario: Option-like branch is refused
+
+- **WHEN** a CLI, control API, or MCP worktree-create request supplies a
+  branch beginning with `-`
+- **THEN** the request is rejected before that value reaches a Git or SSH
+  process operand
+
+#### Scenario: Unsafe environment or agent name is refused
+
+- **WHEN** a control API request supplies an environment or agent name with
+  traversal, path, control-character, or size hazards
+- **THEN** the request is rejected before config resolution or process launch
+
 ### Requirement: Create a workspace from a path or git URL
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
