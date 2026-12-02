@@ -225,7 +225,7 @@ fn integrated_flood_completion_and_render_boundaries_keep_progress_and_wakes() {
 
     let start = Instant::now();
     let (producer, mut completion_rx) = tokio::sync::mpsc::unbounded_channel();
-    for seq in 0..WORKSPACE_CLONE_SOURCE.limits.max_msgs * 2 {
+    for seq in 0..WORKSPACE_CLONE_SOURCE.limits.max_msgs * 3 {
         producer.send(seq).expect("completion receiver is live");
     }
 
@@ -268,7 +268,7 @@ fn integrated_flood_completion_and_render_boundaries_keep_progress_and_wakes() {
             break;
         }
     }
-    assert_eq!(seen, (0..64).collect::<Vec<_>>());
+    assert_eq!(seen, (0..96).collect::<Vec<_>>());
 
     // Now complete a genuinely delayed background operation while the loop
     // is between turns. A rendezvous gate makes the ordering deterministic:

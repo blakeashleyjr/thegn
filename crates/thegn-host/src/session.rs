@@ -1550,7 +1550,9 @@ mod tests {
         assert!(tab.apply_op(&SessionOp::FocusPane { pane: 1 }));
         assert!(tab.split_focused(Dir::Col, 3));
 
-        assert_eq!(tab.center.pane_ids(), vec![1, 2, 3]);
+        // Pane 1 was focused for the second split, so pane 3 nests beside it
+        // inside the first child; pane 2 stays the root's second child.
+        assert_eq!(tab.center.pane_ids(), vec![1, 3, 2]);
         assert_eq!(tab.focused_pane, 3);
         let CenterTree::Split {
             dir: Dir::Row,

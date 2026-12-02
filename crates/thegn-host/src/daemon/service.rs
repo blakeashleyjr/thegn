@@ -349,10 +349,15 @@ impl DaemonService {
                         .map(|path| (entry.meta.id.clone(), path))
                 })
                 .collect::<Vec<_>>();
-            (target.flatten(), paths)
+            (target, paths)
         };
+        // A live session with neither worktree nor cwd is still live: it simply
+        // belongs to no registered workspace.
         let Some(target_path) = target_path else {
             return Ok((false, None, BTreeMap::new()));
+        };
+        let Some(target_path) = target_path else {
+            return Ok((true, None, BTreeMap::new()));
         };
         let registered = self
             .with_db(move |db| {
@@ -12039,6 +12044,11 @@ mod tests {
                     ..NewDispatch::new("linear:THE-265", "/wt/n2", "aider")
                 })
                 .unwrap();
+            // A queued row cannot be parked (THE-242): the exiting runs were running.
+            for id in [cur, other] {
+                db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                    .unwrap();
+            }
             (cur, other)
         };
         for (sid, native) in [("s-cur", "native-cur"), ("s-old-run", "native-old")] {

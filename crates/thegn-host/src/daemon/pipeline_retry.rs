@@ -1487,7 +1487,8 @@ mod tests {
         assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
     }
 
-    /// A usage limit is parked without consuming transport retry budget.
+    /// Limit-looking screen text is untrusted worker output: the exit is parked
+    /// for human review (no `limit:` verdict) without consuming retry budget.
     #[tokio::test]
     async fn limit_exit_before_publication_is_stamped_and_parked() {
         let mut config = thegn_core::config::Config::default();
@@ -1511,7 +1512,7 @@ mod tests {
             row.note
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("limit:")
+                .contains("final screen is untrusted")
         );
         assert_eq!(row.exit_code, Some(1));
     }

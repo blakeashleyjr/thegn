@@ -2247,6 +2247,9 @@ mod tests {
             last_client: Default::default(),
         };
 
+        // An absence check only consults the endpoint pinned by the pane's first
+        // open/attach, so pin the scoped peer the way that first attach would.
+        source.source().await.unwrap();
         assert!(source.session_absent("not-present").await.unwrap());
         assert!(scoped_token_seen.load(Ordering::SeqCst));
         assert!(

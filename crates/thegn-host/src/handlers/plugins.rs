@@ -1170,7 +1170,9 @@ fn drain_with_responder(
                     continue;
                 }
                 match event {
-                    SessionEvent::Message(m) => damage.merge(apply_message(state, &plugin, m)),
+                    SessionEvent::Message(m) => {
+                        damage.merge(apply_message_with(state, &plugin, m, &mut *responder))
+                    }
                     SessionEvent::Response(r) => {
                         let accepted = is_current
                             && state.plugins.get(&plugin).is_some_and(|entry| {
@@ -1213,7 +1215,7 @@ fn drain_with_responder(
                         tracing::warn!(target: "thegn::plugin", plugin = %plugin, "one-shot output truncated");
                     }
                     for m in run.messages {
-                        damage.merge(apply_message(state, &plugin, m));
+                        damage.merge(apply_message_with(state, &plugin, m, &mut *responder));
                     }
                 }
                 Err(e) => {
@@ -1646,7 +1648,19 @@ fn parse_register_contribution(params: serde_json::Value) -> Result<Contribution
 
 /// Apply one verb from a plugin. Lifecycle/contribution changes are structural;
 /// view updates are classified once the entire drain has been coalesced.
+#[cfg(test)]
 fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> PluginDamage {
+    apply_message_with(state, plugin, msg, &mut respond)
+}
+
+/// [`apply_message`] with an explicit response sink, so a drain's responder sees
+/// every answer (the production sink writes to the plugin's session).
+fn apply_message_with(
+    state: &mut PluginsState,
+    plugin: &str,
+    msg: RpcMessage,
+    responder: &mut dyn FnMut(&PluginEntry, RpcResponse),
+) -> PluginDamage {
     let Some(verb) = HostVerb::ALL
         .iter()
         .copied()
@@ -1654,7 +1668,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
     else {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, method = %msg.method, "unknown method");
         if let (Some(id), Some(entry)) = (msg.id, state.plugins.get(plugin)) {
-            respond(
+            responder(
                 entry,
                 RpcResponse::err(
                     id,
@@ -1674,14 +1688,14 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
     if let Err(error) = host_verb_check(&entry.plugin.spec, verb) {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, verb = verb.method_name(), error = %error.message, "verb rejected by support contract");
         if let Some(id) = msg.id {
-            respond(entry, RpcResponse::err(id, error));
+            responder(entry, RpcResponse::err(id, error));
         }
         return PluginDamage::None;
     }
     // host.call needs `&mut state` for the lazy dispatcher, so it is handled
     // before the per-entry borrow below.
     if verb == HostVerb::HostCall {
-        return apply_host_call(state, plugin, msg);
+        return apply_host_call_with(state, plugin, msg, responder);
     }
     let pid = PluginId::new(plugin);
     if verb == HostVerb::Update && params_has_rows(&msg.params) {
@@ -1700,7 +1714,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 Ok(_) => RpcResponse::ok(id, serde_json::Value::Null),
                 Err(error) => RpcResponse::err(id, error),
             };
-            respond(entry, response);
+            responder(entry, response);
         }
         return damage;
     }
@@ -1788,7 +1802,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 Ok(value) => RpcResponse::ok(id, value),
                 Err(error) => RpcResponse::err(id, error),
             };
-            respond(entry, response);
+            responder(entry, response);
         }
         return PluginDamage::None;
     }
@@ -1963,7 +1977,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
             Ok(v) => RpcResponse::ok(id, v),
             Err(e) => RpcResponse::err(id, e),
         };
-        respond(entry, resp);
+        responder(entry, resp);
     } else if let Err(e) = outcome {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, verb = verb.method_name(), error = %e.message, "verb failed");
     }
@@ -2030,7 +2044,17 @@ fn subscribe_kinds(
 
 /// `host.call`: scope-check on the loop, dispatch on the dispatcher thread,
 /// answer directly through the plugin's writer.
+#[cfg(test)]
 fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> PluginDamage {
+    apply_host_call_with(state, plugin, msg, &mut respond)
+}
+
+fn apply_host_call_with(
+    state: &mut PluginsState,
+    plugin: &str,
+    msg: RpcMessage,
+    responder: &mut dyn FnMut(&PluginEntry, RpcResponse),
+) -> PluginDamage {
     let feed_admission = (param_str(&msg.params, "cap").as_deref() == Some("events.subscribe"))
         .then(|| feed_subscription_admission(state, plugin));
     let Some(entry) = state.plugins.get_mut(plugin) else {
@@ -2046,7 +2070,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
         return PluginDamage::None;
     };
     let Some(cap) = param_str(&msg.params, "cap") else {
-        respond(
+        responder(
             entry,
             RpcResponse::err(id, RpcError::new(RpcErrorCode::Invalid, "missing cap")),
         );
@@ -2059,7 +2083,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
         .unwrap_or(serde_json::Value::Null);
     if let Err(e) = authorize_host_call(entry, &cap, &params) {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, cap = %cap, error = %e.message, "host.call denied");
-        respond(entry, RpcResponse::err(id, e));
+        responder(entry, RpcResponse::err(id, e));
         return PluginDamage::None;
     }
     let audit = (entry.runtime.generation(), entry.runtime.last_audit_seq());
@@ -2068,11 +2092,11 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
     // notifications, and the host.call itself is acknowledged immediately.
     if cap == "events.subscribe" {
         match feed_admission.expect("events.subscribe admission was computed") {
-            Ok(false) => respond(
+            Ok(false) => responder(
                 entry,
                 RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
             ),
-            Err(error) => respond(entry, RpcResponse::err(id, error)),
+            Err(error) => responder(entry, RpcResponse::err(id, error)),
             Ok(true) => {
                 let subscription = if claim_feed_subscription(entry) {
                     let sink = Box::new(move |payload: &serde_json::Value| {
@@ -2088,7 +2112,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                     });
                     state.feed_hub.subscribe(sink)
                 } else {
-                    respond(
+                    responder(
                         entry,
                         RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
                     );
@@ -2097,12 +2121,12 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                 match subscription {
                     Ok(subscription) => {
                         entry.feed_sub = Some(subscription);
-                        respond(
+                        responder(
                             entry,
                             RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
                         );
                     }
-                    Err(crate::plugins::feed_hub::SubscribeError::Full) => respond(
+                    Err(crate::plugins::feed_hub::SubscribeError::Full) => responder(
                         entry,
                         RpcResponse::err(
                             id,
@@ -2114,7 +2138,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                     ),
                     Err(crate::plugins::feed_hub::SubscribeError::Spawn(error)) => {
                         tracing::warn!(target: "thegn::plugin", plugin = %plugin, %error, "feed hub could not start");
-                        respond(
+                        responder(
                             entry,
                             RpcResponse::err(
                                 id,
@@ -4060,7 +4084,19 @@ mod tests {
         for id in ["a", "b"] {
             state.plugins.get_mut(id).unwrap().writer = Some(session.writer());
         }
-        subscribe_scanned(&mut state, "b");
+        // The wire refuses a subscription without a WorktreeField contribution,
+        // so install it on the runtime directly to exercise the host's own
+        // eligibility filter.
+        state
+            .plugins
+            .get_mut("b")
+            .unwrap()
+            .runtime
+            .subscribe(
+                PluginId::new("b"),
+                EventKind::Custom(WORKTREE_SCANNED_EVENT.into()),
+            )
+            .unwrap();
         let mut queue = KeyedQueue::new(8);
 
         assert!(!has_scan_subscriber(&state));

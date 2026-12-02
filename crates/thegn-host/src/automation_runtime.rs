@@ -1018,7 +1018,9 @@ mod tests {
                 &pending_key,
                 "/isolated/autopilot-fixture",
                 1,
-                1,
+                // Headroom above the first attempt, so the existing row reads as
+                // an in-flight duplicate rather than an exhausted retry budget.
+                2,
                 false,
                 1_700_000_000_001,
             )

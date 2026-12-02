@@ -5522,6 +5522,12 @@ mod tests {
             dirty: true,
             ..GitGlyphs::default()
         });
+        // A measured zero-file count leaves the Dirty detail field empty while
+        // the title-line dirty marker (from the git glyphs) still shows.
+        echo_only.branch_meta = Some(BranchMeta {
+            dirty_files: Some(0),
+            ..BranchMeta::default()
+        });
 
         let mut distinct_subtitle = SidebarRow::base(RowKind::Worktree, 1, "feature", "ws");
         distinct_subtitle.branch = Some("feature/with-state".into());

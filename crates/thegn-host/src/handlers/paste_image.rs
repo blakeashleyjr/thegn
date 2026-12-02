@@ -592,7 +592,20 @@ mod tests {
             b"not a png",
         );
 
-        assert!(matches!(result, Err(ref message) if message.contains("clipboard PNG is invalid")));
+        // Bytes with no PNG signature are refused as a non-PNG; a PNG-signed
+        // but undecodable body is refused as an invalid PNG.
+        assert!(
+            matches!(result, Err(ref message) if message.contains("clipboard image is not a PNG"))
+        );
+        let truncated = drop_bytes(
+            wt.path(),
+            &ClipboardConfig::default(),
+            "img-test-invalid.png",
+            b"\x89PNG\r\n\x1a\n",
+        );
+        assert!(
+            matches!(truncated, Err(ref message) if message.contains("clipboard PNG is invalid"))
+        );
         assert_eq!(std::fs::read_dir(wt.path()).unwrap().count(), 0);
         assert!(!local_drop_dir().join("img-test-invalid.png").exists());
     }

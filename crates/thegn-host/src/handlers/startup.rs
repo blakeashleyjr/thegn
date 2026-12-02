@@ -381,12 +381,15 @@ mod scoped_control_origin_tests {
     #[cfg(unix)]
     #[test]
     fn no_scoped_origin_keeps_the_configured_local_daemon_route() {
-        let _state = crate::testenv::IsolatedState::with_env(&[
-            ("THEGN_CONTROL_ADDR", ""),
-            ("THEGN_CONTROL_TOKEN", ""),
-            ("THEGN_NO_DAEMON", ""),
-            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
-        ]);
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &[
+                "THEGN_CONTROL_ADDR",
+                "THEGN_CONTROL_TOKEN",
+                "THEGN_NO_DAEMON",
+                "THEGN_BENCH_FIRST_FRAME_EXIT",
+            ],
+        );
         let mut cfg = thegn_core::config::Config::default();
         cfg.daemon.socket = _state
             .root()
@@ -401,12 +404,13 @@ mod scoped_control_origin_tests {
     #[cfg(unix)]
     #[test]
     fn selected_scoped_origin_bypasses_local_daemon_discovery() {
-        let _state = crate::testenv::IsolatedState::with_env(&[
-            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
-            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
-            ("THEGN_NO_DAEMON", ""),
-            ("THEGN_BENCH_FIRST_FRAME_EXIT", ""),
-        ]);
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+                ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+            ],
+            &["THEGN_NO_DAEMON", "THEGN_BENCH_FIRST_FRAME_EXIT"],
+        );
         let mut cfg = thegn_core::config::Config::default();
         cfg.daemon.socket = _state
             .root()
