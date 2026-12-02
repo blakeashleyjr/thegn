@@ -431,3 +431,6 @@ crates/thegn-host/tests/lead_native_acceptance_process.rs
 crates/thegn-proc/src/fallback.rs
 # ci.rs: `write!` into a String hex buffer is infallible.
 crates/thegn-svc/src/ci.rs
+# perf_workloads_pty.rs / scan_pool.rs: joining a worker thread during teardown; a panicked worker is already logged and must not abort shutdown.
+crates/thegn-host/src/perf_workloads_pty.rs
+crates/thegn-host/src/scan_pool.rs
