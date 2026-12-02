@@ -1653,7 +1653,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
     apply_message_with(state, plugin, msg, &mut respond)
 }
 
-/// [`apply_message`] with an explicit response sink, so a drain's responder sees
+/// Apply one plugin verb with an explicit response sink, so a drain's responder sees
 /// every answer (the production sink writes to the plugin's session).
 fn apply_message_with(
     state: &mut PluginsState,
