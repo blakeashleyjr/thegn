@@ -1931,9 +1931,9 @@ mod tests {
             std::time::Duration::from_secs(2),
             TunnelDeadlines::default(),
         ));
-        let mut sync = vec![0u8; SYNC_MAGIC.len()];
-        host_peer.read_exact(&mut sync).await.unwrap();
-        assert_eq!(sync, SYNC_MAGIC);
+        // The host side never emits the sync marker; the sandbox peer does, so
+        // this fixture plays the sandbox: marker first, then the Open.
+        host_peer.write_all(SYNC_MAGIC).await.unwrap();
         send_open(&mut host_peer, 1).await;
         let mut host_decoder = FrameDecoder::new();
         assert_eq!(
@@ -1964,6 +1964,9 @@ mod tests {
         assert!(rejection_counts().global_connection_limit > before);
 
         drop(client_a);
+        // The far end answers the local close with its own Close, which is what
+        // finishes the connection and releases its permits.
+        peer_a.write_all(&encode(&Frame::Close(1))).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while global_permits.available_permits() != 1 {
                 tokio::task::yield_now().await;

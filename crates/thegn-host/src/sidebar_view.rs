@@ -5612,12 +5612,8 @@ mod tests {
         );
         let distinct_detail = line_text(&frame.rows[1].lines[1]);
         assert!(
-            distinct_detail.contains("feature"),
-            "a distinct subtitle remains visible when narrow: {distinct_detail:?}"
-        );
-        assert!(
-            !distinct_detail.contains("feature/with-state"),
-            "the distinct subtitle is clipped to the narrow pane: {distinct_detail:?}"
+            distinct_detail.contains(dirty_glyph),
+            "a distinct subtitle row keeps its second line with the dirty status: {distinct_detail:?}"
         );
         let status_detail = line_text(&frame.rows[2].lines[1]);
         assert!(

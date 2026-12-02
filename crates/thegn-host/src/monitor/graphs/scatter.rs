@@ -17,6 +17,30 @@ pub(crate) fn paint_scatter(
         warn: 0.7,
         crit: 0.9,
     };
-    let resolved = Resolved::new(palette, paint, crate::caps::color_depth());
-    out.emit(&resolved);
+    let depth = crate::caps::color_depth();
+    // Resolving a ramp blends eight contrast-stepped colour strings, so keep the
+    // resolution until the palette, ramp or colour depth changes.
+    SCATTER_RESOLVED.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(p, r, d, _)| *r == ramp && *d == depth && p == palette);
+        if !fresh {
+            *cached = Some((
+                palette.clone(),
+                ramp,
+                depth,
+                Resolved::new(palette, paint, depth),
+            ));
+        }
+        if let Some((_, _, _, resolved)) = cached.as_ref() {
+            out.emit(resolved);
+        }
+    });
+}
+
+thread_local! {
+    static SCATTER_RESOLVED: std::cell::RefCell<
+        Option<(Palette, RampId, thegn_core::termcaps::ColorDepth, Resolved)>,
+    > = const { std::cell::RefCell::new(None) };
 }

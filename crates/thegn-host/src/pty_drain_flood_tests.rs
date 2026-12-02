@@ -306,7 +306,7 @@ fn integrated_flood_completion_and_render_boundaries_keep_progress_and_wakes() {
     seen.extend(delayed);
     assert_eq!(
         seen,
-        (0..64).chain(std::iter::once(999)).collect::<Vec<_>>()
+        (0..96).chain(std::iter::once(999)).collect::<Vec<_>>()
     );
 
     // Exercise all eight production budget descriptors through the shared

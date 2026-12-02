@@ -295,20 +295,23 @@ fn index_matches(root: &Path, oid: &str) -> Result<()> {
 /// undeclared inputs in the source checkout. Generated files belong in an
 /// explicitly configured output or cache root outside the worktree.
 fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
-    let status = probe(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignored=traditional",
-        ],
-    )?;
-    ensure!(
-        status.is_empty(),
-        "gate setup left untracked or ignored workspace inputs"
-    );
+    // `ls-files --others` reads only the work tree and ignore rules. `git status`
+    // would also re-hash stat-dirty tracked files, running configured clean
+    // filters; the gate promises never to run filters outside materialization,
+    // and tracked content is verified separately by the snapshot check.
+    // Untracked, then ignored (`--others` alone hides ignored paths).
+    for extra in [
+        &["--exclude-standard"][..],
+        &["--ignored", "--exclude-standard"][..],
+    ] {
+        let mut args = vec!["ls-files", "-z", "--others"];
+        args.extend_from_slice(extra);
+        let found = probe(root, &args)?;
+        ensure!(
+            found.is_empty(),
+            "gate setup left untracked or ignored workspace inputs"
+        );
+    }
     Ok(())
 }
 
