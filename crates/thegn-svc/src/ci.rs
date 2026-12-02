@@ -2810,7 +2810,7 @@ mod tests {
         let glab = bin.join("glab");
         std::fs::write(
             &glab,
-            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '{\\\"id\\\":41}\\n' ;; *) printf '[]\\n' ;; esac\n",
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' '{\"id\":41}' ;; *) printf '[]\\n' ;; esac\n",
         )
         .unwrap();
         if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
