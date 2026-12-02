@@ -164,13 +164,18 @@ except (OSError, subprocess.CalledProcessError):
 if output.endswith(b"\n"):
     output = output[:-1]
 if b"\n" in output or b"\r" in output:
-    raise SystemExit(1)
+    raise SystemExit(3)
 if not re.fullmatch(rb"thegn ([0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?)", output):
-    raise SystemExit(1)
+    raise SystemExit(3)
 sys.stdout.buffer.write(output)
 PY
 )" || {
-  echo "make-app.sh: could not read version from $bin" >&2
+  version_status=$?
+  if ((version_status == 3)); then
+    echo "make-app.sh: unsupported version output from $bin" >&2
+  else
+    echo "make-app.sh: could not read version from $bin" >&2
+  fi
   exit 1
 }
 version="${version_output#thegn }"
