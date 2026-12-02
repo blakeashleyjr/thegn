@@ -7,7 +7,6 @@
 //! No checkout or index operation is performed.
 
 use std::path::{Component, Path};
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -94,16 +93,14 @@ fn git_capture(
     cap: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
+    let mut command = thegn_core::util::git_cmd(worktree);
     command
         .args([
             "--no-pager",
             "--no-replace-objects",
             "--no-lazy-fetch",
-            "-C",
+            "--literal-pathspecs",
         ])
-        .arg(worktree)
-        .arg("--literal-pathspecs")
         .args(args);
     crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap)
         .map_err(|error| format!("committed image lookup failed: {error:?}"))
@@ -150,7 +147,6 @@ fn exact_regular_blob<'a>(tree: &'a [u8], path: &str) -> Result<Option<&'a str>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     struct Repo(tempfile::TempDir);
 
@@ -184,9 +180,7 @@ mod tests {
         reason = "test fixture runs git in a private temp repository"
     )]
     fn git(repo: &tempfile::TempDir, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
+        let status = thegn_core::util::git_cmd(repo.path())
             .args(args)
             .status()
             .unwrap();

@@ -53,10 +53,17 @@ impl CapturedRoot {
 
 /// Capture the current contents of a Git worktree. Changes detected during
 /// capture return an error so callers can retry instead of admitting a mixed cut.
-pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<CapturedRoot> {
+///
+/// `git` builds the `git -C <dir>` command this crate runs; the caller supplies it
+/// (e.g. `thegn_core::util::git_cmd`) so repo-targeting env is scrubbed there.
+pub fn capture_worktree(
+    worktree: &Path,
+    policy: &CapturePolicy,
+    git: &dyn Fn(&Path) -> Command,
+) -> Result<CapturedRoot> {
     validate_policy(policy)?;
     let worktree = fs::canonicalize(worktree).context("resolve worktree")?;
-    let before_paths = git_paths(&worktree)?;
+    let before_paths = git_paths(&worktree, git)?;
     let mut files = BTreeMap::<PathBuf, Captured>::new();
     let mut absent = BTreeSet::new();
 
@@ -126,7 +133,7 @@ pub fn capture_worktree(worktree: &Path, policy: &CapturePolicy) -> Result<Captu
     }
 
     ensure!(
-        before_paths == git_paths(&worktree)?,
+        before_paths == git_paths(&worktree, git)?,
         "workspace path inventory changed while capturing"
     );
     for (relative, captured) in &files {
@@ -305,8 +312,8 @@ impl Signature {
     }
 }
 
-fn git_paths(root: &Path) -> Result<Vec<PathBuf>> {
-    let output = Command::new("git")
+fn git_paths(root: &Path, git: &dyn Fn(&Path) -> Command) -> Result<Vec<PathBuf>> {
+    let output = git(root)
         .args([
             "ls-files",
             "--cached",
@@ -314,7 +321,6 @@ fn git_paths(root: &Path) -> Result<Vec<PathBuf>> {
             "--exclude-standard",
             "-z",
         ])
-        .current_dir(root)
         .output()
         .context("run git ls-files")?;
     ensure!(

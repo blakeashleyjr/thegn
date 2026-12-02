@@ -8737,10 +8737,9 @@ mod tests {
 
         let (svc, _rx) = service(0);
         let repo = tempfile::tempdir().unwrap();
-        let init = std::process::Command::new("git")
+        let init = thegn_core::util::git_cmd(repo.path())
             .arg("init")
             .arg("--quiet")
-            .arg(repo.path())
             .status()
             .unwrap();
         assert!(init.success());

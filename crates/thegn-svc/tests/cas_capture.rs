@@ -4,7 +4,6 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,14 +13,14 @@ use std::{
 };
 
 use tempfile::tempdir;
-use thegn_cas::{CapturePolicy, Digest, capture_worktree};
+use thegn_cas::{CapturePolicy, CapturedRoot, Digest};
+
+fn capture_worktree(root: &Path, policy: &CapturePolicy) -> anyhow::Result<CapturedRoot> {
+    thegn_cas::capture_worktree(root, policy, &thegn_core::util::git_cmd)
+}
 
 fn git(root: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let output = thegn_core::util::git_cmd(root).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
