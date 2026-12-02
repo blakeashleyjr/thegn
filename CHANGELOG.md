@@ -7,18 +7,29 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
+## [0.1.0-alpha.156] — 2026-12-02
 
-- `Y` in the git panel's Commits view copies selected commit subject(s) to the system clipboard. (THE-787)
+Remote offload is stable, a large sweep of security, reliability and polish fixes from about 150 agent lanes, and automatic Homebrew publishing.
 
 ### Changed
 
-- Remote offload (Sprites and Vercel envs, placement) is stable: it works on the stable channel by default.
-- Restart the daemon after upgrading: schema v123 quarantines invalid legacy pipeline lease identities and constrains new stored names and owners. (THE-506)
+- Remote offload (Sprites and Vercel envs, `[placement]`, remote hosts) is stable: it works on the stable channel by default.
+- Releases publish the Homebrew formula automatically.
+- Merge gates run in the sealed sandbox when Podman or Docker is available.
 
 ### Fixed
 
-- Tracked-file hydration reads a bounded NUL-framed path list and reports unsupported non-UTF-8 paths instead of replacing bytes. (THE-376)
+- Agent runs keep the git author and committer identity in credential-free environments.
+- Warm attach no longer refuses live sessions that have no working directory.
+- Plugin requests accepted by the host now reach the plugin's responder.
+- The merge-gate admission probe no longer re-runs git clean filters.
+- Graph scatter painting no longer allocates on every frame.
+- Many fixes from lane work: devcontainer identity, command authority, lane handoffs outside the checkout, SSH remote shell reaping, issue paging, and others.
+
+### Security
+
+- Plugins run in an OS sandbox on Linux and macOS.
+- Hooks can't write through the merge queue's git operations.
 
 ## [0.1.0-alpha.155] — 2026-12-01
 
