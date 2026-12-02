@@ -21,6 +21,8 @@ invariants see [the development reference](DEVELOPMENT.md).
   [PR template](.github/pull_request_template.md) has the checklist: new
   behavior needs tests, and changes to actions, keybinds, zones, or panel
   sections need the relevant `docs/help/` page updated in the same change.
+- Every bug fix needs a regression test that fails without the fix. If an
+  existing test already caught it, name that test in the commit message.
 - Contributions are dual-licensed MIT OR Apache-2.0 (see [License](#license)).
 
 ## Prerequisites
