@@ -8146,7 +8146,8 @@ async fn event_loop<T: Terminal>(
     // Alt+[ is ambiguous with a split CSI introducer. Give a following marker
     // a brief chance to arrive, then replay the standalone chord to dispatch.
     let mut residue_deadline: Option<std::time::Instant> = None;
-    // THE-2753b: when the last mouse-wheel report arrived (guards the Alt+[/] tab chord).
+    // THE-2753b: when the last mouse-wheel report arrived (guards tab-cycle and
+    // Alt+[ split-rotation chords against torn SGR wheel reports).
     let mut last_wheel_at: Option<std::time::Instant> = None;
     // Events read ahead of their turn by the key-repeat coalescer; consumed
     // before blocking on poll_input again.
@@ -20795,14 +20796,14 @@ async fn event_loop<T: Terminal>(
                 }
                 search_walk = None;
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
-                // tiles, Alt+]/[ = cycle) work from any tab; while a tile is
+                // tiles, Alt+}/{ = cycle) work from any tab; while a tile is
                 // focused it owns every other key (its own quit returns here).
                 //
                 // Which chords this intercept claims lives in
                 // `apps::tab_chord` — a pure function, because this runs BEFORE
                 // `keymap.dispatch` and no keymap test can see a chord wrongly
                 // claimed here (THE-70: `contains(ALT)` ate `Ctrl+Alt+N` =
-                // summon-pin, and an ungated cycle arm ate `Alt+]`/`[`). Its
+                // summon-pin, and an ungated cycle arm ate `Alt+}`/`{`). Its
                 // unit tests are the regression gate.
                 //
                 let mut forced_palette_action: Option<crate::keymap::Action> = None;
@@ -29420,6 +29421,25 @@ async fn event_loop<T: Terminal>(
                                     mv,
                                 ) == crate::handlers::pane_geometry::SwapOutcome::Swapped
                                 {
+                                    need_relayout = true;
+                                }
+                            }
+                            Action::RotateSplitCw | Action::RotateSplitCcw => {
+                                // Alt+[ can be the torn introducer of an SGR
+                                // mouse-wheel report. Preserve THE-2753b's
+                                // residue window for the new keymap action.
+                                if action == Action::RotateSplitCcw
+                                    && crate::apps::wheel_chord_is_residue(
+                                        last_wheel_at,
+                                        std::time::Instant::now(),
+                                    )
+                                {
+                                    continue;
+                                }
+                                if session.active_tab_mut().is_some_and(|tab| {
+                                    tab.center.rotate(focused, action == Action::RotateSplitCw)
+                                }) {
+                                    persist_session_layout(&mut session, &panes);
                                     need_relayout = true;
                                 }
                             }

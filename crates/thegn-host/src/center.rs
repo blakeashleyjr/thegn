@@ -343,6 +343,40 @@ impl CenterTree {
             }
         }
     }
+
+    /// Rotate the innermost split containing `target`'s leaf slot. A row
+    /// becomes a column without changing child order; a column becomes a row
+    /// with child order reversed. The inverse direction applies the inverse
+    /// cycle. Branch weights travel with their children.
+    pub fn rotate(&mut self, target: PaneId, clockwise: bool) -> bool {
+        match self {
+            CenterTree::Leaf(_) => false,
+            // A stack member has no independent geometric slot to rotate.
+            CenterTree::Stack { .. } => false,
+            CenterTree::Split { dir, children } => {
+                if children
+                    .iter()
+                    .any(|branch| matches!(&branch.child, CenterTree::Leaf(id) if *id == target))
+                {
+                    // Clockwise: row → column keeps order, column → row
+                    // reverses it. Anticlockwise is the exact inverse.
+                    let reverse = matches!((*dir, clockwise), (Dir::Col, true) | (Dir::Row, false));
+                    *dir = match *dir {
+                        Dir::Row => Dir::Col,
+                        Dir::Col => Dir::Row,
+                    };
+                    if reverse {
+                        children.reverse();
+                    }
+                    true
+                } else {
+                    children
+                        .iter_mut()
+                        .any(|branch| branch.child.rotate(target, clockwise))
+                }
+            }
+        }
+    }
 }
 
 /// Horizontal padding (cells) between a pane's frame ring and its content,
@@ -696,6 +730,153 @@ mod tests {
             cols: 100,
             rows: 40,
         }
+    }
+
+    fn pair(dir: Dir, ids: [PaneId; 2], weights: [f32; 2]) -> CenterTree {
+        CenterTree::Split {
+            dir,
+            children: ids
+                .into_iter()
+                .zip(weights)
+                .map(|(id, weight)| Branch {
+                    weight,
+                    child: CenterTree::Leaf(id),
+                })
+                .collect(),
+        }
+    }
+
+    fn split_state(tree: &CenterTree) -> (Dir, Vec<(PaneId, f32)>) {
+        let CenterTree::Split { dir, children } = tree else {
+            panic!("expected split")
+        };
+        let slots = children
+            .iter()
+            .map(|branch| {
+                let CenterTree::Leaf(id) = &branch.child else {
+                    panic!("expected leaf")
+                };
+                (*id, branch.weight)
+            })
+            .collect();
+        (*dir, slots)
+    }
+
+    #[test]
+    fn rotate_clockwise_cycles_four_arrangements_and_counterclockwise_reverses_it() {
+        let mut tree = pair(Dir::Row, [1, 2], [0.7, 0.3]);
+        let clockwise = [
+            (Dir::Row, vec![(1, 0.7), (2, 0.3)]),
+            (Dir::Col, vec![(1, 0.7), (2, 0.3)]),
+            (Dir::Row, vec![(2, 0.3), (1, 0.7)]),
+            (Dir::Col, vec![(2, 0.3), (1, 0.7)]),
+            (Dir::Row, vec![(1, 0.7), (2, 0.3)]),
+        ];
+        for expected in clockwise.iter().skip(1) {
+            assert!(tree.rotate(1, true));
+            assert_eq!(split_state(&tree), *expected);
+        }
+        for expected in clockwise.iter().rev().skip(1) {
+            assert!(tree.rotate(1, false));
+            assert_eq!(split_state(&tree), *expected);
+        }
+    }
+
+    #[test]
+    fn rotate_directions_are_inverses() {
+        for dir in [Dir::Row, Dir::Col] {
+            for ids in [[1, 2], [2, 1]] {
+                let original = pair(dir, ids, [0.35, 0.65]);
+                let mut rotated = original.clone();
+                assert!(rotated.rotate(ids[0], true));
+                assert!(rotated.rotate(ids[0], false));
+                assert_eq!(rotated, original);
+                let mut rotated = original.clone();
+                assert!(rotated.rotate(ids[0], false));
+                assert!(rotated.rotate(ids[0], true));
+                assert_eq!(rotated, original);
+            }
+        }
+    }
+
+    #[test]
+    fn rotate_only_touches_the_innermost_split_containing_target() {
+        let mut tree = CenterTree::Split {
+            dir: Dir::Col,
+            children: vec![
+                Branch {
+                    weight: 0.4,
+                    child: pair(Dir::Row, [1, 2], [0.25, 0.75]),
+                },
+                Branch {
+                    weight: 0.6,
+                    child: CenterTree::Leaf(3),
+                },
+            ],
+        };
+        assert!(tree.rotate(2, true));
+        let CenterTree::Split { dir, children } = tree else {
+            panic!("expected outer split")
+        };
+        assert_eq!(dir, Dir::Col);
+        assert_eq!(children[0].weight, 0.4);
+        assert_eq!(children[1].child, CenterTree::Leaf(3));
+        assert_eq!(
+            split_state(&children[0].child),
+            (Dir::Col, vec![(1, 0.25), (2, 0.75)])
+        );
+    }
+
+    #[test]
+    fn rotate_preserves_weights_when_col_to_row_reverses_children() {
+        let mut tree = pair(Dir::Col, [1, 2], [0.2, 0.8]);
+        assert!(tree.rotate(2, true));
+        assert_eq!(split_state(&tree), (Dir::Row, vec![(2, 0.8), (1, 0.2)]));
+    }
+
+    #[test]
+    fn rotate_is_a_noop_for_lone_leaf_stack_member_or_missing_pane() {
+        let mut leaf = CenterTree::single(1);
+        assert!(!leaf.rotate(1, true));
+        assert_eq!(leaf, CenterTree::Leaf(1));
+
+        let mut root_stack = CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 0,
+        };
+        assert!(!root_stack.rotate(1, true));
+        assert_eq!(
+            root_stack,
+            CenterTree::Stack {
+                panes: vec![1, 2],
+                active: 0
+            }
+        );
+
+        let mut stack = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 0.4,
+                    child: CenterTree::Stack {
+                        panes: vec![1, 2],
+                        active: 0,
+                    },
+                },
+                Branch {
+                    weight: 0.6,
+                    child: CenterTree::Leaf(3),
+                },
+            ],
+        };
+        let original = stack.clone();
+        assert!(!stack.rotate(2, true));
+        assert_eq!(stack, original);
+
+        let mut missing = pair(Dir::Row, [1, 2], [0.4, 0.6]);
+        let original = missing.clone();
+        assert!(!missing.rotate(99, false));
+        assert_eq!(missing, original);
     }
 
     #[test]

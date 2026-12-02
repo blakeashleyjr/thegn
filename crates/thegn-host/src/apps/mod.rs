@@ -982,7 +982,7 @@ pub fn kit_theme(p: &Palette) -> Theme {
 pub enum TabChord {
     /// `Alt+<digit>` — select the tab at this 0-based index (may not exist).
     Select(usize),
-    /// `Alt+]` / `Alt+[` — step this far through [`AppHost::cycle`].
+    /// `Alt+}` / `Alt+{` — step this far through [`AppHost::cycle`].
     Cycle(isize),
 }
 
@@ -995,31 +995,43 @@ pub enum TabChord {
 ///
 /// Two rules, both load-bearing:
 ///
-/// - **Exact ALT, never `contains(ALT)`.** `Ctrl+Alt+<digit>` is `summon-pin-N`
-///   and `Ctrl+Alt+]`/`[` are `GrowStrip`/`ShrinkStrip`; a `contains` test ate
-///   all of them before the keymap ever ran.
+/// - **Exact modifiers per chord.** `Ctrl+Alt+<digit>` is `summon-pin-N` and
+///   `Ctrl+Alt+]`/`[` are `GrowStrip`/`ShrinkStrip`; other supersets fall through.
 /// - **`tab_count > 1` gates both arms.** With a lone Work tab there is nothing
 ///   to switch or cycle between, and [`AppHost::cycle`] always returns a target
 ///   (the tab we are already on), so an ungated cycle arm swallowed
-///   `Alt+]`/`[` on every configuration.
+///   `Alt+}`/`{` on every configuration.
 pub fn tab_chord(
     mods: termwiz::input::Modifiers,
     key: &termwiz::input::KeyCode,
     tab_count: usize,
 ) -> Option<TabChord> {
     use termwiz::input::{KeyCode, Modifiers};
-    if mods != Modifiers::ALT || tab_count <= 1 {
+    if tab_count <= 1 {
         return None;
     }
-    match key {
-        KeyCode::Char(c @ '1'..='9') => Some(TabChord::Select(*c as usize - '1' as usize)),
-        KeyCode::Char(']') => Some(TabChord::Cycle(1)),
-        KeyCode::Char('[') => Some(TabChord::Cycle(-1)),
-        _ => None,
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+    if mods == Modifiers::ALT {
+        return match key {
+            KeyCode::Char(c @ '1'..='9') => Some(TabChord::Select(*c as usize - '1' as usize)),
+            // Many terminals encode Alt+Shift+] as Alt+'}'.
+            KeyCode::Char('}') => Some(TabChord::Cycle(1)),
+            KeyCode::Char('{') => Some(TabChord::Cycle(-1)),
+            _ => None,
+        };
     }
+    // Others retain the bracket character and report Shift separately.
+    if mods == alt_shift {
+        return match key {
+            KeyCode::Char(']') | KeyCode::Char('}') => Some(TabChord::Cycle(1)),
+            KeyCode::Char('[') | KeyCode::Char('{') => Some(TabChord::Cycle(-1)),
+            _ => None,
+        };
+    }
+    None
 }
 
-/// How soon after a mouse-wheel report an `Alt+[`/`Alt+]` cycle chord is treated as
+/// How soon after a mouse-wheel report an `Alt+{` cycle chord is treated as
 /// the torn head of a split SGR report (THE-2753b), not a deliberate keypress. A torn
 /// `ESC [` is held 40 ms by termwiz and another 40 ms by the host residue filter before
 /// it reaches the chord, plus event-loop latency under load, so the window must be
@@ -1034,8 +1046,16 @@ pub fn cycle_chord_is_wheel_residue(
     last_wheel: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    matches!(chord, TabChord::Cycle(_))
-        && last_wheel.is_some_and(|t| now.saturating_duration_since(t) < WHEEL_CHORD_GUARD)
+    matches!(chord, TabChord::Cycle(_)) && wheel_chord_is_residue(last_wheel, now)
+}
+
+/// True when a bracket-family chord is close enough to a wheel report to be
+/// treated as its torn CSI residue. Used by tab cycling and Alt+[ split rotate.
+pub fn wheel_chord_is_residue(
+    last_wheel: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last_wheel.is_some_and(|t| now.saturating_duration_since(t) < WHEEL_CHORD_GUARD)
 }
 
 #[cfg(test)]
@@ -1065,6 +1085,8 @@ mod tests {
             Some(t0),
             later
         ));
+        assert!(wheel_chord_is_residue(Some(t0), held));
+        assert!(!wheel_chord_is_residue(None, soon));
         assert!(!cycle_chord_is_wheel_residue(
             &TabChord::Cycle(1),
             None,
@@ -1094,8 +1116,7 @@ mod tests {
         assert!(feed.is_empty());
     }
 
-    /// THE-70 root cause B. The intercept must claim plain `Alt+<digit>` and
-    /// `Alt+]`/`[` — and nothing else.
+    /// The intercept claims plain `Alt+<digit>` and shifted brace cycle keys.
     #[test]
     fn tab_chord_claims_only_exact_alt_with_more_than_one_tab() {
         // Claimed: exact Alt, >1 tab.
@@ -1108,13 +1129,16 @@ mod tests {
             Some(TabChord::Select(8)),
         );
         assert_eq!(
-            tab_chord(Modifiers::ALT, &KeyCode::Char(']'), 2),
+            tab_chord(Modifiers::ALT, &KeyCode::Char('}'), 2),
             Some(TabChord::Cycle(1)),
         );
         assert_eq!(
-            tab_chord(Modifiers::ALT, &KeyCode::Char('['), 2),
+            tab_chord(Modifiers::ALT, &KeyCode::Char('{'), 2),
             Some(TabChord::Cycle(-1)),
         );
+        // These are now keymap actions for rotating pane splits.
+        assert_eq!(tab_chord(Modifiers::ALT, &KeyCode::Char(']'), 2), None);
+        assert_eq!(tab_chord(Modifiers::ALT, &KeyCode::Char('['), 2), None);
     }
 
     /// `Ctrl+Alt+N` is `summon-pin-N` and `Ctrl+Alt+]`/`[` are the strip
@@ -1127,8 +1151,8 @@ mod tests {
         for key in [
             KeyCode::Char('1'),
             KeyCode::Char('9'),
-            KeyCode::Char(']'),
-            KeyCode::Char('['),
+            KeyCode::Char('}'),
+            KeyCode::Char('{'),
         ] {
             assert_eq!(tab_chord(ctrl_alt, &key, 5), None, "Ctrl+Alt+{key:?}");
         }
@@ -1136,6 +1160,14 @@ mod tests {
         assert_eq!(
             tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char('1'), 5),
             None,
+        );
+        assert_eq!(
+            tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char(']'), 5),
+            Some(TabChord::Cycle(1))
+        );
+        assert_eq!(
+            tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char('['), 5),
+            Some(TabChord::Cycle(-1))
         );
         assert_eq!(
             tab_chord(Modifiers::ALT | Modifiers::SUPER, &KeyCode::Char(']'), 5),
@@ -1147,11 +1179,11 @@ mod tests {
 
     /// With one tab (or none) there is nothing to switch between, so both arms
     /// must fall through: `Alt+<digit>` to `summon-worktree-N`, `Alt+]`/`[` to
-    /// whatever the keymap says.
+    /// the split-rotation actions in the keymap.
     #[test]
     fn tab_chord_falls_through_without_a_second_tab() {
         for count in [0usize, 1] {
-            for key in [KeyCode::Char('1'), KeyCode::Char(']'), KeyCode::Char('[')] {
+            for key in [KeyCode::Char('1'), KeyCode::Char('}'), KeyCode::Char('{')] {
                 assert_eq!(tab_chord(Modifiers::ALT, &key, count), None, "{count} tabs");
             }
         }
@@ -1173,8 +1205,8 @@ mod tests {
             Some(TabChord::Cycle(d)) => d,
             other => panic!("expected a cycle chord, got {other:?}"),
         };
-        assert_eq!(host.cycle(ActiveApp::Work, delta(']')), ActiveApp::Tile(0));
-        assert_eq!(host.cycle(ActiveApp::Work, delta('[')), ActiveApp::Tile(1));
+        assert_eq!(host.cycle(ActiveApp::Work, delta('}')), ActiveApp::Tile(0));
+        assert_eq!(host.cycle(ActiveApp::Work, delta('{')), ActiveApp::Tile(1));
     }
 
     #[test]

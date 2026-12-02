@@ -7,6 +7,11 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Alt+]` / `Alt+[` rotate the focused pane's split; app-tab cycling now uses
+  `Alt+Shift+]` / `Alt+Shift+[`.
+
 ## [0.1.0-alpha.156] — 2026-12-02
 
 Remote offload is stable, a large sweep of security, reliability and polish fixes from about 150 agent lanes, and automatic Homebrew publishing.

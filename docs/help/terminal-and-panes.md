@@ -48,6 +48,8 @@ actions:
     swap-pane-right,
     swap-pane-up,
     swap-pane-down,
+    rotate-split-cw,
+    rotate-split-ccw,
     move-tab-left,
     move-tab-right,
     break-pane-to-tab,
@@ -74,6 +76,8 @@ folder paths are ignored. A custom tab name takes precedence. Set
 
 - `Alt-t` — new tab on the _same_ worktree; `Alt-T` — a standalone
   terminal tab (no worktree).
+- `Alt+1..9` selects a top-level app tab; `Alt+Shift+]` / `Alt+Shift+[` cycle
+  them forward / backward.
 - `Alt-←/→` — move to the pane on the left / right (see Splits); at the pane
   edge, with no pane left in that direction, it switches to the previous / next
   tab. It never focuses the [[sidebar]] / [[panel]] — that is `Ctrl-←/→`.
@@ -114,6 +118,10 @@ footer lists their live chords (see [[panel]]).
   never focuses the top / bottom bars — that is `Ctrl-↑/↓`.
 - `Alt-H/J/K/L` — swap the focused pane with its neighbour; `Ctrl-Shift-←/↓/↑/→`
   — resize it (tab and pane moves are under "Rearranging tabs and panes" above)
+- `Alt+]` / `Alt+[` (`rotate-split-cw` / `rotate-split-ccw`) — rotate the
+  focused pane's innermost split, changing side-by-side panes to stacked panes
+  and cycling their order. Repeating the action cycles through all four
+  arrangements.
 - `Ctrl-Alt-z` — zoom the focused pane; cycles tiled → maximized → full-window
   → tiled (see Zoom below)
 - `Ctrl-Alt-y` — sync panes: broadcast typed input to every pane in the tab

@@ -143,6 +143,9 @@ pub enum Action {
     SwapPaneRight,
     SwapPaneUp,
     SwapPaneDown,
+    /// Turn the focused pane's innermost split clockwise or counterclockwise.
+    RotateSplitCw,
+    RotateSplitCcw,
     /// Reorder the active tab one slot left / right in its worktree strip.
     MoveTabLeft,
     MoveTabRight,
@@ -652,6 +655,8 @@ impl Action {
             Action::SwapPaneRight => "swap-pane-right",
             Action::SwapPaneUp => "swap-pane-up",
             Action::SwapPaneDown => "swap-pane-down",
+            Action::RotateSplitCw => "rotate-split-cw",
+            Action::RotateSplitCcw => "rotate-split-ccw",
             Action::MoveTabLeft => "move-tab-left",
             Action::MoveTabRight => "move-tab-right",
             Action::BreakPaneToTab => "break-pane-to-tab",
@@ -828,6 +833,8 @@ impl Action {
             "swap-pane-right" => Action::SwapPaneRight,
             "swap-pane-up" => Action::SwapPaneUp,
             "swap-pane-down" => Action::SwapPaneDown,
+            "rotate-split-cw" => Action::RotateSplitCw,
+            "rotate-split-ccw" => Action::RotateSplitCcw,
             "move-tab-left" => Action::MoveTabLeft,
             "move-tab-right" => Action::MoveTabRight,
             "break-pane-to-tab" => Action::BreakPaneToTab,
@@ -1652,6 +1659,8 @@ pub fn default_keymap() -> KeyMap {
     map.insert_all("Alt L", Action::SwapPaneRight).unwrap();
     map.insert_all("Alt K", Action::SwapPaneUp).unwrap();
     map.insert_all("Alt J", Action::SwapPaneDown).unwrap();
+    map.insert_all("Alt ]", Action::RotateSplitCw).unwrap();
+    map.insert_all("Alt [", Action::RotateSplitCcw).unwrap();
     // Tab/pane rearranging (zellij parity): Shift+Alt+←/→ reorders the active
     // tab; Ctrl+Alt+Shift+←/→ sends the focused pane to the previous / next tab
     // and Ctrl+Alt+Shift+b breaks it out into its own tab.
