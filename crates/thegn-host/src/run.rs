@@ -27142,11 +27142,10 @@ async fn event_loop<T: Terminal>(
                             let in_center = focus.zone == Zone::Center;
                             let cur_focused =
                                 session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
-                            // While zoomed, ↑/↓ walk the stack's visual order.
+                            // Grown or tiled, moves follow the tiled geometry.
                             let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                 session.active_tab(),
                                 chrome.center,
-                                matches!(dir, Move::Up | Move::Down),
                             );
                             action = match resolve_nav(in_center, dir, &pane_layout, cur_focused) {
                                 NavMove::Focus(Move::Left) => Action::FocusLeft,
@@ -29511,12 +29510,11 @@ async fn event_loop<T: Terminal>(
                                         .active_tab()
                                         .map(|t| t.focused_pane)
                                         .unwrap_or(focused);
-                                    // While zoomed, ↑/↓ walk the stack's
-                                    // visual order (bar above / below).
+                                    // Grown or tiled, moves follow the
+                                    // tiled geometry.
                                     let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                         session.active_tab(),
                                         chrome.center,
-                                        matches!(mv, Move::Up | Move::Down),
                                     );
                                     let ctx = crate::focus::RouteCtx {
                                         sidebar_visible: want_sidebar && chrome.sidebar.is_some(),

@@ -18,7 +18,7 @@
 //! older sidebar/panel zone-zoom in its `zoom: Option<Zone>` local;
 //! [`effective_zoom`] folds the two into the zone [`compute_chrome`] grows.
 
-use crate::center::{Branch, CenterTree, Dir, Grow, PaneId};
+use crate::center::{CenterTree, Grow, PaneId};
 use crate::compositor::Rect;
 use crate::focus::{FocusState, Zone};
 use crate::layout;
@@ -237,41 +237,18 @@ pub(crate) fn displayed_tree(session: &crate::session::Session) -> CenterTree {
         .unwrap_or(CenterTree::Leaf(0))
 }
 
-/// The pane geometry directional focus routes over. While grown, a vertical
-/// move walks the stack in its visual order (bar above = up, bar below = down),
-/// falling off either end exactly like the top/bottom pane of a split; every
-/// other case — and every horizontal move — uses the tab's real split layout.
-/// Only relative geometry matters to the router, so the stack order is laid out
-/// as a unit column rather than on the real center rect.
-pub(crate) fn nav_layout(
-    tab: Option<&crate::session::Tab>,
-    center: Rect,
-    vertical: bool,
-) -> Vec<(PaneId, Rect)> {
+/// The pane geometry directional focus routes over. It is the tab's real split
+/// layout at every zoom level, so a move from a maximized or fullscreen pane
+/// lands on exactly the pane a tiled move would (right is the pane to the right,
+/// down the pane below), and the grown view then follows focus to it. Collapsed
+/// stack members join at their title-bar rects so a move can reach them.
+pub(crate) fn nav_layout(tab: Option<&crate::session::Tab>, center: Rect) -> Vec<(PaneId, Rect)> {
     let Some(t) = tab else {
         return Vec::new();
     };
-    if vertical && t.grow != Grow::Tiled {
-        let ids = t.center.pane_ids();
-        let rows = ids.len().max(1) * 2;
-        return CenterTree::Split {
-            dir: Dir::Col,
-            children: ids
-                .into_iter()
-                .map(|p| Branch {
-                    weight: 1.0,
-                    child: CenterTree::Leaf(p),
-                })
-                .collect(),
-        }
-        .layout(Rect {
-            x: 0,
-            y: 0,
-            cols: 2,
-            rows,
-        });
-    }
-    t.center.layout(center)
+    let mut layout = t.center.layout(center);
+    layout.extend(t.center.stack_bars(center));
+    layout
 }
 
 /// Focus a pane selected by a stack-bar click or directional keyboard routing.
@@ -295,6 +272,7 @@ pub(crate) fn activate_stack_member(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::center::{Branch, Dir};
 
     fn focus(zone: Zone) -> FocusState {
         FocusState {
@@ -439,27 +417,51 @@ mod tests {
     }
 
     #[test]
-    fn nav_layout_walks_the_stack_vertically_only_while_grown() {
+    fn grown_navigation_matches_tiled_navigation() {
+        // Regression: while maximized/fullscreen, ↑/↓ walked the stack order
+        // (1 → 2 → 3) instead of the tiled geometry, so a move from a grown
+        // pane landed somewhere a tiled move never would.
         use crate::center::{Move, neighbor};
         let mut tab = crate::session::Tab::new("1");
-        tab.center = three_panes();
-        tab.focused_pane = 1;
-        // Tiled: ↓ from the full-height left pane follows the real geometry
-        // (the centre-based walk lands on the lower-right pane, 3).
-        let l = nav_layout(Some(&tab), center_rect(), true);
-        assert_eq!(neighbor(&l, 1, Move::Down), Some(3));
-        // Grown: ↓ steps to the next stack member, ↑ off the top is the edge.
-        tab.grow = Grow::Maximized;
-        let l = nav_layout(Some(&tab), center_rect(), true);
-        assert_eq!(neighbor(&l, 1, Move::Down), Some(2));
-        assert_eq!(neighbor(&l, 2, Move::Down), Some(3));
-        assert_eq!(neighbor(&l, 3, Move::Up), Some(2));
-        assert_eq!(neighbor(&l, 1, Move::Up), None);
-        assert_eq!(neighbor(&l, 3, Move::Down), None);
-        // Horizontal moves keep the real split geometry.
-        let l = nav_layout(Some(&tab), center_rect(), false);
-        assert_eq!(neighbor(&l, 1, Move::Right), Some(2));
-        assert!(nav_layout(None, center_rect(), true).is_empty());
+        tab.center = three_panes(); // 1 | (2 / 3)
+        let tiled = nav_layout(Some(&tab), center_rect());
+        for grow in [Grow::Maximized, Grow::Fullscreen] {
+            tab.grow = grow;
+            let grown = nav_layout(Some(&tab), center_rect());
+            assert_eq!(grown, tiled, "{grow:?} routes over the tiled layout");
+            for from in [1, 2, 3] {
+                for dir in [Move::Left, Move::Right, Move::Up, Move::Down] {
+                    assert_eq!(
+                        neighbor(&grown, from, dir),
+                        neighbor(&tiled, from, dir),
+                        "{grow:?}: {dir:?} from {from}"
+                    );
+                }
+            }
+            // Concretely: right from 1 is the top-right pane, down from 2 is
+            // the pane below it, and nothing sits above 2.
+            assert_eq!(neighbor(&grown, 1, Move::Right), Some(2));
+            assert_eq!(neighbor(&grown, 2, Move::Down), Some(3));
+            assert_eq!(neighbor(&grown, 3, Move::Left), Some(1));
+            assert_eq!(neighbor(&grown, 2, Move::Up), None);
+        }
+        assert!(nav_layout(None, center_rect()).is_empty());
+    }
+
+    #[test]
+    fn nav_layout_reaches_collapsed_members_of_a_real_stack() {
+        use crate::center::{Move, neighbor};
+        let mut tab = crate::session::Tab::new("1");
+        tab.center = CenterTree::Stack {
+            panes: vec![1, 2, 3],
+            active: 1,
+        };
+        for grow in [Grow::Tiled, Grow::Maximized, Grow::Fullscreen] {
+            tab.grow = grow;
+            let l = nav_layout(Some(&tab), center_rect());
+            assert_eq!(neighbor(&l, 2, Move::Up), Some(1), "{grow:?}");
+            assert_eq!(neighbor(&l, 2, Move::Down), Some(3), "{grow:?}");
+        }
     }
 
     #[test]
@@ -518,7 +520,7 @@ mod tests {
                         ..Default::default()
                     };
                     let mut f = focus(Zone::Center);
-                    let geometry = nav_layout(session.active_tab(), center_rect(), true);
+                    let geometry = nav_layout(session.active_tab(), center_rect());
                     // Alt first resolves to the directional focus action; Ctrl
                     // enters that action directly. Both then share route and
                     // the same mutation seam used by run.rs.
@@ -539,12 +541,15 @@ mod tests {
                             focused_pane: 1,
                         },
                     );
-                    assert_eq!(resolved, FocusMove::CenterPane(2));
+                    // A stack's member below is 2; in 1 | (2 / 3) the tiled
+                    // geometry puts 3 below the full-height pane 1.
+                    let below = if arrangement == 2 { 3 } else { 2 };
+                    assert_eq!(resolved, FocusMove::CenterPane(below));
                     let FocusMove::CenterPane(id) = resolved else {
                         unreachable!()
                     };
                     activate_stack_member(&mut session, &mut f, id);
-                    assert_eq!(displayed_tree(&session).layout(center_rect())[0].0, 2);
+                    assert_eq!(displayed_tree(&session).layout(center_rect())[0].0, below);
                     let mut zone_zoom = None;
                     while active_grow(&session) != Grow::Tiled {
                         cycle_or_zoom(
@@ -554,7 +559,7 @@ mod tests {
                         );
                     }
                     let tab = session.active_tab().unwrap();
-                    assert_eq!(tab.focused_pane, 2);
+                    assert_eq!(tab.focused_pane, below);
                     assert!(
                         tab.center
                             .layout(center_rect())
