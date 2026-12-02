@@ -147,7 +147,18 @@ fn autonomous_credential_free_launch_has_no_sentinel_value_path_or_mount() {
         .iter()
         .flat_map(|mount| [mount.host.as_str(), mount.dest.as_str()]);
 
-    assert_no_sentinel(argv, &sentinel_strings, "autonomous argv");
+    // The launch script names the variables it `unset`s (hardening), so argv
+    // may carry variable names; it must never carry a value or a path.
+    let value_sentinels = SENTINEL_VALUES
+        .iter()
+        .map(|(_, value)| (*value).to_string())
+        .chain(
+            sentinel_home_files(&home)
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>();
+    assert_no_sentinel(argv, &value_sentinels, "autonomous argv");
     assert_no_sentinel(env_pairs, &sentinel_strings, "autonomous environment");
     assert_no_sentinel(mounts, &sentinel_strings, "autonomous mount plan");
     for m in &autonomous.mounts {

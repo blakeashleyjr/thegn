@@ -327,8 +327,14 @@ fn unfiltered_list_query_is_well_formed() {
         ),
         "no user conditions ⇒ only the default open-state filter:\n{q}"
     );
+    // Only the argument list is checked: the node selection legitimately names
+    // `assignee` and `labels` as fields to read back.
+    let arguments = q.split("nodes").next().unwrap_or(&q);
     for extra in ["assignee", "team:", "labels", "project:"] {
-        assert!(!q.contains(extra), "unexpected {extra} condition:\n{q}");
+        assert!(
+            !arguments.contains(extra),
+            "unexpected {extra} condition:\n{q}"
+        );
     }
 }
 

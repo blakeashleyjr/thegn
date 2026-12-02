@@ -4079,6 +4079,10 @@ timeout_secs = 5
     #[test]
     fn audit_session_defaults_to_none_for_the_legacy_and_capability_paths() {
         let mut runtime = PluginRuntime::new(NegotiatedManifest::default());
+        runtime
+            .manifest
+            .granted
+            .insert(Capability::new("notify", "src"));
         runtime.record_host_call_decision(
             PluginId::new("p"),
             "sessions.list",

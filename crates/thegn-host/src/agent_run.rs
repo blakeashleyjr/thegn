@@ -1905,7 +1905,16 @@ fn credential_free_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    thegn_core::util::filter_host_env(vars, &[])
+    // The git author/committer identity is not a credential: it is the name and
+    // email stamped on commits, and `credential_free_key` admits exactly it.
+    let identity = [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ]
+    .map(String::from);
+    thegn_core::util::filter_host_env(vars, &identity)
         .into_iter()
         .filter(|(key, _)| credential_free_key(key))
         .collect()
@@ -2141,7 +2150,7 @@ mod tests {
         );
         assert!(matches!(
             dispatch,
-            AgentDispatch::InfraHold(reason) if reason.contains("never fall back to the host")
+            AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
     }
 
@@ -3786,7 +3795,7 @@ mod tests {
         );
         assert!(matches!(
             dispatch,
-            AgentDispatch::InfraHold(reason) if reason.contains("never fall back to the host")
+            AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
     }
 
