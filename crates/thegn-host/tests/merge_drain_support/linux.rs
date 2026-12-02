@@ -19,8 +19,10 @@ use thegn_core::db::{Db, MergeQueueRow};
 use thegn_core::store::WorktreeAuxStore;
 
 const GATE: &str = "if [ -f red-gate-marker ]; then printf 'private-red-gate\\n'; exit 1; fi; printf 'private-green-gate\\n'";
-// The credential-free queue-agent hold (THE-419): no sandbox, and autonomous agents never fall back to the host.
-const HOLD: &str = "no sandbox could be established for the queued agent in ";
+// The credential-free queue-agent hold (THE-215): autonomous agents always run `sealed`, and with the
+// fixture's sandbox disabled none can be established, so the agent is held rather than run on the host.
+const HOLD: &str =
+    "profile `sealed` requires a sandbox that hides $HOME, but none could be established for ";
 
 type StartedCommand = (Vec<String>, BTreeMap<String, Option<String>>);
 
@@ -1136,7 +1138,7 @@ fn exercise(case: Case) {
     );
     let detail = blocked.error_detail.as_deref().unwrap_or_default();
     assert!(detail.starts_with(HOLD), "{detail}");
-    assert!(detail.contains("never fall back to the host"), "{detail}");
+    assert!(detail.contains("none could be established"), "{detail}");
     assert_eq!(
         blocked.queued_at, old.queued_at,
         "agent_blocked row must keep its original enqueue time"
@@ -1684,6 +1686,20 @@ fn race_worktree_delete_keeps_the_claimed_row() {
         "held row must be claimed while the gate blocks"
     );
 
+    // `wt rm` refuses a repository with no registered identity (the slug names
+    // the lifecycle-hook context); the fixture repo was never opened in the TUI.
+    {
+        let connection = Connection::open(f.db_path()).unwrap();
+        let canonical = repo.canonicalize().unwrap();
+        for path in [repo.as_path(), canonical.as_path()] {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO repo_slugs(repo_path, slug) VALUES(?1, 'fixture')",
+                    [path.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+        }
+    }
     let removed = f.cli(&["wt", "rm", &worktree_s, "--force"]);
     assert!(removed.status.success(), "{}", removed.stderr);
     assert!(!worktree.exists(), "worktree must be removed from disk");
