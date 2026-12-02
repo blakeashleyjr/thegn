@@ -92,9 +92,10 @@ outside the worktree read-only, while your home directory and its credentials
 remain readable, as do `~/.ssh`, cloud credentials and the network, so
 `standard` is an accident guard, not a security boundary. `sealed` hides `$HOME`
 and the network but shares toolchain caches read-only. Only interactive panes
-are sandboxed: headless agent runs, the queue, the merge gate, tests and
-language servers run on the host. Plugins run in the plugin sandbox on Linux
-and need `trusted_native = true` elsewhere (see [[plugins]]). If no
+are sandboxed, and so is the merge gate when Podman or Docker is available.
+Headless agent runs, the queue, tests and language servers run on the host.
+Plugins run in the plugin sandbox on Linux and macOS and need
+`trusted_native = true` where it cannot be enforced (see [[plugins]]). If no
 sandbox backend is usable, the launch is refused; set `[sandbox] enabled = false`
 to opt out. On a clean Mac with no backend (Apple `container`, podman or docker),
 the refusal and `thegn doctor` name the missing backend and the fix, for example

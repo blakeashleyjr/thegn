@@ -45,7 +45,8 @@ Every plugin gets `THEGN_PLUGIN_STATE_DIR`, a private (owner-only) directory
 under thegn's state directory (`plugins/<id>`), created before the plugin
 starts; if it cannot be created safely (for example a symlink sits in its
 place) that plugin is refused and the others still start. It is a place to
-keep state, not a sandbox: every plugin runs as your user.
+keep state, not a sandbox. The plugin sandbox, below, is what contains the
+process.
 
 Check what thegn sees with `thegn plugin list`; validate everything (api
 compatibility, command presence, contribution acceptance) with

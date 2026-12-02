@@ -23,8 +23,8 @@ strip — is rendered in-process by a native compositor, and a **local merge
 queue** is built in and on by default (`[merge_queue] enabled = true`; it is
 only useful once you set a `gate_command` — see the
 [merge queue help page](docs/help/merge-queue.md)). It has no external
-multiplexer; `[[plugins]]` extensions run as native, unsandboxed processes
-(see the [plugins help page](docs/help/plugins.md)). (thegn was originally
+multiplexer; `[[plugins]]` extensions run as native processes inside an OS
+sandbox unless marked `trusted_native` (see the [plugins help page](docs/help/plugins.md)). (thegn was originally
 built on zellij; that architecture was fully stripped and it is now a
 from-scratch native compositor.)
 
@@ -130,7 +130,9 @@ More: press `F1`, or see [getting started](docs/help/getting-started.md).
 > Apple's `container` backend cannot enforce offline networking. Headless agents
 > and other automation still have separate
 > admission paths; see the [sandbox security model](docs/help/sandbox-security-model.md).
-> `[[plugins]]` extensions are native, unsandboxed processes. See the
+> `[[plugins]]` extensions are sandboxed (bwrap on Linux, `sandbox-exec` on
+> macOS) unless marked `trusted_native`. The merge gate runs sealed when Podman
+> or Docker is available. See the
 > [sandboxing help page](docs/help/sandboxing.md) and the
 > [security model](docs/help/sandbox-security-model.md).
 
@@ -613,7 +615,8 @@ enforce offline networking. A launch refuses if no backend can meet the
 configured isolation floor. Only
 **interactive panes** are sandboxed: headless `thegn agent run`, the agent
 queue and Autopilot, the merge gate, tests, lifecycle scripts and language
-servers run on the host in this alpha — the ⚠ table in the
+servers run on the host in this alpha, and the merge gate runs sealed by default
+(`gate_sandbox`); the ⚠ table in the
 [sandbox security model](docs/help/sandbox-security-model.md) lists each
 launch. Files outside the worktree are read-only apart from a few carved-back
 state directories. `standard` leaves most of `$HOME` readable and network

@@ -22,7 +22,7 @@ while the process is contained.
 - [[sandbox-network]] — network modes and the allow and block lists
 - [[environments]] — named environments, worktree toolchains, lifecycle hooks, remote worktrees and how a remote pane behaves (terminal identity, close versus quit, background setup)
 - [[sandbox-profiles]] — pinning a profile per worktree
-- [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host
+- [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host or sealed
 
 ## Hardening profiles
 
@@ -31,14 +31,17 @@ a hostile agent** (the rest of home readable, network direct by default, shared
 kernel).
 `sealed` is the hardened tier. See [[sandbox-security-model]].
 
-**Interactive panes are sandboxed. Headless `thegn agent run`, queue, merge-gate
-and test launches run on the host in this alpha.** The ⚠ table in
+**Interactive panes are sandboxed. The merge gate runs sealed by default when
+Podman or Docker is available. Headless `thegn agent run`, queue, and test
+launches run on the host in this alpha.** The ⚠ table in
 [[sandbox-security-model]] lists each launch and its gap.
 
-Host-run merge gate results are labeled `untrusted: ran on host, not isolated`
-in queue status and CLI output. Retained gate failure details include this
-label before the command output; it means candidate code ran with the user's
-environment, files and network.
+If no sealed gate runtime is available, the gate is held with guidance rather
+than run on the host. Setting `[merge_queue] gate_sandbox = "off"` runs the
+gate on the host. Host-run merge gate results are labeled
+`untrusted: ran on host, not isolated` in queue status and CLI output. Retained
+gate failure details include this label before the command output; it means
+candidate code ran with the user's environment, files and network.
 
 In plain terms:
 
@@ -53,9 +56,10 @@ In plain terms:
   sandbox cannot plant something the host later runs. Hook and compiler caches
   (prek, pre-commit, sccache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
-- **Only interactive worktree panes are sandboxed.** Headless `thegn agent run`,
-  the agent queue and Autopilot, the merge gate, tests, lifecycle scripts and
-  language servers run on the host in this alpha. The ⚠ table in
+- **Interactive worktree panes and the merge gate are sandboxed.** The gate
+  runs sealed when Podman or Docker is available. Headless `thegn agent run`,
+  the agent queue and Autopilot, tests, lifecycle scripts and language servers
+  run on the host in this alpha. The ⚠ table in
   [[sandbox-security-model]] lists each launch.
 - Network allow and block lists are advisory except on the Sprites and Vercel
   providers. Only `network = "none"` (and so `sealed`) is

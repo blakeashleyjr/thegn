@@ -17,8 +17,9 @@ it is not true yet.
   `gh` token and the repositories beside the worktree. The rest of home,
   including agent logins, stays readable, and the network is open.
 - `sealed` hides `$HOME` and the network but shares toolchain caches read-only.
-- Interactive worktree panes are sandboxed. Headless agent runs, the queue, the
-  merge gate, tests and language servers run on the host (see the table below).
+- Interactive worktree panes and the merge gate are sandboxed. The gate runs
+  sealed by default when Podman or Docker is available. Headless agent runs,
+  the queue, tests and language servers run on the host (see the table below).
 - Network allow and block lists are advisory except on Sprites and Vercel,
   which translate them to their policy APIs.
 
@@ -192,8 +193,8 @@ hooks read-only.
 - Data can leave to any destination the network policy allows.
 - In `standard`, every file in your home directory outside the hidden
   credential locations and sibling repositories is readable.
-- Code from a sandboxed branch runs on your host when it is landed and gated,
-  tested, or built there.
+- Code from a sandboxed branch runs on your host when it is landed, tested, or
+  built there. A gate run with `gate_sandbox = "off"` also runs on the host.
 - Terminal channels, as above.
 - Providers and remote hosts are trusted with what you send them.
 
@@ -208,21 +209,21 @@ The target default for every untrusted class is `sealed`, private copy, private
 home, `offline` (or the `agent` preset for agents), and no credentials. A later change
 flips the defaults. Until then each class below runs as the W1 column says.
 
-| Launch class                                          | W1 state                                                                     | Target after the flip                               |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------- |
-| `InteractiveOwner` (your panes)                       | Sandboxed, default `standard`.                                               | Unchanged: default stays `standard`.                |
-| `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor. | Sealed, private copy, private home, `agent` preset. |
-| `Autopilot`                                           | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |
-| `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |
-| `MergeGate` (`gate_command`)                          | ⚠ Runs on the host under a CPU and memory slice only.                        | Sealed, private copy, private home, `offline`.      |
-| `Regenerate`                                          | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `TestDiscovery`                                       | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `TestRun` (Tests panel)                               | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `RepoLifecycle` (repo lifecycle scripts)              | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `HeadlessTool` (headless configured tools)            | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `Lsp` (language servers)                              | ⚠ Runs on the host under a CPU and memory slice only.                        | Sealed, private copy, private home, `offline`.      |
-| `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                           | Sealed, private copy, private home, `offline`.      |
-| `Plugin` (untrusted plugins)                          | Linux: bwrap plugin sandbox. Elsewhere refused unless `trusted_native`.      | Sealed, private copy, private home, `offline`.      |
+| Launch class                                          | W1 state                                                                                                                         | Target after the flip                               |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `InteractiveOwner` (your panes)                       | Sandboxed, default `standard`.                                                                                                   | Unchanged: default stays `standard`.                |
+| `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor.                                                     | Sealed, private copy, private home, `agent` preset. |
+| `Autopilot`                                           | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `agent` preset. |
+| `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `agent` preset. |
+| `MergeGate` (`gate_command`, `gate_setup_command`)    | Sealed by default (`[merge_queue] gate_sandbox = "sealed"`), network none. Held if no Podman or Docker; `off` runs on the host.  | Sealed, private copy, private home, `offline`.      |
+| `Regenerate`                                          | Sealed by default with the merge gate. Runs on the host only if the gate is `off`.                                               | Sealed, private copy, private home, `offline`.      |
+| `TestDiscovery`                                       | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |
+| `TestRun` (Tests panel)                               | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |
+| `RepoLifecycle` (repo lifecycle scripts)              | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |
+| `HeadlessTool` (headless configured tools)            | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |
+| `Lsp` (language servers)                              | ⚠ Runs on the host under a CPU and memory slice only.                                                                            | Sealed, private copy, private home, `offline`.      |
+| `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                                                                               | Sealed, private copy, private home, `offline`.      |
+| `Plugin` (untrusted plugins)                          | Sandboxed: bwrap on Linux, generated `sandbox-exec` profile on macOS. Refused if it cannot be enforced, unless `trusted_native`. | Sealed, private copy, private home, `offline`.      |
 
 These host-trust exceptions run on the host as explicit user-owned trust, by
 design:
