@@ -531,8 +531,8 @@ you or root, is refused on Unix. For languages with a tree-sitter grammar, the
 outline falls back to the tree-sitter parse when the server cannot start.
 The server executable is checked again just before it starts; if it was
 replaced, retargeted or had its mode changed, it is refused. Paths that are not
-valid UTF-8 are refused rather than sent as lossy names to a language server;
-with a tree-sitter grammar, the outline falls back to that parse.
+valid UTF-8 round-trip losslessly to and from the language server, so files
+with such names get outline, hover and references like any other.
 
 Search for **map**, **repo map**, or **semantic.map** in the command palette to
 open the ranked, line-budgeted map for the selected worktree. In map view, `f`
