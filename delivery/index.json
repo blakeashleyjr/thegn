@@ -3067,6 +3067,18 @@
       "summary": "THE-2782 adds confirmed live-fetch opt-in, session-only hidden-account reveal, hidden account filtering, and clear single-provider usage badges; remote Mac gates remain unchecked."
     },
     {
+      "change": "validate-path-identities",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3000",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Reject unsafe worktree, branch, environment, and agent names before normalization or process launch."
+    },
+    {
       "change": "validate-sandbox-volume-sources",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

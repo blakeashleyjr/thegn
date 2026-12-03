@@ -767,6 +767,16 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             resume_work: resume_row,
             json,
         } => {
+            if let Some(raw_agent) = agent.as_deref() {
+                thegn_core::identity::validate_path_identity_name(raw_agent, "agent name", false)
+                    .map_err(anyhow::Error::new)?;
+                thegn_core::identity::validate_path_identity_name(
+                    raw_agent.trim(),
+                    "agent name",
+                    false,
+                )
+                .map_err(anyhow::Error::new)?;
+            }
             if lease.is_some() && resume_row.is_none() && (stage.is_none() || issue.is_none()) {
                 anyhow::bail!(
                     "--lease applies to a stage dispatch (--stage --issue) or --resume-work"

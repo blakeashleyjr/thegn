@@ -36,9 +36,18 @@ fn err(kind: &'static str, s: &str, reason: &'static str) -> OperandError {
 
 /// Checks shared by every operand kind.
 fn common(kind: &'static str, s: &str) -> Result<(), OperandError> {
-    crate::identity::validate_path_identity_name(s, kind, true)
+    crate::identity::validate_git_operand(s, kind)
         .map(|_| ())
-        .map_err(|_| err(kind, s, "is not a safe path/process operand"))
+        .map_err(|error| {
+            let reason = match error {
+                crate::identity::IdentityError::InvalidInput { reason, .. } => reason,
+                crate::identity::IdentityError::InputTooLong { .. } => {
+                    "exceeds the identity byte limit"
+                }
+                _ => "is not a safe process operand",
+            };
+            err(kind, s, reason)
+        })
 }
 
 /// `git check-ref-format` rules for a short branch/tag/remote-branch name.
@@ -169,7 +178,9 @@ mod tests {
         ] {
             assert!(branch_name(n).is_err(), "{n:?}");
         }
-        assert!(branch_name(&"a".repeat(MAX_LEN + 1)).is_err());
+        assert!(
+            branch_name(&"a".repeat(crate::identity::MAX_PATH_IDENTITY_NAME_BYTES + 1)).is_err()
+        );
     }
 
     #[test]
@@ -177,6 +188,7 @@ mod tests {
         assert!(revision("a b").is_err());
         assert!(revision("a\nb").is_err());
         assert!(revision("").is_err());
+        assert!(revision("HEAD..HEAD~2").is_ok());
     }
 
     #[test]
@@ -193,6 +205,14 @@ mod tests {
     fn error_display_is_escaped() {
         let e = branch_name("--help").unwrap_err();
         assert!(e.to_string().contains("\"--help\""));
+        assert!(e.to_string().contains("must not begin with '-'"));
         assert!(branch_name("a\nb").unwrap_err().to_string().contains("\\n"));
+        let long = "x".repeat(crate::identity::MAX_PATH_IDENTITY_NAME_BYTES + 1);
+        assert!(
+            branch_name(&long)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
     }
 }

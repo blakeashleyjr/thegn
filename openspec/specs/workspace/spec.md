@@ -8,12 +8,20 @@ Adding, discovering, and removing workspaces (git repos and plain directories): 
 
 ### Requirement: Validate worktree creation identities at every entry
 
-The CLI and control API SHALL use one shared validator for externally supplied
-worktree, branch, execution-environment, and agent names before using them to
-construct paths or launch processes. The validator MUST reject empty or
-overlong names, parent traversal (`..`), absolute paths, leading dashes, NUL,
-and newline/control characters. Git branch names MAY contain hierarchy
-separators but MUST also satisfy Git ref-name rules.
+The CLI, control API, and MCP SHALL use shared admission rules for externally
+supplied worktree, branch, execution-environment, and agent names before
+normalizing them, resolving configuration, probing repositories, or launching
+processes. Names MUST reject empty or overlong input, parent traversal (`..`),
+absolute paths, leading dashes, NUL, and newline/control characters. Git branch
+names MAY contain hierarchy separators but MUST also satisfy Git ref-name
+rules. Revision expressions use the shared Git operand checks while retaining
+supported revision syntax such as `HEAD~2` and `HEAD..HEAD~2`.
+
+Fields that represent actual paths, such as a repository or worktree path, MUST
+retain their path-specific validation and MUST NOT be reinterpreted as names.
+Supplied names are checked in their raw form before trimming, slugification,
+prefixing, or other normalization; omitted optional names remain distinct from
+malformed supplied values.
 
 #### Scenario: Option-like branch is refused
 
@@ -27,6 +35,24 @@ separators but MUST also satisfy Git ref-name rules.
 - **WHEN** a control API request supplies an environment or agent name with
   traversal, path, control-character, or size hazards
 - **THEN** the request is rejected before config resolution or process launch
+
+#### Scenario: MCP admits the same names before forwarding
+
+- **WHEN** an MCP worktree, session, or agent tool supplies a malformed branch,
+  environment, or agent name
+- **THEN** it is rejected before connecting to or forwarding to the control API
+
+#### Scenario: Normalization does not repair malformed names
+
+- **WHEN** a CLI, control API, or MCP request supplies a name that becomes
+  acceptable only after trimming, slugification, or prefixing
+- **THEN** the raw supplied value is rejected before normalization
+
+#### Scenario: Path fields remain paths
+
+- **WHEN** a worktree or repository path is supplied to an API
+- **THEN** it is handled by that field's path validation and is not checked as
+  a worktree, branch, environment, or agent name
 
 ### Requirement: Create a workspace from a path or git URL
 

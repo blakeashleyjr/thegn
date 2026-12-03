@@ -532,6 +532,8 @@ fn agent_dispatch_admit<'a>(
     let agent = str_arg(args, "agent").ok_or("missing `agent`")?;
     thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
         .map_err(|error| error.to_string())?;
+    thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+        .map_err(|error| error.to_string())?;
     let issue_id = str_arg(args, "issue_id").ok_or("missing `issue_id`")?;
     let prompt = str_arg(args, "prompt").ok_or("missing `prompt`")?;
     let stage = str_arg(args, "stage");
@@ -578,6 +580,8 @@ fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
 }
 
 fn admit_create_branch(branch: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+        .map_err(|error| error.to_string())?;
     thegn_core::git_operand::branch_name(branch)
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -820,6 +824,19 @@ async fn fetch_state(
     } else {
         None
     };
+    if cap == "worktrees.open"
+        && let Some(branch) = str_arg(args, "branch")
+    {
+        admit_create_branch(branch)?;
+    }
+    if matches!(cap, "sessions.open" | "sessions.fork")
+        && let Some(agent) = str_arg(args, "agent")
+    {
+        thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+            .map_err(|error| error.to_string())?;
+        thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+            .map_err(|error| error.to_string())?;
+    }
     let client = super::session::connect(cfg).await;
     match cap {
         "fleet.list" => {
@@ -1042,8 +1059,8 @@ async fn fetch_state(
                 .map_err(|e| e.to_string())
         }
         "sessions.open" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let spec = open_spec_from_args(args)?;
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.open(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
@@ -1137,7 +1154,6 @@ async fn fetch_state(
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
         "sessions.fork" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let spec = thegn_svc::control::ForkSpec {
                 session: str_arg(args, "session")
                     .ok_or("missing session")?
@@ -1159,6 +1175,7 @@ async fn fetch_state(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
             };
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.fork(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
@@ -1591,6 +1608,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 mod tests {
     use super::allowed_state_caps;
     use super::explain_key;
+    use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
@@ -2250,8 +2268,8 @@ api_key = "mcp-token-sentinel-9e0"
         });
         let mut unsafe_agent = ok.clone();
         unsafe_agent["agent"] = serde_json::json!("../worker");
-        let err = super::agent_dispatch_admit(&cfg, &unsafe_agent, false)
-            .expect_err("unsafe agent name");
+        let err =
+            super::agent_dispatch_admit(&cfg, &unsafe_agent, false).expect_err("unsafe agent name");
         assert!(err.contains("agent name"), "got {err}");
         let err = super::agent_dispatch_admit(&cfg, &ok, false).expect_err("bad identity");
         assert!(err.contains("invalid pipeline issue id"), "got {err}");
@@ -2316,6 +2334,38 @@ api_key = "mcp-token-sentinel-9e0"
         let error = super::admit_create_branch("--help").expect_err("option-like branch");
         assert!(error.contains("branch name"), "{error}");
         assert!(super::admit_create_branch("feature/topic").is_ok());
+    }
+
+    #[tokio::test]
+    async fn mcp_entry_routes_refuse_names_before_connecting_or_forwarding() {
+        let cfg = Config::default();
+        for (cap, args, expected) in [
+            (
+                "worktrees.create",
+                serde_json::json!({"branch": "--help"}),
+                "branch name",
+            ),
+            (
+                "worktrees.open",
+                serde_json::json!({"branch": "\n"}),
+                "branch name",
+            ),
+            (
+                "sessions.open",
+                serde_json::json!({"agent": "-agent"}),
+                "agent name",
+            ),
+            (
+                "sessions.fork",
+                serde_json::json!({"agent": "../agent"}),
+                "agent name",
+            ),
+        ] {
+            let error = fetch_state(&cfg, cap, &args)
+                .await
+                .expect_err("unsafe name should be rejected before the daemon call");
+            assert!(error.contains(expected), "{cap}: {error}");
+        }
     }
 
     #[test]

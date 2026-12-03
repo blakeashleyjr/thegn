@@ -160,6 +160,12 @@ pub(crate) fn run<'a>(
     spec: ForkSpec,
 ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
     Box::pin(async move {
+        if let Some(agent) = spec.agent.as_deref() {
+            thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+        }
         let (source, source_tx, source_geometry) = if let Some(harness) = spec.harness.clone() {
             (
                 thegn_core::session_fork::ForkSource::HarnessSession {

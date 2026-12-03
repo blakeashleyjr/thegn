@@ -65,6 +65,28 @@ pub fn validate_path_identity_name<'a>(
     Ok(name)
 }
 
+/// Validate the option-position hazards shared by Git operands that may be
+/// revision expressions. Unlike path identities, revisions may contain `..`.
+pub fn validate_git_operand<'a>(
+    name: &'a str,
+    kind: &'static str,
+) -> Result<&'a str, IdentityError> {
+    let invalid = |reason| IdentityError::InvalidInput { kind, reason };
+    if name.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if name.len() > MAX_PATH_IDENTITY_NAME_BYTES {
+        return Err(IdentityError::InputTooLong { kind });
+    }
+    if name.starts_with('-') {
+        return Err(invalid("must not begin with '-'"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid("must not contain control characters"));
+    }
+    Ok(name)
+}
+
 /// A bounded, exact byte component in a canonical identity encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BytePart<'a>(&'a [u8]);
@@ -701,6 +723,61 @@ mod tests {
                 "accepted control byte {control}"
             );
         }
+    }
+
+    #[test]
+    fn path_identity_name_generated_positions_and_byte_limits() {
+        for hierarchical in [false, true] {
+            for base in ["a", "ab", "feature/topic"] {
+                for bad in ["-", "..", "\\", "\n", "\0"] {
+                    for position in 0..=base.len() {
+                        if bad == "-" && position != 0 {
+                            continue;
+                        }
+                        if !base.is_char_boundary(position) {
+                            continue;
+                        }
+                        let mut name = base.to_string();
+                        name.insert_str(position, bad);
+                        assert!(
+                            validate_path_identity_name(&name, "test", hierarchical).is_err(),
+                            "accepted {name:?}"
+                        );
+                    }
+                }
+                for position in 0..=base.len() {
+                    if !hierarchical && base.is_char_boundary(position) {
+                        let mut name = base.to_string();
+                        name.insert_str(position, "/");
+                        assert!(validate_path_identity_name(&name, "test", false).is_err());
+                    }
+                }
+                let absolute = format!("/{base}");
+                assert!(validate_path_identity_name(&absolute, "test", hierarchical).is_err());
+            }
+        }
+        for size in [1, 2, 7, 31, 256, 1024] {
+            let ascii = "x".repeat(size);
+            if size <= MAX_PATH_IDENTITY_NAME_BYTES {
+                assert!(validate_path_identity_name(&ascii, "test", false).is_ok());
+            }
+            let multibyte = "é".repeat(size / 2);
+            if multibyte.len() <= MAX_PATH_IDENTITY_NAME_BYTES {
+                assert!(validate_path_identity_name(&multibyte, "test", false).is_ok());
+            }
+        }
+        assert!(
+            validate_path_identity_name(&"x".repeat(MAX_PATH_IDENTITY_NAME_BYTES), "test", false)
+                .is_ok()
+        );
+        assert!(
+            validate_path_identity_name(
+                &"é".repeat(MAX_PATH_IDENTITY_NAME_BYTES / 2),
+                "test",
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]

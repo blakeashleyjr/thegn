@@ -2321,6 +2321,17 @@ fn set(
     workspace: bool,
     yes: bool,
 ) -> Result<()> {
+    if !name.is_empty() {
+        thegn_core::identity::validate_path_identity_name(name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+        if name.trim().is_empty() {
+            anyhow::bail!(
+                "execution env name must not be empty (use `thegn env clear` to clear it)"
+            );
+        }
+        thegn_core::identity::validate_path_identity_name(name.trim(), "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let name = name.trim();
     if !name.is_empty() && name != "default" && !cfg.env.contains_key(name) {
         msg::warn(&format!(
@@ -3855,7 +3866,7 @@ mod down_tests {
 
 #[cfg(test)]
 mod env_safety_tests {
-    use super::{env_changed, owner_of, rm_refusal, set_notice};
+    use super::{env_changed, owner_of, rm_refusal, set, set_notice};
     use crate::provider_git::OfflineBinding;
 
     #[test]
@@ -3902,6 +3913,18 @@ mod env_safety_tests {
         );
         assert!(!refusal.contains("/six"), "{refusal}");
         assert!(rm_refusal("sprites", &[]).is_none());
+    }
+
+    #[test]
+    fn env_set_rejects_a_configured_unsafe_name_before_persisting() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.env.insert("../build".into(), Default::default());
+        cfg.env.insert("-evil".into(), Default::default());
+        let error = set(&cfg, "../build", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
+        let error = set(&cfg, " -evil", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
     }
 
     #[test]
