@@ -2451,7 +2451,7 @@ mod error_tests {
                 ControlError::Internal(anyhow::anyhow!("database failed")),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ControlErrorCode::Internal,
-                "database failed",
+                "the daemon could not complete the request; run `thegn logs` for details, then try again",
             ),
         ];
 
@@ -2490,6 +2490,24 @@ mod error_tests {
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
         }
+    }
+
+    #[test]
+    fn internal_error_reply_hides_chain_details() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+
+        let message = error.to_string();
+
+        assert_eq!(
+            message,
+            "the daemon could not complete the request; run `thegn logs` for details, then try again"
+        );
+        assert!(!message.contains("Error {"));
+        assert!(!message.contains("rusqlite"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+        assert!(!message.contains("/home/foreign-user"));
     }
 }
 

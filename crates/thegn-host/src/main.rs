@@ -1111,6 +1111,11 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Keep implementation details from an error chain out of the terminal.
+fn user_error_message(_error: &anyhow::Error) -> &'static str {
+    "The command failed; run `thegn logs` for details, then try again."
+}
+
 fn main() -> std::process::ExitCode {
     match run_main() {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
@@ -1135,9 +1140,32 @@ fn main() -> std::process::ExitCode {
                 // crash to report: exit cleanly.
                 return std::process::ExitCode::from(cmd::EXIT_OK as u8);
             }
-            thegn_core::msg::error(&format!("{error:#}"));
+            thegn_core::msg::error(user_error_message(&error));
             std::process::ExitCode::from(code as u8)
         }
+    }
+}
+
+#[cfg(test)]
+mod user_error_tests {
+    use super::user_error_message;
+
+    #[test]
+    fn command_error_hides_internal_error_details() {
+        let error = anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        );
+
+        let message = user_error_message(&error);
+
+        assert_eq!(
+            message,
+            "The command failed; run `thegn logs` for details, then try again."
+        );
+        assert!(!message.contains("Error {"));
+        assert!(!message.contains("rusqlite"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+        assert!(!message.contains("/home/foreign-user"));
     }
 }
 

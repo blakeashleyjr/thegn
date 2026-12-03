@@ -12,6 +12,19 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Internal daemon errors have safe client messages
+
+HTTP and gRPC responses for internal daemon failures SHALL use a concise,
+actionable message and MUST NOT expose error chains, debug dumps, SQL, secrets,
+or absolute filesystem paths.
+
+#### Scenario: Internal failure reply omits implementation details
+
+- **WHEN** a control request fails because of an internal error containing a
+  path or database detail
+- **THEN** the reply preserves its internal-error status and code while hiding
+  those details and directing the caller to `thegn logs`
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat

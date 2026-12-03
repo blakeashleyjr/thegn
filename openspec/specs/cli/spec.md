@@ -112,6 +112,19 @@ transient/retryable, 3 target not found.
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
 
+### Requirement: Top-level failures hide internal error details
+
+When a command fails, the CLI SHALL print a concise actionable message without
+rendering an error chain, debug dump, SQL, secret, or absolute filesystem path.
+The message SHALL direct the user to `thegn logs` for additional details and to
+retry the command.
+
+#### Scenario: Internal command failure is concise
+
+- **WHEN** a command fails with an internal error containing a path or database
+  detail
+- **THEN** stderr gives the user a concise next step without exposing that detail
+
 ### Requirement: Top-level help renders commands in semantic groups
 
 `thegn --help` SHALL render non-hidden commands grouped (Workspace, Forge,
