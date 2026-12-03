@@ -12865,13 +12865,14 @@ async fn event_loop<T: Terminal>(
                             };
                             if !query.is_empty() {
                                 let gen2 = ps.search_gen;
-                                crate::search_everywhere::spawn_file_search(
+                                crate::search_everywhere::spawn_file_search_cancellable(
                                     root.clone(),
                                     query,
                                     gen2,
                                     current_config.palette.file_max_results,
                                     ps.result_tx.clone(),
                                     waker.clone(),
+                                    ps.file_search.replace(),
                                 );
                             }
                         }
