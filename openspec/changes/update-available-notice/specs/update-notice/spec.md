@@ -11,11 +11,16 @@ making startup or rendering depend on network availability.
 
 Stable builds SHALL check the latest public GitHub release at most once per day
 in the background, cache the result in the state directory, and fail silently
-when the network is unavailable. The check SHALL be disabled by
-`[update] check = false`; dev-channel builds SHALL skip it. When a release is
-newer than the running version, the statusbar SHALL show a dismissible notice
-and `thegn doctor` SHALL report the version and an install-appropriate upgrade
-command.
+when the network is unavailable. The request SHALL have a five-second timeout
+and SHALL NOT delay startup or the first rendered frame. The check SHALL be
+disabled by `[update] check = false` or `THEGN_UPDATE_CHECK=false`; the
+environment setting overrides config when present. Dev-channel builds SHALL
+skip it unless explicitly enabled in config or the environment. The request
+SHALL be a bodyless GET with `Accept: */*` and `User-Agent: thegn/<version>`;
+no account credentials or other application data SHALL be sent. Invalid
+response bodies SHALL be ignored. When a release is newer than the running
+version, the statusbar SHALL show a dismissible notice and `thegn doctor` SHALL
+report the version and an install-appropriate upgrade command.
 
 #### Scenario: Newer release is available
 
@@ -30,5 +35,16 @@ command.
 
 #### Scenario: User disables checks or runs a dev build
 
-- **WHEN** `[update] check = false` or the resolved channel is dev
+- **WHEN** `[update] check = false` or `THEGN_UPDATE_CHECK=false`, or the
+  channel is dev with no explicit enablement
 - **THEN** no release request is made
+
+#### Scenario: Environment disables checks
+
+- **WHEN** `THEGN_UPDATE_CHECK=false`
+- **THEN** no release request is made by startup or doctor, even if config enables it
+
+#### Scenario: Endpoint stalls or returns malformed JSON
+
+- **WHEN** the release endpoint stalls or returns a non-release body
+- **THEN** the first frame is not delayed and no error notice is shown

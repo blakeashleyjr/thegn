@@ -3966,7 +3966,8 @@ pub struct DiagnosticsConfig {
 pub struct UpdateConfig {
     /// Check GitHub once per day for a newer release and show a notice.
     /// Unset: on for stable builds, off for dev builds. An explicit `true` or
-    /// `false` applies on every channel.
+    /// `false` applies on every channel. `THEGN_UPDATE_CHECK` overrides this
+    /// setting when present.
     pub check: Option<bool>,
 }
 
@@ -5967,6 +5968,7 @@ pub struct ConfigOverlay {
     pub diagnostics_crash_reports: Option<bool>,
     pub diagnostics_crash_retention: Option<usize>,
     pub diagnostics_ring_size: Option<usize>,
+    pub update_check: Option<bool>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
     pub serve_browser_bundle_dir: Option<String>,
@@ -6072,6 +6074,9 @@ impl ConfigOverlay {
             self.diagnostics_crash_retention
         );
         set!(base.diagnostics.ring_size, self.diagnostics_ring_size);
+        if let Some(v) = self.update_check {
+            base.update.check = Some(v);
+        }
         set!(
             base.database.migration_authority,
             self.database_migration_authority
@@ -6359,6 +6364,11 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     }
     if let Some(v) = env.get("THEGN_DIAGNOSTICS_RING_SIZE") {
         o.diagnostics_ring_size = parse_num(v, "THEGN_DIAGNOSTICS_RING_SIZE").map(|n| n as usize);
+    }
+
+    // [update] — explicit opt-out for the release availability request.
+    if let Some(v) = env.get("THEGN_UPDATE_CHECK") {
+        o.update_check = parse_bool(&v, "THEGN_UPDATE_CHECK");
     }
 
     // [database] — startup-only schema ownership. The executable pin is an

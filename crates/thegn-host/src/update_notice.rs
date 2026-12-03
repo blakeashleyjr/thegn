@@ -38,21 +38,39 @@ struct GithubRelease;
 
 impl ReleaseSource for GithubRelease {
     fn latest(&self) -> Result<String, ()> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| ())?;
-        let response = client.get(RELEASE_URL).send().map_err(|_| ())?;
-        if !response.status().is_success() {
-            return Err(());
-        }
-        #[derive(serde::Deserialize)]
-        struct Release {
-            tag_name: String,
-        }
-        let release: Release = response.json().map_err(|_| ())?;
-        Ok(release.tag_name.trim_start_matches('v').to_owned())
+        fetch_latest(RELEASE_URL)
+    }
+}
+
+fn fetch_latest(url: &str) -> Result<String, ()> {
+    fetch_latest_with_timeout(url, Duration::from_secs(5))
+}
+
+fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| ())?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "*/*")
+        .send()
+        .map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let release: Release = response.json().map_err(|_| ())?;
+    Ok(release.tag_name.trim_start_matches('v').to_owned())
+}
+
+fn spawn_check(enabled: bool, check: impl FnOnce() + Send + 'static) {
+    if enabled {
+        drop(thegn_core::thread_name::spawn_named("thegn-update", check));
     }
 }
 
@@ -205,7 +223,10 @@ pub(crate) fn cached_notice(enabled: bool) -> Option<Notice> {
     })
 }
 
-pub(crate) fn check_now() -> Option<Notice> {
+pub(crate) fn check_now(enabled: bool) -> Option<Notice> {
+    if !enabled {
+        return None;
+    }
     update_from(
         &GithubRelease,
         &cache_path(),
@@ -221,36 +242,56 @@ pub(crate) fn spawn(
     tx: tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    if !enabled {
-        return;
-    }
-    drop(thegn_core::thread_name::spawn_named(
-        "thegn-update",
-        move || {
-            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-            let notice = update_from(
-                &GithubRelease,
-                &cache_path(),
-                env!("CARGO_PKG_VERSION"),
-                thegn_core::util::now(),
-            );
-            let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-            guard.notice = notice;
-            drop(guard);
-            if tx.send(crate::hydrate::RefreshKind::UpdateNotice).is_ok() {
-                // A gone terminal needs no wake.
-                if let Err(error) = waker.wake() {
-                    tracing::debug!(target: "thegn::update", ?error, "update notice wake failed");
-                }
+    spawn_check(enabled, move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let notice = update_from(
+            &GithubRelease,
+            &cache_path(),
+            env!("CARGO_PKG_VERSION"),
+            thegn_core::util::now(),
+        );
+        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.notice = notice;
+        drop(guard);
+        if tx.send(crate::hydrate::RefreshKind::UpdateNotice).is_ok() {
+            // A gone terminal needs no wake.
+            if let Err(error) = waker.wake() {
+                tracing::debug!(target: "thegn::update", ?error, "update notice wake failed");
             }
-        },
-    ));
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn serve_once(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (format!("http://{address}/latest"), server)
+    }
 
     struct Fake(AtomicUsize, Result<String, ()>);
     impl ReleaseSource for Fake {
@@ -337,5 +378,77 @@ mod tests {
         assert!(
             install_command(Path::new("/home/user/bin/thegn")).starts_with("just update stable")
         );
+    }
+
+    #[test]
+    fn release_request_sends_one_get_with_the_pinned_headers() {
+        let (url, server) = serve_once(r#"{"tag_name":"v9.8.7"}"#);
+        assert_eq!(fetch_latest(&url), Ok("9.8.7".to_string()));
+        let request = server.join().unwrap();
+        let request_line = request.lines().next().unwrap();
+        assert_eq!(request_line, "GET /latest HTTP/1.1");
+        let headers = request
+            .lines()
+            .skip(1)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let mut app_headers = headers
+            .into_iter()
+            .filter(|line| line.starts_with("accept:") || line.starts_with("user-agent:"))
+            .collect::<Vec<_>>();
+        app_headers.sort();
+        let mut expected_headers = vec![
+            "accept: */*".to_string(),
+            format!("user-agent: thegn/{}", env!("CARGO_PKG_VERSION")),
+        ];
+        expected_headers.sort();
+        assert_eq!(app_headers, expected_headers);
+        assert_eq!(request.matches("GET /latest HTTP/1.1").count(), 1);
+    }
+
+    #[test]
+    fn malformed_release_body_is_ignored() {
+        let (url, server) = serve_once("not json");
+        assert!(fetch_latest(&url).is_err());
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET /latest HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn disabled_check_does_not_start_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        spawn_check(false, move || {
+            drop(fetch_latest(&format!("http://{address}/latest")));
+        });
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(check_now(false).is_none());
+    }
+
+    #[test]
+    fn hung_release_server_does_not_block_the_calling_thread() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(stream);
+        });
+        let url = format!("http://{address}/latest");
+        let started = std::time::Instant::now();
+        spawn_check(true, move || {
+            drop(fetch_latest_with_timeout(&url, Duration::from_secs(1)));
+        });
+        assert!(started.elapsed() < Duration::from_millis(100));
+        server.join().unwrap();
     }
 }

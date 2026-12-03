@@ -1865,6 +1865,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_METRICS_MAX_BODY_BYTES", "2048"),
         ("THEGN_LOG_LEVEL", "debug"),
         ("THEGN_LOG_FILE", "true"),
+        ("THEGN_UPDATE_CHECK", "false"),
         ("THEGN_LOG_DIR", "/logs"),
         ("THEGN_LOG_ROTATION_SIZE_MB", "8"),
         ("THEGN_LOG_MAX_FILES", "4"),
@@ -1958,6 +1959,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.metrics.max_body_bytes, 2048);
     assert_eq!(c.log.level, LogLevel::Debug);
     assert!(c.log.file);
+    assert_eq!(c.update.check, Some(false));
     assert_eq!(c.log.dir, "/logs");
     assert_eq!(c.log.rotation_size_mb, 8);
     assert_eq!(c.log.max_files, 4);

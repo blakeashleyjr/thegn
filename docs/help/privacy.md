@@ -72,10 +72,15 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 ### On by default, when the matching local setup exists
 
 - **Release availability — `[update] check = true`:** a background,
-  unauthenticated request reads the latest public release tag from the GitHub
-  releases API for `blakeashleyjr/thegn`. The result is cached under
-  `$XDG_STATE_HOME/thegn` for one day; no account credentials are sent. Set
-  `[update] check = false` to disable it. Dev-channel builds skip this check unless `check = true` is set explicitly.
+  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases/latest`
+  reads the latest public release tag from the GitHub releases API. The application headers are
+  `Accept: */*` and `User-Agent: thegn/<running version>`; HTTP also includes
+  the destination `Host` header. No account credentials, cookies, or other
+  application data are sent. The request times out after five seconds, and the
+  result is cached under `$XDG_STATE_HOME/thegn` for one day. Set
+  `[update] check = false` or `THEGN_UPDATE_CHECK=false` to disable it; the env
+  setting overrides config. Dev-channel builds skip this check unless it is
+  explicitly enabled in config or the environment.
 
 - **Git fetches — `[git] auto_fetch = true`:** thegn runs background
   `git fetch --prune` against remotes already configured in a repository, using
