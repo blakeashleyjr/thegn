@@ -447,6 +447,7 @@ fn shared_client() -> Option<&'static reqwest::blocking::Client> {
             reqwest::blocking::Client::builder()
                 .timeout(FETCH_TIMEOUT)
                 .user_agent("thegn-usage")
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()
         })
@@ -994,7 +995,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut request = [0; 2048];
-            let _ = socket.read(&mut request);
+            socket.read(&mut request).unwrap();
             socket
                 .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -1036,6 +1037,60 @@ mod tests {
             unreachable.reason,
             thegn_core::usage::UsageReason::Unreachable
         );
+    }
+
+    #[test]
+    fn usage_lookup_does_not_follow_redirect_to_another_origin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"synthetic-token"}}"#,
+        )
+        .unwrap();
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_url = format!("http://{}/leak", target.local_addr().unwrap());
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_addr = source.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = source.accept().unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        let client = shared_client();
+        assert!(client.is_some());
+        let result = claude_usage_at(
+            &cfg,
+            client,
+            &home,
+            &format!("http://{source_addr}/usage"),
+        );
+        server.join().unwrap();
+        assert_eq!(result.reason, thegn_core::usage::UsageReason::Http(302));
+        assert!(matches!(
+            target.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     /// A config that touches nothing outside what the test sets up: no profile

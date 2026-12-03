@@ -20,6 +20,48 @@ The trace covers the first frame only; it does not show network use after that,
 and it cannot see setuid helpers. So this page does not claim that thegn makes
 no network calls at all.
 
+## Outbound client inventory
+
+The built-in release and usage requests include an unauthenticated release
+lookup to `api.github.com`, enabled on stable builds and disabled by
+`[update] check = false`, and optional AI usage provider requests. The AI usage
+gauge is enabled as a local feature by default, but its provider requests are
+separately gated by `[usage] allow_network = true` (off by default);
+`[usage] enabled = false` turns the gauge and all its gathering off. The update
+request is implemented in `crates/thegn-host/src/update_notice.rs`; the two
+optional provider requests are implemented in `crates/thegn-svc/src/usage.rs`
+(`api.anthropic.com` and `cloudcode-pa.googleapis.com`). These are the only
+background release and usage requests. There is no analytics SDK or crash-upload
+dependency.
+
+Other network clients belong to enabled features or user-requested operations.
+The destination is fixed for a provider API where shown; otherwise it comes
+from the configured URL, repository remote, provider, host, or local socket.
+Helper processes inherit the destination rules of their command or service.
+
+| Feature / operation | Client and destination | Trigger and address source |
+| --- | --- | --- |
+| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds check once per day unless `[update] check = false`. No redirect is followed. |
+| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | The local gauge is enabled by default, but Claude and Antigravity OAuth requests need `[usage] allow_network = true` (off by default); `[usage] enabled = false` disables the gauge. No redirect is followed. |
+| GitHub PR and CI | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), `crates/thegn-svc/src/ci.rs`, `crates/thegn-svc/src/issue/`, plus `gh` / `glab` helpers | Refresh/poll uses the checkout's GitHub or configured provider origin and its existing credentials. Helpers may contact the provider using their own HTTP clients. |
+| Git operations | system `git` helper | Fetch/push/clone use the remote URL and transport configured for that repository, including SSH hosts or credential helpers. Background fetch is controlled by `[git] auto_fetch`. |
+| Calendars | `crates/thegn-svc/src/calendar/`; configured CalDAV or ICS URL | Polls only configured accounts; the endpoint and any credentials come from each account. |
+| Inbox | `crates/thegn-svc/src/inbox/`; configured CalDAV, ICS, or IMAP URL; Todoist defaults to `api.todoist.com` | Fetches only configured inbox accounts. Todoist can override its base URL; IMAP uses configured host and port. |
+| Cloud, sandbox, VPS, and deployment providers | `crates/thegn-svc/src/host/`, `provider.rs`, `vercel/`, `sprites/`, `vps/`, `fly/`, and `snapshot/s3.rs` | Runs when the matching provider is configured and an operation is requested; destination comes from the provider's configured endpoint/account (for example Vercel, Sprites, Fly, S3, or VPS API). Engine and cloud-init helper commands can make their own requests to configured image/metadata URLs. |
+| Weather | `crates/thegn-svc/src/weather/wttr_in.rs`; `wttr.in` | Polls only when weather is enabled; sends configured location or leaves it empty for IP-based inference. |
+| Media artwork and previews | `crates/thegn-host/src/media_art.rs`, `preview_fetch.rs`; supplied artwork or preview URL | Fetches only the URL supplied by the active media player or user preview action. Address and redirect checks apply to media artwork. |
+| Voice | `crates/thegn-svc/src/voice_http.rs`; configured local HTTP endpoint | Sends audio only when voice is enabled and the configured endpoint passes validation. Model downloads use `crates/thegn-svc/src/voice_models.rs` and `huggingface.co` when the user starts a model pull. |
+| Push, plugin, and model proxy | `crates/thegn-svc/src/push/`, plugin transports, and `crates/thegn-proxy/src/` | Contacts the configured push server, plugin-declared destinations, or model-proxy endpoints when those features are used. Plugins and helper processes are separate programs and may perform their own network calls. |
+| Local daemon and IPC | `crates/thegn-svc/src/control/`, `ipc.rs`, host daemon and bridge modules | Uses Unix sockets or configured loopback/local TCP addresses to communicate with the local daemon, bridge, or forwarded service; these are not public provider destinations. |
+| Remote panes, LSP, SSH, and provider sessions | `crates/thegn-svc/src/provider.rs`, `provider_sessions.rs`, `lsp/`, `revtunnel/`, host SSH/agent modules | Uses the configured host, SSH target, remote service address, or provider endpoint when the user starts/connects to that remote. SSH, `gh`, `glab`, container engines, plugins, and provider helpers may open their own sockets. |
+| Metrics | `crates/thegn-host/src/metrics.rs`, `crates/thegn-metrics/` | Scrapes each configured Prometheus URL or runs the configured command collector. |
+
+The host's and service's TCP/WebSocket transports support local daemon, plugin,
+sandbox, remote-pane, and provider connections. They are not a shared
+background reporting channel. This inventory names the transport call sites
+and explains which configured address supplies each destination; a provider's
+own helper may make additional requests under that provider's address rules.
+
 The first-run trace used to show one TCP connect to the default MPD address
 (`127.0.0.1:6600`). That probe is gone: `[media] backend = "auto"` no longer
 dials it (see [[media]]).

@@ -38,22 +38,27 @@ struct GithubRelease;
 
 impl ReleaseSource for GithubRelease {
     fn latest(&self) -> Result<String, ()> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| ())?;
-        let response = client.get(RELEASE_URL).send().map_err(|_| ())?;
-        if !response.status().is_success() {
-            return Err(());
-        }
-        #[derive(serde::Deserialize)]
-        struct Release {
-            tag_name: String,
-        }
-        let release: Release = response.json().map_err(|_| ())?;
-        Ok(release.tag_name.trim_start_matches('v').to_owned())
+        latest_at(RELEASE_URL)
     }
+}
+
+fn latest_at(url: &str) -> Result<String, ()> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ())?;
+    let response = client.get(url).send().map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let release: Release = response.json().map_err(|_| ())?;
+    Ok(release.tag_name.trim_start_matches('v').to_owned())
 }
 
 fn cache_path() -> PathBuf {
@@ -318,6 +323,36 @@ mod tests {
             Some("1.2.3")
         );
         assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn release_lookup_does_not_follow_redirect_to_another_origin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_url = format!("http://{}/leak", target.local_addr().unwrap());
+
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_addr = source.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = source.accept().unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        assert!(latest_at(&format!("http://{source_addr}/release")).is_err());
+        server.join().unwrap();
+        assert!(matches!(
+            target.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]

@@ -61,8 +61,11 @@ tempfile.workspace = true
 same-file.workspace = true
 # git reads go native via gix (Phase 2); GitHub GraphQL shares the tracker HTTP client.
 gix.workspace = true
-# `blocking` on top of the workspace features: the usage tracker's live fetches
-# (Claude /api/oauth/usage, Antigravity quota) run on a blocking gather thread.
+# Sole general-purpose HTTP client. Its users are feature-scoped provider/API
+# operations plus the usage gauge's Claude and Antigravity requests; there is no
+# analytics or crash-upload client. The usage requests run on a blocking gather
+# thread, and `[usage] allow_network` gates them before client construction.
+# `blocking` is on top of the workspace features for that gather thread.
 reqwest = { workspace = true, features = ["blocking", "stream", "multipart"] }
 url.workspace = true
 tokio.workspace = true
