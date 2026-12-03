@@ -59,6 +59,9 @@ fn runtime_sandbox_chips(backend: &str, devcontainer_status: Option<&str>) -> Ve
     if !backend.is_empty() && backend != "none" && backend != "host" {
         return vec![format!("({backend})")];
     }
+    if matches!(backend, "none" | "host") {
+        return vec!["(host!)".to_string()];
+    }
     Vec::new()
 }
 
@@ -115,8 +118,14 @@ mod tests {
     #[test]
     fn repo_devcontainer_status_never_labels_a_host_pane_as_contained() {
         let pending = "dc:.devcontainer.json [pending]";
-        assert!(runtime_sandbox_chips("host", Some(pending)).is_empty());
-        assert!(runtime_sandbox_chips("none", Some(pending)).is_empty());
+        assert_eq!(
+            runtime_sandbox_chips("host", Some(pending)),
+            vec!["(host!)".to_string()]
+        );
+        assert_eq!(
+            runtime_sandbox_chips("none", Some(pending)),
+            vec!["(host!)".to_string()]
+        );
         assert_eq!(
             runtime_sandbox_chips("docker", Some(pending)),
             vec!["(docker)"]
@@ -124,6 +133,18 @@ mod tests {
         assert_eq!(
             runtime_sandbox_chips("devcontainer", Some(pending)),
             vec![pending]
+        );
+    }
+
+    #[test]
+    fn host_execution_has_an_explicit_warning_chip() {
+        assert_eq!(
+            runtime_sandbox_chips("host", None),
+            vec!["(host!)".to_string()]
+        );
+        assert_eq!(
+            runtime_sandbox_chips("none", None),
+            vec!["(host!)".to_string()]
         );
     }
 
