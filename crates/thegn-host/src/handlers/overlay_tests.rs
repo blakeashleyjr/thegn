@@ -151,6 +151,268 @@ impl Drop for Fixture {
     }
 }
 
+const SCREEN: Rect = Rect {
+    x: 0,
+    y: 0,
+    cols: 120,
+    rows: 24,
+};
+
+fn paint_base(surface: &mut termwiz::surface::Surface) {
+    crate::caret::begin_frame();
+    crate::chrome::clear_frame(surface);
+    let bg = crate::seg::Tok::Slot(crate::chrome::S::Bg0);
+    let fg = crate::seg::Tok::Attr(termwiz::color::ColorAttribute::PaletteIndex(10));
+    for row in 0..SCREEN.rows {
+        crate::seg::draw_line(
+            surface,
+            0,
+            row,
+            30,
+            &crate::seg::Line::segs(vec![
+                crate::seg::seg(fg, format!("pane {row:02} output ($ prompt)")).bold(),
+            ]),
+            bg,
+        );
+        crate::seg::draw_line(
+            surface,
+            SCREEN.cols - 4,
+            row,
+            4,
+            &crate::seg::Line::segs(vec![crate::seg::seg(fg, "tail")]),
+            bg,
+        );
+    }
+}
+
+fn assert_restored<T>(
+    name: &str,
+    mut overlay: T,
+    key: &termwiz::input::KeyEvent,
+    render: impl Fn(&mut T, &mut termwiz::surface::Surface, Rect),
+    dismisses: impl FnOnce(&mut T, &termwiz::input::KeyEvent) -> bool,
+) {
+    use termwiz::surface::{CursorShape, CursorVisibility, Surface};
+    let mut original = Surface::new(SCREEN.cols, SCREEN.rows);
+    paint_base(&mut original);
+    let pane_caret = Some((SCREEN.cols / 2, 10));
+    original.add_changes(crate::wire::cursor_changes(
+        pane_caret,
+        CursorShape::Default,
+    ));
+    let mut front = original.clone();
+    let mut scratch = original.clone();
+    let present = |front: &mut Surface, scratch: &Surface| {
+        let mut changes = front.diff_screens(scratch);
+        let caret = crate::caret::resolve_frame(pane_caret);
+        changes.extend(crate::wire::cursor_changes(caret, CursorShape::Default));
+        front.add_changes(changes);
+    };
+    let visible_caret = |frame: &Surface| {
+        (frame.cursor_visibility() == CursorVisibility::Visible).then(|| frame.cursor_position())
+    };
+    render(&mut overlay, &mut scratch, SCREEN);
+    present(&mut front, &scratch);
+    assert_ne!(
+        front.screen_chars_to_string(),
+        original.screen_chars_to_string(),
+        "{name}"
+    );
+    assert!(!crate::caret::no_covers(), "{name} covers the base");
+    assert_ne!(visible_caret(&front), pane_caret, "{name}");
+
+    let closed = dismisses(&mut overlay, key);
+    paint_base(&mut scratch);
+    if !closed {
+        render(&mut overlay, &mut scratch, SCREEN);
+    }
+    present(&mut front, &scratch);
+    assert_eq!(
+        front.screen_chars_to_string(),
+        original.screen_chars_to_string(),
+        "{name}"
+    );
+    assert_eq!(visible_caret(&front), pane_caret, "{name}");
+    assert!(
+        crate::caret::no_covers(),
+        "{name} left a cover after Escape"
+    );
+    for (row, (actual, expected)) in front
+        .screen_cells()
+        .into_iter()
+        .zip(original.screen_cells())
+        .enumerate()
+    {
+        assert_eq!(
+            actual, expected,
+            "{name} left stale cell attributes on row {row}"
+        );
+    }
+}
+
+fn assert_golden(
+    session: &crate::search_everywhere::PaletteSession,
+    width: usize,
+    height: usize,
+    contains: &[&str],
+    excludes: &[&str],
+) {
+    let mut surface = termwiz::surface::Surface::new(width, height);
+    session.render(
+        &mut surface,
+        crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: height,
+        },
+    );
+    let rendered = surface.screen_chars_to_string();
+    for text in contains {
+        assert!(
+            rendered.contains(text),
+            "expected {text:?} in frame:\n{rendered}"
+        );
+    }
+    for text in excludes {
+        assert!(
+            !rendered.contains(text),
+            "unexpected {text:?} in frame:\n{rendered}"
+        );
+    }
+}
+
+fn palette_fixture(
+    items: Vec<crate::palette::PaletteItem>,
+    query: &str,
+) -> crate::search_everywhere::PaletteSession {
+    let mut session = crate::search_everywhere::PaletteSession::new_main(items);
+    for ch in query.chars() {
+        session.push_char(ch);
+    }
+    session
+}
+
+#[test]
+fn palette_empty_query_golden_frame() {
+    let session = palette_fixture(
+        vec![
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+            crate::palette::PaletteItem::new("tab:repo", "Worktree repo"),
+        ],
+        "",
+    );
+    assert_golden(
+        &session,
+        90,
+        30,
+        &["Actions", "New pane", "Worktrees and tabs", "Worktree repo"],
+        &["Files"],
+    );
+}
+
+#[test]
+fn palette_new_pane_golden_frame_puts_action_first_without_help() {
+    let session = palette_fixture(
+        vec![
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+            crate::palette::PaletteItem::new("help:panes", "New pane guide")
+                .with_source(thegn_core::palette_search::Source::Help),
+        ],
+        "new pane",
+    );
+    assert_golden(
+        &session,
+        90,
+        30,
+        &["Actions", "New pane"],
+        &["Help", "New pane guide"],
+    );
+}
+
+#[test]
+fn palette_three_sections_golden_frame() {
+    let session = palette_fixture(
+        vec![
+            crate::palette::PaletteItem::new("new-pane", "Needle action"),
+            crate::palette::PaletteItem::new("tab:needle", "Needle worktree"),
+            crate::palette::PaletteItem::new("open-file:needle.rs:1", "Needle file"),
+        ],
+        "needle",
+    );
+    assert_golden(
+        &session,
+        90,
+        30,
+        &["Actions", "Worktrees and tabs", "Files", "Needle file"],
+        &[],
+    );
+}
+
+#[test]
+fn palette_help_prefix_golden_frame_has_help_only() {
+    let session = palette_fixture(
+        vec![
+            crate::palette::PaletteItem::new("new-pane", "Split pane action"),
+            crate::palette::PaletteItem::new("help:panes", "Split pane guide")
+                .with_search("split pane documentation")
+                .with_source(thegn_core::palette_search::Source::Help),
+        ],
+        "?split",
+    );
+    assert_golden(
+        &session,
+        90,
+        30,
+        &["Help", "Split pane guide"],
+        &["Actions", "Split pane action"],
+    );
+}
+
+#[test]
+fn palette_no_results_golden_frame() {
+    let session = palette_fixture(
+        vec![crate::palette::PaletteItem::new("new-pane", "New pane")],
+        "unmatched query",
+    );
+    assert_golden(
+        &session,
+        90,
+        30,
+        &["unmatched query", "0 matches"],
+        &["New pane", "Actions"],
+    );
+}
+
+#[test]
+fn palette_narrow_width_golden_frame() {
+    let session = palette_fixture(
+        vec![crate::palette::PaletteItem::new("new-pane", "New pane")],
+        "",
+    );
+    assert_golden(&session, 32, 12, &["New pane"], &[]);
+}
+
+#[test]
+fn palette_escape_dismiss_restores_base_frame_byte_for_byte() {
+    for bytes in [b"\x1b".as_slice(), b"\x1b[27u".as_slice()] {
+        let events = termwiz::input::InputParser::new().parse_as_vec(bytes, false);
+        let [termwiz::input::InputEvent::Key(key)] = events.as_slice() else {
+            panic!("expected one Escape key event, got {events:?}");
+        };
+        let session = crate::search_everywhere::PaletteSession::new_main(vec![
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+        ]);
+        assert_restored(
+            "palette",
+            session,
+            key,
+            |palette, frame, screen| palette.render(frame, screen),
+            |_palette, key| crate::input::is_escape_key(&key.key),
+        );
+    }
+}
+
 #[test]
 fn pre_dispatch_visible_stack_expands_but_running_app_does_not() {
     let mut f = Fixture::new();
