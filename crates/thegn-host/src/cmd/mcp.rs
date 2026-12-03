@@ -530,6 +530,10 @@ fn agent_dispatch_admit<'a>(
         return Err("`worktree` must be an absolute path".to_string());
     }
     let agent = str_arg(args, "agent").ok_or("missing `agent`")?;
+    thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+        .map_err(|error| error.to_string())?;
+    thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+        .map_err(|error| error.to_string())?;
     let issue_id = str_arg(args, "issue_id").ok_or("missing `issue_id`")?;
     let prompt = str_arg(args, "prompt").ok_or("missing `prompt`")?;
     let stage = str_arg(args, "stage");
@@ -556,6 +560,8 @@ fn agent_dispatch_admit<'a>(
 }
 
 fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+        .map_err(|error| error.to_string())?;
     if !cfg.env.contains_key(env_name) {
         return Err(format!("unknown execution env `{env_name}`"));
     }
@@ -571,6 +577,14 @@ fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn admit_create_branch(branch: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+        .map_err(|error| error.to_string())?;
+    thegn_core::git_operand::branch_name(branch)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The control call for an issue write. The route reads `repo` and `account`
@@ -798,6 +812,9 @@ async fn fetch_state(
         None
     };
     let create_env = if cap == "worktrees.create" {
+        if let Some(branch) = str_arg(args, "branch") {
+            admit_create_branch(branch)?;
+        }
         str_arg(args, "env")
             .map(|env_name| {
                 admit_exec_env(cfg, env_name)?;
@@ -807,6 +824,19 @@ async fn fetch_state(
     } else {
         None
     };
+    if cap == "worktrees.open"
+        && let Some(branch) = str_arg(args, "branch")
+    {
+        admit_create_branch(branch)?;
+    }
+    if matches!(cap, "sessions.open" | "sessions.fork")
+        && let Some(agent) = str_arg(args, "agent")
+    {
+        thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+            .map_err(|error| error.to_string())?;
+        thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+            .map_err(|error| error.to_string())?;
+    }
     let client = super::session::connect(cfg).await;
     match cap {
         "fleet.list" => {
@@ -1029,8 +1059,8 @@ async fn fetch_state(
                 .map_err(|e| e.to_string())
         }
         "sessions.open" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let spec = open_spec_from_args(args)?;
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.open(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
@@ -1124,7 +1154,6 @@ async fn fetch_state(
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
         "sessions.fork" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let spec = thegn_svc::control::ForkSpec {
                 session: str_arg(args, "session")
                     .ok_or("missing session")?
@@ -1146,6 +1175,7 @@ async fn fetch_state(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
             };
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.fork(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
@@ -1578,6 +1608,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 mod tests {
     use super::allowed_state_caps;
     use super::explain_key;
+    use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
@@ -2235,6 +2266,11 @@ api_key = "mcp-token-sentinel-9e0"
             "issue_id": "linear:THE 2586",
             "prompt": "private task text"
         });
+        let mut unsafe_agent = ok.clone();
+        unsafe_agent["agent"] = serde_json::json!("../worker");
+        let err =
+            super::agent_dispatch_admit(&cfg, &unsafe_agent, false).expect_err("unsafe agent name");
+        assert!(err.contains("agent name"), "got {err}");
         let err = super::agent_dispatch_admit(&cfg, &ok, false).expect_err("bad identity");
         assert!(err.contains("invalid pipeline issue id"), "got {err}");
         assert!(!err.contains("private task text"), "got {err}");
@@ -2257,6 +2293,8 @@ api_key = "mcp-token-sentinel-9e0"
     fn selected_execution_env_requires_owner_allowlist_and_known_env() {
         let mut cfg = thegn_core::config::Config::default();
         cfg.env.insert("build".into(), Default::default());
+        let unsafe_name = super::admit_exec_env(&cfg, "../build").expect_err("unsafe env name");
+        assert!(unsafe_name.contains("execution env name"), "{unsafe_name}");
         let denied = super::admit_exec_env(&cfg, "build").expect_err("empty allowlist");
         assert!(denied.contains("not allowed"), "{denied}");
         cfg.mcp.serve.allowed_envs.push("build".into());
@@ -2289,6 +2327,45 @@ api_key = "mcp-token-sentinel-9e0"
         assert_eq!(admitted.5, Some("build"));
         assert_eq!(admitted.6.0, "linear:THE-2586");
         assert_eq!(admitted.6.1, root.to_string_lossy());
+    }
+
+    #[test]
+    fn mcp_worktree_create_refuses_option_like_branch_names() {
+        let error = super::admit_create_branch("--help").expect_err("option-like branch");
+        assert!(error.contains("branch name"), "{error}");
+        assert!(super::admit_create_branch("feature/topic").is_ok());
+    }
+
+    #[tokio::test]
+    async fn mcp_entry_routes_refuse_names_before_connecting_or_forwarding() {
+        let cfg = Config::default();
+        for (cap, args, expected) in [
+            (
+                "worktrees.create",
+                serde_json::json!({"branch": "--help"}),
+                "branch name",
+            ),
+            (
+                "worktrees.open",
+                serde_json::json!({"branch": "\n"}),
+                "branch name",
+            ),
+            (
+                "sessions.open",
+                serde_json::json!({"agent": "-agent"}),
+                "agent name",
+            ),
+            (
+                "sessions.fork",
+                serde_json::json!({"agent": "../agent"}),
+                "agent name",
+            ),
+        ] {
+            let error = fetch_state(&cfg, cap, &args)
+                .await
+                .expect_err("unsafe name should be rejected before the daemon call");
+            assert!(error.contains(expected), "{cap}: {error}");
+        }
     }
 
     #[test]

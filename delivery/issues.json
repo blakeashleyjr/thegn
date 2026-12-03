@@ -1376,6 +1376,13 @@
       "changes": [
         "account-qualified-tracker-commands"
       ]
+    },
+    {
+      "issue": "THE-3000",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "validate-path-identities"
+      ]
     }
   ]
 }

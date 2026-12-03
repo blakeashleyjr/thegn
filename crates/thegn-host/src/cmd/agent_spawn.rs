@@ -562,10 +562,18 @@ pub(crate) fn pin_env_for_run(
     repo_root: &Path,
     explicit: Option<&str>,
 ) -> Result<Option<String>> {
+    if let Some(raw) = explicit {
+        thegn_core::identity::validate_path_identity_name(raw, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let explicit = match explicit.map(str::trim) {
         Some("") => anyhow::bail!("--env needs an env name"),
         other => other,
     };
+    if let Some(effective) = explicit {
+        thegn_core::identity::validate_path_identity_name(effective, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let repo_s = repo_root.to_string_lossy();
     let selected = db.effective_env_selection(wt, &repo_s)?.name;
     let provider_bound =
@@ -626,6 +634,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         timeout_secs,
         json,
     } = args;
+    thegn_core::identity::validate_path_identity_name(&agent, "agent name", false)
+        .map_err(anyhow::Error::new)?;
+    let effective_agent = agent.trim();
+    thegn_core::identity::validate_path_identity_name(effective_agent, "agent name", false)
+        .map_err(anyhow::Error::new)?;
     // Offline refusals first (no daemon needed): the brief, an empty task,
     // and `session open`'s own preflight (the `--track` identity check).
     let prompt = crate::cmd::session_brief::resolve_brief(
@@ -1982,6 +1995,23 @@ mod tests {
             None,
             "implicit pin skips a provider-bound worktree"
         );
+    }
+
+    #[test]
+    fn pin_env_rejects_raw_unsafe_selection_even_if_configured() {
+        let state = IsolatedState::new();
+        let (wt, root) = worktree_fixture(&state);
+        let db = Db::open_memory().expect("db");
+        let mut cfg = Config::default();
+        cfg.env.insert("../build".into(), Default::default());
+        cfg.env.insert("-evil".into(), Default::default());
+        let error = pin_env_for_run(&cfg, &db, &wt, &root, Some("../build"))
+            .expect_err("unsafe configured selection");
+        assert!(error.to_string().contains("execution env name"));
+        let error = pin_env_for_run(&cfg, &db, &wt, &root, Some(" -evil"))
+            .expect_err("trimmed option-like configured selection");
+        assert!(error.to_string().contains("execution env name"));
+        assert_eq!(db.worktree_env(&wt).expect("read selection"), None);
     }
 
     #[test]

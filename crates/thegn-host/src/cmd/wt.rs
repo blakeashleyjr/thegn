@@ -335,6 +335,19 @@ pub(crate) fn new_core(
         exact_branch,
         folder,
     } = options;
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
+    if from_issue.is_none()
+        && let Some(raw_name) = name.as_deref()
+    {
+        thegn_core::identity::validate_path_identity_name(raw_name, "worktree name", true)
+            .map_err(anyhow::Error::new)?;
+    }
+    if let Some(base) = base.as_deref() {
+        thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
+    }
     let profile = profile
         .as_deref()
         .map(thegn_core::sandbox_pin::parse_pin)
@@ -389,7 +402,8 @@ pub(crate) fn new_core(
         None => worktree::branch_name_checked(&root, name.as_deref(), cfg)
             .map_err(anyhow::Error::msg)?,
     };
-    let base = match base.filter(|b| !b.trim().is_empty()) {
+    thegn_core::git_operand::branch_name(&branch).map_err(anyhow::Error::new)?;
+    let base = match base {
         Some(base) => base,
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
     };
@@ -1153,6 +1167,15 @@ fn new_batched(
             "a --program feature needs a name: `thegn wt new <name> --program {program_name}`"
         );
     };
+    thegn_core::identity::validate_path_identity_name(&feature, "worktree name", true)
+        .map_err(anyhow::Error::new)?;
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
+    if let Some(base) = base.as_deref() {
+        thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
+    }
     let folder = folder.as_deref().map(validate_folder_name).transpose()?;
 
     // A --env must name a defined environment (or the implicit "default").
@@ -1533,8 +1556,9 @@ fn delete_branch_guard_inputs(root: &std::path::Path) -> Result<(String, Option<
 /// Whether `base` names a commit in `root`. `git rev-parse --verify --quiet` exits 1 (empty stderr) when it
 /// does not; any other failure is an error, not "no commits".
 pub(crate) fn base_has_commits(root: &std::path::Path, base: &str) -> Result<bool> {
+    thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
     let loc = thegn_core::remote::GitLoc::Local(root.to_path_buf());
-    match loc.git_text(&["rev-parse", "--verify", "--quiet", base]) {
+    match loc.git_text(&["rev-parse", "--verify", "--quiet", "--end-of-options", base]) {
         Ok(_) => Ok(true),
         Err(error) if base_is_absent(&error) => Ok(false),
         Err(error) => Err(anyhow::anyhow!(
@@ -2316,9 +2340,10 @@ mod from_issue_tests {
 #[cfg(test)]
 mod folder_tests {
     use super::{
-        FolderSource, WorktreeCreateOptions, check_folder_fileable, clear_folder_if_registered,
-        create_and_register, effective_folder, exact_branch_name, file_registered_worktree,
-        register_and_file_worktree, retry_creation_folder_filing, validate_folder_name,
+        FolderSource, NewOptions, WorktreeCreateOptions, check_folder_fileable,
+        clear_folder_if_registered, create_and_register, effective_folder, exact_branch_name,
+        file_registered_worktree, new_core, register_and_file_worktree,
+        retry_creation_folder_filing, validate_folder_name,
     };
     use thegn_core::config::Config;
     use thegn_core::db::Db;
@@ -2428,6 +2453,90 @@ mod folder_tests {
         assert!(exact_branch_name(Some("-x"), |_| false).is_err());
         let e = exact_branch_name(Some("tg/x"), |b| b == "tg/x").unwrap_err();
         assert!(e.to_string().contains("conflicts with an existing branch"));
+    }
+
+    #[test]
+    fn wt_new_rejects_unsafe_environment_name_before_repository_lookup() {
+        let error = new_core(
+            &Config::default(),
+            NewOptions {
+                name: Some("feature".into()),
+                repo: None,
+                base: None,
+                env: Some("../outside".into()),
+                profile: None,
+                from_issue: None,
+                exact_branch: false,
+                folder: None,
+            },
+            std::path::Path::new("/"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
+    }
+
+    #[test]
+    fn wt_new_rejects_raw_names_and_base_options_before_repository_lookup() {
+        for options in [
+            NewOptions {
+                name: Some("../topic".into()),
+                repo: Some("/".into()),
+                base: None,
+                env: None,
+                profile: None,
+                from_issue: None,
+                exact_branch: false,
+                folder: None,
+            },
+            NewOptions {
+                name: Some("topic".into()),
+                repo: Some("/".into()),
+                base: Some("--upload-pack=evil".into()),
+                env: None,
+                profile: None,
+                from_issue: None,
+                exact_branch: false,
+                folder: None,
+            },
+        ] {
+            let error =
+                new_core(&Config::default(), options, std::path::Path::new(".")).unwrap_err();
+            assert!(
+                error.to_string().contains("worktree name")
+                    || error.to_string().contains("revision"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_new_rejects_raw_feature_before_database_lookup() {
+        let error = super::new_batched(
+            &Config::default(),
+            Some("../topic".into()),
+            "missing",
+            None,
+            None,
+            Some("../build".into()),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("worktree name"));
+        let error = super::new_batched(
+            &Config::default(),
+            Some("topic".into()),
+            "missing",
+            None,
+            Some("--upload-pack=evil".into()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("revision"));
     }
 
     #[test]

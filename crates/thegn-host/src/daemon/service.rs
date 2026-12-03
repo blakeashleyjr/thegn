@@ -1880,6 +1880,20 @@ impl DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
+            if let Some(launch) = spec.agent.as_ref() {
+                thegn_core::identity::validate_path_identity_name(
+                    &launch.agent,
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::identity::validate_path_identity_name(
+                    launch.agent.trim(),
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
@@ -3027,9 +3041,15 @@ impl ControlApi for DaemonService {
     fn open_worktree<'a>(
         &'a self,
         repo: &'a str,
-        _branch: Option<&'a str>,
+        branch: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            if let Some(branch) = branch {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Same channel `thegn open` uses: the v37 intents mailbox, drained
             // by a running compositor (~1s). Branch selection is a compositor
             // concern; the intent carries the repo target.
@@ -4452,6 +4472,14 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::DispatchPutReq,
     ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
         Box::pin(async move {
+            thegn_core::identity::validate_path_identity_name(&req.agent_name, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(
+                req.agent_name.trim(),
+                "agent name",
+                false,
+            )
+            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             if let Err(error) =
                 thegn_core::pipeline_report::dispatch_text_field("issue_id", &req.issue_id)
             {
@@ -4687,6 +4715,20 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
         let cfg = self.config.clone();
         Box::pin(async move {
+            if let Some(branch) = req.branch.as_deref() {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
+            if let Some(env_name) = req.env_name.as_deref() {
+                thegn_core::identity::validate_path_identity_name(
+                    env_name,
+                    "execution env name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             if let Some(env_name) = req.env_name.as_deref()
                 && !cfg.env.contains_key(env_name)
             {
@@ -4699,7 +4741,7 @@ impl ControlApi for DaemonService {
             // cannot happen inside `spawn_blocking`.
             let issue = req.issue.clone().filter(|s| !s.is_empty());
             let seed = match (&req.branch, &issue) {
-                (Some(b), _) if !b.trim().is_empty() => b.trim().to_string(),
+                (Some(b), _) => b.to_string(),
                 (_, Some(id)) => {
                     // Repo-resolved issues, so the repo overlay's restrictions
                     // and pins (account filter, team id) apply. The overlay can
@@ -4738,6 +4780,8 @@ impl ControlApi for DaemonService {
                     ));
                 }
             };
+            thegn_core::git_operand::branch_name(&seed)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
             let join = |e: tokio::task::JoinError| {
                 ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
@@ -7005,6 +7049,69 @@ mod tests {
                 assert!(message.contains("plugin:demo:1"));
             }
             error => panic!("expected plugin issue refusal, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_create_rejects_option_like_branch_before_repository_work() {
+        let (svc, _rx) = service(0);
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                branch: Some("--help".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name")),
+            "option-like branch reached repository lookup: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_create_rejects_raw_malformed_branch_and_configured_unsafe_env() {
+        let mut config = thegn_core::config::Config::default();
+        config.env.insert("../build".into(), Default::default());
+        let (svc, _rx) = service_with_config(0, config);
+        for req in [
+            thegn_svc::control::WorktreeCreateReq {
+                branch: Some("\n".into()),
+                issue: Some("linear:THE-1".into()),
+                ..Default::default()
+            },
+            thegn_svc::control::WorktreeCreateReq {
+                env_name: Some("../build".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                svc.worktree_create(req).await,
+                Err(ControlError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_open_rejects_option_like_branch_before_writing_intent() {
+        let (svc, _rx) = service(0);
+        let result = svc.open_worktree("/repo", Some("-branch")).await;
+        assert!(
+            matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name"))
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_put_rejects_unsafe_agent_name_before_storage() {
+        let (svc, _rx) = service(0);
+        for agent_name in ["../agent", " -agent"] {
+            let result = svc
+                .dispatch_put(thegn_svc::control::DispatchPutReq {
+                    agent_name: agent_name.into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("agent name"))
+            );
         }
     }
 

@@ -778,6 +778,10 @@ pub fn worktree_path_for(
     branch: &str,
     cfg: &Config,
 ) -> Result<PathBuf, IdentityError> {
+    crate::git_operand::branch_name(branch).map_err(|_| IdentityError::InvalidInput {
+        kind: "branch name",
+        reason: "is not a safe Git ref name",
+    })?;
     let exact = BranchRef::from_bytes(branch.as_bytes())?;
     let digest = crate::identity::digest_parts(
         b"thegn/worktree-checkout",
