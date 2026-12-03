@@ -139,10 +139,151 @@ pub(crate) fn exec_command(
     }
     #[cfg(not(unix))]
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "CLI handoff runs before the event loop starts"
+        )]
         let status = command
             .status()
             .with_context(|| format!("cannot run {program}"))?;
         std::process::exit(status.code().unwrap_or(fallback_code));
+    }
+}
+
+/// Execute without the platform's implicit text-script or command-shell fallback.
+pub(crate) fn exec_command_noshell(
+    command: std::process::Command,
+    fallback_code: i32,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let _ = fallback_code;
+
+        let program = command.get_program();
+        let program_c = CString::new(program.as_bytes())?;
+        let mut args = vec![program_c.clone()];
+        args.extend(
+            command
+                .get_args()
+                .map(|arg| CString::new(arg.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let argv: Vec<_> = args
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let mut environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+            std::env::vars_os().collect();
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                environment.insert(key.to_owned(), value.to_owned());
+            } else {
+                environment.remove(key);
+            }
+        }
+        let env: Vec<CString> = environment
+            .iter()
+            .map(|(key, value)| {
+                let mut pair = key.as_os_str().as_bytes().to_vec();
+                pair.push(b'=');
+                pair.extend_from_slice(value.as_os_str().as_bytes());
+                CString::new(pair)
+            })
+            .collect::<Result<_, _>>()?;
+        let envp: Vec<_> = env
+            .iter()
+            .map(|value| value.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let has_separator = program.as_bytes().contains(&b'/');
+        let path = environment
+            .get(std::ffi::OsStr::new("PATH"))
+            .cloned()
+            .unwrap_or_default();
+        let candidates: Vec<std::path::PathBuf> = if has_separator {
+            vec![program.into()]
+        } else {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(program))
+                .collect()
+        };
+        let mut last_error = None;
+        for candidate in candidates {
+            let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // Direct execve deliberately returns ENOEXEC for scripts without a
+            // shebang; it never asks a shell to interpret the file.
+            let result = unsafe { libc::execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            if result == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} not found", program.to_string_lossy()),
+                )
+            })
+            .into())
+    }
+    #[cfg(not(unix))]
+    {
+        let program = std::path::Path::new(command.get_program());
+        let path = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == std::ffi::OsStr::new("PATH")).then(|| value.map(std::ffi::OsStr::to_owned))
+            })
+            .flatten()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let mut candidates = vec![program.to_path_buf()];
+        if program.extension().is_none() {
+            for dir in std::env::split_paths(&path) {
+                candidates.extend([
+                    dir.join(program).with_extension("bat"),
+                    dir.join(program).with_extension("cmd"),
+                ]);
+            }
+        }
+        let shell_script = candidates.iter().find(|candidate| candidate.is_file());
+        if let Some(candidate) = shell_script {
+            let ext = candidate
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                !ext.eq_ignore_ascii_case("bat") && !ext.eq_ignore_ascii_case("cmd"),
+                "refusing implicit command-shell execution for {}",
+                candidate.display()
+            );
+        }
+        exec_command(command, fallback_code)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_instance_fixture(path: &std::path::Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\nprintf '%s\\n' \"$HOME\" \"$THEGN_BIN\" \"${THEGN_CONFIG_DIR-}\" \"${THEGN_CONTROL_SOCKET-}\" \"${XDG_STATE_HOME-}\" \"${THEGN_CHANNEL-}\" \"${THEGN_DIR-}\" \"$1\"\nexit 19\n")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
     }
 }
 

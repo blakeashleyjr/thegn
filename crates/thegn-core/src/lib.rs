@@ -245,6 +245,7 @@ pub mod inbox;
 pub mod info_facts;
 pub mod info_model;
 pub mod info_resolve;
+pub mod instance;
 pub mod inventory;
 pub mod iroh_wire;
 pub mod issue;

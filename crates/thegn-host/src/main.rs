@@ -1194,16 +1194,17 @@ fn run_main() -> anyhow::Result<()> {
     // Parse through the grouped-help wrapper (cli_help) so top-level --help
     // renders commands under semantic headings; behavior is otherwise
     // identical to `Cli::parse()`.
-    compat::warn_legacy_argv(&std::env::args().collect::<Vec<_>>());
+    let native_argv: Vec<_> = std::env::args_os().collect();
+    let display_argv: Vec<_> = native_argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    compat::warn_legacy_argv(&display_argv);
     let matches = cli_help::attach(<Cli as clap::CommandFactory>::command())
         .try_get_matches()
         .unwrap_or_else(|e| e.exit());
     let mut cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    anyhow::ensure!(
-        cli.instance.is_none(),
-        "--instance must be the first option"
-    );
     if let Some(lvl) = cli.log_level.as_deref() {
         cli.overrides.push(format!("log.level={lvl}"));
     }
@@ -1214,6 +1215,13 @@ fn run_main() -> anyhow::Result<()> {
         command_intent::classify(cli.command.as_ref())
     {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
+    }
+
+    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        cmd::instance::refuse_schema_mismatch(
+            thegn_core::db::on_disk_schema_version(),
+            thegn_core::db::SCHEMA_VERSION,
+        )?;
     }
 
     // One-time superzej → thegn state migration (renames the old state/config/
@@ -1744,16 +1752,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Placement { action } => cmd::placement::run(&cfg, action),
         Command::Fleet { action } => cmd::fleet::run(&cfg, action),
         Command::Job { action } => cmd::job::run(&cfg, action),
-        Command::Instance { action } => match action {
-            cmd::instance::Action::Env {
-                instance,
-                json,
-                unset,
-            } => cmd::instance::print_env(cmd::instance::parse_instance(&instance)?, json, unset),
-            cmd::instance::Action::Exec { instance, command } => {
-                cmd::instance::exec(cmd::instance::parse_instance(&instance)?, command)
-            }
-        },
+        Command::Instance { action } => cmd::instance::run_action(&action),
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),

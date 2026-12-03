@@ -12,11 +12,22 @@ the automation surface. Everything here works from any shell — including
 a pane inside thegn itself.
 
 From a dev shell, run `thegn --instance stable <command>` to use the stable
-binary and paths. Put this selector first. `thegn instance env stable
+binary and paths. The selector can appear with global options before the
+command. `thegn instance env stable
 --unset` prints shell commands to clear inherited instance and secret
-overrides. For hooks that run a command, use `thegn instance exec stable --
-git push` to keep the clean environment scoped to that command. See
-[[two-instances]].
+overrides.
+
+A pre-push hook can run its check with the stable environment:
+
+```sh
+#!/bin/sh
+set -eu
+thegn instance exec stable -- just quick thegn-host
+```
+
+After the hook has passed, push from the shell with
+`thegn instance exec stable -- git push`. Keep the push outside the hook so
+the hook does not invoke itself recursively. See [[two-instances]].
 
 `thegn` with no arguments launches the compositor. The short alias `tg`
 works everywhere.

@@ -172,16 +172,7 @@ pub(crate) fn dispatch_static(
         StaticIntent::ApiList { json } => cmd::api::list(json),
         StaticIntent::ApiCoverage { json } => cmd::api::coverage(json),
         StaticIntent::ApiSchema => cmd::api::print_schema(),
-        StaticIntent::Instance(action) => match action {
-            cmd::instance::Action::Env {
-                instance,
-                json,
-                unset,
-            } => cmd::instance::print_env(cmd::instance::parse_instance(instance)?, *json, *unset),
-            cmd::instance::Action::Exec { instance, command } => {
-                cmd::instance::exec(cmd::instance::parse_instance(instance)?, command.clone())
-            }
-        },
+        StaticIntent::Instance(action) => cmd::instance::run_action(action),
     }
 }
 

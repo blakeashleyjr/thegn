@@ -2613,6 +2613,18 @@
       "summary": "Discover without mutation, then snapshot only selected confirmed local worktrees; prove native outcome and no-sweep behavior privately."
     },
     {
+      "change": "select-installed-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2977",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
+    },
+    {
       "change": "self-maintaining-state",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

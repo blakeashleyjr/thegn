@@ -6,8 +6,8 @@ rely on.
 
 ## Select an installation
 
-On Unix, put `--instance stable` or `--instance dev` before the other
-arguments. For example, `thegn --instance stable api call issues.list` runs
+Use `--instance stable` or `--instance dev` with the global options. For
+example, `thegn --profile work --instance stable api call issues.list` runs
 the stable installation with its config, state and daemon paths. `--instance
 dev` selects the installation managed by `just live`.
 
@@ -16,6 +16,10 @@ environment. Scripts can use `--unset` to remove inherited instance and
 secret overrides before applying the exported values. `thegn instance exec
 stable -- git push` runs a command directly with that clean environment and
 returns its exit status; no shell parses the command arguments.
+
+For hooks, run a check through `instance exec` inside the pre-push hook. Run
+`thegn instance exec stable -- git push` from the shell after the hook has
+passed; do not put the push command in the hook itself.
 
 ## Grammar
 
