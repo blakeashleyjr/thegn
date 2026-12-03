@@ -1411,6 +1411,13 @@
       "changes": [
         "durable-agent-lane-queue"
       ]
+    },
+    {
+      "issue": "THE-2970",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-merge-conflict-strategies"
+      ]
     }
   ]
 }

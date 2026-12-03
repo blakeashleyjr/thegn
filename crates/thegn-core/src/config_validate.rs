@@ -145,6 +145,8 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "mcp_servers",
     // Player control commands plus a remote library (url + token).
     "media",
+    // Conflict resolution can automatically choose content for a path.
+    "merge",
     "merge_queue",
     "metrics",
     "model_proxy",
@@ -2236,9 +2238,11 @@ mod tests {
         // — opt-in local-sandbox retry for headless agent launches.
         // (THE-2291 added `azure-openai` as a `ModelProviderKind` variant, not
         // a new enum, so the definition count stays 112.)
+        // 112 → 113 (THE-2970): `[merge.strategies]` strategy (MergeStrategyKind)
+        // — pure append-only conflict resolution for configured paths.
         assert_eq!(
             defs.len(),
-            112,
+            113,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

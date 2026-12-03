@@ -108,6 +108,7 @@ const OMITTED: &[(&str, &str)] = &[
         "headless producers run the owner's rules unattended; opt-in per machine, not exposed",
     ),
     ("serve", "remote serving policy is not exposed"),
+    ("merge", "per-path merge strategy policy is not exposed"),
     ("merge_queue", "merge queue policy is not exposed"),
     ("pr_queue", "PR queue policy is not exposed"),
     ("autopilot", "autopilot policy is not exposed"),

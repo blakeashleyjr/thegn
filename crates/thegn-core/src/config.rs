@@ -2709,6 +2709,9 @@ pub struct WorkspaceConfig {
     /// the command-shaped keys can be set without an approval step.
     #[serde(skip_serializing_if = "MergeQueueOverlay::is_empty")]
     pub merge_queue: MergeQueueOverlay,
+    /// Trusted per-repository path merge strategies (`[workspace.<slug>.merge]`).
+    #[serde(skip_serializing_if = "crate::config_merge::MergeConfig::is_empty")]
+    pub merge: crate::config_merge::MergeConfig,
     /// Per-repo `[pr_queue]`. A repo's review rules, merge method, and base
     /// conventions are repository facts, exactly like the merge queue's gate.
     #[serde(skip_serializing_if = "PrQueueOverlay::is_empty")]
@@ -5628,6 +5631,8 @@ pub struct Config {
     /// registration, or an enqueue being forwarded to another host before a repo
     /// root exists).
     pub merge_queue: MergeQueueConfig,
+    /// `[merge]` — per-path append-only conflict resolution strategies.
+    pub merge: crate::config_merge::MergeConfig,
     /// `[pr_queue]` — watch queued pull requests on the forge, optionally fix
     /// blockers with an agent, and merge them once green. Off by default (it is
     /// the one part of the shell that makes network writes).
@@ -5856,6 +5861,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             serve: ServeConfig::default(),
             merge_queue: MergeQueueConfig::default(),
+            merge: crate::config_merge::MergeConfig::default(),
             pr_queue: PrQueueConfig::default(),
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
@@ -7439,6 +7445,18 @@ impl Config {
         }
         mq.heavy_gate = (&self.sandbox.limits).into();
         mq
+    }
+
+    /// Effective merge strategies for a repository, with its trusted workspace
+    /// rules overriding profile-wide rules of the same path pattern.
+    pub fn repo_merge(&self, repo_root: &Path) -> crate::config_merge::MergeConfig {
+        let mut merge = self.merge.clone();
+        if let crate::workspace_overlay::WorkspaceOverlay::Selected { overlay, .. } =
+            self.workspace_overlay(repo_root)
+        {
+            overlay.merge.clone().apply(&mut merge);
+        }
+        merge
     }
 
     /// The trusted `[workspace.<key>]` overlay for a repository ROOT — the

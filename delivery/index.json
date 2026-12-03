@@ -350,6 +350,18 @@
       "archive_path": "openspec/changes/archive/2026-10-12-add-localization/"
     },
     {
+      "change": "add-merge-conflict-strategies",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2970",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Pure append-only text and JSON array merge strategies plus path-rule config are implemented; integrate wiring and lane workflows remain."
+    },
+    {
       "change": "add-merge-queue-tui",
       "archive_path": "openspec/changes/archive/2026-10-21-add-merge-queue-tui/",
       "lifecycle": "archived",

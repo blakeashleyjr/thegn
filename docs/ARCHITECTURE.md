@@ -336,7 +336,7 @@ Unknown keys follow a per-call-site policy (`config_validate::UnknownKeys`):
 the two admitted configuration layers (main file, selected profile overlay)
 refuse an unknown key only under a security-relevant table — one that can
 execute, reach a remote, hold or select credentials, gate migrations or set
-sandbox/placement/queue policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
+sandbox/placement/merge policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
 `docs/help/configuration.md`, and kept honest by a schema-derived rot guard
 that fails when a new root carries a command/argv, a credential or a
 URL/host field) — and warn elsewhere, because one
