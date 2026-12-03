@@ -958,14 +958,17 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
-**Persistence needs dtach or mosh-server on the remote.** A pane survives a
-detach only if the remote has `dtach` (plain ssh panes) or `mosh-server` (mosh
-panes). Without either, the remote shell ends when the client detaches or is
-killed, and relaunching opens a fresh shell. thegn prints a one-line warning
+**Persistence needs dtach or a working mosh path.** A pane survives a
+detach if the remote has `dtach`, or if the local `mosh` client can start a
+remote `mosh-server`. If either part of mosh is missing, the pane falls back to
+ssh and needs remote `dtach`. Without a working persistence path, the remote
+shell ends when the client detaches or is killed, and relaunching opens a fresh
+shell. thegn prints a one-line warning
 in the pane at launch when `dtach` is missing (or unusable) over ssh,
 and `thegn doctor` reports it (below). Fix: `brew install
 dtach` (macOS) or `apt install dtach` (Debian/Ubuntu), or install
-`mosh-server` and set `transport = "mosh"` for the env.
+`mosh-server`, install the local `mosh` client, and set `transport = "mosh"`
+for the env.
 
 `thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
 ssh target over a short, bounded ssh probe: whether the host is reachable, and

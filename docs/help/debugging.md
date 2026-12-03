@@ -20,10 +20,15 @@ thegn doctor --json
 Use `thegn doctor --strict` in a launch preflight. It exits nonzero when no
 usable sandbox backend is available for the configured isolation, the effective
 sandbox misses its configured isolation floor, a reachable daemon runs a
-different version, or a configured SSH target has neither `dtach` nor
-`mosh-server`. Unreachable SSH hosts remain unknown. An available update and
-optional features that are off do not fail strict mode. With `--json`, the
-`strict` object lists each violation and its next step.
+different version, a live daemon endpoint is found but its version cannot be
+verified, an SSH pane has no persistence path for its configured transport, or
+a remote launch requires an unavailable resident bridge. Unreachable SSH
+targets and daemon identities that cannot be checked are marked unverified.
+Mosh persistence requires a local `mosh` client and remote `mosh-server`; if
+either is missing, the SSH fallback needs remote `dtach`. An available update
+and optional features that are off do not fail strict mode. With `--json`, the
+`strict` object lists each violation and its next step, plus daemon and bridge
+claim states.
 
 The text report is the first pass for terminal capabilities, the resolved
 channel and build, daemon reachability, log sinks, crash reports, and other
