@@ -173,9 +173,9 @@ never a session change.
 
 Context-relevant keys are shown in the bottom **status bar**, and
 **Ctrl-Space** opens the universal **command palette**. Its All mode groups
-available results from actions, worktrees, files, terminal output, pull
-requests, issues, settings, and help; action rows show their effective chords.
-The terminal-output source is not populated by the current palette snapshot.
+available results from actions, worktrees, files, issues, and help; action rows
+show their effective chords. Terminal output, pull requests / CI, and settings
+are empty source slots in the current palette snapshot.
 Type a prefix to search one mode, or press Tab to cycle modes. A leading `~`
 opens the **frecency opener**: projects and worktrees ranked by how often and
 how recently you use them — type a fragment, Enter lands in that worktree's tab.
@@ -187,7 +187,7 @@ Defaults (override via `[keybinds]`):
 
 | Key                     | Action                                                                                  |
 | ----------------------- | --------------------------------------------------------------------------------------- |
-| Ctrl-Space              | universal palette (actions and searchable modes)                                       |
+| Ctrl-Space              | universal palette (actions and searchable modes)                                        |
 | Alt-←/→                 | focus the neighbouring pane (then sidebar / panel); at the edge, previous / next tab    |
 | Alt-↑/↓                 | focus the neighbouring pane; at the edge, previous / next worktree (within the project) |
 | Shift-Alt-↑/↓           | previous / next project                                                                 |

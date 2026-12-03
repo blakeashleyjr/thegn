@@ -21,9 +21,10 @@ actions:
 # Command palette
 
 `Ctrl-Space` opens the universal palette. It brings actions, worktrees, files,
-terminal output, pull requests, issues, settings and help into one searchable
-surface. Type a query to filter, `↵` runs the selected row, `Esc` closes, and
-`Tab` cycles modes. Each action row shows its effective chord.
+issues and help into one searchable surface. Terminal output, pull requests / CI,
+and settings are empty source slots for now. Type a query to filter, `↵` runs
+the selected row, `Esc` closes, and `Tab` cycles modes. Each action row shows
+its effective chord.
 
 ## Sections
 
@@ -31,12 +32,13 @@ In All mode, matching rows are grouped in this order:
 
 1. **Actions** — built-in and configured actions.
 2. **Worktrees** — workspaces and worktrees to open.
-3. **Files** — paths and file contents.
+3. **Files** — snapshot entries such as recently opened files. Use `>` to
+   search worktree file paths, or `/` to search file contents.
 4. **Terminal output** — a source slot for matching output rows; the current
    palette snapshot does not populate it.
-5. **Pull requests** — pull requests and CI.
+5. **Pull requests** — an empty source slot for pull requests and CI.
 6. **Issues** — issues.
-7. **Settings** — settings.
+7. **Settings** — an empty source slot for settings.
 8. **Help** — help topics.
 
 Each section has a small result limit in All mode. A prefix selects one mode,
@@ -46,25 +48,26 @@ is a separate surface; see [[search]].
 ## Modes and prefixes
 
 Type a prefix at the start of the query, or press `Tab` to cycle through modes.
-The no-prefix mode searches across sections.
+The no-prefix mode searches across sections. Pressing `Esc` with an empty mode
+prefix clears it and returns to All before the palette is dismissed.
 
-| Prefix    | Mode             | Finds                                              |
-| --------- | ---------------- | -------------------------------------------------- |
-| _(none)_  | All              | Actions and available matching sections           |
-| `:`       | Actions          | Actions only                                       |
-| `~`       | Worktrees        | Workspaces and worktrees, ranked by use            |
-| `>`       | Files            | File and directory paths                           |
-| `/`       | Content          | File contents in the focused worktree              |
-| `@`       | Git              | Branches, commits and stashes                      |
-| `#`       | Symbols          | Symbols in the focused worktree                    |
-| `!`       | Tasks            | Runnable tasks                                     |
-| `$`       | Problems         | Diagnostics and problems                           |
-| `%`       | Tests            | Discovered tests                                   |
-| `^`       | Pull requests    | Pull requests and CI                               |
-| `&`       | Issues           | Issues                                             |
-| `=`       | Settings         | Settings                                           |
-| `?`       | Help             | Help topics only                                   |
-| `|`       | Terminal output  | Terminal output source (no rows in the current palette) |
+| Prefix   | Mode            | Finds                                                   |
+| -------- | --------------- | ------------------------------------------------------- |
+| _(none)_ | All             | Actions and available matching sections                 |
+| `:`      | Actions         | Actions only                                            |
+| `~`      | Worktrees       | Workspaces and worktrees, ranked by use                 |
+| `>`      | Files           | File paths                                              |
+| `/`      | Content         | File contents in the focused worktree                   |
+| `@`      | Git             | Branches, commits, stashes and tags                     |
+| `#`      | Symbols         | Symbols in the focused worktree                         |
+| `!`      | Tasks           | Runnable tasks                                          |
+| `$`      | Problems        | Diagnostics and problems                                |
+| `%`      | Tests           | Discovered tests                                        |
+| `^`      | Pull requests   | Pull requests and CI (empty source slot for now)        |
+| `&`      | Issues          | Issues                                                  |
+| `=`      | Settings        | Settings (empty source slot for now)                    |
+| `?`      | Help            | Help topics only                                        |
+| `\|`     | Terminal output | Terminal output source (no rows in the current palette) |
 
 ## Ranking
 
@@ -110,7 +113,15 @@ for example `connect-root = "Alt ."`. Custom `[[actions]]` configured for the
 palette appear alongside built-in actions; see [[configuration]].
 
 Account, bundle, profile, identity, font and theme switchers are actions too.
-**Switch identity** pins a named per-tool identity at the focused scope.
+**Switch identity** pins a named per-tool identity (git config, git SSH key,
+`gh` config, GnuPG home, agent accounts) at the focused scope. Each tool it
+sets overrides that credential for panes launched afterward, and tools it
+leaves unset fall through. It is the reusable, mix-and-match form of a
+profile's or bundle's `identity =`.
 **Switch profile** launches or focuses a whole-process profile. While its
 switcher is open, `Ctrl-Alt-↑/↓` reorders profiles; that order is saved to
-`~/.config/thegn/profiles-order.json`.
+`~/.config/thegn/profiles-order.json` (shared across profiles) so it sticks.
+The new process starts from the shared profile base and applies that profile's
+own config, identity, workspace admission, and credentials. Known source
+credential variables and credential path selectors are cleared before the
+terminal starts; switching does not copy workspace files or identity bindings.

@@ -2224,33 +2224,68 @@ mod tests {
     }
 
     #[test]
-    fn every_palette_mode_prefix_is_documented() {
+    fn every_palette_mode_prefix_is_documented_ratchet() {
         let docs = include_str!("../../../docs/help/command-palette.md");
-        let mut mode = PaletteMode::All;
-        let mut visited = Vec::new();
-        loop {
-            assert!(!visited.contains(&mode), "mode cycle repeated {mode:?}");
-            visited.push(mode);
-            let prefix = mode.prefix();
-            let expected_cell = if prefix.is_empty() {
-                "_(none)_".to_string()
-            } else {
-                format!("`{prefix}`")
+        let (_, body) =
+            thegn_core::help::frontmatter::parse(docs).expect("valid help frontmatter");
+        let blocks = thegn_core::help::markdown::parse(body);
+        let rows = blocks
+            .iter()
+            .find_map(|block| match block {
+                thegn_core::help::Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("prefix table parses as embedded help Markdown");
+        let modes = [
+            PaletteMode::All,
+            PaletteMode::Actions,
+            PaletteMode::Worktrees,
+            PaletteMode::Files,
+            PaletteMode::Content,
+            PaletteMode::Git,
+            PaletteMode::Symbols,
+            PaletteMode::Tasks,
+            PaletteMode::Problems,
+            PaletteMode::Tests,
+            PaletteMode::Help,
+            PaletteMode::Settings,
+            PaletteMode::PullRequests,
+            PaletteMode::Issues,
+            PaletteMode::TerminalOutput,
+        ];
+        for mode in modes {
+            let expected_prefix = match mode {
+                PaletteMode::All => "",
+                PaletteMode::Actions => ":",
+                PaletteMode::Worktrees => "~",
+                PaletteMode::Files => ">",
+                PaletteMode::Content => "/",
+                PaletteMode::Git => "@",
+                PaletteMode::Symbols => "#",
+                PaletteMode::Tasks => "!",
+                PaletteMode::Problems => "$",
+                PaletteMode::Tests => "%",
+                PaletteMode::Help => "?",
+                PaletteMode::Settings => "=",
+                PaletteMode::PullRequests => "^",
+                PaletteMode::Issues => "&",
+                PaletteMode::TerminalOutput => "|",
             };
-            let documented = docs.lines().any(|line| {
-                line.split('|')
-                    .nth(1)
-                    .is_some_and(|cell| cell.trim() == expected_cell.as_str())
+            let prefix = mode.prefix();
+            assert_eq!(prefix, expected_prefix, "update this ratchet for {mode:?}");
+            let expected_cell = if prefix.is_empty() {
+                thegn_core::help::Inline::Italic("(none)".to_string())
+            } else {
+                thegn_core::help::Inline::Code(prefix.to_string())
+            };
+            let documented = rows.iter().any(|row| {
+                row.first()
+                    .is_some_and(|cell| cell.as_slice() == std::slice::from_ref(&expected_cell))
             });
             assert!(
                 documented,
                 "palette prefix {prefix:?} for {mode:?} is missing from command-palette.md"
             );
-
-            mode = mode.cycle();
-            if mode == PaletteMode::All {
-                return;
-            }
         }
     }
 

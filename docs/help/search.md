@@ -2,13 +2,21 @@
 id: search
 title: Search
 order: 9
-actions: [search-pane, search-global, palette-files, palette-content, search-replace-open]
+actions:
+  [
+    search-pane,
+    search-global,
+    palette-files,
+    palette-content,
+    search-replace-open,
+  ]
 ---
 
 # Search
 
-Start at the [[command-palette]] for actions, files, file contents, and other
-searchable sections. Other search surfaces have their own keys:
+Start at the [[command-palette]] (`Ctrl-Space`) for actions, files, file
+contents, and other searchable sections. Other search surfaces have their own
+keys:
 
 | Key               | Searches                                  |
 | ----------------- | ----------------------------------------- |
@@ -90,8 +98,9 @@ The IDE presets map their file keys onto those modes. With `keymap_preset =
 "vscode"`, `Ctrl-P` opens `>` mode (go to file), `Ctrl-Shift-P` opens the
 universal palette, and `Ctrl-Shift-F` opens `/` mode (find in files). With
 `"jetbrains"`, `Ctrl-Shift-A` opens the universal palette, `Ctrl-Shift-F`
-opens `/` mode (find in path), and `Ctrl-E` opens All mode, where recent files
-are listed first. The file picker only lists paths once you type a query.
+opens `/` mode (find in path), and `Ctrl-E` opens All mode. Recent files
+appear in its Files section, after Actions and Worktrees when those sections
+have hits. The file picker only lists paths once you type a query.
 
 Content search matches the query as literal text, ignoring case unless the
 query contains an uppercase letter. It honours `.gitignore`, includes dotfiles,

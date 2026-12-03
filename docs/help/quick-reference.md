@@ -7,10 +7,10 @@ actions: []
 
 # Quick reference
 
-These are the default chords. Start at the [[command-palette]] for actions,
-files, file contents, and other searchable sections. [[search]] covers terminal
-search, Search & Replace, and help search. [[keybindings]] is generated from
-your config, including rebinds.
+These are the default chords. Start at the [[command-palette]] (`Ctrl-Space`)
+for actions, files, file contents, and other searchable sections. [[search]]
+covers terminal search, Search & Replace, and help search. [[keybindings]] is
+generated from your config, including rebinds.
 `Alt-x` means hold Alt and press x; `Alt-X` means Alt+Shift+x.
 
 ## Move around
@@ -52,7 +52,7 @@ your config, including rebinds.
 | `Ctrl-Alt-z`                    | Zoom the focused pane                                 |
 | `Ctrl-Alt-/`                    | Search pane history                                   |
 | `Ctrl-/`                        | Search across panes                                   |
-| `Ctrl-Shift-H`                  | Search & Replace across the workspace                |
+| `Ctrl-Shift-H`                  | Search & Replace across the workspace                 |
 | `Alt+f` (in search)             | Toggle literal / fuzzy matching                       |
 | `Alt+c` / `Alt+w` / `Alt+r`     | In search: exact case / whole word / regex            |
 | `Ctrl+r` (in search)            | In search: cycle recent queries                       |
