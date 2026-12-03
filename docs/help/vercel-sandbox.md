@@ -134,7 +134,8 @@ branch fast-forwards. See [[sandboxing]].
 
 ## Model credentials
 
-One key, per environment, default `none`:
+One key, per environment, default `none`. On Vercel, an omitted setting sends
+no login file; upload happens only when your own config explicitly opts in:
 
 ```toml
 [env.cloud.provider]
@@ -152,7 +153,7 @@ there).
 | Mode     | What leaves the machine                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------- |
 | `none`   | nothing: no model credential is sent; model-backed agents cannot log in                           |
-| `upload` | your login file(s) are copied into the sandbox's memory (tmpfs) at each terminal open             |
+| `upload` | copies your login file(s) into sandbox memory (tmpfs) at each terminal open                         |
 | `proxy`  | refused: not implemented                                                                          |
 | `inject` | refused: would hand the model key to Vercel's firewall (the key is stored by Vercel); not offered |
 
@@ -167,8 +168,10 @@ there).
 - Files go to `/dev/shm/thegn-login-<nonce>/<agent>/` (dir 0700, files 0600,
   checked with `stat`). If `/dev/shm` is not tmpfs, thegn refuses; there is no
   disk fallback. Agents find it through `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
-- Memory only: a stop, suspend or delete destroys it, and every terminal open
-  re-uploads if it is missing (unverified that the persistent auto snapshot excludes it; see Unverified).
+- The bridge removes its login directory when the terminal session ends.
+  `thegn env down` stops or deletes the sandbox, which destroys its tmpfs too.
+  Every terminal open re-uploads if the directory is missing (unverified that
+  the persistent auto snapshot excludes it; see Unverified).
 - Only in a terminal pane or a headless session, which are explicit user
   actions. Never in capture mode, the reaper, provisioning, doctor, fleet or
   any read.

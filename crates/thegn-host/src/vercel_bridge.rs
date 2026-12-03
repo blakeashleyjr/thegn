@@ -1245,11 +1245,25 @@ mod tests {
         let cfg = Config::default();
         let mut envc = EnvConfig::default();
         envc.provider.provider = "vercel".into();
+        assert_eq!(envc.provider.model_credentials, ModelCredentials::None);
         assert_eq!(upload_plan(&cfg, &envc), None);
         envc.provider.model_credentials = ModelCredentials::Upload;
         envc.sandbox.network_allow = Some(names(&["example.com"]));
         let plan = upload_plan(&cfg, &envc).expect("upload plans");
         assert_eq!(plan.user_domains, names(&["example.com"]));
         assert!(!plan.install_agents);
+    }
+
+    #[test]
+    fn vercel_help_discloses_the_default_and_upload_boundary() {
+        let help = include_str!("../../../docs/help/vercel-sandbox.md");
+        assert!(help.contains("On Vercel it defaults to `none`"));
+        assert!(help.contains("your own config explicitly opts in"));
+        assert!(help.contains("Only in a terminal pane or a headless session"));
+        assert!(help.contains("`upload` copies your login file(s)"));
+        assert!(help.contains("`thegn env down` stops or deletes the sandbox"));
+        assert!(help.contains(
+            "The bridge removes its login directory when the terminal session ends"
+        ));
     }
 }

@@ -219,6 +219,22 @@ mod tests {
     }
 
     #[test]
+    fn credential_sentinel_is_absent_from_payload_debug_and_skip_reasons() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let home = state.root().to_path_buf();
+        let sentinel = b"vercel-login-secret-sentinel";
+        write(&home.join(".codex/auth.json"), sentinel);
+
+        let (payloads, skipped) =
+            read_host_logins_in(&agents(&["codex"]), &BTreeMap::new(), &|_| None, &home);
+        let diagnostics = format!("{payloads:?} {skipped:?}");
+
+        assert_eq!(payloads.len(), 1);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(!diagnostics.contains(std::str::from_utf8(sentinel).unwrap()));
+    }
+
+    #[test]
     fn login_homes_win_over_the_relocated_and_default_homes() {
         let state = thegn_core::testenv::IsolatedState::new();
         let home = state.root().to_path_buf();
