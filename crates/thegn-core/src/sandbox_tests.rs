@@ -8280,7 +8280,7 @@ fn hidden_paths_bwrap_keep_an_explicitly_mounted_path() {
 }
 
 #[test]
-fn hidden_paths_oci_masks_local_podman_only() {
+fn hidden_paths_oci_masks_local_oci_backends() {
     let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Podman);
     let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
     let h = home.display().to_string();

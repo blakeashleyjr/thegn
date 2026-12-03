@@ -2810,7 +2810,6 @@ fn resolve_placed_with(
     let hidden_paths = if hides_credentials
         && placement.is_local()
         && !loc.is_remote()
-        && (inject_host_toolchain || backend.profile().family == BackendFamily::Systemd)
         && matches!(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
@@ -2820,6 +2819,8 @@ fn resolve_placed_with(
             std::path::Path::new(&home),
             &worktree,
             git_common.as_deref(),
+            std::env::var("THEGN_PROFILE").ok().as_deref(),
+            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref().map(std::path::Path::new),
         )
     } else {
         Vec::new()

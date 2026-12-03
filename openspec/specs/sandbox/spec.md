@@ -357,9 +357,10 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 
 - **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
   `~/.config/gh`, `~/.gnupg`, `~/.keychain`, other thegn profile directories,
-  and a sibling repository
-- **THEN** those paths are unreadable, writes outside the worktree fail, and
-  writes inside the worktree succeed
+  and a sibling repository, plus readable canaries in the active thegn and
+  Claude profiles
+- **THEN** those paths are invisible while the active profiles stay readable,
+  writes outside the worktree fail, and writes inside the worktree succeed
 
 #### Scenario: A backend that cannot hide HOME is refused
 
