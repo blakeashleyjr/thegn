@@ -1083,7 +1083,16 @@ The effective sandbox for a worktree SHALL be resolved by clamping the repo-root
 (global config plus the active profile overlay). The repo layer, being the
 least-trusted authorship layer, MAY only _request within_ the trusted bound: a
 constraint field may tighten but never weaken, and a field the repo may not set
-is dropped. Every denial MUST be surfaced (a log line, plus a deduped
+is dropped. Every sandbox overlay key, including environment passthrough,
+egress, nested Git policy and placement selectors, MUST have an explicit
+repo-layer classification; adding a key without a classification MUST fail
+the classification audit. Trusted owner configuration such as
+`[workspace.<slug>]` remains trusted and may grant policy (for example, extra
+workspace mounts); it is not controlled by the repository's `.thegn.*` file.
+The repository's top-level `env` selector MAY name a globally configured
+environment only when its resulting sandbox does not weaken the clamped base;
+otherwise the selector is denied and the configured default is used.
+Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
 sandbox` overlay is globally defined (trusted) and applies unclamped on top of

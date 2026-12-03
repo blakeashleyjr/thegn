@@ -100,6 +100,8 @@ pub enum RepoFieldRule {
     Floor,
     /// May only narrow a list (three-valued; deny-all encoded as a `*` block).
     CeilingIntersect,
+    /// Union with the trusted value; additions only make the policy stricter.
+    Accumulate,
     /// Union; each added entry is trust-on-first-use gated.
     AccumulateGated,
     /// Whole-value request, trust-on-first-use gated.
@@ -2679,6 +2681,129 @@ mod tests {
     }
 
     // ---- The security regression gate: hostile_repo_cannot_escape --------
+
+    /// Keep a reviewable classification table for every `[sandbox]` overlay
+    /// field. The exhaustive destructure deliberately has no `..`: adding a
+    /// field requires assigning it a rule here before the audit can compile.
+    #[test]
+    fn every_repo_sandbox_key_has_an_explicit_trust_classification() {
+        use RepoFieldRule::{
+            Accumulate, AccumulateGated, Allow, CeilingIntersect, Forbidden, Floor, Gated,
+        };
+
+        let SandboxOverlay {
+            enabled,
+            backend,
+            default_backend,
+            default_env,
+            main_env,
+            backend_chain,
+            devcontainer,
+            image,
+            profile,
+            on_dormant,
+            network,
+            file_access,
+            ports,
+            gpu,
+            limits,
+            volumes,
+            compose,
+            env_passthrough,
+            auto_caches,
+            compiler_cache,
+            mounts,
+            init_script,
+            prepare,
+            warm_direnv,
+            devenv,
+            inject_devshell,
+            devshell,
+            nix_daemon,
+            shell,
+            on_missing,
+            isolation_floor,
+            on_floor_miss,
+            remote,
+            network_allow,
+            network_block,
+            network_audit,
+            vpn,
+            home,
+            git,
+        } = SandboxOverlay::default();
+
+        let fields = [
+            ("sandbox.enabled", Floor, enabled.is_none()),
+            ("sandbox.backend", Forbidden, backend.is_none()),
+            ("sandbox.default_backend", Forbidden, default_backend.is_none()),
+            ("sandbox.default_env", Forbidden, default_env.is_none()),
+            ("sandbox.main_env", Forbidden, main_env.is_none()),
+            ("sandbox.backend_chain", Forbidden, backend_chain.is_none()),
+            ("sandbox.devcontainer", Floor, devcontainer.is_none()),
+            ("sandbox.image", Gated, image.is_none()),
+            ("sandbox.profile", Floor, profile.is_none()),
+            ("sandbox.on_dormant", Floor, on_dormant.is_none()),
+            ("sandbox.network", Floor, network.is_none()),
+            ("sandbox.file_access", Floor, file_access.is_none()),
+            ("sandbox.ports", Gated, ports.is_none()),
+            ("sandbox.gpu", Gated, gpu.is_none()),
+            ("sandbox.limits", CeilingIntersect, limits.is_none()),
+            ("sandbox.volumes", AccumulateGated, volumes.is_none()),
+            ("sandbox.compose", Forbidden, compose.is_none()),
+            ("sandbox.env_passthrough", Forbidden, env_passthrough.is_none()),
+            ("sandbox.auto_caches", Floor, auto_caches.is_none()),
+            ("sandbox.compiler_cache", Floor, compiler_cache.is_none()),
+            ("sandbox.mounts", AccumulateGated, mounts.is_none()),
+            ("sandbox.init_script", Gated, init_script.is_none()),
+            ("sandbox.prepare", Gated, prepare.is_none()),
+            ("sandbox.warm_direnv", Floor, warm_direnv.is_none()),
+            ("sandbox.devenv", Allow, devenv.is_none()),
+            ("sandbox.inject_devshell", Gated, inject_devshell.is_none()),
+            ("sandbox.devshell", Allow, devshell.is_none()),
+            ("sandbox.nix_daemon", Gated, nix_daemon.is_none()),
+            ("sandbox.shell", Allow, shell.is_none()),
+            ("sandbox.on_missing", Floor, on_missing.is_none()),
+            ("sandbox.isolation_floor", Floor, isolation_floor.is_none()),
+            ("sandbox.on_floor_miss", Floor, on_floor_miss.is_none()),
+            ("sandbox.remote", Forbidden, remote.is_none()),
+            ("sandbox.network_allow", CeilingIntersect, network_allow.is_none()),
+            ("sandbox.network_block", Accumulate, network_block.is_none()),
+            ("sandbox.network_audit", Floor, network_audit.is_none()),
+            ("sandbox.vpn", Forbidden, vpn.is_none()),
+            ("sandbox.home", Forbidden, home.is_none()),
+            ("sandbox.git", Forbidden, git.is_none()),
+        ];
+
+        assert_eq!(fields.len(), 39, "new sandbox fields must be classified");
+        assert!(fields.iter().all(|(_, _, unset)| *unset));
+        let keys = fields.iter().map(|(key, _, _)| *key).collect::<BTreeSet<_>>();
+        assert_eq!(keys.len(), fields.len(), "each config key appears once");
+
+        // Git policy is owner-only as a whole at the repo layer. Keep the
+        // nested keys listed too, so adding a Git knob cannot hide behind the
+        // parent field's classification.
+        let crate::config::SandboxGitOverlay {
+            mode,
+            transport,
+            credential,
+            push_refs,
+            deny_refs,
+            deploy_key,
+        } = crate::config::SandboxGitOverlay::default();
+        let git_fields = [
+            ("sandbox.git.mode", Forbidden, mode.is_none()),
+            ("sandbox.git.transport", Forbidden, transport.is_none()),
+            ("sandbox.git.credential", Forbidden, credential.is_none()),
+            ("sandbox.git.push_refs", Forbidden, push_refs.is_none()),
+            ("sandbox.git.deny_refs", Forbidden, deny_refs.is_none()),
+            ("sandbox.git.deploy_key", Forbidden, deploy_key.is_none()),
+        ];
+        assert_eq!(git_fields.len(), 6, "new git policy keys must be classified");
+        assert!(git_fields
+            .iter()
+            .all(|(_, rule, unset)| *rule == Forbidden && *unset));
+    }
 
     #[test]
     fn managed_placements_default_to_no_backend_unless_env_opts_in() {

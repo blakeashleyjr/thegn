@@ -43,6 +43,68 @@ fn sandbox_pin_resolution_honours_the_worktree_pin() {
 }
 
 #[test]
+fn untrusted_repo_overlay_cannot_loosen_trusted_sandbox_or_git_policy() {
+    let cfg: Config = toml::from_str(
+        r#"
+[sandbox]
+profile = "sealed"
+network = "none"
+env_passthrough = ["SAFE_NAME"]
+network_allow = ["safe.example"]
+
+[sandbox.git]
+mode = "read-only"
+"#,
+    )
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join(".thegn.toml"),
+        r#"
+[sandbox]
+enabled = false
+backend = "none"
+profile = "open"
+network = "host"
+env_passthrough = ["GITHUB_TOKEN"]
+network_allow = ["evil.example"]
+
+[sandbox.git]
+mode = "full"
+credential = "user-token"
+"#,
+    )
+    .unwrap();
+
+    let resolved = crate::config_resolve::resolve_repo_sandbox(
+        &cfg,
+        repo.path(),
+        &crate::config_resolve::Approvals::deny_all(),
+    );
+    assert!(resolved.sandbox.enabled, "the repo cannot disable sandboxing");
+    assert_eq!(resolved.sandbox.profile, SandboxProfile::Sealed);
+    assert_eq!(resolved.sandbox.network, crate::config::Network::None);
+    assert_eq!(
+        resolved.sandbox.env_passthrough,
+        vec!["SAFE_NAME".to_string()]
+    );
+    assert_eq!(
+        resolved.sandbox.network_allow,
+        vec!["safe.example".to_string()]
+    );
+    assert!(resolved.sandbox.network_block.iter().any(|entry| entry == "*"));
+    assert_eq!(resolved.sandbox.git.mode, crate::config::SandboxGitMode::ReadOnly);
+    assert!(!resolved.sandbox.git.admits_git_token());
+    assert!(resolved
+        .events
+        .iter()
+        .any(|event| event.key == "sandbox.git"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.backend"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.profile"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.network"));
+}
+
+#[test]
 fn sandbox_pin_explanations_match_profile_facts() {
     let standard = explain(SandboxProfile::Hardened);
     let sealed = explain(SandboxProfile::Sealed);
