@@ -4972,10 +4972,9 @@ fn remote_sandbox_report_with_persistence(cfg: &Config, persistence: &serde_json
 /// Container runtimes probed on each ssh env's host.
 const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
-/// Every `[env.X] placement = "ssh"` that carries its own ssh target (not
-/// pinned to a `[host.*]`, which the host probe above already covers), as
-/// `(name, placement, mosh transport)`. `thegn host` is dev-gated on stable, so
-/// without this an ssh env got no preflight at all.
+/// Every `[env.X] placement = "ssh"` as `(name, placement, mosh transport)`.
+/// Named hosts use the same resolved binding as launch; inline targets retain
+/// `[remote]` inheritance.
 fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
     use thegn_core::placement::SshPlacement;
     let mut names: Vec<&String> = cfg.env.keys().collect();
@@ -4984,8 +4983,19 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
         .into_iter()
         .filter_map(|name| {
             let e = &cfg.env[name];
-            if e.placement != thegn_core::config::PlacementMode::Ssh || !e.host.trim().is_empty() {
+            if e.placement != thegn_core::config::PlacementMode::Ssh {
                 return None;
+            }
+            // Named hosts share the exact resolved SSH placement used by launch.
+            if !e.host.trim().is_empty() {
+                let binding = cfg.resolve_host_binding(name, e)?;
+                return match binding.reach {
+                    thegn_core::host::Reach::Ssh(ssh) => {
+                        let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
+                        Some((name.clone(), ssh, mosh))
+                    }
+                    _ => None,
+                };
             }
             let inherited_remote = e.ssh.host.trim().is_empty() && cfg.sandbox.remote.is_remote();
             let host = if inherited_remote {
@@ -5069,7 +5079,7 @@ fn ssh_env_lines(
     out.push(format!("    dtach       {}", probe_word(dtach)));
     let persistence = ssh_persistence_status(mosh_transport, dtach, mosh_client, mosh);
     if persistence == "not_persistent" {
-        out.push("    pane will END when you detach; no usable persistence path".into());
+        out.push("    refusing to start this ssh pane; no usable persistence path".into());
         out.push(format!(
             "    next step: {}",
             if mosh_transport {
@@ -8126,6 +8136,38 @@ mod tests {
     }
 
     #[test]
+    fn named_host_ssh_env_resolves_launch_placement_and_warns_without_tools() {
+        let cfg: Config = toml::from_str(
+            "[env.builder-env]\nplacement = \"ssh\"\nhost = \"builder\"\n\n\
+             [host.builder]\nreach = \"ssh\"\n\n\
+             [host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("named-host SSH config parses");
+        let placements = ssh_env_placements(&cfg);
+        assert_eq!(placements.len(), 1);
+        let (name, ssh, mosh) = &placements[0];
+        assert_eq!(name, "builder-env");
+        assert_eq!(ssh.host, "build@builder.invalid");
+        assert!(!mosh);
+
+        let lines = ssh_env_lines(
+            name,
+            *mosh,
+            false,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Absent,
+            &[],
+        );
+        assert!(
+            lines
+                .join("\n")
+                .contains("refusing to start this ssh pane"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn ssh_env_lines_unreachable_stops_after_one_line() {
         let lines = ssh_env_lines(
             "box",
@@ -8178,7 +8220,9 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       absent"), "{text}");
-        assert!(text.contains("pane will END when you detach"), "{text}");
+        assert!(text.contains("refusing to start this ssh pane"), "{text}");
+        assert!(text.contains("brew install dtach"), "{text}");
+        assert!(text.contains("apt install dtach"), "{text}");
         assert!(
             text.contains("install dtach, or install the local mosh client"),
             "{text}"
@@ -8196,7 +8240,7 @@ mod tests {
         assert!(
             plain_ssh_with_mosh_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{plain_ssh_with_mosh_server:?}"
         );
 
@@ -8212,7 +8256,7 @@ mod tests {
         assert!(
             !mosh_transport_with_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{mosh_transport_with_server:?}"
         );
     }

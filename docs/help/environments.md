@@ -12,10 +12,13 @@ contexts: [panel:environments]
 
 Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks and remote worktrees.
 
-Sprites and Vercel panes push a static `thegn-musl` bridge into the sandbox. Release
-archives and Homebrew ship it next to `thegn` and the host finds it automatically;
-set `THEGN_BRIDGE_BINARY` to override, and run `thegn doctor` if it reports
-`artifact none`.
+Sprites use a static `thegn-musl` resident bridge. Release archives and
+Homebrew ship it next to `thegn`, and the host finds it automatically; set
+`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+digest-addressed path and checked before it runs, so a fresh sprite needs no
+manual preinstall. Vercel does not install a resident binary: `vercel-exec`
+runs its bridge through Vercel's exec API, so a fresh sandbox also needs no
+manual preinstall.
 
 Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
@@ -958,24 +961,24 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
-**Persistence needs dtach or a working mosh path.** A pane survives a
-detach if the remote has `dtach`, or if the local `mosh` client can start a
-remote `mosh-server`. If either part of mosh is missing, the pane falls back to
-ssh and needs remote `dtach`. Without a working persistence path, the remote
-shell ends when the client detaches or is killed, and relaunching opens a fresh
-shell. thegn prints a one-line warning
-in the pane at launch when `dtach` is missing (or unusable) over ssh,
-and `thegn doctor` reports it (below). Fix: `brew install
-dtach` (macOS) or `apt install dtach` (Debian/Ubuntu), or install
-`mosh-server`, install the local `mosh` client, and set `transport = "mosh"`
-for the env.
+**SSH panes require a persistence transport before launch.** Plain SSH panes
+start only when usable `dtach` is available. Mosh panes start with
+`mosh-server`; if mosh cannot start and the pane falls back to SSH, that
+fallback also requires usable `dtach`. A working mosh path also needs the
+local `mosh` client to start the remote server. If a required tool is absent or
+unusable, the pane prints a warning and exits before running the command. In
+that case, the shell will not survive detach and relaunching opens a fresh
+shell. `thegn doctor` reports the persistence status (below). Fix plain SSH or
+SSH fallback with `brew install dtach` (macOS) or `apt install dtach`
+(Debian/Ubuntu), or install `mosh-server`, install the local `mosh` client,
+and set `transport = "mosh"` for the env.
 
 `thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
 ssh target over a short, bounded ssh probe: whether the host is reachable, and
-whether `mosh-server`, `dtach`, `podman` and `docker` are present. When `dtach`
-is absent and the env is not configured to use an available `mosh-server`,
-doctor warns that panes end on detach and names the install commands above. If
-no container runtime is found, the launch
+whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
+configured pane transport has no usable persistence tool, doctor warns that
+the pane will be refused and names the install commands above. Named-host SSH
+envs use the same host connection settings as launch. If no container runtime is found, the launch
 halts and names the fix: install podman or docker there, or set
 `[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers
@@ -984,9 +987,10 @@ machine) for this session only; nothing is remembered.
 
 If the remote host has no `mosh-server`, the pane prints mosh's error and a
 one-line notice saying how to install mosh (or set `transport = "ssh"`), then
-continues over plain ssh. The same happens when mosh cannot start a server for
-another reason. A pane that keeps crashing reports its last real error line,
-not the ssh login banner.
+tries plain SSH. That fallback starts only when usable `dtach` is available;
+otherwise it prints the SSH persistence warning and refuses to start the pane.
+The same happens when mosh cannot start a server for another reason. A pane
+that keeps crashing reports its last real error line, not the ssh login banner.
 
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
 > and cloud providers other than Sprites and Vercel are not live-verified and
@@ -997,15 +1001,15 @@ Daytona is in maintenance: thegn drives its REST API; interactive panes need
 the ssh gateway (planned). `thegn doctor` marks a Daytona env experimental and
 `live_verified: false`, like Hetzner.
 
-The bridge helper is uploaded to a staged file and checked by SHA-256 before
-it is moved into place. If the install cannot be verified, the bridge
-connection is skipped.
-The helper lives at `/var/tmp/thegn-bridge/<sha256>/thegn`, outside the
-worktree. Its digest is re-checked before thegn starts it through a provider's
-native exec API or for a reverse tunnel.
-A provider launch through its control command, such as a vendor CLI or SSH,
-checks the digest again before running the helper; changed bytes are refused
-with `thegn: resident bridge digest mismatch`.
+For Sprites, the static bridge is uploaded to a staged file and checked by
+SHA-256 before it is moved into place. If the install cannot be verified, the
+bridge connection is skipped. It lives at
+`/var/tmp/thegn-bridge/<sha256>/thegn`, outside the worktree. Its digest is
+re-checked before thegn starts it through the provider's native exec API or
+for a reverse tunnel. A provider launch through its control command, such as a
+vendor CLI, checks the digest again before running the helper; changed bytes
+are refused with `thegn: resident bridge digest mismatch`. Vercel uses its
+host-side `vercel-exec` bridge and does not upload or retain this helper.
 When a provider's `exec_command` uses `ssh` with a host, its checked bridge
 launch is passed to the remote shell as one quoted word.
 The resident bridge scrubs secret-shaped text, including tokens, credentials in

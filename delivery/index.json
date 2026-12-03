@@ -3034,6 +3034,18 @@
       "delivered_at": "2026-11-30"
     },
     {
+      "change": "the-2991-remote-launch-persistence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2991",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Refuse SSH panes without a usable persistence transport, resolve named-host preflights through launch configuration, and parse complete quoted SSH probe records; provider lifecycle verification remains open."
+    },
+    {
       "change": "the-305b-bind-mount-inode",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

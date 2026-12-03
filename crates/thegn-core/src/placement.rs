@@ -71,24 +71,23 @@ fn dtach_session_id(ssh: &SshPlacement, raw_command: &str) -> String {
         .collect()
 }
 
-/// One-time in-pane warning printed when an ssh pane launches on a host with no
-/// usable dtach (missing, or its socket dir can't be made safe): without it the
-/// remote shell ends when the client detaches or is killed, so nothing can be
-/// reattached.
+/// Warning printed when an SSH pane cannot launch because the host has no
+/// usable dtach (missing, or its socket dir can't be made safe).
 pub fn dtach_missing_warning() -> &'static str {
-    "thegn: no usable dtach on this host, so this ssh pane will END when you detach. \
-Install dtach (brew install dtach / apt install dtach), or install mosh-server and use mosh transport to keep it alive."
+    concat!(
+        "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
+        "Install dtach (brew install dtach / apt install dtach), or install mosh-server ",
+        "and use mosh transport to keep it alive."
+    )
 }
 
-/// Build the remote `sh -lc` script: dtach when present, else run the raw
-/// command directly. Over plain ssh the fallback first prints
-/// [`dtach_missing_warning`] to stderr (mosh keeps its own session alive, so it
-/// needs no warning). The shell is `exec`ed so the pty hangup (SIGHUP) reaches
-/// it directly and it exits instead of being orphaned.
+/// Build the remote `sh -lc` script: dtach when present, else refuse a plain
+/// SSH launch. Mosh keeps its own session alive, so its successful path does
+/// not need dtach. A fallback from mosh to SSH uses this refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
     let fallback = match kind {
         TransportKind::Ssh => format!(
-            "printf '%s\\n' '{}' >&2; exec {raw}",
+            "printf '%s\\n' '{}' >&2; exit 125",
             dtach_missing_warning()
         ),
         TransportKind::Mosh => format!("exec {raw}"),
@@ -314,7 +313,7 @@ impl SshPlacement {
         // -A: attach or create. -E: disable the detach character. -z: disable
         // suspend. -r winch: redraw on window-size changes.
 
-        // Build the remote command: dtach (if present) else raw backend
+        // Build the remote command with this transport's persistence behavior.
         let raw = util::sh_join(backend_argv);
         let session_id = dtach_session_id(self, &raw);
         let remote_cmd = remote_launch_script(self.kind, &session_id, &raw);
@@ -322,9 +321,10 @@ impl SshPlacement {
         match self.kind {
             TransportKind::Mosh => {
                 let ssh = util::sh_join(&self.ssh_base(false));
+                let ssh_remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
                 // The mosh argv rides as the wrapper's positional args ("$@"),
                 // so it stays a contiguous suffix ending in the remote command.
-                let fallback = self.ssh_tty_argv(&remote_cmd);
+                let fallback = self.ssh_tty_argv(&ssh_remote_cmd);
                 vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_wrap_includes_dtach_fallback() {
+    fn interactive_wrap_refuses_ssh_without_usable_dtach() {
         let p = Placement::Ssh(SshPlacement::plain(
             "dev@box".into(),
             22,
@@ -1012,22 +1012,126 @@ mod tests {
 
         // Assert the dtach command is well-formed
         assert!(cmd.contains("if command -v dtach"));
-        assert!(cmd.contains("exec dtach -A \"$d/"));
         assert!(cmd.contains("-E -z -r winch"));
-        // Assert the raw command is in both the dtach execution and the fallback
-        assert!(cmd.contains("exec echo hello"));
+        // The command only runs inside dtach. The no-dtach branch warns and
+        // exits, so detaching can never silently lose the remote shell.
+        assert!(cmd.contains("exec dtach -A"));
         // The pane command is the script re-quoted as one `sh -lc` argument, so
-        // single quotes inside it appear escaped; assert the fallback on the
+        // single quotes inside it appear escaped; assert the refusal branch on the
         // unquoted script and that the pane command is exactly its quoting.
         let raw = util::sh_join(&argv);
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
-        assert!(script.contains("; else printf '%s\\n' 'thegn: no usable dtach on this host"));
-        assert!(script.contains("; exec echo hello; fi"));
+        assert!(script.contains(
+            "; else printf '%s\\n' 'thegn: refusing to start this ssh pane"
+        ));
+        assert!(script.contains("; exit 125; fi"));
+        assert!(!script.contains("else exec echo hello"));
         assert_eq!(
             *cmd,
             util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script])
         );
+    }
+
+    #[test]
+    fn ssh_without_dtach_warns_and_refuses_to_run_remote_command() {
+        let raw = "printf 'remote command ran\\n'";
+        let script = remote_launch_script(TransportKind::Ssh, "test-session", raw);
+        let Some(shell) = crate::util::which_path("sh") else {
+            return;
+        };
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(script)
+            .env("PATH", "")
+            .output()
+            .expect("run fake remote launch script");
+        assert_eq!(output.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no usable dtach"), "{stderr}");
+        assert!(stderr.contains("install mosh-server"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("remote command ran"));
+    }
+
+    #[test]
+    fn mosh_ssh_fallback_warns_and_refuses_without_dtach() {
+        let Some(shell) = crate::util::which_path("sh") else {
+            return;
+        };
+        let Some(chmod) = crate::util::which_path("chmod") else {
+            return;
+        };
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let fake_bin = std::env::temp_dir().join(format!("thegn-mosh-fallback-{id}"));
+        if std::fs::create_dir(&fake_bin).is_err() {
+            return;
+        }
+        let mosh = fake_bin.join("mosh");
+        let ssh = fake_bin.join("ssh");
+        let write_fake = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body)
+                .and_then(|()| {
+                    std::process::Command::new(&chmod)
+                        .arg("700")
+                        .arg(path)
+                        .status()
+                        .and_then(|status| {
+                            if status.success() {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    "chmod failed",
+                                ))
+                            }
+                        })
+                })
+        };
+        let mosh_script = concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' 'mosh-server: command not found' >&2\n",
+            "exit 1\n",
+        );
+        let ssh_script = concat!(
+            "#!/bin/sh\n",
+            "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
+            "[ $# -gt 0 ] && shift\n",
+            "PATH=''\n",
+            "export PATH\n",
+            "exec /bin/sh -c \"$*\"\n",
+        );
+        if write_fake(&mosh, mosh_script).is_err()
+            || write_fake(
+                &ssh,
+                ssh_script,
+            )
+            .is_err()
+        {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+            return;
+        }
+
+        let placement = SshPlacement::plain("example-host".into(), 22, false, TransportKind::Mosh);
+        let argv = Placement::Ssh(placement).interactive_argv(&[
+            "printf".into(),
+            "remote backend ran".into(),
+        ]);
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(&argv[2])
+            .args(&argv[3..])
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+            .output();
+        std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+        let output = output.expect("run fake mosh and SSH launch");
+        assert_eq!(output.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(MOSH_SERVER_MISSING_NOTICE), "{stderr}");
+        assert!(stderr.contains("no usable dtach"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("remote backend ran"));
     }
 
     #[test]
@@ -1197,9 +1301,17 @@ mod tests {
         let out = Placement::Ssh(s.clone()).interactive_argv(&["echo".into(), "hi".into()]);
         let script = &out[2];
         let remote = out.last().unwrap();
-        // The fallback is exactly the plain-ssh pane for the same remote command.
-        let ssh = util::sh_join(&s.ssh_tty_argv(remote));
+        let raw = util::sh_join(&["echo".into(), "hi".into()]);
+        let ssh_remote = remote_launch_script(
+            TransportKind::Ssh,
+            &dtach_session_id(&s, &raw),
+            &raw,
+        );
+        // The fallback is the plain-ssh pane with SSH persistence refusal.
+        let ssh = util::sh_join(&s.ssh_tty_argv(&ssh_remote));
         assert!(script.contains(&format!("exec {ssh}\n")), "{script}");
+        assert!(ssh_remote.contains("exit 125"));
+        assert!(!ssh_remote.contains("else exec echo hi"));
         assert!(ssh.contains(" -t h -- "), "{ssh}");
         // stderr is captured, replayed, and the notices are the shared constants.
         assert!(script.contains("\"$@\" 2>\"$f\""), "{script}");

@@ -120,13 +120,19 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` lists each such ssh env with bounded probes for
   reachability, `mosh-server`, `dtach` and a container runtime
 
-#### Scenario: SSH env without a usable persistence transport warns that panes will end on detach
+#### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
   env is not configured to use an available `mosh-server`
-- **THEN** doctor warns that the SSH pane will end when detached and names
+- **THEN** doctor warns that the SSH pane will be refused and names
   `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
   setting `transport = "mosh"` as fixes
+
+#### Scenario: SSH pane refuses when neither persistence tool is available
+
+- **WHEN** an SSH pane cannot use `dtach` and cannot start `mosh-server`
+- **THEN** the launch prints an actionable warning and exits before running
+  the remote command
 
 #### Scenario: SSH pane persistence is scoped to its connection target
 
@@ -161,6 +167,27 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `off`) and a terminal tab's backend pick cannot be honoured
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
+
+### Requirement: Provider panes need no remote preinstall
+
+Sprites SHALL use the host's bundled static `thegn-musl` resident bridge,
+upload it to a digest-addressed path through a staged file, verify its SHA-256
+before publishing it, and verify it again before every launch. Vercel SHALL
+run its bridge through the host-side `vercel-exec` and provider exec API,
+without installing a resident executable in the sandbox.
+
+#### Scenario: A fresh Sprites sandbox gets a verified bridge on demand
+
+- **WHEN** a Sprites pane opens in a fresh sandbox and the host has the bundled
+  static bridge
+- **THEN** the bridge is uploaded and verified without any manual remote
+  install, and it does not run when its digest does not match
+
+#### Scenario: A fresh Vercel sandbox needs no resident executable
+
+- **WHEN** a pane opens in a fresh Vercel sandbox
+- **THEN** `vercel-exec` uses the provider API without preinstalling or retaining
+  a bridge executable in the sandbox
 
 ### Requirement: Autonomous workers use one credential-free boundary
 
