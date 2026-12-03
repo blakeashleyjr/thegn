@@ -132,6 +132,26 @@ fn cli_clean_removes_target_and_keeps_the_checkout() {
 }
 
 #[test]
+fn doctor_reports_missing_local_tools_with_an_empty_path_without_panicking() {
+    let fixture = Fixture::new();
+    let output = run(&fixture, &["doctor"], None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "doctor failed: stdout={stdout} stderr={stderr}"
+    );
+    for tool in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+        assert!(
+            stdout.contains(&format!("{tool:<13} MISSING")),
+            "doctor omitted missing {tool}: {stdout}"
+        );
+    }
+    assert!(!stderr.contains("panicked at"), "{stderr}");
+    assert!(!stderr.contains("No such file or directory"), "{stderr}");
+}
+
+#[test]
 fn cli_clean_skips_the_active_worktree() {
     let fixture = Fixture::new();
     let worktree = fixture.worktree("active");

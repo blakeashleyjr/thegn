@@ -56,6 +56,12 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` reports the same missing-backend fix on its
   containment row
 
+#### Scenario: Doctor names absent local tools
+
+- **WHEN** `thegn doctor` runs with sandbox runtimes, SSH, or Nix unavailable
+- **THEN** its core dependencies section names each absent tool and gives an
+  install hint without exposing a spawn error or panicking
+
 #### Scenario: SSH env host without a container runtime names backend none
 
 - **WHEN** an `[env.<name>] placement = "ssh"` launch halts because no
