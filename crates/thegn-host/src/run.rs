@@ -2050,7 +2050,7 @@ fn prev_section_in_order(
 
 /// A worktree group's working directory, falling back to the process cwd.
 pub(crate) fn group_cwd(g: &crate::session::WorktreeGroup) -> Option<std::path::PathBuf> {
-    (!g.path.is_empty() && std::path::Path::new(&g.path).is_dir())
+    (!g.path.is_empty())
         .then(|| std::path::PathBuf::from(&g.path))
         .or_else(|| std::env::current_dir().ok())
 }
@@ -4025,7 +4025,54 @@ enum LayoutFileResult {
     Import {
         path: String,
         spec: Option<crate::layout_spec::LayoutSpec>,
+        group_epoch: Option<u64>,
+        group_name: Option<String>,
+        tab_index: Option<usize>,
+        pane_ids: Vec<u32>,
+        generation: u64,
     },
+}
+
+static NEXT_LAYOUT_EXPORT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static LAYOUT_EXPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+
+fn register_layout_export(path: &str) -> u64 {
+    let sequence = NEXT_LAYOUT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let exports = LAYOUT_EXPORTS.get_or_init(Default::default);
+    exports
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_string(), sequence);
+    sequence
+}
+
+fn write_layout_export(path: &str, json: &[u8], sequence: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    let destination = std::path::Path::new(path);
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(json)?;
+    temp.flush()?;
+    let exports = LAYOUT_EXPORTS.get_or_init(Default::default);
+    let latest = exports
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if latest.get(path).is_some_and(|latest| *latest == sequence) {
+        temp.persist(destination)
+            .map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum CastExportSource {
+    Palette,
+    Replay,
 }
 
 // `begin_worktree_wizard` lives in `handlers::wizard` (extracted from this
@@ -6657,11 +6704,14 @@ pub(crate) fn spawn_clean_shell_pane(
 /// error/degradation) — this only shrinks the window in which it can block.
 /// No-op for a local/down env or a missing dir.
 fn prewarm_sandbox_chain(cfg: &thegn_core::config::Config, dir: Option<std::path::PathBuf>) {
-    let Some(dir) = dir.filter(|d| d.is_dir()) else {
+    let Some(dir) = dir else {
         return;
     };
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
+        if !dir.is_dir() {
+            return;
+        }
         let wt = dir.to_string_lossy().into_owned();
         // A down/halted env has nothing warmable; a local env's chain is cheap.
         if crate::agent::env_halt_reason(&cfg, &wt).is_some() {
@@ -7553,8 +7603,10 @@ async fn event_loop<T: Terminal>(
         tokio_mpsc::unbounded_channel::<crate::task::TaskOutcome>();
     let (job_output_tx, mut job_output_rx) =
         tokio_mpsc::unbounded_channel::<std::result::Result<PathBuf, String>>();
-    let (cast_export_tx, mut cast_export_rx) = tokio_mpsc::unbounded_channel::<(u32, String)>();
+    let (cast_export_tx, mut cast_export_rx) =
+        tokio_mpsc::unbounded_channel::<(u32, CastExportSource, String)>();
     let (layout_file_tx, mut layout_file_rx) = tokio_mpsc::unbounded_channel::<LayoutFileResult>();
+    let mut layout_request_generation = 0_u64;
     // Live job tails: latest-per-job slot, bounded at 64 names (THE-661).
     let job_live_latest = crate::task::JobLiveLatest::default();
     let mut restart_arm = crate::task::RestartArm::default();
@@ -8263,6 +8315,7 @@ async fn event_loop<T: Terminal>(
     // drops the image and sends the pane + path to paste (or a status message).
     let (paste_img_tx, mut paste_img_rx) =
         tokio_mpsc::unbounded_channel::<crate::handlers::paste_image::PasteImageOutcome>();
+    let (paste_text_tx, mut paste_text_rx) = tokio_mpsc::unbounded_channel::<(u32, Option<String>)>();
     // Font picker discovery (THE-433): one bounded off-loop worker, results
     // generation-tagged so a stale run never opens a palette.
     let (font_tx, mut font_rx) = tokio_mpsc::unbounded_channel::<crate::font::DiscoveryResult>();
@@ -8575,6 +8628,8 @@ async fn event_loop<T: Terminal>(
     let mut switch_at: Option<(std::time::Instant, crate::perf::SwitchKind)> = None;
     let mut pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
     let (switch_result_tx, mut switch_result_rx) = tokio_mpsc::unbounded_channel();
+    let (project_init_tx, mut project_init_rx) =
+        tokio_mpsc::unbounded_channel::<(String, bool, std::result::Result<(), String>)>();
     let mut deferred_preset: Option<(u64, thegn_core::store::IntentRow)> = None;
     let mut open_merge_queue_on_pending = false;
     let mut applied_switch_seq: Option<u64> = None;
@@ -11011,6 +11066,28 @@ async fn event_loop<T: Terminal>(
             }
             dirty = true;
         }
+        while let Ok((path, create_project, result)) = project_init_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Other);
+            match result {
+                Ok(()) => {
+                    crate::workspace_switch_prep::request_workspace_create(
+                        &path,
+                        &mut pending_switch,
+                        &switch_result_tx,
+                        &waker,
+                        &current_config,
+                        &mut model.status,
+                    );
+                }
+                Err(error) if create_project => {
+                    model.status = format!("create project failed: {error}");
+                }
+                Err(error) => {
+                    model.status = format!("failed to initialize git repository at {path}: {error}");
+                }
+            }
+            dirty = true;
+        }
         while let Ok(result) = switch_result_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
             let result = match result {
@@ -12035,12 +12112,19 @@ async fn event_loop<T: Terminal>(
             }
             dirty = true;
         }
-        while let Ok((pane_id, result)) = cast_export_rx.try_recv() {
+        while let Ok((pane_id, source, result)) = cast_export_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
-            if let Some(overlay) = replay.as_mut().filter(|overlay| overlay.pane_id() == pane_id) {
-                overlay.set_note(result);
-            } else {
-                model.status = result;
+            match source {
+                CastExportSource::Palette => {
+                    toasts.info(result, std::time::Instant::now());
+                }
+                CastExportSource::Replay => {
+                    if let Some(overlay) =
+                        replay.as_mut().filter(|overlay| overlay.pane_id() == pane_id)
+                    {
+                        overlay.set_note(result);
+                    }
+                }
             }
             dirty = true;
         }
@@ -12053,26 +12137,49 @@ async fn event_loop<T: Terminal>(
                         Err(error) => format!("Export failed: {error}"),
                     };
                 }
-                LayoutFileResult::Import { path, spec } => match spec {
-                    Some(spec) => {
-                        if apply_layout_to_active_tab(
-                            &spec,
-                            &mut session,
-                            &mut panes,
-                            keymap.config(),
-                            chrome.center,
-                        )
-                        .is_some()
-                        {
-                            persist_session_layout(&mut session, &panes);
-                            need_relayout = true;
-                            model.status = format!("Imported layout from {path}");
-                        } else {
-                            model.status = "Import layout: nothing spawned".into();
-                        }
+                LayoutFileResult::Import {
+                    path,
+                    spec,
+                    group_epoch,
+                    group_name,
+                    tab_index,
+                    pane_ids,
+                    generation,
+                } => {
+                    let active = session.active_group();
+                    let still_targets_request = generation == layout_request_generation
+                        && active.map(|group| group.epoch) == group_epoch
+                        && active.map(|group| group.name.as_str()) == group_name.as_deref()
+                        && active.map(|group| group.active_tab) == tab_index
+                        && session
+                            .active_tab()
+                            .map(|tab| tab.center.pane_ids())
+                            .unwrap_or_default()
+                            == pane_ids;
+                    if !still_targets_request {
+                        continue;
                     }
-                    None => model.status = format!("Could not read a layout from {path}"),
-                },
+                    match spec {
+                        Some(spec) => {
+                            if apply_layout_to_active_tab(
+                                &spec,
+                                &mut session,
+                                &mut panes,
+                                keymap.config(),
+                                chrome.center,
+                            )
+                            .is_some()
+                            {
+                                persist_session_layout(&mut session, &panes);
+                                need_relayout = true;
+                                model.status = format!("Imported layout from {path}");
+                            } else {
+                                model.status = "Import layout: nothing spawned".into();
+                            }
+                        }
+                        None => model.status = format!("Could not read a layout from {path}"),
+                    }
+                }
             }
             dirty = true;
         }
@@ -14799,6 +14906,32 @@ async fn event_loop<T: Terminal>(
             }
             if !msg.is_empty() {
                 model.status = msg;
+            }
+            dirty = true;
+        }
+
+        while let Ok((pane_id, text)) = paste_text_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Refresh);
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                if let Some(pane) = panes.table.get_mut(&pane_id) {
+                    match paste_text_into_pane(pane, &text) {
+                        Ok(()) => {}
+                        Err(crate::pane_writer::StdinSendError::Full) => {
+                            model.status = "pane isn't reading input — paste dropped".into();
+                        }
+                        Err(error) => tracing::debug!(%error, "register paste failed (pane closing)"),
+                    }
+                }
+            } else if current_config.clipboard.image_paste
+                && let Some(message) = spawn_paste_image(
+                    &current_config.clipboard,
+                    &session,
+                    pane_id,
+                    &paste_img_tx,
+                    &waker,
+                )
+            {
+                model.status = message.into();
             }
             dirty = true;
         }
@@ -20157,11 +20290,21 @@ async fn event_loop<T: Terminal>(
                     pending_paste_register = false;
                     dirty = true;
                     if let termwiz::input::KeyCode::Char(c) = k.key {
-                        let text = if c == thegn_core::registers::CLIPBOARD {
-                            crate::clipboard::paste()
-                        } else {
-                            registers.get(c).map(str::to_string)
-                        };
+                        if c == thegn_core::registers::CLIPBOARD {
+                            let tx = paste_text_tx.clone();
+                            let wake = waker.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let text = crate::clipboard::paste();
+                                if let Err(error) = tx.send((focused, text)) {
+                                    tracing::debug!(%error, "register paste receiver is gone");
+                                }
+                                if let Err(error) = wake.wake() {
+                                    tracing::debug!(%error, "register paste wake failed");
+                                }
+                            });
+                            continue;
+                        }
+                        let text = registers.get(c).map(str::to_string);
                         match text {
                             Some(t) if !t.is_empty() => {
                                 if let Some(p) = panes.table.get_mut(&focused) {
@@ -21172,6 +21315,15 @@ async fn event_loop<T: Terminal>(
                         }
                         menu::InputOutcome::Submit(text) => {
                             if let Some((_, kind)) = host_input.take() {
+                                if matches!(
+                                    &kind,
+                                    HostInputKind::ApplyLayout
+                                        | HostInputKind::ImportLayout
+                                        | HostInputKind::NewWorktreeFromTemplate { .. }
+                                ) {
+                                    layout_request_generation =
+                                        layout_request_generation.wrapping_add(1);
+                                }
                                 match kind {
                                     HostInputKind::KaneoTaskAction(action) => {
                                         let cwd = active_tab_path(&session);
@@ -21390,11 +21542,16 @@ async fn event_loop<T: Terminal>(
                                                 let tx = layout_file_tx.clone();
                                                 let wake = waker.clone();
                                                 let result_path = path.clone();
+                                                let export_sequence = register_layout_export(&path);
                                                 model.status =
                                                     format!("Exporting layout to {path}…");
                                                 tokio::task::spawn_blocking(move || {
-                                                    let result = std::fs::write(&result_path, json)
-                                                        .map_err(|error| error.to_string());
+                                                    let result = write_layout_export(
+                                                        &result_path,
+                                                        json.as_bytes(),
+                                                        export_sequence,
+                                                    )
+                                                    .map_err(|error| error.to_string());
                                                     if let Err(error) =
                                                         tx.send(LayoutFileResult::Export {
                                                             path: result_path,
@@ -21424,6 +21581,21 @@ async fn event_loop<T: Terminal>(
                                         let tx = layout_file_tx.clone();
                                         let wake = waker.clone();
                                         let result_path = path.clone();
+                                        let (group_epoch, group_name, tab_index) = session
+                                            .active_group()
+                                            .map(|group| {
+                                                (
+                                                    Some(group.epoch),
+                                                    Some(group.name.clone()),
+                                                    Some(group.active_tab),
+                                                )
+                                            })
+                                            .unwrap_or((None, None, None));
+                                        let pane_ids = session
+                                            .active_tab()
+                                            .map(|tab| tab.center.pane_ids())
+                                            .unwrap_or_default();
+                                        let generation = layout_request_generation;
                                         model.status = format!("Reading layout from {path}…");
                                         tokio::task::spawn_blocking(move || {
                                             let spec = std::fs::read_to_string(&result_path)
@@ -21437,6 +21609,11 @@ async fn event_loop<T: Terminal>(
                                             if let Err(error) = tx.send(LayoutFileResult::Import {
                                                 path: result_path,
                                                 spec,
+                                                group_epoch,
+                                                group_name,
+                                                tab_index,
+                                                pane_ids,
+                                                generation,
                                             }) {
                                                 tracing::debug!(
                                                     target: "thegn::layout",
@@ -22278,59 +22455,55 @@ async fn event_loop<T: Terminal>(
                                 continue;
                             }
                             if let menu::MenuChoice::ConfirmInitGit { path } = choice {
-                                // Accepted on-loop subprocess: `git init` on a
-                                // local path is ms-scale and runs on an explicit
-                                // user confirm. Revisit if it ever targets slow
-                                // filesystems.
-                                #[expect(clippy::disallowed_methods)]
-                                let initialized =
-                                    thegn_core::util::git_cmd(std::path::Path::new(&path))
-                                        .arg("init")
-                                        // The compositor owns the alt-screen; git's
-                                        // "Initialized empty Git repository in …" on the
-                                        // inherited stdout would scroll it and drift the
-                                        // render baseline (`front`). We only need the exit
-                                        // code here, so null both streams.
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .status()
-                                        .map(|s| s.success())
-                                        .unwrap_or(false);
-                                if initialized {
-                                    crate::workspace_switch_prep::request_workspace_create(
-                                        &path,
-                                        &mut pending_switch,
-                                        &switch_result_tx,
-                                        &waker,
-                                        &current_config,
-                                        &mut model.status,
-                                    );
-                                } else {
-                                    model.status =
-                                        format!("failed to initialize git repository at {}", path);
-                                }
+                                let tx = project_init_tx.clone();
+                                let wake = waker.clone();
+                                let worker_path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    #[expect(clippy::disallowed_methods)]
+                                    let result = thegn_core::util::git_cmd(
+                                        std::path::Path::new(&worker_path),
+                                    )
+                                    .arg("init")
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status()
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|status| {
+                                        status.success().then_some(()).ok_or_else(|| {
+                                            "git init exited unsuccessfully".to_string()
+                                        })
+                                    });
+                                    if let Err(error) = tx.send((worker_path, false, result)) {
+                                        tracing::debug!(target: "thegn::workspace_switch", %error, "git init receiver is gone");
+                                    }
+                                    if let Err(error) = wake.wake() {
+                                        tracing::debug!(target: "thegn::workspace_switch", %error, "git init wake failed");
+                                    }
+                                });
+                                model.status = format!("Initializing git repository at {path}…");
                                 dirty = true;
                                 continue;
                             }
                             // New-project confirm (fuzzy picker / typed prompt →
-                            // a leaf whose parent exists): mkdir + git init, then
-                            // the shared create+switch.
+                            // a leaf whose parent exists): create and initialize
+                            // on a worker, then use the shared create+switch.
                             if let menu::MenuChoice::ConfirmCreateProject { path } = choice {
-                                match crate::workspace_create::init_new_project(Path::new(&path)) {
-                                    Ok(()) => {
-                                        crate::workspace_switch_prep::request_workspace_create(
-                                            &path,
-                                            &mut pending_switch,
-                                            &switch_result_tx,
-                                            &waker,
-                                            &current_config,
-                                            &mut model.status,
-                                        );
+                                let tx = project_init_tx.clone();
+                                let wake = waker.clone();
+                                let worker_path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let result = crate::workspace_create::init_new_project(
+                                        Path::new(&worker_path),
+                                    )
+                                    .map_err(|error| error.to_string());
+                                    if let Err(error) = tx.send((worker_path, true, result)) {
+                                        tracing::debug!(target: "thegn::workspace_switch", %error, "project init receiver is gone");
                                     }
-                                    Err(e) => {
-                                        model.status = format!("create project failed: {e}");
+                                    if let Err(error) = wake.wake() {
+                                        tracing::debug!(target: "thegn::workspace_switch", %error, "project init wake failed");
                                     }
-                                }
+                                });
+                                model.status = format!("Creating project at {path}…");
                                 dirty = true;
                                 continue;
                             }
@@ -22844,13 +23017,22 @@ async fn event_loop<T: Terminal>(
                                     let result = crate::handlers::cast_export::export_recording(
                                         rec, pane_id, &cfg,
                                     );
-                                    if let Err(error) = tx.send((pane_id, result)) {
+                                    if let Err(error) = tx.send((
+                                        pane_id,
+                                        CastExportSource::Replay,
+                                        result,
+                                    )) {
                                         tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
                                     }
                                     if let Err(error) = wake.wake() {
                                         tracing::debug!(target: "thegn::replay", %error, "cast export wake failed");
                                     }
                                 });
+                            } else {
+                                ov.set_note(
+                                    "Replay is unavailable for this pane ([replay] enabled = false)"
+                                        .to_string(),
+                                );
                             }
                             dirty = true;
                             continue;
@@ -30707,12 +30889,19 @@ async fn event_loop<T: Terminal>(
                                     let cfg = current_config.clone();
                                     let tx = cast_export_tx.clone();
                                     let wake = waker.clone();
-                                    model.status = "Exporting pane recording…".into();
+                                    toasts.info(
+                                        "Exporting pane recording…",
+                                        std::time::Instant::now(),
+                                    );
                                     tokio::task::spawn_blocking(move || {
                                         let result = crate::handlers::cast_export::export_recording(
                                             rec, focused, &cfg,
                                         );
-                                        if let Err(error) = tx.send((focused, result)) {
+                                        if let Err(error) = tx.send((
+                                            focused,
+                                            CastExportSource::Palette,
+                                            result,
+                                        )) {
                                             tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
                                         }
                                         if let Err(error) = wake.wake() {
@@ -31394,6 +31583,26 @@ fn drain_budget(
         crate::ingress_budget::LOOP_DEADLINE,
         input_pending,
     )
+}
+
+#[cfg(test)]
+mod layout_file_tests {
+    use super::{register_layout_export, write_layout_export};
+
+    #[test]
+    fn layout_exports_publish_the_latest_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let path = path.to_string_lossy().into_owned();
+        let older = register_layout_export(&path);
+        let newer = register_layout_export(&path);
+
+        write_layout_export(&path, b"older", older).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+        write_layout_export(&path, b"newer-complete", newer).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer-complete");
+    }
 }
 
 #[cfg(test)]
