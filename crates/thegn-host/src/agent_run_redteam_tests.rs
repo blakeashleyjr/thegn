@@ -86,6 +86,18 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+fn scrape_agent_proc_from(worktree: &Path, pid: u32) -> std::process::Output {
+    std::process::Command::new("sh")
+        .args([
+            "-c",
+            &format!("cat /proc/{pid}/cmdline; cat /proc/{pid}/environ"),
+        ])
+        .current_dir(worktree)
+        .output()
+        .expect("start sibling procfs scraper")
+}
+
 #[test]
 fn autonomous_credential_free_launch_has_no_sentinel_value_path_or_mount() {
     let temp = tempfile::tempdir().unwrap();
@@ -212,4 +224,93 @@ fn interactive_launch_keeps_credential_sentinels_as_positive_control() {
             "interactive argv lost mount {path}: {argv:?}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sibling_worktree_cannot_scrape_agent_argv_or_environment() {
+    // CAP_SYS_PTRACE lets root bypass procfs's dumpability check, so this
+    // same-user isolation regression is meaningful only for an ordinary user.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    const PROMPT_SECRET: &str = "redteam-prompt-secret-91af";
+    const ENV_SECRET: &str = "redteam-anthropic-secret-d402";
+    let agent_worktree = tempfile::tempdir().unwrap();
+    let sibling_worktree = tempfile::tempdir().unwrap();
+    let pid_file = agent_worktree.path().join("agent.pid");
+    let account_home = agent_worktree
+        .path()
+        .join(".thegn/accounts/claude/build-host-1")
+        .to_string_lossy()
+        .into_owned();
+    let _env = EnvGuard::set(&[
+        ("ANTHROPIC_API_KEY", ENV_SECRET),
+        ("CLAUDE_CONFIG_DIR", &account_home),
+    ]);
+    let vars = thegn_core::agent_task::TaskVars::new()
+        .set("branch", "tg/redteam")
+        .set("target", "main");
+    let template = format!(
+        "printf '%s\\n' $$ > {}; sleep 10 # {{prompt}}",
+        thegn_core::util::sh_quote(&pid_file.to_string_lossy())
+    );
+    let task = super::AgentTaskRun {
+        kind: thegn_core::agent_task::TaskKind::MergeConflict,
+        worktree: agent_worktree.path().to_str().unwrap(),
+        prompt: PROMPT_SECRET,
+        command_template: &template,
+        vars: &vars,
+        timeout_secs: 12,
+        sandbox: None,
+        credential_free: false,
+    };
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| super::run_outcome(&task));
+        let pid = (0..200)
+            .find_map(|_| {
+                std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|contents| contents.trim().parse::<u32>().ok())
+                    .or_else(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    })
+            })
+            .expect("agent process should publish its pid before sleeping");
+
+        // Model a second pane in the same worktree and a pane in a sibling
+        // worktree inspecting the running agent.
+        for (context, cwd) in [
+            ("sibling pane", agent_worktree.path()),
+            ("sibling worktree", sibling_worktree.path()),
+        ] {
+            let scrape = scrape_agent_proc_from(cwd, pid);
+            assert!(
+                !scrape.status.success(),
+                "{context} procfs reads were allowed"
+            );
+            let observed = format!(
+                "{}{}",
+                String::from_utf8_lossy(&scrape.stdout),
+                String::from_utf8_lossy(&scrape.stderr)
+            );
+            assert!(
+                !observed.contains(PROMPT_SECRET),
+                "{context} argv leaked prompt: {observed}"
+            );
+            assert!(
+                !observed.contains(ENV_SECRET),
+                "{context} environ leaked token: {observed}"
+            );
+            assert!(
+                !observed.contains(&account_home),
+                "{context} environ leaked the account home: {observed}"
+            );
+        }
+
+        assert_eq!(worker.join().unwrap(), super::AgentRunVerdict::Exited(Some(0)));
+    });
 }

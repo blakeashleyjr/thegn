@@ -453,6 +453,9 @@ Without `{prompt_file}`, an oversized prompt is shortened to fit (about
 100 KiB) with a `... task data omitted ...` marker. The
 `$THEGN_TASK_PROMPT` and `$THEGN_MERGE_PROMPT` copies have the same limit,
 so a large prompt does not prevent the agent from starting.
+On Linux, headless agent processes and their descendants are non-dumpable, so
+unprivileged same-user panes cannot read their argv or environment through
+procfs.
 
 If a queue agent is refused at sandbox entry, it is not started and its row
 records the refusal class and fix; merge-queue rows stay

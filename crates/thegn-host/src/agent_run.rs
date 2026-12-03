@@ -1171,6 +1171,34 @@ pub(crate) fn run_outcome_cancellable(
         cmd.env_remove(var);
     }
 
+    // Linux exposes argv and environ through procfs to same-user processes
+    // while the target is dumpable. Queue prompts and account credentials can
+    // contain secrets, so make the child non-dumpable before exec. This also
+    // applies to the shell wrapper and its descendants. If the kernel refuses
+    // the setting, spawning fails closed.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: this pre-exec hook makes one async-signal-safe libc call and
+        // returns the OS error without touching inherited Rust state.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(
+                    libc::PR_SET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     // Own group/job; bounded, drained, and reaped by `bounded::run_bounded`.
     let result = bounded::run_bounded(
         &mut cmd,

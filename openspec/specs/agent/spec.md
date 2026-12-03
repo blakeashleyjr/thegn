@@ -268,6 +268,19 @@ remains configurable regardless of what thegn knows about it.
 - **WHEN** neither a command template nor a named agent is configured
 - **THEN** no agent is dispatched and the task falls back to notifying
 
+### Requirement: Headless agent process metadata is private on Linux
+
+The Linux headless agent runner SHALL make the launched process non-dumpable
+before exec, so unprivileged same-user panes cannot read its command line or
+environment through procfs. The setting SHALL be inherited by the agent's
+descendants, and a failure to apply it SHALL refuse the launch.
+
+#### Scenario: A sibling pane cannot read agent secrets
+
+- **WHEN** a headless agent runs with a prompt or credential-bearing environment
+- **THEN** a sibling pane in the same worktree or another worktree cannot read
+  the agent's argv or environment through `/proc/<pid>` without `CAP_SYS_PTRACE`
+
 ### Requirement: A configured agent launches by name through the control plane
 
 thegn SHALL let a control-plane session open name a configured agent and an
