@@ -241,6 +241,12 @@ contract, so a supervisor can drive the whole loop with no MCP transport.
 - **THEN** the agent launches through the same composition as a TUI launch and
   the session id is printed (JSON when requested)
 
+#### Scenario: Invalid open state returns an error
+
+- **WHEN** session open cannot resolve its required worktree, agent stage, or
+  prompt state
+- **THEN** the command returns a named error instead of panicking
+
 #### Scenario: The roster is scriptable
 
 - **WHEN** `thegn dispatch list --json` runs

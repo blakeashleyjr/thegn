@@ -4,6 +4,8 @@
 //! with no daemon running they degrade to a clear message (exit 1), never a
 //! crash — the spec's "No daemon present" scenario.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use std::path::Path;
@@ -826,9 +828,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         agent: agent.as_deref(),
                         // clap requires --worktree unless --resume-work (and
                         // the two conflict), so this is always Some here.
-                        worktree: worktree
-                            .as_deref()
-                            .expect("clap requires --worktree without --resume-work"),
+                        worktree: required_open_worktree(worktree.as_deref())?,
                         bind,
                         adopt,
                         json,
@@ -838,8 +838,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             } else {
                 // A plain open (THE-57) — the body is `open_plain`, shared with
                 // `thegn agent run` (THE-2005).
-                let launch_prompt =
-                    resolved_open_prompt.expect("plain open prompt was resolved before connect");
+                let launch_prompt = required_resolved_prompt(resolved_open_prompt)?;
                 let (info, tracked_row) = open_plain(
                     cfg,
                     &client,
@@ -861,9 +860,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 if json {
                     if let Some(row) = tracked_row {
                         let mut value = serde_json::to_value(&info)?;
-                        value
-                            .as_object_mut()
-                            .expect("SessionInfo serializes as a JSON object")
+                        session_info_object(&mut value)?
                             .insert("row".into(), serde_json::json!(row));
                         outln!("{}", terminal_safe_pretty_json(&value)?);
                     } else {
@@ -1307,18 +1304,7 @@ pub(crate) async fn open_plain(
         permissions,
         widen_permissions,
     } = open;
-    let agent = match agent {
-        Some(a) => a,
-        None => {
-            let name = stage
-                .as_deref()
-                .expect("clap requires --agent without --stage");
-            cfg.pipeline
-                .stage(name)
-                .map(|s| s.agent.clone())
-                .expect("open_preflight checked the stage exists")
-        }
-    };
+    let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
     // Resolve the worktree to an absolute path (the agent launches
     // here; the daemon resolves the sandbox/env from it).
     let wt = crate::cmd::resolve_worktree(worktree)
@@ -2377,8 +2363,8 @@ async fn resume_work(
     //    without a daemon; re-read here so the whole composition works from
     //    one consistent snapshot.
     let fetched = db.get_dispatch(row_id)?;
-    let stage_name = resume_row_checks(row_id, fetched.as_ref())?.to_string();
-    let row = fetched.expect("resume_row_checks refused the miss");
+    let row = fetched.ok_or_else(|| anyhow::anyhow!("no dispatch with id {row_id}"))?;
+    let stage_name = resume_row_checks(row_id, Some(&row))?.to_string();
     let stage = stage_or_bail(cfg, &stage_name)?;
     // 2. The row's agent is the record (clap conflicts an explicit --agent
     //    with --resume-work).
@@ -2543,6 +2529,34 @@ async fn resume_work(
             }
         }
     }
+}
+
+fn required_open_worktree(worktree: Option<&str>) -> Result<&str> {
+    worktree.ok_or_else(|| anyhow::anyhow!("session open requires --worktree"))
+}
+
+fn required_resolved_prompt(prompt: Option<String>) -> Result<String> {
+    prompt.ok_or_else(|| anyhow::anyhow!("session open prompt was not resolved"))
+}
+
+fn resolve_open_agent(cfg: &Config, agent: Option<String>, stage: Option<&str>) -> Result<String> {
+    match agent {
+        Some(agent) => Ok(agent),
+        None => {
+            let name = stage.ok_or_else(|| {
+                anyhow::anyhow!("session open requires --agent unless --stage is provided")
+            })?;
+            Ok(stage_or_bail(cfg, name)?.agent.clone())
+        }
+    }
+}
+
+fn session_info_object(
+    value: &mut serde_json::Value,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("session info JSON must be an object"))
 }
 
 /// Refuse an id the daemon does not list (live or tombstone).
@@ -3026,7 +3040,9 @@ mod session_line_tests {
 #[cfg(test)]
 mod open_stage_tests {
     use super::{
-        IssueFacts, SessionAction, git_text, open_preflight, policy_admission, stage_or_bail,
+        IssueFacts, SessionAction, git_text, open_preflight, policy_admission,
+        required_open_worktree, required_resolved_prompt, resolve_open_agent, session_info_object,
+        stage_or_bail,
         stage_task_vars,
     };
     use clap::Parser as _;
@@ -3150,6 +3166,38 @@ mod open_stage_tests {
             err.to_string().contains("no stages are configured"),
             "got {err}"
         );
+    }
+
+    #[test]
+    fn missing_open_worktree_returns_an_error() {
+        let err = required_open_worktree(None).expect_err("missing CLI value must be refused");
+        assert!(err.to_string().contains("requires --worktree"));
+    }
+
+    #[test]
+    fn missing_resolved_prompt_returns_an_error() {
+        let err = required_resolved_prompt(None).expect_err("missing prompt must be refused");
+        assert!(err.to_string().contains("prompt was not resolved"));
+    }
+
+    #[test]
+    fn a_missing_or_unknown_stage_does_not_panic_when_resolving_agent() {
+        let no_stage = resolve_open_agent(&Config::default(), None, None)
+            .expect_err("missing agent and stage must be refused");
+        assert!(no_stage.to_string().contains("requires --agent"));
+
+        let unknown_stage = resolve_open_agent(&Config::default(), None, Some("x\u{1b}bad"))
+            .expect_err("unknown hostile stage must be refused");
+        let message = unknown_stage.to_string();
+        assert!(message.contains("no stages are configured"));
+        assert!(!message.contains('\x1b'), "hostile stage leaked an escape: {message:?}");
+    }
+
+    #[test]
+    fn a_non_object_session_json_value_returns_an_error() {
+        let mut value = serde_json::Value::Null;
+        let err = session_info_object(&mut value).expect_err("wrong JSON shape must be refused");
+        assert!(err.to_string().contains("must be an object"));
     }
 
     #[test]
@@ -4337,5 +4385,20 @@ mod stage_refusal_tests {
         assert!(r.parent.is_none() && r.parent_artifact.is_none() && r.chunk.is_none());
         assert!(r.lease.is_none() && r.owner.is_none() && r.lease_gen.is_none());
         assert!(!r.bind && !r.adopt);
+    }
+}
+
+#[cfg(test)]
+mod unwrap_ratchet_tests {
+    #[test]
+    fn session_request_path_has_no_production_unwrap_or_expect() {
+        let source = include_str!("session.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let normalized = production.split_whitespace().collect::<String>();
+        let count = [".unwrap(", ".expect("]
+            .iter()
+            .map(|needle| normalized.matches(needle).count())
+            .sum::<usize>();
+        assert_eq!(count, 0, "production session request path unwrap/expect count");
     }
 }
