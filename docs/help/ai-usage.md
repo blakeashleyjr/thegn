@@ -283,6 +283,22 @@ either: it lands only through a rule's land step or an owner approval, so a
 Lead-confined `merge_add` or `merge_drain` is refused whatever its scopes.
 Rules the Lead writes may only notify or open sessions.
 
+### Worktrees and merge queue
+
+The regular `thegn mcp serve` endpoint also exposes these tools when their
+scope is granted. `worktrees_create`, `merge_add`, and `merge_drain` require
+`git`; a server's configured scope ceiling and the `--scopes` argument both
+apply, so a caller cannot grant itself more authority by changing a tool call.
+
+| Tool                        | Scope  | What it does                                      |
+| --------------------------- | ------ | ------------------------------------------------- |
+| `worktrees_list`            | `read` | List registered worktrees                        |
+| `worktrees_sandbox_profile` | `read` | Read a worktree's pinned sandbox profile          |
+| `worktrees_create`          | `git`  | Create a worktree through the daemon              |
+| `merge_list`                | `read` | List the merge queue for a worktree's repository  |
+| `merge_add`                 | `git`  | Enqueue a worktree's branch                       |
+| `merge_drain`               | `git`  | Start the merge-queue drain for a repository      |
+
 ### The overview reply
 
 `overview.get` takes `{ "workspace": "<repo root>", "limit": 50 }`, both
