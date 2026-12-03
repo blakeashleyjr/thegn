@@ -85,29 +85,26 @@ The host MAY query the outer terminal (Device Attributes + XTVERSION) before the
 - **WHEN** `thegn doctor` runs
 - **THEN** it prints the detected environment, the resolved capabilities, and which features are enabled vs degraded
 
-### Requirement: Set-only bounded pane clipboard admission
+### Requirement: Pane output cannot access the outer clipboard
 
-Pane OSC 52 passthrough SHALL accept only a complete bounded validated clipboard set and SHALL reject reads before writer admission.
+Pane OSC 52 output SHALL neither read nor write the outer clipboard. Clipboard
+writes emitted by a pane require an explicit user gesture; host copy actions may
+still send their own OSC 52 writes.
 
-#### Scenario: Clipboard read or malformed set
+#### Scenario: Pane clipboard query
 
-- **WHEN** a pane emits a query, empty/default or multiple selector, empty payload, invalid base64 or oversized sequence
-- **THEN** no such command SHALL reach the outer writer or replace a retained valid set
+- **WHEN** a pane emits an OSC 52 read query
+- **THEN** the query SHALL receive no clipboard data and SHALL NOT reach the outer writer
 
-#### Scenario: Split input and backpressure
+#### Scenario: Pane clipboard write without user gesture
 
-- **WHEN** a valid set spans arbitrary PTY reads or writer admission is refused
-- **THEN** the pane SHALL retain bounded state, preserving the latest validated write for wake-driven retry
+- **WHEN** a pane emits a valid or malformed OSC 52 write
+- **THEN** no clipboard command SHALL reach the outer writer
 
-#### Scenario: Session generation barrier
+#### Scenario: Host copy action
 
-- **WHEN** reattach, fallback or exit ends a pane generation
-- **THEN** partial and unadmitted pending clipboard state SHALL be cleared without joining queued old bytes to the new generation
-
-#### Scenario: Writer ownership
-
-- **WHEN** a valid set is accepted by the bounded clipboard queue
-- **THEN** it SHALL preserve FIFO ordering with previously accepted output and SHALL NOT be included in frame-completion metrics
+- **WHEN** the user invokes a host copy action
+- **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
 ### Requirement: Bounded linear corner APC framing
 

@@ -33,13 +33,12 @@ Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system
 clipboard. Anything copied also lands in the default register (`"`). A copy larger than
 the 4 MiB out-of-band limit is refused and reported in the status line.
-If a program in a pane sets the clipboard and the terminal write fails or is
-abandoned, the status line reports whether the terminal write failed or the
-writer stopped before sending; it never shows the copied text.
 When the terminal accepts the OSC 52 write, the status line reports that the
 copy was sent to the terminal clipboard.
 Copies thegn makes itself (the copy keys and drag-to-copy) report failed or
 abandoned OSC 52 writes the same way.
+Pane output cannot set or read the outer clipboard; see
+[[daemon-and-sessions]].
 The panel's Logs `y` and `Y` use the same system-clipboard and OSC 52 paths, as does the git Commits `y` (copy sha; see [[panel]]).
 
 Selections are anchored to their **content**, not the screen: scroll the

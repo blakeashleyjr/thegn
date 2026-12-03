@@ -185,7 +185,8 @@ hooks read-only.
 
 ## Terminal channels
 
-⚠ A pane can set your clipboard with OSC 52.
+Pane output cannot read or write the outer clipboard with OSC 52. Host copy
+actions send a clipboard write only after an explicit user gesture.
 
 ## Documented residual risks
 

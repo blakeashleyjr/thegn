@@ -290,6 +290,16 @@ pub struct EventProxy {
     title: Arc<Mutex<Option<String>>>,
 }
 
+/// Limit retained terminal titles before they reach tabs and other chrome.
+const MAX_TERMINAL_TITLE_CHARS: usize = 128;
+
+fn safe_terminal_title(raw: &str) -> String {
+    crate::chrome_text::chrome_safe_text(raw)
+        .chars()
+        .take(MAX_TERMINAL_TITLE_CHARS)
+        .collect()
+}
+
 impl EventProxy {
     fn new() -> Self {
         Self {
@@ -316,7 +326,7 @@ impl EventListener for EventProxy {
         match event {
             AlacrittyEvent::Title(t) => {
                 if let Ok(mut g) = self.title.lock() {
-                    *g = Some(t);
+                    *g = Some(safe_terminal_title(&t));
                 }
                 TITLE_GEN.fetch_add(1, Ordering::Relaxed);
             }
@@ -1484,5 +1494,66 @@ mod tests {
         let mut feeder = e.feeder().expect("alacritty exposes a feeder");
         feeder.advance(b"\x1b]2;from feeder\x07");
         assert_eq!(e.title(), Some("from feeder".to_string()));
+    }
+
+    #[test]
+    fn hostile_osc_titles_are_sanitized_and_bounded() {
+        let mut e = AlacrittyEmulator::new(24, 80, 0);
+        let hostile = format!("safe\u{202e}{}", "x".repeat(10_000));
+        let wire = format!("\x1b]2;{hostile}\x07");
+        e.advance(wire.as_bytes());
+        let title = e.title().expect("title event should be retained");
+        assert!(title.starts_with("safe"));
+        assert!(!title.contains('\n'));
+        assert!(!title.contains('\u{202e}'));
+        assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
+        assert_eq!(safe_terminal_title("line\n\u{202e}"), "line�");
+    }
+
+    #[test]
+    fn hostile_osc8_uris_do_not_become_title_or_cell_content() {
+        let mut e = AlacrittyEmulator::new(2, 40, 0);
+        e.advance(
+            b"\x1b]8;;javascript:alert(1)\x07bad1\x1b]8;;\x07\
+              \x1b]8;;file:///etc/passwd\x07bad2\x1b]8;;\x07safe",
+        );
+        assert_eq!(e.title(), None);
+        let row = e.row_text(0).expect("visible row");
+        assert!(row.contains("bad1"));
+        assert!(row.contains("bad2"));
+        assert!(row.contains("safe"));
+        assert!(!row.contains("javascript:"));
+        assert!(!row.contains("file:///"));
+    }
+
+    #[test]
+    fn hostile_pane_output_corpus_is_filtered_and_bounded() {
+        let mut clipboard = crate::queries::clipboard::Clipboard::default();
+        clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
+        assert!(!clipboard.has_pending(), "pane writes need user consent");
+
+        let colors = crate::queries::PaneColors {
+            fg: (237, 240, 248),
+            bg: (11, 14, 22),
+        };
+        let mut queries = crate::queries::QueryParser::default();
+        for hostile in [
+            b"\x1bP$qm\x1b\\".as_slice(),
+            b"\x1b[?6n".as_slice(),
+            b"\x1b[?c".as_slice(),
+            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
+            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
+        ] {
+            assert!(
+                queries.feed(hostile, (4, 9), (24, 80), colors).is_empty(),
+                "hostile sequence must not generate PTY input: {hostile:?}"
+            );
+        }
+
+        let raw_title = format!("safe\u{202e}{}", "x".repeat(10_000));
+        let title = safe_terminal_title(&raw_title);
+        assert!(title.starts_with("safe"));
+        assert!(!title.contains('\u{202e}'));
+        assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
     }
 }
