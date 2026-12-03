@@ -116,4 +116,35 @@ mod tests {
         assert_eq!(status.dtach, None);
         assert_eq!(status.mosh_server, None);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_ssh_child_is_killed_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = "printf '%s' \"$$\" > \"$1\"; exec sleep infinity";
+        let result = run_probe(
+            &[
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "probe".into(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+            Duration::from_millis(100),
+        )
+        .unwrap();
+
+        assert!(!result.0, "a timed-out SSH child must not report success");
+        let pid: u32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let proc_entry = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while proc_entry.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!proc_entry.exists(), "timed-out SSH child {pid} was not reaped");
+    }
 }
