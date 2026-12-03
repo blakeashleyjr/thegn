@@ -230,6 +230,48 @@ pub struct SandboxHalt {
     pub sealed_home: bool,
 }
 
+fn missing_ssh_client_halt(
+    env_name: &str,
+    placement: &str,
+    ssh_placement: bool,
+    ssh_available: bool,
+) -> Option<SandboxHalt> {
+    (ssh_placement && !ssh_available).then(|| SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "the local OpenSSH client `ssh` is missing; install an OpenSSH client \
+            (for example, openssh-client on Debian or Ubuntu, or openssh on macOS)"
+            .into(),
+        ask: false,
+        dormant: None,
+        sealed_home: false,
+    })
+}
+
+fn missing_backend_tool_hints(reason: &mut String, tools: &[String]) {
+    if !tools.is_empty() {
+        let hints = tools
+            .iter()
+            .map(|tool| format!("`{tool}` is missing; install {tool}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        reason.push_str(&format!("; {hints}"));
+    }
+}
+
+fn missing_git_sync_halt(env_name: &str, placement: &str, ask: bool) -> SandboxHalt {
+    SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "remote worktree sync requires `git`, but the local Git executable is missing; \
+            install Git and retry"
+            .into(),
+        ask,
+        dormant: None,
+        sealed_home: false,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorktreeIsolationReadFailure {
     halt: SandboxHalt,
@@ -580,6 +622,18 @@ pub fn prepare_sandbox_env_with_selection(
     } else {
         None
     };
+    // `Placement::probe_runtime` intentionally folds an ssh spawn failure into
+    // `Unreachable`. Check the local transport first so a missing client gets
+    // an actionable typed halt, including a bare SSH launch that probes no
+    // container runtime at all.
+    if let Some(halt) = missing_ssh_client_halt(
+        &env_name,
+        &placement_label,
+        matches!(&placement, thegn_core::placement::Placement::Ssh(_)),
+        thegn_core::util::which_path("ssh").is_some(),
+    ) {
+        return Err(halt.into());
+    }
     // Set when a provider bring-up failure degrades this open to the host (below),
     // so the outcome can heal a stale remote `worktrees.location` back to local.
     let mut degraded_from_provider = false;
@@ -810,6 +864,7 @@ pub fn prepare_sandbox_env_with_selection(
     // Same, for a sealed profile whose `$HOME` confidentiality no candidate met.
     let mut home_miss: Option<String> = None;
     let mut compose_miss: Option<String> = None;
+    let mut missing_backend_tools = Vec::new();
     // A provider placement resolves against its OWN location blob: a stale
     // Local `loc` (a DB row written while the provider had no transport) would
     // otherwise `cd` into the HOST worktree path on the remote.
@@ -833,13 +888,25 @@ pub fn prepare_sandbox_env_with_selection(
         // re-walk every entry — N² probes and N copies of the host-fallback
         // warning for one spawn. The single fallback notice is emitted below,
         // after the last candidate.
-        if let Some(mut spec) = sandbox::resolve_placed_exact(
+        let resolved = sandbox::resolve_placed_exact(
             &candidate,
             loc,
             &cname,
             hardening,
             exec_placement.clone(),
-        ) {
+        );
+        if resolved.is_none() && exec_placement.is_local()
+            && let Some(backend) = sandbox::Backend::from_config(candidate.backend)
+        {
+            let binary = backend.binary();
+            if !binary.is_empty()
+                && thegn_core::util::which_path(binary).is_none()
+                && !missing_backend_tools.iter().any(|missing| missing == binary)
+            {
+                missing_backend_tools.push(binary.to_string());
+            }
+        }
+        if let Some(mut spec) = resolved {
             if spec.backend == sandbox::Backend::None {
                 // Local `none` = run on the host (plain-shell fallback below). A
                 // remote SSH placement degrading to `none` fails loud (no
@@ -951,6 +1018,9 @@ pub fn prepare_sandbox_env_with_selection(
                 recursive_submodules,
                 &mut warnings,
             );
+            if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
+                return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
+            }
             // Validate the fully composed spec after Ready-host/remote fixups,
             // before VPN attachment or any ensure/secret-file/container effect.
             // A malformed named-volume source is terminal for this launch, not
@@ -1295,6 +1365,7 @@ pub fn prepare_sandbox_env_with_selection(
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
         let reachable = sandbox::placement_reachable(&exec_placement, &sb.backend_chain);
         let mut reason = crate::remote_sync::no_backend_reason(reachable, &warnings);
+        missing_backend_tool_hints(&mut reason, &missing_backend_tools);
         // THE-2644: a local host with no ready backend (a clean Mac) names the
         // backends and their install/start fix, and always offers the explicit,
         // session-only `[h] run on host` choice — the same doctrine as the
@@ -4761,7 +4832,7 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
     let out = std::process::Command::new("nix")
         .args(&argv)
         .output()
-        .map_err(|e| anyhow::anyhow!("spawn `nix copy`: {e}"))?;
+        .map_err(nix_spawn_error)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -4770,6 +4841,17 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
             out.status.code().unwrap_or(-1),
             tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
         ))
+    }
+}
+
+fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!(
+            "spawn `nix copy`: `nix` is missing; install Nix to enable \
+             host-parity cache pushes"
+        )
+    } else {
+        anyhow::anyhow!("spawn `nix copy`: {error}")
     }
 }
 

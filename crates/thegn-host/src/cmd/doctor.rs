@@ -5310,10 +5310,25 @@ fn core_deps_report() {
         }
         None => outln!("  gh            absent (optional — GitHub PR/issue features degrade)"),
     }
+    for line in local_tool_lines_with(thegn_core::util::which_path) {
+        outln!("{line}");
+    }
 }
 
-/// The core-dependency surface for `--json`: git presence/version/path and gh
-/// presence/auth/path. Never panics when a binary is absent.
+/// Presence-only inventory of external tools whose absence can otherwise
+/// surface later as a failed sandbox, remote connection, or Nix operation.
+fn local_tool_lines_with(mut find: impl FnMut(&str) -> Option<String>) -> Vec<String> {
+    ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        .into_iter()
+        .map(|name| match find(name) {
+            Some(path) => format!("  {name:<13} present — {}", escape_path_display(&path)),
+            None => format!("  {name:<13} MISSING — install `{name}` to use this feature"),
+        })
+        .collect()
+}
+
+/// The core-dependency surface for `--json`: Git and gh details plus local
+/// sandbox/transport tool presence. Never panics when a binary is absent.
 fn core_deps_json() -> serde_json::Value {
     let git_path = thegn_core::util::which_path("git");
     let gh_path = thegn_core::util::which_path("gh");
@@ -5322,6 +5337,19 @@ fn core_deps_json() -> serde_json::Value {
         .as_ref()
         .and_then(|_| cmd_first_line("git", &["--version"]));
     let gh_auth = gh_path.as_ref().map(|_| gh_authenticated());
+    let local_tools = ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        .into_iter()
+        .map(|name| {
+            let path = thegn_core::util::which_path(name);
+            (
+                name.to_string(),
+                serde_json::json!({
+                    "present": path.is_some(),
+                    "path": path,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     serde_json::json!({
         "git": {
             "present": git_path.is_some(),
@@ -5333,6 +5361,7 @@ fn core_deps_json() -> serde_json::Value {
             "path": gh_path,
             "authenticated": gh_auth,
         },
+        "local_tools": local_tools,
     })
 }
 
@@ -8960,8 +8989,45 @@ args = ["--verbose"]
             v["gh"]["present"].as_bool().unwrap(),
             !v["gh"]["path"].is_null()
         );
+        for name in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+            assert!(v["local_tools"][name]["present"].is_boolean(), "{name}");
+            assert_eq!(
+                v["local_tools"][name]["present"].as_bool().unwrap(),
+                !v["local_tools"][name]["path"].is_null(),
+                "{name}"
+            );
+        }
         // The human report also runs without panicking.
         core_deps_report();
+    }
+
+    #[test]
+    fn local_tool_rows_name_each_missing_runtime_and_install_hint() {
+        let lines = local_tool_lines_with(|_| None);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| {
+                    line.trim_start()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>(),
+            ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        );
+        for line in lines {
+            assert!(line.contains("MISSING"), "{line}");
+            assert!(line.contains("install"), "{line}");
+        }
+    }
+
+    #[test]
+    fn local_tool_rows_escape_control_characters_in_present_paths() {
+        let lines = local_tool_lines_with(|_| Some("/tmp/tool\n\t\u{1b}[31m".into()));
+        assert!(lines[0].contains(r"/tmp/tool\n\t\u{1b}[31m"), "{}", lines[0]);
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\t'));
     }
 
     const ALL_WORKER_READINESS: [thegn_core::sandbox_worker_ready::WorkerReadiness; 8] = {

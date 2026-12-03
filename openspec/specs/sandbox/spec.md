@@ -94,6 +94,21 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` reports the same missing-backend fix on its
   containment row
 
+#### Scenario: Doctor names absent local tools
+
+- **WHEN** `thegn doctor` runs with sandbox runtimes, SSH, or Nix unavailable
+- **THEN** its core dependencies section names each absent local tool — podman,
+  docker, bwrap, systemd-run, ssh, nix, and git — and gives an install hint
+  without exposing a spawn error or panicking
+
+#### Scenario: Required missing launch executable halts with an install hint
+
+- **WHEN** a launch requires a local sandbox runtime, SSH client, or Git for
+  remote worktree sync and that executable is missing
+- **THEN** the launch returns a typed sandbox halt naming the missing executable
+  and an install hint, without exposing a raw spawn error or silently starting
+  an unintended host shell
+
 #### Scenario: SSH env host without a container runtime names backend none
 
 - **WHEN** an `[env.<name>] placement = "ssh"` launch halts because no

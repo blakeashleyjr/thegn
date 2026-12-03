@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -58,9 +58,19 @@ impl Fixture {
             "cache",
             "runtime",
             "local",
-            "empty-path",
+            "coreutils-path",
         ] {
             fs::create_dir(path.join(name)).unwrap();
+        }
+        let coreutils_path = path.join("coreutils-path");
+        for name in [
+            "cat", "cp", "cut", "date", "dirname", "env", "head", "id", "mkdir", "mv",
+            "printf", "pwd", "rm", "sort", "tail", "tee", "touch", "tr", "true", "uname",
+            "wc", "xargs",
+        ] {
+            if let Some(source) = find_on_path(name) {
+                symlink(source, coreutils_path.join(name)).unwrap();
+            }
         }
         Self { _root: root, path }
     }
@@ -79,7 +89,7 @@ impl Fixture {
             .env("TMPDIR", &self.path)
             .env("APPDATA", self.path.join("config"))
             .env("LOCALAPPDATA", self.path.join("local"))
-            .env("PATH", self.path.join("empty-path"));
+            .env("PATH", self.path.join("coreutils-path"));
         if let Some(active) = active {
             command.env("THEGN_WORKTREE", active);
         }
@@ -96,6 +106,12 @@ impl Fixture {
         fs::write(worktree.join("target/debug/x"), b"build artifact\n").unwrap();
         worktree
     }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 #[allow(
@@ -129,6 +145,27 @@ fn cli_clean_removes_target_and_keeps_the_checkout() {
         assert!(worktree.join("src/main.rs").is_file());
         assert!(worktree.join("Cargo.toml").is_file());
     }
+}
+
+#[test]
+fn doctor_reports_missing_local_tools_with_coreutils_only_path_without_panicking() {
+    let fixture = Fixture::new();
+    let output = run(&fixture, &["doctor"], None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        output.status.success(),
+        "doctor failed: stdout={stdout} stderr={stderr}"
+    );
+    for tool in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+        assert!(
+            stdout.contains(&format!("{tool:<13} MISSING")),
+            "doctor omitted missing {tool}: {stdout}"
+        );
+    }
+    assert!(!combined.contains("panicked at"), "{combined}");
+    assert!(!combined.contains("No such file or directory"), "{combined}");
 }
 
 #[test]

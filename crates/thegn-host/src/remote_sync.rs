@@ -202,7 +202,14 @@ fn untracked_size(worktree: &str) -> Result<UntrackedSize, String> {
     let out = thegn_core::util::git_cmd(std::path::Path::new(worktree))
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .output()
-        .map_err(|e| format!("could not list local untracked files: {e}"))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "could not list local untracked files: `git` is missing; install Git and retry"
+                    .to_string()
+            } else {
+                format!("could not list local untracked files: {e}")
+            }
+        })?;
     if !out.status.success() {
         return Err(format!(
             "could not list local untracked files: {}",
