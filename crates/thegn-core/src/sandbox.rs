@@ -6496,6 +6496,35 @@ pub fn unsupported_hardening(spec: &SandboxSpec) -> Vec<&'static str> {
     out
 }
 
+/// Resource-limit warnings for a local host process on macOS. `Backend::None`
+/// is the concrete host path in this tree; there is no `Seatbelt` backend yet.
+/// This is advisory because the missing caps protect availability, not integrity.
+pub fn local_resource_limit_warnings(
+    spec: &SandboxSpec,
+    os: crate::sandbox_backend::HostOs,
+) -> Vec<String> {
+    if spec.backend != Backend::None
+        || !spec.placement.is_local()
+        || os != crate::sandbox_backend::HostOs::MacOs
+    {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if spec.limits.memory.is_some() {
+        warnings.push(
+            "memory limit not enforceable for local host panes on macOS; use `apple` or `podman` for a hard ceiling"
+                .to_string(),
+        );
+    }
+    if spec.pids_limit.is_some() {
+        warnings.push(
+            "pids limit not enforceable for local host panes on macOS; RLIMIT_NPROC is per-user; use `apple` or `podman` for a hard ceiling"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 /// Warn that `oci_runtime` was configured on an engine whose create command has
 /// no `--runtime` flag, so the value is ignored and the reported class is the
 /// one the backend provides on its own. Deduplicated within `warnings` so a

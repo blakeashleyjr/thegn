@@ -29,6 +29,15 @@ node-modules   = "/root/.npm"
 A process that exceeds the per-pane `memory` cap is killed and the pane stays
 open (the shell survives the out-of-memory kill).
 
+On macOS, local host panes have a soft CPU priority (`nice -n 10` when
+available), not a CPU ceiling. Memory and pids limits cannot be enforced for
+these panes: `RLIMIT_AS` is not an effective memory ceiling on macOS, and
+`RLIMIT_NPROC` is per-user and would also constrain unrelated processes. A
+configured `memory` or `pids_limit` therefore warns and the pane still launches.
+Use the `apple` or `podman` backend for a hard memory ceiling; Apple's `container`
+backend does not provide a pids limit. `thegn doctor` reports CPU, memory and
+pids enforcement separately.
+
 When `memory` is set, each pane also gets a `memory_high` line (default `85%` of
 `memory`, or an explicit size such as `"20g"`): past it the kernel throttles the
 pane and reclaims its memory before the hard `memory` cap has to kill anything.

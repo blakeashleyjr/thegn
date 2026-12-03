@@ -1650,6 +1650,28 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_pane_gets_nice_prefix() {
+        // This worktree represents the local macOS host path as Backend::None;
+        // the planned Seatbelt backend is not present in the current backend enum.
+        let l = limits(Some("2"), None, None);
+        let argv = vec!["/bin/sh".to_string(), "-l".into()];
+        let wrapped = cap_prefix_named(
+            Backend::None,
+            true,
+            &l,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Pane,
+            None,
+        );
+        assert_eq!(wrapped[0], "nice");
+        assert_eq!(wrapped[1], "-n");
+        assert_eq!(wrapped[2], "10");
+        assert_eq!(wrapped[3], "/bin/sh");
+        assert_eq!(wrapped.last().map(String::as_str), Some("-l"));
+    }
+
+    #[test]
     fn tagged_wrap_without_a_published_policy_is_a_no_op() {
         // Unit tests never publish background limits, so the tagged path must
         // leave the argv exactly as the untagged one does.

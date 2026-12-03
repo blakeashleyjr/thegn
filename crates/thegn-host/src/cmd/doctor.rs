@@ -965,6 +965,8 @@ fn enforcement_matrix_json() -> serde_json::Value {
                 "fs": r.fs.as_str(),
                 "net": r.net.as_str(),
                 "ceiling": r.ceiling_label(Some(probed)),
+                "memory": r.memory_label(Some(probed)),
+                "pids": r.pids.as_str(),
                 "scoping": r.scoping.as_str(),
                 "class": r.class.as_str(),
                 "verified": r.verified,
@@ -6310,21 +6312,25 @@ fn enforcement_matrix_report(cfg: &Config) {
         os.as_str()
     );
     outln!(
-        "  {:<14} {:<10} {:<22} {:<26} {:<26} class",
+        "  {:<14} {:<10} {:<22} {:<26} {:<10} {:<10} {:<26} class",
         "backend",
         "fs",
         "net",
         "ceiling",
+        "memory",
+        "pids",
         "scoping"
     );
     for r in sandbox_matrix::column_for(os) {
         let caveat = if r.verified { "" } else { "  (unverified)" };
         outln!(
-            "  {:<14} {:<10} {:<22} {:<26} {:<26} {}{}",
+            "  {:<14} {:<10} {:<22} {:<26} {:<10} {:<10} {:<26} {}{}",
             r.backend.label(),
             r.fs.as_str(),
             r.net.as_str(),
             r.ceiling_label(Some(probed)),
+            r.memory_label(Some(probed)),
+            r.pids.as_str(),
             r.scoping.as_str(),
             r.class.as_str(),
             caveat,

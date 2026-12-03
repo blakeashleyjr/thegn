@@ -490,6 +490,20 @@ fn spec(backend: Backend) -> SandboxSpec {
 }
 
 #[test]
+fn memory_limit_on_seatbelt_warns_not_refuses() {
+    // Backend::None is the existing local host path; this tree has no distinct
+    // Seatbelt backend yet. The unavailable availability cap is advisory.
+    let mut s = spec(Backend::None);
+    s.limits.memory = Some("4g".into());
+    s.pids_limit = Some(256);
+    let warnings = local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::MacOs);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("memory limit not enforceable"));
+    assert!(warnings[1].contains("pids limit not enforceable"));
+    assert!(local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::Linux).is_empty());
+}
+
+#[test]
 fn oci_prefix_injects_remote_daemon_connection() {
     // Local daemon (default): plain prefix.
     let mut s = spec(Backend::Podman);

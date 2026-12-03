@@ -1058,6 +1058,10 @@ pub fn prepare_sandbox_env_with_selection(
                     dropped.join(", ")
                 ));
             }
+            warnings.extend(thegn_core::sandbox::local_resource_limit_warnings(
+                &spec,
+                thegn_core::sandbox_backend::host_os(),
+            ));
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
             }
