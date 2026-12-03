@@ -239,9 +239,10 @@ enforced. It prints separate `requested`, `resolved`, and `enforced`
 isolation lines, and `thegn doctor --json` includes the same layers in an
 `isolation` object. The floor also applies to standalone terminal tabs. If a
 terminal requests a backend with no runtime, it is refused under the default
-floor or an explicit `fail` floor; an explicit floor with `degrade` launches it
-labelled degraded. Explicit `host`/`none`/empty backend choices and ssh/mosh
-terminals are unchanged. A managed provider
+floor or an explicit `fail` floor with a sandbox-halt modal naming the requested
+backend and available install/start fixes; an explicit floor with `degrade`
+launches it labelled degraded. Explicit `host`/`none`/empty backend choices and
+ssh/mosh terminals are unchanged. A managed provider
 placement is out of scope (reported `provider-managed`, never counted as a
 tier). A repo-root `.thegn.toml` may only **raise** the floor, never lower it.
 Queue agents (merge and PR fixers, CI autofix, headless review and review

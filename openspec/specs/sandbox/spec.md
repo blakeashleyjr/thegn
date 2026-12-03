@@ -43,6 +43,14 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Terminal backend miss uses the sandbox halt route
+
+- **WHEN** a standalone terminal requests a sandbox backend but no configured
+  backend is usable, and its floor refuses a host process
+- **THEN** launch preparation returns a typed `SandboxHalt` naming the requested
+  backend and the available install/start fixes
+- **AND** the terminal pane does not receive a host launch spec
+
 #### Scenario: Clean host with no backend names the fix and offers run on host
 
 - **WHEN** a local launch halts because no backend is ready on the host (for
@@ -52,7 +60,8 @@ entered, never what was requested.
   command for each (on macOS `brew install podman && podman machine init &&
 podman machine start`, or Apple `container`), the modal offers `[h] run on
 host` with the caveat that the pane runs with no sandbox, the choice pins
-  only that worktree for the current session, and nothing is persisted
+  that worktree or path-less terminal group for the current session, and nothing
+  is persisted
 - **AND** `thegn doctor` reports the same missing-backend fix on its
   containment row
 

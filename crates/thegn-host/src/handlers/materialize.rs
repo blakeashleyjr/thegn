@@ -192,7 +192,9 @@ pub(crate) fn maybe_materialize(
             let spec_result = if crate::lead::group::is_lead_group(&gname) {
                 observed(&|| crate::lead::launch::launch_spec(&cfg, &gname, ti))
             } else {
-                observed(&|| crate::panes::terminal_launch_spec(&cfg, &conn, &sandbox))
+                observed(&|| {
+                    crate::panes::terminal_launch_spec_for_group(&cfg, &conn, &sandbox, &gname)
+                })
             };
             let spec_result = spec_result
                 .map(|spec| {
