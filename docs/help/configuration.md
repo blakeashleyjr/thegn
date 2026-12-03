@@ -647,7 +647,10 @@ creates one), but if it exists it must be admissible. Values the runtime has
 always clamped or dropped (`metrics`, `preview`, `clipboard`, `bars` display
 settings) still clamp — each named in a warning. `thegn config validate` and
 `thegn doctor` run exactly this admission, so they report what a launch
-would refuse.
+would refuse. Syntax errors, duplicate keys, wrong types, unknown security
+keys and invalid sandbox policy report a source line when TOML can locate the
+problem. An invalid hot reload keeps the last good generation visible, marks
+the configuration degraded, and refuses new launches until a valid reload.
 
 Diagnostic and recovery verbs deliberately stay usable when the
 configuration or the state database is what is broken: `config

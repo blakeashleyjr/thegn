@@ -79,3 +79,22 @@ fn unknown_key_in_the_starter_is_rejected() {
             && diagnostic.message.contains("unknown key")
     }));
 }
+
+#[test]
+fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
+    let cases = [
+        (
+            "first = 1\n[sandbox]\nenabled = true\nenabled = false\n",
+            "line 4",
+        ),
+        ("[sandbox]\nunknown_policy = true\n", "line 2"),
+        ("[sandbox]\nenabled = \"false\"\n", "line 2"),
+    ];
+    for (body, location) in cases {
+        let errors = thegn_core::config_validate::validate_str(body);
+        assert!(
+            errors.iter().any(|error| error.contains(location)),
+            "expected {location} in diagnostics for {body:?}: {errors:?}"
+        );
+    }
+}

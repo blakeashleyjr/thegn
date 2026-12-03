@@ -238,7 +238,10 @@ fn selected_profile_read_error_refuses_before_sqlite_capture() {
     });
     assert!(matches!(
         result,
-        Err(CaptureFailure::Source(ConfigFileReadError::Unavailable))
+        Err(CaptureFailure::SourceAt(
+            ConfigFileReadError::Unavailable,
+            _
+        ))
     ));
     assert_eq!(state_reads.get(), 0);
 }
@@ -577,15 +580,22 @@ fn invalid_utf8_oversized_and_source_failures_are_typed() {
     );
     assert!(matches!(
         load_empty(&captured, &sources),
-        Err(CaptureFailure::Source(ConfigFileReadError::TooLarge))
+        Err(CaptureFailure::SourceAt(
+            ConfigFileReadError::TooLarge,
+            _
+        ))
     ));
 }
 
 #[test]
 fn final_link_refusal_is_actionable_but_does_not_disclose_source_contents() {
-    let error = CaptureFailure::Source(ConfigFileReadError::FinalLinkUnsupported);
+    let error = CaptureFailure::SourceAt(
+        ConfigFileReadError::FinalLinkUnsupported,
+        PathBuf::from("example-config.toml"),
+    );
     let diagnostic = error.to_string();
     assert!(diagnostic.contains("ordinary private file"));
+    assert!(diagnostic.contains("example-config.toml"));
     assert!(!diagnostic.contains("private config contents"));
 }
 

@@ -364,6 +364,7 @@ fn invalid_startup_config_never_reaches_the_host_store_or_publishes() {
         // relaxed case (unknown key elsewhere) has its own core test.
         "[sandbox]\nno_such_key = 1\n",
         "[ui]\nsidebar_workspace_sort = \"sideways\"\n", // bad enum
+        "[sandbox]\nenabled = \"false\"\n", // wrong type must not use defaults
     ] {
         let files = sources(body);
         let host_reads = Cell::new(0);
@@ -382,6 +383,31 @@ fn invalid_startup_config_never_reaches_the_host_store_or_publishes() {
             "{body:?}: the state store must not be opened for an invalid trusted layer"
         );
     }
+}
+
+#[test]
+fn invalid_reload_detail_keeps_its_source_line() {
+    let files = sources("branch_prefix = \"one/\"\n");
+    let host_reads = Cell::new(0);
+    let admit = admit_from(&files, &host_reads);
+    let (process, _) = ProcessAdmission::admit_initial(
+        seed(),
+        thegn_core::db::MigrationActor::Controller,
+        &admit,
+    )
+    .unwrap();
+    files
+        .bodies
+        .borrow_mut()
+        .insert(base_path(), b"# line one\n[sandbox]\nenabled = \"false\"\n".to_vec());
+    let ReloadOutcome::Failed(CaptureFailure::Admission(_, Some(detail))) =
+        process.reload_with(&admit)
+    else {
+        panic!("malformed sandbox policy must fail with a source detail");
+    };
+    assert!(detail.contains(&base_path().display().to_string()), "{detail}");
+    assert!(detail.contains("line 3"), "{detail}");
+    assert!(process.store().display().is_some());
 }
 
 #[test]

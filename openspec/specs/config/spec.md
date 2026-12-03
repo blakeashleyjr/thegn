@@ -16,8 +16,9 @@ not the TOML parser), then the active named profile's overlay
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
-detection/refusal table. A malformed or unknown value MUST warn and fall back
-to the layer below — a launch is never blocked by configuration.
+detection/refusal table. A malformed trusted file or profile MUST refuse
+admission; a malformed repo overlay remains trust-clamped according to its
+own policy.
 
 #### Scenario: Env beats file
 
@@ -39,6 +40,25 @@ The `Config` struct tree SHALL derive `schemars::JsonSchema`; `thegn config sche
 
 - **WHEN** a `config_enum!` field is added to any config struct
 - **THEN** `thegn config validate --strict` rejects an unknown value for it with no registration step
+
+### Requirement: Trusted configuration admission fails closed
+
+The process SHALL admit a trusted file or profile only when its TOML syntax,
+schema, size limits and security-relevant semantics are valid. Refusals SHALL
+identify the source and line when the input provides a location. A malformed
+`[sandbox]` SHALL never be ignored or replaced by a looser default. A failed
+reload SHALL retain the last admitted configuration for display and mark it
+degraded so it cannot authorize new launches; a later valid reload may recover.
+
+#### Scenario: Malformed sandbox policy
+
+- **WHEN** a trusted config gives `[sandbox]` an unknown key or a value of the wrong type
+- **THEN** admission fails with a located diagnostic and does not publish a candidate using sandbox defaults
+
+#### Scenario: Invalid hot reload
+
+- **WHEN** a running process reloads a malformed trusted config
+- **THEN** the last good generation remains available for display, new launches are refused, and the process stays alive
 
 ### Requirement: Every key is documented
 

@@ -273,6 +273,20 @@ pub fn validate_diagnostics_with_policy(
     body: &str,
     policy: UnknownKeys,
 ) -> Vec<ValidationDiagnostic> {
+    // TOML's deserializer carries a byte span for syntax and duplicate-key
+    // failures. Preserve it here: admission and `config validate` share this
+    // diagnostic path, so neither should turn a located parser error into a
+    // source-free category.
+    if let Err(error) = body.parse::<toml::Value>() {
+        let location = error.span().map(|span| source_location(body, span.start));
+        return vec![ValidationDiagnostic {
+            severity: ValidationSeverity::Error,
+            message: match location {
+                Some(location) => format!("TOML syntax error at {location}: {error}"),
+                None => format!("TOML syntax error: {error}"),
+            },
+        }];
+    }
     let normalized = match crate::config_compat::normalize(body) {
         Ok(value) => value,
         Err(error) => {
@@ -297,7 +311,7 @@ pub fn validate_diagnostics_with_policy(
     }));
     diagnostics.extend(errors.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Error,
-        message,
+        message: locate_diagnostic(body, message),
     }));
     if let Ok(mut cfg) = toml::from_str::<Config>(&normalized.body) {
         if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
@@ -425,6 +439,63 @@ pub fn validate_diagnostics_with_policy(
         );
     }
     diagnostics
+}
+
+fn source_location(body: &str, offset: usize) -> String {
+    let prefix = &body[..offset.min(body.len())];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |line| line.chars().count() + 1);
+    format!("line {line}, column {column}")
+}
+
+/// Attach the source line to schema diagnostics, whose messages begin with a
+/// dotted config path. This line lookup follows TOML table headers and also
+/// handles dotted assignments; it is intentionally only used for validation
+/// errors, never to parse or admit the document.
+fn locate_diagnostic(body: &str, message: String) -> String {
+    let Some((path, _)) = message.split_once(": ") else {
+        return message;
+    };
+    let mut normalized_path = String::with_capacity(path.len());
+    let mut in_index = false;
+    for ch in path.chars() {
+        match ch {
+            '[' => in_index = true,
+            ']' => in_index = false,
+            _ if !in_index => normalized_path.push(ch),
+            _ => {}
+        }
+    }
+    let path = normalized_path;
+    let (parent, leaf) = path.rsplit_once('.').unwrap_or(("", path.as_str()));
+    let mut table = String::new();
+    let mut found = None;
+    for (index, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            table = trimmed.trim_matches('[').trim_matches(']').to_string();
+            continue;
+        }
+        let Some((key, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"');
+        if key == leaf && table == parent {
+            found = Some(index + 1);
+            break;
+        }
+        if key == path {
+            found = Some(index + 1);
+            break;
+        }
+    }
+    match found {
+        Some(line) => format!("{message} (line {line})"),
+        None => message,
+    }
 }
 
 /// `network_audit` subscribes the podman `network` event stream (container

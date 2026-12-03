@@ -156,7 +156,7 @@ pub(crate) enum CaptureInputError {
 #[derive(Debug)]
 pub(crate) enum CaptureFailure {
     Input(CaptureInputError),
-    Source(ConfigFileReadError),
+    SourceAt(ConfigFileReadError, PathBuf),
     /// The typed refusal plus, when it can be named, the refused source and
     /// key path (bounded, redacted, never a value).
     Admission(ConfigAdmissionError, Option<String>),
@@ -215,15 +215,16 @@ pub(crate) fn bounded_detail(text: &str) -> String {
 
 impl std::fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Deliberately omit paths, parser fragments, environment values and
-        // host definitions from the rendered failure.
+        // Keep parser fragments, environment values and host definitions out
+        // of the rendered failure; source paths are included for file errors
+        // so an operator can locate the file to repair.
         f.write_str(match self {
             Self::Input(error) => {
                 // Typed, value-free category names only.
                 return write!(f, "configuration input capture failed: {error:?}");
             }
-            Self::Source(error) => {
-                return write!(f, "configuration source capture failed: {error}");
+            Self::SourceAt(error, path) => {
+                return write!(f, "configuration source {}: {error}", path.display());
             }
             Self::Admission(error, Some(detail)) => {
                 // The detail validates each source standalone, so on a
@@ -770,12 +771,12 @@ impl ConfigCaptureSeed {
         self.env.missing.set(false);
         let base = reader
             .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-            .map_err(CaptureFailure::Source)?;
+            .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?;
         let profile = match &self.profile {
             Some(source) => Some(
                 reader
                     .read_bounded(&source.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-                    .map_err(CaptureFailure::Source)?,
+                    .map_err(|error| CaptureFailure::SourceAt(error, source.path.clone()))?,
             ),
             None => None,
         };
@@ -805,8 +806,23 @@ impl ConfigCaptureSeed {
             paths: &self.paths,
         };
         let layers = config_admission::admit_layers(layer_inputs()).map_err(|error| {
-            // Failure path only: name the source and key for the operator.
-            CaptureFailure::Admission(error, config_admission::rejection_detail(&layer_inputs()))
+            // Failure path only: replace the logical layer label with the
+            // captured path, so the located diagnostic points at the file the
+            // operator must edit. Paths are captured before admission and are
+            // not used as source identities or logged on a successful load.
+            let detail = config_admission::rejection_detail(&layer_inputs()).map(|detail| {
+                if let Some(rest) = detail.strip_prefix("config file:") {
+                    format!("{}:{rest}", self.base.path.display())
+                } else if let (Some(profile), Some(rest)) = (
+                    self.profile.as_ref(),
+                    detail.strip_prefix("profile overlay:"),
+                ) {
+                    format!("{}:{rest}", profile.path.display())
+                } else {
+                    detail
+                }
+            });
+            CaptureFailure::Admission(error, detail)
         })?;
         if self.env.missing.get() {
             return Err(CaptureFailure::Input(
