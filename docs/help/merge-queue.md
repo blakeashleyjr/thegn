@@ -12,8 +12,10 @@ actions: [integrate, merge-drain, open-merge-queue, sweep-merged]
 A **local** merge queue: finished branches queue up, and a fold-actor
 lands them on `main` one by one — fold, gate, advance the ref — without
 ever checking `main` out. It is on by default (`[merge_queue] enabled = true`);
-set `enabled = false` to turn it off. With no `gate_command`, clean queued
-branches can still land, but no automated check runs before the target advances.
+set `enabled = false` to turn it off. A landing requires a successful
+`gate_command` on the folded tip. If the command is empty or `gate_on = false`,
+the queue holds the branch; `thegn land --trust-gate` can skip the run only when
+a trusted attestation matches both the branch commit and current target tip.
 Set `gate_command` to run a check on each folded tip before it lands.
 
 ## Queueing
@@ -46,9 +48,9 @@ branch, when that history should be landed.
 ## Landing
 
 - **Integrate** (palette, or the section's key) drains the queue once:
-  each queued branch is folded into `main`; when `gate_command` is set, it
-  runs before the ref advances. Without a gate command, clean branches land
-  ungated; conflicted branches stay queued.
+  each queued branch is folded into `main` and the configured gate must pass
+  before the ref advances. Without an enabled gate command, clean branches
+  stay queued with a gate setup error.
 - **Drain warning.** A drain prints one line (and adds it to `--json`
   `warnings`) for each queued worktree on a provider env, since commits inside
   the sandbox are not in the drain until pulled. It still drains them.

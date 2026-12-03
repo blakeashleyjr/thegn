@@ -933,6 +933,34 @@ cleanup, success messages, or automatic expiry sweeps.
 - **THEN** automatic attempts remain Ready while explicit manual integration can
   land only after a successful gate and target CAS.
 
+### Requirement: Every landing is gated or attestation-bound
+
+Every merge-queue landing door MUST run the configured gate on the exact folded
+tip before target CAS. A missing gate command or `gate_on = false` MUST hold the
+landing unless the explicit trusted-land path proves an attestation matches the
+source commit and current target tip, and the fold preserves the attested tree.
+The drain MUST pin the verified source tip through gate execution and landing;
+any source movement MUST refuse the landing. Any attestation-based skip MUST be
+labelled in user-visible output and retained in the audit record.
+
+#### Scenario: Gate disabled without a matching attestation
+
+- **WHEN** any landing door is asked to land with no active gate and no matching
+  trusted attestation
+- **THEN** the target remains unchanged and the caller receives a gate refusal
+
+#### Scenario: Source tip moves after verification
+
+- **WHEN** the verified source tip moves before the target CAS
+- **THEN** the target remains unchanged and the landing is refused
+
+#### Scenario: Trusted gate skip matches the current source and target
+
+- **WHEN** an explicit trusted-land request has a commit- and target-bound
+  attestation whose tree is preserved by the fold
+- **THEN** the gate may be skipped and the output and audit trail identify the
+  attestation used
+
 ### Requirement: Queued local branch identity is fenced through drain and lifecycle
 
 When a local branch is enqueued, the queue SHALL atomically retain the canonical

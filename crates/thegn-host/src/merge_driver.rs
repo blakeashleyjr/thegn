@@ -2714,12 +2714,12 @@ mod tests {
         fn cfg(agent_command: &str, max: u32) -> MergeQueueConfig {
             MergeQueueConfig {
                 target_branch: "main".into(),
-                gate_on: false,
+                gate_on: true,
                 gate_sandbox: thegn_core::config::GateSandbox::Off,
                 // The fixtures drive a host fixer under `uncontained_config()`; a
                 // contained agent needs a container runtime these tests do not have.
                 agent_sandbox: false,
-                gate_command: String::new(),
+                gate_command: "true".into(),
                 agent_command: agent_command.into(),
                 agent_max_attempts: max,
                 agent_timeout_secs: 60,
@@ -2862,6 +2862,59 @@ mod tests {
             assert!(!statuses.iter().any(|status| status == "needs_human"));
             assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
             assert_eq!(out(&root, &["rev-parse", "feat"]), before_feat);
+        }
+
+        #[test]
+        fn drain_holds_a_clean_branch_when_gate_is_disabled() {
+            let (_fixture, root, feat_wt) = clean_repo("gate-disabled");
+            let before_main = out(&root, &["rev-parse", "main"]);
+            let db = Db::open_memory().unwrap();
+            let queued = item(&db, &feat_wt);
+            let mut mq = cfg("", 1);
+            mq.gate_on = false;
+            mq.gate_command.clear();
+
+            let outcome = drive_queue(
+                &mq,
+                &Config::default(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert_eq!(outcome.gate_error, ["feat"]);
+            assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, "gate_error");
+            assert!(row
+                .error_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("trusted attestation")));
+        }
+
+        #[test]
+        fn drain_holds_a_clean_branch_when_gate_fails() {
+            let (_fixture, root, feat_wt) = clean_repo("gate-failed");
+            let before_main = out(&root, &["rev-parse", "main"]);
+            let db = Db::open_memory().unwrap();
+            let queued = item(&db, &feat_wt);
+            let mut mq = cfg("", 1);
+            mq.gate_command = "false".into();
+
+            let outcome = drive_queue(
+                &mq,
+                &Config::default(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert!(outcome.landed.is_empty());
+            assert_eq!(outcome.gate_verdicts[0].verdict, "failed");
+            assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
+            assert_eq!(db.list_merge_queue().unwrap()[0].status, "gate_failed");
         }
 
         /// The fixing script, as a `sh` one-liner. Ends in `&& true` so the

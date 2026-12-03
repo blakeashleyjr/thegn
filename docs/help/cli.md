@@ -871,7 +871,8 @@ dispatch door (`session open --stage --issue`) that creates these rows.
 `thegn dispatch gate <row>` runs the repo's configured `[merge_queue] gate_command`
 through the isolated fold-gate executor and records a trusted attestation bound
 to that worktree's committed HEAD. This explicit Lead-only invocation runs even
-when `[merge_queue] gate_on = false`; that switch controls automatic fold gating.
+when `[merge_queue] gate_on = false`; automatic folds then hold unless the
+explicit trusted-land path matches a commit- and target-bound attestation.
 It is refused under a worker dispatch capability, when no gate is configured,
 or when the row's worktree is missing, detached, or dirty. `dispatch set-status done`
 on an artifact-bearing row, `dispatch reap`, and the daemon's periodic reap require

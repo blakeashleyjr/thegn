@@ -24,8 +24,8 @@ use thegn_core::db::{CompatibleDb, Db, SchemaOperation};
 use thegn_core::merge_lifecycle::{LifecycleAction, LifecycleEvent, decide};
 use thegn_core::outln;
 use thegn_core::store::{
-    MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation, MergeOutcomeOperation,
-    MergeOutcomeWrite, WorktreeAuxStore,
+    LandedProvenance, MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation,
+    MergeOutcomeOperation, MergeOutcomeWrite, WorktreeAuxStore,
 };
 
 use crate::integrate::{self, AttemptOutcome};
@@ -68,7 +68,9 @@ pub(crate) fn land_branch(
     cfg: &Config,
     worktree: &Path,
 ) -> Result<(String, String, AttemptOutcome)> {
-    land_branch_pinned_with_options(cfg, worktree, None, None, false, None)
+    let (branch, target, outcome, _) =
+        land_branch_pinned_with_options(cfg, worktree, None, None, false, None)?;
+    Ok((branch, target, outcome))
 }
 
 /// Fold `worktree`'s current branch onto the repo target via the fold-actor's
@@ -82,7 +84,9 @@ pub(crate) fn land_branch_pinned(
     worktree: &Path,
     expected_tip: Option<&str>,
 ) -> Result<(String, String, AttemptOutcome)> {
-    land_branch_pinned_with_options(cfg, worktree, expected_tip, None, false, None)
+    let (branch, target, outcome, _) =
+        land_branch_pinned_with_options(cfg, worktree, expected_tip, None, false, None)?;
+    Ok((branch, target, outcome))
 }
 
 /// What a queue land did, with the lines to show (CLI prints, TUI appends).
@@ -128,7 +132,7 @@ pub(crate) fn land_branch_pinned_pulled(
     let branch_loc_override = provider_land
         .is_some()
         .then(|| thegn_core::remote::GitLoc::Local(worktree.to_path_buf()));
-    let (branch, target, outcome) = land_branch_pinned_with_options(
+    let (branch, target, outcome, _) = land_branch_pinned_with_options(
         cfg,
         worktree,
         expected_tip,
@@ -167,7 +171,7 @@ fn land_branch_pinned_with_options(
     db: Option<&Db>,
     trust_gate: bool,
     branch_loc_override: Option<thegn_core::remote::GitLoc>,
-) -> Result<(String, String, AttemptOutcome)> {
+) -> Result<(String, String, AttemptOutcome, Option<(String, String, String)>)> {
     let root = integrate::main_checkout(worktree).context("not inside a git repository")?;
     let branch = match crate::merge_ops::branch_of(worktree) {
         Ok(Some(branch)) => branch,
@@ -228,6 +232,9 @@ fn land_branch_pinned_with_options(
     } else {
         None
     };
+    let trusted_audit = trusted
+        .as_ref()
+        .map(|(id, source, target)| (id.clone(), source.clone(), target.clone()));
     let branch_loc = branch_loc_for(worktree, branch_loc_override)?;
     let outcome = if let Some((attestation_id, folded_commit, target_tip)) = trusted {
         let outcome = integrate::attempt_land_trusted(
@@ -248,7 +255,7 @@ fn land_branch_pinned_with_options(
             None => integrate::attempt_land(&mq, &root, &branch, &branch_loc)?,
         }
     };
-    Ok((branch, target, outcome))
+    Ok((branch, target, outcome, trusted_audit))
 }
 
 /// `release_sandbox` (`--release-sandbox`): destroy a provider worktree's
@@ -317,7 +324,7 @@ pub fn run(
     };
     let guard = crate::platform::InterruptGuard::install();
     let _scope = crate::fold_cancel::scope(move || guard.fired());
-    let (branch, target, outcome) = land_branch_pinned_with_options(
+    let (branch, target, outcome, trusted_audit) = land_branch_pinned_with_options(
         cfg,
         &wt,
         None,
@@ -378,8 +385,17 @@ pub fn run(
         let Some(observed) = observed.as_ref() else {
             return Some("landed row observation unavailable".into());
         };
-        persist_landed_row(db.db(), observed, &wt, &branch, &root, &target, commit)
-            .err()
+        persist_landed_row(
+            db.db(),
+            observed,
+            &wt,
+            &branch,
+            &root,
+            &target,
+            commit,
+            trusted_audit.as_ref(),
+        )
+        .err()
             .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
     };
     match outcome {
@@ -697,6 +713,7 @@ fn persist_landed_row(
     repo_root: &Path,
     target_branch: &str,
     result_oid: &str,
+    trusted_audit: Option<&(String, String, String)>,
 ) -> Result<()> {
     let worktree = worktree
         .to_str()
@@ -714,10 +731,14 @@ fn persist_landed_row(
         operation: MergeOutcomeOperation::RawLand,
         result_oid: Some(result_oid),
         conflict_paths: None,
-        error_detail: None,
+        error_detail: trusted_audit.map(|(id, source, target)| {
+            format!("trusted gate attestation {id} matched source {source} and target {target}")
+        }),
         isolated: false,
-        // A raw land has no gated plan.
-        provenance: None,
+        provenance: trusted_audit.map(|(_, source, target)| LandedProvenance {
+            source_oid: source,
+            target_base_oid: Some(target),
+        }),
     };
     match db.persist_merge_outcome(observed, &outcome)? {
         MergeOutcomeWrite::Written => Ok(()),
@@ -863,12 +884,48 @@ mod landed_row_tests {
             Path::new(ROOT),
             "main",
             "folded-commit",
+            None,
         )
         .unwrap();
         let row = db.list_merge_queue().unwrap().pop().unwrap();
         assert_eq!(row.status, "landed");
         assert_eq!(row.target_branch, "main");
         assert_eq!(row.result_oid.as_deref(), Some("folded-commit"));
+    }
+
+    #[test]
+    fn trusted_gate_skip_is_retained_in_landed_audit_fields() {
+        let db = fixture();
+        let observed = db.observe_merge_outcome(WORKTREE).unwrap();
+        let trusted = (
+            "attestation-17".to_owned(),
+            "source-commit".to_owned(),
+            "target-base".to_owned(),
+        );
+
+        persist_landed_row(
+            &db,
+            &observed,
+            Path::new(WORKTREE),
+            "feature",
+            Path::new(ROOT),
+            "main",
+            "landed-commit",
+            Some(&trusted),
+        )
+        .unwrap();
+
+        let row = db.list_merge_queue().unwrap().pop().unwrap();
+        assert!(row
+            .error_detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("attestation-17")));
+        let provenance = db
+            .merge_landed_provenance(WORKTREE)
+            .unwrap()
+            .expect("trusted land stores its source and target binding");
+        assert_eq!(provenance.source_oid.as_deref(), Some("source-commit"));
+        assert_eq!(provenance.target_base_oid.as_deref(), Some("target-base"));
     }
 
     #[test]
@@ -885,6 +942,7 @@ mod landed_row_tests {
             Path::new(ROOT),
             "main",
             "folded-commit",
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("merge queue changed"));
@@ -906,6 +964,7 @@ mod landed_row_tests {
             Path::new(ROOT),
             "main",
             "first-fold",
+            None,
         )
         .unwrap();
         // Put a THE-596-style cleanup hold on the row through the public writer.
@@ -932,6 +991,7 @@ mod landed_row_tests {
             Path::new(ROOT),
             "main",
             "second-fold-must-not-replace",
+            None,
         )
         .unwrap();
 

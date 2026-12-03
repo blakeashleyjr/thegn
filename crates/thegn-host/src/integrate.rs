@@ -1291,7 +1291,7 @@ fn regeneration_audit(
 /// What the test-gate decided about the folded tip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
-    /// No gate configured (or nothing landed to gate).
+    /// Nothing landed to gate.
     Skipped,
     /// The folded tip built/tested green.
     Passed,
@@ -2434,7 +2434,7 @@ fn run_fold_admitted(
     let mut opts = land_opts(cfg, &target_branch);
     opts.stop_at_first_conflict = stop_at_first_conflict;
 
-    let gate_on = cfg.gate_on && !cfg.gate_command.is_empty();
+    let gate_on = cfg.gate_on && !cfg.gate_command.trim().is_empty();
     let mut excluded: HashSet<String> = HashSet::new();
     let mut gate_offenders: Vec<String> = Vec::new();
     let mut cas_attempts = 0u32;
@@ -2728,7 +2728,23 @@ fn run_fold_admitted(
                 return Ok(report);
             }
         } else {
-            GateOutcome::Skipped
+            let reason =
+                "merge gate is disabled; landing requires a matching trusted attestation".to_owned();
+            let mut report = build_report(
+                &target_branch,
+                &original,
+                &plan,
+                &gate_offenders,
+                GateOutcome::Errored {
+                    reason,
+                    phase: Some(GatePhase::Gate),
+                    class: Some(GateErrorClass::SetupFailed),
+                },
+                cas_attempts,
+                &diagnostics,
+            );
+            attach_driver_refusals(&mut report, &adapter.refusals);
+            return Ok(report);
         };
 
         if crate::fold_cancel::requested() {
@@ -3079,7 +3095,7 @@ fn attempt_land_admitted(
         refusals: Mutex::new(BTreeMap::new()),
     };
     let opts = land_opts(cfg, &target_branch);
-    let gate_on = cfg.gate_on && !cfg.gate_command.is_empty();
+    let gate_on = cfg.gate_on && !cfg.gate_command.trim().is_empty();
     let mut cas_attempts = 0u32;
     loop {
         if crate::fold_cancel::requested() {
@@ -3180,6 +3196,15 @@ fn attempt_land_admitted(
         let folded_tip = plan.final_tip.clone();
         let skip_gate =
             skip_gate_if_tree_unchanged(repo_root, &base, &folded_tip, &branch_tip, trusted_base)?;
+        if !gate_on && !skip_gate {
+            return Ok(AttemptOutcome::GateError {
+                reason: "merge gate is disabled; landing requires a matching trusted attestation"
+                    .into(),
+                log: String::new(),
+                phase: GatePhase::Gate,
+                class: GateErrorClass::SetupFailed,
+            });
+        }
         if gate_on && !skip_gate {
             if crate::fold_cancel::requested() {
                 return Ok(AttemptOutcome::GateError {
@@ -3834,7 +3859,7 @@ mod tests {
             ],
         );
         let before = repo.out(&["rev-parse", "main"]);
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.land_strategy = thegn_core::config::LandStrategy::Squash;
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -3896,7 +3921,7 @@ mod tests {
         repo.commit("main.txt", "m\n", "main moves");
 
         let before = repo.out(&["rev-parse", "main"]);
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.land_strategy = thegn_core::config::LandStrategy::Rebase;
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "{report:?}");
@@ -4404,7 +4429,7 @@ mod tests {
             git(&repo.dir, &["branch", "-q", "-D", "b2"]);
 
             let strategy_label = format!("{strategy:?}");
-            let mut c = cfg("");
+            let mut c = cfg("true");
             c.land_strategy = strategy;
             let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
 
@@ -4545,7 +4570,7 @@ mod tests {
         git(&repo.dir, &["config", "user.signingkey", fingerprint]);
 
         let before = repo.out(&["rev-parse", "main"]);
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.sign_commits = true;
         let outcome =
             attempt_land(&config, &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap();
@@ -5089,7 +5114,7 @@ mod tests {
         // Advance main's base.txt so `bad` truly conflicts.
         repo.commit("base.txt", "mainline\n", "main edits base");
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "the clean branch should land");
         assert_eq!(
             report
@@ -5143,6 +5168,30 @@ mod tests {
         assert_eq!(report.prepared[0].branch, "b2");
         assert!(report.deferred.is_empty());
         assert!(report.diagnostics.contains("[base] failed"));
+    }
+
+    #[test]
+    fn disabled_gate_holds_a_batch_before_target_advance() {
+        let repo = Repo::new("gate-disabled");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+
+        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+
+        assert!(!report.advanced);
+        assert!(report.landed.is_empty());
+        match &report.gate {
+            GateOutcome::Errored {
+                reason,
+                class: Some(GateErrorClass::SetupFailed),
+                ..
+            } => assert!(reason.contains("trusted attestation")),
+            other => panic!("expected disabled-gate refusal, got {other:?}"),
+        }
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
 
     #[test]
@@ -6083,7 +6132,7 @@ mod tests {
             return;
         }
         repo.feature("b1", "a.txt", "candidate\n");
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.auto_land = false;
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced);
@@ -6216,7 +6265,7 @@ mod tests {
         if !repo.history_supported_or_refused() {
             return;
         }
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -6251,7 +6300,7 @@ mod tests {
             "unrelated.txt merge=unrelated\n",
             "unrelated driver path",
         );
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
@@ -6427,7 +6476,7 @@ mod tests {
         if !repo.history_supported_or_refused() {
             return;
         }
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -6686,7 +6735,7 @@ mod tests {
         // Before the fold the main checkout holds only base.txt on disk.
         assert!(!repo.dir.join("a.txt").exists());
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced);
         // The resync fast-forwarded the working tree in place, so the folded
         // files now exist on disk and `git status` is clean (no pending diff).
@@ -6705,7 +6754,7 @@ mod tests {
         // Genuine uncommitted edit in the main checkout.
         std::fs::write(repo.dir.join("base.txt"), "MY LOCAL EDIT\n").unwrap();
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "the ref still advances");
         // The dirty edit survived — resync detected real work and skipped rather
         // than reset --hard over it.
@@ -6726,12 +6775,47 @@ mod tests {
         repo.feature("b1", "a.txt", "a\n");
         let before = repo.out(&["rev-parse", "main"]);
 
-        match attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap() {
+        match attempt_land(
+            &cfg("true"),
+            &repo.dir,
+            "b1",
+            &GitLoc::Local(repo.dir.clone()),
+        )
+        .unwrap()
+        {
             AttemptOutcome::Landed { commit, .. } => assert!(!commit.is_empty()),
             o => panic!("expected Landed, got {o:?}"),
         }
         assert_ne!(repo.out(&["rev-parse", "main"]), before, "main advanced");
         assert!(repo.dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn attempt_land_refuses_disabled_gate_without_a_matching_attestation() {
+        let repo = Repo::new("al-gate-disabled");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+
+        let outcome = attempt_land(
+            &cfg(""),
+            &repo.dir,
+            "b1",
+            &GitLoc::Local(repo.dir.clone()),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::GateError {
+                class: GateErrorClass::SetupFailed,
+                phase: GatePhase::Gate,
+                ..
+            }
+        ));
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
 
     #[test]
@@ -6819,10 +6903,16 @@ mod tests {
             return;
         }
         repo.feature("b1", "a.txt", "a\n");
-        attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(); // land it
+        attempt_land(
+            &cfg("true"),
+            &repo.dir,
+            "b1",
+            &GitLoc::Local(repo.dir.clone()),
+        )
+        .unwrap(); // land it
         // A second attempt sees b1's tip already an ancestor of main.
         assert!(matches!(
-            attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(),
+            attempt_land(&cfg("true"), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(),
             AttemptOutcome::UpToDate { .. }
         ));
     }
@@ -6838,7 +6928,7 @@ mod tests {
         let before = repo.out(&["rev-parse", "main"]);
 
         let outcome = attempt_land_pinned(
-            &cfg(""),
+            &cfg("true"),
             &repo.dir,
             "b1",
             &GitLoc::Local(repo.dir.clone()),
@@ -6885,7 +6975,7 @@ mod tests {
     }
 
     #[test]
-    fn attempt_land_trusted_lands_without_running_the_gate() {
+    fn attempt_land_trusted_skips_gate_when_disabled_and_attestation_matches() {
         let repo = Repo::new("al-trusted-current");
         if !repo.history_supported_or_refused() {
             return;
@@ -6893,10 +6983,8 @@ mod tests {
         repo.feature("b1", "a.txt", "a\n");
         let verified = repo.out(&["rev-parse", "b1"]);
         let trusted_base = repo.out(&["rev-parse", "main"]);
-        let config = cfg("false");
-        if !repo.gate_supported_or_refused(&config) {
-            return;
-        }
+        let mut config = cfg("");
+        config.gate_on = false;
 
         assert!(matches!(
             attempt_land_trusted(
@@ -7487,7 +7575,7 @@ mod tests {
         );
         let before = snapshot(&shared);
 
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.rerere = true;
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
 
