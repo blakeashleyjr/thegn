@@ -12,10 +12,13 @@ contexts: [panel:environments]
 
 Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks and remote worktrees.
 
-Sprites and Vercel panes push a static `thegn-musl` bridge into the sandbox. Release
-archives and Homebrew ship it next to `thegn` and the host finds it automatically;
-set `THEGN_BRIDGE_BINARY` to override, and run `thegn doctor` if it reports
-`artifact none`.
+Sprites use a static `thegn-musl` resident bridge. Release archives and
+Homebrew ship it next to `thegn`, and the host finds it automatically; set
+`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+digest-addressed path and checked before it runs, so a fresh sprite needs no
+manual preinstall. Vercel does not install a resident binary: `vercel-exec`
+runs its bridge through Vercel's exec API, so a fresh sandbox also needs no
+manual preinstall.
 
 Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
@@ -981,9 +984,10 @@ machine) for this session only; nothing is remembered.
 
 If the remote host has no `mosh-server`, the pane prints mosh's error and a
 one-line notice saying how to install mosh (or set `transport = "ssh"`), then
-continues over plain ssh. The same happens when mosh cannot start a server for
-another reason. A pane that keeps crashing reports its last real error line,
-not the ssh login banner.
+tries plain SSH. That fallback starts only when usable `dtach` is available;
+otherwise it prints the SSH persistence warning and refuses to start the pane.
+The same happens when mosh cannot start a server for another reason. A pane
+that keeps crashing reports its last real error line, not the ssh login banner.
 
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
 > and cloud providers other than Sprites and Vercel are not live-verified and
@@ -994,15 +998,15 @@ Daytona is in maintenance: thegn drives its REST API; interactive panes need
 the ssh gateway (planned). `thegn doctor` marks a Daytona env experimental and
 `live_verified: false`, like Hetzner.
 
-The bridge helper is uploaded to a staged file and checked by SHA-256 before
-it is moved into place. If the install cannot be verified, the bridge
-connection is skipped.
-The helper lives at `/var/tmp/thegn-bridge/<sha256>/thegn`, outside the
-worktree. Its digest is re-checked before thegn starts it through a provider's
-native exec API or for a reverse tunnel.
-A provider launch through its control command, such as a vendor CLI or SSH,
-checks the digest again before running the helper; changed bytes are refused
-with `thegn: resident bridge digest mismatch`.
+For Sprites, the static bridge is uploaded to a staged file and checked by
+SHA-256 before it is moved into place. If the install cannot be verified, the
+bridge connection is skipped. It lives at
+`/var/tmp/thegn-bridge/<sha256>/thegn`, outside the worktree. Its digest is
+re-checked before thegn starts it through the provider's native exec API or
+for a reverse tunnel. A provider launch through its control command, such as a
+vendor CLI, checks the digest again before running the helper; changed bytes
+are refused with `thegn: resident bridge digest mismatch`. Vercel uses its
+host-side `vercel-exec` bridge and does not upload or retain this helper.
 When a provider's `exec_command` uses `ssh` with a host, its checked bridge
 launch is passed to the remote shell as one quoted word.
 The resident bridge scrubs secret-shaped text, including tokens, credentials in

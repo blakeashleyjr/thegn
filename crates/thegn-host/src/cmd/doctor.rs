@@ -7326,7 +7326,7 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       absent"), "{text}");
-        assert!(text.contains("pane will END when you detach"), "{text}");
+        assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(text.contains("brew install dtach"), "{text}");
         assert!(text.contains("apt install dtach"), "{text}");
         assert!(
@@ -7345,7 +7345,7 @@ mod tests {
         assert!(
             plain_ssh_with_mosh_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{plain_ssh_with_mosh_server:?}"
         );
 
@@ -7360,7 +7360,7 @@ mod tests {
         assert!(
             !mosh_transport_with_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{mosh_transport_with_server:?}"
         );
     }

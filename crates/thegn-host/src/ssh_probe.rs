@@ -105,6 +105,21 @@ mod tests {
     }
 
     #[test]
+    fn fake_ssh_probe_reports_dtach_mosh_and_neither_matrix() {
+        for (answer, expected_dtach, expected_mosh) in [
+            ("DTACH=1 MOSH=0", true, false),
+            ("DTACH=0 MOSH=1", false, true),
+            ("DTACH=0 MOSH=0", false, false),
+        ] {
+            let status = probe_with(&ssh(), None, |_, _| {
+                Some((true, format!("{PROBE_MARKER} {answer}")))
+            });
+            assert_eq!(status.dtach, Some(expected_dtach), "{answer}");
+            assert_eq!(status.mosh_server, Some(expected_mosh), "{answer}");
+        }
+    }
+
+    #[test]
     fn one_fake_ssh_probe_reports_fleet_reachability_and_unknown_tools_on_failure() {
         let status = probe_with(&ssh(), None, |argv, timeout| {
             assert_eq!(timeout, PROBE_TIMEOUT);
