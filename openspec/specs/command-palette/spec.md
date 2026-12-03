@@ -84,6 +84,39 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 - **WHEN** the user enters the content-search prefix and a query
 - **THEN** the palette returns ripgrep matches across the workspace
 
+### Requirement: Bounded file provider work
+
+File search SHALL run outside the event loop. If a focused-worktree file query
+has not completed within 150 ms of dispatch, including time spent queued or
+waiting for a cold file index, the palette SHALL display a dim `partial` marker
+in a visible row and continue accepting input. Editing the query SHALL clear
+the previous file rows and partial state. A result or timeout from an older
+query generation SHALL not replace the current query's state, and file-index
+readiness SHALL only restart a query for the focused root.
+
+#### Scenario: File search exceeds its budget
+
+- **WHEN** the file provider takes longer than 150 ms
+- **THEN** the palette displays a dim `partial` marker without blocking input
+
+#### Scenario: A stale file timeout arrives
+
+- **WHEN** a timeout belongs to an older query generation
+- **THEN** the palette discards it without changing the current result state
+
+#### Scenario: A cold file index exceeds its budget
+
+- **WHEN** a file query is dispatched while the focused worktree index is cold
+  and index preparation takes longer than 150 ms
+- **THEN** the palette displays `partial` while keeping the event loop
+  responsive
+
+#### Scenario: A file index for another root completes
+
+- **WHEN** a file index build for a worktree other than the focused root
+  completes while the palette is open
+- **THEN** the palette does not use it to restart the focused file query
+
 ### Requirement: Quick-Open two-pass ranking
 
 Fuzzy file open SHALL rank candidates in two passes so that tracked files appear

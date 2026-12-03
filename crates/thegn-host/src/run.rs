@@ -13044,16 +13044,22 @@ async fn event_loop<T: Terminal>(
                         index,
                         root,
                     }) => {
-                        file_index = Some(crate::search_everywhere::FileIndex {
-                            paths: index,
-                            root: root.clone(),
-                            generation: sg,
-                        });
+                        let focused_root_matches =
+                            ps.file_index_ready_for_focused_root(root.as_path());
+                        if focused_root_matches {
+                            file_index = Some(crate::search_everywhere::FileIndex {
+                                paths: index,
+                                root: root.clone(),
+                                generation: sg,
+                            });
+                        }
                         // The path snapshot is ready; kick the search for the current
                         // query, which was pending the index build.
                         let raw_q = ps.raw_query.clone();
                         let (mode, _) = crate::search_everywhere::PaletteMode::parse(&raw_q);
-                        if mode == crate::search_everywhere::PaletteMode::Files {
+                        if focused_root_matches
+                            && mode == crate::search_everywhere::PaletteMode::Files
+                        {
                             let raw = ps.raw_query.clone();
                             let query = {
                                 let (_, q) = crate::search_everywhere::PaletteMode::parse(&raw);
@@ -13061,12 +13067,29 @@ async fn event_loop<T: Terminal>(
                             };
                             if !query.is_empty() {
                                 let gen2 = ps.search_gen;
-                                crate::search_everywhere::spawn_file_search(
-                                    root.clone(),
-                                    query,
-                                    gen2,
-                                    current_config.palette.file_max_results,
-                                    ps.result_tx.clone(),
+                                let deadline = ps.file_search_deadline().unwrap_or_else(|| {
+                                    std::time::Instant::now()
+                                });
+                                if deadline <= std::time::Instant::now() {
+                                    let _ = ps.result_tx.send(
+                                        crate::search_everywhere::AsyncSearchResult::ProviderPartial {
+                                            sg: gen2,
+                                            source: thegn_core::palette_search::Source::Files,
+                                        },
+                                    );
+                                    dirty = true;
+                                    continue;
+                                }
+                                crate::search_everywhere::spawn_file_search_cancellable(
+                                    crate::search_everywhere::FileSearchJob {
+                                        root: root.clone(),
+                                        query,
+                                        sg: gen2,
+                                        max_results: current_config.palette.file_max_results,
+                                        tx: ps.result_tx.clone(),
+                                        cancel: ps.file_search.replace(),
+                                        deadline,
+                                    },
                                     waker.clone(),
                                 );
                             }
