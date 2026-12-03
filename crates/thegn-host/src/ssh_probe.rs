@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use thegn_core::placement::SshPlacement;
+use thegn_core::placement::{Placement, SshPlacement};
 use thegn_proc::{Limits, Stream};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -31,18 +31,15 @@ pub(crate) fn probe_with(
 ) -> SshStatus {
     let script = remote_script();
     let remote = ["/bin/sh".to_string(), "-lc".to_string(), script];
-    let mut argv = ssh.ssh_base(true);
-    argv.push(ssh.host.clone());
-    argv.push("--".into());
-    argv.extend(remote);
-    let answer = runner(&argv, PROBE_TIMEOUT)
-        .filter(|(success, stdout)| *success && stdout.contains(PROBE_MARKER));
+    let argv = Placement::Ssh(ssh.clone()).control_argv(&remote);
+    let answer = runner(&argv, PROBE_TIMEOUT).and_then(|(success, stdout)| {
+        if !success {
+            return None;
+        }
+        parse_probe_record(&stdout)
+    });
     let (reachable, dtach, mosh_server) = match answer {
-        Some((_, stdout)) => (
-            true,
-            Some(stdout.contains("DTACH=1")),
-            Some(stdout.contains("MOSH=1")),
-        ),
+        Some((dtach, mosh_server)) => (true, Some(dtach), Some(mosh_server)),
         None => (false, None, None),
     };
     SshStatus {
@@ -51,6 +48,29 @@ pub(crate) fn probe_with(
         worktree_path: path.map(str::to_owned),
         dtach,
         mosh_server,
+    }
+}
+
+fn parse_probe_record(stdout: &str) -> Option<(bool, bool)> {
+    stdout.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != PROBE_MARKER {
+            return None;
+        }
+        let dtach = fields.next()?.strip_prefix("DTACH=")?;
+        let mosh = fields.next()?.strip_prefix("MOSH=")?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some((parse_flag(dtach)?, parse_flag(mosh)?))
+    })
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
     }
 }
 
@@ -111,12 +131,69 @@ mod tests {
             ("DTACH=0 MOSH=1", false, true),
             ("DTACH=0 MOSH=0", false, false),
         ] {
-            let status = probe_with(&ssh(), None, |_, _| {
+            let status = probe_with(&ssh(), None, |argv, _| {
+                // OpenSSH joins arguments after the host into one remote command.
+                // control_argv quotes the whole `sh -lc <script>` invocation so
+                // that joining and reparsing preserves the script as one argument.
+                let remote_command = argv.last().expect("quoted remote command");
+                assert!(remote_command.starts_with("'/bin/sh' '-lc' "), "{remote_command}");
+                assert!(remote_command.contains("'if command -v dtach"), "{remote_command}");
                 Some((true, format!("{PROBE_MARKER} {answer}")))
             });
             assert_eq!(status.dtach, Some(expected_dtach), "{answer}");
             assert_eq!(status.mosh_server, Some(expected_mosh), "{answer}");
         }
+    }
+
+    #[test]
+    fn fake_openssh_argument_joining_preserves_the_probe_shell_command() {
+        let Some(shell) = thegn_core::util::which_path("sh") else {
+            return;
+        };
+        let status = probe_with(&ssh(), None, |argv, _| {
+            let host = argv.iter().position(|arg| arg == "test-host")?;
+            let remote = argv[host + 1..]
+                .iter()
+                .filter(|arg| arg.as_str() != "--")
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let output = std::process::Command::new(&shell)
+                .arg("-c")
+                .arg(remote)
+                .output()
+                .ok()?;
+            Some((
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ))
+        });
+        assert!(status.reachable);
+        assert!(status.dtach.is_some());
+        assert!(status.mosh_server.is_some());
+    }
+
+    #[test]
+    fn fake_ssh_probe_ignores_banner_fragments_and_incomplete_records() {
+        for stdout in [
+            format!("login banner DTACH=1 MOSH=1\n{PROBE_MARKER} DTACH=1"),
+            format!("{PROBE_MARKER} DTACH=0\n{PROBE_MARKER} MOSH=1"),
+            format!("{PROBE_MARKER} DTACH=1 MOSH=1 EXTRA=1"),
+        ] {
+            let status = probe_with(&ssh(), None, |_, _| Some((true, stdout)));
+            assert!(!status.reachable);
+            assert_eq!(status.dtach, None);
+            assert_eq!(status.mosh_server, None);
+        }
+        let status = probe_with(&ssh(), None, |_, _| {
+            Some((
+                true,
+                format!("banner MOSH=1\n{PROBE_MARKER} DTACH=0 MOSH=1\n"),
+            ))
+        });
+        assert!(status.reachable);
+        assert_eq!(status.dtach, Some(false));
+        assert_eq!(status.mosh_server, Some(true));
     }
 
     #[test]

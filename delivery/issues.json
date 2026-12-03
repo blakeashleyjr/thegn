@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-2991",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "the-2991-remote-launch-persistence"
+      ]
     }
   ]
 }

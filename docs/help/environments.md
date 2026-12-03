@@ -961,21 +961,21 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
-**Persistence needs dtach or mosh-server on the remote.** A pane survives a
-detach only if the remote has `dtach` (plain ssh panes) or `mosh-server` (mosh
-panes). Without either, the remote shell ends when the client detaches or is
-killed, and relaunching opens a fresh shell. thegn prints a one-line warning
-in the pane at launch when `dtach` is missing (or unusable) over ssh,
-and `thegn doctor` reports it (below). Fix: `brew install
-dtach` (macOS) or `apt install dtach` (Debian/Ubuntu), or install
-`mosh-server` and set `transport = "mosh"` for the env.
+**SSH panes require a persistence transport before launch.** Plain SSH panes
+start only when usable `dtach` is available. Mosh panes start with
+`mosh-server`; if mosh cannot start and the pane falls back to SSH, that
+fallback also requires usable `dtach`. When the required tool is absent or
+unusable, the pane prints a warning and exits before running the command. Fix
+plain SSH with `brew install dtach` (macOS) or `apt install dtach`
+(Debian/Ubuntu), or install `mosh-server` and set `transport = "mosh"` for the
+env. Install `dtach` too if mosh may need to fall back to SSH.
 
 `thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
 ssh target over a short, bounded ssh probe: whether the host is reachable, and
-whether `mosh-server`, `dtach`, `podman` and `docker` are present. When `dtach`
-is absent and the env is not configured to use an available `mosh-server`,
-doctor warns that panes end on detach and names the install commands above. If
-no container runtime is found, the launch
+whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
+configured pane transport has no usable persistence tool, doctor warns that
+the pane will be refused and names the install commands above. Named-host SSH
+envs use the same host connection settings as launch. If no container runtime is found, the launch
 halts and names the fix: install podman or docker there, or set
 `[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers

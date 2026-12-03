@@ -4463,47 +4463,26 @@ fn remote_sandbox_report(cfg: &Config) {
 /// Container runtimes probed on each ssh env's host.
 const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
-/// Every `[env.X] placement = "ssh"` that carries its own ssh target (not
-/// pinned to a `[host.*]`, which the host probe above already covers), as
-/// `(name, placement, mosh transport)`. `thegn host` is dev-gated on stable, so
-/// without this an ssh env got no preflight at all.
+/// Every `[env.X] placement = "ssh"`, resolved through the same host binding
+/// used by launch, as `(name, placement, mosh transport)`.
 fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
-    use thegn_core::placement::SshPlacement;
     let mut names: Vec<&String> = cfg.env.keys().collect();
     names.sort();
     names
         .into_iter()
         .filter_map(|name| {
             let e = &cfg.env[name];
-            if e.placement != thegn_core::config::PlacementMode::Ssh || !e.host.trim().is_empty() {
+            if e.placement != thegn_core::config::PlacementMode::Ssh {
                 return None;
             }
-            let host = e.ssh.host.trim();
-            if host.is_empty() {
-                return None;
+            let binding = cfg.resolve_host_binding(name, e)?;
+            match binding.reach {
+                thegn_core::host::Reach::Ssh(ssh) => {
+                    let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
+                    Some((name.clone(), ssh, mosh))
+                }
+                _ => None,
             }
-            let opt = |s: &str| {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            };
-            Some((
-                name.clone(),
-                SshPlacement {
-                    host: host.to_string(),
-                    port: if e.ssh.port == 0 { 22 } else { e.ssh.port },
-                    forward_agent: e.ssh.forward_agent,
-                    kind: if e.ssh.transport == thegn_core::config::RemoteTransport::Mosh {
-                        thegn_core::placement::TransportKind::Mosh
-                    } else {
-                        thegn_core::placement::TransportKind::Ssh
-                    },
-                    ssh_config: opt(&e.ssh.ssh_config),
-                    jump_host: opt(&e.ssh.jump_host),
-                    identity: opt(&e.ssh.identity),
-                    extra_args: e.ssh.extra_args.clone(),
-                },
-                e.ssh.transport == thegn_core::config::RemoteTransport::Mosh,
-            ))
         })
         .collect()
 }
@@ -7275,6 +7254,37 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_host_ssh_env_resolves_launch_placement_and_warns_without_tools() {
+        let cfg: Config = toml::from_str(
+            "[env.builder-env]\nplacement = \"ssh\"\nhost = \"builder\"\n\n\
+             [host.builder]\nreach = \"ssh\"\n\n\
+             [host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("named-host SSH config parses");
+        let placements = ssh_env_placements(&cfg);
+        assert_eq!(placements.len(), 1);
+        let (name, ssh, mosh) = &placements[0];
+        assert_eq!(name, "builder-env");
+        assert_eq!(ssh.host, "build@builder.invalid");
+        assert!(!mosh);
+
+        let lines = ssh_env_lines(
+            name,
+            *mosh,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Absent,
+            &[],
+        );
+        assert!(
+            lines
+                .join("\n")
+                .contains("refusing to start this ssh pane"),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn ssh_env_lines_unreachable_stops_after_one_line() {
