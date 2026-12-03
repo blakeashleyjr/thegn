@@ -207,6 +207,7 @@ pub mod github;
 pub mod gitrefs;
 pub mod gitviz;
 pub mod grants;
+pub mod palette_search;
 // The one SSH host-key verification policy table (4 connection classes + one
 // argv chokepoint). See the module docs; a shrink-only ratchet keeps host-key
 // literals out of every other call site.

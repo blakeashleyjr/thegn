@@ -1,6 +1,6 @@
-//! The Cmd-K command palette, rebuilt as a native in-process overlay. It reuses
-//! nucleo (the matcher the original iocraft palette engine used) for fuzzy
-//! ranking and draws a centered box into the back-buffer `Surface`. Action
+//! The Cmd-K command palette, rebuilt as a native in-process overlay. Main
+//! palette search uses core label and hidden-alias ranking; dedicated pickers
+//! keep fuzzy ranking. The overlay draws into the back-buffer `Surface`. Action
 //! dispatch calls host methods directly — no subprocess hop, no plugin round-trip.
 //!
 //! This is the native view + matcher the host drives, populated from host state.
@@ -16,15 +16,13 @@ use crate::seg::{self, Line, Tok, seg, sp};
 use thegn_core::store::WorkspaceStore;
 
 /// A selectable palette row. `key` is the stable dispatch/frecency key; `label`
-/// is what the user sees. Fuzzy matching runs against `label` **plus** `search`
-/// — extra, non-visible terms (synonyms, alternate names, related verbs from an
-/// action's `ActionSpec::keywords`) that widen discoverability without cluttering
-/// the visible row. `search` is matched but never rendered.
+/// is what the user sees. Search ranks the label and also consults `search` as
+/// hidden aliases that widen discoverability without cluttering the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
     pub key: String,
     pub label: String,
-    /// Hidden search terms folded into the fuzzy haystack (see the struct doc).
+    /// Hidden search aliases (see the struct doc).
     /// Empty for rows that have no synonyms beyond their label.
     pub search: String,
 }
@@ -45,7 +43,6 @@ impl PaletteItem {
         self
     }
 
-    /// The fuzzy-match haystack: the visible label plus any hidden search terms.
     fn haystack(&self) -> String {
         if self.search.is_empty() {
             self.label.clone()
@@ -137,16 +134,26 @@ pub struct Palette {
     scroll_offset: usize,
     /// Indices into `items`, best match first (or original order when empty).
     matches: Vec<usize>,
+    rank_actions: bool,
 }
 
 impl Palette {
     pub fn new(items: Vec<PaletteItem>) -> Self {
+        Self::with_action_ranking(items, true)
+    }
+
+    pub(crate) fn new_picker(items: Vec<PaletteItem>) -> Self {
+        Self::with_action_ranking(items, false)
+    }
+
+    fn with_action_ranking(items: Vec<PaletteItem>, rank_actions: bool) -> Self {
         let mut p = Self {
             items,
             query: String::new(),
             selected: 0,
             scroll_offset: 0,
             matches: Vec::new(),
+            rank_actions,
         };
         p.recompute();
         p
@@ -256,19 +263,32 @@ impl Palette {
     }
 
     fn recompute(&mut self) {
-        if self.query.trim().is_empty() {
-            self.matches = (0..self.items.len()).collect();
-            return;
-        }
-        // Rank against label + hidden search terms (synonyms/alternate names), so
-        // e.g. "fullscreen" surfaces "Toggle zoom". Only the label is ever drawn.
-        let haystacks: Vec<String> = self.items.iter().map(|it| it.haystack()).collect();
-        let refs: Vec<&str> = haystacks.iter().map(|s| s.as_str()).collect();
-        // neo_frizbee fuzzy rank (best-first); indices map straight back to items.
-        self.matches = crate::fff_backend::fuzzy_rank(&self.query, &refs)
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect();
+        let query = thegn_core::palette_search::Query::literal(self.query.clone());
+        let hits = self
+            .items
+            .iter()
+            .map(|item| {
+                let source = palette_item_source(item);
+                let mut hit = thegn_core::palette_search::Hit::new(
+                    source,
+                    item.key.clone(),
+                    item.label.clone(),
+                )
+                .with_detail(item.search.clone());
+                hit.action = source == thegn_core::palette_search::Source::Actions;
+                hit
+            })
+            .collect::<Vec<_>>();
+        self.matches = if self.rank_actions {
+            thegn_core::palette_search::rank_main_palette_indices(&query, &hits)
+        } else {
+            let haystacks: Vec<String> = self.items.iter().map(PaletteItem::haystack).collect();
+            let refs: Vec<&str> = haystacks.iter().map(String::as_str).collect();
+            crate::fff_backend::fuzzy_rank(&self.query, &refs)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect()
+        };
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
         }
@@ -369,6 +389,25 @@ impl Palette {
             );
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
+    }
+}
+
+fn palette_item_source(item: &PaletteItem) -> thegn_core::palette_search::Source {
+    use thegn_core::palette_search::Source;
+    if item.key.starts_with("tab:")
+        || item.key.starts_with("wt:")
+        || item.key.starts_with("repo:")
+        || item.key.starts_with("summon-pin-")
+    {
+        Source::Worktrees
+    } else if item.key.starts_with("issue:") {
+        Source::Issues
+    } else if item.key.starts_with("open-file:")
+        || item.key.starts_with("move-to-folder:")
+    {
+        Source::Files
+    } else {
+        Source::Actions
     }
 }
 
@@ -1550,6 +1589,51 @@ mod tests {
             !p.matches().is_empty(),
             "subsequence should match something"
         );
+    }
+
+    #[test]
+    fn action_ranker_puts_new_pane_first_and_matches_split() {
+        let cfg = thegn_core::config::Config::default();
+        let mut palette = Palette::new(build_command_palette_items(&cfg));
+        palette.set_query("new pane");
+        assert_eq!(
+            palette.matches().first().map(|item| item.key.as_str()),
+            Some("new-pane")
+        );
+        palette.set_query("split");
+        assert!(
+            palette
+                .matches()
+                .first()
+                .is_some_and(|item| item.key.starts_with("split-"))
+        );
+    }
+
+    #[test]
+    fn main_palette_ranks_action_ahead_of_an_earlier_matching_tab() {
+        let mut palette = Palette::new(vec![
+            PaletteItem::new("tab:smart-split", "Smart split"),
+            PaletteItem::new("new-pane", "New pane").with_search("smart split"),
+        ]);
+        palette.set_query("smart split");
+        let matches = palette.matches();
+        let keys: Vec<&str> = matches.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(keys, vec!["new-pane", "tab:smart-split"]);
+    }
+
+    #[test]
+    fn main_palette_keeps_question_mark_literal_until_help_ui_exists() {
+        let mut palette = Palette::new(vec![
+            PaletteItem::new("split-right", "Split right"),
+            PaletteItem::new("help", "Help"),
+        ]);
+        for query in ["?", "?split"] {
+            palette.set_query(query);
+            assert!(
+                palette.matches().is_empty(),
+                "{query:?} is literal at host boundary"
+            );
+        }
     }
 
     #[test]
