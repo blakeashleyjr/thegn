@@ -388,7 +388,7 @@ impl DaemonService {
             || self
                 .layout_owners
                 .lock()
-                .expect("layout owner lock")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|((bound_session, _), owner)| {
                     bound_session == session && owner == &ctx.pairing_id
@@ -421,7 +421,10 @@ impl DaemonService {
         if !live {
             return Err(Self::not_found(session));
         }
-        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (session.to_owned(), client_id.to_owned());
         if owners
             .get(&key)
@@ -441,7 +444,10 @@ impl DaemonService {
         client_id: &str,
         session: &str,
     ) {
-        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if owners
             .get(&(session.to_owned(), client_id.to_owned()))
             .is_some_and(|owner| owner == &ctx.pairing_id)
@@ -460,7 +466,10 @@ impl DaemonService {
             return Err(Self::layout_owner_error());
         }
         let (live, workspace, roster) = self.live_layout_context(session).await?;
-        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !layouts.contains_key(session) {
             let root = workspace.clone().ok_or_else(|| {
                 if live {
@@ -481,7 +490,11 @@ impl DaemonService {
                     .map_err(Self::layout_error)?;
             layouts.insert(session.to_owned(), snapshot);
         }
-        let snapshot = layouts.get(session).expect("layout inserted above");
+        let snapshot = layouts.get(session).ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
         shared_layout::read(
             snapshot,
             &ctx.pairing_id,
@@ -503,7 +516,10 @@ impl DaemonService {
             return Err(Self::layout_owner_error());
         }
         let (live, workspace, roster) = self.live_layout_context(&update.session_id).await?;
-        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !layouts.contains_key(&update.session_id) {
             // Do not materialize a new snapshot for an update from an older
             // daemon epoch (or a nonzero sequence). A failed stale write must
@@ -530,8 +546,12 @@ impl DaemonService {
         }
         let snapshot = layouts
             .get(&update.session_id)
-            .expect("layout inserted above")
-            .clone();
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::Internal(anyhow::anyhow!(
+                    "layout authority entry disappeared while locked"
+                ))
+            })?;
         let updated = shared_layout::apply(
             snapshot,
             update,
