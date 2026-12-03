@@ -30573,7 +30573,10 @@ async fn event_loop<T: Terminal>(
                                 // Open time-travel replay for the focused pane, if
                                 // it has a recording (replay enabled + some output).
                                 match panes.table.get(&focused).and_then(|p| p.recording()) {
-                                    Some(rec) if !rec.is_empty() => {
+                                    Some(rec)
+                                        if !rec.is_empty()
+                                            && !rec.is_expired_at(std::time::Instant::now()) =>
+                                    {
                                         let mut overlay = crate::replay_overlay::ReplayOverlay::new(
                                             focused,
                                             rec,
@@ -30582,6 +30585,12 @@ async fn event_loop<T: Terminal>(
                                         overlay.set_search_waker(waker.clone());
                                         overlay.set_search_config(&current_config.replay);
                                         replay = Some(overlay);
+                                    }
+                                    Some(rec) if rec.is_expired_at(std::time::Instant::now()) => {
+                                        toasts.info(
+                                            "Replay: retained history has expired",
+                                            std::time::Instant::now(),
+                                        )
                                     }
                                     Some(_) => toasts.info(
                                         "Replay: nothing recorded for this pane yet",

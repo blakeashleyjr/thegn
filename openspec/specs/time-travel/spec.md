@@ -21,6 +21,17 @@ When `[replay] enabled` is true, thegn SHALL record each pane's byte stream as t
 - **THEN** oldest events are dropped, and any keyframe whose byte range no longer
   exists is dropped with them
 
+The age budget SHALL also apply when a pane becomes idle. Opening replay after
+the newest retained event has aged beyond the configured duration MUST report
+that history has expired. A zero duration continues to disable age eviction.
+
+#### Scenario: Idle history expires before replay opens
+
+- **WHEN** a pane produces no output for longer than its configured replay age
+  budget and the user opens replay
+- **THEN** replay reports expired history and does not present the old tail as
+  current
+
 ### Requirement: Seek discloses history loss
 
 When no history has been evicted or truncated, seeking to a time T SHALL
@@ -64,6 +75,18 @@ Time-search SHALL reconstruct frames over the recording and test grid text read 
 - **WHEN** retained resize history requests a grid above the replay search cell
   ceiling
 - **THEN** search reports incomplete without allocating that grid
+
+Replay reconstruction and forward playback SHALL use the same bounded grid
+accounting as search, including the columns allocated for scrollback. If the
+retained baseline or a recorded pane geometry exceeds the bound, replay MUST
+disclose partial or unavailable output without allocating that geometry.
+
+#### Scenario: Reject oversized retained replay geometry
+
+- **WHEN** the retained baseline or a later recorded pane geometry exceeds the
+  replay allocation bound
+- **THEN** replay reports partial or unavailable history and does not allocate
+  the requested scratch grid
 
 ### Requirement: Persisted named registers
 

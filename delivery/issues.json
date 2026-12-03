@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-3012",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bound-retention-growth"
+      ]
     }
   ]
 }

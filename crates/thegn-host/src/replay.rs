@@ -37,14 +37,20 @@ const REPLAY_SCROLLBACK: usize = 10_000;
 /// including fixed allocation overhead. This enforces a logical replay budget;
 /// it is not a measured RSS guarantee and does not account for Vec capacity.
 const REPLAY_ENTRY_OVERHEAD_BYTES: u64 = 64;
-/// Maximum live terminal geometry allocated by one replay search. A resize
-/// event is untrusted PTY input and must not make the search worker allocate a
-/// multi-gigabyte emulator grid.
+/// Maximum live terminal geometry allocated by one replay search, including
+/// scrollback columns. Recorded pane geometry must not make the search worker
+/// allocate an unbounded emulator grid.
 const SEARCH_MAX_GRID_CELLS: usize = 2_000_000;
 /// Deterministic worker-side cell ceiling. This covers a default-sized retained
 /// ring at ordinary pane geometries while still bounding resize floods.
 const SEARCH_SCAN_MAX_CELLS: usize = 2_000_000_000;
 static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(1);
+
+fn replay_grid_cells(rows: u16, cols: u16) -> usize {
+    usize::from(rows)
+        .saturating_add(REPLAY_SCROLLBACK)
+        .saturating_mul(usize::from(cols))
+}
 
 /// The two ways the recorder bounds a pane's ring, plus the keyframe cadence.
 #[derive(Debug, Clone, Copy)]
@@ -147,7 +153,7 @@ impl SearchSnapshot {
         }
         let mut rows = self.base_rows;
         let mut cols = self.base_cols;
-        let mut cells = usize::from(rows).saturating_mul(usize::from(cols));
+        let mut cells = replay_grid_cells(rows, cols);
         if cells > SEARCH_MAX_GRID_CELLS {
             return SearchResult::Incomplete;
         }
@@ -172,7 +178,7 @@ impl SearchSnapshot {
                 match &ev.kind {
                     EventKind::Bytes(payload) => emu.advance(payload),
                     EventKind::Resize { rows: r, cols: c } => {
-                        let resize_cells = usize::from(*r).saturating_mul(usize::from(*c));
+                        let resize_cells = replay_grid_cells(*r, *c);
                         if resize_cells > SEARCH_MAX_GRID_CELLS {
                             return SearchResult::Incomplete;
                         }
@@ -194,7 +200,7 @@ impl SearchSnapshot {
                 at_ms > from_ms
             };
             if candidate {
-                let frame_cells = usize::from(rows).saturating_mul(usize::from(cols));
+                let frame_cells = replay_grid_cells(rows, cols);
                 cells = cells.saturating_add(frame_cells);
                 if cells > SEARCH_SCAN_MAX_CELLS {
                     return SearchResult::Incomplete;
@@ -472,6 +478,18 @@ impl Recording {
         self.events.is_empty()
     }
 
+    /// Whether the newest retained event is beyond the configured age budget.
+    /// The zero-duration setting preserves its existing unlimited-age meaning.
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        if self.budget.max_duration_ms == 0 {
+            return false;
+        }
+        let Some(last_event) = self.events.back() else {
+            return false;
+        };
+        self.elapsed_ms(now).saturating_sub(last_event.at_ms) > self.budget.max_duration_ms
+    }
+
     /// Whether replay begins after dropped output or lost parser/grid context.
     /// Once true, this remains true for the lifetime of the recording.
     pub fn history_truncated(&self) -> bool {
@@ -483,7 +501,7 @@ impl Recording {
     /// [`history_truncated`](Self::history_truncated) becomes true.
     ///
     /// Production callers want the cursor too and use
-    /// [`reconstruct_with_cursor`](Self::reconstruct_with_cursor); this
+    /// `reconstruct_with_cursor`; this
     /// timestamp-only form is what the tests assert against.
     #[cfg_attr(
         not(test),
@@ -1135,6 +1153,25 @@ mod tests {
         assert_eq!(rec.evicted, 0);
         assert_eq!(rec.events.len(), 2);
         assert_eq!(rec.bytes_used, 2 * REPLAY_ENTRY_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn idle_recording_expires_without_another_event_but_zero_duration_does_not() {
+        let mut rec = Recording::from_config(
+            &ReplayConfig {
+                max_duration_secs: 1,
+                ..replay_cfg(1024)
+            },
+            24,
+            80,
+        );
+        let epoch = rec.epoch();
+        rec.push_bytes(b"retained", epoch);
+        assert!(!rec.is_expired_at(epoch + Duration::from_secs(1)));
+        assert!(rec.is_expired_at(epoch + Duration::from_secs(2)));
+
+        rec.budget.max_duration_ms = 0;
+        assert!(!rec.is_expired_at(epoch + Duration::from_secs(10_000)));
     }
 
     #[test]

@@ -548,6 +548,25 @@ skip re-fetching (finished-job logs are immutable upstream).
 - **THEN** thegn behaves as on first run for those logs — surfaces report
   not-cached and the next failure repopulates the table
 
+CI log retention MUST enforce finite row-count, byte, and age budgets across
+all worktrees, including worktrees that are no longer refreshed. Container
+audit events MUST enforce finite row-count and age budgets for both exec and
+network streams. Retention work MUST run in database maintenance, off the host
+event loop.
+
+#### Scenario: Inactive worktree logs expire
+
+- **WHEN** a CI log row is older than the configured cache age or exceeds the
+  global storage budget, even for an inactive worktree
+- **THEN** maintenance removes the oldest excess rows and keeps remaining rows
+  available as a disposable cache
+
+#### Scenario: Container event ingestion stays bounded
+
+- **WHEN** sustained exec or network events exceed the event storage budget
+- **THEN** maintenance evicts oldest rows while preserving the configured age
+  horizon and event ingestion does not perform pruning on the event loop
+
 ### Requirement: Model-proxy accounting lives in new tables, never the orphaned legacy set
 
 The state database SHALL carry a `model_proxy_requests` table (per-request

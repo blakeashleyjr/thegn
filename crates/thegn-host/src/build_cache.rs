@@ -124,8 +124,11 @@ fn fallback_log_path() -> std::path::PathBuf {
 }
 
 fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
+    write_fail_soft_wrapper_in(sccache, &compiler_cache_state_dir())
+}
+
+fn write_fail_soft_wrapper_in(sccache: &str, dir: &Path) -> Option<String> {
     let timeout = thegn_core::util::which_path("timeout")?;
-    let dir = compiler_cache_state_dir();
     std::fs::create_dir_all(&dir).ok()?;
     crate::platform::restrict_dir_owner_only_checked(&dir).ok()?;
     let path = dir.join("sccache-fail-soft");
@@ -138,16 +141,29 @@ fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
         std::process::id(),
         stamp
     ));
-    let log = fallback_log_path();
+    let log = dir.join("fallback.log");
     let script = format!(
-        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" > {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
+        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\ntmp={}.$$\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" > \"$tmp\" 2>/dev/null && mv -f -- \"$tmp\" {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&timeout),
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&log.to_string_lossy()),
+        thegn_core::util::sh_quote(&log.to_string_lossy()),
     );
     crate::platform::publish_private_executable(&temporary, &path, script.as_bytes()).ok()?;
     Some(path.to_string_lossy().into_owned())
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut file = crate::platform::open_nofollow(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 pub(crate) fn record_sandbox_cache_decision(
@@ -195,8 +211,8 @@ pub(crate) fn sandbox_cache_doctor_json(
     let last_probe = std::fs::read(decision_path())
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let last_fallback = std::fs::read_to_string(fallback_log_path())
-        .ok()
+    let last_fallback = read_bounded_regular_file(&fallback_log_path(), 4096)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.lines().last().map(str::to_string));
     let provenance = thegn_core::config_resolve::explain(
         &thegn_core::config::ProcessEnv,
@@ -761,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn fallback_reader_requires_regular_file_and_caps_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let regular = temp.path().join("fallback.log");
+        std::fs::write(&regular, b"0123456789").unwrap();
+        assert_eq!(read_bounded_regular_file(&regular, 4), Some(b"0123".to_vec()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = temp.path().join("target");
+            std::fs::write(&target, b"secret").unwrap();
+            let link = temp.path().join("link");
+            symlink(&target, &link).unwrap();
+            assert_eq!(read_bounded_regular_file(&link, 64), None);
+            assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+        }
+    }
+
+    #[test]
     fn build_env_vars_injects_shared_target() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -1197,9 +1232,12 @@ mod tests {
         for path in [&fake_sccache, &fake_compiler] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let fallback_log = fallback_log_path();
-        let _ = std::fs::remove_file(&fallback_log);
-        let wrapper = write_fail_soft_wrapper(&fake_sccache.to_string_lossy()).unwrap();
+        let fallback_log = temp.path().join("fallback.log");
+        let wrapper = write_fail_soft_wrapper_in(
+            &fake_sccache.to_string_lossy(),
+            temp.path(),
+        )
+        .unwrap();
 
         #[expect(
             clippy::disallowed_methods,
@@ -1215,6 +1253,9 @@ mod tests {
         assert!(!compiler_log.exists());
         assert!(!fallback_log.exists());
 
+        let protected_target = temp.path().join("protected-target");
+        std::fs::write(&protected_target, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&protected_target, &fallback_log).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "test-only wrapper smoke waits for a local fake compiler, never on the event loop"
@@ -1227,6 +1268,9 @@ mod tests {
             .unwrap();
         assert!(transport_failure.success());
         assert!(compiler_log.exists());
+        assert_eq!(std::fs::read(&protected_target).unwrap(), b"keep me");
+        assert!(std::fs::symlink_metadata(&fallback_log)
+            .is_ok_and(|metadata| metadata.file_type().is_file()));
         assert!(
             std::fs::read_to_string(&fallback_log)
                 .is_ok_and(|log| log.contains("retried compiler directly"))
