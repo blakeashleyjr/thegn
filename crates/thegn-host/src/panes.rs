@@ -803,6 +803,19 @@ impl Panes {
         self.table.insert(id, PtyPane::test_stream(ctrl_tx, 24, 80));
     }
 
+    /// Insert a test pane and attach replay through the same config gate used
+    /// after production pane materialization.
+    #[cfg(test)]
+    pub(crate) fn insert_test_recorded_pane(
+        &mut self,
+        id: u32,
+        cfg: &thegn_core::config::ReplayConfig,
+    ) {
+        self.set_replay_config(cfg.clone());
+        self.insert_test_pane(id);
+        self.maybe_record(id, 24, 80);
+    }
+
     /// Insert a daemon-shaped test pane without creating a relay or socket.
     #[cfg(test)]
     pub(crate) fn insert_test_daemon_pane(&mut self, session: String) -> u32 {

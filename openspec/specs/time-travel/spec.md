@@ -6,6 +6,25 @@ Per-pane time-travel recording with an Alt+r scrub and search overlay, vim regis
 
 ## Requirements
 
+### Requirement: Replay is enabled by default on stable
+
+The default and starter configurations SHALL enable bounded per-pane replay
+history, and the stable-channel clamp MUST preserve that setting. The default
+`Alt+r` action SHALL open replay for a pane with recorded output.
+
+#### Scenario: Fresh stable install opens replay
+
+- **WHEN** a fresh install loads its starter config, starts on stable, and a
+  pane has emitted output
+- **THEN** replay is enabled and `Alt+r` opens the overlay at the pane's live
+  tail
+
+#### Scenario: Stable clamp keeps replay while removing dev-only options
+
+- **WHEN** the stable clamp processes a config with replay enabled and a
+  dev-only option enabled
+- **THEN** replay stays enabled and the dev-only option is neutralised
+
 ### Requirement: Bounded per-pane recording that is free when disabled
 
 When `[replay] enabled` is true, thegn SHALL record each pane's byte stream as timestamped events with periodic keyframe markers, bounded by both a byte and a duration budget (evicting oldest events and orphaned keyframes); when disabled it MUST impose zero cost (no allocation, a single null check in `feed`).

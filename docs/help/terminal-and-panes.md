@@ -256,8 +256,10 @@ something thegn shows you for a companion to open; neither is a link handler.
 - `Ctrl-Alt-/` — search the focused pane's history; `Ctrl-/` searches
   across panes. Every hit says which worktree, tab and program it came from,
   and how long ago the line was captured.
-- `Alt-r` — time-travel replay of the focused pane (needs `[replay]`
-  enabled); `Ctrl-Alt-r` toggles the session recorder.
+- `Alt-r` — time-travel replay of the focused pane. Replay is enabled by
+  default on stable and the starter config; set `[replay] enabled = false` to
+  turn off its bounded per-pane history. `Ctrl-Alt-r` toggles the session
+  recorder.
 - Inside replay, `e` (or the **export-cast** palette action) writes the
   retained history to an asciicast `.cast` file under the recordings dir and
   reports the path and the timespan it covers. It is honestly a tail — only what
