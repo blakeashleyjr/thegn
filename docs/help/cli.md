@@ -101,6 +101,9 @@ Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 capability (scope, surfaces), `api schema` the control wire contract, and
 `api call <cap> --params '{…}'` performs any routed capability over the
 control socket — a newly routed verb is callable with no CLI change.
+For `issues.comment` and `issues.update`, include `account` in `--params` to
+select the configured tracker account; the client sends it in the route's
+query string.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
 gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
@@ -407,6 +410,11 @@ with `--key`.
 seam. The pipeline board itself is structure-only: an external supervisor
 that creates a worktree should use `wt new` or the existing
 `worktrees.create` control operation, both of which run the shared hooks.
+
+`thegn wt new --from-issue linear:TEAM-123 [--account NAME]` creates a lane
+from a tracker issue. `--account` selects one configured account when the id
+is ambiguous; when a Linear team prefix appears in only one account's search
+results, that account is selected automatically.
 
 To move a persisted session presentation between profiles, use the
 admin-only, two-store operation:

@@ -869,6 +869,61 @@ impl IssueRouter {
         Ok(detail)
     }
 
+    /// Fetch an issue through one named account. The provider still comes from
+    /// the namespaced id, while `account` disambiguates accounts of that
+    /// provider.
+    pub async fn get_issue_for_account(
+        &self,
+        id: &str,
+        account: &str,
+    ) -> Result<IssueDetail, IssueError> {
+        validate_control_issue_id(id)?;
+        let provider = id.split_once(':').map_or(id, |(provider, _)| provider);
+        self.get_issue_ref(
+            &IssueRef::new(provider, account, id).map_err(|e| IssueError::Parse(e.to_string()))?,
+        )
+        .await
+    }
+
+    /// Resolve a Linear key through configured accounts and select it only
+    /// when exactly one account returns the requested team prefix.
+    pub async fn get_issue_for_unique_team(
+        &self,
+        id: &str,
+        team: &str,
+    ) -> Result<IssueDetail, IssueError> {
+        validate_control_issue_id(id)?;
+        let Some((provider, _)) = id.split_once(':') else {
+            return Err(IssueError::Parse("issue id must include a provider".into()));
+        };
+        let mut matches = Vec::new();
+        for backend in self
+            .inner
+            .iter()
+            .filter(|backend| backend.inner.provider_id() == provider)
+        {
+            if let Ok(mut detail) = backend.inner.get_issue(id).await
+                && validate_issue_identity(&detail.issue).is_ok()
+                && detail.issue.id == id
+                && detail.issue.number.starts_with(&format!("{team}-"))
+            {
+                detail.issue.account = Some(backend.account.clone());
+                matches.push(detail);
+            }
+        }
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(self.id_miss(id)),
+            _ => Err(IssueError::AmbiguousAccount {
+                provider: provider.to_string(),
+                accounts: matches
+                    .iter()
+                    .filter_map(|detail| detail.issue.account.clone())
+                    .collect(),
+            }),
+        }
+    }
+
     pub async fn update_issue_ref(
         &self,
         issue_ref: &IssueRef,
@@ -2857,12 +2912,13 @@ mod tests {
 
     struct RefCallBackend {
         issue: Issue,
+        provider: &'static str,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl IssueBackend for RefCallBackend {
         fn provider_id(&self) -> &str {
-            "github"
+            self.provider
         }
         fn caps(&self) -> IssueCaps {
             IssueCaps {
@@ -2963,6 +3019,7 @@ mod tests {
                     (*account).into(),
                     Box::new(RefCallBackend {
                         issue: ref_issue(id),
+                        provider: "github",
                         calls: Arc::clone(&calls[slot]),
                     }),
                 )
@@ -2979,6 +3036,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        assert!(matches!(
+            runtime.block_on(router.get_issue("github:owner/repo#1")),
+            Err(IssueError::AmbiguousAccount { .. })
+        ));
         let patch = IssuePatch {
             status: Some(thegn_core::issue::IssueStatus::Todo),
             ..Default::default()
@@ -2986,6 +3047,10 @@ mod tests {
         for account in ["work", "personal"] {
             let issue_ref = IssueRef::new("github", account, "github:owner/repo#1").unwrap();
             runtime.block_on(async {
+                router
+                    .get_issue_for_account("github:owner/repo#1", account)
+                    .await
+                    .unwrap();
                 router.get_issue_ref(&issue_ref).await.unwrap();
                 let updated = router.update_issue_ref(&issue_ref, &patch).await.unwrap();
                 assert_eq!(updated.account.as_deref(), Some(account));
@@ -2995,10 +3060,68 @@ mod tests {
             });
             let expected = if account == "personal" { 0 } else { 1 };
             let other = 1 - expected;
-            assert_eq!(calls[expected].load(Ordering::SeqCst), 5);
+            assert_eq!(calls[expected].load(Ordering::SeqCst), 6);
             assert_eq!(calls[other].load(Ordering::SeqCst), 0);
             calls[expected].store(0, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn team_prefix_routes_to_the_only_account_returning_that_linear_key() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for (account, number) in [("work", "THE-1"), ("personal", "OPS-2")] {
+            let mut issue = ref_issue("github:owner/repo#1");
+            issue.id = format!("linear:{number}");
+            issue.provider = "linear".into();
+            issue.number = number.into();
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(RefCallBackend {
+                        issue,
+                        provider: "linear",
+                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    }),
+                )
+                .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let detail = runtime
+            .block_on(router.get_issue_for_unique_team("linear:THE-1", "THE"))
+            .unwrap();
+        assert_eq!(detail.issue.account.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn team_prefix_keeps_duplicate_account_matches_ambiguous() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for account in ["personal", "work"] {
+            let mut issue = ref_issue("github:owner/repo#1");
+            issue.id = "linear:THE-1".into();
+            issue.provider = "linear".into();
+            issue.number = "THE-1".into();
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(RefCallBackend {
+                        issue,
+                        provider: "linear",
+                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    }),
+                )
+                .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(router.get_issue_for_unique_team("linear:THE-1", "THE")),
+            Err(IssueError::AmbiguousAccount { .. })
+        ));
     }
 
     #[test]

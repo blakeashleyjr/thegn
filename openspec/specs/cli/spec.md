@@ -234,6 +234,11 @@ and `issue list` accepts status and limit filters. List-shaped reads MUST emit
 `--json` through the one-emitter convention under the documented exit-code
 contract, so a supervisor can drive the whole loop with no MCP transport.
 
+When more than one configured tracker account can serve an issue id,
+`wt new --from-issue <id> --account <name>` SHALL fetch through the named
+account. For Linear ids, if issue search finds the id's team prefix in exactly
+one account, `wt new --from-issue <id>` SHALL select that account automatically.
+
 #### Scenario: Opening a worker headlessly
 
 - **WHEN** `thegn session open --agent claude --prompt <p> --worktree <w>

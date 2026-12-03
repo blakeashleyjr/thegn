@@ -137,6 +137,9 @@ pub enum Action {
         /// the headless twin of the panel's `s`/`D` keys (THE-57).
         #[arg(long, conflicts_with = "exact_branch")]
         from_issue: Option<String>,
+        /// Select a named tracker account when the issue id matches multiple accounts.
+        #[arg(long, requires = "from_issue", conflicts_with_all = ["batch", "program"])]
+        account: Option<String>,
         /// Use `name` verbatim as the full branch name, skipping the configured
         /// prefix and numbering scheme. Refuses an invalid ref name or a branch
         /// that already exists.
@@ -205,6 +208,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             program,
             repos,
             from_issue,
+            account,
             exact_branch,
             json,
             folder,
@@ -241,6 +245,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
                         env,
                         profile,
                         from_issue,
+                        account,
                         exact_branch,
                         folder,
                     },
@@ -308,6 +313,7 @@ pub(crate) struct NewOptions {
     pub(crate) env: Option<String>,
     pub(crate) profile: Option<String>,
     pub(crate) from_issue: Option<String>,
+    pub(crate) account: Option<String>,
     pub(crate) exact_branch: bool,
     pub(crate) folder: Option<String>,
 }
@@ -325,6 +331,7 @@ pub(crate) fn new_core(
         env,
         profile,
         from_issue,
+        account,
         exact_branch,
         folder,
     } = options;
@@ -347,7 +354,13 @@ pub(crate) fn new_core(
     // any positional `name`.
     let issue_id = from_issue.filter(|s| !s.trim().is_empty());
     let issue_branch = match &issue_id {
-        Some(id) => Some(resolve_issue_branch(cfg, &root, id, config_dir)?),
+        Some(id) => Some(resolve_issue_branch(
+            cfg,
+            &root,
+            id,
+            account.as_deref(),
+            config_dir,
+        )?),
         None => None,
     };
 
@@ -1355,9 +1368,10 @@ fn resolve_issue_branch(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     config_dir: &std::path::Path,
 ) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || {
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || {
         crate::cmd::issue::skipped_plugin_issue_providers(cfg, config_dir)
     })
 }
@@ -1367,15 +1381,17 @@ fn resolve_issue_branch_with(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: &[String],
 ) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || skipped.to_vec())
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || skipped.to_vec())
 }
 
 fn resolve_issue_branch_lazy(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: impl Fn() -> Vec<String>,
 ) -> Result<String> {
     // Repo-resolved so the repo overlay's restrictions/pins (account filter,
@@ -1385,12 +1401,25 @@ fn resolve_issue_branch_lazy(
         anyhow::bail!("{}", crate::cmd::issue::no_tracker_message(&skipped()));
     }
     let rt = tokio::runtime::Runtime::new()?;
-    let detail = rt.block_on(router.get_issue(issue_id)).map_err(|e| {
-        anyhow::anyhow!(
-            "{}",
-            fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
-        )
-    })?;
+    let detail = rt
+        .block_on(async {
+            if let Some(account) = account {
+                return router.get_issue_for_account(issue_id, account).await;
+            }
+            if let Some((provider, key)) = issue_id.split_once(':')
+                && provider == "linear"
+                && let Some((team, _)) = key.split_once('-')
+            {
+                return router.get_issue_for_unique_team(issue_id, team).await;
+            }
+            router.get_issue(issue_id).await
+        })
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
+            )
+        })?;
     let seed = thegn_core::issue::issue_branch_seed(
         detail.issue.branch_hint.as_deref(),
         &detail.issue.number,
@@ -2174,6 +2203,7 @@ mod from_issue_tests {
             &Config::default(),
             root.path(),
             "THE-1",
+            None,
             &["demo (Demo)".to_owned()],
         )
         .unwrap_err()
@@ -2190,7 +2220,7 @@ mod from_issue_tests {
     #[test]
     fn from_issue_without_tracker_or_plugins_keeps_the_old_refusal() {
         let root = tempfile::tempdir().unwrap();
-        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", &[])
+        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", None, &[])
             .unwrap_err()
             .to_string();
 
@@ -2219,6 +2249,24 @@ mod from_issue_tests {
         assert_eq!(
             error,
             "fetch issue THE-1: offline; plugin issue provider(s) demo (Demo), multi (First) are only available in the running thegn UI"
+        );
+    }
+
+    #[test]
+    fn from_issue_accepts_an_explicit_account() {
+        use clap::Parser;
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "thegn",
+                "wt",
+                "new",
+                "--from-issue",
+                "linear:THE-1",
+                "--account",
+                "work",
+            ])
+            .is_ok()
         );
     }
 }

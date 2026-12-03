@@ -86,6 +86,7 @@ pub(crate) fn run(
                 env: env.clone(),
                 profile: profile.clone(),
                 from_issue: None,
+                account: None,
                 exact_branch,
                 folder: folder.clone(),
             },
