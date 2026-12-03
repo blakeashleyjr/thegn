@@ -1847,6 +1847,16 @@ pub(crate) fn gate_tip(repo_root: &Path, oid: &str, cfg: &MergeQueueConfig) -> R
     )
 }
 
+fn gate_refusal_reason(cfg: &MergeQueueConfig) -> String {
+    if !cfg.gate_on {
+        "merge gate is disabled (`gate_on = false`); landing requires a matching trusted attestation"
+            .to_owned()
+    } else {
+        "no `[merge_queue] gate_command` configured; landing requires a matching trusted attestation"
+            .to_owned()
+    }
+}
+
 /// Keep the last `max` bytes of `s` on a char boundary (gate logs can be huge; the
 /// tail — where the failure is — is what a fixing agent needs).
 fn tail(s: &str, max: usize) -> String {
@@ -2728,8 +2738,7 @@ fn run_fold_admitted(
                 return Ok(report);
             }
         } else {
-            let reason =
-                "merge gate is disabled; landing requires a matching trusted attestation".to_owned();
+            let reason = gate_refusal_reason(cfg);
             let mut report = build_report(
                 &target_branch,
                 &original,
@@ -3198,8 +3207,7 @@ fn attempt_land_admitted(
             skip_gate_if_tree_unchanged(repo_root, &base, &folded_tip, &branch_tip, trusted_base)?;
         if !gate_on && !skip_gate {
             return Ok(AttemptOutcome::GateError {
-                reason: "merge gate is disabled; landing requires a matching trusted attestation"
-                    .into(),
+                reason: gate_refusal_reason(cfg),
                 log: String::new(),
                 phase: GatePhase::Gate,
                 class: GateErrorClass::SetupFailed,
@@ -3610,12 +3618,20 @@ mod tests {
         assert!(ok, "git {} failed in {}", args.join(" "), dir.display());
     }
     fn cfg(gate: &str) -> MergeQueueConfig {
+        let gate_command = if gate == "true" {
+            match thegn_core::shellinv::flavor_of(&thegn_core::util::shell()) {
+                thegn_core::shellinv::ShellFlavor::Cmd => "exit /b 0",
+                _ => "exit 0",
+            }
+        } else {
+            gate
+        };
         MergeQueueConfig {
             enabled: true,
             gate_sandbox: thegn_core::config::GateSandbox::Off,
             target_branch: "main".into(),
-            gate_command: gate.into(),
-            gate_on: !gate.is_empty(),
+            gate_command: gate_command.into(),
+            gate_on: !gate_command.is_empty(),
             bisect_on_red: true,
             snapshot_dirty: false,
             regenerate_paths: vec!["Cargo.lock".into()],
@@ -5188,9 +5204,34 @@ mod tests {
                 reason,
                 class: Some(GateErrorClass::SetupFailed),
                 ..
-            } => assert!(reason.contains("trusted attestation")),
+            } => {
+                assert!(reason.contains("`gate_on = false`"));
+                assert!(reason.contains("trusted attestation"));
+            }
             other => panic!("expected disabled-gate refusal, got {other:?}"),
         }
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
+    }
+
+    #[test]
+    fn empty_configured_gate_names_the_missing_command() {
+        let repo = Repo::new("gate-empty-command");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+        let mut config = cfg("");
+        config.gate_on = true;
+
+        let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
+
+        assert!(!report.advanced);
+        assert!(matches!(
+            &report.gate,
+            GateOutcome::Errored { reason, .. }
+                if reason.contains("no `[merge_queue] gate_command` configured")
+        ));
         assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
 
@@ -7001,7 +7042,7 @@ mod tests {
     }
 
     #[test]
-    fn attempt_land_trusted_runs_the_gate_after_the_target_moves() {
+    fn stale_trusted_target_falls_back_to_gate_and_refuses_when_gate_is_disabled() {
         let repo = Repo::new("al-trusted-moved-base");
         if !repo.history_supported_or_refused() {
             return;
@@ -7011,10 +7052,7 @@ mod tests {
         let trusted_base = repo.out(&["rev-parse", "main"]);
         repo.commit("main.txt", "main\n", "main moved");
         let before = repo.out(&["rev-parse", "main"]);
-        let config = cfg("false");
-        if !repo.gate_supported_or_refused(&config) {
-            return;
-        }
+        let config = cfg("");
 
         assert!(matches!(
             attempt_land_trusted(
@@ -7026,7 +7064,12 @@ mod tests {
                 &trusted_base,
             )
             .unwrap(),
-            AttemptOutcome::GateFailed { .. }
+            AttemptOutcome::GateError {
+                reason,
+                class: GateErrorClass::SetupFailed,
+                phase: GatePhase::Gate,
+                ..
+            } if reason.contains("`gate_on = false`")
         ));
         assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
