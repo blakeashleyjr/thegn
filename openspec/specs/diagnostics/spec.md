@@ -58,3 +58,26 @@ of the outer layer color default or ambient NO_COLOR environment variable.
 
 - **WHEN** a JSON event is emitted through a color-capable outer layer
 - **THEN** it SHALL remain valid JSON without formatter-generated field styling
+
+### Requirement: Persisted diagnostics redact secret-bearing text
+
+Before writing tracing events or audit records to logs, the diagnostic pipeline
+SHALL redact secret-shaped assignments, authorization headers, URL userinfo,
+and PEM private-key blocks. Crash reports and support bundles SHALL apply the
+same redaction to captured and retained text, including multi-line values.
+Merge gate error details persisted in the state DB SHALL apply the same
+redaction before they are written.
+
+#### Scenario: A log event contains secret-shaped values
+
+- **WHEN** a log event contains an environment assignment, bearer header, URL
+  userinfo, or PEM private key
+- **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
+  each sentinel secret while retaining surrounding safe text
+
+#### Scenario: A persisted merge diagnostic contains a secret-bearing value
+
+- **WHEN** a merge gate error detail contains a secret-shaped assignment, bearer
+  header, URL userinfo, or PEM private key
+- **THEN** the state DB SHALL omit each sentinel secret while retaining
+  surrounding safe text

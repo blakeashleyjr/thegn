@@ -114,9 +114,10 @@ The command prints a manifest and writes a local gzip archive containing the
 extended doctor report, `config.redacted.toml`, retained crash reports, and
 bounded tails of existing `thegn.log`, `thegn-daemon.log`,
 `thegn-stderr.log`, and `audit.log` files. Secret scalar values in the
-effective config and log text are redacted; each log tail is limited to the
-most recent 500 lines. The archive also includes the WARN+ diagnostics ring
-from the current bundle process.
+effective config and log text are redacted, including URL userinfo and PEM
+private-key blocks; each log tail is limited to the most recent 500 lines. The
+archive also includes the WARN+ diagnostics ring from the current bundle
+process.
 
 That ring is deliberately labeled current-process data: `doctor bundle` is a
 separate CLI process, so it cannot take a live ring snapshot from an already

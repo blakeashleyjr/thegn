@@ -9,6 +9,7 @@ use thegn_core::config::{SandboxBackend, SandboxProfile};
 use thegn_core::placement::Placement;
 use thegn_core::remote::GitLoc;
 use thegn_core::sandbox::{self, Backend};
+use thegn_core::store::WorktreeAuxStore;
 use thegn_core::testenv::{IsolatedState, state_env_all};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -330,6 +331,110 @@ fn security_e2e_pane_argv_strips_only_the_cpu_cap() {
     let bare = ["bwrap", "--", "sh"].map(str::to_owned).to_vec();
     assert_eq!(pane_argv_for_isolated_runtime(bare.clone()), bare);
     // Soft-cap observation is pinned in thegn-core `sandbox_truth_tests`.
+}
+
+#[test]
+fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() {
+    let state = tempfile::tempdir().expect("isolated diagnostic state");
+    let state_root = state.path();
+    let diagnostics_dir = state_root.join("state/thegn");
+    let crash_dir = diagnostics_dir.join("crash");
+    fs::create_dir_all(&crash_dir).expect("create isolated crash directory");
+
+    let sentinels = [
+        "env-secret-sentinel-7a1",
+        "file-secret-sentinel-8b2",
+        "bearer-secret-sentinel-9c3",
+        "url-secret-sentinel-1d4",
+        "ssh-key-secret-sentinel-2e5",
+    ];
+    let event = format!(
+        "API_KEY={} secret=file:{} Authorization: Bearer {} GET https://user:{}@build-host-1.example/path\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+        sentinels[0], sentinels[1], sentinels[2], sentinels[3], sentinels[4]
+    );
+    let log_path = diagnostics_dir.join("thegn.log");
+    fs::write(&log_path, &event).expect("write raw log event");
+
+    let report = thegn_core::diagnostics::CrashReport {
+        identity: thegn_core::diagnostics::Identity::default(),
+        run_id: "security-e2e".into(),
+        proc_kind: thegn_core::diagnostics::ProcKind::Cli,
+        thread: "security-e2e".into(),
+        panic_line: event,
+        backtrace: "synthetic test backtrace".into(),
+        ring_tail: Vec::new(),
+    };
+    let crash_path = crash_dir.join("security-e2e.txt");
+    fs::write(&crash_path, report.render()).expect("write redacted crash report");
+    fs::write(crash_dir.join("old.txt"), &event).expect("write raw old crash text");
+
+    let database_path = diagnostics_dir.join("thegn.db");
+    let database = thegn_core::db::Db::open_at(&database_path).expect("create isolated state DB");
+    database
+        .enqueue_merge("/private/security-e2e", "security-e2e", "main")
+        .expect("seed diagnostic DB row");
+    database
+        .update_merge_status(
+            "/private/security-e2e",
+            "gate_error",
+            None,
+            None,
+            Some(&event),
+        )
+        .expect("persist gate error diagnostic");
+    drop(database);
+
+    let archive_path = state_root.join("support.tar.gz");
+    let captures = tempfile::tempdir_in(state_root).expect("isolated command captures");
+    let mut bundle = Command::new(env!("CARGO_BIN_EXE_thegn"));
+    bundle
+        .args(["doctor", "bundle", "--out"])
+        .arg(&archive_path)
+        .envs(state_env_all(state_root))
+        .env("API_KEY", sentinels[0])
+        .env("THEGN_LOG", "debug");
+    let captured = run_bounded(&mut bundle, captures.path(), "secret-bundle", PROCESS_TIMEOUT);
+    assert!(
+        captured.status.success(),
+        "support bundle failed: {}",
+        String::from_utf8_lossy(&captured.stderr)
+    );
+    for stream_name in ["stdout", "stderr"] {
+        let stream = if stream_name == "stdout" {
+            &captured.stdout
+        } else {
+            &captured.stderr
+        };
+        let stream = String::from_utf8_lossy(stream);
+        for sentinel in sentinels {
+            assert!(
+                !stream.contains(sentinel),
+                "bundle CLI {stream_name} contains {sentinel}: {stream}"
+            );
+        }
+    }
+
+    let archive_file = File::open(&archive_path).expect("open generated support bundle");
+    let mut archive = Vec::new();
+    flate2::read::GzDecoder::new(archive_file)
+        .read_to_end(&mut archive)
+        .expect("decompress generated support bundle");
+
+    let artifacts = [
+        ("log", fs::read(log_path).expect("read diagnostic log")),
+        ("crash report", fs::read(crash_path).expect("read crash report")),
+        ("state DB", fs::read(database_path).expect("read state DB")),
+        ("support bundle", archive),
+    ];
+    for (artifact_name, artifact) in artifacts {
+        let artifact = String::from_utf8_lossy(&artifact);
+        for sentinel in sentinels {
+            assert!(
+                !artifact.contains(sentinel),
+                "{artifact_name} contains {sentinel}"
+            );
+        }
+    }
 }
 
 impl Fixture {

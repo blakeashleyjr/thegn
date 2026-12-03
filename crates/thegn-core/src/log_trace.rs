@@ -142,6 +142,7 @@ pub fn audit(event: &str) {
     {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let event = crate::log_redact::redact_text(event);
         let _ = writeln!(file, "[{now}] {event}"); // best-effort: sink write: logging must never panic on its own I/O
     }
 }
@@ -463,13 +464,15 @@ fn emit_crash_notice(s: &str) {
 /// `THEGN_LOG`: the hook restores the terminal first (via the registered
 /// callback), writes a best-effort crash report, logs the panic line (so the
 /// e2e log-guard `panicked` pattern still matches when a sink exists), prints a
-/// notice to the original stderr, and delegates to the previous hook.
+/// notice to the original stderr, and prints a redacted panic line. The default
+/// hook is removed, so its `RUST_BACKTRACE` output and libtest output capture no
+/// longer run; the backtrace is retained only in the crash report.
 /// Idempotent: a second call is a no-op so the hook is not re-wrapped.
 pub fn install_panic_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let previous = std::panic::take_hook();
+    drop(std::panic::take_hook());
     std::panic::set_hook(Box::new(move |info| {
         // 1. Terminal restore FIRST, at most once, using only non-panicking
         //    writes — never relying on any type's Drop during unwind.
@@ -478,9 +481,16 @@ pub fn install_panic_hook() {
         // 2. Best-effort diagnostics. Wrapped in catch_unwind so a panic in the
         //    report/backtrace path cannot become a panic-while-panicking abort;
         //    the terminal is already restored above regardless of what fails.
-        // best-effort: report_panic handles its own failure; the payload is already rendered above
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (line, redacted) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let line = panic_line(info);
+            let redacted = crate::log_redact::redact_text(&line);
+            (line, redacted)
+        }))
+        .unwrap_or_else(|_| {
+            let fallback = "thegn panicked".to_string();
+            (fallback.clone(), fallback)
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let path = diagnostics::report_panic(&line);
             tracing::error!(target: "thegn::panic", "{line}");
             match &path {
@@ -491,8 +501,9 @@ pub fn install_panic_hook() {
             }
         }));
 
-        // 3. Delegate to the previous hook (default prints to stderr → logfile).
-        previous(info);
+        // 3. Delegating to the previous hook would print the original payload
+        // into captured stderr/logs, bypassing the redaction boundary.
+        let _ = writeln!(io::stderr().lock(), "{redacted}");
     }));
 }
 
@@ -542,11 +553,12 @@ where
         if let Some(w) = &wt {
             write!(original, "wt={w}  ").expect("writing to String cannot fail");
         }
-        original.push_str(&v.msg);
+        let message = crate::log_redact::redact_text(&v.msg);
+        original.push_str(&message);
         diagnostics::ring_push(crate::log::parser::ParsedLog {
             timestamp: ts,
             level,
-            message: v.msg,
+            message,
             original,
             worktree: wt,
             target: Some(meta.target().to_string()),
@@ -671,16 +683,55 @@ where
 
         // The outer layer can enable ANSI independently of Brand (including
         // through its NO_COLOR default). Plain sinks must keep structured
-        // fields plain as well as the prefix. Writer::new is non-ANSI and
-        // forwards directly into the existing writer without buffering.
-        let fields_writer = if self.ansi {
-            writer.by_ref()
+        // fields plain as well as the prefix. Buffer with a non-ANSI writer so
+        // secrets can be redacted before any field text reaches the sink.
+        let mut fields = String::new();
+        ctx.field_format()
+            .format_fields(Writer::new(&mut fields), event)?;
+        let fields = crate::log_redact::redact_text(&fields);
+        if self.ansi {
+            write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
-            Writer::new(&mut writer)
-        };
-        ctx.field_format().format_fields(fields_writer, event)?;
+            write!(writer, "{fields}")?;
+        }
         writeln!(writer)
     }
+}
+
+/// Reapply the default field formatter's ANSI name/equal styling after the
+/// fields have been redacted in a plain scratch buffer. Since the formatter
+/// exposes one rendered string, whitespace-separated `k=v` text inside the
+/// message can also receive field styling.
+fn ansi_field_names(fields: &str) -> String {
+    let mut out = String::with_capacity(fields.len());
+    let mut cursor = 0;
+    for (start, token) in fields
+        .split_inclusive(char::is_whitespace)
+        .scan(0, |offset, piece| {
+            let start = *offset;
+            *offset += piece.len();
+            Some((start, piece))
+        })
+    {
+        let end = start + token.len();
+        let content = token.trim_end_matches(char::is_whitespace);
+        out.push_str(&fields[cursor..start]);
+        if let Some((key, value)) = content.split_once('=')
+            && !key.is_empty()
+            && !key.chars().any(|ch| ":/?&#;".contains(ch))
+        {
+            out.push_str("\x1b[3m");
+            out.push_str(key);
+            out.push_str("\x1b[0m\x1b[2m=\x1b[0m");
+            out.push_str(value);
+            out.push_str(&token[content.len()..]);
+        } else {
+            out.push_str(token);
+        }
+        cursor = end;
+    }
+    out.push_str(&fields[cursor..]);
+    out
 }
 
 impl Brand {
@@ -706,6 +757,7 @@ impl Brand {
         let mut fields = String::new();
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
+        fields = crate::log_redact::redact_text(&fields);
 
         let ts = chrono::Local::now().to_rfc3339();
         write!(
@@ -1278,6 +1330,77 @@ mod tests {
     }
 
     #[test]
+    fn text_formatter_redacts_file_values_and_url_userinfo_in_plain_and_ansi() {
+        let sentinel = "brand-redaction-sentinel";
+        for ansi in [false, true] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
+                .with_writer(BufWriter(buf.clone()))
+                .event_format(Brand {
+                    ansi,
+                    timestamp: false,
+                    json: false,
+                });
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(layer),
+                || {
+                    tracing::warn!(
+                        target: "thegn::redaction",
+                        secret = format!("file:{sentinel}"),
+                        url = %format!("https://user:{sentinel}@build-host-1.example/path"),
+                        "formatter sentinel event"
+                    );
+                },
+            );
+            let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(line.contains("formatter sentinel event"), "{line:?}");
+            assert!(!line.contains(sentinel), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn json_formatter_redacts_secrets_and_remains_valid_json() {
+        let sentinel = "json-redaction-sentinel";
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(BufWriter(buf.clone()))
+            .event_format(Brand {
+                ansi: false,
+                timestamp: false,
+                json: true,
+            });
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::error!(
+                target: "thegn::redaction",
+                secret = format!("file:{sentinel}"),
+                "https://user:{sentinel}@build-host-1.example/path"
+            );
+        });
+        let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(!value["msg"].as_str().unwrap().contains(sentinel), "{value}");
+    }
+
+    #[test]
+    fn ring_layer_redacts_message_and_original() {
+        let sentinel = "ring-redaction-sentinel";
+        let subscriber = tracing_subscriber::registry().with(RingLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "thegn::ring-redaction-test",
+                secret = format!("file:{sentinel}"),
+                "Authorization: Bearer {sentinel} https://user:{sentinel}@build-host-1.example/path"
+            );
+        });
+        let line = diagnostics::ring_snapshot()
+            .into_iter()
+            .find(|line| line.contains("thegn::ring-redaction-test"))
+            .expect("redaction event is in the ring");
+        assert!(!line.contains(sentinel), "{line}");
+    }
+
+    #[test]
     fn formatter_hues_cover_every_tracing_level() {
         assert_eq!(Brand::hue(&Level::ERROR), theme::RED);
         assert_eq!(Brand::hue(&Level::WARN), theme::AMBER);
@@ -1408,6 +1531,10 @@ mod tests {
             } else if case == "bad-file" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(stderr.contains("could not open log file"), "{stderr}");
+            } else if case == "panic" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!stderr.contains("panic-payload-secret-sentinel"), "{stderr}");
+                assert!(stderr.contains(crate::log_redact::REDACTED), "{stderr}");
             }
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1442,9 +1569,10 @@ mod tests {
             "ring" => {
                 let audit_dir = dir.join("thegn-home");
                 std::fs::create_dir_all(&audit_dir).unwrap();
-                audit("isolated audit event");
+                audit("isolated audit event secret=file:audit-secret-sentinel");
                 let audit_log = std::fs::read_to_string(audit_dir.join("audit.log")).unwrap();
                 assert!(audit_log.contains("isolated audit event"), "{audit_log}");
+                assert!(!audit_log.contains("audit-secret-sentinel"), "{audit_log}");
                 install(Role::Host, &LogConfig::default());
                 assert!(!ready());
                 tracing::warn!(target: "thegn::install-test", "ring-only warning");
@@ -1637,7 +1765,7 @@ mod tests {
                 install_panic_hook();
                 install_panic_hook();
                 let result = std::panic::catch_unwind(|| {
-                    std::panic::panic_any(7_u8);
+                    std::panic::panic_any("panic-payload-secret-sentinel");
                 });
                 assert!(result.is_err());
                 assert_eq!(restored.load(AtomicOrdering::SeqCst), 1);

@@ -166,11 +166,7 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     };
     let lines: Vec<&str> = content.lines().collect();
     let start = lines.len().saturating_sub(n);
-    lines[start..]
-        .iter()
-        .map(|line| thegn_core::log_redact::redact_text_line(line))
-        .collect::<Vec<_>>()
-        .join("\n")
+    thegn_core::log_redact::redact_text(&lines[start..].join("\n"))
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -184,7 +180,7 @@ fn current_process_ring_log(lines: &[String]) -> String {
         out.push_str("(none)\n");
     } else {
         for line in lines {
-            out.push_str(&thegn_core::log_redact::redact_text_line(line));
+            out.push_str(&thegn_core::log_redact::redact_text(line));
             out.push('\n');
         }
     }
@@ -195,10 +191,7 @@ fn current_process_ring_log(lines: &[String]) -> String {
 /// UTF-8 is replaced rather than copied verbatim: crash reports are text and
 /// no report bytes should bypass the final redaction boundary.
 fn redacted_report_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .split_inclusive('\n')
-        .map(thegn_core::log_redact::redact_text_line)
-        .collect()
+    thegn_core::log_redact::redact_text(&String::from_utf8_lossy(bytes))
 }
 
 /// Read a retained report only while it is still a regular file. The metadata
@@ -404,10 +397,22 @@ mod tests {
 
     #[test]
     fn historical_crash_report_is_redacted_before_bundle_copy() {
-        let old = b"panic: --token old-secret\nTOKEN=older-secret safe\n";
+        let old = concat!(
+            "panic: --token old-secret\n",
+            "TOKEN=older-secret safe\n",
+            "Authorization: Bearer bearer-sentinel-4c1\n",
+            "GET https://user:url-sentinel-8d2@build-host-1.example/path\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "bundle-ssh-sentinel-6f3\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .as_bytes();
         let sanitized = redacted_report_text(old);
         assert!(!sanitized.contains("old-secret"));
         assert!(!sanitized.contains("older-secret"));
+        assert!(!sanitized.contains("bearer-sentinel-4c1"));
+        assert!(!sanitized.contains("url-sentinel-8d2"));
+        assert!(!sanitized.contains("bundle-ssh-sentinel-6f3"));
         assert!(sanitized.contains("safe"));
     }
 

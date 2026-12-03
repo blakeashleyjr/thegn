@@ -145,7 +145,65 @@ pub fn redact_text_line(line: &str) -> String {
         cursor = end;
     }
     out.push_str(&line[cursor..]);
-    redact_delimited_fields(&out)
+    redact_delimited_fields(&redact_url_userinfo(&out))
+}
+
+/// Redact a multi-line diagnostic, including PEM private-key blocks. An
+/// unterminated `BEGIN ... PRIVATE KEY` block redacts every following line.
+/// Call this at storage boundaries where a message may contain embedded newlines.
+pub fn redact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_private_key = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(|ch| ch == '\r' || ch == '\n');
+        if in_private_key {
+            if trimmed.starts_with("-----END ") && trimmed.ends_with(" PRIVATE KEY-----") {
+                in_private_key = false;
+            }
+            out.push_str(REDACTED);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with(" PRIVATE KEY-----") {
+            in_private_key = true;
+            out.push_str(REDACTED);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(&redact_text_line(line));
+    }
+    out
+}
+
+/// Remove URL userinfo while retaining the scheme and host. This intentionally
+/// masks both username and password because either can be an account secret.
+fn redact_url_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut remaining = line;
+    while let Some(scheme_end) = remaining.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = remaining[authority_start..]
+            .find(|ch: char| ch.is_whitespace() || "/?#\"'<>".contains(ch))
+            .map(|end| authority_start + end)
+            .unwrap_or(remaining.len());
+        let authority = &remaining[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&remaining[..authority_start]);
+            out.push_str(REDACTED);
+            out.push('@');
+            out.push_str(&authority[at + 1..]);
+            remaining = &remaining[authority_end..];
+        } else {
+            out.push_str(&remaining[..authority_end]);
+            remaining = &remaining[authority_end..];
+        }
+    }
+    out.push_str(remaining);
+    out
 }
 
 /// Redact sensitive values in the colon-delimited forms commonly found in
@@ -417,6 +475,30 @@ mod tests {
             redact_text_line("GET https://example.test/?token=url-secret&ok=yes"),
             "GET https://example.test/?token=***redacted***&ok=yes"
         );
+    }
+
+    #[test]
+    fn text_line_redacts_url_userinfo_and_preserves_host_and_path() {
+        assert_eq!(
+            redact_text_line("GET https://user:pass@build-host-1.example/path?q=safe"),
+            "GET https://***redacted***@build-host-1.example/path?q=safe"
+        );
+    }
+
+    #[test]
+    fn multiline_text_redacts_private_key_blocks_and_file_secret_refs() {
+        let input = concat!(
+            "secret=file:secret-sentinel-8f2\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "ssh-key-sentinel-2a9\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+            "safe=visible\n",
+        );
+        let output = redact_text(input);
+        assert!(output.contains("secret=***redacted***"), "{output}");
+        assert!(!output.contains("file:secret-sentinel-8f2"), "{output}");
+        assert!(!output.contains("ssh-key-sentinel-2a9"), "{output}");
+        assert!(output.contains("safe=visible"), "{output}");
     }
 
     #[test]

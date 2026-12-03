@@ -367,6 +367,10 @@ fn write_merge_status_claimed(
     target_base_oid: Option<&str>,
 ) -> Result<MergeClaim> {
     ensure_known_merge_status(status)?;
+    let error_detail = fields
+        .error_detail
+        .as_deref()
+        .map(crate::log_redact::redact_text);
     anyhow::ensure!(
         status != "landed"
             || fields
@@ -402,7 +406,7 @@ fn write_merge_status_claimed(
          WHERE worktree=?6 AND claim_owner=?7 AND claim_generation=?8 \
          AND (claim_phase='settled' OR \
               (claim_phase='claimed_no_child' AND claim_lease_until_ms>=?9))",
-        params![status, util::now(), fields.result_oid, fields.conflict_paths, fields.error_detail,
+        params![status, util::now(), fields.result_oid, fields.conflict_paths, error_detail,
             claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base,
             fields.isolated],
     )?;
@@ -1074,6 +1078,7 @@ impl WorktreeAuxStore for Db {
         outcome: &MergeFinalOutcome<'_>,
     ) -> Result<MergeOutcomeWrite> {
         validate_merge_outcome(observed, outcome)?;
+        let error_detail = outcome.error_detail.map(crate::log_redact::redact_text);
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let has_claim_owner: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('merge_queue') WHERE name = 'claim_owner')",
@@ -1189,7 +1194,7 @@ impl WorktreeAuxStore for Db {
                     outcome.conflict_paths,
                     landed_source_oid,
                     landed_target_base_oid,
-                    outcome.error_detail,
+                    error_detail,
                     location,
                     outcome.isolated,
                 ],
@@ -1231,7 +1236,7 @@ impl WorktreeAuxStore for Db {
                     util::now(),
                     outcome.result_oid,
                     outcome.conflict_paths,
-                    outcome.error_detail,
+                    error_detail,
                     location,
                     outcome.isolated,
                 ],
@@ -1280,6 +1285,10 @@ impl WorktreeAuxStore for Db {
         fields: &MergeStatusFields,
     ) -> Result<()> {
         ensure_known_merge_status(status)?;
+        let error_detail = fields
+            .error_detail
+            .as_deref()
+            .map(crate::log_redact::redact_text);
         anyhow::ensure!(
             status != "landed"
                 || fields
@@ -1299,7 +1308,7 @@ impl WorktreeAuxStore for Db {
                 util::now(),
                 fields.result_oid,
                 fields.conflict_paths,
-                fields.error_detail,
+                error_detail,
                 fields.isolated
             ],
         )?;
@@ -1326,6 +1335,7 @@ impl WorktreeAuxStore for Db {
         error_detail: Option<&str>,
     ) -> Result<()> {
         ensure_known_merge_status(status)?;
+        let error_detail = error_detail.map(crate::log_redact::redact_text);
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         if status == "landed" {
             anyhow::ensure!(

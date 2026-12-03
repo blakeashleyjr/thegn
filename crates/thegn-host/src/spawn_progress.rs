@@ -22,7 +22,7 @@
 //! exists while something is waiting — the same 0%-idle contract the splash
 //! ticker keeps (`thegn//spec/loading`).
 //!
-//! Redaction: pane argv flows through URL-userinfo masking,
+//! Redaction: pane argv flows through core
 //! [`thegn_core::log_redact::redact_argv`] and
 //! [`thegn_core::log_redact::redact_text_line`] (URL query tokens) before it
 //! is drawn; nothing else from the environment is ever read. Redaction is
@@ -216,8 +216,7 @@ fn elapsed_text(elapsed: Duration) -> String {
 /// and assignment values redacted, URL query tokens redacted), then the
 /// descendant's age.
 fn proc_line(proc: &ProcSample, now: Instant) -> String {
-    let masked: Vec<String> = proc.argv.iter().map(|a| mask_url_userinfo(a)).collect();
-    let argv = thegn_core::log_redact::redact_argv(&masked);
+    let argv = thegn_core::log_redact::redact_argv(&proc.argv);
     let name = argv
         .first()
         .map(|first| thegn_core::util::basename(first))
@@ -236,26 +235,6 @@ fn proc_line(proc: &ProcSample, now: Instant) -> String {
     } else {
         format!("{name} {args} {age}")
     }
-}
-
-/// Replace the `user:pass@` of every `scheme://user:pass@host` with `***@`.
-fn mask_url_userinfo(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut rest = token;
-    while let Some(pos) = rest.find("://") {
-        let auth_start = pos + 3;
-        out.push_str(&rest[..auth_start]);
-        rest = &rest[auth_start..];
-        let auth_end = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-            .unwrap_or(rest.len());
-        if let Some(at) = rest[..auth_end].rfind('@') {
-            out.push_str("***");
-            rest = &rest[at..];
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Whether a launch argv runs an interactive shell (directly, or as the
