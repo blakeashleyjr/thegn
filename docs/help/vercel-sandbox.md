@@ -153,7 +153,7 @@ there).
 | Mode     | What leaves the machine                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------- |
 | `none`   | nothing: no model credential is sent; model-backed agents cannot log in                           |
-| `upload` | copies your login file(s) into sandbox memory (tmpfs) at each terminal open                         |
+| `upload` | copies your login file(s) into sandbox memory (tmpfs) at each terminal open                       |
 | `proxy`  | refused: not implemented                                                                          |
 | `inject` | refused: would hand the model key to Vercel's firewall (the key is stored by Vercel); not offered |
 
