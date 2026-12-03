@@ -444,18 +444,27 @@ so a drain says so out loud when `agent` names nothing that exists.
 wrapped in literal quote characters. `thegn config validate` catches it.
 
 `{prompt_file}` (for example, `my-agent --prompt-file {prompt_file}`) passes
-the agent an owner-only file under the worktree's git directory instead of
-putting the prompt on the command line or in `$THEGN_TASK_PROMPT`. thegn deletes
-the file when the run ends; a remote sandbox placement refuses the run. A
-prompt file left by an interrupted run is removed when a later local agent run
-prepares that directory, if the regular `prompt-*` file is over 30 days old.
-Without `{prompt_file}`, an oversized prompt is shortened to fit (about
-100 KiB) with a `... task data omitted ...` marker. The
-`$THEGN_TASK_PROMPT` and `$THEGN_MERGE_PROMPT` copies have the same limit,
-so a large prompt does not prevent the agent from starting.
-On Linux, headless agent processes and their descendants are non-dumpable, so
-unprivileged same-user panes cannot read their argv or environment through
-procfs.
+the agent an owner-only file under the worktree's git directory. Its contents
+are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
+itself is visible in the command line. thegn deletes the file when the run
+ends; a remote sandbox placement refuses the run. A prompt file left by an
+interrupted run is removed when a later local agent run prepares that
+directory, if the regular `prompt-*` file is over 30 days old. Without
+`{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
+a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
+`$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not
+prevent the agent from starting.
+
+Headless agent launches do not hide process metadata from other processes.
+Depending on host permissions, `/proc/<pid>/cmdline` or `/proc/<pid>/environ`
+may expose command arguments or environment values. In particular, `{prompt}`
+puts prompt text in the shell command line, and credentials supplied through
+environment variables remain in the child environment. Use `{prompt_file}` to
+keep prompt contents out of argv and environment; use credential homes for
+provider authentication, while remembering that their paths can still appear
+in process metadata. Owner-only file permissions protect the prompt file from
+other users, not other processes running as the same user; a same-user process
+that can read its visible path can read the prompt while the run is active.
 
 If a queue agent is refused at sandbox entry, it is not started and its row
 records the refusal class and fix; merge-queue rows stay

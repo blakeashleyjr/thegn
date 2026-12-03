@@ -268,18 +268,28 @@ remains configurable regardless of what thegn knows about it.
 - **WHEN** neither a command template nor a named agent is configured
 - **THEN** no agent is dispatched and the task falls back to notifying
 
-### Requirement: Headless agent process metadata is private on Linux
+### Requirement: Prompt files keep prompt contents out of process metadata
 
-The Linux headless agent runner SHALL make the launched process non-dumpable
-before exec, so unprivileged same-user panes cannot read its command line or
-environment through procfs. The setting SHALL be inherited by the agent's
-descendants, and a failure to apply it SHALL refuse the launch.
+When a headless command template uses `{prompt_file}`, the runner SHALL write
+the prompt to an owner-only file and SHALL NOT add its contents to the rendered
+command or task-prompt environment variables. The path remains part of the
+rendered command. The runner SHALL remove the file when the run ends and sweep
+stale prompt files when preparing the directory for a later run.
 
-#### Scenario: A sibling pane cannot read agent secrets
+#### Scenario: A sibling pane reads a prompt-file launch through procfs
 
-- **WHEN** a headless agent runs with a prompt or credential-bearing environment
-- **THEN** a sibling pane in the same worktree or another worktree cannot read
-  the agent's argv or environment through `/proc/<pid>` without `CAP_SYS_PTRACE`
+- **WHEN** a headless agent runs with a `{prompt_file}` template
+- **THEN** the prompt contents are absent from the readable command line and
+  environment, although the prompt-file path may be visible
+
+Headless agent launches do not protect argv or environment values from other
+processes. A `{prompt}` template places prompt contents in the shell command
+line, and credentials supplied through environment variables remain there.
+Credential homes are selected per account, but process metadata may reveal
+their paths. Users who need prompt contents kept out of argv and environment
+must configure `{prompt_file}`; no procfs privacy guarantee is made. Owner-only
+file permissions do not prevent other processes running as the same user from
+reading a prompt file whose path they can access.
 
 ### Requirement: A configured agent launches by name through the control plane
 
