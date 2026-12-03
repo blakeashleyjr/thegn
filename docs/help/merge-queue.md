@@ -52,8 +52,13 @@ branch, when that history should be landed.
 - **Drain warning.** A drain prints one line (and adds it to `--json`
   `warnings`) for each queued worktree on a provider env, since commits inside
   the sandbox are not in the drain until pulled. It still drains them.
-- **Drain (agent autopilot)** hands conflicts to a coding agent to
-  resolve, then continues.
+- **Drain (agent autopilot)** hands a textual conflict or red gate to a coding
+  agent admitted by the configured isolation floor, then retries the fold and
+  gate. A conflict task includes the target branch and conflicted paths; a gate
+  task includes the target branch and the bounded gate-log tail. The agent works
+  in the queued branch's worktree, while the merge queue still performs the
+  final fold and target advance. A sandbox refusal holds the row without
+  spending an attempt; exhausting `agent_max_attempts` marks it `needs_human`.
   Each eligible row is claimed by the drain working it, so a concurrent drain
   skips that row with a warning; an expired claim on a still-claimable row can
   be taken over after about five minutes.

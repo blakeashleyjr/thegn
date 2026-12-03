@@ -2776,13 +2776,22 @@ mod tests {
         fn agent_resolves_conflict_and_branch_lands() {
             let (_fixture, root, feat_wt) = conflicting_repo("resolve");
             let before = out(&root, &["rev-parse", "main"]);
+            let prompt_file = root.join("conflict-task.txt");
+            let gate_log = root.join("conflict-gate-runs.txt");
             // The "agent": rebase feat onto main as a disjoint change so it folds clean.
-            let agent = "git reset --hard main -q && echo feat > feat.txt && \
-                         git add -A && git commit -q -m resolved";
+            let agent = format!(
+                "printf '%s' \"$THEGN_TASK_PROMPT\" > {} && \
+                 git reset --hard main -q && echo feat > feat.txt && \
+                 git add -A && git commit -q -m resolved && true",
+                prompt_file.display()
+            );
             let db = Db::open_memory().unwrap();
             let queued = item(&db, &feat_wt);
+            let mut mq = cfg(&agent, 2);
+            mq.gate_on = true;
+            mq.gate_command = format!("printf 'gated\\n' >> {}", gate_log.display());
             let out_ = drive_queue(
-                &cfg(agent, 2),
+                &mq,
                 &uncontained_config(),
                 &root,
                 &db,
@@ -2796,6 +2805,106 @@ mod tests {
             );
             assert!(out_.needs_human.is_empty());
             assert_ne!(out(&root, &["rev-parse", "main"]), before, "main advanced");
+            let prompt = std::fs::read_to_string(prompt_file).unwrap();
+            assert!(prompt.contains("branch `feat`"), "{prompt}");
+            assert!(prompt.contains("onto `main`"), "{prompt}");
+            assert!(prompt.contains("base.txt"), "{prompt}");
+            assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "gated\n");
+            assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 1);
+        }
+
+        #[test]
+        fn gate_failure_handoff_includes_log_and_regates_after_agent() {
+            let (_fixture, root, feat_wt) = clean_repo("gate-handoff");
+            let prompt_file = root.join("gate-task.txt");
+            let gate_log = root.join("gate-runs.txt");
+            let agent = format!(
+                "printf '%s' \"$THEGN_TASK_PROMPT\" > {} && \
+                 grep -Fq GATE-LOG-SENTINEL \"$THEGN_TASK_PROMPT\" && {FIXER}",
+                prompt_file.display()
+            );
+            let gate_command = format!(
+                "printf 'run\\n' >> {0}; \
+                 if [ \"$(wc -l < {0})\" -eq 1 ]; then \
+                   printf 'GATE-LOG-SENTINEL\\n'; exit 1; \
+                 fi; exit 0",
+                gate_log.display()
+            );
+            let mut mq = cfg(&agent, 1);
+            mq.gate_on = true;
+            mq.gate_command = gate_command;
+            mq.prompts.gate_failure = "Fix {branch} for {target}: {log}".into();
+
+            let db = Db::open_memory().unwrap();
+            let outcome = drive_queue(
+                &mq,
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![item(&db, &feat_wt)],
+                |_| {},
+            );
+
+            assert_eq!(outcome.landed, ["feat"], "{outcome:?}");
+            let prompt = std::fs::read_to_string(prompt_file).unwrap();
+            assert!(prompt.contains("Fix feat for main"), "{prompt}");
+            assert!(prompt.contains("GATE-LOG-SENTINEL"), "{prompt}");
+            assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "run\nrun\n");
+            assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 1);
+        }
+
+        #[test]
+        fn admitted_sandbox_spec_reaches_the_conflict_task_runner() {
+            let (_fixture, root, feat_wt) = conflicting_repo("sandbox-admission");
+            let db = Db::open_memory().unwrap();
+            let mut attempts = 0;
+            let mut runner_called = false;
+            let outcome = drive_queue_with(
+                &cfg("fake-agent", 1),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![item(&db, &feat_wt)],
+                |_| {},
+                DriveActions {
+                    attempt: |_, _, _| {
+                        attempts += 1;
+                        Ok(if attempts == 1 {
+                            AttemptOutcome::Conflict {
+                                paths: vec!["base.txt".into()],
+                                submodule_conflicts: Vec::new(),
+                                driver_refusal: None,
+                            }
+                        } else {
+                            AttemptOutcome::Ready {
+                                tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                            }
+                        })
+                    },
+                    floor: |_| crate::agent_run::AgentDispatch::Run(Some(
+                        thegn_core::sandbox::SandboxSpec::default(),
+                    )),
+                    runner: |_, _, branch, target, failure, sandbox| {
+                        assert_eq!(branch, "feat");
+                        assert_eq!(target, "main");
+                        assert!(matches!(
+                            failure,
+                            Failure::Conflict { paths, .. }
+                                if paths.len() == 1 && paths[0] == "base.txt"
+                        ));
+                        assert!(
+                            sandbox.is_some(),
+                            "the admitted sandbox spec must reach the runner"
+                        );
+                        runner_called = true;
+                        crate::agent_run::AgentRunVerdict::Exited(Some(0))
+                    },
+                },
+            );
+
+            assert!(runner_called);
+            assert_eq!(attempts, 2, "the queue retries after the admitted task");
+            assert_eq!(outcome.ready, ["feat"]);
         }
 
         #[test]
@@ -2838,6 +2947,31 @@ mod tests {
             assert_eq!(out_.needs_human, ["feat"]);
             assert!(out_.landed.is_empty());
             assert_eq!(out(&root, &["rev-parse", "main"]), before, "main held");
+        }
+
+        #[test]
+        fn give_up_after_bounded_retries_marks_needs_human() {
+            let (_fixture, root, feat_wt) = conflicting_repo("giveup-bounded");
+            let before = out(&root, &["rev-parse", "main"]);
+            let attempts_file = root.join("agent-runs.txt");
+            let agent = format!("printf 'run\\n' >> {} && true", attempts_file.display());
+            let db = Db::open_memory().unwrap();
+            let outcome = drive_queue(
+                &cfg(&agent, 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![item(&db, &feat_wt)],
+                |_| {},
+            );
+
+            assert_eq!(outcome.needs_human, ["feat"]);
+            assert!(outcome.landed.is_empty());
+            assert_eq!(out(&root, &["rev-parse", "main"]), before, "main held");
+            assert_eq!(std::fs::read_to_string(attempts_file).unwrap(), "run\nrun\n");
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, MqStatus::NeedsHuman.as_str());
+            assert_eq!(row.agent_attempts, 2);
         }
 
         #[test]
