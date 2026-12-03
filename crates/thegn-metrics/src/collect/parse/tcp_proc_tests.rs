@@ -30,8 +30,10 @@ fn parses_ipv6_as_four_native_endian_words() {
         .chain([0, 0, 0, 1])
         .collect::<Vec<_>>();
     let local_hex = local
-        .chunks_exact(4)
-        .map(|word| format!("{:08X}", u32::from_ne_bytes(word.try_into().unwrap())))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
         .collect::<String>();
     let input = format!(
         "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n\

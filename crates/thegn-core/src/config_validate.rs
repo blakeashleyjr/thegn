@@ -306,7 +306,7 @@ pub fn validate_diagnostics_with_policy(
     }
     let normalized = match crate::config_compat::normalize(body) {
         Ok(value) => value,
-        Err(error) => {
+        Err(_) => {
             return vec![ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
                 message: "TOML syntax error: invalid TOML syntax".to_string(),

@@ -6660,7 +6660,7 @@ pub(crate) fn apply_env_overlay_checked(cfg: &mut Config, mut overlay: ConfigOve
 }
 
 fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<bool> {
-    let mut overlay = env_overlay(env);
+    let overlay = env_overlay(env);
     let update_check = overlay.update_check;
     apply_env_overlay_checked(cfg, overlay);
     update_check

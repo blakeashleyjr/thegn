@@ -233,6 +233,8 @@ pub enum SbplError {
     InvalidFilter,
     /// A tagged rule needs a profile tag.
     MissingTag,
+    /// A parameter key does not match `[A-Z][A-Z0-9_]{0,31}`.
+    BadParamKey(String),
 }
 
 impl std::fmt::Display for SbplError {
@@ -255,6 +257,7 @@ impl std::fmt::Display for SbplError {
             Self::NulInParam => f.write_str("SBPL parameter value contains NUL"),
             Self::InvalidFilter => f.write_str("SBPL filter is not valid in this position"),
             Self::MissingTag => f.write_str("tagged SBPL rule requires a profile tag"),
+            Self::BadParamKey(key) => write!(f, "SBPL parameter key is invalid: {key:?}"),
         }
     }
 }
