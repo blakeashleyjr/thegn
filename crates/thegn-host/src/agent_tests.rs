@@ -2550,11 +2550,12 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
-fn prepare_sandbox_none_backend_falls_to_host() {
+fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+    cfg.sandbox.limits.memory = Some("4g".into());
     // `none` is an intentional host decision, so `on_missing = fail` must not
     // turn the post-resolution notice into a process-fatal diagnostic.
     cfg.sandbox.on_missing = thegn_core::config::OnMissing::Fail;
@@ -2562,23 +2563,62 @@ fn prepare_sandbox_none_backend_falls_to_host() {
         .volumes
         .insert("/tmp/ignored".into(), "/mnt/ignored".into());
     let loc = GitLoc::from_db("/wt/x", None);
-    let out =
-        prepare_sandbox_env(&cfg, Path::new("/repo"), "/wt/x", &loc, None, false, None).unwrap();
+    let out = prepare_sandbox_env_with_selection_on_host_os(
+        &cfg,
+        Path::new("/repo"),
+        "/wt/x",
+        &loc,
+        None,
+        false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
+    )
+    .unwrap();
     assert!(out.spec.is_none());
     assert_eq!(out.backend_label, "host");
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
     // An explicit "none" choice behaves the same as the configured backend.
-    let out = prepare_sandbox_env(
+    let out = prepare_sandbox_env_with_selection_on_host_os(
         &cfg,
         Path::new("/repo"),
         "/wt/x",
         &loc,
         Some("none"),
         false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
     )
     .unwrap();
     assert!(out.spec.is_none());
-    assert!(out.warnings.is_empty());
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
 }
 
 #[test]

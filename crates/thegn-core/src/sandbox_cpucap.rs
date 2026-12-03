@@ -1204,6 +1204,40 @@ fn wrap_reporting_inner(
     let Some(limits) = BACKGROUND_LIMITS.get() else {
         return (argv, background_wrap_outcome(false, false, false, false));
     };
+    let host_os = crate::sandbox_backend::host_os();
+    if host_os == HostOs::MacOs {
+        // There is no cgroup slice on macOS. Keep the nice path as the
+        // deterministic fallback, and use taskpolicy only after its real
+        // utility-class invocation succeeds on this host.
+        let has_policy = slice_enabled(limits)
+            || limits
+                .memory
+                .as_deref()
+                .and_then(systemd_mem_arg)
+                .is_some();
+        if !has_policy {
+            return (argv, background_wrap_outcome(false, true, false, false));
+        }
+        if taskpolicy_usable() {
+            return (
+                macos_background_argv(argv.clone(), true, Vec::new()),
+                background_wrap_outcome(false, true, false, false),
+            );
+        }
+        if !detect_cap_facts().nice {
+            return (argv, background_wrap_outcome(false, true, false, false));
+        }
+        let nice_wrapped = cap_prefix_named(
+            Backend::None,
+            true,
+            limits,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Background,
+            None,
+        );
+        return (nice_wrapped, background_wrap_outcome(false, true, false, false));
+    }
     let mech = detect_cpu_cap();
     // Only spend a sequence number when the name can actually be used.
     let unit = tag
@@ -1230,6 +1264,36 @@ fn wrap_reporting_inner(
         return (argv, outcome);
     }
     (wrapped, outcome)
+}
+
+fn macos_background_argv(argv: Vec<String>, proven: bool, fallback: Vec<String>) -> Vec<String> {
+    if proven {
+        [
+            vec![
+                "/usr/sbin/taskpolicy".to_string(),
+                "-c".to_string(),
+                "utility".to_string(),
+            ],
+            argv,
+        ]
+        .concat()
+    } else {
+        fallback
+    }
+}
+
+fn taskpolicy_usable() -> bool {
+    static USABLE: OnceLock<bool> = OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let argv = vec![
+            "/usr/sbin/taskpolicy".to_string(),
+            "-c".to_string(),
+            "utility".to_string(),
+            "/usr/bin/true".to_string(),
+        ];
+        crate::sandbox::status_with_timeout(&argv, std::time::Duration::from_secs(2))
+            .unwrap_or(false)
+    })
 }
 
 /// Force the memoized scope probe now, and report whether scopes are usable.
@@ -1647,6 +1711,62 @@ mod tests {
             CapRole::Background,
         );
         assert!(!plain.iter().any(|a| a.starts_with("--unit")));
+    }
+
+    #[test]
+    fn local_host_pane_gets_nice_prefix() {
+        let l = limits(Some("2"), None, None);
+        let argv = vec!["/bin/sh".to_string(), "-l".into()];
+        let wrapped = cap_prefix_named(
+            Backend::None,
+            true,
+            &l,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Pane,
+            None,
+        );
+        assert_eq!(strip_soft_cap(&wrapped), argv.as_slice());
+        let nice = wrapped
+            .iter()
+            .position(|part| part == "nice")
+            .expect("soft CPU wrapper includes nice");
+        assert_eq!(&wrapped[nice..nice + 3], ["nice", "-n", "10"]);
+    }
+
+    #[test]
+    fn proven_macos_background_uses_taskpolicy_utility_prefix() {
+        let argv = vec!["/usr/bin/true".to_string()];
+        let limits = limits(Some("2"), None, None);
+        let fallback = cap_prefix(
+            Backend::None,
+            true,
+            &limits,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Background,
+        );
+        let wrapped = macos_background_argv(argv.clone(), true, fallback.clone());
+        assert_eq!(
+            &wrapped[..3],
+            ["/usr/sbin/taskpolicy", "-c", "utility"]
+        );
+        assert_eq!(&wrapped[3..], argv.as_slice());
+        assert_eq!(macos_background_argv(argv.clone(), false, fallback.clone()), fallback);
+
+        // The evidence-gated macOS path is background-only; pane launches
+        // retain the nice fallback even when taskpolicy is proven.
+        let pane = cap_prefix(
+            Backend::None,
+            true,
+            &limits,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Pane,
+        );
+        assert_eq!(strip_soft_cap(&pane), argv.as_slice());
+        let no_evidence = macos_background_argv(argv.clone(), false, fallback);
+        assert_eq!(strip_soft_cap(&no_evidence), argv.as_slice());
     }
 
     #[test]

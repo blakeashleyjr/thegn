@@ -165,10 +165,23 @@ SHALL report that it does not apply.
 
 #### Scenario: CPU capping on macOS
 
-- **WHEN** `thegn doctor` reports the CPU cap on macOS
-- **THEN** it says the mechanism does not apply, because `cap_prefix` only wraps
-  `bwrap` (Linux-only) or a local `Backend::None` (which never produces a spec),
-  even though `nice` is on PATH and the probe therefore selects `NiceSoft`
+- **WHEN** a local host pane is launched on macOS
+- **THEN** its command is prefixed with `nice -n 10` when `nice` is available
+- **AND** a background job uses `/usr/sbin/taskpolicy -c utility` only when its
+  utility-class probe succeeds, otherwise it uses the `nice` fallback
+- **AND** `thegn doctor` reports CPU as `soft (nice/QoS)` when the mechanism is
+  available and memory and pids as `none` for the local host backend
+- **AND** configured memory and pids limits produce an availability warning,
+  not a refused launch
+- **AND** the memory notice recommends `apple` or `podman` for a hard ceiling,
+  while the pids notice recommends `podman` because Apple `container` has no
+  pids flag
+
+#### Scenario: Apple container retains its native resource limits
+
+- **WHEN** a local pane uses Apple's `container` backend on macOS
+- **THEN** its configured CPU and memory limits are applied by the container VM
+- **AND** doctor reports no pids limit because Apple's `container` has no pids flag
 
 #### Scenario: Linux is unchanged
 
