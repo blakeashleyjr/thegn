@@ -71,11 +71,12 @@ impl TaskKind {
             TaskKind::MergeConflict => &[
                 "branch",
                 "target",
+                "target_base",
                 "worktree",
                 "paths",
                 "submodule_conflicts",
             ],
-            TaskKind::GateFailure => &["branch", "target", "worktree", "log"],
+            TaskKind::GateFailure => &["branch", "target", "target_base", "worktree", "log"],
             TaskKind::PrCiFailure => &[
                 "branch",
                 "base",
@@ -525,8 +526,8 @@ pub fn default_prompt(kind: TaskKind) -> &'static str {
 
 const DEFAULT_MERGE_CONFLICT: &str = concat!(
     "You are resolving a merge-queue blocker for the git branch `{branch}`, \
-     which must land onto `{target}`. You are already checked out in this \
-     branch's worktree.\n\n",
+     which must land onto `{target}` (target base `{target_base}`). \
+     You are already checked out in this branch's worktree.\n\n",
     "Rebasing `{branch}` onto `{target}` produces merge conflicts in:\n",
     "{paths}",
     "\nRebase this branch onto the latest `{target}` and resolve every \
@@ -540,8 +541,8 @@ const DEFAULT_MERGE_CONFLICT: &str = concat!(
 
 const DEFAULT_GATE_FAILURE: &str = concat!(
     "You are resolving a merge-queue blocker for the git branch `{branch}`, \
-     which must land onto `{target}`. You are already checked out in this \
-     branch's worktree.\n\n",
+     which must land onto `{target}` (target base `{target_base}`). \
+     You are already checked out in this branch's worktree.\n\n",
     "Merging `{branch}` onto `{target}` is clean, but the merged result \
      fails the test gate. Gate output (tail):\n\n{log}\n\n\
      Fix the branch so the gate passes.\n",
@@ -1189,6 +1190,7 @@ mod tests {
         TaskVars::new()
             .set("branch", "tg/fix")
             .set("target", "main")
+            .set("target_base", "0123456789abcdef")
             .set("worktree", "/w/fix")
             .set("paths", format_paths(&["a.rs".into(), "b/c.rs".into()]))
     }
@@ -1865,14 +1867,13 @@ mod tests {
 
     // --- built-in prompts ---------------------------------------------------
 
-    /// The behavior-preservation gate for the refactor that made prompts
-    /// configurable: these are byte-for-byte what `merge_driver::build_prompt`
-    /// produced before, so an unset `[merge_queue.prompts]` changes nothing.
+    /// Pin the built-in prompt text, including the attempt's target base OID.
     #[test]
-    fn default_conflict_prompt_matches_the_pre_refactor_text() {
+    fn default_conflict_prompt_includes_target_base() {
         let got = render_prompt(default_prompt(TaskKind::MergeConflict), &merge_vars()).unwrap();
         let want = "You are resolving a merge-queue blocker for the git branch `tg/fix`, \
-             which must land onto `main`. You are already checked out in this \
+             which must land onto `main` (target base `0123456789abcdef`). \
+             You are already checked out in this \
              branch's worktree.\n\n\
              Rebasing `tg/fix` onto `main` produces merge conflicts in:\n\
              \x20 - a.rs\n\
@@ -1888,15 +1889,17 @@ mod tests {
     }
 
     #[test]
-    fn default_gate_prompt_matches_the_pre_refactor_text() {
+    fn default_gate_prompt_includes_target_base() {
         let vars = TaskVars::new()
             .set("branch", "tg/fix")
             .set("target", "main")
+            .set("target_base", "0123456789abcdef")
             .set("worktree", "/w/fix")
             .set("log", "error[E0308]: mismatched types");
         let got = render_prompt(default_prompt(TaskKind::GateFailure), &vars).unwrap();
         let want = "You are resolving a merge-queue blocker for the git branch `tg/fix`, \
-             which must land onto `main`. You are already checked out in this \
+             which must land onto `main` (target base `0123456789abcdef`). \
+             You are already checked out in this \
              branch's worktree.\n\n\
              Merging `tg/fix` onto `main` is clean, but the merged result \
              fails the test gate. Gate output (tail):\n\n\
