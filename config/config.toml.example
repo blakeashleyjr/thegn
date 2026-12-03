@@ -5482,5 +5482,6 @@ heartbeat_secs = 10
 # Release availability checks contact the unauthenticated GitHub releases API
 # once per day and show a statusbar notice. Unset: on for stable builds, off
 # for dev builds. Set true or false to choose explicitly on every channel.
+# THEGN_UPDATE_CHECK overrides this setting when present.
 [update]
 # check = true

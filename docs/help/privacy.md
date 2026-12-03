@@ -113,11 +113,22 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 
 ### On by default, when the matching local setup exists
 
-- **Release availability — `[update] check = true`:** a background,
-  unauthenticated request reads the latest public release tag from the GitHub
-  releases API for `blakeashleyjr/thegn`. The result is cached under
-  `$XDG_STATE_HOME/thegn` for one day; no account credentials are sent. Set
-  `[update] check = false` to disable it. Dev-channel builds skip this check unless `check = true` is set explicitly.
+- **Release availability — stable builds by default (`[update] check = true`):** a background,
+  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases/latest`
+  reads the latest public release tag from the GitHub releases API. The application headers are
+  `Accept: */*` and `User-Agent: thegn/<running version>`; HTTP also includes
+  the destination `Host` header. Redirects, retries and system proxies are
+  disabled, so the request stays a single direct connection to this endpoint.
+  No request body, account credentials, cookies, proxy credentials, or other
+  application data are sent. One five-second deadline covers the request and
+  response body. The result is cached under `$XDG_STATE_HOME/thegn` for one
+  day. Set `[update] check = false` to disable it; `THEGN_UPDATE_CHECK=false`
+  disables it even over `--set update.check=true`. `THEGN_UPDATE_CHECK=true`
+  overrides a file setting, while an explicit `--set` takes precedence over
+  `true`. Stable builds enable checks by default; dev-channel builds disable
+  them unless config or the environment explicitly enables checking. A TUI
+  config change takes effect after restart. `thegn doctor` refreshes the cache
+  synchronously when checking is enabled.
 
 - **Git fetches — `[git] auto_fetch = true`:** thegn runs background
   `git fetch --prune` against remotes already configured in a repository, using

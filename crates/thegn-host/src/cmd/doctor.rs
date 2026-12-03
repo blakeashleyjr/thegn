@@ -4004,14 +4004,13 @@ pub fn run(
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
-    if cfg
-        .update
-        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev)
-    {
-        // `thegn doctor` may refresh the same daily cache; the request is
-        // bounded and failures are intentionally silent.
-        let _ = crate::update_notice::check_now();
-    }
+    // `thegn doctor` may refresh the same daily cache; the request is bounded
+    // and failures are intentionally silent. Pass the resolved switch into the
+    // request function too, so no caller can accidentally bypass the opt-out.
+    let _ = crate::update_notice::check_now(
+        cfg.update
+            .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
+    );
     // THE-2682: doctor output gets pasted into issues, so identifying tailnet
     // detail (tailnet name, control URL) is opt-in via `--full`/`--unredacted`.
     let detail = if full {

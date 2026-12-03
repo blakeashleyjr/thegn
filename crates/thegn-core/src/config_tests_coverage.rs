@@ -1134,6 +1134,7 @@ fn config_overlay_apply_sets_every_field() {
         diagnostics_crash_reports: Some(false),
         diagnostics_crash_retention: Some(4),
         diagnostics_ring_size: Some(64),
+        update_check: Some(false),
         database_migration_authority: Some(MigrationAuthority::Disabled),
         database_migration_executable: Some("/opt/thegn/bin/thegn".into()),
         serve_browser_bundle_dir: Some("/opt/thegn/gui/dist".into()),
@@ -1216,6 +1217,7 @@ fn config_overlay_apply_sets_every_field() {
     assert!(!cfg.diagnostics.crash_reports);
     assert_eq!(cfg.diagnostics.crash_retention, 4);
     assert_eq!(cfg.diagnostics.ring_size, 64);
+    assert_eq!(cfg.update.check, Some(false));
     assert_eq!(
         cfg.database.migration_authority,
         MigrationAuthority::Disabled

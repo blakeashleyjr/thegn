@@ -10,4 +10,6 @@ network access.
 
 Check the latest public GitHub release at most once per day, cache the result in
 the XDG state directory, expose an opt-out, and show an install-specific upgrade
-command in the statusbar and `thegn doctor`. Dev builds skip the check.
+command in the statusbar and `thegn doctor`. Stable builds check by default;
+dev builds skip unless checking is explicitly enabled in config or the
+environment.

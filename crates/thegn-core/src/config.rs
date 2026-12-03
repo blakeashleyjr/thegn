@@ -3974,7 +3974,9 @@ pub struct DiagnosticsConfig {
 pub struct UpdateConfig {
     /// Check GitHub once per day for a newer release and show a notice.
     /// Unset: on for stable builds, off for dev builds. An explicit `true` or
-    /// `false` applies on every channel.
+    /// `false` applies on every channel. `THEGN_UPDATE_CHECK=false` is a final
+    /// opt-out, including over `--set`; `true` overrides the file, while an
+    /// explicit `--set` takes precedence over `true`.
     pub check: Option<bool>,
 }
 
@@ -5975,6 +5977,7 @@ pub struct ConfigOverlay {
     pub diagnostics_crash_reports: Option<bool>,
     pub diagnostics_crash_retention: Option<usize>,
     pub diagnostics_ring_size: Option<usize>,
+    pub update_check: Option<bool>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
     pub serve_browser_bundle_dir: Option<String>,
@@ -6080,6 +6083,9 @@ impl ConfigOverlay {
             self.diagnostics_crash_retention
         );
         set!(base.diagnostics.ring_size, self.diagnostics_ring_size);
+        if let Some(v) = self.update_check {
+            base.update.check = Some(v);
+        }
         set!(
             base.database.migration_authority,
             self.database_migration_authority
@@ -6369,6 +6375,11 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.diagnostics_ring_size = parse_num(v, "THEGN_DIAGNOSTICS_RING_SIZE").map(|n| n as usize);
     }
 
+    // [update] — explicit opt-out for the release availability request.
+    if let Some(v) = env.get("THEGN_UPDATE_CHECK") {
+        o.update_check = parse_bool(&v, "THEGN_UPDATE_CHECK");
+    }
+
     // [database] — startup-only schema ownership. The executable pin is an
     // especially useful launcher override for dev/live recipes.
     if let Some(v) = env.get("THEGN_DATABASE_MIGRATION_AUTHORITY") {
@@ -6641,8 +6652,11 @@ pub(crate) fn apply_env_overlay_checked(cfg: &mut Config, mut overlay: ConfigOve
     overlay.apply(cfg);
 }
 
-fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) {
-    apply_env_overlay_checked(cfg, env_overlay(env));
+fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<bool> {
+    let mut overlay = env_overlay(env);
+    let update_check = overlay.update_check;
+    apply_env_overlay_checked(cfg, overlay);
+    update_check
 }
 
 impl Config {
@@ -6736,7 +6750,7 @@ impl Config {
             config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
-        apply_env_duration_checked(&mut cfg, env);
+        let update_check_env = apply_env_duration_checked(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -6745,6 +6759,9 @@ impl Config {
             {
                 config_warn(&format!("--set {key}={val} failed: {e}"));
             }
+        }
+        if update_check_env == Some(false) {
+            cfg.update.check = Some(false);
         }
 
         if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
@@ -6767,11 +6784,14 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
-                apply_env_duration_checked(&mut cfg, env);
+                let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     if let Some((key, val)) = ov.split_once('=') {
                         let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                     }
+                }
+                if update_check_env == Some(false) {
+                    cfg.update.check = Some(false);
                 }
                 if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
                     config_warn(warning);

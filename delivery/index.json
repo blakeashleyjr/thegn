@@ -3062,6 +3062,10 @@
         {
           "issue": "THE-2777",
           "project": "Distribution & Release Readiness"
+        },
+        {
+          "issue": "THE-2987",
+          "project": "Distribution & Release Readiness"
         }
       ],
       "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
