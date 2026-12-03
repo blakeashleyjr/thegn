@@ -339,6 +339,27 @@ existing terminal wake without introducing idle polling.
 - **AND** disabled optional schedules emit no requests
 - **AND** the integration fixture retains, closes, and joins its worker using bounded clock permits and completion receipts
 
+### Requirement: Background release and usage requests stay on their documented origins
+
+The background release lookup SHALL use only the documented GitHub release
+origin, and the AI usage gauge SHALL use only the documented Anthropic and
+Google quota origins. These clients MUST NOT follow redirects to another
+origin. The release request MUST remain disabled by `[update] check = false`;
+usage requests MUST remain disabled by `[usage] allow_network = false` or
+`[usage] enabled = false`.
+
+#### Scenario: A provider redirects outside the inventory
+
+- **WHEN** the release or usage origin responds with a redirect to an unlisted
+  origin
+- **THEN** the client returns the redirect response as unavailable and makes
+  no request to the redirect target
+
+#### Scenario: Usage network consent is off
+
+- **WHEN** `[usage] allow_network = false` or `[usage] enabled = false`
+- **THEN** no usage-provider request is made
+
 ### Requirement: Static CLI output bypasses configured startup
 
 The host SHALL classify parsed commands by borrowed exhaustive intent before startup migration and profile reroot. Config path/schema, API list/coverage/schema, and shell completion registration SHALL print through their existing static sources without loading or installing effective configuration, opening a controller, or creating startup state. All other commands SHALL retain their existing configured route in this change.
