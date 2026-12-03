@@ -13,7 +13,7 @@
 
 use crate::config::{OnMissing, SandboxConfig};
 use crate::placement::{Placement, RuntimeProbe};
-use crate::sandbox::{Backend, backend_prefix, run_local_output};
+use crate::sandbox::{Backend, backend_prefix, output_and_stderr_with_timeout, run_local_output};
 
 /// Whether a resolve may degrade an unusable *explicit* backend into a walk of
 /// `backend_chain`.
@@ -696,6 +696,9 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     if backend == Backend::Bwrap && placement.is_local() {
         return bwrap_runtime_probe(crate::sandbox_userns::status());
     }
+    if backend == Backend::Systemd && placement.is_local() {
+        return systemd_runtime_probe();
+    }
     // Job Objects are OS APIs, not binaries on PATH — their presence is the OS
     // itself, so answer from the platform (never a PATH probe).
     if backend == Backend::WinJobObject {
@@ -738,6 +741,32 @@ fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimePr
         RuntimeProbe::Present
     } else {
         RuntimeProbe::Absent
+    }
+}
+
+/// Prove that `systemd-run --user` can create a user scope, rather than treating
+/// an installed client as a usable backend when this login has no user manager.
+fn systemd_runtime_probe() -> RuntimeProbe {
+    let argv = vec![
+        "systemd-run".to_string(),
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        "--wait".to_string(),
+        "--".to_string(),
+        "true".to_string(),
+    ];
+    let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT)
+        .map(|(success, _, stderr)| (success, stderr));
+    systemd_probe_result(result)
+}
+
+/// Convert one bounded `systemd-run --user` probe into backend availability.
+/// Kept pure so real systemd error text is covered without a user manager.
+fn systemd_probe_result(result: Option<(bool, String)>) -> RuntimeProbe {
+    match result {
+        Some((true, _)) => RuntimeProbe::Present,
+        Some((false, _)) | None => RuntimeProbe::Absent,
     }
 }
 
@@ -791,6 +820,25 @@ mod tests {
             bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::SetuidBwrap),
             RuntimeProbe::Present
         );
+    }
+
+    #[test]
+    fn systemd_user_scope_errors_make_backend_unavailable() {
+        for stderr in [
+            "Failed to connect to bus: No medium found",
+            "Failed to start transient scope unit: Unit user@1000.service not found",
+        ] {
+            assert_eq!(
+                systemd_probe_result(Some((false, stderr.into()))),
+                RuntimeProbe::Absent,
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            systemd_probe_result(Some((true, String::new()))),
+            RuntimeProbe::Present
+        );
+        assert_eq!(systemd_probe_result(None), RuntimeProbe::Absent);
     }
 
     #[test]

@@ -16,6 +16,12 @@ seconds. Constructing configuration or a backend list SHALL NOT run the probe.
 - **THEN** bwrap is unavailable and doctor reports the profile remedy, rootless
   Podman, or a lower isolation floor
 
+#### Scenario: The host denies the bwrap uid map
+
+- **WHEN** bwrap reports `setting up uid map: Permission denied`
+- **THEN** bwrap is unavailable and doctor reports that user namespaces are
+  blocked by host or container policy and names rootless Podman as an alternative
+
 #### Scenario: Host permits required namespaces
 
 - **WHEN** the bounded bwrap probe exits successfully

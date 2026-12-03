@@ -91,8 +91,10 @@ projection mount is acquired.
 On Ubuntu 24.04, AppArmor can block unprivileged user namespaces even when
 `bwrap` is installed. thegn runs a bounded bwrap namespace probe before it
 selects the backend, so a blocked bwrap is reported unavailable instead of
-failing every pane. `thegn doctor` names the probed bwrap executable and, when
-the extra profile is installed but not loaded, recommends:
+failing every pane. `thegn doctor` reports uid-map and permission failures as
+user-namespace restrictions, and recommends rootless Podman when those
+restrictions prevent bwrap from running. It names the probed bwrap executable
+and, when the extra profile is installed but not loaded, recommends:
 
 ```sh
 sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload apparmor
@@ -100,6 +102,10 @@ sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc
 
 Rootless Podman is another option. If neither backend is suitable, lower
 `isolation_floor` only if running with a weaker boundary is acceptable.
+
+The `systemd` backend also requires a working systemd user session. An installed
+`systemd-run` without a user manager is treated as unavailable; start the user
+manager or choose bwrap or rootless Podman.
 
 ## Enforcement matrix
 
