@@ -132,6 +132,31 @@ pub fn usage_loading(cols: usize, rows: usize) -> DetailOverlay {
     )
 }
 
+/// Build the first frame for opening Usage and report whether an account poll
+/// should be scheduled. Disabled opens render their final state immediately.
+pub(crate) fn open_usage(
+    accounts: &[AccountUsage],
+    history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
+    tokens: Option<&TokenRollupView>,
+    cfg: &UsageConfig,
+    show_hidden: bool,
+    cols: usize,
+    rows: usize,
+) -> (DetailOverlay, bool) {
+    if !cfg.enabled {
+        return (
+            usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows),
+            false,
+        );
+    }
+    let overlay = if accounts.is_empty() {
+        usage_loading(cols, rows)
+    } else {
+        usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows)
+    };
+    (overlay, true)
+}
+
 /// The overlay rendered straight from cached model state — a warm open shows
 /// real numbers on the first frame and refreshes underneath, rather than a
 /// "gathering…" placeholder for data the loop already has.
@@ -590,7 +615,10 @@ mod tests {
     use super::*;
 
     fn cfg() -> UsageConfig {
-        UsageConfig::default()
+        UsageConfig {
+            enabled: true,
+            ..UsageConfig::default()
+        }
     }
 
     #[test]
@@ -635,6 +663,7 @@ mod tests {
             ),
         ];
         let cfg = UsageConfig {
+            enabled: true,
             hidden: vec!["Test".into()],
             ..UsageConfig::default()
         };
@@ -692,6 +721,7 @@ mod tests {
             ("CODEX_HOME", isolated_codex_home.to_str().unwrap()),
         ]);
         let cfg = UsageConfig {
+            enabled: true,
             allow_network: false,
             discover_profiles: true,
             profile_roots: Vec::new(),
@@ -725,6 +755,28 @@ mod tests {
         assert!(
             matches!(&off[0], Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)")
         );
+    }
+
+    #[test]
+    fn opening_disabled_usage_renders_off_state_without_scheduling_a_poll() {
+        let cfg = UsageConfig::default();
+        let (overlay, schedule_poll) = open_usage(
+            &[],
+            &Default::default(),
+            None,
+            &cfg,
+            false,
+            120,
+            40,
+        );
+        assert!(!schedule_poll);
+        let DetailContent::Sections(detail) = overlay.content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(matches!(
+            &detail.sections[0],
+            Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)"
+        ));
     }
 
     #[test]
@@ -846,7 +898,10 @@ mod usage_actions_regressions {
     use thegn_core::usage::UsageWindow;
 
     fn cfg() -> UsageConfig {
-        UsageConfig::default()
+        UsageConfig {
+            enabled: true,
+            ..UsageConfig::default()
+        }
     }
 
     fn sections(

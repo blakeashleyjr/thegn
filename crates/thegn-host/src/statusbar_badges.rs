@@ -642,7 +642,10 @@ mod tests {
     fn usage_model(pcts: &[(&str, f32)]) -> FrameModel {
         use thegn_core::usage::{AccountUsage, UsageWindow};
         FrameModel {
-            usage_cfg: thegn_core::config::UsageConfig::default(),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
             usage: pcts
                 .iter()
                 .map(|(label, pct)| {

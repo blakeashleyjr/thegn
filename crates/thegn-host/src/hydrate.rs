@@ -453,9 +453,9 @@ pub(crate) enum RefreshKind {
     /// bloat every `RefreshKind`.
     CalendarMonth(Box<crate::detail::CalendarPayload>),
     /// Time to re-gather AI-account usage. Emitted by the ticker on `[usage]
-    /// poll_interval_secs` (and once shortly after launch); inert when `[usage]
-    /// enabled = false`, which is gated at the ticker so a disabled feature
-    /// emits no slot at all.
+    /// poll_interval_secs` (and once shortly after launch). When usage is off,
+    /// the same slot may remain armed for enabled model-proxy budget alerts;
+    /// the event loop then starts only the budget worker.
     UsagePoll,
     /// The result of a usage gather (per-account rate-limit windows). Lands in
     /// the model — feeding the statusbar badge and the panel section — and is

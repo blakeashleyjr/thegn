@@ -8110,6 +8110,14 @@ mod usage_default_tests {
             .clamp_to_channel(crate::channel::Channel::Stable)
             .is_empty());
         assert!(!stable.usage.enabled);
+
+        let mut shipped: Config = toml::from_str(include_str!(
+            "../../../config/config.toml.example"
+        ))
+        .expect("shipped example config parses");
+        let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
+        assert!(clamp_notes.iter().all(|note| !note.contains("usage")));
+        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
     }
 
     #[test]

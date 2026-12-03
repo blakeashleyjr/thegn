@@ -3067,6 +3067,18 @@
       "summary": "THE-2782 adds confirmed live-fetch opt-in, session-only hidden-account reveal, hidden account filtering, and clear single-provider usage badges; remote Mac gates remain unchecked."
     },
     {
+      "change": "usage-tracking-opt-in-default",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2988",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Usage polling defaults off, credential and provider I/O require opt-in, and proxy budget checks stay independent of account gathering."
+    },
+    {
       "change": "validate-sandbox-volume-sources",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",

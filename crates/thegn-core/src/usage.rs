@@ -1248,7 +1248,7 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
 }
 
 /// The bits of `~/.claude/.credentials.json` the fetch seam needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ClaudeCreds {
     /// OAuth bearer for `/api/oauth/usage`.
     pub token: String,

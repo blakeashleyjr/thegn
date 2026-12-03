@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-2988",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
     }
   ]
 }

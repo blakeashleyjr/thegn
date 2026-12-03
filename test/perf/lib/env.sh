@@ -117,7 +117,7 @@ perf_sandbox_off_default() {
   printf '\n[sandbox.limits]\ncpu_total = "off"\nmemory_total = "off"\n' \
     >>"$XDG_CONFIG_HOME/thegn/config.toml"
   if [ "${TG_PERF_TOKEN_ROLLUPS:-}" = 1 ]; then
-    printf '\n[usage]\ntoken_rollups = true\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
+    printf '\n[usage]\nenabled = true\ntoken_rollups = true\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
   else
     printf '\n[usage]\ntoken_rollups = false\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
   fi

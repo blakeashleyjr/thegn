@@ -568,8 +568,16 @@ mod tests {
 
     #[test]
     fn usage_credential_sentinel_never_enters_debug_bundle() {
+        let state = thegn_core::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let sentinel = "usage-token-bundle-sentinel";
+        let log_dir = state.root().join("fixture-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let fixture_log = concat!(
+            "DEBUG thegn::usage: usage account gathered ",
+            "account=fixture reason=ConsentOff\n"
+        );
+        std::fs::write(log_dir.join("thegn.log"), fixture_log).unwrap();
         let home = dir.path().join("claude-home");
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
@@ -579,6 +587,10 @@ mod tests {
         .unwrap();
         let archive = dir.path().join("bundle.tar.gz");
         let cfg = Config {
+            log: thegn_core::config::LogConfig {
+                dir: log_dir.display().to_string(),
+                ..Default::default()
+            },
             usage: thegn_core::config::UsageConfig {
                 enabled: true,
                 allow_network: true,
@@ -607,6 +619,8 @@ mod tests {
         let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
         let mut contents = Vec::new();
         decoder.read_to_end(&mut contents).unwrap();
-        assert!(!String::from_utf8_lossy(&contents).contains(sentinel));
+        let bundle = String::from_utf8_lossy(&contents);
+        assert!(bundle.contains("usage account gathered account=fixture"));
+        assert!(!bundle.contains(sentinel));
     }
 }
