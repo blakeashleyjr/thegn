@@ -2683,102 +2683,240 @@ mod tests {
     // ---- The security regression gate: hostile_repo_cannot_escape --------
 
     /// Keep a reviewable classification table for every `[sandbox]` overlay
-    /// field. The exhaustive destructure deliberately has no `..`: adding a
-    /// field requires assigning it a rule here before the audit can compile.
+    /// field. Each widening request is passed through the classifier so the
+    /// rule labels are checked against merge behavior, not just defaults.
     #[test]
     fn every_repo_sandbox_key_has_an_explicit_trust_classification() {
         use RepoFieldRule::{
             Accumulate, AccumulateGated, Allow, CeilingIntersect, Forbidden, Floor, Gated,
         };
 
+        let base = sandbox_with_overlay(
+            &SandboxConfig::default(),
+            r#"
+                profile = "sealed"
+                network = "none"
+                file_access = "none"
+                devcontainer = "off"
+                on_dormant = "cancel"
+                auto_caches = false
+                compiler_cache = "off"
+                warm_direnv = "off"
+                network_audit = true
+                isolation_floor = "shared-kernel"
+                on_floor_miss = "fail"
+                on_missing = "fail"
+                limits.cpu = "1"
+                network_allow = ["safe.example"]
+                network_block = ["base.example"]
+            "#,
+        );
+        // Keep this destructure exhaustive too: a new overlay key must be
+        // added to the behavior table before the audit can compile.
         let SandboxOverlay {
-            enabled,
-            backend,
-            default_backend,
-            default_env,
-            main_env,
-            backend_chain,
-            devcontainer,
-            image,
-            profile,
-            on_dormant,
-            network,
-            file_access,
-            ports,
-            gpu,
-            limits,
-            volumes,
-            compose,
-            env_passthrough,
-            auto_caches,
-            compiler_cache,
-            mounts,
-            init_script,
-            prepare,
-            warm_direnv,
-            devenv,
-            inject_devshell,
-            devshell,
-            nix_daemon,
-            shell,
-            on_missing,
-            isolation_floor,
-            on_floor_miss,
-            remote,
-            network_allow,
-            network_block,
-            network_audit,
-            vpn,
-            home,
-            git,
+            enabled: _,
+            backend: _,
+            default_backend: _,
+            default_env: _,
+            main_env: _,
+            backend_chain: _,
+            devcontainer: _,
+            image: _,
+            profile: _,
+            on_dormant: _,
+            network: _,
+            file_access: _,
+            ports: _,
+            gpu: _,
+            limits: _,
+            volumes: _,
+            compose: _,
+            env_passthrough: _,
+            auto_caches: _,
+            compiler_cache: _,
+            mounts: _,
+            init_script: _,
+            prepare: _,
+            warm_direnv: _,
+            devenv: _,
+            inject_devshell: _,
+            devshell: _,
+            nix_daemon: _,
+            shell: _,
+            on_missing: _,
+            isolation_floor: _,
+            on_floor_miss: _,
+            remote: _,
+            network_allow: _,
+            network_block: _,
+            network_audit: _,
+            vpn: _,
+            home: _,
+            git: _,
         } = SandboxOverlay::default();
-
-        let fields = [
-            ("sandbox.enabled", Floor, enabled.is_none()),
-            ("sandbox.backend", Forbidden, backend.is_none()),
-            ("sandbox.default_backend", Forbidden, default_backend.is_none()),
-            ("sandbox.default_env", Forbidden, default_env.is_none()),
-            ("sandbox.main_env", Forbidden, main_env.is_none()),
-            ("sandbox.backend_chain", Forbidden, backend_chain.is_none()),
-            ("sandbox.devcontainer", Floor, devcontainer.is_none()),
-            ("sandbox.image", Gated, image.is_none()),
-            ("sandbox.profile", Floor, profile.is_none()),
-            ("sandbox.on_dormant", Floor, on_dormant.is_none()),
-            ("sandbox.network", Floor, network.is_none()),
-            ("sandbox.file_access", Floor, file_access.is_none()),
-            ("sandbox.ports", Gated, ports.is_none()),
-            ("sandbox.gpu", Gated, gpu.is_none()),
-            ("sandbox.limits", CeilingIntersect, limits.is_none()),
-            ("sandbox.volumes", AccumulateGated, volumes.is_none()),
-            ("sandbox.compose", Forbidden, compose.is_none()),
-            ("sandbox.env_passthrough", Forbidden, env_passthrough.is_none()),
-            ("sandbox.auto_caches", Floor, auto_caches.is_none()),
-            ("sandbox.compiler_cache", Floor, compiler_cache.is_none()),
-            ("sandbox.mounts", AccumulateGated, mounts.is_none()),
-            ("sandbox.init_script", Gated, init_script.is_none()),
-            ("sandbox.prepare", Gated, prepare.is_none()),
-            ("sandbox.warm_direnv", Floor, warm_direnv.is_none()),
-            ("sandbox.devenv", Allow, devenv.is_none()),
-            ("sandbox.inject_devshell", Gated, inject_devshell.is_none()),
-            ("sandbox.devshell", Allow, devshell.is_none()),
-            ("sandbox.nix_daemon", Gated, nix_daemon.is_none()),
-            ("sandbox.shell", Allow, shell.is_none()),
-            ("sandbox.on_missing", Floor, on_missing.is_none()),
-            ("sandbox.isolation_floor", Floor, isolation_floor.is_none()),
-            ("sandbox.on_floor_miss", Floor, on_floor_miss.is_none()),
-            ("sandbox.remote", Forbidden, remote.is_none()),
-            ("sandbox.network_allow", CeilingIntersect, network_allow.is_none()),
-            ("sandbox.network_block", Accumulate, network_block.is_none()),
-            ("sandbox.network_audit", Floor, network_audit.is_none()),
-            ("sandbox.vpn", Forbidden, vpn.is_none()),
-            ("sandbox.home", Forbidden, home.is_none()),
-            ("sandbox.git", Forbidden, git.is_none()),
+        let cases: &[(&str, RepoFieldRule, &str)] = &[
+            ("sandbox.enabled", Floor, "enabled = false"),
+            ("sandbox.backend", Forbidden, "backend = 'none'"),
+            ("sandbox.default_backend", Forbidden, "default_backend = 'none'"),
+            ("sandbox.default_env", Forbidden, "default_env = 'untrusted'"),
+            ("sandbox.main_env", Forbidden, "main_env = 'untrusted'"),
+            ("sandbox.backend_chain", Forbidden, "backend_chain = ['host']"),
+            ("sandbox.devcontainer", Floor, "devcontainer = 'auto'"),
+            ("sandbox.image", Gated, "image = 'untrusted-image'"),
+            ("sandbox.profile", Floor, "profile = 'open'"),
+            ("sandbox.on_dormant", Floor, "on_dormant = 'host'"),
+            ("sandbox.network", Floor, "network = 'host'"),
+            ("sandbox.file_access", Floor, "file_access = 'host'"),
+            ("sandbox.ports", Gated, "ports = ['8080:80']"),
+            ("sandbox.gpu", Gated, "gpu = 'all'"),
+            ("sandbox.limits", CeilingIntersect, "[limits]\ncpu = '8'"),
+            ("sandbox.volumes", AccumulateGated, "volumes = { \"named-volume\" = '/data' }"),
+            ("sandbox.compose", Forbidden, "compose = 'compose.yaml'"),
+            ("sandbox.env_passthrough", Forbidden, "env_passthrough = ['GITHUB_TOKEN']"),
+            ("sandbox.auto_caches", Floor, "auto_caches = true"),
+            ("sandbox.compiler_cache", Floor, "compiler_cache = 'auto'"),
+            ("sandbox.mounts", AccumulateGated, "mounts = ['/tmp/untrusted']"),
+            ("sandbox.init_script", Gated, "init_script = 'echo untrusted'"),
+            // `prepare` is deliberately not passed to this classifier. The
+            // config boundary folds it into the canonical hooks.post_create request;
+            // see hooks::tests::approved_repo_hooks_are_warn_only_and_legacy_prepare_is_first.
+            ("sandbox.warm_direnv", Floor, "warm_direnv = 'auto'"),
+            // These three preferences execute inside the sandbox and cannot
+            // change its outer isolation or egress policy.
+            ("sandbox.devenv", Allow, "devenv = true"),
+            ("sandbox.inject_devshell", Gated, "inject_devshell = true"),
+            ("sandbox.devshell", Allow, "devshell = 'sandbox'"),
+            ("sandbox.nix_daemon", Gated, "nix_daemon = true"),
+            ("sandbox.shell", Allow, "shell = 'bash'"),
+            ("sandbox.on_missing", Floor, "on_missing = 'warn'"),
+            ("sandbox.isolation_floor", Floor, "isolation_floor = 'off'"),
+            ("sandbox.on_floor_miss", Floor, "on_floor_miss = 'degrade'"),
+            ("sandbox.remote", Forbidden, "[remote]\nhost = 'example-host'"),
+            ("sandbox.network_allow", CeilingIntersect, "network_allow = ['evil.example']"),
+            ("sandbox.network_block", Accumulate, "network_block = ['extra.example']"),
+            ("sandbox.network_audit", Floor, "network_audit = false"),
+            ("sandbox.vpn", Forbidden, "[vpn]\nmode = 'sidecar'"),
+            ("sandbox.home", Forbidden, "[home]\nsetup_script = 'echo untrusted'"),
+            ("sandbox.git", Forbidden, "[git]\nmode = 'full'"),
         ];
+        let keys = cases.iter().map(|(key, _, _)| *key).collect::<BTreeSet<_>>();
+        assert_eq!(cases.len(), 38, "every sandbox overlay key needs a behavior case");
+        assert_eq!(keys.len(), cases.len(), "each sandbox config key appears once");
+        let hint_keys = HINT_FIELDS
+            .iter()
+            .map(|(field, _)| hint_field_key(field))
+            .collect::<BTreeSet<_>>();
+        let mut expected_hint_keys = keys.clone();
+        // These SandboxConfig internals have no repo-overlay fields.
+        expected_hint_keys.extend([
+            "sandbox.failover",
+            "sandbox.oci_host",
+            "sandbox.oci_runtime",
+            "sandbox.prepare",
+        ]);
+        assert_eq!(hint_keys, expected_hint_keys, "repo audit and hint keys must stay aligned");
 
-        assert_eq!(fields.len(), 39, "new sandbox fields must be classified");
-        assert!(fields.iter().all(|(_, _, unset)| *unset));
-        let keys = fields.iter().map(|(key, _, _)| *key).collect::<BTreeSet<_>>();
-        assert_eq!(keys.len(), fields.len(), "each config key appears once");
+        for (key, rule, source) in cases {
+            let overlay: SandboxOverlay = toml::from_str(source)
+                .unwrap_or_else(|error| panic!("invalid fixture for {key}: {error}"));
+            let classified = classify_repo_overlay(overlay, &base, &Approvals::deny_all());
+            match rule {
+                RepoFieldRule::Forbidden | RepoFieldRule::Floor | RepoFieldRule::CeilingIntersect => {
+                    assert!(
+                        classified.events.iter().any(|event| {
+                            (event.key == *key
+                                || (key.ends_with(".limits")
+                                    && event.key.starts_with("sandbox.limits.")))
+                                && event.rule == *rule
+                                && event.granted.is_null()
+                        }),
+                        "{key} must be denied or clamped under {rule:?}: {:?}",
+                        classified.events
+                    );
+                    let mut result = base.clone();
+                    classified.sanctioned.clone().apply(&mut result);
+                    assert_eq!(
+                        repo_hint_weakens(&base, &result, true),
+                        None,
+                        "{key} must not widen the resulting policy"
+                    );
+                }
+                RepoFieldRule::Gated | RepoFieldRule::AccumulateGated => {
+                    assert!(
+                        classified.pending.iter().any(|request| request.key == *key),
+                        "{key} must remain pending"
+                    );
+                    let mut result = base.clone();
+                    classified.sanctioned.apply(&mut result);
+                    if *key == "sandbox.mounts" {
+                        assert_eq!(result.mounts, base.mounts, "unapproved mount was granted");
+                    } else if *key == "sandbox.volumes" {
+                        assert_eq!(result.volumes, base.volumes, "unapproved volume was granted");
+                    } else if *key == "sandbox.image" {
+                        assert_eq!(result.image, base.image, "unapproved image was granted");
+                    } else if *key == "sandbox.ports" {
+                        assert_eq!(result.ports, base.ports, "unapproved port was granted");
+                    } else if *key == "sandbox.gpu" {
+                        assert_eq!(result.gpu, base.gpu, "unapproved GPU was granted");
+                    } else if *key == "sandbox.init_script" {
+                        assert_eq!(
+                            result.init_script, base.init_script,
+                            "unapproved script was granted"
+                        );
+                    } else if *key == "sandbox.inject_devshell" {
+                        assert_eq!(
+                            result.inject_devshell, base.inject_devshell,
+                            "unapproved devshell injection was granted"
+                        );
+                    } else if *key == "sandbox.nix_daemon" {
+                        assert_eq!(
+                            result.nix_daemon, base.nix_daemon,
+                            "unapproved daemon socket was granted"
+                        );
+                    }
+                }
+                RepoFieldRule::Accumulate => {
+                    let requested: SandboxOverlay = toml::from_str(source).unwrap();
+                    let mut result = base.clone();
+                    classified.sanctioned.apply(&mut result);
+                    let requested_blocks = requested.network_block.unwrap();
+                    assert!(
+                        requested_blocks
+                            .iter()
+                            .all(|entry| result.network_block.contains(entry))
+                    );
+                    assert!(
+                        base.network_block
+                            .iter()
+                            .all(|entry| result.network_block.contains(entry))
+                    );
+                }
+                RepoFieldRule::Allow => {
+                    // In-sandbox preferences are safe because they cannot alter
+                    // host authority, isolation, credentials, or network policy.
+                }
+            }
+        }
+
+        // Git policy is owner-only field by field. The classifier reports the
+        // parent table as the denied key because the merge refuses the table
+        // atomically; each nested field is nevertheless exercised separately.
+        for source in [
+            "[git]\nmode = 'full'",
+            "[git]\ntransport = 'clone'",
+            "[git]\ncredential = 'user-token'",
+            "[git]\npush_refs = ['refs/heads/*']",
+            "[git]\ndeny_refs = []",
+            "[git]\ndeploy_key = '/tmp/untrusted-key'",
+        ] {
+            let overlay: SandboxOverlay = toml::from_str(source).unwrap();
+            let classified = classify_repo_overlay(overlay, &base, &Approvals::deny_all());
+            assert!(classified.events.iter().any(|event| {
+                event.key == "sandbox.git"
+                    && event.rule == Forbidden
+                    && event.granted.is_null()
+            }));
+        }
 
         // Git policy is owner-only as a whole at the repo layer. Keep the
         // nested keys listed too, so adding a Git knob cannot hide behind the
@@ -2803,6 +2941,39 @@ mod tests {
         assert!(git_fields
             .iter()
             .all(|(_, rule, unset)| *rule == Forbidden && *unset));
+    }
+
+    #[test]
+    fn every_repo_config_key_has_an_explicit_trust_classification() {
+        use crate::config_repo::RepoConfigFile;
+        let RepoConfigFile {
+            sandbox: _,
+            hooks: _,
+            keybinds: _,
+            notifications: _,
+            issues: _,
+            env: _,
+            devcontainer: _,
+            metrics: _,
+        } = RepoConfigFile::default();
+        let fields = [
+            ("sandbox", "classified per sandbox field"),
+            ("env", "hint; ignored when repo_hint_weakens is true"),
+            ("hooks", "trust-gated"),
+            ("metrics", "command collectors refused"),
+            ("devcontainer", "no sandbox-policy effect"),
+            ("keybinds", "no sandbox-policy effect"),
+            ("notifications", "no sandbox-policy effect"),
+            ("issues", "no sandbox-policy effect"),
+        ];
+        let keys = fields.iter().map(|(key, _)| *key).collect::<BTreeSet<_>>();
+        assert_eq!(fields.len(), 8, "every repo overlay key needs a classification");
+        assert_eq!(keys.len(), fields.len(), "each repo config key appears once");
+        assert!(fields
+            .iter()
+            .any(|(key, rule)| key == &"env" && rule.contains("repo_hint_weakens")));
+        assert!(fields.iter().any(|(key, rule)| key == &"hooks" && rule == &"trust-gated"));
+        assert!(fields.iter().any(|(key, rule)| key == &"metrics" && rule.contains("refused")));
     }
 
     #[test]
