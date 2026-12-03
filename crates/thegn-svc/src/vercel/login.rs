@@ -331,12 +331,17 @@ async fn discard(ops: &dyn LoginOps, name: &str, dir: &str) {
 
 async fn ensure_login_with(
     ops: &dyn LoginOps,
+    model_credentials: thegn_core::config::ModelCredentials,
     name: &str,
     payloads: &[LoginPayload],
     egress_user_domains: &[String],
     install_agents: bool,
     nonce: String,
 ) -> Result<LoginHandle> {
+    ensure!(
+        model_credentials == thegn_core::config::ModelCredentials::Upload,
+        "vercel: this env's model_credentials is not \"upload\"; no login is sent"
+    );
     let dir = creds::login_dir(&nonce).map_err(|e| anyhow!("vercel: {}: {}", e.field, e.reason))?;
     let plan = upload_plan(payloads, &dir)?;
 
@@ -455,6 +460,7 @@ impl VercelProvider {
         let nonce = random_nonce()?;
         ensure_login_with(
             self,
+            self.spec.model_credentials,
             name,
             payloads,
             egress_user_domains,
@@ -586,6 +592,28 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn model_credentials_none_refuses_before_upload() {
+        let ops = FakeOps::default();
+        let error = ensure_login_with(
+            &ops,
+            thegn_core::config::ModelCredentials::None,
+            "tg-test",
+            &[codex_payload()],
+            &[],
+            false,
+            NONCE.into(),
+        )
+        .await
+        .expect_err("default mode must refuse login upload");
+
+        assert!(
+            error.to_string().contains("model_credentials is not \"upload\""),
+            "{error}"
+        );
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+    }
+
     fn good_stat() -> String {
         format!("700 {DIR}\n700 {DIR}/codex\n600 {DIR}/codex/auth.json\n")
     }
@@ -593,6 +621,7 @@ mod tests {
     async fn run(ops: &FakeOps) -> Result<LoginHandle> {
         ensure_login_with(
             ops,
+            thegn_core::config::ModelCredentials::Upload,
             "tg-a",
             &[codex_payload()],
             &["example.com".into(), "*".into()],
@@ -750,9 +779,17 @@ mod tests {
     async fn an_unsupported_agent_is_refused_before_any_call() {
         let payload = LoginPayload::new("pi", vec![("auth.json".into(), b"x".to_vec())]).unwrap();
         let ops = FakeOps::default();
-        let err = ensure_login_with(&ops, "tg-a", &[payload], &[], false, NONCE.into())
-            .await
-            .expect_err("pi refuses");
+        let err = ensure_login_with(
+            &ops,
+            thegn_core::config::ModelCredentials::Upload,
+            "tg-a",
+            &[payload],
+            &[],
+            false,
+            NONCE.into(),
+        )
+        .await
+        .expect_err("pi refuses");
         assert!(
             err.to_string().contains("supports claude and codex"),
             "{err}"
