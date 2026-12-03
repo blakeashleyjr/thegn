@@ -234,10 +234,12 @@ indication that lines were redacted and/or the tail truncated.
 
 ### Requirement: Terminal-facing provider text uses the shared sanitizer
 
-CI run names, branch names, titles, errors, and log excerpts SHALL use the
-shared terminal text sanitizer before terminal output. Log line breaks and tabs
-remain intact; other terminal controls are replaced and bidi/invisible format
-controls are removed.
+CI run names, branch names, titles, errors, job names, and detail metadata SHALL
+use the shared terminal text sanitizer before terminal output. Metadata shown
+in tabular output SHALL be sanitized as a single line and clipped/padded by
+display cells. Log line breaks and tabs remain intact; existing caret and
+Unicode escape spellings for terminal controls remain stable, and
+bidi/invisible format controls are removed.
 
 #### Scenario: A CI title attempts to add a line or reverse its display
 

@@ -153,9 +153,13 @@ impl std::error::Error for Retryable {
 /// per invocation, shape treated as a stable API. (`notify list --json`
 /// predates this and stays NDJSON; `doctor --json` keeps its object.)
 pub fn emit_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
-    let json = serde_json::to_string(value)?;
-    thegn_core::outln!("{}", thegn_core::pipeline_report::json_terminal_safe(&json));
+    thegn_core::outln!("{}", serialize_terminal_json(value)?);
     Ok(())
+}
+
+fn serialize_terminal_json<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    let json = serde_json::to_string(value)?;
+    Ok(thegn_core::pipeline_report::json_terminal_safe(&json).into_owned())
 }
 
 /// Resolve the worktree a command targets: explicit arg; else the cwd's git
@@ -227,8 +231,26 @@ pub fn confirm(message: &str) -> bool {
 
 #[cfg(test)]
 mod resolve_worktree_tests {
-    use super::resolve_worktree_from;
+    use super::{resolve_worktree_from, serialize_terminal_json};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn terminal_json_emitter_escapes_hostile_text_and_round_trips_values() {
+        let value = serde_json::json!({
+            "title": "PR\nname\u{202e}\u{00ad}\u{fff9}",
+            "ref": "feat\u{202e}ure",
+            "url": "https://example.com/界"
+        });
+        let bytes = serialize_terminal_json(&value).unwrap();
+        assert!(!bytes.contains('\n'));
+        assert!(!bytes.contains('\u{202e}'));
+        assert!(!bytes.contains('\u{00ad}'));
+        assert!(!bytes.contains('\u{fff9}'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bytes).unwrap(),
+            value
+        );
+    }
 
     #[test]
     fn explicit_arg_wins() {

@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-2999",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "terminal-safe-forge-ci-output"
+      ]
     }
   ]
 }

@@ -1390,21 +1390,21 @@ fn cached_pr_applies_only_to_the_same_worktree_branch_and_repo() {
         origin: repo("user/fork"),
         base: repo("acme/sage"),
         head: repo("user/fork"),
-        branch: "feat".into(),
+        branch: "feat\u{202e}ure".into(),
     };
     let mut row = PrPanel::from_result(
         Ok(PrStatus {
             number: 12,
             url: "https://github.com/acme/sage/pull/12".into(),
-            head_ref_name: "feat".into(),
+            head_ref_name: "feat\u{202e}ure".into(),
             ..Default::default()
         }),
         "/wt/a".into(),
-        "feat".into(),
+        "feat\u{202e}ure".into(),
     );
     row.source_scope = Some(scope.clone());
     let applies = |row: &PrPanel, scope: Option<&ForgeCheckoutScope>| {
-        cached_pr_applies(row, "/wt/a", "/wt/a", "feat", scope)
+        cached_pr_applies(row, "/wt/a", "/wt/a", "feat\u{202e}ure", scope)
     };
     assert!(
         applies(&row, Some(&scope)),

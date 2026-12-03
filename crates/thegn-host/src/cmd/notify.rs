@@ -71,14 +71,17 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             let filtered: Vec<_> = notifs.iter().filter(|n| all || !n.read).collect();
             if json {
                 for n in filtered {
-                    println!("{}", serde_json::to_string(n)?);
+                    println!("{}", super::serialize_terminal_json(n)?);
                 }
             } else {
                 for n in filtered {
                     let read_tag = if n.read { "[read] " } else { "" };
                     println!(
-                        "{:>6}  {:<16}  {read_tag}{}  ({})",
-                        n.id, n.source_ref, n.message, n.worktree_path,
+                        "{:>6}  {}  {read_tag}{}  ({})",
+                        n.id,
+                        thegn_core::pipeline_report::display_fit(&n.source_ref, 16),
+                        thegn_core::terminal_text::display_text(&n.message),
+                        thegn_core::terminal_text::display_text(&n.worktree_path),
                     );
                 }
             }

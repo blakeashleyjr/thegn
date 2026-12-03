@@ -320,22 +320,17 @@ fn deliver_macos(notif: &DesktopNotification) -> Option<OwnedChild> {
 /// thread (never the loop); PowerShell startup latency is acceptable there.
 #[cfg(windows)]
 fn deliver_windows(notif: &DesktopNotification) -> Option<OwnedChild> {
-    // Single-quoted PowerShell literals: escaping is just ' → ''.
     let safe_title = thegn_core::terminal_text::display_text(&notif.title);
     let safe_body = thegn_core::terminal_text::display_text(&notif.body);
-    let title = safe_title.replace('\'', "''");
-    let body = safe_body.replace('\'', "''");
-    let script = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, \
-         ContentType = WindowsRuntime] | Out-Null; \
-         $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(\
-         [Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-         $t = $x.GetElementsByTagName('text'); \
-         $t.Item(0).AppendChild($x.CreateTextNode('{title}')) | Out-Null; \
-         $t.Item(1).AppendChild($x.CreateTextNode('{body}')) | Out-Null; \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('thegn')\
-         .Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    let title = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        safe_title.as_bytes(),
     );
+    let body = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        safe_body.as_bytes(),
+    );
+    let script = windows_notification_script(&title, &body);
     // The script is PowerShell — don't route through util::shell(), which may
     // resolve to cmd.exe.
     let Some(ps) = thegn_core::util::which_path("pwsh.exe")
@@ -352,9 +347,41 @@ fn deliver_windows(notif: &DesktopNotification) -> Option<OwnedChild> {
     spawn_owned(&mut command, "powershell")
 }
 
+#[cfg(windows)]
+fn windows_notification_script(title: &str, body: &str) -> String {
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, \
+         ContentType = WindowsRuntime] | Out-Null; \
+         $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(\
+         [Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $utf8 = [System.Text.Encoding]::UTF8; \
+         $title = $utf8.GetString([Convert]::FromBase64String('{title}')); \
+         $body = $utf8.GetString([Convert]::FromBase64String('{body}')); \
+         $t = $x.GetElementsByTagName('text'); \
+         $t.Item(0).AppendChild($x.CreateTextNode($title)) | Out-Null; \
+         $t.Item(1).AppendChild($x.CreateTextNode($body)) | Out-Null; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('thegn')\
+         .Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_notification_text_is_base64_data_not_script_syntax() {
+        let title = "O’Reilly'; Invoke-Expression 'bad";
+        let body = "PR title: attacker’s text";
+        let script = windows_notification_script(
+            &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, title.as_bytes()),
+            &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.as_bytes()),
+        );
+        assert!(!script.contains("O’Reilly"));
+        assert!(!script.contains("attacker’s"));
+        assert!(script.contains("FromBase64String"));
+    }
 
     #[test]
     fn disabled_dispatcher_drains_without_delivering() {

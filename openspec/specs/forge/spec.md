@@ -4,20 +4,36 @@
 
 The forge seam: pull requests, reviews, checks, issues and caller identity on a git hosting service, behind one object-safe `Forge` trait. GitHub is served by a native (GraphQL over the shared tracker HTTP client) → `gh` CLI ladder; forges are routed per origin host; host code never calls a vendor CLI directly (enforced by `just lint`).
 
+## Requirements
+
 ### Requirement: Forge text is safe at terminal and JSON boundaries
 
-Untrusted PR titles and branch names SHALL pass through the shared terminal
-text sanitizer before human-readable output or serialization into terminal-facing
-JSON. Control characters that can split rows SHALL become visible replacement
-characters, and bidi/invisible formatting controls SHALL be removed.
+Untrusted PR titles, branch names, issue titles, issue URLs, issue authors,
+issue bodies, notification text, and other forge supplied fields SHALL pass
+through the shared terminal text policy at human output boundaries. Single-line
+fields SHALL not add rows; issue bodies MAY retain their ordinary line layout
+while controls and bidi/invisible formatting are neutralized. `--json` output
+SHALL retain the original parsed values and SHALL encode terminal-sensitive
+characters as JSON escapes before writing bytes to the terminal. Provider
+models SHALL preserve exact refs, OIDs, and URLs for identity and cache checks.
+Desktop notifications SHALL pass text as data to a fixed platform script.
 
-#### Scenario: A PR title contains control and bidi characters
+#### Scenario: A PR title or ref contains control and bidi characters
 
 - **WHEN** a forge returns a PR title or branch with control or bidi characters
-- **THEN** terminal and JSON output contains sanitized text with stable display
-  width and no injected terminal lines
+- **THEN** human output has safe single-line text and stable display width
+- **AND** JSON contains lossless escaped values that parse back to the original
 
-## Requirements
+#### Scenario: An issue body contains hostile text
+
+- **WHEN** a forge issue body contains bidi controls or terminal controls
+- **THEN** human issue output preserves ordinary body line breaks and neutralizes
+  the hostile characters
+
+#### Scenario: A notification contains a quote delimiter
+
+- **WHEN** provider text includes an apostrophe or quote delimiter
+- **THEN** the platform notification script treats it only as notification data
 
 ### Requirement: One forge trait
 

@@ -787,11 +787,7 @@ mod tests {
 
         assert_eq!(
             inert_controls(hostile),
-            concat!(
-                "ordinary \u{FFFD}]52;c;secret\u{FFFD}\u{FFFD}[31mred",
-                "\u{FFFD}_apc\u{FFFD}\\\u{FFFD}Pdcs\u{FFFD}\\",
-                "\u{FFFD}31m\u{FFFD}osc\u{FFFD}"
-            )
+            "ordinary ^[]52;c;secret\\u{7}^[[31mred^[_apc^[\\^[Pdcs^[\\\\u{9b}31m\\u{9d}osc\\u{9c}"
         );
     }
 
@@ -804,7 +800,9 @@ mod tests {
             let expected = match character {
                 '\n' => "\n".to_string(),
                 '\t' => "\t".to_string(),
-                _ => "\u{FFFD}".to_string(),
+                '\u{1b}' => "^[".to_string(),
+                '\u{7f}' => "^?".to_string(),
+                _ => format!(r"\u{{{codepoint:x}}}"),
             };
             assert_eq!(rendered, expected, "U+{codepoint:04X}");
         }
@@ -819,9 +817,9 @@ mod tests {
         }
         assert_eq!(
             inert_controls("split starts\u{1b}\n[2J remains text"),
-            "split starts\u{FFFD}\n[2J remains text"
+            "split starts^[\n[2J remains text"
         );
-        assert_eq!(inert_controls("one\rtwo"), "one\u{FFFD}two");
+        assert_eq!(inert_controls("one\rtwo"), "one\\u{d}two");
     }
 
     #[test]

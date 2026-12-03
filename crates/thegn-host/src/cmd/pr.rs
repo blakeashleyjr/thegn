@@ -289,7 +289,10 @@ fn print_summary(p: &PrPanel) {
         ),
         PanelState::RateLimited => outln!("forge API rate limited; try again shortly"),
         PanelState::Offline => outln!("forge unreachable (network error)"),
-        PanelState::Error { message } => outln!("error: {message}"),
+        PanelState::Error { message } => outln!(
+            "error: {}",
+            thegn_core::terminal_text::display_text(message)
+        ),
         PanelState::Pr(pr) => {
             let draft = if pr.is_draft { " (draft)" } else { "" };
             outln!(
@@ -304,9 +307,11 @@ fn print_summary(p: &PrPanel) {
                 pr.checks.passed,
                 pr.checks.failed,
                 pr.checks.pending,
-                pr.review_decision.as_deref().unwrap_or("—")
+                thegn_core::terminal_text::display_text(
+                    pr.review_decision.as_deref().unwrap_or("—")
+                )
             );
-            outln!("  {}", pr.url);
+            outln!("  {}", thegn_core::terminal_text::display_text(&pr.url));
         }
     }
 }

@@ -2,74 +2,94 @@
 
 use std::borrow::Cow;
 
-/// Replace terminal controls and remove bidi/invisible formatting controls.
+/// Replace terminal controls and neutralize bidi/invisible formatting controls.
 ///
 /// Line breaks become visible replacement characters so one hostile value
 /// cannot create additional rows. Joiners, variation selectors, combining
 /// marks, RTL letters, and ordinary text remain unchanged.
 pub fn display_text(text: &str) -> Cow<'_, str> {
-    sanitize(text, false)
+    sanitize(text)
 }
 
 /// Keep log line formatting while making control sequences inert and removing
 /// bidi/invisible formatting controls.
 pub fn log_text(text: &str) -> Cow<'_, str> {
-    sanitize(text, true)
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_format(ch) {
+            changed = true;
+            continue;
+        }
+        let crlf = ch == '\r' && chars.peek().is_some_and(|next| *next == '\n');
+        if ch.is_control() && !matches!(ch, '\n' | '\t') && !crlf {
+            changed = true;
+            match ch {
+                '\u{1b}' => out.push_str("^["),
+                '\u{7f}' => out.push_str("^?"),
+                _ => push_unicode_escape(&mut out, ch),
+            }
+        } else if matches!(ch as u32, 0x2028 | 0x2029) {
+            changed = true;
+            out.push('\u{FFFD}');
+        } else {
+            out.push(ch);
+        }
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
-fn sanitize(text: &str, preserve_log_formatting: bool) -> Cow<'_, str> {
-    fn replacement(ch: char, preserve_log_formatting: bool, is_crlf: bool) -> Option<char> {
+/// Whether a scalar can alter the apparent order or shape of terminal text.
+pub fn is_format(ch: char) -> bool {
+    matches!(ch as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 |
+        0x08E2 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 |
+        0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD |
+        0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 |
+        0xE0020..=0xE007F)
+}
+
+/// Whether terminal-facing output must replace or escape this scalar.
+pub fn is_terminal_sensitive(ch: char) -> bool {
+    ch.is_control() || is_format(ch)
+}
+
+fn push_unicode_escape(output: &mut String, ch: char) {
+    output.push_str(&format!("\\u{{{:x}}}", ch as u32));
+}
+
+fn sanitize(text: &str) -> Cow<'_, str> {
+    fn replacement(ch: char) -> Option<char> {
         let code = ch as u32;
-        if ch.is_control()
-            && !(preserve_log_formatting && matches!(ch, '\n' | '\t'))
-            && !(preserve_log_formatting && is_crlf)
-            || matches!(code, 0x2028 | 0x2029)
-        {
+        if ch.is_control() || is_format(ch) || matches!(code, 0x2028 | 0x2029) {
             Some('\u{FFFD}')
         } else {
             None
         }
     }
 
-    fn is_removed(ch: char) -> bool {
-        matches!(
-            ch as u32,
-            0x061c
-                | 0x200e
-                | 0x200f
-                | 0x202a..=0x202e
-                | 0x2066..=0x2069
-                | 0x200b
-                | 0x2060..=0x2064
-                | 0xfeff
-        )
-    }
-
-    let needs_change = |byte_index: usize, ch: char| {
-        let is_crlf = ch == '\r' && text[byte_index + ch.len_utf8()..].starts_with('\n');
-        replacement(ch, preserve_log_formatting, is_crlf).is_some() || is_removed(ch)
-    };
+    let needs_change = |ch: char| replacement(ch).is_some();
     let Some((first_index, first_char)) = text
         .char_indices()
-        .find(|(index, ch)| needs_change(*index, *ch))
+        .find(|(_, ch)| needs_change(*ch))
     else {
         return Cow::Borrowed(text);
     };
 
     let mut clean = String::with_capacity(text.len());
     clean.push_str(&text[..first_index]);
-    let first_is_crlf = first_char == '\r' && text[first_index + 1..].starts_with('\n');
-    if let Some(replacement) = replacement(first_char, preserve_log_formatting, first_is_crlf) {
+    if let Some(replacement) = replacement(first_char) {
         clean.push(replacement);
-    } else if !is_removed(first_char) {
-        clean.push(first_char);
     }
-    for (relative_index, ch) in text[first_index + first_char.len_utf8()..].char_indices() {
-        let byte_index = first_index + first_char.len_utf8() + relative_index;
-        let is_crlf = ch == '\r' && text[byte_index + ch.len_utf8()..].starts_with('\n');
-        if let Some(replacement) = replacement(ch, preserve_log_formatting, is_crlf) {
+    for ch in text[first_index + first_char.len_utf8()..].chars() {
+        if let Some(replacement) = replacement(ch) {
             clean.push(replacement);
-        } else if !is_removed(ch) {
+        } else {
             clean.push(ch);
         }
     }
@@ -90,7 +110,9 @@ mod tests {
     #[test]
     fn log_text_preserves_line_formatting_and_neutralizes_bidi() {
         assert_eq!(log_text("one\r\ntwo\t\u{202e}"), "one\r\ntwo\t");
-        assert_eq!(log_text("x\u{1b}[2J"), "x\u{FFFD}[2J");
+        assert_eq!(log_text("x\u{1b}[2J"), "x^[[2J");
+        assert_eq!(log_text("x\u{9b}z"), "x\\u{9b}z");
+        assert_eq!(display_text("a\u{00ad}\u{fff9}b"), "a\u{FFFD}\u{FFFD}b");
     }
 
     fn thegn_core_width(text: &str) -> usize {

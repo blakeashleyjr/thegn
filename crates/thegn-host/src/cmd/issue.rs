@@ -133,7 +133,7 @@ fn list_issues(worktree: Option<String>, state: String, json: bool) -> Result<()
     match forges().for_loc(&loc).issue_list(&loc, &state) {
         Ok(issues) => {
             if json {
-                outln!("{}", serde_json::to_string(&issues)?);
+                super::emit_json(&issues)?;
             } else {
                 print_issues(&issues);
             }
@@ -204,12 +204,17 @@ fn list_tracker_issues(
         issues.truncate(limit);
     }
     if json {
-        outln!("{}", serde_json::to_string(&issues)?);
+        super::emit_json(&issues)?;
     } else if issues.is_empty() {
         outln!("No issues found");
     } else {
         for i in &issues {
-            outln!("{} {} {}", i.status.glyph(), i.number, i.title);
+            outln!(
+                "{} {} {}",
+                i.status.glyph(),
+                i.number,
+                terminal_field(&i.title)
+            );
         }
     }
     Ok(())
@@ -342,7 +347,7 @@ fn print_issues(issues: &[Issue]) {
             "{} #{} {}",
             state_icon(&issue.state),
             issue.number,
-            issue.title
+            terminal_field(&issue.title)
         );
     }
     outln!("\n{} issue(s)", issues.len());
@@ -353,7 +358,7 @@ fn view_issue(worktree: Option<String>, number: u64, json: bool) -> Result<()> {
     match forges().for_loc(&loc).issue_get(&loc, number) {
         Ok(issue) => {
             if json {
-                outln!("{}", serde_json::to_string(&issue)?);
+                super::emit_json(&issue)?;
             } else {
                 print_issue(&issue);
             }
@@ -368,20 +373,24 @@ fn print_issue(issue: &Issue) {
         "{} #{} {}",
         state_icon(&issue.state),
         issue.number,
-        issue.title
+        terminal_field(&issue.title)
     );
-    outln!("{}", issue.url);
+    outln!("{}", terminal_field(&issue.url));
     if let Some(author) = &issue.author {
-        outln!("Author: {author}");
+        outln!("Author: {}", terminal_field(author));
     }
     if let Some(created) = &issue.created_at {
-        outln!("Created: {created}");
+        outln!("Created: {}", terminal_field(created));
     }
     if let Some(body) = &issue.body
         && !body.is_empty()
     {
-        outln!("\n{body}");
+        outln!("\n{}", thegn_core::terminal_text::log_text(body));
     }
+}
+
+fn terminal_field(value: &str) -> String {
+    thegn_core::terminal_text::display_text(value).into_owned()
 }
 
 fn create_issue(

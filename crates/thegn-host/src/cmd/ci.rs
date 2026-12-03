@@ -320,16 +320,7 @@ fn runs(
                 }
             }
             for r in &runs {
-                outln!(
-                    "{} {:<22} {:<10} {:<8} {:>7}  {}  {}",
-                    glyph(r.state),
-                    truncate(inert_controls(&r.name).as_ref(), 22),
-                    truncate(inert_controls(&r.branch).as_ref(), 10),
-                    truncate(inert_controls(&r.event).as_ref(), 8),
-                    dur(r.started_at.as_deref(), r.finished_at.as_deref()),
-                    inert_controls(&r.id),
-                    truncate(inert_controls(&r.title).as_ref(), 40),
-                );
+                outln!("{}", format_run_row(r));
             }
         }
         // A fetch failure degrades gracefully — the "never crashes, always a
@@ -338,10 +329,16 @@ fn runs(
         // mode prints a note. The finding this fixes was a NON-JSON string on
         // stdout under --json, not a missing non-zero exit.
         Err(e) if json_out => {
-            msg::warn(&format!("ci: {}", inert_controls(&e.to_string())));
+            msg::warn(&format!(
+                "ci: {}",
+                thegn_core::terminal_text::display_text(&e.to_string())
+            ));
             return super::emit_json(&serde_json::json!({ "error": e.to_string() }));
         }
-        Err(e) => outln!("ci: {}", inert_controls(&e.to_string())),
+        Err(e) => outln!(
+            "ci: {}",
+            thegn_core::terminal_text::display_text(&e.to_string())
+        ),
     }
     Ok(())
 }
@@ -375,11 +372,14 @@ fn view(cfg: &Config, worktree: Option<String>, run_id: &str) -> Result<()> {
     match client.run_detail(&loc, run_id) {
         Ok(detail) => {
             for warning in detail_warnings(&detail) {
-                msg::warn(inert_controls(&warning).as_ref());
+                msg::warn(&thegn_core::terminal_text::display_text(&warning));
             }
             print_run_detail(&detail.run);
         }
-        Err(e) => outln!("ci: {}", inert_controls(&e.to_string())),
+        Err(e) => outln!(
+            "ci: {}",
+            thegn_core::terminal_text::display_text(&e.to_string())
+        ),
     }
     Ok(())
 }
@@ -388,16 +388,16 @@ fn print_run_detail(run: &CiRun) {
     outln!(
         "{} {} #{}  [{}]  {}",
         glyph(run.state),
-        inert_controls(&run.name),
+        thegn_core::terminal_text::display_text(&run.name),
         run.run_number.unwrap_or(0),
-        inert_controls(&run.status_raw),
+        thegn_core::terminal_text::display_text(&run.status_raw),
         dur(run.started_at.as_deref(), run.finished_at.as_deref())
     );
     if !run.title.is_empty() {
-        outln!("  {}", inert_controls(&run.title));
+        outln!("  {}", thegn_core::terminal_text::display_text(&run.title));
     }
     if !run.url.is_empty() {
-        outln!("  {}", inert_controls(&run.url));
+        outln!("  {}", thegn_core::terminal_text::display_text(&run.url));
     }
     for j in &run.jobs {
         print_job(j);
@@ -406,14 +406,18 @@ fn print_run_detail(run: &CiRun) {
 
 fn print_job(j: &CiJob) {
     outln!(
-        "  {} {:<24} {:>7}  {}",
+        "  {} {} {:>7}  {}",
         glyph(j.state),
-        truncate(inert_controls(&j.name).as_ref(), 24),
+        thegn_core::pipeline_report::display_fit(&j.name, 24),
         dur(j.started_at.as_deref(), j.finished_at.as_deref()),
-        inert_controls(&j.id),
+        thegn_core::terminal_text::display_text(&j.id),
     );
     for s in &j.steps {
-        outln!("      {} {}", glyph(s.state), inert_controls(&s.name));
+        outln!(
+            "      {} {}",
+            glyph(s.state),
+            thegn_core::terminal_text::display_text(&s.name)
+        );
     }
 }
 
@@ -466,7 +470,10 @@ fn log(
                 None => {
                     let error = anyhow::anyhow!(NO_CI_PROVIDER_MESSAGE);
                     if json_out {
-                        msg::warn(&format!("ci: {}", inert_controls(&error.to_string())));
+                        msg::warn(&format!(
+                            "ci: {}",
+                            thegn_core::terminal_text::display_text(&error.to_string())
+                        ));
                         return super::emit_json(
                             &serde_json::json!({ "error": error.to_string() }),
                         );
@@ -481,12 +488,15 @@ fn log(
                 .map_err(|error| error.to_string());
             let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
             for warning in &identity.warnings {
-                msg::warn(inert_controls(warning).as_ref());
+                msg::warn(&thegn_core::terminal_text::display_text(warning));
             }
             let raw = match provider.logs(&loc, run_id, job_id) {
                 Ok(raw) => raw,
                 Err(error) if json_out => {
-                    msg::warn(&format!("ci: {}", inert_controls(&error.to_string())));
+                    msg::warn(&format!(
+                        "ci: {}",
+                        thegn_core::terminal_text::display_text(&error.to_string())
+                    ));
                     return super::emit_json(&serde_json::json!({ "error": error.to_string() }));
                 }
                 Err(error) => {
@@ -687,7 +697,7 @@ fn detect_lines(detected: &[ci::CiConfig]) -> Vec<String> {
     detected
         .iter()
         .map(|c| {
-            inert_controls(&format!(
+            thegn_core::terminal_text::display_text(&format!(
                 "  {:<16} {}",
                 c.system.label(),
                 c.files.join(", ")
@@ -724,19 +734,51 @@ fn render_log_output(text: &str, truncated: bool, tail_lines: usize) -> String {
     output
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{cut}…")
-    }
+fn format_run_row(run: &CiRun) -> String {
+    format!(
+        "{} {} {} {} {:>7}  {}  {}",
+        glyph(run.state),
+        thegn_core::pipeline_report::display_fit(&run.name, 22),
+        thegn_core::pipeline_report::display_fit(&run.branch, 10),
+        thegn_core::pipeline_report::display_fit(&run.event, 8),
+        dur(run.started_at.as_deref(), run.finished_at.as_deref()),
+        thegn_core::terminal_text::display_text(&run.id),
+        thegn_core::pipeline_report::display_fit(&run.title, 40),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn ci_run_row_sanitizes_separators_and_keeps_display_cell_widths() {
+        let mut run = ci::CiRun::default();
+        run.name = "wide 界\trow\r\nnext".to_string();
+        run.branch = "e\u{301}feat\u{202e}".to_string();
+        run.event = "push\u{00ad}".to_string();
+        run.title = "title\u{2028}界".to_string();
+        let line = format_run_row(&run);
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert!(!line.contains('\u{202e}'));
+        let columns = line.split(' ').collect::<Vec<_>>();
+        assert!(columns.join(" ").contains("\u{FFFD}"));
+        assert_eq!(
+            thegn_core::ui_text::text_cells(&thegn_core::pipeline_report::display_fit(
+                &run.name, 22
+            )),
+            22
+        );
+        assert_eq!(
+            thegn_core::ui_text::text_cells(&thegn_core::pipeline_report::display_fit(
+                &run.branch,
+                10
+            )),
+            10
+        );
+    }
 
     #[test]
     fn runs_json_without_provider_is_a_typed_error_object() {

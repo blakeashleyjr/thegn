@@ -239,7 +239,7 @@ pub fn parse_graphql_pr(resp: &Value, worktree: &str, branch: &str, now: i64) ->
     let mut panel = PrPanel::from_result(
         parse_graphql_pr_status(resp),
         worktree.to_string(),
-        thegn_core::terminal_text::display_text(branch).into_owned(),
+        branch.to_string(),
     );
     panel.fetched_at = now;
     panel
@@ -358,10 +358,10 @@ fn parse_graphql_pr_status_for(
                     "matched PR omitted its number".into(),
                 ))?;
             let s = |k: &str| {
-                thegn_core::terminal_text::display_text(
-                    node.get(k).and_then(Value::as_str).unwrap_or(""),
-                )
-                .into_owned()
+                node.get(k)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             };
             let rollup = node
                 .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
@@ -388,7 +388,7 @@ fn parse_graphql_pr_status_for(
                 review_decision: node
                     .get("reviewDecision")
                     .and_then(Value::as_str)
-                    .map(|text| thegn_core::terminal_text::display_text(text).into_owned()),
+                    .map(str::to_string),
                 status_check_rollup: rollup,
                 checks: Default::default(),
             };
@@ -1480,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn graphql_pr_sanitizes_hostile_title_and_branch_before_json_serialization() {
+    fn graphql_pr_preserves_provider_values_for_identity_and_cache_admission() {
         let hostile = "title\nforged\u{202e}";
         let resp = serde_json::json!({
           "data": { "repository": { "pullRequests": { "nodes": [{
@@ -1494,12 +1494,12 @@ mod tests {
         let PanelState::Pr(pr) = &panel.state else {
             panic!("expected PR panel");
         };
-        assert_eq!(pr.title, "title\u{FFFD}forged");
-        assert_eq!(pr.head_ref_name, "feat\u{FFFD}ure");
-        assert_eq!(panel.branch, "feat\u{FFFD}branch");
+        assert_eq!(pr.title, hostile);
+        assert_eq!(pr.head_ref_name, "feat\u{202e}ure");
+        assert_eq!(panel.branch, "feat\nbranch");
         let json = serde_json::to_string(&panel).unwrap();
-        assert!(!json.contains('\n'));
-        assert!(!json.contains('\u{202e}'));
+        assert!(json.contains("\\n"));
+        assert!(json.contains('\u{202e}'));
     }
 
     #[test]

@@ -4,8 +4,8 @@
 ///
 /// C0/C1 controls, DEL, and line separators become one visible replacement
 /// character. Bidi formatting controls and invisible spacing/format controls
-/// are removed. Joiners, variation selectors, tag characters, combining marks,
-/// RTL letters, and ordinary text remain unchanged.
+/// become visible replacement characters. Joiners, variation selectors, tag
+/// characters, combining marks, RTL letters, and ordinary text remain unchanged.
 pub(crate) fn chrome_safe_text(text: &str) -> std::borrow::Cow<'_, str> {
     thegn_core::terminal_text::display_text(text)
 }
