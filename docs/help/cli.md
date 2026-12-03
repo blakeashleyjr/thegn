@@ -929,8 +929,12 @@ background maintenance unless their worktree is still registered, an active
 autopilot run uses them, or a retained child points to them. `thegn db vacuum`
 does not run this prune.
 
-- `thegn doctor` — resolved terminal capabilities, release channel,
-  environment. See [[terminal-compatibility]] and [[debugging]].
+- `thegn doctor [--strict]` — resolved terminal capabilities, release channel,
+  environment, sandbox/replay/usage readiness, and configured SSH persistence.
+  `--strict` exits nonzero only when a sandbox backend/floor, reachable daemon
+  version, or configured SSH persistence precondition fails. Optional features
+  and update notices remain informational. See [[terminal-compatibility]] and
+  [[debugging]].
   Its sandbox section also reports how sandboxed panes see git metadata; the
   same exposure appears in `--json` output. The `host_discovery` row redacts
   the tailnet name and control URL by default; `thegn doctor --full` (alias

@@ -1,0 +1,10 @@
+{
+  "ok": false,
+  "violations": [
+    {
+      "check": "ssh_persistence",
+      "detail": "SSH env `example-host` has neither dtach nor mosh-server",
+      "next_step": "install dtach or mosh-server on the remote host"
+    }
+  ]
+}

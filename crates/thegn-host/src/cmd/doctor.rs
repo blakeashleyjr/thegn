@@ -83,7 +83,7 @@ fn isolation_of(backend_name: &str, oci_runtime: Option<&str>) -> Option<Isolati
     )
 }
 
-/// [`isolation_of`] with the OS explicit, so the reported class can be tested
+/// `isolation_of` with the OS explicit, so the reported class can be tested
 /// for every platform from one machine. A local OCI container on macOS runs in
 /// a VM, so it reports `guest-kernel` there and `shared-kernel` on Linux.
 fn isolation_of_on(
@@ -114,7 +114,7 @@ fn cfg_oci_runtime(cfg: &Config) -> Option<&str> {
 /// binary (and read-write access to `/dev/kvm`, for libkrun) works on THIS host,
 /// so the user learns a strong runtime would silently fall back before they rely
 /// on it. OCI engines without a `--runtime` flag never use the value, so probe
-/// nothing and say it is ignored — the same predicate [`Capabilities`] derives
+/// nothing and say it is ignored — the same predicate `Capabilities` derives
 /// from. `None` (an `auto` chain) still probes: each chain row below states
 /// which engines ignore the runtime.
 fn oci_runtime_status(backend: Option<Backend>, rt: &str) -> String {
@@ -131,7 +131,7 @@ fn oci_runtime_status(backend: Option<Backend>, rt: &str) -> String {
     )
 }
 
-/// [`oci_runtime_status`] with both probes injected, so the reported suffix is
+/// `oci_runtime_status` with both probes injected, so the reported suffix is
 /// testable without a `/dev/kvm` node or a runtime binary on the runner.
 fn oci_runtime_status_with(
     rt: &str,
@@ -522,7 +522,7 @@ fn stage_worker_readiness_report(cfg: &Config) {
     }
 }
 
-/// Pure JSON form of a [`StageWorkerStatus`]. `ready` is true only for a ready
+/// Pure JSON form of a `StageWorkerStatus`. `ready` is true only for a ready
 /// worker; `proven` is false whenever containment could not be judged at all
 /// (no stages, no worktree, unsupported platform or backend).
 fn stage_worker_json_from(
@@ -953,7 +953,7 @@ fn preview_renderers_report() {
 
 /// The derived enforcement matrix for the running host, as JSON — one object per
 /// reachable backend with its honest cells. Aggregation-only (see
-/// [`enforcement_matrix_report`]).
+/// `enforcement_matrix_report`).
 fn enforcement_matrix_json() -> serde_json::Value {
     let os = thegn_core::sandbox_backend::host_os();
     let probed = thegn_core::sandbox_cpucap::detect_cap_facts();
@@ -1236,7 +1236,7 @@ fn toolchain_report(cfg: &Config) {
     );
 }
 
-/// Text twin of [`providers_json`]. Never affects the exit status: a missing
+/// Text twin of `providers_json`. Never affects the exit status: a missing
 /// optional binary is information, not a doctor failure. The tailnet row
 /// redacts the tailnet name and control URL unless `detail` is
 /// [`IdentityDetail::Full`] (`thegn doctor --full`, alias `--unredacted`);
@@ -1619,11 +1619,11 @@ fn control_surface_report(cfg: &Config) {
 /// are current — the detection half of the completions story (a package
 /// regenerates the file with the binary, but a hand-installed one can drift and
 /// nothing else would ever say so). Logic lives in
-/// [`crate::completions_health`]; this only renders it.
+/// `crate::completions_health`; this only renders it.
 ///
 /// A healthy install collapses to one line: only rows that need the user to do
 /// something are worth scrolling, and those carry the exact fix command. Either
-/// way it closes with [`value_source_report`] — the seam's own projection.
+/// way it closes with `value_source_report` — the seam's own projection.
 fn completions_report() {
     use crate::completions_health::State;
     let report = crate::completions_health::report();
@@ -1697,7 +1697,7 @@ fn value_source_report() {
     }
 }
 
-/// Text twin of [`completions_report`] for `--json`: one object per
+/// Text twin of `completions_report` for `--json`: one object per
 /// (shell, command) pair.
 fn completions_json() -> serde_json::Value {
     let rows: Vec<serde_json::Value> = crate::completions_health::report()
@@ -2404,7 +2404,7 @@ fn instance_ports_list_model_proxy_only_when_enabled() {
     );
 }
 
-/// `--json` twin of [`system_metrics_report`]: one object keyed by family with
+/// `--json` twin of `system_metrics_report`: one object keyed by family with
 /// `available` and, when absent, a `reason`.
 fn system_metrics_json(cfg: &Config) -> serde_json::Value {
     let map: serde_json::Map<String, serde_json::Value> = sample_metric_coverage(cfg)
@@ -3265,7 +3265,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
     }
 }
 
-/// Human `doctor` block for [`instance_info`].
+/// Human `doctor` block for `instance_info`.
 fn instance_report(cfg: &Config) {
     let info = instance_info(cfg);
     outln!("Instance");
@@ -3295,7 +3295,7 @@ fn instance_report(cfg: &Config) {
     outln!("");
 }
 
-/// `doctor --json` `instance` object for [`instance_info`].
+/// `doctor --json` `instance` object for `instance_info`.
 fn instance_json(cfg: &Config) -> serde_json::Value {
     let info = instance_info(cfg);
     serde_json::json!({
@@ -3468,16 +3468,25 @@ fn doctor_json_with_health_and_overrides_and_legacy(
     let resolved = crate::run::resolve_termcaps(cfg);
     let probe = crate::probe::probe_outer_terminal_cli();
     let probed = crate::run::resolve_termcaps_with_probe(cfg, probe.as_ref());
+    let update_enabled = cfg
+        .update
+        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
+    let update_notice = crate::update_notice::cached_notice(update_enabled);
+    let ssh_persistence = ssh_persistence_json(cfg);
     serde_json::json!({
         "instance": instance_json(cfg),
         "runtime_exposure": super::doctor_exposure::json(cfg),
         "identification": identification_json(cfg),
         "channel": channel_json(),
-        "update": crate::update_notice::cached_notice(cfg.update.check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev)).map(|notice| serde_json::json!({
+        "update": update_notice.as_ref().map(|notice| serde_json::json!({
             "available": format!("thegn {} is available", notice.version),
             "version": notice.version,
             "upgrade": notice.command,
         })),
+        "update_check": {
+            "enabled": update_enabled,
+            "available": update_notice.is_some(),
+        },
         "completions": completions_json(),
         "core_deps": core_deps_json(),
         "env": {
@@ -3517,6 +3526,19 @@ fn doctor_json_with_health_and_overrides_and_legacy(
             "ctrl_digits_reportable": probe.as_ref().and_then(|p| p.ctrl_digit_reportable()),
         },
         "sandbox": sandbox_json(cfg),
+        "replay": {
+            "enabled": cfg.replay.enabled,
+            "max_bytes_per_pane": cfg.replay.max_bytes_per_pane,
+            "max_duration_secs": cfg.replay.max_duration_secs,
+            "persist": cfg.replay.persist,
+        },
+        "usage_gauge": {
+            "enabled": cfg.usage.enabled,
+            "opted_in": cfg.usage.enabled,
+            "allow_network": cfg.usage.allow_network,
+            "readiness": if cfg.usage.enabled { "opted_in" } else { "off" },
+        },
+        "ssh_persistence": ssh_persistence,
         "compiler_cache": crate::build_cache::sandbox_cache_doctor_json(
             cfg,
             Some(health.main_path.clone()),
@@ -3993,6 +4015,7 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
 pub fn run(
     cfg: &Config,
     json: bool,
+    strict: bool,
     full: bool,
     config_path: std::path::PathBuf,
     repo_context: Option<std::path::PathBuf>,
@@ -4013,9 +4036,28 @@ pub fn run(
     } else {
         IdentityDetail::Redacted
     };
+    let text_strict_report = (strict && !json)
+        .then(|| strict_report(cfg, &ssh_persistence_json(cfg)));
+    let mut strict_failed = text_strict_report
+        .as_ref()
+        .is_some_and(|report| strict_exit_code(report) != 0);
+    if let Some(report) = text_strict_report.as_ref() {
+        for violation in report["violations"].as_array().into_iter().flatten() {
+            outln!(
+                "STRICT FAIL  {}: {} — next: {}",
+                violation["check"].as_str().unwrap_or("unknown"),
+                violation["detail"].as_str().unwrap_or("check failed"),
+                violation["next_step"].as_str().unwrap_or("review doctor output"),
+            );
+        }
+    }
     let health = super::config_health::collect(&config_path, repo_context.as_deref());
     if json {
         let mut report = doctor_json_with_health_and_overrides(cfg, &health, cli_overrides, detail);
+        if strict {
+            report["strict"] = strict_report(cfg, &report["ssh_persistence"]);
+            strict_failed = strict_exit_code(&report["strict"]) != 0;
+        }
         report["plugins"] = plugins_trust_json(cfg, &config_path);
         report["voice"] = super::voice::status(&cfg.voice);
         report["batteries"] =
@@ -4024,6 +4066,9 @@ pub fn run(
         report["stage_worker"] = stage_worker_json(cfg);
         report["reaper_holds"] = reaper_holds_json(&reaper_holds());
         outln!("{}", serde_json::to_string_pretty(&report)?);
+        if strict_failed {
+            strict_result(&report["strict"])?;
+        }
         return Ok(());
     }
 
@@ -4040,10 +4085,23 @@ pub fn run(
         outln!("  {k:<13} {}", v.map(String::as_str).unwrap_or("(unset)"));
     };
     instance_report(cfg);
-    if let Some(notice) = crate::update_notice::cached_notice(
-        cfg.update
-            .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
-    ) {
+    let update_enabled = cfg
+        .update
+        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
+    let update_notice = crate::update_notice::cached_notice(update_enabled);
+    outln!("Update check");
+    outln!("  enabled       {}", yn(update_enabled));
+    outln!(
+        "  cached result {}",
+        if update_notice.is_some() {
+            "update available"
+        } else if update_enabled {
+            "no available update cached"
+        } else {
+            "disabled"
+        }
+    );
+    if let Some(notice) = update_notice {
         outln!("thegn {} is available", notice.version);
         outln!("  upgrade: {}", notice.command);
     }
@@ -4071,6 +4129,24 @@ pub fn run(
         match voice["next_step"].as_str() {
             None => "yes (Alt v); microphone access is checked on first use".to_string(),
             Some(step) => format!("no - {step}"),
+        }
+    );
+    outln!("Session replay");
+    outln!("  enabled       {}", yn(cfg.replay.enabled));
+    outln!(
+        "  caps          {} bytes per pane, {} seconds",
+        cfg.replay.max_bytes_per_pane,
+        cfg.replay.max_duration_secs
+    );
+    outln!("  persisted     {}", yn(cfg.replay.persist));
+    outln!("Usage gauge");
+    outln!("  opted in      {}", yn(cfg.usage.enabled));
+    outln!(
+        "  network       {}",
+        if cfg.usage.enabled {
+            yn(cfg.usage.allow_network)
+        } else {
+            "not checked while disabled"
         }
     );
     let gate_quarantines = crate::integrate::gate_quarantines();
@@ -4314,7 +4390,166 @@ pub fn run(
     outln!("");
     outln!("Summary");
     outln!("  {}", summary(&resolved));
+    if let Some(report) = text_strict_report.as_ref() {
+        strict_result(report)?;
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StrictViolation {
+    check: &'static str,
+    detail: String,
+    next_step: &'static str,
+}
+
+fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
+    let mut rows = Vec::new();
+    for (name, placement) in remote_ssh_placements(cfg) {
+        rows.push(ssh_persistence_row("host", &name, &placement));
+    }
+    for (name, ssh, _mosh_transport) in ssh_env_placements(cfg) {
+        rows.push(ssh_persistence_row("env", &name, &Placement::Ssh(ssh)));
+    }
+    serde_json::Value::Array(rows)
+}
+
+fn ssh_persistence_row(
+    source: &str,
+    name: &str,
+    placement: &Placement,
+) -> serde_json::Value {
+    let dtach = placement.probe_runtime("dtach");
+    let mosh = if dtach == RuntimeProbe::Unreachable {
+        RuntimeProbe::Unreachable
+    } else {
+        placement.probe_runtime("mosh-server")
+    };
+    serde_json::json!({
+        "source": source,
+        "name": name,
+        "dtach": probe_word(dtach),
+        "mosh_server": probe_word(mosh),
+        "reachable": dtach != RuntimeProbe::Unreachable,
+    })
+}
+
+fn strict_report(cfg: &Config, ssh_persistence: &serde_json::Value) -> serde_json::Value {
+    let backend_report = local_backend_report(cfg);
+    let (_, actual) = effective_first_ready(cfg, &backend_report);
+    let has_usable_backend = backend_report
+        .iter()
+        .any(|row| row.backend != Backend::None && row.state.usable());
+    let (daemon_state, daemon_version) = daemon_health();
+    strict_json_from_violations(strict_violations(
+        cfg,
+        has_usable_backend,
+        actual,
+        daemon_state,
+        daemon_version.as_deref(),
+        ssh_persistence,
+    ))
+}
+
+fn strict_violations(
+    cfg: &Config,
+    has_usable_backend: bool,
+    actual: IsolationClass,
+    daemon_state: &str,
+    daemon_version: Option<&str>,
+    ssh_persistence: &serde_json::Value,
+) -> Vec<StrictViolation> {
+    let floor = thegn_core::sandbox_floor::floor_in_force(&cfg.sandbox, false);
+    let mut violations = Vec::new();
+
+    let explicit_host = Backend::from_config(cfg.sandbox.backend) == Some(Backend::None);
+    if cfg.sandbox.enabled && !explicit_host && !has_usable_backend {
+        violations.push(StrictViolation {
+            check: "sandbox_backend",
+            detail: "no configured sandbox backend is usable on this host".into(),
+            next_step: "install or start a backend listed by `thegn doctor`, or choose an intentional \
+                        host launch",
+        });
+    }
+    if let Some(required) = floor.required_rank()
+        && actual.rank().unwrap_or(0) < required
+    {
+        violations.push(StrictViolation {
+            check: "sandbox_floor",
+            detail: format!(
+                "effective isolation `{actual}` is below the configured `{}` floor",
+                floor.as_str()
+            ),
+            next_step: "start a backend that meets the floor or adjust `[sandbox] isolation_floor`",
+        });
+    }
+
+    let client_version = env!("CARGO_PKG_VERSION");
+    if daemon_state == "reachable"
+        && daemon_version.is_some_and(|version| version != client_version)
+    {
+        violations.push(StrictViolation {
+            check: "daemon_version",
+            detail: format!(
+                "running daemon is {}, client is {client_version}",
+                daemon_version.unwrap_or("unknown")
+            ),
+            next_step: "restart the daemon with `thegn daemon stop`, then launch the current client",
+        });
+    }
+
+    for row in ssh_persistence.as_array().into_iter().flatten() {
+        if row["reachable"] == false
+            || row["dtach"] == "unreachable (ssh transport failed)"
+            || row["mosh_server"] == "unreachable (ssh transport failed)"
+        {
+            continue;
+        }
+        if row["dtach"] == "absent" && row["mosh_server"] == "absent" {
+            let name = row["name"].as_str().unwrap_or("unknown");
+            let source = row["source"].as_str().unwrap_or("SSH target");
+            violations.push(StrictViolation {
+                check: "ssh_persistence",
+                detail: format!("SSH {source} `{name}` has neither dtach nor mosh-server"),
+                next_step: "install dtach or mosh-server on the remote host",
+            });
+        }
+    }
+
+    violations
+}
+
+fn strict_json_from_violations(violations: Vec<StrictViolation>) -> serde_json::Value {
+    let violation_values = violations
+        .into_iter()
+        .map(|violation| {
+            serde_json::json!({
+                "check": violation.check,
+                "detail": violation.detail,
+                "next_step": violation.next_step,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "ok": violation_values.is_empty(),
+        "violations": violation_values,
+    })
+}
+
+fn strict_exit_code(report: &serde_json::Value) -> i32 {
+    if report["ok"].as_bool() == Some(true) {
+        0
+    } else {
+        1
+    }
+}
+
+fn strict_result(report: &serde_json::Value) -> Result<()> {
+    if strict_exit_code(report) == 0 {
+        Ok(())
+    } else {
+        anyhow::bail!("doctor strict checks failed")
+    }
 }
 
 /// Hosts-as-resources: every [host.*] (config + DB-added), its reach, recorded
@@ -4443,6 +4678,12 @@ fn remote_sandbox_report(cfg: &Config) {
     let chain = shell_chain(cfg);
     for (name, placement) in hosts {
         outln!("  {name}{}", master_status(&placement));
+        let persistence = ssh_persistence_row("host", &name, &placement);
+        outln!(
+            "    persistence  dtach {} · mosh-server {}",
+            persistence["dtach"].as_str().unwrap_or("unknown"),
+            persistence["mosh_server"].as_str().unwrap_or("unknown"),
+        );
         for bname in &chain {
             let Some(b) = Backend::parse(bname) else {
                 continue;
@@ -5756,7 +5997,7 @@ fn current_repo_root() -> Option<std::path::PathBuf> {
 }
 
 /// The top level of the linked worktree containing the current directory.
-/// Distinct from [`current_repo_root`], which deliberately follows the common
+/// Distinct from `current_repo_root`, which deliberately follows the common
 /// git directory back to the main checkout.
 fn current_worktree_root() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok()?;
@@ -10042,5 +10283,145 @@ args = ["--verbose"]
 
         let clean = path_setting_warnings(&Config::default());
         assert!(clean.is_empty());
+    }
+
+    fn strict_fixture(name: &str) -> &'static str {
+        match name {
+            "healthy" => include_str!("fixtures/doctor-strict-healthy.json"),
+            "no-backend" => include_str!("fixtures/doctor-strict-no-backend.json"),
+            "update-available" => include_str!("fixtures/doctor-strict-update-available.json"),
+            "ssh-no-persistence" => include_str!("fixtures/doctor-strict-ssh-no-persistence.json"),
+            "daemon-mismatch" => include_str!("fixtures/doctor-strict-daemon-mismatch.json"),
+            _ => unreachable!("fixture name is fixed by the test"),
+        }
+    }
+
+    fn assert_strict_fixture(name: &str, report: serde_json::Value, exit_code: i32) {
+        let expected: serde_json::Value = serde_json::from_str(strict_fixture(name))
+            .expect("strict fixture is valid JSON");
+        assert_eq!(report, expected, "{name}");
+        assert_eq!(strict_exit_code(&report), exit_code, "{name}");
+        assert_eq!(
+            strict_exit_code(&report),
+            if exit_code == 0 {
+                crate::cmd::EXIT_OK
+            } else {
+                crate::cmd::EXIT_ERROR
+            },
+            "{name} command exit mapping"
+        );
+        assert_eq!(strict_result(&report).is_ok(), exit_code == 0, "{name}");
+    }
+
+    #[test]
+    fn strict_healthy_snapshot_exits_zero() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture("healthy", strict_json_from_violations(violations), 0);
+    }
+
+    #[test]
+    fn strict_no_backend_and_floor_miss_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+        cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture("no-backend", strict_json_from_violations(violations), 1);
+    }
+
+    #[test]
+    fn strict_update_available_snapshot_stays_healthy() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        let report = serde_json::json!({
+            "update": {
+                "available": "thegn 9.9.9 is available",
+                "version": "9.9.9",
+                "upgrade": "thegn update",
+            },
+            "strict": strict_json_from_violations(violations),
+        });
+        assert_strict_fixture("update-available", report, 0);
+    }
+
+    #[test]
+    fn strict_ssh_without_dtach_or_mosh_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([{
+                "source": "env",
+                "name": "example-host",
+                "dtach": "absent",
+                "mosh_server": "absent",
+                "reachable": true,
+            }]),
+        );
+        assert_strict_fixture("ssh-no-persistence", strict_json_from_violations(violations), 1);
+    }
+
+    #[test]
+    fn strict_unreachable_ssh_is_unknown_and_does_not_fail() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([{
+                "source": "env",
+                "name": "example-host",
+                "dtach": "unreachable (ssh transport failed)",
+                "mosh_server": "unreachable (ssh transport failed)",
+                "reachable": false,
+            }]),
+        );
+        assert_strict_fixture("healthy", strict_json_from_violations(violations), 0);
+    }
+
+    #[test]
+    fn strict_daemon_version_mismatch_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "reachable",
+            Some("0.0.0"),
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture("daemon-mismatch", strict_json_from_violations(violations), 1);
     }
 }

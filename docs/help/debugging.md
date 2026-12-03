@@ -17,6 +17,14 @@ thegn doctor
 thegn doctor --json
 ```
 
+Use `thegn doctor --strict` in a launch preflight. It exits nonzero when no
+usable sandbox backend is available for the configured isolation, the effective
+sandbox misses its configured isolation floor, a reachable daemon runs a
+different version, or a configured SSH target has neither `dtach` nor
+`mosh-server`. Unreachable SSH hosts remain unknown. An available update and
+optional features that are off do not fail strict mode. With `--json`, the
+`strict` object lists each violation and its next step.
+
 The text report is the first pass for terminal capabilities, the resolved
 channel and build, daemon reachability, log sinks, crash reports, and other
 local diagnostics. `--json` emits the same kind of report as one
