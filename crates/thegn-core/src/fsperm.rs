@@ -1747,6 +1747,32 @@ impl RootedDir {
         &self.path
     }
 
+    /// Clone the held directory handle without reopening its path.
+    pub fn try_clone(&self) -> std::io::Result<RootedDir> {
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+            let fd = openat(
+                &self.fd,
+                ".",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(nix_io_error)?;
+            Ok(RootedDir {
+                path: self.path.clone(),
+                fd,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(RootedDir {
+                path: self.path.clone(),
+            })
+        }
+    }
+
     /// Open or create one child directory without following a symlink.
     pub fn ensure_child_dir(&self, name: &str) -> std::io::Result<RootedDir> {
         let name_path = single_component(name)?;
@@ -1998,9 +2024,20 @@ impl RootedDir {
     /// Read an existing regular child file without following a symlink, up to
     /// `limit` bytes. A missing child is reported as `None`.
     pub fn read_regular(&self, name: &str, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.read_regular_entry(name, limit)
+            .map(|entry| entry.map(|(bytes, _)| bytes))
+    }
+
+    /// Read an existing regular child and return metadata from the opened file
+    /// handle, so mode decisions cannot race a path replacement.
+    pub fn read_regular_entry(
+        &self,
+        name: &str,
+        limit: u64,
+    ) -> std::io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
-        let file = {
+        let mut file = {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{Mode, SFlag, fstat};
 
@@ -2030,7 +2067,7 @@ impl RootedDir {
             std::fs::File::from(fd)
         };
         #[cfg(not(unix))]
-        let file = {
+        let mut file = {
             let path = self.path.join(name_path);
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
@@ -2045,17 +2082,56 @@ impl RootedDir {
             }
             std::fs::File::open(path)?
         };
+        let metadata = file.metadata()?;
         use std::io::Read;
         let read_limit = limit.saturating_add(1);
         let mut bytes = Vec::new();
-        file.take(read_limit).read_to_end(&mut bytes)?;
+        (&mut file).take(read_limit).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "local file exceeds the comparison limit",
             ));
         }
-        Ok(Some(bytes))
+        if file_metadata_changed(&metadata, &file.metadata()?) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "local file changed while it was being read",
+            ));
+        }
+        Ok(Some((bytes, metadata)))
+    }
+
+    /// Read a symlink's exact target bytes relative to this held directory.
+    /// The leaf is never followed.
+    pub fn read_symlink(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::readlinkat;
+            use std::os::unix::ffi::OsStringExt;
+            match readlinkat(&self.fd, name_path) {
+                Ok(target) => Ok(Some(target.into_vec())),
+                Err(nix::errno::Errno::ENOENT) => Ok(None),
+                Err(error) => Err(nix_io_error(error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::read_link(self.path.join(name_path)) {
+                Ok(target) => target
+                    .to_str()
+                    .map(|target| Some(target.as_bytes().to_vec()))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "symlink target is not representable as UTF-8",
+                        )
+                    }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
     }
 
     /// Return whether `path` still names the directory held by this handle.
@@ -2522,6 +2598,12 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     {
         None
     }
+}
+
+fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || mode_bits_from_metadata(before) != mode_bits_from_metadata(after)
 }
 
 /// Set a directory's mode to the mode a normal `mkdir` would receive under

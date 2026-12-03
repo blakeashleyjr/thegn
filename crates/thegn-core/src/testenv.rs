@@ -210,6 +210,57 @@ fn symlink_directory(_real: &Path, _link: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Create a file symlink for a fixture, returning false where the platform
+/// does not provide an unprivileged symlink API.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((target, link));
+        Ok(false)
+    }
+}
+
+/// Create a symlink from raw target bytes for Unix-only encoding fixtures.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_file_target_bytes(target: &[u8], link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((target, link));
+        Ok(false)
+    }
+}
+
+/// Set the executable bit in a mode fixture, returning false when the host
+/// platform has no portable executable-bit operation.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_executable(path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o100);
+        std::fs::set_permissions(path, permissions)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop(path.to_path_buf());
+        Ok(false)
+    }
+}
+
 /// Environment pairs that the given OS's home/config/state resolvers read.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn state_env_for(os: HostOs, root: &Path) -> Vec<(&'static str, PathBuf)> {
