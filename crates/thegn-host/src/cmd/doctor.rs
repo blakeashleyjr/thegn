@@ -7,7 +7,10 @@
 
 use anyhow::Result;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
-use thegn_core::config::{Config, EnvProviderKind, FileAccess, SandboxGitMode, SandboxProfile};
+use thegn_core::config::{
+    Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
+    SandboxProfile,
+};
 use thegn_core::db::Db;
 use thegn_core::hooks::HookEvent;
 use thegn_core::managed_tool::{ManagedTool, Resolution};
@@ -203,6 +206,7 @@ fn sandbox_json_with(cfg: &Config, backend: Backend, actual: IsolationClass) -> 
         })
         .collect();
     serde_json::json!({
+        "active_escape_hatches": active_escape_hatches(cfg),
         "enabled": cfg.sandbox.enabled,
         "backend": cfg.sandbox.backend.as_str(),
         "candidates": chain,
@@ -5997,6 +6001,7 @@ fn reserved_backend_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<St
 /// escape"), and the policy each hardening preset imposes.
 fn sandbox_report(cfg: &Config) {
     outln!("Sandbox boundary");
+    active_escape_hatches_report(cfg);
     if !cfg.sandbox.enabled {
         outln!("  enabled       no  (panes run as plain host processes \u{2014} no containment)");
         stage_worker_access_report(cfg);
@@ -6125,6 +6130,87 @@ fn sandbox_report(cfg: &Config) {
     outln!("");
     enforcement_matrix_report(cfg);
     stage_worker_access_report(cfg);
+}
+
+/// Enumerate owner-controlled sandbox settings that reduce or bypass
+/// containment. Repo overlays cannot grant these settings; listing them here
+/// makes the effective owner choices visible during doctor review.
+fn active_escape_hatches(cfg: &Config) -> Vec<String> {
+    let sandbox = &cfg.sandbox;
+    let mut active = Vec::new();
+    if !sandbox.enabled {
+        active.push("sandbox disabled ([sandbox] enabled = false)".to_string());
+    }
+    if sandbox.backend == SandboxBackend::None
+        || sandbox.backend_chain.iter().any(|backend| backend == "none" || backend == "host")
+    {
+        active.push("host backend selected (backend/backend_chain)".to_string());
+    }
+    if sandbox.isolation_floor == Some(IsolationFloor::Off) {
+        active.push("isolation floor disabled (isolation_floor = off)".to_string());
+    }
+    if sandbox.profile == SandboxProfile::Open {
+        active.push("open sandbox profile".to_string());
+    }
+    if !sandbox.mounts.is_empty() {
+        active.push(format!("additional sandbox mounts ({})", sandbox.mounts.len()));
+    }
+    if !sandbox.env_passthrough.is_empty() {
+        active.push(format!(
+            "sandbox environment passthrough ({})",
+            sandbox.env_passthrough.len()
+        ));
+    }
+    let mut envs: Vec<_> = cfg.env.iter().collect();
+    envs.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, env) in envs {
+        let overlay = &env.sandbox;
+        let prefix = format!("[env.{name}.sandbox]");
+        if overlay.enabled == Some(false) {
+            active.push(format!("{prefix} disables the sandbox"));
+        }
+        if overlay.backend == Some(SandboxBackend::None)
+            || overlay.backend_chain.as_ref().is_some_and(|chain| {
+                chain.iter().any(|backend| backend == "none" || backend == "host")
+            })
+        {
+            active.push(format!("{prefix} selects host execution"));
+        }
+        if overlay.isolation_floor == Some(IsolationFloor::Off) {
+            active.push(format!("{prefix} disables the isolation floor"));
+        }
+        if overlay.profile == Some(SandboxProfile::Open) {
+            active.push(format!("{prefix} selects the open profile"));
+        }
+        if overlay.mounts.as_ref().is_some_and(|mounts| !mounts.is_empty()) {
+            active.push(format!("{prefix} adds sandbox mounts"));
+        }
+        if overlay
+            .env_passthrough
+            .as_ref()
+            .is_some_and(|vars| !vars.is_empty())
+        {
+            active.push(format!("{prefix} adds environment passthrough"));
+        }
+    }
+    if let Some(worktree) = current_worktree_root()
+        && crate::agent::force_host_requested(&worktree.to_string_lossy())
+    {
+        active.push(format!("run-on-host session pin ({})", worktree.display()));
+    }
+    active
+}
+
+fn active_escape_hatches_report(cfg: &Config) {
+    outln!("Active sandbox escape hatches");
+    let active = active_escape_hatches(cfg);
+    if active.is_empty() {
+        outln!("  none in the owner configuration");
+    } else {
+        for hatch in active {
+            outln!("  WARNING: {hatch}");
+        }
+    }
 }
 
 /// Report the empty executable-config placeholders currently present under
@@ -9347,6 +9433,39 @@ args = ["--verbose"]
             reserved_backend_lines(["ci.provider: ci provider \"drone\" is reserved"].into_iter())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn doctor_lists_each_configured_sandbox_escape_hatch() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = false
+                backend = "none"
+                backend_chain = ["none"]
+                isolation_floor = "off"
+                profile = "open"
+                mounts = ["/data:/data:ro"]
+                env_passthrough = ["EXAMPLE_TOKEN"]
+                [env.open.sandbox]
+                profile = "open"
+                backend = "none"
+            "#,
+        )
+        .unwrap();
+        let active = active_escape_hatches(&cfg).join("\n");
+        for hatch in [
+            "sandbox disabled",
+            "host backend selected",
+            "isolation floor disabled",
+            "open sandbox profile",
+            "additional sandbox mounts (1)",
+            "sandbox environment passthrough (1)",
+            "[env.open.sandbox] selects host execution",
+            "[env.open.sandbox] selects the open profile",
+        ] {
+            assert!(active.contains(hatch), "missing {hatch}: {active}");
+        }
     }
 
     #[test]

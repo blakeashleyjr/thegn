@@ -89,6 +89,30 @@ config and are trusted owner policy; use them only for repositories you trust.
 
 `hardened` is accepted as an alias for `standard` in existing configuration.
 
+## Confinement escape hatches
+
+These settings can disable containment or make a pane less confined. Treat them
+as owner-controlled settings: keep them in the user's config or launch
+environment, never in repository-authored config.
+
+| Hatch | Owner setting | What it changes |
+| ----- | ------------- | --------------- |
+| Disable the sandbox | `[sandbox] enabled = false` or `THEGN_SANDBOX_ENABLED=false` | Panes run directly on the host. |
+| Select host execution | `[sandbox] backend = "none"`, a `none` backend-chain entry, or `THEGN_SANDBOX_BACKEND=none` | A local pane can run without a sandbox backend. |
+| Remove the minimum isolation demand | `[sandbox] isolation_floor = "off"` or `THEGN_SANDBOX_ISOLATION_FLOOR=off` | A launch may proceed at host-process isolation. |
+| Use the open preset | `[sandbox] profile = "open"` or `THEGN_SANDBOX_PROFILE=open` | The pane loses the profile's hardening restrictions. |
+| Expose extra host paths or variables | `[sandbox] mounts` and `[sandbox] env_passthrough` | Explicit mounts and passthrough variables can grant access to host resources. |
+| Run one worktree on the host | Choose **run on host** in the launch prompt | The choice pins host execution for that worktree in the current session. |
+
+`thegn doctor` lists each active configuration hatch, and `thegn doctor --json`
+includes them in `sandbox.active_escape_hatches`. The active tab bar shows
+`(host!)` when the observed launch ran directly on the host; an empty chip means
+the pane has not launched yet. A run-on-host choice is session-local and
+appears in doctor when the current worktree has that live session pin.
+Repository overlays cannot disable the sandbox, select a backend, reorder its
+backend chain, weaken the profile or isolation floor, or add environment
+passthrough. Repository mount requests require explicit trust approval.
+
 When a session prompt names an absolute path under `/tmp`, thegn warns before
 launching if the effective bwrap or read-only container sandbox gives that
 worker a private `/tmp`. The warning does not block the launch; write reports
