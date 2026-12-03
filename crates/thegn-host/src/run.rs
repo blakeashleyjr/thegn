@@ -9860,6 +9860,12 @@ async fn event_loop<T: Terminal>(
             }
             crate::frame_writer::WriterStatus::Fatal(e) => {
                 shutdown_shares(&mut share_supervisor);
+                persist_session_layout(&mut session, &panes);
+                crate::handlers::daemon_lifecycle::mark_terminal_loss_detached(
+                    &session,
+                    &workspace_pool,
+                    &panes,
+                );
                 let note = match clipboard_outcome {
                     Some(outcome) => format!(
                         "; {}",

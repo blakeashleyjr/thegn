@@ -100,6 +100,18 @@ pub(crate) fn mark_parked_panes_detached(
     kept
 }
 
+/// Preserve active and parked daemon panes when the compositor loses its
+/// terminal. Unlike an explicit pane close, a terminal I/O failure means the
+/// client disappeared while its sessions should remain reattachable.
+pub(crate) fn mark_terminal_loss_detached(
+    session: &Session,
+    pool: &crate::workspace_pool::WorkspacePool,
+    panes: &Panes,
+) {
+    mark_session_panes_detached(session, panes);
+    mark_parked_panes_detached(pool, panes);
+}
+
 /// Quit-and-kill: best-effort kill of every daemon-backed session owned by a
 /// live pane, waited on (bounded) so the kills land before the process exits
 /// — the post-return `shutdown_background()` would abort fire-and-forget
@@ -381,6 +393,33 @@ mod tests {
         session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(1);
         assert_eq!(mark_session_panes_detached(&session, &panes), 0);
         assert_eq!(kept_sessions(), 0);
+    }
+
+    #[test]
+    fn terminal_loss_marks_daemon_center_pane_detached_before_drop() {
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app")],
+            active: 0,
+        };
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let mut panes = Panes::new(tx);
+        panes.table.insert(
+            1,
+            crate::pane::PtyPane::test_daemon_stream(ctrl_tx, "daemon-session".into(), 24, 80),
+        );
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(1);
+
+        mark_terminal_loss_detached(
+            &session,
+            &crate::workspace_pool::WorkspacePool::default(),
+            &panes,
+        );
+
+        assert!(panes.table[&1]
+            .detach_flag_handle()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed)));
     }
 
     #[test]
