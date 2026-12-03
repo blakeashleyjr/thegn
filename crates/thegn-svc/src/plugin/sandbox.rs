@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
 use thegn_core::lead_sandbox::{self, LeadMountPlan};
+use thegn_core::seatbelt_sbpl::render_path_block;
 
 use super::{LoadedPlugin, PLUGIN_STATE_DIR_ENV, SpecProblem};
 
@@ -430,43 +431,6 @@ pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<St
     argv
 }
 
-fn sbpl_quote(path: &Path) -> Result<String, String> {
-    let Some(path_str) = path.to_str() else {
-        return Err(format!(
-            "plugin sandbox path is not valid UTF-8: {}",
-            path.display()
-        ));
-    };
-    let mut quoted = String::from("\"");
-    for ch in path_str.chars() {
-        match ch {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            c if c.is_control() => {
-                return Err(format!(
-                    "plugin sandbox path contains a control character: {}",
-                    path.display()
-                ));
-            }
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    Ok(quoted)
-}
-
-fn sbpl_paths(operations: &str, paths: &[PathBuf]) -> Result<String, String> {
-    let entries = paths
-        .iter()
-        .map(|path| Ok(format!("    (subpath {})", sbpl_quote(path)?)))
-        .collect::<Result<Vec<_>, String>>()?;
-    if entries.is_empty() {
-        Ok(String::new())
-    } else {
-        Ok(format!("(allow {operations}\n{}\n)\n", entries.join("\n")))
-    }
-}
-
 /// Read-only, executable system paths of a macOS plugin sandbox: what a
 /// process needs to start (libraries, the dyld cache, cryptexes) and the
 /// SIP-protected system and package-manager binaries a script plugin runs.
@@ -558,11 +522,16 @@ pub fn sandbox_exec_profile(
     writable.sort();
     writable.dedup();
     let mut profile = String::from(SANDBOX_EXEC_BASE);
-    profile.push_str(&sbpl_paths(
-        "file-read* file-map-executable process-exec",
-        &granted,
-    )?);
-    profile.push_str(&sbpl_paths("file-write*", &writable)?);
+    profile.push_str(
+        &render_path_block(
+            "file-read* file-map-executable process-exec",
+            &granted,
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    profile.push_str(
+        &render_path_block("file-write*", &writable).map_err(|error| error.to_string())?,
+    );
     if network {
         profile.push_str(SANDBOX_EXEC_NETWORK);
     }
