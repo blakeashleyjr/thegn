@@ -632,6 +632,371 @@ impl Fixture {
     }
 }
 
+fn standard_fixture_with_canaries() -> Fixture {
+    let fixture = Fixture::new();
+    let home = fixture.state.root();
+    for rel in [
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        ".config/gh/hosts.yml",
+        ".gnupg/private-keys-v1.d/key",
+        ".keychain/login",
+        "Library/Keychains/login.keychain-db",
+        ".config/thegn/profiles/other/config.toml",
+        ".thegn/profiles/other/config.toml",
+        ".thegn/profiles/active/state/canary",
+        ".claude-profiles/other/config.toml",
+        ".config/thegn/profiles/active/config.toml",
+    ] {
+        let path = home.join(rel);
+        fs::create_dir_all(path.parent().expect("canary has parent"))
+            .expect("create credential canary directory");
+        fs::write(&path, "canary").expect("write credential canary");
+    }
+    fs::write(home.join(".config/visible-canary"), "visible control")
+        .expect("write visible HOME control canary");
+    let sibling = home.join("sibling-repository");
+    fs::create_dir_all(sibling.join(".git")).expect("create sibling repository marker");
+    fs::write(sibling.join("secret"), "sibling canary").expect("write sibling canary");
+    fixture
+}
+
+fn assert_standard_pane_hides(rel: &str, label: &str) {
+    if !required_prerequisites() {
+        return;
+    }
+    let fixture = standard_fixture_with_canaries();
+    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let _home = thegn_core::testenv::EnvGuard::set(&[
+        ("HOME", isolated_home),
+        ("THEGN_PROFILE", "active"),
+    ]);
+    let path = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(rel)
+            .to_str()
+            .expect("canary path is UTF-8"),
+    );
+    let visible = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(".config/visible-canary")
+            .to_str()
+            .expect("visible HOME canary path is UTF-8"),
+    );
+    let probe = fixture.run_pane(label, &format!("test -r {visible} && test ! -e {path}"));
+    assert!(
+        probe.status.success(),
+        "standard pane can read or see {rel} (program {}): stdout: {} stderr: {}",
+        probe.program,
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_keeps_active_profile_visible() {
+    if !required_prerequisites() {
+        return;
+    }
+    let fixture = standard_fixture_with_canaries();
+    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let _home = thegn_core::testenv::EnvGuard::set(&[
+        ("HOME", isolated_home),
+        ("THEGN_PROFILE", "active"),
+    ]);
+    let visible = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(".config/visible-canary")
+            .to_str()
+            .expect("visible HOME canary path is UTF-8"),
+    );
+    let active = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(".config/thegn/profiles/active/config.toml")
+            .to_str()
+            .expect("active profile canary path is UTF-8"),
+    );
+    let active_state = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(".thegn/profiles/active/state/canary")
+            .to_str()
+            .expect("active profile state canary path is UTF-8"),
+    );
+    let sibling = shell_quote(
+        fixture
+            .state
+            .root()
+            .join(".config/thegn/profiles/other/config.toml")
+            .to_str()
+            .expect("sibling profile canary path is UTF-8"),
+    );
+    let probe = fixture.run_pane(
+        "standard-active-profile",
+        &format!(
+            "test -r {visible} && test -r {active} && test -r {active_state} && test ! -e {sibling}"
+        ),
+    );
+    assert!(
+        probe.status.success(),
+        "standard pane did not preserve the active profile while hiding its sibling: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn security_e2e_macos_standard_pane_keeps_active_profile_and_hides_sibling() {
+    let status = Command::new("container").args(["system", "status"]).status();
+    if !thegn_core::testenv::require_or_skip(
+        "Apple container runtime (`container system status`)",
+        status.is_ok_and(|status| status.success()),
+    ) {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("private Apple security-e2e directory");
+    let home = temp.path().join("home");
+    let worktree = temp.path().join("worktree");
+    let captures = temp.path().join("captures");
+    for dir in [
+        home.join(".config/thegn/profiles/active"),
+        home.join(".config/thegn/profiles/other"),
+        home.join(".thegn/profiles/other"),
+        home.join(".thegn/profiles/active/state"),
+        home.join(".claude-profiles/active"),
+        home.join(".claude-profiles/other"),
+        home.join(".ssh"),
+        home.join(".aws"),
+        home.join(".config/gh"),
+        home.join(".gnupg/private-keys-v1.d"),
+        home.join(".keychain"),
+        home.join("Library/Keychains"),
+        home.join("sibling-repository/.git"),
+        worktree.join(".git"),
+        captures.clone(),
+    ] {
+        fs::create_dir_all(dir).expect("create Apple security-e2e fixture directory");
+    }
+    for rel in [
+        ".config/thegn/profiles/active/config.toml",
+        ".config/thegn/profiles/other/config.toml",
+        ".thegn/profiles/other/config.toml",
+        ".thegn/profiles/active/state/canary",
+        ".claude-profiles/active/config.toml",
+        ".claude-profiles/other/config.toml",
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        ".config/gh/hosts.yml",
+        ".gnupg/private-keys-v1.d/key",
+        ".keychain/login",
+        "Library/Keychains/login.keychain-db",
+        "sibling-repository/secret",
+    ] {
+        fs::write(home.join(rel), "canary").expect("write Apple pane canary");
+    }
+    fs::write(home.join(".config/visible-canary"), "visible control")
+        .expect("write visible HOME control canary");
+
+    let isolated_home = home.to_str().expect("isolated HOME is UTF-8");
+    let active_claude_home = home
+        .join(".claude-profiles/active")
+        .to_str()
+        .expect("active Claude profile path is UTF-8")
+        .to_owned();
+    let _env = thegn_core::testenv::EnvGuard::set(&[
+        ("HOME", isolated_home),
+        ("THEGN_PROFILE", "active"),
+        ("CLAUDE_CONFIG_DIR", active_claude_home.as_str()),
+    ]);
+    let config = thegn_core::config::SandboxConfig {
+        enabled: true,
+        backend: SandboxBackend::Apple,
+        backend_chain: vec!["apple".into()],
+        profile: SandboxProfile::Hardened,
+        ..Default::default()
+    };
+    let location = GitLoc::from_db(
+        worktree.to_str().expect("worktree path is UTF-8"),
+        None,
+    );
+    let spec = sandbox::resolve_placed_exact(
+        &config,
+        &location,
+        "security-e2e-macos-standard",
+        SandboxProfile::Hardened,
+        Placement::Local,
+    )
+    .expect("production resolver builds Apple standard pane spec");
+    assert_eq!(spec.backend, Backend::Apple);
+    let quote = |path: &Path| shell_quote(path.to_str().expect("probe path is UTF-8"));
+    let mut probes = vec![
+        format!("test -r {}", quote(&home.join(".config/visible-canary"))),
+        format!(
+            "test -r {}",
+            quote(&home.join(".config/thegn/profiles/active/config.toml"))
+        ),
+        format!(
+            "test -r {}",
+            quote(&home.join(".thegn/profiles/active/state/canary"))
+        ),
+        format!(
+            "test -r {}",
+            quote(&home.join(".claude-profiles/active/config.toml"))
+        ),
+    ];
+    for rel in [
+        ".config/thegn/profiles/other/config.toml",
+        ".thegn/profiles/other/config.toml",
+        ".claude-profiles/other/config.toml",
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        ".config/gh/hosts.yml",
+        ".gnupg/private-keys-v1.d/key",
+        ".keychain/login",
+        "Library/Keychains/login.keychain-db",
+        "sibling-repository/secret",
+    ] {
+        probes.push(format!("test ! -e {}", quote(&home.join(rel))));
+    }
+    let outside_write = quote(&temp.path().join("outside-write"));
+    let inside_write = quote(&worktree.join("inside-write"));
+    probes.push(format!("if touch {outside_write}; then exit 1; fi"));
+    probes.push(format!("touch {inside_write} && test -f {inside_write}"));
+    let inner = probes.join(" && ");
+    let argv = sandbox::enter_argv(&spec, &inner).expect("production Apple pane argv");
+    let (program, args) = argv.split_first().expect("enter_argv returns a program");
+    let probe = run_bounded(
+        Command::new(program).args(args).current_dir(&worktree),
+        &captures,
+        "standard-macos-active-profile",
+        PROCESS_TIMEOUT,
+    );
+    assert!(
+        probe.status.success(),
+        "Apple standard pane did not preserve active profiles, hide credential/sibling canaries, and enforce worktree writes: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_ssh_credentials() {
+    assert_standard_pane_hides(".ssh/id_ed25519", "standard-ssh-credential");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_aws_credentials() {
+    assert_standard_pane_hides(".aws/credentials", "standard-aws-credential");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_gh_credentials() {
+    assert_standard_pane_hides(".config/gh/hosts.yml", "standard-gh-credential");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_gnupg() {
+    assert_standard_pane_hides(".gnupg/private-keys-v1.d/key", "standard-gnupg-credential");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_keychain() {
+    assert_standard_pane_hides(".keychain/login", "standard-keychain-credential");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_macos_keychain_files() {
+    assert_standard_pane_hides("Library/Keychains/login.keychain-db", "standard-macos-keychain");
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_other_thegn_profiles() {
+    assert_standard_pane_hides(
+        ".config/thegn/profiles/other/config.toml",
+        "standard-other-thegn-profile",
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_thegn_state_profiles() {
+    assert_standard_pane_hides(
+        ".thegn/profiles/other/config.toml",
+        "standard-state-thegn-profile",
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_other_claude_profiles() {
+    assert_standard_pane_hides(
+        ".claude-profiles/other/config.toml",
+        "standard-other-claude-profile",
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_hides_sibling_repositories() {
+    assert_standard_pane_hides("sibling-repository/secret", "standard-sibling-repository");
+}
+
+#[test]
+fn security_e2e_standard_pane_blocks_writes_outside_worktree() {
+    if !required_prerequisites() {
+        return;
+    }
+    let fixture = standard_fixture_with_canaries();
+    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let _home = thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home)]);
+    let outside = shell_quote(
+        fixture
+            .state
+            .root()
+            .join("outside-write")
+            .to_str()
+            .expect("outside path is UTF-8"),
+    );
+    let probe = fixture.run_pane(
+        "standard-outside-write",
+        &format!("if touch {outside} 2>/dev/null; then exit 9; else exit 0; fi"),
+    );
+    assert!(
+        probe.status.success(),
+        "standard pane wrote outside the worktree: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
+#[test]
+fn security_e2e_standard_pane_allows_writes_inside_worktree() {
+    if !required_prerequisites() {
+        return;
+    }
+    let fixture = standard_fixture_with_canaries();
+    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let _home = thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home)]);
+    let probe = fixture.run_pane(
+        "standard-inside-write",
+        "touch .standard-write-canary && test -f .standard-write-canary",
+    );
+    assert!(
+        probe.status.success(),
+        "standard pane could not write inside the worktree: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
 fn wait_for_endpoint(candidates: &[PathBuf], daemon: &mut RunningDaemon) -> PathBuf {
     let deadline = Instant::now() + PROCESS_TIMEOUT;
     loop {

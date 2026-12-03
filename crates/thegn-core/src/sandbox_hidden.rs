@@ -3,9 +3,9 @@
 //! `standard` binds `$HOME` read-only so the user's shell, prompt and tools
 //! work. Read-only is integrity, not confidentiality, so the resolver also
 //! lists the host paths a standard pane must not read
-//! ([`standard_hidden_paths`]): well-known credential locations, the private
-//! entries of `~/.ssh`, and the git repositories that sit next to the worktree
-//! or its main checkout. Each backend masks them after the bind that exposes
+//! (`standard_hidden_paths`): well-known credential locations, the private
+//! entries of `~/.ssh`, sibling profiles, and git repositories next to the
+//! worktree or its main checkout. Each backend masks them after the bind that exposes
 //! them: bwrap and local podman/docker with an empty tmpfs (directory) or a
 //! read-only `/dev/null` bind (file), the systemd backend with
 //! `InaccessiblePaths=`. A hidden path that holds an explicit sandbox mount is
@@ -41,6 +41,9 @@ pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".config/age",
     ".config/rclone",
     ".secrets",
+    ".keychain",
+    "Library/Keychains",
+    ".gnupg",
     ".password-store",
     ".vault-token",
     ".npmrc",
@@ -48,8 +51,6 @@ pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".cargo/credentials",
     ".cargo/credentials.toml",
     ".terraform.d/credentials.tfrc.json",
-    ".gnupg/private-keys-v1.d",
-    ".gnupg/secring.gpg",
     ".local/share/keyrings",
     ".mozilla",
     ".config/google-chrome",
@@ -104,6 +105,8 @@ pub fn standard_hidden_paths(
     home: &Path,
     worktree: &Path,
     git_common: Option<&Path>,
+    active_profile: Option<&str>,
+    claude_config_dir: Option<&Path>,
 ) -> Vec<String> {
     if !home.is_absolute() {
         return Vec::new();
@@ -123,6 +126,24 @@ pub fn standard_hidden_paths(
             push(target);
         }
     }
+
+    let active_profile = active_profile.map(crate::profile::normalize_name);
+    for root in [".config/thegn/profiles", ".thegn/profiles"] {
+        hide_profile_siblings(
+            &home.join(root),
+            active_profile.as_deref(),
+            None,
+            &home_canon,
+            &mut push,
+        );
+    }
+    hide_profile_siblings(
+        &home.join(".claude-profiles"),
+        None,
+        claude_config_dir,
+        &home_canon,
+        &mut push,
+    );
 
     let ssh = home.join(".ssh");
     if let Ok(entries) = std::fs::read_dir(&ssh) {
@@ -195,6 +216,33 @@ pub fn standard_hidden_paths(
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
+}
+
+fn hide_profile_siblings(
+    root: &Path,
+    active_name: Option<&str>,
+    active_path: Option<&Path>,
+    home_canon: &Path,
+    push: &mut impl FnMut(PathBuf),
+) {
+    let active_path = active_path.and_then(|path| path.canonicalize().ok());
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_SCAN) {
+        let name = entry.file_name();
+        let path = entry.path();
+        let Some(target) = hide_target(&path, home_canon) else {
+            continue;
+        };
+        let is_active_name = active_name.is_some_and(|active| name.to_string_lossy() == active);
+        let is_active_path = active_path
+            .as_deref()
+            .is_some_and(|active| active.starts_with(&target));
+        if !is_active_name && !is_active_path {
+            push(target);
+        }
+    }
 }
 
 /// The masks for `hidden` (canonical host paths) as seen through `mounts`
@@ -278,6 +326,12 @@ mod tests {
             ".aws",
             ".config/gcloud",
             ".config/gh",
+            ".config/thegn/profiles/other",
+            ".thegn/profiles/other",
+            ".keychain",
+            "Library/Keychains",
+            ".gnupg/private-keys-v1.d",
+            ".claude-profiles/other",
             ".ssh",
             ".claude/todos",
             ".config/nvim/.git",
@@ -314,7 +368,7 @@ mod tests {
     }
 
     fn hidden(f: &Fixture) -> Vec<String> {
-        standard_hidden_paths(&f.home, &f.worktree, Some(f.common.as_path()))
+        standard_hidden_paths(&f.home, &f.worktree, Some(f.common.as_path()), None, None)
     }
 
     fn s(path: PathBuf) -> String {
@@ -331,6 +385,9 @@ mod tests {
             ".config/gh",
             ".netrc",
             ".docker/config.json",
+            ".keychain",
+            "Library/Keychains",
+            ".gnupg",
         ] {
             assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
         }
@@ -338,6 +395,64 @@ mod tests {
         assert!(!h.contains(&s(f.home.join(".kube"))));
         assert!(!h.iter().any(|p| p.contains("/.claude")), "{h:?}");
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
+        for rel in [
+            ".config/thegn/profiles/other",
+            ".thegn/profiles/other",
+            ".claude-profiles/other",
+        ] {
+            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+        }
+    }
+
+    #[test]
+    fn active_profiles_stay_visible_and_sibling_profiles_are_hidden() {
+        let f = fixture();
+        for rel in [
+            ".config/thegn/profiles/work",
+            ".thegn/profiles/work",
+            ".claude-profiles/work",
+        ] {
+            std::fs::create_dir_all(f.home.join(rel)).unwrap();
+        }
+        let claude_home = f.home.join(".claude-profiles/work");
+        let h = standard_hidden_paths(
+            &f.home,
+            &f.worktree,
+            Some(f.common.as_path()),
+            Some(" WORK "),
+            Some(&claude_home),
+        );
+        for rel in [
+            ".config/thegn/profiles/work",
+            ".thegn/profiles/work",
+            ".claude-profiles/work",
+        ] {
+            assert!(!h.contains(&s(f.home.join(rel))), "active {rel} hidden: {h:?}");
+        }
+        for rel in [
+            ".config/thegn/profiles/other",
+            ".thegn/profiles/other",
+            ".claude-profiles/other",
+        ] {
+            assert!(h.contains(&s(f.home.join(rel))), "sibling {rel} not hidden: {h:?}");
+        }
+    }
+
+    #[test]
+    fn mounting_one_profile_does_not_unmask_other_profiles() {
+        let f = fixture();
+        let h = hidden(&f);
+        let home = f.home.as_path();
+        let active = f.home.join(".config/thegn/profiles/other");
+        let masks = host_hidden_masks(&h, &[(home, home)], &[home, active.as_path()]);
+        assert!(
+            masks.contains(&EscapeMask::Tmpfs(f.home.join(".thegn/profiles/other"))),
+            "explicit mount of one profile removed sibling masks: {masks:?}"
+        );
+        assert!(
+            masks.contains(&EscapeMask::Tmpfs(f.home.join(".claude-profiles/other"))),
+            "explicit mount of one profile removed Claude sibling masks: {masks:?}"
+        );
     }
 
     #[test]
@@ -377,7 +492,7 @@ mod tests {
         std::fs::create_dir_all(f.home.join("neighbour/.git")).unwrap();
         let proj = f.home.join("proj");
         let proj_git = proj.join(".git");
-        let h = standard_hidden_paths(&f.home, &proj, Some(proj_git.as_path()));
+        let h = standard_hidden_paths(&f.home, &proj, Some(proj_git.as_path()), None, None);
         assert!(h.contains(&s(f.home.join("neighbour"))), "{h:?}");
         assert!(!h.contains(&s(f.home.join("proj"))));
         assert!(!h.contains(&s(f.home.join(".config/nvim"))));
@@ -401,7 +516,10 @@ mod tests {
 
     #[test]
     fn a_relative_home_hides_nothing() {
-        assert!(standard_hidden_paths(Path::new("home"), Path::new("/wt"), None).is_empty());
+        assert!(
+            standard_hidden_paths(Path::new("home"), Path::new("/wt"), None, None, None)
+                .is_empty()
+        );
     }
 
     #[test]

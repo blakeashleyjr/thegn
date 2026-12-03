@@ -8280,7 +8280,7 @@ fn hidden_paths_bwrap_keep_an_explicitly_mounted_path() {
 }
 
 #[test]
-fn hidden_paths_oci_masks_local_podman_only() {
+fn hidden_paths_oci_masks_local_oci_backends() {
     let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Podman);
     let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
     let h = home.display().to_string();
@@ -8303,6 +8303,24 @@ fn hidden_paths_oci_masks_local_podman_only() {
         TransportKind::Ssh,
     ));
     assert!(oci_hidden_path_args(&remote).is_empty());
+}
+
+#[test]
+fn hidden_paths_oci_masks_local_apple_container() {
+    let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Apple);
+    let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
+    let h = home.display().to_string();
+    let aws = format!("{h}/.aws");
+    let netrc = format!("/dev/null:{h}/.netrc:ro");
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--tmpfs", aws.as_str()]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-v", netrc.as_str()]),
+        "{argv:?}"
+    );
 }
 
 #[test]
