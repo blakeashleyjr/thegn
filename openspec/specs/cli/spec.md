@@ -236,8 +236,48 @@ contract, so a supervisor can drive the whole loop with no MCP transport.
 
 When more than one configured tracker account can serve an issue id,
 `wt new --from-issue <id> --account <name>` SHALL fetch through the named
-account. For Linear ids, if issue search finds the id's team prefix in exactly
-one account, `wt new --from-issue <id>` SHALL select that account automatically.
+account. For recognized Linear issue keys, `wt new --from-issue <id>` SHALL
+infer an account only when exactly one eligible account contains the key's team
+prefix and every eligible account lookup succeeds. An unavailable lookup SHALL
+leave account selection unresolved. The selected account SHALL be persisted
+with the worktree's issue link.
+
+`session open --track <id> --account <name>` and `agent run --track <id>
+--account <name>` SHALL qualify the roster identity with the selected account;
+omitting `--account` SHALL preserve the legacy id-only identity.
+
+Generic `issues.comment` and `issues.update` API calls SHALL accept `account`
+and `repo` in `--params`; both values SHALL be routed as query parameters on
+the write request and applied by the issue handler.
+
+#### Scenario: Account-qualified worktree creation
+
+- **WHEN** `thegn wt new --from-issue linear:THE-1 --account a` runs
+- **THEN** it fetches through account `a`, derives the branch from that issue,
+  and persists an account-qualified issue link
+
+#### Scenario: Team-prefix resolution
+
+- **WHEN** an eligible Linear account lookup succeeds and exactly one account
+  contains team prefix `THE`
+- **THEN** `wt new --from-issue linear:THE-1` selects that account
+- **AND** a lookup failure or a second account containing `THE` leaves the
+  selection unresolved
+
+#### Scenario: Account-qualified tracking
+
+- **WHEN** `session open --track linear:THE-1 --account a` or
+  `agent run --track linear:THE-1 --account a` records a roster row
+- **THEN** its identity includes account `a`, allowing the same key on account
+  `b` while refusing another active row for account `a`
+
+#### Scenario: Account-qualified generic writes
+
+- **WHEN** `thegn api call issues.comment --params
+  '{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
+  is dispatched
+- **THEN** the request applies both account `a` and repo `/repo-a` to the
+  write handler and posts comment `x`
 
 #### Scenario: Opening a worker headlessly
 

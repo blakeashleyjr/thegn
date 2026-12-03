@@ -138,6 +138,10 @@ pub enum SessionAction {
             conflicts_with_all = ["issue", "resume_work"]
         )]
         track: Option<String>,
+        /// Qualify the tracked roster identity with this configured tracker
+        /// account.
+        #[arg(long, requires = "track")]
+        account: Option<String>,
         /// A `[[pipeline.stages]]` name, with two behaviors. With `--issue`,
         /// the full dispatch: render the stage's prompt template, open the
         /// session headless and write the roster row, in one call — an
@@ -762,6 +766,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             owner,
             lease_gen,
             track,
+            account,
             permissions,
             widen_permissions,
             resume_work: resume_row,
@@ -840,6 +845,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 // `thegn agent run` (THE-2005).
                 let launch_prompt =
                     resolved_open_prompt.expect("plain open prompt was resolved before connect");
+                let tracked_issue =
+                    crate::cmd::session_track::qualify_track_account(track, account);
                 let (info, tracked_row) = open_plain(
                     cfg,
                     &client,
@@ -852,7 +859,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         headless,
                         bind,
                         adopt,
-                        track: track.as_deref(),
+                        track: tracked_issue.as_deref(),
                         permissions,
                         widen_permissions,
                     },
@@ -3090,6 +3097,32 @@ mod open_stage_tests {
         assert!(widen_permissions);
         assert!(issue.is_none());
         assert!(stage.is_none());
+    }
+
+    #[test]
+    fn session_open_accepts_account_qualified_tracking() {
+        let cli = crate::Cli::try_parse_from([
+            "thegn",
+            "session",
+            "open",
+            "--agent",
+            "worker",
+            "--worktree",
+            "/tmp/worktree",
+            "--track",
+            "linear:THE-1",
+            "--account",
+            "a",
+        ])
+        .expect("account-qualified track flags parse");
+        let Some(crate::Command::Session { action }) = cli.command else {
+            panic!("expected session command");
+        };
+        let SessionAction::Open { track, account, .. } = action else {
+            panic!("expected session open");
+        };
+        assert_eq!(track.as_deref(), Some("linear:THE-1"));
+        assert_eq!(account.as_deref(), Some("a"));
     }
 
     /// THE-440: a stage whose effective allow-list the harness cannot grant

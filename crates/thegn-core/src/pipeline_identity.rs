@@ -116,7 +116,15 @@ pub fn admission_issue_id(raw: &str, existing: &[String]) -> Result<String, Issu
 pub fn same_issue(a: &str, b: &str) -> bool {
     let (provider_a, key_a) = split_issue_id(a.trim());
     let (provider_b, key_b) = split_issue_id(b.trim());
+    let (key_a, account_a) = split_account_identity(key_a);
+    let (key_b, account_b) = split_account_identity(key_b);
     key_a.eq_ignore_ascii_case(key_b)
+        && match (account_a, account_b) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            // An id-only row is ambiguous across accounts; keep it a
+            // conservative duplicate of every account-qualified alias.
+            _ => true,
+        }
         && match (provider_a, provider_b) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => true,
@@ -163,6 +171,13 @@ mod tests {
     }
 
     #[test]
+    fn same_issue_distinguishes_named_accounts_but_keeps_legacy_ids_ambiguous() {
+        assert!(same_issue("linear:THE-1|account=a", "LINEAR:the-1|account=A"));
+        assert!(!same_issue("linear:THE-1|account=a", "linear:THE-1|account=b"));
+        assert!(same_issue("linear:THE-1", "linear:THE-1|account=b"));
+    }
+
+    #[test]
     fn admission_resolves_only_a_unique_provider_alias() {
         let known = vec!["linear:THE-74".to_string()];
         assert_eq!(
@@ -191,4 +206,9 @@ mod tests {
             assert_eq!(split_issue_id(input).1, old_raw, "{input:?}");
         }
     }
+}
+
+fn split_account_identity(key: &str) -> (&str, Option<&str>) {
+    key.rsplit_once("|account=")
+        .map_or((key, None), |(issue, account)| (issue, Some(account)))
 }

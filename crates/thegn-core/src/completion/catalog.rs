@@ -520,6 +520,7 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("wt new", "isolation", SourceKind::Structural),
+    slot("wt new", "account", SourceKind::Structural),
     slot("wt new", "batch", SourceKind::Structural),
     slot("sandbox profile show", "worktree", SourceKind::Worktree),
     slot("sandbox profile set", "worktree", SourceKind::Worktree),
@@ -534,6 +535,7 @@ pub const CATALOG: &[Slot] = &[
     ),
     slot("session open", "worktree", SourceKind::Worktree),
     slot("session open", "track", SourceKind::Structural),
+    slot("session open", "account", SourceKind::Structural),
     slot("session open", "brief_file", SourceKind::Structural),
     slot(
         "session open",
@@ -548,6 +550,7 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "brief_file", SourceKind::Structural),
     slot("agent run", "var", SourceKind::Structural),
     slot("agent run", "track", SourceKind::Structural),
+    slot("agent run", "account", SourceKind::Structural),
     slot("agent run", "timeout", SourceKind::Structural),
     slot(
         "agent run",

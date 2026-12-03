@@ -367,6 +367,13 @@ pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
         .map(|(_, m, p)| (*m, *p))
 }
 
+fn api_query_fields(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "issues.update" | "issues.comment" => &["account", "repo"],
+        _ => &[],
+    }
+}
+
 /// Resolve a `(method, path, body)` HTTP call for a capability from JSON params
 /// — the shared spine of `thegn api call` (the generic CLI client) and the push
 /// command inbox (the daemon's in-process dispatch). `{placeholders}` in the
@@ -397,10 +404,10 @@ pub fn build_call(
     }
     let mut path = fill_path(template, &mut params)?;
     let mut query = serde_json::Map::new();
-    if matches!(cap, "issues.update" | "issues.comment")
-        && let Some(account) = params.remove("account")
-    {
-        query.insert("account".to_string(), account);
+    for key in api_query_fields(cap) {
+        if let Some(value) = params.remove(*key) {
+            query.insert((*key).to_string(), value);
+        }
     }
     let body = if method == "GET" || method == "DELETE" {
         for (key, value) in params {
@@ -858,14 +865,24 @@ mod tests {
         for (cap, params, expected_path, expected_body) in [
             (
                 "issues.comment",
-                serde_json::json!({ "id": "linear:THE-1", "account": "a", "body": "x" }),
-                "/v1/issues/linear%3ATHE-1/comment?account=a",
+                serde_json::json!({
+                    "id": "linear:THE-1",
+                    "account": "a",
+                    "repo": "/r",
+                    "body": "x"
+                }),
+                "/v1/issues/linear%3ATHE-1/comment?account=a&repo=%2Fr",
                 serde_json::json!({ "body": "x" }),
             ),
             (
                 "issues.update",
-                serde_json::json!({ "id": "linear:THE-1", "account": "a", "title": "x" }),
-                "/v1/issues/linear%3ATHE-1?account=a",
+                serde_json::json!({
+                    "id": "linear:THE-1",
+                    "account": "a",
+                    "repo": "/r",
+                    "title": "x"
+                }),
+                "/v1/issues/linear%3ATHE-1?account=a&repo=%2Fr",
                 serde_json::json!({ "title": "x" }),
             ),
         ] {

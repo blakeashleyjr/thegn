@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-3038",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "account-qualified-tracker-commands"
+      ]
     }
   ]
 }
