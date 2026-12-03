@@ -29,6 +29,12 @@ pub(crate) enum PaletteText {
     SectionIssues,
     SectionSettings,
     SectionHelp,
+    ModeActions,
+    ModeHelp,
+    ModeSettings,
+    ModePullRequests,
+    ModeIssues,
+    ModeTerminalOutput,
 }
 
 impl PaletteText {
@@ -50,6 +56,12 @@ impl PaletteText {
             Self::SectionIssues => "palette-section-issues",
             Self::SectionSettings => "palette-section-settings",
             Self::SectionHelp => "palette-section-help",
+            Self::ModeActions => "palette-mode-actions",
+            Self::ModeHelp => "palette-mode-help",
+            Self::ModeSettings => "palette-mode-settings",
+            Self::ModePullRequests => "palette-mode-pull-requests",
+            Self::ModeIssues => "palette-mode-issues",
+            Self::ModeTerminalOutput => "palette-mode-terminal-output",
         }
     }
 }

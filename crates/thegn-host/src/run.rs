@@ -22971,6 +22971,23 @@ async fn event_loop<T: Terminal>(
                     // shell, so "shell" (and Escape) keep the live pane —
                     // respawning it would needlessly reload the terminal. Only a
                     // real agent choice replaces the pane.
+                    if k.key == KeyCode::Escape
+                        && let Some((mode, _)) = p.escape_empty_prefix()
+                    {
+                        crate::search_everywhere::kick_palette_search(
+                            p,
+                            mode,
+                            file_index.as_ref(),
+                            active_tab_path(&session),
+                            &current_config,
+                            lsp_supervisor.handle(),
+                            &model.panel,
+                            &panel_ui.tests,
+                            &waker,
+                        );
+                        dirty = true;
+                        continue;
+                    }
                     if session_cancel_key(p, &k.key, k.modifiers) {
                         palette = None;
                         dirty = true;
@@ -23046,6 +23063,22 @@ async fn event_loop<T: Terminal>(
                                             }
                                             Err(error) => model.status = error,
                                         }
+                                    }
+                                    palette = None;
+                                    dirty = true;
+                                    continue;
+                                } else if let Some(page) = key.strip_prefix("help:") {
+                                    let registry =
+                                        crate::help::pages::registry_logged(&current_config);
+                                    if registry.page(page).is_some() {
+                                        let badge =
+                                            crate::keymap::chord_hint_for(&current_config, "help")
+                                                .unwrap_or_else(|| "help".to_string());
+                                        help_overlay = Some(crate::help::HelpOverlay::new(
+                                            std::sync::Arc::new(registry),
+                                            page.to_string(),
+                                            badge,
+                                        ));
                                     }
                                     palette = None;
                                     dirty = true;

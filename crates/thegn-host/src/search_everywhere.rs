@@ -9,6 +9,12 @@
 //!   `/`     Content   — grep-searcher streaming, 20-result batches
 //!   `@`     Git       — branches, commits (recent), stashes, tags
 //!   `#`     Symbols   — pattern grep filtered by language extension
+//!   `:`     Actions   — actions only
+//!   `?`     Help      — help topics only
+//!   `=`     Settings  — settings only
+//!   `^`     PRs / CI  — pull requests and CI only
+//!   `&`     Issues    — issues only
+//!   `|`     Terminal  — terminal output only
 //!
 //! Tab cycles modes. A mode chip appears in the header.
 //!
@@ -49,6 +55,18 @@ pub enum PaletteMode {
     Problems,
     /// `%` — discovered tests (item 523).
     Tests,
+    /// `:` — palette actions only.
+    Actions,
+    /// `?` — help topics only.
+    Help,
+    /// `=` — settings only.
+    Settings,
+    /// `^` — pull requests and CI only.
+    PullRequests,
+    /// `&` — issues only.
+    Issues,
+    /// `|` — terminal output only.
+    TerminalOutput,
 }
 
 impl PaletteMode {
@@ -63,6 +81,12 @@ impl PaletteMode {
             Some('!') => (PaletteMode::Tasks, raw[1..].trim_start()),
             Some('$') => (PaletteMode::Problems, raw[1..].trim_start()),
             Some('%') => (PaletteMode::Tests, raw[1..].trim_start()),
+            Some(':') => (PaletteMode::Actions, raw[1..].trim_start()),
+            Some('?') => (PaletteMode::Help, raw[1..].trim_start()),
+            Some('=') => (PaletteMode::Settings, raw[1..].trim_start()),
+            Some('^') => (PaletteMode::PullRequests, raw[1..].trim_start()),
+            Some('&') => (PaletteMode::Issues, raw[1..].trim_start()),
+            Some('|') => (PaletteMode::TerminalOutput, raw[1..].trim_start()),
             _ => (PaletteMode::All, raw),
         }
     }
@@ -78,26 +102,68 @@ impl PaletteMode {
             PaletteMode::Tasks => "!",
             PaletteMode::Problems => "$",
             PaletteMode::Tests => "%",
+            PaletteMode::Actions => ":",
+            PaletteMode::Help => "?",
+            PaletteMode::Settings => "=",
+            PaletteMode::PullRequests => "^",
+            PaletteMode::Issues => "&",
+            PaletteMode::TerminalOutput => "|",
         }
     }
 
-    pub fn chip_label(self) -> &'static str {
+    fn source(self) -> Option<thegn_core::palette_search::Source> {
+        use thegn_core::palette_search::Source;
         match self {
-            PaletteMode::All => " all ",
-            PaletteMode::Worktrees => " worktrees ",
-            PaletteMode::Files => " files ",
-            PaletteMode::Content => " content ",
-            PaletteMode::Git => " git ",
-            PaletteMode::Symbols => " symbols ",
-            PaletteMode::Tasks => " tasks ",
-            PaletteMode::Problems => " problems ",
-            PaletteMode::Tests => " tests ",
+            PaletteMode::Actions => Some(Source::Actions),
+            PaletteMode::Help => Some(Source::Help),
+            PaletteMode::Settings => Some(Source::Settings),
+            PaletteMode::PullRequests => Some(Source::PullRequests),
+            PaletteMode::Issues => Some(Source::Issues),
+            PaletteMode::TerminalOutput => Some(Source::TerminalOutput),
+            _ => None,
+        }
+    }
+
+    pub fn chip_label(self) -> String {
+        match self {
+            PaletteMode::Actions => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeActions)
+            ),
+            PaletteMode::Help => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeHelp)
+            ),
+            PaletteMode::Settings => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeSettings)
+            ),
+            PaletteMode::PullRequests => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModePullRequests)
+            ),
+            PaletteMode::Issues => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeIssues)
+            ),
+            PaletteMode::TerminalOutput => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeTerminalOutput)
+            ),
+            PaletteMode::All => " all ".into(),
+            PaletteMode::Worktrees => " worktrees ".into(),
+            PaletteMode::Files => " files ".into(),
+            PaletteMode::Content => " content ".into(),
+            PaletteMode::Git => " git ".into(),
+            PaletteMode::Symbols => " symbols ".into(),
+            PaletteMode::Tasks => " tasks ".into(),
+            PaletteMode::Problems => " problems ".into(),
+            PaletteMode::Tests => " tests ".into(),
         }
     }
 
     /// Whether this mode's results are filled synchronously from in-memory
-    /// state (tasks/tests/problems from panel state, worktrees from the
-    /// palette's own item list) rather than via the async workers.
+    /// state or a palette snapshot rather than via async workers.
     pub fn is_local(self) -> bool {
         matches!(
             self,
@@ -105,13 +171,20 @@ impl PaletteMode {
                 | PaletteMode::Tasks
                 | PaletteMode::Problems
                 | PaletteMode::Tests
+                | PaletteMode::Actions
+                | PaletteMode::Help
+                | PaletteMode::Settings
+                | PaletteMode::PullRequests
+                | PaletteMode::Issues
+                | PaletteMode::TerminalOutput
         )
     }
 
     #[must_use]
     pub fn cycle(self) -> Self {
         match self {
-            PaletteMode::All => PaletteMode::Worktrees,
+            PaletteMode::All => PaletteMode::Actions,
+            PaletteMode::Actions => PaletteMode::Worktrees,
             PaletteMode::Worktrees => PaletteMode::Files,
             PaletteMode::Files => PaletteMode::Content,
             PaletteMode::Content => PaletteMode::Git,
@@ -119,7 +192,12 @@ impl PaletteMode {
             PaletteMode::Symbols => PaletteMode::Tasks,
             PaletteMode::Tasks => PaletteMode::Tests,
             PaletteMode::Tests => PaletteMode::Problems,
-            PaletteMode::Problems => PaletteMode::All,
+            PaletteMode::Problems => PaletteMode::Help,
+            PaletteMode::Help => PaletteMode::Settings,
+            PaletteMode::Settings => PaletteMode::PullRequests,
+            PaletteMode::PullRequests => PaletteMode::Issues,
+            PaletteMode::Issues => PaletteMode::TerminalOutput,
+            PaletteMode::TerminalOutput => PaletteMode::All,
         }
     }
 }
@@ -413,9 +491,29 @@ impl PaletteSession {
         self.apply_query()
     }
 
+    pub fn escape_empty_prefix(&mut self) -> Option<(PaletteMode, String)> {
+        (self.mode != PaletteMode::All && self.raw_query == self.mode.prefix())
+            .then(|| self.backspace())
+    }
+
     /// Cycle to the next mode, updating the raw_query prefix.
     pub fn cycle_mode(&mut self) -> (PaletteMode, String) {
-        let next = self.mode.cycle();
+        let next = if self.palette.is_main() {
+            self.mode.cycle()
+        } else {
+            match self.mode {
+                PaletteMode::All => PaletteMode::Worktrees,
+                PaletteMode::Worktrees => PaletteMode::Files,
+                PaletteMode::Files => PaletteMode::Content,
+                PaletteMode::Content => PaletteMode::Git,
+                PaletteMode::Git => PaletteMode::Symbols,
+                PaletteMode::Symbols => PaletteMode::Tasks,
+                PaletteMode::Tasks => PaletteMode::Tests,
+                PaletteMode::Tests => PaletteMode::Problems,
+                PaletteMode::Problems => PaletteMode::All,
+                _ => PaletteMode::All,
+            }
+        };
         // Strip the old prefix and prepend the new one.
         let (_, inner) = PaletteMode::parse(&self.raw_query);
         self.raw_query = format!("{}{}", next.prefix(), inner);
@@ -423,7 +521,12 @@ impl PaletteSession {
     }
 
     fn apply_query(&mut self) -> (PaletteMode, String) {
-        let (mode, inner) = PaletteMode::parse(&self.raw_query);
+        let (parsed_mode, parsed_inner) = PaletteMode::parse(&self.raw_query);
+        let (mode, inner) = if parsed_mode.source().is_some() && !self.palette.is_main() {
+            (PaletteMode::All, self.raw_query.as_str())
+        } else {
+            (parsed_mode, parsed_inner)
+        };
         if mode != self.mode {
             self.mode = mode;
             self.async_results.clear();
@@ -439,12 +542,15 @@ impl PaletteSession {
         if mode == PaletteMode::All {
             self.palette.set_query(inner.to_string());
             self.searching = false;
+        } else if let Some(source) = mode.source() {
+            self.palette.set_source_query(source, inner.to_string());
+            self.searching = false;
         }
         (mode, inner.to_string())
     }
 
     pub fn move_up(&mut self) {
-        if self.mode == PaletteMode::All {
+        if self.mode == PaletteMode::All || self.mode.source().is_some() {
             // Delegate to inner palette so selected_item() stays in sync.
             self.palette.move_up();
             self.selected = self.palette.selected_idx();
@@ -455,7 +561,7 @@ impl PaletteSession {
     }
 
     pub fn move_down(&mut self) {
-        if self.mode == PaletteMode::All {
+        if self.mode == PaletteMode::All || self.mode.source().is_some() {
             // Delegate to inner palette so selected_item() stays in sync.
             self.palette.move_down();
             self.selected = self.palette.selected_idx();
@@ -478,7 +584,13 @@ impl PaletteSession {
 
     fn visible_count(&self) -> usize {
         match self.mode {
-            PaletteMode::All => self.palette.matches().len(),
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => self.palette.matches().len(),
             PaletteMode::Worktrees => self.async_results.worktrees.len(),
             PaletteMode::Files => self.async_results.files.len(),
             PaletteMode::Content => self.async_results.content.len(),
@@ -493,7 +605,13 @@ impl PaletteSession {
     /// The dispatch key for the currently selected item, or `None`.
     pub fn selected_key(&self) -> Option<String> {
         match self.mode {
-            PaletteMode::All => self.palette.selected_item().map(|i| i.key.clone()),
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => self.palette.selected_item().map(|i| i.key.clone()),
             PaletteMode::Worktrees => self
                 .async_results
                 .worktrees
@@ -647,7 +765,8 @@ impl PaletteSession {
         const COLS: usize = 72;
         const MAX_ITEMS: usize = 8;
         let shown = self.visible_count().min(MAX_ITEMS);
-        let all_sections = if self.mode == PaletteMode::All {
+        let sectioned = self.mode == PaletteMode::All && self.palette.is_main();
+        let all_sections = if sectioned {
             let matches = self.palette.matches();
             let sources = [
                 thegn_core::palette_search::Source::Actions,
@@ -666,7 +785,6 @@ impl PaletteSession {
                         .iter()
                         .enumerate()
                         .filter(|(_, item)| crate::palette::palette_item_source(item) == source)
-                        .take(MAX_ITEMS)
                         .collect::<Vec<_>>();
                     (!rows.is_empty()).then_some((source, rows))
                 })
@@ -677,7 +795,7 @@ impl PaletteSession {
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
-            PaletteMode::All => shown + all_sections.len(),
+            PaletteMode::All if sectioned => shown + all_sections.len(),
             _ => shown,
         };
         let spec = LayerSpec {
@@ -745,19 +863,49 @@ impl PaletteSession {
 
         let rows_avail = inner.rows.saturating_sub(4);
         let mut row_y = inner.y + 2;
+        let mut rendered_hit_count = 0usize;
+        let mut all_offset = self.palette.scroll_offset();
+        if sectioned && rows_avail > 0 {
+            let selected = self.palette.selected_idx();
+            loop {
+                let visible_end = selected
+                    .saturating_add(1)
+                    .min(all_offset.saturating_add(MAX_ITEMS));
+                let visible_headers = all_sections
+                    .iter()
+                    .filter(|(_, rows)| {
+                        rows.iter()
+                            .any(|(index, _)| *index >= all_offset && *index < visible_end)
+                    })
+                    .count();
+                let needed_rows = visible_end
+                    .saturating_sub(all_offset)
+                    .saturating_add(visible_headers);
+                if needed_rows <= rows_avail || all_offset >= selected {
+                    break;
+                }
+                all_offset += 1;
+            }
+        }
 
         match self.mode {
-            PaletteMode::All => {
+            PaletteMode::All if sectioned => {
                 // Headers are presentation rows only; selection remains indexed
                 // over Palette matches so navigation never lands on a header.
                 let selected_idx = self.palette.selected_idx();
-                let offset = self.palette.scroll_offset();
-                let mut rendered_hits = 0usize;
+                let offset = all_offset;
                 'sections: for (source, rows) in &all_sections {
-                    let title = palette_section_label(*source);
-                    if row_y >= inner.y + 2 + rows_avail {
+                    let visible_rows = rows
+                        .iter()
+                        .filter(|(match_idx, _)| **match_idx >= offset)
+                        .collect::<Vec<_>>();
+                    if visible_rows.is_empty() {
+                        continue;
+                    }
+                    if rendered_hit_count >= MAX_ITEMS || row_y + 1 >= inner.y + 2 + rows_avail {
                         break;
                     }
+                    let title = palette_section_label(*source);
                     let header = seg(Tok::Slot(S::Ghost2), title).bold();
                     seg::draw_line(
                         surface,
@@ -768,11 +916,8 @@ impl PaletteSession {
                         panel,
                     );
                     row_y += 1;
-                    for (match_idx, item) in rows {
-                        if *match_idx < offset {
-                            continue;
-                        }
-                        if rendered_hits >= MAX_ITEMS || row_y >= inner.y + 2 + rows_avail {
+                    for (match_idx, item) in visible_rows {
+                        if rendered_hit_count >= MAX_ITEMS || row_y >= inner.y + 2 + rows_avail {
                             break 'sections;
                         }
                         draw_single_line_item(
@@ -781,11 +926,39 @@ impl PaletteSession {
                             row_y,
                             inner.cols,
                             &item.label,
-                            *match_idx == selected_idx,
+                            **match_idx == selected_idx,
                         );
                         row_y += 1;
-                        rendered_hits += 1;
+                        rendered_hit_count += 1;
                     }
+                }
+            }
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => {
+                let offset = self.palette.scroll_offset();
+                for (row, item) in self
+                    .palette
+                    .matches()
+                    .into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(rows_avail)
+                {
+                    draw_single_line_item(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &item.label,
+                        row == self.palette.selected_idx(),
+                    );
+                    row_y += 1;
+                    rendered_hit_count += 1;
                 }
             }
             PaletteMode::Worktrees => {
@@ -1037,13 +1210,25 @@ impl PaletteSession {
             let fy = inner.y + inner.rows - 2;
             seg::draw_line(surface, inner.x, fy, inner.cols, &rule, panel);
             let total = self.visible_count();
-            let count_str = if total > MAX_ASYNC_ITEMS {
-                let offset = if self.mode == PaletteMode::All {
-                    self.palette.scroll_offset()
+            let count_str = if sectioned {
+                let offset = all_offset;
+                let end = (offset + rendered_hit_count).min(total);
+                if rendered_hit_count == 0 {
+                    if total == 0 {
+                        "0 matches".to_string()
+                    } else {
+                        format!("0/{total}")
+                    }
+                } else {
+                    format!("{}-{}/{}", offset + 1, end, total)
+                }
+            } else if total > MAX_ASYNC_ITEMS {
+                let offset = if self.mode == PaletteMode::All || self.mode.source().is_some() {
+                    all_offset
                 } else {
                     self.scroll_offset
                 };
-                let end = (offset + MAX_ASYNC_ITEMS).min(total);
+                let end = (offset + rendered_hit_count).min(total);
                 format!("{}-{}/{}", offset + 1, end, total)
             } else if self.mode == PaletteMode::Content && !self.async_results.content_done {
                 format!("{total}+ matches")
@@ -1076,9 +1261,7 @@ fn palette_section_label(source: thegn_core::palette_search::Source) -> String {
         thegn_core::palette_search::Source::Worktrees => {
             crate::i18n_surface::PaletteText::SectionWorktrees
         }
-        thegn_core::palette_search::Source::Files => {
-            crate::i18n_surface::PaletteText::SectionFiles
-        }
+        thegn_core::palette_search::Source::Files => crate::i18n_surface::PaletteText::SectionFiles,
         thegn_core::palette_search::Source::TerminalOutput => {
             crate::i18n_surface::PaletteText::SectionTerminalOutput
         }
@@ -1091,9 +1274,7 @@ fn palette_section_label(source: thegn_core::palette_search::Source) -> String {
         thegn_core::palette_search::Source::Settings => {
             crate::i18n_surface::PaletteText::SectionSettings
         }
-        thegn_core::palette_search::Source::Help => {
-            crate::i18n_surface::PaletteText::SectionHelp
-        }
+        thegn_core::palette_search::Source::Help => crate::i18n_surface::PaletteText::SectionHelp,
     };
     crate::i18n_surface::palette(text)
 }
@@ -1625,6 +1806,14 @@ pub fn kick_palette_search(
         PaletteMode::All => {
             // Already updated synchronously in apply_query; nothing to do.
         }
+        PaletteMode::Actions
+        | PaletteMode::Help
+        | PaletteMode::Settings
+        | PaletteMode::PullRequests
+        | PaletteMode::Issues
+        | PaletteMode::TerminalOutput => {
+            // These modes filter the main palette's in-memory source snapshot.
+        }
         // The frecency opener: filled synchronously from the palette's own
         // frecency-ordered item list — no I/O, no worker.
         PaletteMode::Worktrees => {
@@ -1796,24 +1985,62 @@ mod tests {
     }
 
     #[test]
+    fn mode_parse_table_covers_all_prefixes_and_literal_leading_text() {
+        let cases = [
+            ("~value", PaletteMode::Worktrees, "value"),
+            (">value", PaletteMode::Files, "value"),
+            ("/ value", PaletteMode::Content, "value"),
+            ("@value", PaletteMode::Git, "value"),
+            ("#value", PaletteMode::Symbols, "value"),
+            ("!value", PaletteMode::Tasks, "value"),
+            ("$value", PaletteMode::Problems, "value"),
+            ("%value", PaletteMode::Tests, "value"),
+            (":value", PaletteMode::Actions, "value"),
+            ("?value", PaletteMode::Help, "value"),
+            ("=value", PaletteMode::Settings, "value"),
+            ("^value", PaletteMode::PullRequests, "value"),
+            ("&value", PaletteMode::Issues, "value"),
+            ("|value", PaletteMode::TerminalOutput, "value"),
+        ];
+        for (raw, expected_mode, expected_query) in cases {
+            assert_eq!(
+                PaletteMode::parse(raw),
+                (expected_mode, expected_query),
+                "{raw}"
+            );
+            assert_eq!(
+                PaletteMode::parse(&format!("{}{}", expected_mode.prefix(), expected_query)).0,
+                expected_mode
+            );
+        }
+        assert_eq!(PaletteMode::parse(" :value"), (PaletteMode::All, " :value"));
+        assert_eq!(PaletteMode::parse("*value"), (PaletteMode::All, "*value"));
+    }
+
+    #[test]
     fn mode_cycle() {
-        // The frecency opener sits right after All.
-        assert_eq!(PaletteMode::All.cycle(), PaletteMode::Worktrees);
+        // Actions follow All, then the frecency worktree opener.
+        assert_eq!(PaletteMode::All.cycle(), PaletteMode::Actions);
+        assert_eq!(PaletteMode::Actions.cycle(), PaletteMode::Worktrees);
         assert_eq!(PaletteMode::Worktrees.cycle(), PaletteMode::Files);
         // Symbols leads into the local providers before wrapping to All.
         assert_eq!(PaletteMode::Symbols.cycle(), PaletteMode::Tasks);
         assert_eq!(PaletteMode::Tasks.cycle(), PaletteMode::Tests);
         assert_eq!(PaletteMode::Tests.cycle(), PaletteMode::Problems);
-        assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::All);
+        assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::Help);
+        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::All);
         // The full cycle visits every mode exactly once and returns home.
         let mut seen = vec![PaletteMode::All];
         let mut m = PaletteMode::All;
-        for _ in 0..9 {
+        for _ in 0..15 {
             m = m.cycle();
             seen.push(m);
         }
         assert_eq!(seen.first(), seen.last());
-        assert_eq!(seen.len(), 10, "9 modes + wrap");
+        assert_eq!(seen.len(), 16, "15 modes + wrap");
+        for (index, mode) in seen[..15].iter().enumerate() {
+            assert!(!seen[..index].contains(mode), "duplicate mode {mode:?}");
+        }
     }
 
     #[test]
@@ -1932,8 +2159,49 @@ mod tests {
     }
 
     #[test]
+    fn escape_and_backspace_on_prefix_only_restore_all_before_dismissal() {
+        let mut session = PaletteSession::new_main(vec![crate::palette::PaletteItem::new(
+            "new-pane", "New pane",
+        )]);
+        session.push_char('?');
+        assert_eq!(
+            session.escape_empty_prefix(),
+            Some((PaletteMode::All, String::new()))
+        );
+        assert_eq!(session.mode, PaletteMode::All);
+
+        session.push_char(':');
+        assert_eq!(session.backspace(), (PaletteMode::All, String::new()));
+        assert_eq!(session.mode, PaletteMode::All);
+        assert_eq!(session.escape_empty_prefix(), None);
+    }
+
+    #[test]
+    fn source_prefix_lifts_all_mode_section_cap() {
+        let items = (0..7)
+            .map(|index| {
+                crate::palette::PaletteItem::new(format!("action-{index}"), "Needle action")
+            })
+            .collect();
+        let mut session = PaletteSession::new_main(items);
+        for ch in "needle".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.visible_count(), 6);
+        session.raw_query.insert(0, ':');
+        session.apply_query();
+        assert_eq!(session.mode, PaletteMode::Actions);
+        assert_eq!(session.visible_count(), 7);
+        session.move_down();
+        assert_eq!(session.selected_key().as_deref(), Some("action-1"));
+    }
+
+    #[test]
     fn palette_session_cycle_mode_updates_prefix() {
-        let mut s = PaletteSession::new(vec![]);
+        let mut s = PaletteSession::new_main(vec![]);
+        let (mode, _) = s.cycle_mode();
+        assert_eq!(mode, PaletteMode::Actions);
+        assert!(s.raw_query.starts_with(':'));
         let (mode, _) = s.cycle_mode();
         assert_eq!(mode, PaletteMode::Worktrees);
         assert!(s.raw_query.starts_with('~'));
@@ -2125,8 +2393,116 @@ mod tests {
             !text.contains("Terminal output"),
             "empty sections are omitted: {text}"
         );
-        assert!(!text.contains("Settings"), "empty sections are omitted: {text}");
+        assert!(
+            !text.contains("Settings"),
+            "empty sections are omitted: {text}"
+        );
         assert!(!text.contains("Help"), "empty sections are omitted: {text}");
+    }
+
+    #[test]
+    fn all_mode_scrolls_hits_across_sections_without_orphan_headers() {
+        let mut items = (0..6)
+            .map(|index| {
+                crate::palette::PaletteItem::new(
+                    format!("action-{index}"),
+                    format!("Action {index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("tab:worktree-{index}"),
+                format!("Worktree {index}"),
+            )
+        }));
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("open-file:file-{index}:1"),
+                format!("File {index}"),
+            )
+        }));
+        let mut session = PaletteSession::new_main(items);
+        for _ in 0..8 {
+            session.move_down();
+        }
+        assert_eq!(session.selected_key().as_deref(), Some("tab:worktree-2"));
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("Worktree 2"),
+            "selected row is in the viewport: {text}"
+        );
+
+        for _ in 0..5 {
+            session.move_down();
+        }
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("open-file:file-3:1")
+        );
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("File 3"),
+            "selected dispatch row is rendered: {text}"
+        );
+        assert!(
+            !text.contains("Actions"),
+            "fully scrolled sections have no orphan header: {text}"
+        );
+    }
+
+    #[test]
+    fn dedicated_picker_keeps_mixed_source_draw_and_selection_order() {
+        let mut session = PaletteSession::new(vec![
+            crate::palette::PaletteItem::new("profile:first", "First profile"),
+            crate::palette::PaletteItem::new("tab:second", "Second worktree"),
+            crate::palette::PaletteItem::new("open-file:third.rs:1", "Third file"),
+        ]);
+        assert_eq!(session.selected_key().as_deref(), Some("profile:first"));
+        session.move_down();
+        assert_eq!(session.selected_key().as_deref(), Some("tab:second"));
+        let mut surface = Surface::new(90, 24);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 24,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        let first = text
+            .find("First profile")
+            .expect("first picker row rendered");
+        let second = text
+            .find("Second worktree")
+            .expect("second picker row rendered");
+        let third = text.find("Third file").expect("third picker row rendered");
+        assert!(
+            first < second && second < third,
+            "picker keeps its original order: {text}"
+        );
     }
 
     #[test]
@@ -2152,6 +2528,51 @@ mod tests {
         assert_eq!(session.palette.query(), "a");
         assert_eq!(session.palette.selected_item().unwrap().key, selected);
         assert!(!session.db_pending);
+    }
+
+    #[test]
+    fn late_main_palette_source_keeps_selected_row_and_visible_position() {
+        let mut items = (0..5)
+            .map(|index| {
+                crate::palette::PaletteItem::new(
+                    format!("action-{index}"),
+                    format!("Action {index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("tab:worktree-{index}"),
+                format!("Worktree {index}"),
+            )
+        }));
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("open-file:file-{index}:1"),
+                format!("File {index}"),
+            )
+        }));
+        items.push(crate::palette::PaletteItem::new(
+            "issue:selected",
+            "Selected issue",
+        ));
+        let mut session = PaletteSession::new_main(items.clone());
+        for _ in 0..13 {
+            session.move_down();
+        }
+        let selected_key = session.selected_key();
+        let visible_row = session.palette.selected_idx() - session.palette.scroll_offset();
+        session.mark_db_pending("main".into(), 2);
+        items.push(crate::palette::PaletteItem::new(
+            "late-action",
+            "Late action",
+        ));
+        assert!(session.apply_db_items("main", 2, items));
+        assert_eq!(session.selected_key(), selected_key);
+        assert_eq!(
+            session.palette.selected_idx() - session.palette.scroll_offset(),
+            visible_row
+        );
     }
 
     #[test]

@@ -39,8 +39,12 @@ substring.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
-class. A leading `?` SHALL select help results only and lift the Help section
-cap; provider budgets still apply.
+class. Prefixes SHALL select one source: `:` Actions, `?` Help, `=` Settings,
+`^` PRs and CI, `&` Issues, and `|` Terminal output. A source prefix SHALL
+exclude every other source and lift that source's All-mode section cap;
+provider budgets still apply. A leading space and an unknown prefix character
+SHALL remain ordinary query text. Tab SHALL cycle through All and every
+prefix-routed mode, and the mode chip SHALL name the active source.
 
 All-mode results SHALL render in source sections, in the fixed merge order,
 with headers only for sections that contain hits. Section headers SHALL not be
@@ -56,6 +60,20 @@ selectable; the selected index SHALL continue to refer only to result rows.
 
 - **WHEN** the action query is empty
 - **THEN** actions remain in their existing input frecency order
+
+#### Scenario: Search one source without its All-mode cap
+
+- **WHEN** the user enters a source prefix and a query matching more than that
+  source's All-mode cap
+- **THEN** only that source's results are shown, up to its provider budget
+
+#### Scenario: Reset an empty prefix or dismiss All
+
+- **WHEN** the user presses Escape or Backspace while only a mode prefix is
+  present
+- **THEN** the palette returns to All mode with an empty query
+- **WHEN** the user presses Escape in All mode
+- **THEN** the palette closes and the underlying frame is restored unchanged
 
 ### Requirement: Prefix-routed search modes
 
