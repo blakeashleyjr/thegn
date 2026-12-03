@@ -88,13 +88,10 @@ impl Drop for StderrGuard {
 impl StderrGuard {
     /// Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     /// one-line crash notice reaches the user's terminal even though fd 2 now
-    /// points at the log file. Best-effort; the write in the closure ignores its
-    /// result so it can run during a panic unwind without risking a re-panic.
+    /// points at the log file. The hook handles write errors directly.
     pub fn register_crash_notice(&self) {
         if let Ok(fd) = nix::unistd::dup(&self.saved) {
-            thegn_core::log_trace::register_crash_notice(move |s: &str| {
-                let _ = nix::unistd::write(&fd, s.as_bytes()); // best-effort: crash notice: best-effort write during a panic; failure loses the notice
-            });
+            thegn_core::log_trace::register_crash_notice(std::fs::File::from(fd));
         }
     }
 }
@@ -114,7 +111,7 @@ pub struct TerminalRestore {
 }
 
 impl TerminalRestore {
-    pub fn restore(&self) {
+    pub fn restore(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         // Mouse reporting off (1006/1002), autowrap back on (?7h), reset
         // modifyOtherKeys (>4m), pop the kitty keyboard flags (<u), cursor
@@ -135,13 +132,20 @@ impl TerminalRestore {
         // without popping them. Leave the bytes.
         const SEQ: &[u8] =
             b"\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
-        let _ = nix::unistd::write(&self.tty, SEQ); // best-effort: terminal teardown: the tty drops anyway
+        let write_result = match nix::unistd::write(&self.tty, SEQ) {
+            Ok(written) if written == SEQ.len() => Ok(()),
+            Ok(_) => Err(std::io::Error::other("short terminal teardown write")),
+            Err(error) => Err(std::io::Error::other(error.to_string())),
+        };
         // SAFETY: `tcsetattr` on our own controlling-terminal fd with a termios
-        // we captured from it. Result ignored — this runs during a panic unwind
-        // and must not itself panic.
-        unsafe {
-            libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.cooked);
-        }
+        // we captured from it. Its error is returned to the hook/teardown caller.
+        let cooked_result =
+            if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.cooked) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
+        write_result.and(cooked_result)
     }
 }
 
@@ -212,6 +216,150 @@ mod terminal_teardown_tests {
         }
     }
 
+    #[test]
+    fn panic_notice_eio_child_case() {
+        if std::env::var_os("THEGN_PANIC_EIO_CHILD").is_none() {
+            return;
+        }
+        let (master, slave) = pty();
+        drop(slave);
+        // A PTY master with no open slave returns EIO on write.
+        thegn_core::log_trace::register_crash_notice(master);
+        thegn_core::log_trace::install_panic_hook();
+        let outcome = std::panic::catch_unwind(|| {
+            panic!("--token panic-secret-sentinel safe");
+        });
+        assert!(outcome.is_err(), "the original panic must continue");
+    }
+
+    #[test]
+    fn panic_notice_eio_does_not_replace_original_panic() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "platform::unix::terminal_teardown_tests::panic_notice_eio_child_case",
+                "--nocapture",
+            ])
+            .env("THEGN_PANIC_EIO_CHILD", "1")
+            .output()
+            .expect("run EIO child");
+        assert!(
+            output.status.success(),
+            "status={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--token ***redacted*** safe"), "{stderr}");
+        assert!(!stderr.contains("panic-secret-sentinel"), "{stderr}");
+    }
+
+    #[test]
+    fn fatal_ui_panic_child_case() {
+        if std::env::var_os("THEGN_FATAL_UI_CHILD").is_none() {
+            return;
+        }
+        let restore = super::capture_terminal_restore().expect("controlling tty restore");
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .expect("open controlling tty");
+        let mut raw = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut raw) }, 0);
+        unsafe { libc::cfmakeraw(&mut raw) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw) },
+            0
+        );
+        tty.write_all(b"\x1b[?1049h")
+            .expect("enter alternate screen");
+        thegn_core::log_trace::register_panic_restore(move || {
+            let _ = restore.restore();
+        });
+        thegn_core::log_trace::install_panic_hook();
+        panic!("--token panic-secret-sentinel safe");
+    }
+
+    #[test]
+    fn fatal_ui_panic_subprocess_restores_pty_and_exits_101() {
+        use std::os::unix::process::CommandExt as _;
+
+        let (mut master, slave) = pty();
+        let mut cooked = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut cooked) },
+            0
+        );
+        let child_tty = slave.as_raw_fd();
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "platform::unix::terminal_teardown_tests::fatal_ui_panic_child_case",
+                "--nocapture",
+            ])
+            .env("THEGN_FATAL_UI_CHILD", "1")
+            .stdin(slave.try_clone().expect("clone pty slave"))
+            .stdout(slave.try_clone().expect("clone pty slave"))
+            .stderr(slave.try_clone().expect("clone pty slave"));
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(child_tty, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = command.status().expect("run fatal UI child");
+        assert_eq!(status.code(), Some(101), "fatal UI panic exit code");
+        let mut restored = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut restored) },
+            0
+        );
+        assert_eq!(
+            cooked.c_lflag, restored.c_lflag,
+            "cooked local flags restored"
+        );
+        assert_eq!(
+            cooked.c_iflag, restored.c_iflag,
+            "cooked input flags restored"
+        );
+
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut output = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => output.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("read pty output: {error}"),
+            }
+        }
+        assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1049l"));
+        assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?2004l"));
+        assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
+        assert!(
+            output
+                .windows(b"--token ***redacted*** safe".len())
+                .any(|bytes| bytes == b"--token ***redacted*** safe")
+        );
+        assert!(
+            !output
+                .windows(b"panic-secret-sentinel".len())
+                .any(|bytes| bytes == b"panic-secret-sentinel")
+        );
+    }
+
     fn slave_path(slave: &std::fs::File) -> std::path::PathBuf {
         std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).unwrap()
     }
@@ -265,7 +413,9 @@ mod terminal_teardown_tests {
             0
         );
         fill_output(&slave);
-        bounded_call(move || restore.restore());
+        bounded_call(move || {
+            let _ = restore.restore();
+        });
         let mut restored = unsafe { std::mem::zeroed::<libc::termios>() };
         assert_eq!(
             unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut restored) },
@@ -381,7 +531,7 @@ mod terminal_teardown_tests {
         })
         .unwrap();
 
-        restore.restore();
+        restore.restore().expect("terminal restore succeeds");
         stop_send.send(()).unwrap();
         let output = bytes_receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1049l"));

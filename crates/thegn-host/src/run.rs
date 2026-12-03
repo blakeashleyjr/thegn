@@ -677,7 +677,9 @@ pub async fn main(
     let raw_restore_owned = term_restore.is_some();
     if let Some(r) = term_restore {
         let r = std::sync::Arc::new(r);
-        thegn_core::log_trace::register_panic_restore(move || r.restore());
+        thegn_core::log_trace::register_panic_restore(move || {
+            let _ = r.restore();
+        });
     }
     // Silence branded `msg::*` stderr writes (they'd paint over the frame) —
     // route them to the log/ring instead. Cleared on teardown below.

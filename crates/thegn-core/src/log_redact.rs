@@ -222,8 +222,9 @@ fn redact_delimited_fields(line: &str) -> String {
         let delimiter_len = delimiter.len_utf8();
         let before = &line[..delimiter_start];
         let field_start = before
-            .rfind(|ch: char| ch.is_whitespace() || "{[(,?&#;".contains(ch))
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rfind(|(_, ch)| ch.is_whitespace() || "{[(,?&#;".contains(*ch))
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
         let raw_key = before[field_start..].trim();
         let key = raw_key.trim_matches(|ch: char| ch == '"' || ch == '\'');
         if !is_sensitive_key(key) {
@@ -441,6 +442,14 @@ mod tests {
             redact_text_line(line),
             "WARN   keep this  --token ***redacted***  TOKEN=***redacted***"
         );
+    }
+
+    #[test]
+    fn text_line_redacts_secret_after_multibyte_whitespace() {
+        let line = "failed\u{2003}TOKEN=panic-secret-sentinel";
+        let redacted = redact_text_line(line);
+        assert!(redacted.contains("TOKEN=***redacted***"), "{redacted:?}");
+        assert!(!redacted.contains("panic-secret-sentinel"), "{redacted:?}");
     }
 
     #[test]
