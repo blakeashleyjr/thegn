@@ -229,3 +229,85 @@ fn yaml_1_2_keeps_the_unquoted_on_key_a_string() {
     assert!(!root.contains_key("true"));
     assert!(mapping_value(&workflow, "on").is_some_and(Value::is_object));
 }
+
+fn rust_test_names(directory: &std::path::Path, names: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            rust_test_names(&path, names)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(&path)?;
+            for (test_attribute, _) in source.match_indices("#[test]") {
+                let after_attribute = &source[test_attribute + "#[test]".len()..];
+                if let Some(function) = after_attribute
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("fn "))
+                {
+                    if let Some(name) = function.split_once('(').map(|(name, _)| name)
+                        && !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn launch_claims_ledger_test_references_exist() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ledger_path = root.join("docs/launch/claims.md");
+    let ledger = std::fs::read_to_string(&ledger_path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", ledger_path.display()));
+    let mut test_names = Vec::new();
+    rust_test_names(&root.join("crates"), &mut test_names)
+        .unwrap_or_else(|error| panic!("cannot scan Rust tests under crates: {error}"));
+
+    let mut rows = 0;
+    for line in ledger.lines().filter(|line| line.starts_with('|')) {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.get(1).is_some_and(|cell| *cell == "ID" || cell.starts_with("---")) {
+            continue;
+        }
+        assert_eq!(cells.len(), 6, "malformed claims ledger row: {line}");
+        rows += 1;
+        let claim_id = cells[1].trim_matches('`');
+        let claim = cells[2];
+        let evidence = cells[3];
+        let status = cells[4];
+        assert!(!claim_id.is_empty(), "claim row has no ID: {line}");
+        assert!(!claim.is_empty(), "claim {claim_id} has no copy wording");
+        match status {
+            "evidence-backed" => {
+                if let Some(test_id) = evidence.strip_prefix("test:") {
+                    let test_id = test_id.trim_matches('`');
+                    assert!(
+                        test_names.iter().any(|name| name == test_id),
+                        "claim {claim_id} cites missing Rust test `{test_id}`"
+                    );
+                } else if let Some(path) = evidence.strip_prefix("measurement:") {
+                    let measured_artifact = root.join(path.trim_matches('`'));
+                    assert!(
+                        measured_artifact.is_file(),
+                        "claim {claim_id} cites missing measurement `{}`",
+                        measured_artifact.display()
+                    );
+                } else {
+                    panic!("claim {claim_id} must cite a test or measurement; got `{evidence}`");
+                }
+            }
+            "cut" => assert!(
+                evidence.starts_with("cut:") || evidence == "—",
+                "cut claim {claim_id} must explain the cut disposition"
+            ),
+            other => panic!("claim {claim_id} has unsupported status `{other}`"),
+        }
+    }
+    assert!(rows > 0, "{} has no claim rows", ledger_path.display());
+}
