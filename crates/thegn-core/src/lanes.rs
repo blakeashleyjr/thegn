@@ -47,6 +47,15 @@ impl LaneState {
             Self::Done | Self::Failed | Self::Rejected | Self::Interrupted
         )
     }
+
+    /// Whether one attempt may move directly to `next`.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Queued, Self::Running | Self::Rejected)
+                | (Self::Running, Self::Done | Self::Failed | Self::Interrupted)
+        )
+    }
 }
 
 /// Minimal queued-job facts used by the deterministic next-lane policy.
@@ -114,5 +123,30 @@ mod tests {
             );
         }
         assert_eq!(LaneState::parse("unknown"), None);
+    }
+
+    #[test]
+    fn lane_attempt_transitions_allow_only_start_and_terminal_outcomes() {
+        use LaneState::*;
+        for (from, to) in [
+            (Queued, Running),
+            (Queued, Rejected),
+            (Running, Done),
+            (Running, Failed),
+            (Running, Interrupted),
+        ] {
+            assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
+        }
+        for terminal in [Done, Failed, Rejected, Interrupted] {
+            assert!(terminal.is_terminal());
+            for next in [Queued, Running, Done, Failed, Rejected, Interrupted] {
+                assert!(
+                    !terminal.can_transition_to(next),
+                    "{terminal:?} -> {next:?}"
+                );
+            }
+        }
+        assert!(!Queued.can_transition_to(Done));
+        assert!(!Running.can_transition_to(Queued));
     }
 }

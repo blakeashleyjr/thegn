@@ -9,7 +9,7 @@
 //! list-sessions` for sessions; this is a cache + history layer. rusqlite is
 //! bundled, so there's no system sqlite dependency.
 
-pub use crate::db_lanes::LaneRow;
+pub use crate::db_lanes::{LaneRow, NewLane};
 use crate::util;
 use anyhow::Result;
 use rusqlite::Connection;
@@ -1956,6 +1956,7 @@ impl Db {
                     crate::db_migrate::verify_v116_shape(&conn)?;
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
+                    crate::db_migrate::verify_v124_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2764,7 +2765,6 @@ impl Db {
             crate::db_migrate::verify_v118_schema(&conn)?;
             crate::db_migrate::verify_v121_schema(&conn)?;
             crate::db_migrate::verify_v123_schema(&conn)?;
-            crate::db_migrate::verify_v124_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
@@ -2772,7 +2772,6 @@ impl Db {
         crate::db_migrate::verify_v69_schema(&conn)?;
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
-        crate::db_migrate::verify_v124_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -2822,6 +2821,7 @@ impl Db {
         // OLD version on disk so the next open re-runs the (idempotent) steps
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
+            crate::db_migrate::verify_v124_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

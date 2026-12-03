@@ -26,6 +26,17 @@ priority and ascending row id, without depending on host I/O or database access.
 - **THEN** the policy refuses additional starts until running work falls below
   the new capacity
 
+### Requirement: Lane attempt transitions
+
+Core policy SHALL allow queued attempts to become running or rejected, and
+running attempts to become done, failed, or interrupted. Terminal attempts
+SHALL have no outgoing transitions.
+
+#### Scenario: Terminal attempts cannot transition
+
+- **WHEN** an attempt is in `done`, `failed`, `rejected`, or `interrupted`
+- **THEN** the policy refuses every further transition for that attempt
+
 ### Requirement: Lane queue CLI reads and writes durable rows
 
 `thegn fleet lanes add`, `list`, and `show` SHALL read or write the durable lane
@@ -36,4 +47,5 @@ CLI JSON output helper.
 
 - **WHEN** a user adds an issue and then lists or shows its returned id
 - **THEN** the stored queue identity, selections, priority, and queued state
-  are visible in the result
+  are visible in the result, and `show ID` includes the selected model,
+  reviewer, and base when set

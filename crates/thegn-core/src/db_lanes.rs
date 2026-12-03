@@ -51,34 +51,27 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRow> {
 const LANE_COLUMNS: &str = "id, queue, issue, model, reviewer, base, worktree, branch,
     state, dispatch_id, pgid, started_ms, ended_ms, attempt, brief_path, priority, created_ms";
 
+/// Fields for one queued lane attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLane<'a> {
+    pub queue: &'a str,
+    pub issue: &'a str,
+    pub model: Option<&'a str>,
+    pub reviewer: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub brief_path: Option<&'a str>,
+    pub priority: i64,
+}
+
 impl Db {
     /// Insert a queued lane attempt or return the existing (queue, issue, attempt) row.
     /// The boolean is true only when this call created the row.
-    pub fn add_lane(
-        &self,
-        queue: &str,
-        issue: &str,
-        model: Option<&str>,
-        reviewer: Option<&str>,
-        base: Option<&str>,
-        brief_path: Option<&str>,
-        priority: i64,
-    ) -> Result<(LaneRow, bool)> {
-        self.transaction_immediate(|db| {
-            db.add_lane_inner(queue, issue, model, reviewer, base, brief_path, priority)
-        })
+    pub fn add_lane(&self, input: NewLane<'_>) -> Result<(LaneRow, bool)> {
+        let issue = normalized_issue(input.issue)?;
+        self.transaction_immediate(|db| db.add_lane_inner(&input, &issue))
     }
 
-    fn add_lane_inner(
-        &self,
-        queue: &str,
-        issue: &str,
-        model: Option<&str>,
-        reviewer: Option<&str>,
-        base: Option<&str>,
-        brief_path: Option<&str>,
-        priority: i64,
-    ) -> Result<(LaneRow, bool)> {
+    fn add_lane_inner(&self, input: &NewLane<'_>, issue: &str) -> Result<(LaneRow, bool)> {
         let now = crate::util::now_ms();
         let inserted = self.conn().execute(
             "INSERT INTO lanes (queue, issue, model, reviewer, base, state, attempt,
@@ -86,13 +79,20 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0, ?6, ?7, ?8)
              ON CONFLICT(queue, issue, attempt) DO NOTHING",
             params![
-                queue, issue, model, reviewer, base, brief_path, priority, now
+                input.queue,
+                issue,
+                input.model,
+                input.reviewer,
+                input.base,
+                input.brief_path,
+                input.priority,
+                now
             ],
         )? == 1;
         if inserted {
             let lane_id: i64 = self.conn().query_row(
                 "SELECT id FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0",
-                params![queue, issue],
+                params![input.queue, issue],
                 |row| row.get(0),
             )?;
             self.conn().execute(
@@ -104,8 +104,19 @@ impl Db {
             format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
         let lane = self
             .conn()
-            .query_row(&sql, params![queue, issue], read_row)?;
+            .query_row(&sql, params![input.queue, issue], read_row)?;
         Ok((lane, inserted))
+    }
+
+    /// Look up the first attempt for one normalized issue in a queue.
+    pub fn lane_for_issue(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
+        let issue = normalized_issue(issue)?;
+        let sql =
+            format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
+        Ok(self
+            .conn()
+            .query_row(&sql, params![queue, issue], read_row)
+            .optional()?)
     }
 
     /// List every lane attempt, optionally restricted to one queue.
@@ -131,27 +142,45 @@ impl Db {
     }
 }
 
+fn normalized_issue(issue: &str) -> Result<String> {
+    let canonical = crate::pipeline_identity::canonical_issue_id(issue)?;
+    let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
+    let key = key.to_uppercase();
+    Ok(match provider {
+        Some(provider) => format!("{provider}:{key}"),
+        None => key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::db::Db;
+    use crate::db::{Db, NewLane};
 
     #[test]
     fn adding_same_queue_issue_attempt_returns_existing_row_once() {
         let db = Db::open_memory().unwrap();
         let (first, inserted) = db
-            .add_lane("default", "THE-2963", Some("coder"), None, None, None, 5)
+            .add_lane(NewLane {
+                queue: "default",
+                issue: "THE-2963",
+                model: Some("coder"),
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 5,
+            })
             .unwrap();
         assert!(inserted);
         let (again, inserted) = db
-            .add_lane(
-                "default",
-                "THE-2963",
-                Some("different"),
-                None,
-                None,
-                None,
-                9,
-            )
+            .add_lane(NewLane {
+                queue: "default",
+                issue: "THE-2963",
+                model: Some("different"),
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 9,
+            })
             .unwrap();
         assert!(!inserted);
         assert_eq!(again.id, first.id);
@@ -164,5 +193,65 @@ mod tests {
             .query_row("SELECT count(*) FROM lane_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(event_count, 1);
+    }
+
+    #[test]
+    fn equivalent_issue_spellings_share_one_attempt_and_event() {
+        let db = Db::open_memory().unwrap();
+        let (first, inserted) = db
+            .add_lane(NewLane {
+                queue: "default",
+                issue: "THE-2963",
+                model: None,
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 0,
+            })
+            .unwrap();
+        assert!(inserted);
+        for alias in ["the-2963", "THE-2963 "] {
+            let (row, inserted) = db
+                .add_lane(NewLane {
+                    queue: "default",
+                    issue: alias,
+                    model: None,
+                    reviewer: None,
+                    base: None,
+                    brief_path: None,
+                    priority: 0,
+                })
+                .unwrap();
+            assert!(!inserted);
+            assert_eq!(row.id, first.id);
+        }
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 1);
+        let events: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn persisted_lane_rows_survive_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lanes.db");
+        let db = Db::open_at(&path).unwrap();
+        let (row, inserted) = db
+            .add_lane(NewLane {
+                queue: "default",
+                issue: "THE-2963",
+                model: Some("coder"),
+                reviewer: None,
+                base: None,
+                brief_path: None,
+                priority: 1,
+            })
+            .unwrap();
+        assert!(inserted);
+        drop(db);
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(reopened.lane(row.id).unwrap(), Some(row));
     }
 }

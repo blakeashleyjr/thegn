@@ -3019,6 +3019,28 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
         [],
         |_| Ok(()),
     )?;
+    let unique_indexes = {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_list('lanes') WHERE \"unique\"=1")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut has_attempt_key = false;
+    for name in unique_indexes {
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns == ["queue", "issue", "attempt"] {
+            has_attempt_key = true;
+            break;
+        }
+    }
+    if !has_attempt_key {
+        anyhow::bail!("schema v124 lanes table is missing UNIQUE(queue, issue, attempt)");
+    }
     Ok(())
 }
 
