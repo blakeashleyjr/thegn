@@ -13,7 +13,7 @@
 
 use crate::config::{OnMissing, SandboxConfig};
 use crate::placement::{Placement, RuntimeProbe};
-use crate::sandbox::{Backend, backend_prefix, run_local_output};
+use crate::sandbox::{Backend, backend_prefix, output_and_stderr_with_timeout, run_local_output};
 
 /// Whether a resolve may degrade an unusable *explicit* backend into a walk of
 /// `backend_chain`.
@@ -696,6 +696,9 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     if backend == Backend::Bwrap && placement.is_local() {
         return bwrap_runtime_probe(crate::sandbox_userns::status());
     }
+    if backend == Backend::Systemd && placement.is_local() {
+        return systemd_runtime_probe();
+    }
     // Job Objects are OS APIs, not binaries on PATH — their presence is the OS
     // itself, so answer from the platform (never a PATH probe).
     if backend == Backend::WinJobObject {
@@ -711,8 +714,8 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     // (a stopped dockerd and an unstarted Apple `container` both pass a PATH
     // probe, get selected, and then fail every pane).
     //
-    // Backends with no liveness verb — systemd and the not-yet-verified smol/wsl —
-    // keep the PATH probe. Local bwrap is handled by its namespace proof above.
+    // Backends with no liveness verb and local namespace runtimes are handled by
+    // the dedicated probes above. Local bwrap is handled by its namespace proof.
     //
     // Deliberately NOT applied to remote placements: `probe_runtime` there is a
     // single bounded round-trip over ssh whose three-state answer distinguishes
@@ -738,6 +741,52 @@ fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimePr
         RuntimeProbe::Present
     } else {
         RuntimeProbe::Absent
+    }
+}
+
+/// Prove that `systemd-run --user` can launch a transient pty service, the mode
+/// used by the Systemd backend, rather than relying on an invalid scope probe.
+fn systemd_runtime_probe() -> RuntimeProbe {
+    systemd_runtime_probe_with("systemd-run")
+}
+
+fn systemd_runtime_probe_with(binary: &str) -> RuntimeProbe {
+    let argv = systemd_probe_argv(binary);
+    let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT)
+        .map(|(success, _, stderr)| (success, stderr));
+    systemd_probe_result(result)
+}
+
+/// Return captured evidence from a fresh bounded user-service probe when it
+/// failed. Presentation uses this to distinguish a missing user manager from
+/// an executable, spawn, or timeout failure.
+pub fn systemd_probe_failure_evidence() -> Option<String> {
+    let argv = systemd_probe_argv("systemd-run");
+    match output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT) {
+        Some((false, _, stderr)) if !stderr.trim().is_empty() => Some(stderr),
+        _ => None,
+    }
+}
+
+fn systemd_probe_argv(binary: &str) -> Vec<String> {
+    vec![
+        binary.to_string(),
+        "--user".to_string(),
+        "--pty".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        "--wait".to_string(),
+        "--".to_string(),
+        "/bin/true".to_string(),
+    ]
+}
+
+/// Convert one bounded `systemd-run --user` probe into backend availability.
+/// Kept pure so real systemd error text is covered without a user manager.
+fn systemd_probe_result(result: Option<(bool, String)>) -> RuntimeProbe {
+    match result {
+        Some((true, _)) => RuntimeProbe::Present,
+        Some((false, _)) | None => RuntimeProbe::Absent,
     }
 }
 
@@ -789,6 +838,66 @@ mod tests {
         );
         assert_eq!(
             bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::SetuidBwrap),
+            RuntimeProbe::Present
+        );
+    }
+
+    #[test]
+    fn systemd_user_scope_errors_make_backend_unavailable() {
+        for stderr in [
+            "Failed to connect to bus: No medium found",
+            "Failed to start transient scope unit: Unit user@1000.service not found",
+        ] {
+            assert_eq!(
+                systemd_probe_result(Some((false, stderr.into()))),
+                RuntimeProbe::Absent,
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            systemd_probe_result(Some((true, String::new()))),
+            RuntimeProbe::Present
+        );
+        assert_eq!(systemd_probe_result(None), RuntimeProbe::Absent);
+    }
+
+    #[test]
+    fn systemd_probe_uses_the_pty_service_launch_mode() {
+        let argv = systemd_probe_argv("fake-systemd-run");
+        assert_eq!(
+            argv,
+            [
+                "fake-systemd-run",
+                "--user",
+                "--pty",
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--",
+                "/bin/true",
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "--scope"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_probe_executes_a_shim_that_checks_the_launch_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("systemd-run");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n[ \"$1\" = --user ] && [ \"$2\" = --pty ] && [ \"$3\" = --quiet ] && [ \"$4\" = --collect ] && [ \"$5\" = --wait ] && [ \"$6\" = -- ] && [ \"$7\" = /bin/true ]\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).unwrap();
+
+        assert_eq!(
+            systemd_runtime_probe_with(shim.to_str().unwrap()),
             RuntimeProbe::Present
         );
     }

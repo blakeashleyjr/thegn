@@ -1355,6 +1355,13 @@
       "changes": [
         "bound-retention-growth"
       ]
+    },
+    {
+      "issue": "THE-3014",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "prove-bwrap-userns"
+      ]
     }
   ]
 }

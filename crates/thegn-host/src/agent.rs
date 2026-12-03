@@ -230,6 +230,64 @@ pub struct SandboxHalt {
     pub sealed_home: bool,
 }
 
+fn local_backend_failure(
+    requested: thegn_core::config::SandboxBackend,
+) -> Option<String> {
+    let backend = thegn_core::sandbox::Backend::from_config(requested)?;
+    match backend {
+        thegn_core::sandbox::Backend::Bwrap => {
+            use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "bwrap is not installed; install bubblewrap or use systemd/rootless Podman"
+                        .into(),
+                );
+            }
+            match thegn_core::sandbox_userns::status() {
+                UsernsStatus::Available | UsernsStatus::SetuidBwrap => None,
+                UsernsStatus::DisabledSysctl(key) => Some(format!(
+                    "bwrap user namespaces are disabled by `{key}`; enable them or use rootless Podman"
+                )),
+                UsernsStatus::AppArmorRestricted { .. } => Some(
+                    "AppArmor blocks bwrap user namespaces; install the bwrap user namespace profile or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::UidMapDenied) => Some(
+                    "bwrap could not set up its uid map (Permission denied); user namespaces are blocked by host/container policy, so enable them or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::NoPermissionNs) => Some(
+                    "bwrap was denied permission to create user namespaces; check AppArmor/container policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::RtmNewaddr) => Some(
+                    "bwrap could not create its network namespace; check host policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::Other(_)) | UsernsStatus::Unknown(_) => Some(
+                    "bwrap namespace probe failed; check host namespace policy or use rootless Podman".into(),
+                ),
+            }
+        }
+        thegn_core::sandbox::Backend::Systemd => {
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "systemd-run is not installed; install systemd or use bwrap/rootless Podman"
+                        .into(),
+                );
+            }
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if evidence.contains("failed to connect to bus")
+                || evidence.contains("no medium found")
+                || (evidence.contains("user@") && evidence.contains("not found"))
+            {
+                Some("systemd-run cannot reach this login's user manager; start the user manager or use bwrap/rootless Podman".into())
+            } else {
+                Some("systemd-run could not launch a user service; check the systemd user manager or use bwrap/rootless Podman".into())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn missing_ssh_client_halt(
     env_name: &str,
     placement: &str,
@@ -890,6 +948,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     let mut home_miss: Option<String> = None;
     let mut compose_miss: Option<String> = None;
     let mut missing_backend_tools = Vec::new();
+    let mut local_runtime_miss: Option<String> = None;
     // A provider placement resolves against its OWN location blob: a stale
     // Local `loc` (a DB row written while the provider had no transport) would
     // otherwise `cd` into the HOST worktree path on the remote.
@@ -1309,11 +1368,21 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         } else if candidate.backend == thegn_core::config::SandboxBackend::None {
             break;
         } else if explicit_choice {
-            anyhow::bail!(
-                "sandbox backend '{}' could not be resolved for {worktree}",
-                candidate.backend
-            );
+            let reason = local_backend_failure(candidate.backend)
+                .unwrap_or_else(|| format!("sandbox backend '{}' is unavailable", candidate.backend));
+            return Err(SandboxHalt {
+                env_name: env_name.clone(),
+                placement: placement_label.clone(),
+                reason: format!("{reason} for {worktree}"),
+                ask,
+                dormant: None,
+                sealed_home: sb.profile.hides_home(),
+            }
+            .into());
         } else if candidate.backend != thegn_core::config::SandboxBackend::Auto {
+            if local_runtime_miss.is_none() {
+                local_runtime_miss = local_backend_failure(candidate.backend);
+            }
             warnings.push(format!("sandbox {} unavailable", candidate.backend));
         }
     }
@@ -1393,7 +1462,9 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // a fallback preference; the floor admission below still applies.
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
         let reachable = sandbox::placement_reachable(&exec_placement, &sb.backend_chain);
-        let mut reason = crate::remote_sync::no_backend_reason(reachable, &warnings);
+        let mut reason = local_runtime_miss
+            .clone()
+            .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));
         missing_backend_tool_hints(&mut reason, &missing_backend_tools);
         // THE-2644: a local host with no ready backend (a clean Mac) names the
         // backends and their install/start fix, and always offers the explicit,

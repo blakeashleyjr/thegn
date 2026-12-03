@@ -6099,7 +6099,19 @@ fn sandbox_report(cfg: &Config) {
                 backend.label()
             );
         }
-        if let Some(remedy) = &row.remedy {
+        let specific_remedy = if row.backend == Backend::Bwrap
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
+            bwrap_probe_remedy(&thegn_core::sandbox_userns::status())
+        } else if row.backend == Backend::Systemd
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence();
+            systemd_probe_remedy(evidence.as_deref())
+        } else {
+            None
+        };
+        if let Some(remedy) = specific_remedy.as_ref().or(row.remedy.as_ref()) {
             outln!("    {:<16} {:<11} \u{21b3} {remedy}", "", "");
         }
         // After the remedy: an unverified backend can also be stopped, and the
@@ -6843,6 +6855,59 @@ fn local_backend_report(cfg: &Config) -> Vec<thegn_core::sandbox_support::Backen
         &Placement::Local,
         cfg_oci_runtime(cfg),
     )
+}
+
+/// Remediation for an installed bwrap whose live namespace probe failed.
+/// A PATH hit alone is not enough to make bwrap usable on hosts whose user
+/// namespaces are denied by container policy, sysctl, or AppArmor.
+fn bwrap_probe_remedy(status: &thegn_core::sandbox_userns::UsernsStatus) -> Option<String> {
+    use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+    match status {
+        UsernsStatus::Available | UsernsStatus::SetuidBwrap => None,
+        UsernsStatus::AppArmorRestricted { .. } => None,
+        UsernsStatus::DisabledSysctl(key) => Some(format!(
+            "bwrap user namespaces are disabled by `{key}`; enable unprivileged user namespaces or use rootless Podman"
+        )),
+        UsernsStatus::Denied(BwrapFailure::UidMapDenied) => Some(
+            "bwrap could not set up its uid map (Permission denied); user namespaces are blocked by host/container policy, so enable them or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::NoPermissionNs) => Some(
+            "bwrap was denied permission to create user namespaces; check AppArmor/container policy or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::RtmNewaddr) => Some(
+            "bwrap could not create its network namespace; check host policy or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::Other(stderr)) => Some(format!(
+            "bwrap namespace probe failed: {}; check host namespace policy or use rootless Podman",
+            sanitize_terminal_detail(stderr, 240)
+        )),
+        UsernsStatus::Unknown(reason) => Some(format!(
+            "bwrap namespace probe could not confirm support ({reason}); retry the probe or use rootless Podman"
+        )),
+    }
+}
+
+/// Explain why an installed systemd-run is unavailable to this login.
+fn systemd_probe_remedy(evidence: Option<&str>) -> Option<String> {
+    let detail = evidence?.to_ascii_lowercase();
+    let user_manager_failure = detail.contains("failed to connect to bus")
+        || detail.contains("no medium found")
+        || (detail.contains("user@") && detail.contains("not found"));
+    user_manager_failure.then(|| {
+        "systemd-run could not reach this login's user manager; start the user manager or use bwrap/rootless Podman".into()
+    })
+}
+
+fn sanitize_terminal_detail(detail: &str, max_chars: usize) -> String {
+    detail
+        .chars()
+        .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| *ch != '\u{1b}')
+        .take(max_chars)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Resolve the backend and class the local shell would actually enter.
@@ -8827,6 +8892,39 @@ agent = "plain-agent"
             isolation_of("podman", Some("crun")),
             Some(IsolationClass::SharedKernel)
         );
+    }
+
+    #[test]
+    fn doctor_gives_uid_map_remediation_for_denied_bwrap() {
+        let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
+            thegn_core::sandbox_userns::BwrapFailure::UidMapDenied,
+        ))
+        .expect("denied user namespace has a remedy");
+        assert!(remedy.contains("uid map (Permission denied)"), "{remedy}");
+        assert!(remedy.contains("rootless Podman"), "{remedy}");
+    }
+
+    #[test]
+    fn doctor_sanitizes_other_bwrap_probe_detail_for_terminal_output() {
+        let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
+            thegn_core::sandbox_userns::BwrapFailure::Other(
+                "bad\u{1b}[31m\nsecond line".into(),
+            ),
+        ))
+        .unwrap();
+        assert!(!remedy.contains('\u{1b}'));
+        assert!(!remedy.contains('\n'));
+        assert!(remedy.contains("bad [31m second line"), "{remedy}");
+    }
+
+    #[test]
+    fn doctor_explains_systemd_user_manager_only_for_matching_evidence() {
+        let remedy = systemd_probe_remedy(Some("Failed to connect to bus: No medium found"))
+            .expect("user manager failure evidence has a remedy");
+        assert!(remedy.contains("user manager"), "{remedy}");
+        assert!(remedy.contains("rootless Podman"), "{remedy}");
+        assert_eq!(systemd_probe_remedy(Some("unknown runtime error")), None);
+        assert_eq!(systemd_probe_remedy(None), None);
     }
 
     #[test]
