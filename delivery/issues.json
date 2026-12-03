@@ -1327,6 +1327,13 @@
       "changes": [
         "the-2817"
       ]
+    },
+    {
+      "issue": "THE-2970",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-merge-conflict-strategies"
+      ]
     }
   ]
 }

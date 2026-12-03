@@ -4701,6 +4701,13 @@ enabled = true      # preserve automatic seeding on worktree create/startup
 user_dirs = []      # e.g. ["~/.config/thegn/skills", "./team-skills"]
 exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 
+# Append-only path conflict strategies for integrate/merge operations.
+# The detailed form accepts optional dotted identity_key and sort_key values
+# for JSON arrays; when omitted, array entries use their whole value as identity.
+[merge.strategies]
+"delivery/*.json" = "json-array-union"
+"CHANGELOG.md" = "union"
+
 [merge_queue]
 enabled = true
 remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto the target;

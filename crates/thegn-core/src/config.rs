@@ -5617,6 +5617,8 @@ pub struct Config {
     /// registration, or an enqueue being forwarded to another host before a repo
     /// root exists).
     pub merge_queue: MergeQueueConfig,
+    /// `[merge]` — per-path append-only conflict resolution strategies.
+    pub merge: crate::config_merge::MergeConfig,
     /// `[pr_queue]` — watch queued pull requests on the forge, optionally fix
     /// blockers with an agent, and merge them once green. Off by default (it is
     /// the one part of the shell that makes network writes).
@@ -5845,6 +5847,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             serve: ServeConfig::default(),
             merge_queue: MergeQueueConfig::default(),
+            merge: crate::config_merge::MergeConfig::default(),
             pr_queue: PrQueueConfig::default(),
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),

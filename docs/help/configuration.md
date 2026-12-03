@@ -179,7 +179,8 @@ missing or unavailable; presence checks do not cache that result as absent.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.
-- `[merge_queue]`, `[pr_queue]`, `[autopilot]`, `[sandbox]`, `[limits]`,
+- `[merge]` path conflict strategies, `[merge_queue]`, `[pr_queue]`,
+  `[autopilot]`, `[sandbox]`, `[limits]`,
   `[share]`, `[forward]`, `[media]`, `[network]`, `[replay]`, `[lifecycle]` —
   optional feature groups.
 - `[lifecycle.snapshot]` stores hibernation artifacts locally by default or in
@@ -690,7 +691,7 @@ not having one.
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
 silently not applied: `[sandbox]` (and everything nested under it),
-`[database]`, `[remote]`, `[network]`, `[merge_queue]`, `[pr_queue]`,
+`[database]`, `[remote]`, `[network]`, `[merge]`, `[merge_queue]`, `[pr_queue]`,
 `[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
 `[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
 `[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
