@@ -475,18 +475,16 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
     };
     check("sandbox.git.deny_refs", &cfg.sandbox.git.deny_refs);
     for (name, profile) in &cfg.profiles {
-        if let Some(git) = &profile.sandbox.git {
-            if let Some(patterns) = &git.deny_refs {
+        if let Some(git) = &profile.sandbox.git
+            && let Some(patterns) = &git.deny_refs {
                 check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
             }
-        }
     }
     for (name, env) in &cfg.env {
-        if let Some(git) = &env.sandbox.git {
-            if let Some(patterns) = &git.deny_refs {
+        if let Some(git) = &env.sandbox.git
+            && let Some(patterns) = &git.deny_refs {
                 check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
             }
-        }
     }
     invalid
 }

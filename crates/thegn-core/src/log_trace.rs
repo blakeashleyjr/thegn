@@ -459,7 +459,7 @@ fn restore_owner_is_another_thread() -> bool {
     PANIC_RESTORE
         .get()
         .and_then(|slot| slot.lock().ok())
-        .and_then(|g| g.as_ref().map(|(owner, _)| owner.clone()))
+        .and_then(|g| g.as_ref().map(|(owner, _)| *owner))
         .is_some_and(|owner| owner != std::thread::current().id())
 }
 

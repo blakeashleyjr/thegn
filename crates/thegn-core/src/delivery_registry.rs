@@ -126,7 +126,7 @@ pub fn register(
     } else {
         entries.push(Value::Object(entry));
     }
-    entries.sort_by(|left, right| string_field(left, "change").cmp(&string_field(right, "change")));
+    entries.sort_by(|left, right| string_field(left, "change").cmp(string_field(right, "change")));
 
     let mut issue_entry = Map::new();
     issue_entry.insert("issue".into(), json!(registration.issue));
@@ -362,7 +362,7 @@ fn validate_index(value: &Value) -> Result<(), String> {
         if str_field(row, "summary", "summary")?.chars().count() < 20 { return Err("delivery summary must contain at least 20 characters".into()); }
         if let Some(date) = row.get("delivered_at") { validate_date(date.as_str().ok_or("delivered_at must be a string")?)?; }
         if let Some(path) = row.get("archive_path") { validate_archive_path(path.as_str().ok_or("archive_path must be a string")?)?; }
-        if let Some(reason) = row.get("untracked_rationale") { if reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("untracked_rationale must contain at least 20 characters".into()); } }
+        if let Some(reason) = row.get("untracked_rationale") && reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("untracked_rationale must contain at least 20 characters".into()); }
         let owners = row["owners"].as_array().ok_or("delivery owners must be an array")?;
         let mut seen_owners = BTreeSet::new();
         for owner in owners {
@@ -397,7 +397,7 @@ fn validate_issues(value: &Value) -> Result<(), String> {
             validate_change_name(name)?;
             if !change_names.insert(name) { return Err(format!("duplicate issue change {name:?}")); }
         }
-        if let Some(reason) = row.get("no_spec_rationale") { if reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("no_spec_rationale must contain at least 20 characters".into()); } }
+        if let Some(reason) = row.get("no_spec_rationale") && reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("no_spec_rationale must contain at least 20 characters".into()); }
     }
     Ok(())
 }

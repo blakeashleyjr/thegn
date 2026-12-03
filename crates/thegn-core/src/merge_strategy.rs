@@ -124,13 +124,12 @@ fn json_array_union_at_path(
         sort_order,
         "",
     )?;
-    if let Some(path) = array_path {
-        if !value_at_dotted_key(&merged, path).is_some_and(Value::is_array) {
+    if let Some(path) = array_path
+        && !value_at_dotted_key(&merged, path).is_some_and(Value::is_array) {
             return Err(format!(
                 "configured registry array {path:?} is missing or not an array"
             ));
         }
-    }
 
     let result = serde_json::to_string_pretty(&merged)
         .map_err(|error| format!("could not serialize merged JSON: {error}"))?

@@ -155,7 +155,7 @@ pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(|ch| ch == '\r' || ch == '\n');
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         if in_private_key {
             if trimmed.starts_with("-----END ") && trimmed.ends_with(" PRIVATE KEY-----") {
                 in_private_key = false;
