@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::config_enum;
+use crate::config::{config_enum, config_warn};
 
 config_enum! {
     /// Pure conflict strategy used for a configured path pattern.
@@ -30,6 +30,12 @@ pub struct MergeStrategyRule {
     /// Dotted JSON field used for stable output ordering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_key: Option<String>,
+    /// Dotted object field whose array is the registry governed by these keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_path: Option<String>,
+    /// Optional ordering mode; `issue-number` sorts `THE-N` identifiers by N.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -43,6 +49,10 @@ enum MergeStrategyRuleSchema {
         identity_key: Option<String>,
         #[serde(default)]
         sort_key: Option<String>,
+        #[serde(default)]
+        array_path: Option<String>,
+        #[serde(default)]
+        sort_order: Option<String>,
     },
 }
 
@@ -64,31 +74,65 @@ impl<'de> Deserialize<'de> for MergeStrategyRule {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Input {
-            Shorthand(MergeStrategyKind),
-            Detailed {
-                strategy: MergeStrategyKind,
-                #[serde(default)]
-                identity_key: Option<String>,
-                #[serde(default)]
-                sort_key: Option<String>,
-            },
+            Shorthand(String),
+            Detailed(DetailedRule),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DetailedRule {
+            strategy: String,
+            #[serde(default)]
+            identity_key: Option<String>,
+            #[serde(default)]
+            sort_key: Option<String>,
+            #[serde(default)]
+            array_path: Option<String>,
+            #[serde(default)]
+            sort_order: Option<String>,
         }
 
         match Input::deserialize(deserializer)? {
             Input::Shorthand(strategy) => Ok(Self {
-                strategy,
+                strategy: MergeStrategyKind::from_str_validated(&strategy)
+                    .map_err(serde::de::Error::custom)?,
                 identity_key: None,
                 sort_key: None,
+                array_path: None,
+                sort_order: None,
             }),
-            Input::Detailed {
-                strategy,
-                identity_key,
-                sort_key,
-            } => Ok(Self {
-                strategy,
-                identity_key,
-                sort_key,
-            }),
+            Input::Detailed(rule) => {
+                let DetailedRule {
+                    strategy,
+                    identity_key,
+                    sort_key,
+                    array_path,
+                    sort_order,
+                } = rule;
+                let strategy = MergeStrategyKind::from_str_validated(&strategy)
+                    .map_err(serde::de::Error::custom)?;
+                if sort_order
+                    .as_deref()
+                    .is_some_and(|value| value != "issue-number")
+                {
+                    return Err(serde::de::Error::custom(
+                        "sort_order must be \"issue-number\"",
+                    ));
+                }
+                if array_path.is_none()
+                    && (identity_key.is_some() || sort_key.is_some() || sort_order.is_some())
+                {
+                    return Err(serde::de::Error::custom(
+                        "array_path is required when JSON identity or sorting options are set",
+                    ));
+                }
+                Ok(Self {
+                    strategy,
+                    identity_key,
+                    sort_key,
+                    array_path,
+                    sort_order,
+                })
+            }
         }
     }
 }
@@ -103,6 +147,16 @@ pub struct MergeConfig {
 }
 
 impl MergeConfig {
+    /// Whether this trusted per-repository layer contributes any rules.
+    pub fn is_empty(&self) -> bool {
+        self.strategies.is_empty()
+    }
+
+    /// Overlay repository rules on top of the profile-wide defaults.
+    pub fn apply(self, base: &mut Self) {
+        base.strategies.extend(self.strategies);
+    }
+
     /// Return the most-specific matching rule for a repository-relative path.
     ///
     /// Patterns support `*` for any number of characters within one path
@@ -110,59 +164,15 @@ impl MergeConfig {
     pub fn strategy_for(&self, path: &str) -> Option<&MergeStrategyRule> {
         self.strategies
             .iter()
-            .filter(|(pattern, _)| path_pattern_matches(pattern, path))
-            .max_by_key(|(pattern, _)| pattern_specificity(pattern))
+            .filter(|(pattern, _)| crate::pipeline_chunk::glob_match(pattern, path))
+            .max_by_key(|(pattern, _)| {
+                (
+                    usize::from(!pattern.contains('*')),
+                    pattern_specificity(pattern),
+                )
+            })
             .map(|(_, rule)| rule)
     }
-}
-
-fn path_pattern_matches(pattern: &str, path: &str) -> bool {
-    let pattern_parts = pattern.split('/').collect::<Vec<_>>();
-    let path_parts = path.split('/').collect::<Vec<_>>();
-    let mut p = 0;
-    let mut q = 0;
-    while p < pattern_parts.len() && q < path_parts.len() {
-        if pattern_parts[p] == "**" {
-            if p + 1 == pattern_parts.len() {
-                return true;
-            }
-            let suffix = &pattern_parts[p + 1..];
-            return (q..=path_parts.len()).any(|start| {
-                suffix.len() <= path_parts.len() - start
-                    && suffix
-                        .iter()
-                        .zip(&path_parts[start..])
-                        .all(|(pattern, path)| component_matches(pattern, path))
-            });
-        }
-        if !component_matches(pattern_parts[p], path_parts[q]) {
-            return false;
-        }
-        p += 1;
-        q += 1;
-    }
-    p == pattern_parts.len() && q == path_parts.len()
-}
-
-fn component_matches(pattern: &str, value: &str) -> bool {
-    let mut remaining = value;
-    let mut pieces = pattern.split('*').peekable();
-    if let Some(first) = pieces.next() {
-        if !remaining.starts_with(first) {
-            return false;
-        }
-        remaining = &remaining[first.len()..];
-    }
-    while let Some(piece) = pieces.next() {
-        if pieces.peek().is_none() && piece.is_empty() {
-            return true;
-        }
-        let Some(index) = remaining.find(piece) else {
-            return false;
-        };
-        remaining = &remaining[index + piece.len()..];
-    }
-    pattern.ends_with('*') || remaining.is_empty()
 }
 
 fn pattern_specificity(pattern: &str) -> (usize, std::cmp::Reverse<usize>) {
@@ -185,7 +195,7 @@ mod tests {
             r#"
                 [strategies]
                 "delivery/*.json" = "json-array-union"
-                "delivery/index.json" = { strategy = "json-array-union", identity_key = "change", sort_key = "change" }
+                "delivery/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "change", sort_key = "change" }
                 "CHANGELOG.md" = "union"
             "#,
         )
@@ -197,6 +207,7 @@ mod tests {
         assert_eq!(index.strategy, MergeStrategyKind::JsonArrayUnion);
         assert_eq!(index.identity_key.as_deref(), Some("change"));
         assert_eq!(index.sort_key.as_deref(), Some("change"));
+        assert_eq!(index.array_path.as_deref(), Some("entries"));
         assert_eq!(
             config
                 .strategy_for("delivery/issues.json")
@@ -231,6 +242,36 @@ mod tests {
     }
 
     #[test]
+    fn path_globs_are_component_bounded_and_exact_paths_win() {
+        let config: MergeConfig = toml::from_str(
+            r#"
+                [strategies]
+                "**/CHANGELOG.md" = "union"
+                "CHANGELOG.md" = "json-array-union"
+                "delivery/**/index.json" = "union"
+                "delivery/*.json" = "json-array-union"
+            "#,
+        )
+        .expect("strategy globs parse");
+        assert_eq!(
+            config.strategy_for("CHANGELOG.md").unwrap().strategy,
+            MergeStrategyKind::JsonArrayUnion
+        );
+        assert!(
+            config
+                .strategy_for("delivery/index.json/extra.toml")
+                .is_none()
+        );
+        assert_eq!(
+            config
+                .strategy_for("delivery/example.json.json")
+                .unwrap()
+                .strategy,
+            MergeStrategyKind::JsonArrayUnion
+        );
+    }
+
+    #[test]
     fn config_root_parses_merge_strategy_rules() {
         let config: crate::config::Config = toml::from_str(
             r#"
@@ -246,6 +287,80 @@ mod tests {
                 .strategy_for("delivery/index.json")
                 .map(|rule| rule.strategy),
             Some(MergeStrategyKind::JsonArrayUnion)
+        );
+    }
+
+    #[test]
+    fn detailed_rules_reject_unknown_options_and_strategies() {
+        assert!(
+            toml::from_str::<MergeConfig>(
+                r#"
+                [strategies]
+                "*.json" = { strategy = "json-array-union", sort_kye = "change" }
+            "#
+            )
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<MergeConfig>(
+                r#"
+                [strategies]
+                "*.json" = { strategy = "json-array-union", identity_key = "issue" }
+            "#
+            )
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<MergeConfig>(
+                r#"
+                [strategies]
+                "*.json" = "guess"
+            "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn trusted_workspace_merge_rules_are_repository_specific() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+                [workspace.alpha]
+                repo_path = "/repos/alpha"
+                [workspace.alpha.merge.strategies]
+                "CHANGELOG.md" = "union"
+
+                [workspace.beta]
+                repo_path = "/repos/beta"
+                [workspace.beta.merge.strategies]
+                "CHANGELOG.md" = "json-array-union"
+            "#,
+        )
+        .expect("trusted workspace strategy rules parse");
+        assert_eq!(
+            config
+                .repo_merge(std::path::Path::new("/repos/alpha"))
+                .strategy_for("CHANGELOG.md")
+                .unwrap()
+                .strategy,
+            MergeStrategyKind::Union
+        );
+        assert_eq!(
+            config
+                .repo_merge(std::path::Path::new("/repos/beta"))
+                .strategy_for("CHANGELOG.md")
+                .unwrap()
+                .strategy,
+            MergeStrategyKind::JsonArrayUnion
+        );
+        assert!(
+            toml::from_str::<crate::config::Config>(
+                r#"
+                [workspace.alpha.merge.strategies]
+                "*.json" = "mystery"
+            "#
+            )
+            .is_err()
         );
     }
 }
