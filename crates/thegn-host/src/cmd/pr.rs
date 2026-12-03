@@ -285,14 +285,20 @@ fn print_summary(p: &PrPanel) {
         PanelState::NotAuthenticated => outln!("forge not authenticated (run: gh auth login)"),
         PanelState::NoPr => outln!(
             "branch '{}': no PR yet  (create: thegn pr create)",
-            p.branch
+            thegn_core::terminal_text::display_text(&p.branch)
         ),
         PanelState::RateLimited => outln!("forge API rate limited; try again shortly"),
         PanelState::Offline => outln!("forge unreachable (network error)"),
         PanelState::Error { message } => outln!("error: {message}"),
         PanelState::Pr(pr) => {
             let draft = if pr.is_draft { " (draft)" } else { "" };
-            outln!("#{} {}{}  [{}]", pr.number, pr.title, draft, pr.state);
+            outln!(
+                "#{} {}{}  [{}]",
+                pr.number,
+                thegn_core::terminal_text::display_text(&pr.title),
+                draft,
+                thegn_core::terminal_text::display_text(&pr.state)
+            );
             outln!(
                 "  checks: {} ok / {} failed / {} pending   review: {}",
                 pr.checks.passed,

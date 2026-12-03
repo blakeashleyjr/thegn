@@ -239,7 +239,7 @@ pub fn parse_graphql_pr(resp: &Value, worktree: &str, branch: &str, now: i64) ->
     let mut panel = PrPanel::from_result(
         parse_graphql_pr_status(resp),
         worktree.to_string(),
-        branch.to_string(),
+        thegn_core::terminal_text::display_text(branch).into_owned(),
     );
     panel.fetched_at = now;
     panel
@@ -358,10 +358,10 @@ fn parse_graphql_pr_status_for(
                     "matched PR omitted its number".into(),
                 ))?;
             let s = |k: &str| {
-                node.get(k)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
+                thegn_core::terminal_text::display_text(
+                    node.get(k).and_then(Value::as_str).unwrap_or(""),
+                )
+                .into_owned()
             };
             let rollup = node
                 .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
@@ -388,7 +388,7 @@ fn parse_graphql_pr_status_for(
                 review_decision: node
                     .get("reviewDecision")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(|text| thegn_core::terminal_text::display_text(text).into_owned()),
                 status_check_rollup: rollup,
                 checks: Default::default(),
             };
@@ -1477,6 +1477,29 @@ mod tests {
             other => panic!("expected Pr, got {other:?}"),
         }
         assert_eq!(panel.fetched_at, 7);
+    }
+
+    #[test]
+    fn graphql_pr_sanitizes_hostile_title_and_branch_before_json_serialization() {
+        let hostile = "title\nforged\u{202e}";
+        let resp = serde_json::json!({
+          "data": { "repository": { "pullRequests": { "nodes": [{
+            "number": 42, "title": hostile, "state": "OPEN",
+            "url": "https://github.com/x/y/pull/42", "isDraft": false,
+            "headRefName": "feat\u{202e}ure", "baseRefName": "main",
+            "headRepository": {"nameWithOwner": "x/y"}
+          }]}}}
+        });
+        let panel = parse_graphql_pr(&resp, "/wt", "feat\nbranch", 7);
+        let PanelState::Pr(pr) = &panel.state else {
+            panic!("expected PR panel");
+        };
+        assert_eq!(pr.title, "title\u{FFFD}forged");
+        assert_eq!(pr.head_ref_name, "feat\u{FFFD}ure");
+        assert_eq!(panel.branch, "feat\u{FFFD}branch");
+        let json = serde_json::to_string(&panel).unwrap();
+        assert!(!json.contains('\n'));
+        assert!(!json.contains('\u{202e}'));
     }
 
     #[test]

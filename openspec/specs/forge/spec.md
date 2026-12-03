@@ -4,6 +4,19 @@
 
 The forge seam: pull requests, reviews, checks, issues and caller identity on a git hosting service, behind one object-safe `Forge` trait. GitHub is served by a native (GraphQL over the shared tracker HTTP client) → `gh` CLI ladder; forges are routed per origin host; host code never calls a vendor CLI directly (enforced by `just lint`).
 
+### Requirement: Forge text is safe at terminal and JSON boundaries
+
+Untrusted PR titles and branch names SHALL pass through the shared terminal
+text sanitizer before human-readable output or serialization into terminal-facing
+JSON. Control characters that can split rows SHALL become visible replacement
+characters, and bidi/invisible formatting controls SHALL be removed.
+
+#### Scenario: A PR title contains control and bidi characters
+
+- **WHEN** a forge returns a PR title or branch with control or bidi characters
+- **THEN** terminal and JSON output contains sanitized text with stable display
+  width and no injected terminal lines
+
 ## Requirements
 
 ### Requirement: One forge trait
