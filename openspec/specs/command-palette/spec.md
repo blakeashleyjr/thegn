@@ -24,6 +24,30 @@ A keybind SHALL open a fuzzy command palette that searches bound actions, launch
 - **WHEN** the user selects an action result
 - **THEN** that action runs
 
+### Requirement: Class-ranked action search with snapshot providers
+
+Palette search providers SHALL query in-memory snapshots through the
+substrate-free core search contract. Non-empty action queries SHALL rank exact
+label matches, label prefixes, word prefixes, then fuzzy subsequences, with
+frecency breaking ties only within a class. Empty action queries SHALL retain
+their input frecency order. The section merge SHALL use the fixed order
+Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
+with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
+be suppressed when an action or worktree has a word-prefix or better match.
+Terminal output and issue body matches SHALL require a literal smart-case
+substring.
+
+#### Scenario: Find a common action before fuzzy matches
+
+- **WHEN** the user searches actions for `new pane` or `split`
+- **THEN** the matching new-pane or split action ranks before lower-class
+  matches, regardless of frecency
+
+#### Scenario: Preserve empty-query action order
+
+- **WHEN** the action query is empty
+- **THEN** actions remain in their existing input frecency order
+
 ### Requirement: Prefix-routed search modes
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.

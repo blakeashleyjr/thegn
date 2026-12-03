@@ -44,15 +44,6 @@ impl PaletteItem {
         self.search = search.into();
         self
     }
-
-    /// The fuzzy-match haystack: the visible label plus any hidden search terms.
-    fn haystack(&self) -> String {
-        if self.search.is_empty() {
-            self.label.clone()
-        } else {
-            format!("{} {}", self.label, self.search)
-        }
-    }
 }
 
 /// Order palette items by frecency for the empty-query view: items seen in
@@ -256,19 +247,20 @@ impl Palette {
     }
 
     fn recompute(&mut self) {
-        if self.query.trim().is_empty() {
-            self.matches = (0..self.items.len()).collect();
-            return;
-        }
-        // Rank against label + hidden search terms (synonyms/alternate names), so
-        // e.g. "fullscreen" surfaces "Toggle zoom". Only the label is ever drawn.
-        let haystacks: Vec<String> = self.items.iter().map(|it| it.haystack()).collect();
-        let refs: Vec<&str> = haystacks.iter().map(|s| s.as_str()).collect();
-        // neo_frizbee fuzzy rank (best-first); indices map straight back to items.
-        self.matches = crate::fff_backend::fuzzy_rank(&self.query, &refs)
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect();
+        let query = thegn_core::palette_search::Query::new(self.query.clone());
+        let hits = self
+            .items
+            .iter()
+            .map(|item| {
+                thegn_core::palette_search::Hit::new(
+                    thegn_core::palette_search::Source::Actions,
+                    item.key.clone(),
+                    item.label.clone(),
+                )
+                .with_detail(item.search.clone())
+            })
+            .collect::<Vec<_>>();
+        self.matches = thegn_core::palette_search::rank_action_indices(&query, &hits);
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
         }
@@ -1549,6 +1541,24 @@ mod tests {
         assert!(
             !p.matches().is_empty(),
             "subsequence should match something"
+        );
+    }
+
+    #[test]
+    fn action_ranker_puts_new_pane_first_and_matches_split() {
+        let cfg = thegn_core::config::Config::default();
+        let mut palette = Palette::new(build_command_palette_items(&cfg));
+        palette.set_query("new pane");
+        assert_eq!(
+            palette.matches().first().map(|item| item.key.as_str()),
+            Some("new-pane")
+        );
+        palette.set_query("split");
+        assert!(
+            palette
+                .matches()
+                .first()
+                .is_some_and(|item| item.key.starts_with("split-"))
         );
     }
 
