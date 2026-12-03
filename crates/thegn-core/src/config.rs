@@ -1667,6 +1667,10 @@ pub struct ClipboardConfig {
     /// any register rows left by an earlier build are deleted at startup. Copied
     /// text can carry secrets, so retention on disk is opt-in.
     pub persist_registers: bool,
+    /// Allow pane OSC 52 sets to write the outer terminal clipboard. Default
+    /// `false`: enabling this is explicit user consent for pane output to
+    /// change the clipboard; OSC 52 reads remain unsupported.
+    pub allow_pane_writes: bool,
 }
 
 impl Default for ClipboardConfig {
@@ -1677,6 +1681,7 @@ impl Default for ClipboardConfig {
             remote_dir: "~/.cache/thegn/paste".to_string(),
             keep_hours: 24,
             persist_registers: false,
+            allow_pane_writes: false,
         }
     }
 }

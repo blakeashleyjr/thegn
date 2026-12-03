@@ -660,18 +660,20 @@ fn clipboard_defaults_are_on_with_a_10mib_cap() {
         !c.persist_registers,
         "copied text stays out of the DB by default"
     );
+    assert!(!c.allow_pane_writes, "pane clipboard writes are opt-in");
 }
 
 #[test]
 fn parses_clipboard_table() {
     let cfg: Config = toml::from_str(
-        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\n",
+        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\nallow_pane_writes = true\n",
     )
     .unwrap();
     assert!(!cfg.clipboard.image_paste);
     assert_eq!(cfg.clipboard.max_image_bytes, 2048);
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
+    assert!(cfg.clipboard.allow_pane_writes);
     let on: Config = toml::from_str("[clipboard]\npersist_registers = true\n").unwrap();
     assert!(on.clipboard.persist_registers);
 }

@@ -757,8 +757,8 @@ pub(crate) fn prune_output_degraded(
 }
 
 /// One pane's (possibly coalesced) output buffer: feed the emulator, answer
-/// terminal queries, forward OSC passthrough, route the drawer control
-/// channel, and mark pane damage. Moved verbatim from the run.rs drain
+/// terminal queries, gate pane OSC 52 writes on configured consent, route the
+/// drawer control channel, and mark pane damage. Moved verbatim from the run.rs drain
 /// (adapted to `ctx` borrows; per-chunk work now runs once per merged buffer).
 fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bool) {
     // First output ⇒ THE-213 retire: the pane's spawn card (and, on the next
@@ -793,7 +793,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
     }
     if let Some(p) = ctx.panes.table.get_mut(&id) {
         if admit_generation {
-            p.clipboard.feed(b);
+            feed_pane_clipboard_output(&mut p.clipboard, b, &ctx.current_config.clipboard);
         }
         // First real output ⇒ this worktree's shell is live; drop its loading
         // splash (by owner, so a background worktree that finished while away
@@ -955,6 +955,17 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         *ctx.need_relayout = true;
         *ctx.dirty = true;
     }
+}
+
+/// Feed pane OSC 52 output using the explicit opt-in in `[clipboard]`.
+/// The default config denies pane writes; host copy actions use their own
+/// explicit user-gesture path.
+fn feed_pane_clipboard_output(
+    clipboard: &mut crate::queries::clipboard::Clipboard,
+    bytes: &[u8],
+    config: &thegn_core::config::ClipboardConfig,
+) {
+    clipboard.feed(bytes, config.allow_pane_writes);
 }
 
 /// Pure exit classification for [`handle_exit`]: an *agent session exit* is a
@@ -1942,6 +1953,20 @@ mod tests {
     use thegn_core::store::NotificationStore;
 
     #[test]
+    fn pane_output_drain_requires_clipboard_write_consent() {
+        let output = b"\x1b]52;c;U0VDUkVU\x07";
+        let mut clipboard = crate::queries::clipboard::Clipboard::default();
+        let denied = thegn_core::config::ClipboardConfig::default();
+        feed_pane_clipboard_output(&mut clipboard, output, &denied);
+        assert!(!clipboard.has_pending(), "default config is not consent");
+
+        let mut consented = thegn_core::config::ClipboardConfig::default();
+        consented.allow_pane_writes = true;
+        feed_pane_clipboard_output(&mut clipboard, output, &consented);
+        assert!(clipboard.has_pending(), "explicit opt-in admits a valid set");
+    }
+
+    #[test]
     fn clean_rerun_supersedes_failure() {
         let db = Db::open_memory().unwrap();
         db.put_notification("process_failed", "make", "failed", "/wt/a")
@@ -2516,7 +2541,7 @@ mod tests {
             fg: (1, 2, 3),
             bg: (4, 5, 6),
         };
-        clipboard.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;");
+        clipboard.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;", true);
         clipboard.submit(Err);
         assert!(
             query_parser
@@ -2535,7 +2560,7 @@ mod tests {
             query_parser.feed(b"\x1b[5n", (4, 9), (24, 80), colors),
             b"\x1b[0n"
         );
-        clipboard.feed(b"eQ==\x07");
+        clipboard.feed(b"eQ==\x07", true);
         let mut stale = Vec::new();
         clipboard.submit(|bytes| {
             stale = bytes;
@@ -2550,10 +2575,10 @@ mod tests {
         assert_eq!(new, 1);
         let current = backlog.generations[&1];
         if old == current {
-            clipboard.feed(&first);
+            clipboard.feed(&first, true);
         }
         if new == current {
-            clipboard.feed(&second);
+            clipboard.feed(&second, true);
         }
         let mut admitted = Vec::new();
         clipboard.submit(|bytes| {
@@ -2881,13 +2906,13 @@ mod tests {
     fn reset_terminal_streams_reports_a_discarded_pending_clipboard_set() {
         let mut clipboard = crate::queries::clipboard::Clipboard::default();
         let mut query_parser = crate::queries::QueryParser::default();
-        clipboard.feed(b"\x1b]52;c;eA==\x07");
+        clipboard.feed(b"\x1b]52;c;eA==\x07", true);
         clipboard.submit(Err);
 
         assert!(reset_terminal_streams(&mut clipboard, &mut query_parser));
         assert!(!reset_terminal_streams(&mut clipboard, &mut query_parser));
 
-        clipboard.feed(b"\x1b]52;c;");
+        clipboard.feed(b"\x1b]52;c;", true);
         assert!(!reset_terminal_streams(&mut clipboard, &mut query_parser));
     }
 

@@ -185,7 +185,10 @@ hooks read-only.
 
 ## Terminal channels
 
-⚠ A pane can set your clipboard with OSC 52.
+Pane output cannot read the outer clipboard with OSC 52. Pane writes are denied
+by default; `[clipboard] allow_pane_writes = true` is explicit consent to let
+pane output change the outer clipboard. Host copy actions send their own write
+after an explicit user gesture.
 
 ## Documented residual risks
 
