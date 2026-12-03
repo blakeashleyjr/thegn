@@ -646,10 +646,13 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
 pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
     let first_error = |body: &[u8]| {
         let body = std::str::from_utf8(body).ok()?;
-        config_validate::validate_diagnostics(body)
-            .into_iter()
-            .find(|diagnostic| diagnostic.severity == config_validate::ValidationSeverity::Error)
-            .map(|diagnostic| diagnostic.message)
+        config_validate::validate_diagnostics_with_policy(
+            body,
+            config_validate::UnknownKeys::RejectSecurityRelevant,
+        )
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == config_validate::ValidationSeverity::Error)
+        .map(|diagnostic| safe_validation_diagnostic(&diagnostic.message))
     };
     for (label, source) in [
         ("config file", Some(inputs.base)),
@@ -713,6 +716,27 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         }
     }
     None
+}
+
+fn safe_validation_diagnostic(message: &str) -> String {
+    if let Some((prefix, _)) = message.split_once(": ")
+        && (prefix.starts_with("TOML syntax error") || prefix.starts_with("TOML source refused"))
+    {
+        return prefix.to_string();
+    }
+    let message = message
+        .split_once("; ")
+        .filter(|(prefix, _)| prefix.starts_with("config would be rejected on load"))
+        .map_or(message, |(_, detail)| detail);
+    let key = message
+        .split_once(": ")
+        .map_or("configuration", |(key, _)| key);
+    let key = key.chars().flat_map(char::escape_default).collect::<String>();
+    let location = message
+        .rsplit_once(" (line ")
+        .filter(|(_, suffix)| suffix.ends_with(')'))
+        .map_or(String::new(), |(_, suffix)| format!(" (line {suffix}"));
+    format!("{key}: invalid value{location}")
 }
 
 impl AdmittedLayers {
@@ -951,6 +975,17 @@ fn parse_layer(
     // fallback is never allowed to become an admitted value.
     let _: Config = toml::from_str(&normalized.body)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::SchemaInvalid))?;
+    if config_validate::validate_diagnostics_with_policy(
+        body,
+        config_validate::UnknownKeys::RejectSecurityRelevant,
+    )
+    .iter()
+    .any(|diagnostic| {
+        diagnostic.severity == config_validate::ValidationSeverity::Error
+            && diagnostic.message.contains("invalid ref glob")
+    }) {
+        return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
+    }
     let diagnostics = bounded_diagnostics(
         normalized
             .diagnostics

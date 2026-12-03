@@ -49,6 +49,9 @@ identify the source and line when the input provides a location. A malformed
 `[sandbox]` SHALL never be ignored or replaced by a looser default. A failed
 reload SHALL retain the last admitted configuration for display and mark it
 degraded so it cannot authorize new launches; a later valid reload may recover.
+Byte and structure budgets SHALL be checked before TOML parsing. Final config
+file symlinks SHALL be refused by startup, reload and health validation.
+Diagnostics SHALL preserve source locations without echoing config values.
 
 #### Scenario: Malformed sandbox policy
 
@@ -59,6 +62,16 @@ degraded so it cannot authorize new launches; a later valid reload may recover.
 
 - **WHEN** a running process reloads a malformed trusted config
 - **THEN** the last good generation remains available for display, new launches are refused, and the process stays alive
+
+#### Scenario: Invalid sandbox deny ref
+
+- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob
+- **THEN** admission fails at the source location instead of accepting a deny rule that can never match
+
+#### Scenario: Final config symlink
+
+- **WHEN** a config source is a final symlink, even when its target is an ordinary file
+- **THEN** startup, reload and health validation report a source refusal without following the link
 
 ### Requirement: Every key is documented
 

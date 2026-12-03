@@ -41,6 +41,15 @@ pub fn validate_str(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Stable comparison key for diagnostics whose rendered source location moves
+/// when an unrelated assignment is inserted above them.
+pub fn diagnostic_identity(message: &str) -> &str {
+    message
+        .rsplit_once(" (line ")
+        .filter(|(_, suffix)| suffix.ends_with(')'))
+        .map_or(message, |(identity, _)| identity)
+}
+
 /// Severity is data, never inferred from a human-readable message prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationSeverity {
@@ -273,6 +282,12 @@ pub fn validate_diagnostics_with_policy(
     body: &str,
     policy: UnknownKeys,
 ) -> Vec<ValidationDiagnostic> {
+    if let Err(error) = crate::config_budget::scan(body.as_bytes()) {
+        return vec![ValidationDiagnostic {
+            severity: ValidationSeverity::Error,
+            message: format!("TOML source refused: {error}"),
+        }];
+    }
     // TOML's deserializer carries a byte span for syntax and duplicate-key
     // failures. Preserve it here: admission and `config validate` share this
     // diagnostic path, so neither should turn a located parser error into a
@@ -282,8 +297,8 @@ pub fn validate_diagnostics_with_policy(
         return vec![ValidationDiagnostic {
             severity: ValidationSeverity::Error,
             message: match location {
-                Some(location) => format!("TOML syntax error at {location}: {error}"),
-                None => format!("TOML syntax error: {error}"),
+                Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
+                None => "TOML syntax error: invalid TOML syntax".to_string(),
             },
         }];
     }
@@ -292,7 +307,7 @@ pub fn validate_diagnostics_with_policy(
         Err(error) => {
             return vec![ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
-                message: format!("TOML syntax error: {error}"),
+                message: "TOML syntax error: invalid TOML syntax".to_string(),
             }];
         }
     };
@@ -422,6 +437,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        for message in invalid_deny_ref_patterns(&cfg) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message: locate_diagnostic(body, message),
+            });
+        }
         diagnostics.extend(network_audit_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -441,6 +462,33 @@ pub fn validate_diagnostics_with_policy(
     diagnostics
 }
 
+fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
+    let mut invalid = Vec::new();
+    let mut check = |path: &str, patterns: &[String]| {
+        for (index, pattern) in patterns.iter().enumerate() {
+            if crate::config_sandbox::git_policy::ref_glob_error(pattern).is_some() {
+                invalid.push(format!("{path}[{index}]: contains an invalid ref glob"));
+            }
+        }
+    };
+    check("sandbox.git.deny_refs", &cfg.sandbox.git.deny_refs);
+    for (name, profile) in &cfg.profiles {
+        if let Some(git) = &profile.sandbox.git {
+            if let Some(patterns) = &git.deny_refs {
+                check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+            }
+        }
+    }
+    for (name, env) in &cfg.env {
+        if let Some(git) = &env.sandbox.git {
+            if let Some(patterns) = &git.deny_refs {
+                check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+            }
+        }
+    }
+    invalid
+}
+
 fn source_location(body: &str, offset: usize) -> String {
     let prefix = &body[..offset.min(body.len())];
     let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
@@ -451,50 +499,134 @@ fn source_location(body: &str, offset: usize) -> String {
     format!("line {line}, column {column}")
 }
 
-/// Attach the source line to schema diagnostics, whose messages begin with a
-/// dotted config path. This line lookup follows TOML table headers and also
-/// handles dotted assignments; it is intentionally only used for validation
-/// errors, never to parse or admit the document.
+/// Attach a schema diagnostic to the value span in the original TOML syntax
+/// tree. This preserves locations through compatibility normalization and
+/// distinguishes repeated array elements.
 fn locate_diagnostic(body: &str, message: String) -> String {
     let Some((path, _)) = message.split_once(": ") else {
         return message;
     };
-    let mut normalized_path = String::with_capacity(path.len());
-    let mut in_index = false;
-    for ch in path.chars() {
-        match ch {
-            '[' => in_index = true,
-            ']' => in_index = false,
-            _ if !in_index => normalized_path.push(ch),
-            _ => {}
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let mut candidates = vec![path.to_string()];
+    for (canonical, legacy) in [
+        ("workspaces_dir", "projects_dir"),
+        ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
+        ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
+    ] {
+        if path == canonical {
+            candidates.push(legacy.to_string());
+        }
+        if path == legacy {
+            candidates.push(canonical.to_string());
         }
     }
-    let path = normalized_path;
-    let (parent, leaf) = path.rsplit_once('.').unwrap_or(("", path.as_str()));
-    let mut table = String::new();
-    let mut found = None;
-    for (index, line) in body.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            table = trimmed.trim_matches('[').trim_matches(']').to_string();
-            continue;
-        }
-        let Some((key, _)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().trim_matches('"');
-        if key == leaf && table == parent {
-            found = Some(index + 1);
-            break;
-        }
-        if key == path {
-            found = Some(index + 1);
-            break;
-        }
+    if let Some(rest) = path.strip_prefix("project.") {
+        candidates.push(format!("workspace.{rest}"));
+    } else if let Some(rest) = path.strip_prefix("workspace.") {
+        candidates.push(format!("project.{rest}"));
     }
-    match found {
-        Some(line) => format!("{message} (line {line})"),
+    let offset = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let parts = diagnostic_path_parts(candidate)?;
+            table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+        })
+        .next();
+    match offset {
+        Some(offset) => format!("{message} ({})", source_location(body, offset)),
         None => message,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiagnosticPathPart<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
+    let bytes = path.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'.' => {
+                if start < index {
+                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                }
+                index += 1;
+                start = index;
+            }
+            b'[' => {
+                if start < index {
+                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                }
+                let close = path[index + 1..].find(']')? + index + 1;
+                parts.push(DiagnosticPathPart::Index(path[index + 1..close].parse().ok()?));
+                index = close + 1;
+                if bytes.get(index) == Some(&b'.') {
+                    index += 1;
+                }
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if start < bytes.len() {
+        parts.push(DiagnosticPathPart::Key(&path[start..]));
+    }
+    Some(parts)
+}
+
+fn item_span_at_path(
+    item: &toml_edit::Item,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((part, rest)) = parts.split_first() else {
+        return item.span();
+    };
+    match (part, item) {
+        (DiagnosticPathPart::Key(key), toml_edit::Item::Table(table)) => {
+            item_span_at_path(table.get(key)?, rest)
+        }
+        (DiagnosticPathPart::Key(key), toml_edit::Item::Value(value)) => {
+            value_span_at_path(value.as_inline_table()?.get(key)?, rest)
+        }
+        (DiagnosticPathPart::Index(index), toml_edit::Item::ArrayOfTables(tables)) => {
+            table_span_at_path(tables.get(*index)?, rest)
+        }
+        (DiagnosticPathPart::Index(index), toml_edit::Item::Value(value)) => {
+            value_span_at_path(value.as_array()?.get(*index)?, rest)
+        }
+        _ => None,
+    }
+}
+
+fn table_span_at_path(
+    table: &toml_edit::Table,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((DiagnosticPathPart::Key(key), rest)) = parts.split_first() else {
+        return table.span();
+    };
+    item_span_at_path(table.get(key)?, rest)
+}
+
+fn value_span_at_path(
+    value: &toml_edit::Value,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((part, rest)) = parts.split_first() else {
+        return value.span();
+    };
+    match part {
+        DiagnosticPathPart::Key(key) => {
+            value_span_at_path(value.as_inline_table()?.get(key)?, rest)
+        }
+        DiagnosticPathPart::Index(index) => value_span_at_path(value.as_array()?.get(*index)?, rest),
     }
 }
 
@@ -625,7 +757,7 @@ fn validate_normalized(body: &str) -> Vec<String> {
     let root = config_schema();
     let before_schema = errs.len();
     walk_object(&root.schema, root, &val, "", &mut errs, true);
-    if let Some(error) = load_error {
+    if load_error.is_some() {
         let type_errors: Vec<String> = errs[before_schema..]
             .iter()
             .filter(|message| message.contains(": expected "))
@@ -633,11 +765,11 @@ fn validate_normalized(body: &str) -> Vec<String> {
             .collect();
         errs.truncate(before_schema);
         if type_errors.is_empty() {
-            errs.push(format!("config would be rejected on load: {error}"));
+            errs.push("config would be rejected on load: invalid value type".to_string());
         } else {
+            let located = locate_diagnostic(body, type_errors[0].clone());
             errs.push(format!(
-                "config would be rejected on load: {error}; {}",
-                type_errors.join("; ")
+                "config would be rejected on load: invalid value type; {located}"
             ));
         }
     }
@@ -2514,7 +2646,10 @@ template = "image:registry.example/dev:1"
         assert!(errs[0].contains("did you mean `enabled`"), "{errs:?}");
         // Top level, no close match.
         let errs = validate_str("zzz_not_a_key = 1\n");
-        assert_eq!(errs, vec!["zzz_not_a_key: unknown key".to_string()]);
+        assert_eq!(
+            errs,
+            vec!["zzz_not_a_key: unknown key (line 1, column 17)".to_string()]
+        );
         // Map tables accept any name (the name IS the key) — and their
         // children are still checked.
         assert!(validate_str("[env.anything]\nhost = \"box\"\n").is_empty());

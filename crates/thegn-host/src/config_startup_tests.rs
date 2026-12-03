@@ -365,6 +365,7 @@ fn invalid_startup_config_never_reaches_the_host_store_or_publishes() {
         "[sandbox]\nno_such_key = 1\n",
         "[ui]\nsidebar_workspace_sort = \"sideways\"\n", // bad enum
         "[sandbox]\nenabled = \"false\"\n", // wrong type must not use defaults
+        "# base policy\n[sandbox.git]\ndeny_refs = [\"heads/main\"]\n",
     ] {
         let files = sources(body);
         let host_reads = Cell::new(0);
@@ -383,6 +384,25 @@ fn invalid_startup_config_never_reaches_the_host_store_or_publishes() {
             "{body:?}: the state store must not be opened for an invalid trusted layer"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn production_reader_refuses_final_symlink_to_ordinary_config_file() {
+    use crate::config_capture::ConfigSourceReader;
+    use std::os::unix::fs::symlink;
+
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let dir = tempfile::tempdir_in(home).unwrap();
+    let target = dir.path().join("managed-config.toml");
+    let link = dir.path().join("config.toml");
+    std::fs::write(&target, b"branch_prefix = 'managed/'\n").unwrap();
+    symlink(&target, &link).unwrap();
+    assert_eq!(
+        crate::platform::config_file_capture::startup_reader()
+            .read_bounded(&link, thegn_core::config_budget::MAX_SOURCE_BYTES),
+        Err(ConfigFileReadError::FinalLinkUnsupported)
+    );
 }
 
 #[test]
@@ -408,6 +428,37 @@ fn invalid_reload_detail_keeps_its_source_line() {
     assert!(detail.contains(&base_path().display().to_string()), "{detail}");
     assert!(detail.contains("line 3"), "{detail}");
     assert!(process.store().display().is_some());
+}
+
+#[test]
+fn invalid_deny_ref_reload_retains_the_exact_previous_display_only_generation() {
+    let files = sources("branch_prefix = \"one/\"\n");
+    let host_reads = Cell::new(0);
+    let admit = admit_from(&files, &host_reads);
+    let (process, first) = ProcessAdmission::admit_initial(
+        seed(),
+        thegn_core::db::MigrationActor::Controller,
+        &admit,
+    )
+    .unwrap();
+    files.bodies.borrow_mut().insert(
+        base_path(),
+        b"# retained location\n[sandbox.git]\ndeny_refs = [\"heads/main\"]\n".to_vec(),
+    );
+    let ReloadOutcome::Failed(CaptureFailure::Admission(_, Some(detail))) =
+        process.reload_with(&admit)
+    else {
+        panic!("an invalid deny ref glob must fail closed");
+    };
+    assert!(detail.contains(&base_path().display().to_string()), "{detail}");
+    assert!(detail.contains("line 3"), "{detail}");
+    let shown = process.store().display().unwrap();
+    assert_eq!(shown.revision(), first.revision());
+    assert_eq!(shown.config().branch_prefix, "one/");
+    assert_eq!(
+        process.store().authorize(&first.revision()).unwrap_err().reason,
+        StaleConfigReason::Degraded
+    );
 }
 
 #[test]

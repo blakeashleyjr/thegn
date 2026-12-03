@@ -5,14 +5,11 @@
 //! unsupported targets return a typed refusal rather than falling back to an
 //! ordinary pathname read.
 //!
-//! Platform acceptance boundary: the macOS and Windows config-file readers
-//! deliberately refuse a final symlink/reparse point because this chunk does
-//! not yet have a reviewed bounded target walker for those platforms. The
-//! typed diagnostic tells the operator to select a reviewed ordinary private
-//! config file; copying a manager-owned file means it no longer automatically
-//! tracks that manager. This limitation applies to config files only. The
-//! state DB reader has a separate platform support contract, and this parked
-//! adapter does not claim universal startup support.
+//! Platform acceptance boundary: config files refuse a final symlink/reparse
+//! point. The source is never followed to an ordinary target file; the typed
+//! diagnostic tells the operator to select a reviewed ordinary private file.
+//! This limitation applies to config files only. The state DB reader has a
+//! separate platform support contract.
 
 use std::path::Path;
 
@@ -26,6 +23,14 @@ impl ConfigSourceReader for Reader {
         path: &Path,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, ConfigFileReadError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(ConfigFileReadError::FinalLinkUnsupported);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ConfigFileReadError::Unavailable),
+            Ok(_) => {}
+        }
         read(path, limit)
     }
 }
@@ -56,10 +61,8 @@ fn read(_: &Path, _: usize) -> Result<Option<Vec<u8>>, ConfigFileReadError> {
     Err(ConfigFileReadError::Unsupported)
 }
 
-/// The reader production startup and reload use. Linux's reader already
-/// walks symlinks component-by-component with `O_PATH`; elsewhere final links
-/// are resolved by [`crate::config_capture::FinalLinkResolvingReader`] first so
-/// managed (e.g. Nix/home-manager) config symlinks keep working.
+/// The reader production startup and reload use. Final symlinks are refused on
+/// every platform, including manager-created config links.
 pub(crate) fn startup_reader() -> impl ConfigSourceReader {
     #[cfg(target_os = "linux")]
     {
@@ -67,19 +70,16 @@ pub(crate) fn startup_reader() -> impl ConfigSourceReader {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        crate::config_capture::RetryOnChange(crate::config_capture::FinalLinkResolvingReader(
-            Reader,
-        ))
+        crate::config_capture::RetryOnChange(Reader)
     }
 }
 
 /// Linux startup reader: the component-walking `O_PATH` reader, which only
 /// vouches for a fixed set of local filesystems. A config on any other
 /// filesystem (ZFS, NFS, overlayfs, FUSE, 9p, bcachefs, …) is read through
-/// the shared Unix no-follow reader instead of making startup impossible:
-/// final links are resolved and re-checked, the target must be an ordinary
-/// file, and length/identity are still checked around a bounded read. Every
-/// other refusal of the O_PATH reader stands.
+/// the shared Unix no-follow reader instead of making startup impossible.
+/// Final symlinks are refused by both readers. Every other refusal of the
+/// O_PATH reader stands.
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxStartupReader;
 
@@ -90,10 +90,15 @@ impl ConfigSourceReader for LinuxStartupReader {
         path: &Path,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, ConfigFileReadError> {
+        if matches!(
+            std::fs::symlink_metadata(path),
+            Ok(metadata) if metadata.file_type().is_symlink()
+        ) {
+            return Err(ConfigFileReadError::FinalLinkUnsupported);
+        }
         match linux::read(path, limit) {
             Err(ConfigFileReadError::UnsupportedFilesystem) => {
-                crate::config_capture::FinalLinkResolvingReader(PortableReader)
-                    .read_bounded(path, limit)
+                PortableReader.read_bounded(path, limit)
             }
             other => other,
         }

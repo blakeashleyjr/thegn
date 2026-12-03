@@ -84,10 +84,17 @@ pub fn run(
                 let prior_errs: std::collections::HashSet<String> =
                     thegn_core::config::validate_str(prior)
                         .into_iter()
+                        .map(|message| {
+                            thegn_core::config_validate::diagnostic_identity(&message).to_string()
+                        })
                         .collect();
                 let new_enum_errs: Vec<&String> = enum_errs
                     .iter()
-                    .filter(|error| !prior_errs.contains(*error))
+                    .filter(|error| {
+                        !prior_errs.contains(
+                            thegn_core::config_validate::diagnostic_identity(error),
+                        )
+                    })
                     .collect();
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
                     if let Some(error) = parse_err {
@@ -708,6 +715,29 @@ mod tests {
             original_modified,
             "a rejected config set must not replace the file"
         );
+    }
+
+    #[test]
+    fn config_set_ignores_location_shifts_for_an_existing_validation_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[sandbox]\nunknown_policy = true\n";
+        std::fs::write(&path, original).unwrap();
+        run(
+            &Config::default(),
+            Action::Set {
+                key: "branch_prefix".into(),
+                value: "repaired/".into(),
+            },
+            path.clone(),
+            Some(dir.path().to_owned()),
+        )
+        .expect("an unrelated root assignment must not count a moved error as new");
+        let written = std::fs::read_to_string(path).unwrap();
+        assert!(written.contains("branch_prefix = \"repaired/\""));
+        let errors = thegn_core::config_validate::validate_str(&written);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("unknown_policy: unknown key"), "{errors:?}");
     }
 
     #[test]

@@ -247,6 +247,28 @@ fn selected_profile_read_error_refuses_before_sqlite_capture() {
 }
 
 #[test]
+fn malformed_profile_diagnostic_keeps_profile_path_when_base_has_tolerated_key() {
+    let captured = seed(&[("THEGN_PROFILE", "work")], &[]);
+    let profile = captured.profile.as_ref().unwrap().path.clone();
+    let mut sources = Sources::empty();
+    sources.bodies.insert(
+        captured.base.path.clone(),
+        Ok(Some(b"future_display_option = true\n".to_vec())),
+    );
+    sources.bodies.insert(
+        profile.clone(),
+        Ok(Some(b"# profile header\n[sandbox]\nenabled = \"false\"\n".to_vec())),
+    );
+    let error = load_empty(&captured, &sources).unwrap_err();
+    let CaptureFailure::Admission(_, Some(detail)) = error else {
+        panic!("malformed profile must report its own admission detail");
+    };
+    assert!(detail.contains(&profile.display().to_string()), "{detail}");
+    assert!(detail.contains("line 3"), "{detail}");
+    assert!(!detail.contains(&captured.base.path.display().to_string()), "{detail}");
+}
+
+#[test]
 fn invalid_process_profile_slug_is_refused_instead_of_selecting_default() {
     let cwd = std::env::temp_dir().join("thegn-capture-invalid-profile");
     let keys = crate::platform::config_file_capture::native_path_keys();
@@ -597,6 +619,31 @@ fn final_link_refusal_is_actionable_but_does_not_disclose_source_contents() {
     assert!(diagnostic.contains("ordinary private file"));
     assert!(diagnostic.contains("example-config.toml"));
     assert!(!diagnostic.contains("private config contents"));
+}
+
+#[test]
+fn malformed_source_detail_never_echoes_values_and_renders_on_one_line() {
+    let captured = seed(&[], &[]);
+    let mut sources = Sources::empty();
+    sources.bodies.insert(
+        captured.base.path.clone(),
+        Ok(Some(b"branch_prefix = \"SECRET_CANARY_7f2a\n".to_vec())),
+    );
+    let error = load_empty(&captured, &sources).unwrap_err();
+    let rendered = error.to_string();
+    assert!(!rendered.contains("SECRET_CANARY_7f2a"), "{rendered}");
+    assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+}
+
+#[test]
+fn source_paths_escape_control_characters_in_rendered_failures() {
+    let error = CaptureFailure::SourceAt(
+        ConfigFileReadError::Unavailable,
+        PathBuf::from("config\n.toml"),
+    );
+    let rendered = error.to_string();
+    assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+    assert!(rendered.contains("config\\n.toml"), "{rendered:?}");
 }
 
 #[test]
