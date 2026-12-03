@@ -601,9 +601,9 @@ fn failure_category(
     use thegn_core::config_admission::ConfigAdmissionError as E;
     match failure {
         CaptureFailure::Admission(error, _) => error.clone(),
-        CaptureFailure::Source(Read::TooLarge) => E::Oversized,
-        CaptureFailure::Source(Read::Changed) => E::TransientIo,
-        CaptureFailure::Source(_) => E::Unreadable,
+        CaptureFailure::SourceAt(Read::TooLarge, _) => E::Oversized,
+        CaptureFailure::SourceAt(Read::Changed, _) => E::TransientIo,
+        CaptureFailure::SourceAt(_, _) => E::Unreadable,
         CaptureFailure::Input(_) => E::EnvironmentInvalid,
         CaptureFailure::State(_) => E::HostInvalid,
     }

@@ -29,7 +29,7 @@ pub(crate) enum ConfigFileReadError {
     /// The Linux `O_PATH` reader does not vouch for this filesystem type.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     UnsupportedFilesystem,
-    /// Constructed by the macOS/Windows no-follow readers only.
+    /// Constructed when any production reader observes a final link.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     FinalLinkUnsupported,
     /// Constructed by the unsupported-platform reader only.
@@ -66,19 +66,9 @@ pub(crate) trait ConfigSourceReader {
     ) -> Result<Option<Vec<u8>>, ConfigFileReadError>;
 }
 
-/// Resolve a *final* config-file symlink before the platform reader runs.
-///
-/// The macOS and Windows opened-file readers refuse a final link outright,
-/// which would make ordinary Nix/home-manager-managed configs unusable once
-/// admission gates startup. This adapter resolves the link with the OS
-/// resolver (bounded by the kernel's own link-count limit), reads the
-/// resolved **ordinary** file through the unchanged no-follow platform reader
-/// (so regular-file, no-FIFO, identity and byte bounds still apply to the
-/// target), then resolves again and refuses if the link was retargeted during
-/// the read. A dangling link is an existing-but-unreadable source, never an
-/// absent one. Like the platform readers, this is observed coherence in a
-/// stable owner-controlled namespace, not a hostile same-UID guarantee.
-// Constructed by the macOS/Windows `startup_reader` and by tests.
+/// Test adapter for exercising final-link resolution and retarget detection.
+/// Production startup and reload use the platform reader directly and refuse
+/// every final symlink, including manager-created links.
 #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
 pub(crate) struct FinalLinkResolvingReader<R>(pub(crate) R);
 
@@ -156,7 +146,7 @@ pub(crate) enum CaptureInputError {
 #[derive(Debug)]
 pub(crate) enum CaptureFailure {
     Input(CaptureInputError),
-    Source(ConfigFileReadError),
+    SourceAt(ConfigFileReadError, PathBuf),
     /// The typed refusal plus, when it can be named, the refused source and
     /// key path (bounded, redacted, never a value).
     Admission(ConfigAdmissionError, Option<String>),
@@ -215,15 +205,16 @@ pub(crate) fn bounded_detail(text: &str) -> String {
 
 impl std::fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Deliberately omit paths, parser fragments, environment values and
-        // host definitions from the rendered failure.
+        // Keep parser fragments, environment values and host definitions out
+        // of the rendered failure; source paths are included for file errors
+        // so an operator can locate the file to repair.
         f.write_str(match self {
             Self::Input(error) => {
                 // Typed, value-free category names only.
                 return write!(f, "configuration input capture failed: {error:?}");
             }
-            Self::Source(error) => {
-                return write!(f, "configuration source capture failed: {error}");
+            Self::SourceAt(error, path) => {
+                return write!(f, "configuration source {}: {error}", escaped_path(path));
             }
             Self::Admission(error, Some(detail)) => {
                 // The detail validates each source standalone, so on a
@@ -440,6 +431,14 @@ fn checked_path(path: &Path) -> Result<(), CaptureInputError> {
     } else {
         Ok(())
     }
+}
+
+fn escaped_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .flat_map(char::escape_default)
+        .collect()
 }
 
 fn settle(cwd: &Path, path: &Path) -> Result<PathBuf, CaptureInputError> {
@@ -770,12 +769,12 @@ impl ConfigCaptureSeed {
         self.env.missing.set(false);
         let base = reader
             .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-            .map_err(CaptureFailure::Source)?;
+            .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?;
         let profile = match &self.profile {
             Some(source) => Some(
                 reader
                     .read_bounded(&source.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-                    .map_err(CaptureFailure::Source)?,
+                    .map_err(|error| CaptureFailure::SourceAt(error, source.path.clone()))?,
             ),
             None => None,
         };
@@ -805,8 +804,23 @@ impl ConfigCaptureSeed {
             paths: &self.paths,
         };
         let layers = config_admission::admit_layers(layer_inputs()).map_err(|error| {
-            // Failure path only: name the source and key for the operator.
-            CaptureFailure::Admission(error, config_admission::rejection_detail(&layer_inputs()))
+            // Failure path only: replace the logical layer label with the
+            // captured path, so the located diagnostic points at the file the
+            // operator must edit. Paths are captured before admission and are
+            // not used as source identities or logged on a successful load.
+            let detail = config_admission::rejection_detail(&layer_inputs()).map(|detail| {
+                if let Some(rest) = detail.strip_prefix("config file:") {
+                    format!("{}:{rest}", escaped_path(&self.base.path))
+                } else if let (Some(profile), Some(rest)) = (
+                    self.profile.as_ref(),
+                    detail.strip_prefix("profile overlay:"),
+                ) {
+                    format!("{}:{rest}", escaped_path(&profile.path))
+                } else {
+                    detail
+                }
+            });
+            CaptureFailure::Admission(error, detail)
         })?;
         if self.env.missing.get() {
             return Err(CaptureFailure::Input(
