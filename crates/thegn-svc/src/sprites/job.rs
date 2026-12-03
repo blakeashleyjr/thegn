@@ -167,68 +167,11 @@ pub const LAUNCH_FAILED_MARKER: &str = "thegn-job-launch-failed";
 /// executors' launch scripts set it literally.
 pub const SELECTED_JOB_ENV: &str = "THEGN_SELECTED_JOB";
 
-/// Directory names a snapshot never carries, at any depth: version control,
-/// thegn's own state, and agent/provider/cloud credentials. A directory is
-/// pruned with its whole subtree.
-const DENIED_DIRS: [&str; 10] = [
-    ".git", ".thegn", ".ssh", ".aws", ".gnupg", ".claude", ".codex", ".kube", ".docker", ".direnv",
-];
-
-/// File names a snapshot never carries, at any depth.
-const DENIED_NAMES: [&str; 8] = [
-    ".env",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".pgpass",
-    ".dockercfg",
-    ".git-credentials",
-    "credentials.json",
-];
-
-/// SSH private keys by pattern: `id_rsa`, `id_ed25519_sk`, `id_ecdsa`, `id_dsa`
-/// and any other `id_*` file (case-insensitive) except a `.pub` public key.
-fn is_ssh_key_name(part: &str) -> bool {
-    let lower = part.to_ascii_lowercase();
-    lower.starts_with("id_") && !lower.ends_with(".pub")
-}
-
-/// Secret-shaped file names by pattern, case-insensitive: private keys and
-/// certificates, direnv files, Terraform variables and state, and service
-/// account key files.
-fn is_secret_shaped_name(part: &str) -> bool {
-    let lower = part.to_ascii_lowercase();
-    [".pem", ".key", ".p12", ".pfx", ".tfvars"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-        || lower.starts_with(".envrc")
-        || lower.contains(".tfstate")
-        || (lower.starts_with("service-account") && lower.ends_with(".json"))
-}
-
 /// True when `rel` is content a job snapshot must never carry. Every component
 /// is checked, so `services/api/.env` and `pkg/.claude/x` are denied exactly
 /// like their root-level forms.
 fn denied_path(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    for (index, part) in parts.iter().enumerate() {
-        if DENIED_DIRS.contains(part)
-            || DENIED_NAMES.contains(part)
-            || is_ssh_key_name(part)
-            || is_secret_shaped_name(part)
-            || (part.starts_with(".env.") && part.len() > ".env.".len())
-        {
-            return true;
-        }
-        let next = parts.get(index + 1).copied();
-        if *part == ".cargo" && next.is_some_and(|name| name.starts_with("credentials")) {
-            return true;
-        }
-        if *part == ".config" && next == Some("gh") {
-            return true;
-        }
-    }
-    false
+    thegn_core::builder_tree::is_protected_path(rel)
 }
 
 /// Validate a repo-relative path: relative, no traversal, no control bytes, a

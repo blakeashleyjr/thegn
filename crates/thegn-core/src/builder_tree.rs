@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Duration,
 };
@@ -40,7 +40,7 @@ pub struct TreeManifest {
 /// Failure while collecting a worktree snapshot.
 #[derive(Debug)]
 pub enum TreeManifestError {
-    /// The requested base is not a commit in this repository.
+    /// Git failed while resolving the base or inspecting the worktree.
     Git(crate::git_run::GitOutcome),
     /// Git returned a path that is not valid UTF-8.
     InvalidPath,
@@ -48,6 +48,12 @@ pub enum TreeManifestError {
     EscapingPath(String),
     /// Reading a changed path failed.
     Io(std::io::Error),
+    /// A symlink target cannot be represented as a relocatable UTF-8 path.
+    UnsupportedSymlinkTarget,
+    /// A file or aggregate snapshot exceeded its capture budget.
+    TooLarge,
+    /// The Git inventory or an opened input changed during capture.
+    ChangedDuringCapture,
 }
 
 impl std::fmt::Display for TreeManifestError {
@@ -57,6 +63,13 @@ impl std::fmt::Display for TreeManifestError {
             Self::InvalidPath => f.write_str("Git reported a changed path that is not UTF-8"),
             Self::EscapingPath(path) => write!(f, "changed path escapes the worktree: {path:?}"),
             Self::Io(error) => write!(f, "could not read changed worktree path: {error}"),
+            Self::UnsupportedSymlinkTarget => {
+                f.write_str("changed symlink target is not a relocatable UTF-8 path")
+            }
+            Self::TooLarge => f.write_str("worktree snapshot exceeds its capture budget"),
+            Self::ChangedDuringCapture => {
+                f.write_str("worktree changed while its snapshot was captured")
+            }
         }
     }
 }
@@ -68,11 +81,21 @@ impl std::error::Error for TreeManifestError {}
 /// This performs blocking Git and filesystem I/O and must run off the host event
 /// loop. The returned hashes are stable for the same base and file contents.
 pub fn collect(worktree: &Path, base: &str) -> Result<TreeManifest, TreeManifestError> {
-    let root = fs::canonicalize(worktree).map_err(TreeManifestError::Io)?;
+    collect_with_limits(worktree, base, 128 * 1024 * 1024, 512 * 1024 * 1024)
+}
+
+fn collect_with_limits(
+    worktree: &Path,
+    base: &str,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<TreeManifest, TreeManifestError> {
+    let root_path = fs::canonicalize(worktree).map_err(TreeManifestError::Io)?;
+    let root = crate::fsperm::open_rooted_dir(&root_path).map_err(TreeManifestError::Io)?;
     let cancel = AtomicBool::new(false);
     let policy = crate::git_run::GitPolicy::read(Duration::from_secs(30));
     let base = git_text(
-        &root,
+        &root_path,
         &[
             "rev-parse",
             "--verify",
@@ -83,13 +106,13 @@ pub fn collect(worktree: &Path, base: &str) -> Result<TreeManifest, TreeManifest
         &cancel,
     )?;
     let tracked = git_bytes(
-        &root,
+        &root_path,
         &["diff", "--name-only", "-z", "--no-renames", &base],
         &policy,
         &cancel,
     )?;
     let untracked = git_bytes(
-        &root,
+        &root_path,
         &["ls-files", "--others", "--exclude-standard", "-z"],
         &policy,
         &cancel,
@@ -105,44 +128,99 @@ pub fn collect(worktree: &Path, base: &str) -> Result<TreeManifest, TreeManifest
         }
         let path = std::str::from_utf8(raw).map_err(|_| TreeManifestError::InvalidPath)?;
         validate_relative(path)?;
+        if is_protected_path(path) {
+            return Err(TreeManifestError::EscapingPath(path.to_owned()));
+        }
         paths.insert(path.to_owned());
     }
 
     let mut entries = Vec::with_capacity(paths.len());
-    for path in paths {
-        let relative = Path::new(&path);
-        let full = root.join(relative);
-        validate_resolved_path(&root, &full, &path)?;
-        let metadata = fs::symlink_metadata(&full);
+    let mut total_bytes = 0u64;
+    for path in &paths {
+        let (parent, leaf) = rooted_parent(&root, path)?;
+        let metadata = parent
+            .metadata_nofollow(&leaf)
+            .map_err(TreeManifestError::Io)?;
         let (mode, contents) = match metadata {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = fs::read_link(&full).map_err(TreeManifestError::Io)?;
-                let contents = target.to_string_lossy().as_bytes().to_vec();
+            Some(metadata) if metadata.file_type().is_symlink() => {
+                let target = parent
+                    .read_symlink(&leaf)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            TreeManifestError::UnsupportedSymlinkTarget
+                        } else {
+                            TreeManifestError::Io(error)
+                        }
+                    })?
+                    .ok_or_else(|| TreeManifestError::EscapingPath(path.clone()))?;
+                let target_text = std::str::from_utf8(&target)
+                    .map_err(|_| TreeManifestError::UnsupportedSymlinkTarget)?;
+                validate_symlink_target(&root_path, path, target_text)?;
+                let contents = target;
                 (0o120000, Some(contents))
             }
-            Ok(metadata) if metadata.is_file() => {
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o111 != 0 {
-                        0o100755
-                    } else {
-                        0o100644
-                    }
+            Some(metadata) if metadata.is_file() => {
+                let (bytes, opened_metadata) = parent
+                    .read_regular_entry(&leaf, max_file_bytes)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            TreeManifestError::TooLarge
+                        } else if error.kind() == std::io::ErrorKind::Interrupted {
+                            TreeManifestError::ChangedDuringCapture
+                        } else {
+                            TreeManifestError::Io(error)
+                        }
+                    })?
+                    .ok_or_else(|| TreeManifestError::EscapingPath(path.clone()))?;
+                let mode = if crate::fsperm::mode_bits_from_metadata(&opened_metadata)
+                    .is_some_and(|mode| mode & 0o111 != 0)
+                {
+                    0o100755
+                } else {
+                    0o100644
                 };
-                #[cfg(not(unix))]
-                let mode = 0o100644;
-                (mode, Some(fs::read(&full).map_err(TreeManifestError::Io)?))
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > max_total_bytes {
+                    return Err(TreeManifestError::TooLarge);
+                }
+                (mode, Some(bytes))
             }
-            Ok(_) => return Err(TreeManifestError::EscapingPath(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, None),
-            Err(error) => return Err(TreeManifestError::Io(error)),
+            Some(_) => return Err(TreeManifestError::EscapingPath(path.clone())),
+            None => (0, None),
         };
         entries.push(TreeEntry {
-            path,
+            path: path.clone(),
             mode,
             contents,
         });
+    }
+
+    let tracked_after = git_bytes(
+        &root_path,
+        &["diff", "--name-only", "-z", "--no-renames", &base],
+        &policy,
+        &cancel,
+    )?;
+    let untracked_after = git_bytes(
+        &root_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &policy,
+        &cancel,
+    )?;
+    let mut final_paths = std::collections::BTreeSet::new();
+    for raw in tracked_after
+        .split(|byte| *byte == 0)
+        .chain(untracked_after.split(|byte| *byte == 0))
+    {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = std::str::from_utf8(raw).map_err(|_| TreeManifestError::InvalidPath)?;
+        validate_relative(path)?;
+        final_paths.insert(path.to_owned());
+    }
+    if final_paths != paths {
+        return Err(TreeManifestError::ChangedDuringCapture);
     }
 
     let patch_hash = hash_entries(&entries);
@@ -155,6 +233,99 @@ pub fn collect(worktree: &Path, base: &str) -> Result<TreeManifest, TreeManifest
         entries,
         patch_hash,
         tree_hash,
+    })
+}
+
+fn rooted_parent(
+    root: &crate::fsperm::RootedDir,
+    path: &str,
+) -> Result<(crate::fsperm::RootedDir, String), TreeManifestError> {
+    let mut parts = path.split('/').peekable();
+    let mut current = root.try_clone().map_err(TreeManifestError::Io)?;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return Ok((current, part.to_owned()));
+        }
+        current = current
+            .open_child_dir(part)
+            .map_err(TreeManifestError::Io)?
+            .ok_or_else(|| TreeManifestError::EscapingPath(path.to_owned()))?;
+    }
+    Err(TreeManifestError::EscapingPath(path.to_owned()))
+}
+
+fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), TreeManifestError> {
+    let target_path = Path::new(target);
+    if target_path.is_absolute()
+        || target_path
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err(TreeManifestError::EscapingPath(link.to_owned()));
+    }
+    let parent = Path::new(link).parent().unwrap_or_else(|| Path::new(""));
+    let joined = parent.join(target_path);
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(TreeManifestError::EscapingPath(link.to_owned()));
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(TreeManifestError::EscapingPath(link.to_owned()));
+            }
+        }
+    }
+    let resolved = fs::canonicalize(root.join(&normalized)).map_err(TreeManifestError::Io)?;
+    if !resolved.starts_with(root) || is_protected_path(&normalized.to_string_lossy()) {
+        return Err(TreeManifestError::EscapingPath(link.to_owned()));
+    }
+    Ok(())
+}
+
+/// Shared secret and credential exclusion policy for worktree snapshots.
+pub fn is_protected_path(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    parts.iter().enumerate().any(|(index, part)| {
+        let lower = part.to_ascii_lowercase();
+        [
+            ".git",
+            ".thegn",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".claude",
+            ".codex",
+            ".kube",
+            ".docker",
+            ".direnv",
+            ".env",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".pgpass",
+            ".dockercfg",
+            ".git-credentials",
+            "credentials.json",
+        ]
+        .contains(&lower.as_str())
+            || (lower.starts_with("id_") && !lower.ends_with(".pub"))
+            || [".pem", ".key", ".p12", ".pfx", ".tfvars"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+            || lower.starts_with(".env.")
+            || lower.starts_with(".envrc")
+            || lower.contains(".tfstate")
+            || (lower.starts_with("service-account") && lower.ends_with(".json"))
+            || (lower == ".cargo"
+                && parts
+                    .get(index + 1)
+                    .is_some_and(|next| next.starts_with("credentials")))
+            || (lower == ".config" && parts.get(index + 1) == Some(&"gh"))
     })
 }
 
@@ -186,6 +357,8 @@ fn git_text(
 fn validate_relative(path: &str) -> Result<(), TreeManifestError> {
     let parsed = Path::new(path);
     if parsed.is_absolute()
+        || path.contains('\\')
+        || path.split('/').any(|part| part.contains(':'))
         || parsed.components().any(|part| {
             matches!(
                 part,
@@ -194,35 +367,6 @@ fn validate_relative(path: &str) -> Result<(), TreeManifestError> {
         })
     {
         return Err(TreeManifestError::EscapingPath(path.to_owned()));
-    }
-    Ok(())
-}
-
-fn validate_resolved_path(
-    root: &Path,
-    full: &Path,
-    display: &str,
-) -> Result<(), TreeManifestError> {
-    let mut existing = full.to_path_buf();
-    while !existing.exists() && fs::symlink_metadata(&existing).is_err() {
-        if !existing.pop() {
-            return Err(TreeManifestError::EscapingPath(display.to_owned()));
-        }
-    }
-    let resolved = fs::canonicalize(&existing).map_err(TreeManifestError::Io)?;
-    if !resolved.starts_with(root) {
-        return Err(TreeManifestError::EscapingPath(display.to_owned()));
-    }
-    if fs::symlink_metadata(full).is_ok()
-        && fs::symlink_metadata(full)
-            .map_err(TreeManifestError::Io)?
-            .file_type()
-            .is_symlink()
-    {
-        let target = fs::canonicalize(full).map_err(TreeManifestError::Io)?;
-        if !target.starts_with(root) {
-            return Err(TreeManifestError::EscapingPath(display.to_owned()));
-        }
     }
     Ok(())
 }
@@ -258,7 +402,9 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::{fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 
-    use super::{TreeManifestError, collect};
+    use super::{
+        TreeManifestError, collect, collect_with_limits, validate_relative, validate_symlink_target,
+    };
 
     fn git(root: &Path, args: &[&str]) -> String {
         let cancel = AtomicBool::new(false);
@@ -273,6 +419,8 @@ mod tests {
     fn base_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
         fs::write(dir.path().join("tracked.txt"), "before\n").unwrap();
         fs::write(dir.path().join("deleted.txt"), "gone\n").unwrap();
         git(dir.path(), &["add", "tracked.txt", "deleted.txt"]);
@@ -313,19 +461,131 @@ mod tests {
         assert_eq!(manifest, collect(dir.path(), base.trim()).unwrap());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn captures_git_executable_mode_from_the_opened_file() {
+        let dir = base_repo();
+        if !crate::testenv::set_executable(&dir.path().join("tracked.txt")).unwrap() {
+            return;
+        }
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        let manifest = collect(dir.path(), base.trim()).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, "tracked.txt");
+        assert_eq!(manifest.entries[0].mode, 0o100755);
+    }
+
     #[test]
     fn refuses_a_changed_symlink_that_resolves_outside_the_worktree() {
-        use std::os::unix::fs::symlink;
-
         let dir = base_repo();
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join("secret.txt"), "secret").unwrap();
-        symlink(outside.path().join("secret.txt"), dir.path().join("escape")).unwrap();
+        if !crate::testenv::symlink_file(
+            &outside.path().join("secret.txt"),
+            &dir.path().join("escape"),
+        )
+        .unwrap()
+        {
+            return;
+        }
         let base = git(dir.path(), &["rev-parse", "HEAD"]);
         assert!(matches!(
             collect(dir.path(), base.trim()),
             Err(TreeManifestError::EscapingPath(path)) if path == "escape"
+        ));
+    }
+
+    #[test]
+    fn refuses_symlink_chains_that_escape_or_resolve_to_protected_files() {
+        let dir = base_repo();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "dummy").unwrap();
+        if !crate::testenv::symlink_file(
+            &outside.path().join("secret"),
+            &dir.path().join("first-hop"),
+        )
+        .unwrap()
+        {
+            return;
+        }
+        crate::testenv::symlink_file(Path::new("first-hop"), &dir.path().join("chain")).unwrap();
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
+            Err(TreeManifestError::EscapingPath(path)) if path == "chain" || path == "first-hop"
+        ));
+
+        fs::remove_file(dir.path().join("chain")).unwrap();
+        fs::remove_file(dir.path().join("first-hop")).unwrap();
+        fs::create_dir(dir.path().join(".ssh")).unwrap();
+        fs::write(dir.path().join(".ssh/id_ed25519"), "dummy key").unwrap();
+        crate::testenv::symlink_file(Path::new(".ssh/id_ed25519"), &dir.path().join("key-link"))
+            .unwrap();
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
+            Err(TreeManifestError::EscapingPath(path)) if path == "key-link"
+        ));
+    }
+
+    #[test]
+    fn refuses_non_utf8_symlink_targets_without_lossy_rewriting() {
+        let dir = base_repo();
+        if !crate::testenv::symlink_file_target_bytes(b"bad-\xff-target", &dir.path().join("link"))
+            .unwrap()
+        {
+            return;
+        }
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
+            Err(TreeManifestError::UnsupportedSymlinkTarget)
+        ));
+    }
+
+    #[test]
+    fn entry_validator_refuses_absolute_and_parent_paths() {
+        assert!(matches!(
+            validate_relative("/tmp/escape"),
+            Err(TreeManifestError::EscapingPath(_))
+        ));
+        assert!(matches!(
+            validate_relative("../escape"),
+            Err(TreeManifestError::EscapingPath(_))
+        ));
+        assert!(matches!(
+            validate_relative("C:/escape"),
+            Err(TreeManifestError::EscapingPath(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_absolute_symlink_target_even_when_it_is_inside_checkout() {
+        let dir = base_repo();
+        let inside = dir.path().join("tracked.txt");
+        assert!(matches!(
+            validate_symlink_target(dir.path(), "link", inside.to_str().unwrap()),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn rejects_protected_inputs_and_enforces_file_and_total_budgets() {
+        let dir = base_repo();
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        fs::write(dir.path().join(".env"), "dummy secret").unwrap();
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
+            Err(TreeManifestError::EscapingPath(path)) if path == ".env"
+        ));
+        fs::remove_file(dir.path().join(".env")).unwrap();
+        fs::write(dir.path().join("one"), "1234").unwrap();
+        fs::write(dir.path().join("two"), "5678").unwrap();
+        assert!(matches!(
+            collect_with_limits(dir.path(), base.trim(), 3, 100),
+            Err(TreeManifestError::TooLarge)
+        ));
+        assert!(matches!(
+            collect_with_limits(dir.path(), base.trim(), 10, 7),
+            Err(TreeManifestError::TooLarge)
         ));
     }
 }

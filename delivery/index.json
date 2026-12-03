@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution — pools and recovery"
+    "Thegn hosted execution \u2014 pools and recovery"
   ],
   "entries": [
     {
@@ -620,7 +620,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -720,7 +720,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -2357,6 +2357,18 @@
         }
       ],
       "summary": "Live health, restart/OOM classification and events for every remote sandbox."
+    },
+    {
+      "change": "remote-worktree-command-snapshot",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2966",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Slice 1 snapshot capture and pin contract are in progress; later remote execution and job control deliverables remain pending."
     },
     {
       "change": "repair-kitty-stream-parser",
