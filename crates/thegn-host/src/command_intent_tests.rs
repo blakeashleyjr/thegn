@@ -18,6 +18,25 @@ fn worktree_isolation_args_do_not_consume_the_global_config_profile() {
 }
 
 #[test]
+fn instance_commands_are_static_and_exec_preserves_literal_argv() {
+    let env = parse(&["instance", "env", "stable", "--json", "--unset"]);
+    assert!(matches!(
+        classify(env.command.as_ref()),
+        CommandIntent::Static(StaticIntent::Instance(_))
+    ));
+
+    let literal = "argument; $(must-not-run)";
+    let exec = parse(&["instance", "exec", "stable", "--", literal]);
+    let Some(Command::Instance {
+        action: cmd::instance::Action::Exec { command, .. },
+    }) = exec.command
+    else {
+        panic!("instance exec must parse as an instance command");
+    };
+    assert_eq!(command, [std::ffi::OsString::from(literal)]);
+}
+
+#[test]
 fn every_configured_top_level_variant_parses_without_static_authority() {
     macro_rules! case {
         ($pattern:pat, [$($arg:literal),*]) => {{

@@ -119,25 +119,29 @@ pub(crate) fn exec_tool(
     path: &std::ffi::OsStr,
     fallback_code: i32,
 ) -> anyhow::Result<()> {
+    let mut command = std::process::Command::new(real);
+    command.args(args).env("PATH", path);
+    exec_command(command, fallback_code)
+}
+
+/// Hand off the current CLI process to a command and preserve its exit status.
+pub(crate) fn exec_command(
+    mut command: std::process::Command,
+    fallback_code: i32,
+) -> anyhow::Result<()> {
     use anyhow::Context;
+    let program = command.get_program().to_string_lossy().into_owned();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let _ = fallback_code;
-        // CLI verb, never on the compositor loop: exec replaces this process.
-        let err = std::process::Command::new(real)
-            .args(args)
-            .env("PATH", path)
-            .exec();
-        Err(err).with_context(|| format!("cannot run {}", real.display()))
+        Err(command.exec()).with_context(|| format!("cannot run {program}"))
     }
     #[cfg(not(unix))]
     {
-        let status = std::process::Command::new(real)
-            .args(args)
-            .env("PATH", path)
+        let status = command
             .status()
-            .with_context(|| format!("cannot run {}", real.display()))?;
+            .with_context(|| format!("cannot run {program}"))?;
         std::process::exit(status.code().unwrap_or(fallback_code));
     }
 }

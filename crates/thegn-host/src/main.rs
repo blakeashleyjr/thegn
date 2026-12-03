@@ -395,6 +395,10 @@ use std::path::PathBuf;
     about = "thegn — terminal-native worktree IDE"
 )]
 pub struct Cli {
+    /// Select an installation before any other arguments.
+    #[arg(long, value_enum)]
+    instance: Option<cmd::instance::Instance>,
+
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
@@ -420,6 +424,11 @@ pub struct Cli {
 /// `thegn` (no subcommand) launches the interactive compositor.
 #[derive(Subcommand, Clone)]
 pub enum Command {
+    /// Resolve and select a stable or dev installation.
+    Instance {
+        #[command(subcommand)]
+        action: cmd::instance::Action,
+    },
     /// Experimental microphone dictation setup, status, and model store.
     Voice {
         #[command(subcommand)]
@@ -1148,6 +1157,9 @@ fn run_main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--voice-worker")) {
         return voice_worker::run();
     }
+    if let Some((instance, args)) = cmd::instance::take_selector(std::env::args_os())? {
+        return cmd::instance::exec(instance, args);
+    }
     // Cap glibc's per-thread arena count before the runtime spawns any threads,
     // so the host can't sprawl across dozens of never-trimmed arenas (an audit
     // traced ~2.5 GB RSS to ~131 of them). No-op off glibc. See `mem`.
@@ -1188,6 +1200,10 @@ fn run_main() -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.exit());
     let mut cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    anyhow::ensure!(
+        cli.instance.is_none(),
+        "--instance must be the first option"
+    );
     if let Some(lvl) = cli.log_level.as_deref() {
         cli.overrides.push(format!("log.level={lvl}"));
     }
@@ -1728,6 +1744,16 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Placement { action } => cmd::placement::run(&cfg, action),
         Command::Fleet { action } => cmd::fleet::run(&cfg, action),
         Command::Job { action } => cmd::job::run(&cfg, action),
+        Command::Instance { action } => match action {
+            cmd::instance::Action::Env {
+                instance,
+                json,
+                unset,
+            } => cmd::instance::print_env(cmd::instance::parse_instance(&instance)?, json, unset),
+            cmd::instance::Action::Exec { instance, command } => {
+                cmd::instance::exec(cmd::instance::parse_instance(&instance)?, command)
+            }
+        },
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),

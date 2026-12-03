@@ -26,6 +26,7 @@ pub(crate) enum StaticIntent<'a> {
         json: bool,
     },
     ApiSchema,
+    Instance(&'a cmd::instance::Action),
 }
 
 pub(crate) fn classify(command: Option<&Command>) -> CommandIntent<'_> {
@@ -38,6 +39,7 @@ pub(crate) fn classify(command: Option<&Command>) -> CommandIntent<'_> {
 fn classify_command(command: &Command) -> CommandIntent<'_> {
     use CommandIntent::{Configured, Recovery, SourceInspection, Static};
     match command {
+        Command::Instance { action } => Static(StaticIntent::Instance(action)),
         Command::Completions { shell, static_ } => Static(StaticIntent::Completions {
             shell,
             static_: *static_,
@@ -170,6 +172,16 @@ pub(crate) fn dispatch_static(
         StaticIntent::ApiList { json } => cmd::api::list(json),
         StaticIntent::ApiCoverage { json } => cmd::api::coverage(json),
         StaticIntent::ApiSchema => cmd::api::print_schema(),
+        StaticIntent::Instance(action) => match action {
+            cmd::instance::Action::Env {
+                instance,
+                json,
+                unset,
+            } => cmd::instance::print_env(cmd::instance::parse_instance(instance)?, *json, *unset),
+            cmd::instance::Action::Exec { instance, command } => {
+                cmd::instance::exec(cmd::instance::parse_instance(instance)?, command.clone())
+            }
+        },
     }
 }
 

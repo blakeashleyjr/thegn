@@ -47,6 +47,7 @@ pub mod forward;
 pub mod host;
 pub mod inbox;
 pub mod info;
+pub mod instance;
 pub mod integrate;
 pub(crate) mod integrate_order;
 pub mod issue;

@@ -11,6 +11,13 @@ The TUI is the product; the CLI is the launcher, the remote control, and
 the automation surface. Everything here works from any shell — including
 a pane inside thegn itself.
 
+From a dev shell, run `thegn --instance stable <command>` to use the stable
+binary and paths. Put this selector first. `thegn instance env stable
+--unset` prints shell commands to clear inherited instance and secret
+overrides. For hooks that run a command, use `thegn instance exec stable --
+git push` to keep the clean environment scoped to that command. See
+[[two-instances]].
+
 `thegn` with no arguments launches the compositor. The short alias `tg`
 works everywhere.
 
