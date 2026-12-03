@@ -319,12 +319,23 @@ pub(crate) fn terminal_launch_spec(
     connection: &str,
     sandbox_backend: &str,
 ) -> anyhow::Result<crate::agent::LaunchSpec> {
+    terminal_launch_spec_for_group(cfg, connection, sandbox_backend, "terminal")
+}
+
+/// Group-aware terminal spec builder so a refusal identifies the actual
+/// standalone terminal in the halt remediation text.
+pub(crate) fn terminal_launch_spec_for_group(
+    cfg: &thegn_core::config::Config,
+    connection: &str,
+    sandbox_backend: &str,
+    group_name: &str,
+) -> anyhow::Result<crate::agent::LaunchSpec> {
     let (cmd, args) = pane_shell_argv(cfg, connection);
     let mut argv = vec![cmd];
     argv.extend(args);
-    // Wrap a LOCAL shell in the chosen sandbox (a remote ssh/mosh terminal is
-    // isolated by the remote end, so it's never wrapped here). No container
-    // ensure/create/pull happens while building the wrap — the sandbox command
+    // Wrap a LOCAL shell in the chosen sandbox. Remote ssh/mosh terminals are
+    // isolated remotely and never enter the local no-backend branch. No
+    // container ensure/create/pull happens while building the wrap — the sandbox command
     // self-provisions at exec (bwrap runs immediately, `podman run` pulls on
     // first use) — but resolution itself is NOT free: `sandbox_wrap_shell`
     // runs a git subprocess and probes backends, which is why
@@ -343,12 +354,12 @@ pub(crate) fn terminal_launch_spec(
                     &mut warnings,
                 ) {
                     Ok(admission) => admission,
-                    Err(_) => {
+                    Err(error) => {
                         return Err(crate::agent::SandboxHalt {
-                            env_name: "terminal".into(),
+                            env_name: group_name.into(),
                             placement: "local".into(),
                             reason: format!(
-                                "sandbox backend `{backend}` is unavailable; {}",
+                                "sandbox backend `{backend}` is unavailable; {error:#}; {}",
                                 thegn_core::sandbox_floor::no_backend_fix_here()
                             ),
                             ask: true,
@@ -3040,13 +3051,20 @@ mod tests {
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
 
-        let error = terminal_launch_spec(&cfg, "", "nonsense-backend")
+        let error = terminal_launch_spec_for_group(
+            &cfg,
+            "",
+            "nonsense-backend",
+            "terminal-missing-backend",
+        )
             .expect_err("a missing backend must not produce a host launch spec");
         let halt = error
             .downcast_ref::<crate::agent::SandboxHalt>()
             .expect("missing terminal backend must use the sandbox halt route");
         assert!(halt.ask, "the halt modal must offer the explicit host opt-out");
+        assert_eq!(halt.env_name, "terminal-missing-backend");
         assert!(halt.reason.contains("nonsense-backend"), "{}", halt.reason);
+        assert!(halt.reason.contains("floor"), "{}", halt.reason);
         assert!(
             halt.reason.contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER),
             "{}",

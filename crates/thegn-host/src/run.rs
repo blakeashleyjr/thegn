@@ -10350,7 +10350,12 @@ async fn event_loop<T: Terminal>(
                                 // failed best-effort persist must not change the spawn).
                                 let (conn, sandbox) = crate::handlers::terminal::live_choice(&name)
                                     .unwrap_or_else(|| terminal_launch_for(&name));
-                                crate::panes::terminal_launch_spec(&cfg, &conn, &sandbox)
+                                crate::panes::terminal_launch_spec_for_group(
+                                    &cfg,
+                                    &conn,
+                                    &sandbox,
+                                    &name,
+                                )
                                     .map(|spec| {
                                         missing.iter().map(|id| (*id, spec.clone())).collect()
                                     })

@@ -60,7 +60,8 @@ entered, never what was requested.
   command for each (on macOS `brew install podman && podman machine init &&
 podman machine start`, or Apple `container`), the modal offers `[h] run on
 host` with the caveat that the pane runs with no sandbox, the choice pins
-  only that worktree for the current session, and nothing is persisted
+  that worktree or path-less terminal group for the current session, and nothing
+  is persisted
 - **AND** `thegn doctor` reports the same missing-backend fix on its
   containment row
 

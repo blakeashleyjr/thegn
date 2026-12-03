@@ -371,6 +371,7 @@ pub(crate) fn handle_sandbox_retry_choice(
                 crate::agent::clear_force_host(&wt);
             }
             if let Some(key) = active_key {
+                crate::agent::clear_force_host(&key.0);
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
             }
@@ -419,11 +420,15 @@ pub(crate) fn handle_sandbox_retry_choice(
         }
         // Run on host: pin the worktree to the host so the respawn degrades
         // instead of re-blocking; don't re-prompt (host was chosen explicitly).
+        // Terminal groups have no worktree path, and their materialize route
+        // keys the pin by group name. Pin both identities so either launch
+        // route honors the explicit choice.
         menu::MenuChoice::SandboxRunOnHost => {
             if let Some(wt) = active_wt {
                 crate::agent::request_force_host(&wt.to_string_lossy());
             }
             if let Some(key) = active_key {
+                crate::agent::request_force_host(&key.0);
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
                 halt_dismissed.insert(key);
@@ -3172,6 +3177,50 @@ mod tests {
         assert!(body.contains("NO sandbox"), "{body}");
         assert!(body.contains("Nothing is remembered"), "{body}");
         assert!(!body.contains("failover"), "{body}");
+    }
+
+    #[test]
+    fn run_on_host_pins_a_pathless_terminal_by_group_name() {
+        let group_name = "terminal-run-on-host-regression";
+        crate::agent::clear_force_host(group_name);
+        let session = Session {
+            worktrees: vec![WorktreeGroup::terminal(group_name)],
+            active: 0,
+            ..Session::default()
+        };
+        assert!(session.worktrees[0].path.is_empty());
+
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+        ));
+        assert!(crate::agent::force_host_requested(group_name));
+        assert_eq!(status, "Running on the host (env unavailable) — retry from the env menu");
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRetry,
+            &thegn_core::config::Config::default(),
+            &session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+        ));
+        assert!(!crate::agent::force_host_requested(group_name));
+        crate::agent::clear_force_host(group_name);
     }
 
     #[test]
