@@ -857,8 +857,9 @@ pub struct MergeQueueConfig {
     pub remote_mode: MergeRemoteMode,
     /// Branch the fold advances. `"auto"` resolves it per repo (HEAD/default).
     pub target_branch: String,
-    /// Shell command gating the CAS-advance. Empty disables it. Keep it lean
-    /// (e.g. `just test`): pre-push already ran clippy + test before enqueue.
+    /// Shell command gating the CAS-advance. An empty command holds landing
+    /// unless a commit- and target-bound trusted gate attestation matches.
+    /// Keep it lean (e.g. `just test`): pre-push already ran clippy + test before enqueue.
     ///
     /// It runs in a **bare checkout of the folded tip with no dependencies
     /// installed** — no `node_modules`, no virtualenv, no `.direnv`. A command
@@ -889,7 +890,9 @@ pub struct MergeQueueConfig {
     /// (`gate_error`), never a red build attributed to the branch.
     /// Filesystem calls and uninterruptible process I/O cannot be preempted.
     pub gate_timeout_secs: u64,
-    /// Whether to run `gate_command` at all.
+    /// Whether to run `gate_command` automatically. Disabling it does not
+    /// authorize an ungated landing; only a matching trusted attestation can
+    /// take the gate-skip path.
     pub gate_on: bool,
     /// Where the gate's commands run: `"off"` (default) on the host, or
     /// `"sealed"` inside the repo's sealed sandbox (network `none`, no
