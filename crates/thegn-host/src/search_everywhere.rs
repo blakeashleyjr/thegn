@@ -390,6 +390,10 @@ pub struct PaletteSession {
     /// until the loop installs it, so without this flag every keystroke typed
     /// during a cold build re-spawns another scan of the same root.
     index_building: bool,
+    /// Absolute deadline captured when the current file query is dispatched.
+    /// Cold index preparation and time spent queued count against this budget.
+    file_deadline: Option<std::time::Instant>,
+    focused_file_root: Option<PathBuf>,
     /// Set by `kick_palette_search` so `drain_results` can pulse the loop after
     /// re-queueing a `FileIndexReady` it can't apply itself (the loop owns
     /// `file_index`). Without a wake the re-queued event would sit in the
@@ -422,6 +426,15 @@ impl PaletteSession {
         Self::new_with_ranking(items, true)
     }
 
+    pub(crate) fn file_index_ready_for_focused_root(&mut self, root: &std::path::Path) -> bool {
+        self.index_building = false;
+        self.focused_file_root.as_deref() == Some(root)
+    }
+
+    pub(crate) fn file_search_deadline(&self) -> Option<std::time::Instant> {
+        self.file_deadline
+    }
+
     fn new_with_ranking(items: Vec<PaletteItem>, rank_actions: bool) -> Self {
         let (tx, rx) = unbounded_channel();
         PaletteSession {
@@ -446,6 +459,8 @@ impl PaletteSession {
             db_key: None,
             db_generation: 0,
             index_building: false,
+            file_deadline: None,
+            focused_file_root: None,
             waker: None,
         }
     }
@@ -543,6 +558,12 @@ impl PaletteSession {
         self.selected = 0;
         self.scroll_offset = 0;
         self.search_gen += 1;
+        self.async_results.files.clear();
+        self.async_results.partial_sources.retain(|source| {
+            *source != thegn_core::palette_search::Source::Files
+        });
+        self.file_search.0.cancel();
+        self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
         // here; the local providers (tasks/tests/problems) resolve synchronously
         // in `kick_palette_search`, which always runs this turn — so neither
@@ -731,6 +752,7 @@ impl PaletteSession {
                     self.async_results.partial_sources.retain(|source| {
                         *source != thegn_core::palette_search::Source::Files
                     });
+                    self.file_search.0.cancel();
                     self.searching = false;
                     dirty = true;
                 }
@@ -815,6 +837,14 @@ impl PaletteSession {
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
             PaletteMode::All if sectioned => shown + all_sections.len(),
+            PaletteMode::Files
+                if self
+                    .async_results
+                    .partial_sources
+                    .contains(&thegn_core::palette_search::Source::Files) =>
+            {
+                (shown + 1).max(2)
+            }
             _ => shown,
         };
         let spec = LayerSpec {
@@ -1008,13 +1038,17 @@ impl PaletteSession {
             }
             PaletteMode::Files => {
                 let offset = self.scroll_offset;
+                let partial = self
+                    .async_results
+                    .partial_sources
+                    .contains(&thegn_core::palette_search::Source::Files);
                 for (row, m) in self
                     .async_results
                     .files
                     .iter()
                     .enumerate()
                     .skip(offset)
-                    .take(rows_avail)
+                    .take(rows_avail.saturating_sub(if partial { 1 } else { 0 }))
                 {
                     let selected = row == self.selected;
                     draw_single_line_item(surface, inner.x, row_y, inner.cols, &m.path, selected);
@@ -1030,15 +1064,16 @@ impl PaletteSession {
                         &Line::segs(vec![sp(1), msg]),
                         panel,
                     );
+                    if partial {
+                        row_y += 1;
+                    }
                 }
-                if self.async_results.partial_sources.contains(
-                    &thegn_core::palette_search::Source::Files,
-                ) {
+                if partial {
                     let msg = seg(Tok::Slot(S::Ghost2), "partial");
                     seg::draw_line(
                         surface,
                         inner.x,
-                        row_y + 1,
+                        row_y,
                         inner.cols,
                         &Line::segs(vec![sp(1), msg]),
                         panel,
@@ -1374,35 +1409,15 @@ pub fn spawn_file_index_build(
     });
 }
 
-pub fn spawn_file_search(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    tx: UnboundedSender<AsyncSearchResult>,
-    waker: termwiz::terminal::TerminalWaker,
-) {
-    let cancel = CancelToken::new();
-    spawn_file_search_cancellable(root, query, sg, max_results, tx, waker, cancel);
-}
-
 pub(crate) fn spawn_file_search_cancellable(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    tx: UnboundedSender<AsyncSearchResult>,
+    job: FileSearchJob,
     waker: termwiz::terminal::TerminalWaker,
-    cancel: CancelToken,
 ) {
     spawn_file_search_with(
-        root,
-        query,
-        sg,
-        max_results,
-        tx,
-        waker,
-        cancel,
+        job,
+        move || {
+            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        },
         |root, query, max| {
             crate::fff_backend::file_search(&root, &query, max)
                 .into_iter()
@@ -1415,47 +1430,72 @@ pub(crate) fn spawn_file_search_cancellable(
     );
 }
 
-fn spawn_file_search_with<F>(
-    root: PathBuf,
-    query: String,
+fn spawn_file_deadline<W>(
+    deadline: std::time::Instant,
     sg: u64,
-    max_results: usize,
     tx: UnboundedSender<AsyncSearchResult>,
-    waker: termwiz::terminal::TerminalWaker,
+    wake: W,
     cancel: CancelToken,
-    search: F,
-)
+) where
+    W: Fn() + Send + 'static,
+{
+    tokio::spawn(async move {
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        if cancel
+            .on_cancel(move || {
+                // Best effort: the receiver may already have completed.
+                let _ = cancel_tx.send(());
+            })
+            .is_err()
+        {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                cancel.cancel();
+                let _ = tx.send(AsyncSearchResult::ProviderPartial {
+                    sg,
+                    source: thegn_core::palette_search::Source::Files,
+                });
+                wake();
+            }
+            _ = cancel_rx => {}
+        }
+    });
+}
+
+pub(crate) struct FileSearchJob {
+    pub(crate) root: PathBuf,
+    pub(crate) query: String,
+    pub(crate) sg: u64,
+    pub(crate) max_results: usize,
+    pub(crate) tx: UnboundedSender<AsyncSearchResult>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) deadline: std::time::Instant,
+}
+
+fn spawn_file_search_with<F, W>(job: FileSearchJob, wake: W, search: F)
 where
     F: FnOnce(PathBuf, String, usize) -> Vec<FileMatch> + Send + 'static,
+    W: Fn() + Send + 'static,
 {
-    spawn_file_search_with_wake(
+    spawn_file_search_with_wake(job, wake, search);
+}
+
+fn spawn_file_search_with_wake<F, W>(job: FileSearchJob, wake: W, search: F)
+where
+    F: FnOnce(PathBuf, String, usize) -> Vec<FileMatch> + Send + 'static,
+    W: Fn() + Send + 'static,
+{
+    let FileSearchJob {
         root,
         query,
         sg,
         max_results,
         tx,
         cancel,
-        move || {
-            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-        },
-        search,
-    );
-}
-
-fn spawn_file_search_with_wake<F, W>(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    tx: UnboundedSender<AsyncSearchResult>,
-    cancel: CancelToken,
-    wake: W,
-    search: F,
-)
-where
-    F: FnOnce(PathBuf, String, usize) -> Vec<FileMatch> + Send + 'static,
-    W: Fn() + Send + 'static,
-{
+        deadline,
+    } = job;
     let worker_cancel = cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         if worker_cancel.is_cancelled() {
@@ -1467,13 +1507,19 @@ where
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         if cancel
-            .on_cancel(move || drop(cancel_tx.send(())))
+            .on_cancel(move || {
+                // Best effort: the receiver may already have completed.
+                let _ = cancel_tx.send(());
+            })
             .is_err()
         {
             return;
         }
         let completed = tokio::select! {
-            result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, worker) => Some(result),
+            result = tokio::time::timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                worker,
+            ) => Some(result),
             _ = cancel_rx => None,
         };
         let Some(completed) = completed else {
@@ -1901,10 +1947,9 @@ fn test_state_str(s: &crate::panel::TestState) -> &'static str {
 }
 
 /// Dispatch a search query to the right provider based on the current palette
-/// mode. All-mode is synchronous (nucleo on pre-built items); the local
-/// providers (worktrees/tasks/problems/tests) fill synchronously from
-/// in-memory state; the rest spawn a `spawn_blocking` worker and wake the loop
-/// on completion. (Extracted from `run.rs` — god-file ratchet.)
+/// mode. Local tasks/problems/tests remain synchronous; All, worktrees and
+/// other providers dispatch bounded workers that wake the loop on completion.
+/// (Extracted from `run.rs` — god-file ratchet.)
 #[allow(clippy::too_many_arguments)]
 pub fn kick_palette_search(
     session: &mut PaletteSession,
@@ -1957,6 +2002,19 @@ pub fn kick_palette_search(
             if query.is_empty() {
                 return;
             }
+            let deadline = std::time::Instant::now() + FILE_SEARCH_TIMEOUT;
+            session.file_deadline = Some(deadline);
+            session.focused_file_root = Some(worktree_root.clone());
+            let cancel = session.file_search.replace();
+            spawn_file_deadline(
+                deadline,
+                sg,
+                tx.clone(),
+                move || {
+                    let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                },
+                cancel.clone(),
+            );
             session.async_results.partial_sources.retain(|source| {
                 *source != thegn_core::palette_search::Source::Files
             });
@@ -1964,15 +2022,17 @@ pub fn kick_palette_search(
                 Some(_idx) => {
                     // The path snapshot is ready; file_search rebuilds if its
                     // cache does not contain the current root.
-                    let cancel = session.file_search.replace();
                     spawn_file_search_cancellable(
-                        worktree_root,
-                        query,
-                        sg,
-                        max_file,
-                        tx,
+                        FileSearchJob {
+                            root: worktree_root,
+                            query,
+                            sg,
+                            max_results: max_file,
+                            tx,
+                            cancel,
+                            deadline,
+                        },
                         waker.clone(),
-                        cancel,
                     );
                 }
                 None if session.index_building => {
@@ -2469,6 +2529,8 @@ mod tests {
                 source: thegn_core::palette_search::Source::Files,
             })
             .unwrap();
+        assert!(!session.drain_results());
+        assert!(session.async_results.partial_sources.is_empty());
         session
             .result_tx
             .send(AsyncSearchResult::ProviderPartial {
@@ -2476,13 +2538,72 @@ mod tests {
                 source: thegn_core::palette_search::Source::Files,
             })
             .unwrap();
-
         assert!(session.drain_results());
         assert_eq!(
             session.async_results.partial_sources,
             vec![thegn_core::palette_search::Source::Files]
         );
         assert!(!session.searching);
+    }
+
+    #[test]
+    fn editing_a_file_query_clears_previous_rows_and_partial_state() {
+        let mut session = PaletteSession::new(vec![]);
+        session.mode = PaletteMode::Files;
+        session.raw_query = ">previous".into();
+        let old_generation = session.search_gen;
+        session
+            .result_tx
+            .send(AsyncSearchResult::FileMatches {
+                sg: old_generation,
+                matches: vec![FileMatch {
+                    path: "src/previous.rs".into(),
+                    score: 1,
+                }],
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.files.len(), 1);
+        session.push_char('x');
+        assert!(session.async_results.files.is_empty());
+        assert!(session.async_results.partial_sources.is_empty());
+        session
+            .result_tx
+            .send(AsyncSearchResult::ProviderPartial {
+                sg: session.search_gen,
+                source: thegn_core::palette_search::Source::Files,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert!(session.async_results.files.is_empty());
+        assert_eq!(
+            session.async_results.partial_sources,
+            vec![thegn_core::palette_search::Source::Files]
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_file_index_budget_expires_before_index_readiness() {
+        let (tx, mut rx) = unbounded_channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        spawn_file_deadline(
+            deadline,
+            7,
+            tx,
+            || {},
+            CancelToken::new(),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+            .await
+            .expect("cold index deadline should expire")
+            .expect("provider result channel stays open");
+        assert!(matches!(
+            result,
+            AsyncSearchResult::ProviderPartial {
+                sg: 7,
+                source: thegn_core::palette_search::Source::Files,
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2493,12 +2614,15 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let started = std::time::Instant::now();
         spawn_file_search_with_wake(
-            PathBuf::from("/repo"),
-            "needle".into(),
-            0,
-            8,
-            tx,
-            CancelToken::new(),
+            FileSearchJob {
+                root: PathBuf::from("/repo"),
+                query: "needle".into(),
+                sg: 0,
+                max_results: 8,
+                tx,
+                cancel: CancelToken::new(),
+                deadline: std::time::Instant::now() + FILE_SEARCH_TIMEOUT,
+            },
             || {},
             |_root, _query, _max| {
                 std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2550,6 +2674,20 @@ mod tests {
             .unwrap();
         s.drain_results();
         assert!(!s.index_building, "guard clears once the build lands");
+    }
+
+    #[test]
+    fn a_file_index_for_an_old_root_does_not_restart_the_focused_query() {
+        let mut session = PaletteSession::new(vec![]);
+        session.focused_file_root = Some(PathBuf::from("/repo/focused"));
+        session.index_building = true;
+
+        assert!(!session.file_index_ready_for_focused_root(std::path::Path::new("/repo/old")));
+        assert!(
+            !session.index_building,
+            "an old-root completion must release the single-build guard"
+        );
+        assert!(session.file_index_ready_for_focused_root(std::path::Path::new("/repo/focused")));
     }
 
     #[test]
