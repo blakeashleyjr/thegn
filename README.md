@@ -46,7 +46,7 @@ Linux x86_64 and macOS on Apple silicon are supported; Windows is deferred. On W
 
 ### 1. Install
 
-The fastest path is the published Linux x86_64 release tarball (the same commands as
+For a no-build Linux x86_64 install, use the published release tarball (the same commands as
 [Prebuilt binary](#prebuilt-binary-no-nix) below). Use the musl archive on older
 distributions, and put `$HOME/.local/bin` on `PATH`:
 
@@ -144,7 +144,7 @@ never a session change.
 | Concept       | Maps to                       | Created / toggled by                                                    |
 | ------------- | ----------------------------- | ----------------------------------------------------------------------- |
 | **Project**   | a repo                        | `Alt-W` — pick/clone a repo                                             |
-| **Worktree**  | git worktree (own tabs)       | `Alt-w` — new worktree off the base branch, then a "what to run" picker |
+| **Worktree**  | git worktree (its own tabs)   | `Alt-w` — new worktree off the base branch, then a "what to run" picker |
 | **Pane**      | a terminal split within a tab | `Alt-p` smart split (`Alt-n` down, `Alt-N` right)                       |
 | **Sidebar**   | native left tree              | repo → worktree; tabs in tabbar; `Alt-s` focus, `Ctrl-Alt-s` hide       |
 | **Diff / PR** | native right panel            | tracks the focused worktree; `Alt-.` focus, `Ctrl-Alt-p` hide           |
@@ -172,8 +172,8 @@ never a session change.
 ## Keys
 
 Context-relevant keys are shown in the bottom **status bar**, and
-**Ctrl-Space** opens a fuzzy **command palette** of every action — the palette
-is the complete, always-current reference. A leading `~` switches it to the
+**Ctrl-Space** opens a fuzzy **command palette** for registered keybinds and
+available actions. A leading `~` switches it to the
 **frecency opener**: projects + worktrees ranked by how often _and_ how
 recently you use them — type a fragment, Enter lands in that worktree's tab.
 The palette also carries **Connect to root** (jump from a shell nested deep in
@@ -508,10 +508,13 @@ daemon**, so quitting the UI detaches your sessions and the next launch
 reattaches them, scrollback intact (tmux semantics — disable with `[daemon]
 enabled = false`). A bundled SQLite store keeps repo history, worktree state,
 session layout, and a PR cache. On the Mac arm64 builder, the release-profile
-binary reached its first submitted frame in 116.8 ± 23.0 ms cold and 85.5 ±
-22.5 ms warm; the same 14-worktree fixture measured 0.0210 CPU cores while
-idle. See the [published measurements](docs/performance-metrics.md) for the
-machine, boundary and reproduction details.
+binary reached first frame submission in 116.8 ± 23.0 ms cold (n=22) and
+85.5 ± 22.5 ms warm (n=38); the default 14-worktree fixture measured 0.0210
+whole-process CPU cores while idle over an 8-second settled window. These are
+Hyperfine means ± standard deviation for launch-to-submission through the
+`script(1)` PTY wrapper, not physical-paint latency or a cross-machine
+comparison. See the [published measurements](docs/performance-metrics.md) for
+the commit, sample ranges and reproduction details.
 
 - **A small Rust workspace.** `thegn-core` (substrate-agnostic domain logic:
   layered config, SQLite, keymap registry, theme, sandbox backends),

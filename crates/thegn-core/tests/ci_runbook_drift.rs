@@ -2,6 +2,9 @@
 //! triggers, runner selector, and opt-in jobs.
 
 use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use tree_sitter::{Node, Parser};
 
 // A macro, not a const: `concat!` below only accepts literals.
 macro_rules! runner_gate {
@@ -230,49 +233,111 @@ fn yaml_1_2_keeps_the_unquoted_on_key_a_string() {
     assert!(mapping_value(&workflow, "on").is_some_and(Value::is_object));
 }
 
-fn rust_test_names(directory: &std::path::Path, names: &mut Vec<String>) -> std::io::Result<()> {
+fn is_test_attribute(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "attribute_item" {
+        return false;
+    }
+    let Ok(attribute) = node.utf8_text(source.as_bytes()) else {
+        return false;
+    };
+    let compact: String = attribute
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let Some(inner) = compact
+        .strip_prefix("#[")
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let path = inner.split('(').next().unwrap_or(inner);
+    path.rsplit("::").next() == Some("test")
+}
+
+fn collect_test_functions(node: Node<'_>, source: &str, names: &mut Vec<String>) {
+    let mut pending_test_attribute = false;
+    for index in 0..node.child_count() {
+        let Some(child) = node.child(index) else {
+            continue;
+        };
+        if child.kind().contains("comment") {
+            continue;
+        }
+        if is_test_attribute(child, source) {
+            pending_test_attribute = true;
+            continue;
+        }
+        if child.kind() == "attribute_item" {
+            continue;
+        }
+        if child.kind() == "function_item" {
+            let has_nested_test_attribute = (0..child.child_count()).any(|nested_index| {
+                child
+                    .child(nested_index)
+                    .is_some_and(|nested| is_test_attribute(nested, source))
+            });
+            if (pending_test_attribute || has_nested_test_attribute)
+                && let Some(name) = child.child_by_field_name("name")
+                && let Ok(name) = name.utf8_text(source.as_bytes())
+            {
+                names.push(name.to_owned());
+            }
+            pending_test_attribute = false;
+        } else {
+            pending_test_attribute = false;
+            collect_test_functions(child, source, names);
+        }
+    }
+}
+
+fn rust_test_declarations(source: &str) -> Vec<String> {
+    let mut parser = Parser::new();
+    let language = tree_sitter_rust::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    collect_test_functions(tree.root_node(), source, &mut names);
+    names
+}
+
+fn rust_test_inventory(
+    directory: &Path,
+    relative_directory: &Path,
+    inventory: &mut HashSet<(PathBuf, String)>,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
-            rust_test_names(&path, names)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        let relative_path = relative_directory.join(entry.file_name());
+        if file_type.is_dir() {
+            rust_test_inventory(&path, &relative_path, inventory)?;
+        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "rs")
+        {
             let source = std::fs::read_to_string(&path)?;
-            for (test_attribute, _) in source.match_indices("#[test]") {
-                let after_attribute = &source[test_attribute + "#[test]".len()..];
-                if let Some(function) = after_attribute
-                    .lines()
-                    .find_map(|line| line.trim().strip_prefix("fn "))
-                {
-                    if let Some(name) = function.split_once('(').map(|(name, _)| name)
-                        && !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    {
-                        names.push(name.to_owned());
-                    }
-                }
+            for name in rust_test_declarations(&source) {
+                inventory.insert((relative_path.clone(), name));
             }
         }
     }
     Ok(())
 }
 
-#[test]
-fn launch_claims_ledger_test_references_exist() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let ledger_path = root.join("docs/launch/claims.md");
-    let ledger = std::fs::read_to_string(&ledger_path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", ledger_path.display()));
-    let mut test_names = Vec::new();
-    rust_test_names(&root.join("crates"), &mut test_names)
-        .unwrap_or_else(|error| panic!("cannot scan Rust tests under crates: {error}"));
-
+fn validate_claims_ledger(ledger: &str, inventory: &HashSet<(PathBuf, String)>) {
     let mut rows = 0;
-    for line in ledger.lines().filter(|line| line.starts_with('|')) {
+    for line in ledger
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+    {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-        if cells.get(1).is_some_and(|cell| *cell == "ID" || cell.starts_with("---")) {
+        if cells
+            .get(1)
+            .is_some_and(|cell| *cell == "ID" || cell.starts_with("---"))
+        {
             continue;
         }
         assert_eq!(cells.len(), 6, "malformed claims ledger row: {line}");
@@ -285,14 +350,21 @@ fn launch_claims_ledger_test_references_exist() {
         assert!(!claim.is_empty(), "claim {claim_id} has no copy wording");
         match status {
             "evidence-backed" => {
-                if let Some(test_id) = evidence.strip_prefix("test:") {
-                    let test_id = test_id.trim_matches('`');
+                if let Some(test_reference) = evidence.strip_prefix("test:") {
+                    let Some((path, test_name)) = test_reference.trim_matches('`').split_once('#')
+                    else {
+                        panic!("claim {claim_id} test reference must be path#name: `{evidence}`");
+                    };
+                    let path = PathBuf::from(path);
                     assert!(
-                        test_names.iter().any(|name| name == test_id),
-                        "claim {claim_id} cites missing Rust test `{test_id}`"
+                        inventory.contains(&(path.clone(), test_name.to_owned())),
+                        "claim {claim_id} cites missing Rust test `{test_name}` in `{}`",
+                        path.display()
                     );
                 } else if let Some(path) = evidence.strip_prefix("measurement:") {
-                    let measured_artifact = root.join(path.trim_matches('`'));
+                    let measured_artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .join(path.trim_matches('`'));
                     assert!(
                         measured_artifact.is_file(),
                         "claim {claim_id} cites missing measurement `{}`",
@@ -309,5 +381,43 @@ fn launch_claims_ledger_test_references_exist() {
             other => panic!("claim {claim_id} has unsupported status `{other}`"),
         }
     }
-    assert!(rows > 0, "{} has no claim rows", ledger_path.display());
+    assert!(rows > 0, "claims ledger has no claim rows");
+}
+
+#[test]
+fn launch_claims_ledger_test_references_exist() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ledger_path = root.join("docs/launch/claims.md");
+    let ledger = std::fs::read_to_string(&ledger_path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", ledger_path.display()));
+    let mut inventory = HashSet::new();
+    rust_test_inventory(&root.join("crates"), Path::new("crates"), &mut inventory)
+        .unwrap_or_else(|error| panic!("cannot scan Rust tests under crates: {error}"));
+    validate_claims_ledger(&ledger, &inventory);
+}
+
+#[test]
+fn rust_test_discovery_ignores_comments_and_strings_but_accepts_async_tests() {
+    let source = r##"
+        // #[test]
+        // fn commented_out_test() {}
+        const TEXT: &str = "#[test] fn string_fake_test() {}";
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pane_survives_detach_and_warm_reattaches() {}
+    "##;
+    assert_eq!(
+        rust_test_declarations(source),
+        vec!["pane_survives_detach_and_warm_reattaches".to_owned()]
+    );
+}
+
+#[test]
+fn claims_ledger_rejects_missing_reference_in_indented_row() {
+    let ledger = "| ID | Claim | Evidence / disposition | Status |\n| --- | --- | --- | --- |\n | `LC-X` | A claim. | test:crates/thegn-core/tests/missing.rs#removed_test | evidence-backed |\n";
+    let inventory = HashSet::new();
+    let result = std::panic::catch_unwind(|| validate_claims_ledger(ledger, &inventory));
+    assert!(
+        result.is_err(),
+        "indented row with a missing test must fail"
+    );
 }
