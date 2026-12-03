@@ -135,11 +135,11 @@ pub enum Action {
         /// `agent_sessions`, `sessions_wait`, `sessions_snapshot`, `semantic_map`,
         /// `semantic_blast_radius`); the mutating tools (`sessions_open`,
         /// `sessions_input`, `sessions_kill`, `sessions_resize`, `sessions_split`,
-        /// `worktrees_open`, `worktrees_create`, `agent_dispatch`, `agents_run`,
+        /// `worktrees_open`, `agent_dispatch`, `agents_run`,
         /// `notify_push`, `dispatches_put`,
         /// `dispatches_set_status`, `issues_update`, `issues_comment`) additionally need
-        /// `write`, `folders_assign` needs `git`, and `merge_add` and
-        /// `merge_drain` and `worktrees_create` need `git`. Explicit env
+        /// `write`, `folders_assign`, `worktrees_create`, `merge_add` and `merge_drain`
+        /// need `git`. Explicit env
         /// selection additionally requires `[mcp.serve] allowed_envs`. Pass
         /// `none` (or any empty/unknown set) to serve docs tools only.
         #[arg(long, value_delimiter = ',')]

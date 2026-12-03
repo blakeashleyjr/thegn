@@ -292,12 +292,13 @@ apply, so a caller cannot grant itself more authority by changing a tool call.
 
 | Tool                        | Scope  | What it does                                      |
 | --------------------------- | ------ | ------------------------------------------------- |
-| `worktrees_list`            | `read` | List registered worktrees                        |
-| `worktrees_sandbox_profile` | `read` | Read a worktree's pinned sandbox profile          |
-| `worktrees_create`          | `git`  | Create a worktree through the daemon              |
-| `merge_list`                | `read` | List the merge queue for a worktree's repository  |
-| `merge_add`                 | `git`  | Enqueue a worktree's branch                       |
-| `merge_drain`               | `git`  | Start the merge-queue drain for a repository      |
+| `worktrees_list`            | `read`  | List registered worktrees                         |
+| `worktrees_sandbox_profile` | `read`  | Read a worktree's pinned sandbox profile           |
+| `worktrees_open`            | `write` | Queue a focus request for a workspace              |
+| `worktrees_create`          | `git`   | Create a worktree through the daemon               |
+| `merge_list`                | `read`  | List the merge queue for a worktree's repository   |
+| `merge_add`                 | `git`   | Enqueue a worktree's branch                        |
+| `merge_drain`               | `git`   | Start the merge-queue drain for a repository       |
 
 ### The overview reply
 

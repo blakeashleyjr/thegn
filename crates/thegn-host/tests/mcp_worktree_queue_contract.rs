@@ -13,6 +13,7 @@ use thegn_core::config::DaemonConfig;
 const WORKTREE_QUEUE_TOOLS: &[(&str, &str)] = &[
     ("worktrees_list", "read"),
     ("worktrees_sandbox_profile", "read"),
+    ("worktrees_open", "write"),
     ("worktrees_create", "git"),
     ("merge_list", "read"),
     ("merge_add", "git"),
@@ -27,7 +28,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(scopes: &str) -> Self {
         let root = tempfile::Builder::new()
             .prefix("tg-mcp-worktree-queue-")
             .tempdir_in("/tmp")
@@ -47,8 +48,9 @@ impl Fixture {
         std::fs::write(
             config_dir.join("config.toml"),
             format!(
-                "worktrees_dir = {:?}\n\n[mcp.serve]\nscopes = [\"read\", \"git\"]\n",
-                worktrees_dir
+                "worktrees_dir = {:?}\n\n[mcp.serve]\nscopes = {:?}\n\n[merge_queue]\nenabled = true\ntarget_branch = \"main\"\ngate_on = true\ngate_command = \"true\"\n",
+                worktrees_dir,
+                scopes.split(',').collect::<Vec<_>>()
             ),
         )
         .expect("write isolated MCP scope ceiling");
@@ -158,7 +160,6 @@ impl Fixture {
         );
     }
 
-    #[expect(clippy::disallowed_methods, reason = "fixture owns and reaps its daemon")]
     fn start_daemon(&self) -> Daemon {
         let child = self
             .command()
@@ -183,7 +184,10 @@ impl Fixture {
         daemon
     }
 
-    #[expect(clippy::disallowed_methods, reason = "fixture owns and reaps its MCP child")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture owns and reaps its MCP child"
+    )]
     fn mcp(&self, scopes: &str, requests: &[Value]) -> Vec<Value> {
         let mut child = self
             .command()
@@ -212,7 +216,10 @@ impl Fixture {
 struct Daemon(Child);
 
 impl Drop for Daemon {
-    #[expect(clippy::disallowed_methods, reason = "fixture owns and reaps its daemon")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture owns and reaps its daemon"
+    )]
     fn drop(&mut self) {
         drop(self.0.kill());
         drop(self.0.wait());
@@ -224,7 +231,11 @@ fn rpc(id: u64, method: &str, params: Value) -> Value {
 }
 
 fn call(id: u64, name: &str, arguments: Value) -> Value {
-    rpc(id, "tools/call", json!({"name":name, "arguments":arguments}))
+    rpc(
+        id,
+        "tools/call",
+        json!({"name":name, "arguments":arguments}),
+    )
 }
 
 fn response(responses: &[Value], id: u64) -> &Value {
@@ -235,7 +246,10 @@ fn response(responses: &[Value], id: u64) -> &Value {
 }
 
 fn tool_json(response: &Value) -> Value {
-    assert!(response.get("error").is_none(), "MCP call failed: {response}");
+    assert!(
+        response.get("error").is_none(),
+        "MCP call failed: {response}"
+    );
     let body = response["result"]["content"][0]["text"]
         .as_str()
         .expect("state tool returns JSON text");
@@ -250,10 +264,7 @@ fn fixture_worktree_path(response: &Value) -> String {
 }
 
 fn documented_tool_names() -> Vec<&'static str> {
-    WORKTREE_QUEUE_TOOLS
-        .iter()
-        .map(|(name, _)| *name)
-        .collect()
+    WORKTREE_QUEUE_TOOLS.iter().map(|(name, _)| *name).collect()
 }
 
 fn documented_table_tool_names(docs: &str) -> Vec<String> {
@@ -275,6 +286,33 @@ fn documented_table_tool_names(docs: &str) -> Vec<String> {
         .collect()
 }
 
+fn documented_table_tool_scopes(docs: &str) -> Vec<(String, String)> {
+    let section = docs
+        .split("### Worktrees and merge queue\n")
+        .nth(1)
+        .expect("worktree and queue tool table exists")
+        .split("\n### ")
+        .next()
+        .expect("worktree and queue tool section is bounded");
+    section
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split('|');
+            let name = columns
+                .nth(1)?
+                .trim()
+                .strip_prefix('`')?
+                .strip_suffix('`')?;
+            let scope = columns
+                .next()?
+                .trim()
+                .strip_prefix('`')?
+                .strip_suffix('`')?;
+            Some((name.to_string(), scope.to_string()))
+        })
+        .collect()
+}
+
 fn tool_names(response: &Value) -> Vec<String> {
     response["result"]["tools"]
         .as_array()
@@ -291,7 +329,7 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
         return;
     }
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::new("read,write,git");
     let _daemon = fixture.start_daemon();
     let repo = fixture.repo.to_string_lossy().into_owned();
     let requests = [
@@ -304,19 +342,53 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
                 "clientInfo":{"name":"the2985-contract","version":"1"}
             }),
         ),
+        json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
         rpc(2, "tools/list", json!({})),
-        call(3, "worktrees_list", json!({})),
-        call(4, "worktrees_create", json!({"repo":repo, "branch":"mcp-contract"})),
+        call(
+            3,
+            "worktrees_create",
+            json!({"repo":repo, "branch":"mcp-contract"}),
+        ),
     ];
-    let first = fixture.mcp("read,git", &requests);
-    assert!(response(&first, 1)["result"]["protocolVersion"].is_string());
-    let initial_worktrees = tool_json(response(&first, 3));
-    assert!(
-        initial_worktrees["worktrees"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["path"] == repo)),
-        "worktrees_list returns the fixture repository"
+    let first = fixture.mcp("read,write,git", &requests);
+    assert_eq!(
+        response(&first, 1)["result"]["protocolVersion"],
+        "2024-11-05"
     );
+
+    let created_path = fixture_worktree_path(response(&first, 3));
+    let registered = fixture.mcp(
+        "read,write,git",
+        &[
+            rpc(20, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+            call(22, "worktrees_list", json!({})),
+            call(23, "worktrees_open", json!({"repo":created_path})),
+        ],
+    );
+    let listed_worktrees = tool_json(response(&registered, 22));
+    assert!(
+        listed_worktrees["worktrees"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["path"] == created_path)),
+        "worktrees_list returns the registered fixture worktree"
+    );
+    assert!(
+        response(&registered, 23)["error"].is_null(),
+        "worktrees_open accepts a focus intent"
+    );
+    let intent_db = thegn_core::db::Db::open_at(&fixture.root.path().join("state/thegn/thegn.db"))
+        .expect("open fixture database to inspect focus intent");
+    let intents = thegn_core::store::IntentStore::take_intents(&intent_db, "focus_workspace")
+        .expect("read queued focus intent");
+    let focus: thegn_core::models::FocusIntent = serde_json::from_str(
+        &intents
+            .last()
+            .expect("worktrees_open queues a focus intent")
+            .payload,
+    )
+    .expect("focus intent payload is valid");
+    assert_eq!(focus.repo, created_path);
 
     let listed = tool_names(response(&first, 2));
     let mut advertised: Vec<&str> = WORKTREE_QUEUE_TOOLS
@@ -340,35 +412,58 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
     assert_eq!(advertised, pinned);
     assert_eq!(
         actual_family,
-        pinned.iter().map(|name| name.to_string()).collect::<Vec<_>>()
+        pinned
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
     );
     let docs = include_str!("../../../docs/help/ai-usage.md");
+    for scope in ["read", "write", "git"] {
+        let scoped = fixture.mcp(
+            scope,
+            &[
+                rpc(80, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+                json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+                rpc(81, "tools/list", json!({})),
+            ],
+        );
+        let discovered = tool_names(response(&scoped, 81));
+        for (name, required) in documented_table_tool_scopes(docs) {
+            let expected = scope == required || (required == "read" && scope != "read");
+            assert_eq!(
+                discovered.iter().any(|listed| listed == &name),
+                expected,
+                "{name} discovery matches its documented {required} scope under --scopes {scope}"
+            );
+        }
+    }
     let mut documented = documented_table_tool_names(docs);
     documented.sort();
     assert_eq!(
         documented, actual_family,
         "documented MCP tools match tools/list"
     );
-    for (name, scope) in WORKTREE_QUEUE_TOOLS {
-        assert!(docs.lines().any(|line| {
-            line.contains(&format!("| `{name}`")) && line.contains(&format!("| `{scope}`"))
-        }),
-            "docs table omits {name} or its {scope} scope"
-        );
-    }
-
-    let created_path = fixture_worktree_path(response(&first, 4));
+    assert_eq!(
+        documented_table_tool_scopes(docs)
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        documented_tool_names().into_iter().collect::<Vec<_>>(),
+        "docs table covers the pinned contract tool list"
+    );
     let later = fixture.mcp(
-        "read,git",
+        "read,write,git",
         &[
+            rpc(30, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
             call(
                 5,
                 "worktrees_sandbox_profile",
                 json!({"worktree":created_path}),
             ),
-            call(6, "merge_list", json!({"worktree":repo})),
+            call(6, "merge_list", json!({"worktree":created_path})),
             call(7, "merge_add", json!({"worktree":created_path})),
-            call(8, "merge_drain", json!({"worktree":repo})),
+            call(8, "merge_list", json!({"worktree":created_path})),
         ],
     );
     for id in [5, 6, 7, 8] {
@@ -377,30 +472,123 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
             "{id}: {}",
             response(&later, id)
         );
-        drop(tool_json(response(&later, id)));
     }
+    let queued = tool_json(response(&later, 8));
+    assert!(
+        queued.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["branch"] == "mcp-contract"
+                    && row["target_branch"] == "main"
+                    && row["status"] == "queued"
+            })
+        }),
+        "merge_list includes the enqueued branch and explicit target: {queued}"
+    );
 
-    let denied = fixture.mcp(
-        "read",
+    let drain = fixture.mcp(
+        "read,write,git",
         &[
-            call(
-                9,
-                "worktrees_create",
-                json!({"repo":repo, "branch":"mcp-must-not-widen"}),
-            ),
-            call(10, "merge_add", json!({"worktree":created_path})),
-            call(11, "merge_drain", json!({"worktree":repo})),
+            rpc(40, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+            call(42, "merge_drain", json!({"worktree":created_path})),
         ],
     );
-    for id in [9, 10, 11] {
+    let started = tool_json(response(&drain, 42));
+    assert_eq!(started["started"], true);
+    assert_eq!(started["repo"], repo);
+
+    let mut drained = false;
+    for attempt in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        let check = fixture.mcp(
+            "read,write,git",
+            &[
+                rpc(50, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+                json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+                call(52, "merge_list", json!({"worktree":created_path})),
+            ],
+        );
+        let rows = tool_json(response(&check, 52));
+        if rows.as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["branch"] == "mcp-contract" && row["status"] == "landed")
+        }) {
+            drained = true;
+            break;
+        }
+        assert!(
+            attempt < 49,
+            "merge drain did not finish within five seconds"
+        );
+    }
+    assert!(
+        drained,
+        "merge drain landed the queued branch within five seconds"
+    );
+
+    let restricted = Fixture::new("read");
+    let _restricted_daemon = restricted.start_daemon();
+    let restricted_repo = restricted.repo.to_string_lossy().into_owned();
+    let denied_path = restricted
+        .root
+        .path()
+        .join("worktrees/restricted-must-not-create");
+    let denied = restricted.mcp(
+        "read,write,git",
+        &[
+            rpc(70, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+            rpc(72, "tools/list", json!({})),
+            call(73, "worktrees_create", json!({"repo":restricted_repo, "branch":"restricted-must-not-create"})),
+            call(74, "merge_add", json!({"worktree":restricted_repo})),
+            call(75, "merge_drain", json!({"worktree":restricted_repo})),
+            call(76, "worktrees_open", json!({"repo":restricted_repo})),
+        ],
+    );
+    let restricted_tools = tool_names(response(&denied, 72));
+    for name in [
+        "worktrees_open",
+        "worktrees_create",
+        "merge_add",
+        "merge_drain",
+    ] {
+        assert!(
+            !restricted_tools.iter().any(|listed| listed == name),
+            "read-only ceiling excludes {name}"
+        );
+    }
+    for id in [73, 74, 75, 76] {
         assert_eq!(response(&denied, id)["error"]["code"], -32001);
+        let expected_scope = if id == 76 { "write" } else { "git" };
         assert!(
             response(&denied, id)["error"]["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("--scopes git")),
-            "denial explains the missing Git scope: {}",
+                .is_some_and(|message| message.contains(&format!("--scopes {expected_scope}"))),
+            "denial explains the missing {expected_scope} scope: {}",
             response(&denied, id)
         );
     }
+    assert!(
+        !denied_path.exists(),
+        "denied calls leave fixture state unchanged"
+    );
+    let state = restricted.mcp(
+        "read",
+        &[
+            rpc(90, "initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"the2985-contract","version":"1"}})),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}}),
+            call(91, "worktrees_list", json!({})),
+            call(92, "merge_list", json!({"worktree":restricted_repo})),
+        ],
+    );
+    assert!(
+        tool_json(response(&state, 91))["worktrees"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(
+        tool_json(response(&state, 92))
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
 }
-
