@@ -2,6 +2,10 @@
 
 Linear: THE-3025
 
+## Impact
+
+- **Roadmap:** [group BB, item 763](../../../tasks.md#L1655).
+
 ## Why
 
 The macOS plugin sandbox currently owns an SBPL string builder in
@@ -14,8 +18,8 @@ policy serialization path without adding platform dependencies.
 1. Add a pure SBPL operation vocabulary, literal handling, deterministic rule
    rendering, and a guard against unfiltered `network-outbound` rules in
    `thegn-core`.
-2. Move the plugin generator's path-rule formatting through the core writer
-   while preserving its established profile text and validation behavior.
+2. Route the complete plugin profile through the core writer while preserving
+   its system grants, network behavior, escaped paths, and validation.
 3. After the WS05-P0-06 on-device decision record exists, add path resolution,
    `SandboxSpec` lowering, pane tty binding, full network policy, Linux golden
    profiles, and pane launch integration.

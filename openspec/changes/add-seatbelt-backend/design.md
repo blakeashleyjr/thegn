@@ -2,13 +2,14 @@
 
 The SBPL writer lives in `thegn-core/src/seatbelt_sbpl.rs` and has no target
 conditionals or platform dependencies. It owns a closed operation table,
-ordered rules, literal quoting, and deterministic output. It rejects an
-unfiltered `network-outbound` rule at serialization time.
+complete deny-default profiles, ordered rules, typed filters, validated
+parameter keys, literal escaping, and deterministic output. It rejects empty
+operation lists and unfiltered `network-outbound` rules at serialization time.
 
-The existing plugin policy keeps its base and network rules while delegating
-read and write path blocks to this writer. Dynamic paths continue to use the
-plugin backend's escaped inline spelling so this refactor does not change
-plugin profile behavior.
+The plugin policy renders its base grants, path grants, and network rules
+through the shared writer. Full-profile golden fixtures pin the escaped path
+form, write grants, and both network modes. A Linux syntax lint checks the
+writer's emitted SBPL subset without claiming to replace macOS validation.
 
 The full pane policy is deliberately gated on the WS05-P0-06 evidence record.
 That record chooses behavior for parameterized profiles, tty access,
