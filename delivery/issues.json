@@ -1404,6 +1404,13 @@
       "changes": [
         "account-qualified-tracker-commands"
       ]
+    },
+    {
+      "issue": "THE-2963",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "durable-agent-lane-queue"
+      ]
     }
   ]
 }

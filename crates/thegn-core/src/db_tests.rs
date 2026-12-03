@@ -6,6 +6,35 @@ use crate::store::{
 };
 use rusqlite::params;
 
+#[test]
+fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-lane-key.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE lanes;
+         CREATE TABLE lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, issue TEXT NOT NULL,
+           model TEXT, reviewer TEXT, base TEXT, worktree TEXT, branch TEXT,
+           state TEXT NOT NULL CHECK(state IN ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER, pgid INTEGER, started_ms INTEGER, ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);
+         PRAGMA user_version=124;",
+    )
+    .unwrap();
+    drop(conn);
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("current schema without lane attempt key must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
+}
+
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn record_background_worker_name() {

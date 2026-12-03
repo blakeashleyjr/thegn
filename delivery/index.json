@@ -1286,6 +1286,18 @@
       "summary": "Doctor reports launch preconditions in text and JSON, with strict failures limited to sandbox, daemon-version, and SSH-persistence claims."
     },
     {
+      "change": "durable-agent-lane-queue",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2963",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Deliver a durable agent lane queue and fleet controls in staged slices."
+    },
+    {
       "change": "dynamic-key-discovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

@@ -1,6 +1,7 @@
 //! `thegn fleet list|cost` — every provider sandbox across the configured
 //! `[env.<name>]` entries, joined to the worktree that owns it, with an
-//! estimated cost. Read-only: nothing is stopped or destroyed.
+//! estimated cost. `fleet lanes` is the separate durable agent-job queue; it
+//! does not inspect or control provider sandboxes.
 //!
 //! The read itself lives in [`crate::fleet_read`] (shared with the masthead
 //! `fleet` widget). Each env with an API provider is inventoried once (20 s
@@ -59,6 +60,11 @@ use thegn_core::placement::fleet_cost::{self, FleetCost, FleetView};
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
+    /// Manage the durable agent lane queue (separate from sandbox inventory).
+    Lanes {
+        #[command(subcommand)]
+        action: super::fleet_lanes::Action,
+    },
     /// Every provider sandbox per env with its worktree (or ORPHAN), plus
     /// recorded sandboxes the provider no longer lists.
     List {
@@ -787,6 +793,9 @@ fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> 
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
+    if let Action::Lanes { action } = &action {
+        return super::fleet_lanes::run(action.clone());
+    }
     if let Action::Inspect(args) = &action {
         return super::fleet_inspect::run(cfg, args.clone());
     }
@@ -796,7 +805,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     let (only_env, json, all, list) = match action {
         Action::List { env, json, all } => (env, json, all, true),
         Action::Cost { json } => (None, json, false, false),
-        Action::Inspect(_) | Action::Remotes(_) => unreachable!(),
+        Action::Inspect(_) | Action::Remotes(_) | Action::Lanes { .. } => unreachable!(),
     };
     if let Some(name) = &only_env {
         anyhow::ensure!(

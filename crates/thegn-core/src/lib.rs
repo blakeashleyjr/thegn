@@ -139,6 +139,7 @@ mod db_hibernate;
 pub mod db_inbox;
 mod db_intent;
 mod db_iroh;
+mod db_lanes;
 pub mod db_merge_landed;
 pub mod db_migrate;
 mod db_model_proxy;
@@ -301,9 +302,10 @@ pub mod push_inbox;
 // instead of thegn guessing from CPU and silence.
 pub mod osc_attention;
 pub mod out;
-pub mod outward_gate;
-// Bounded compilation of caller-supplied `wait --until match:<regex>` patterns.
 pub mod output_match;
+pub mod outward_gate;
+// Pure lane attempt transitions and queue scheduling policy.
+pub mod lanes;
 pub mod overview;
 pub mod pane_memwatch;
 pub mod paste_drop;

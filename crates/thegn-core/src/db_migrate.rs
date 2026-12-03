@@ -2959,6 +2959,91 @@ pub(crate) fn verify_v123_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v124: durable lane queue rows and append-only lane event records.
+pub(crate) fn migrate_v124(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           queue TEXT NOT NULL,
+           issue TEXT NOT NULL,
+           model TEXT,
+           reviewer TEXT,
+           base TEXT,
+           worktree TEXT,
+           branch TEXT,
+           state TEXT NOT NULL CHECK(state IN
+             ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER,
+           pgid INTEGER,
+           started_ms INTEGER,
+           ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0),
+           brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0,
+           created_ms INTEGER NOT NULL,
+           UNIQUE(queue, issue, attempt)
+         );
+         CREATE INDEX IF NOT EXISTS idx_lanes_queue_state_priority
+           ON lanes(queue, state, priority DESC, id ASC);
+         CREATE TABLE IF NOT EXISTS lane_events (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           lane_id INTEGER NOT NULL REFERENCES lanes(id) ON DELETE CASCADE,
+           at_ms INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           detail TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_lane_events_lane_time
+           ON lane_events(lane_id, at_ms, id);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, queue, issue, model, reviewer, base, worktree, branch, state,
+                dispatch_id, pgid, started_ms, ended_ms, attempt, brief_path,
+                priority, created_ms FROM lanes LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v124 lanes table is unusable ({error})"))?;
+    conn.prepare("SELECT id, lane_id, at_ms, kind, detail FROM lane_events LIMIT 0")
+        .map_err(|error| anyhow::anyhow!("schema v124 lane_events table is unusable ({error})"))?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_lanes_queue_state_priority'",
+        [],
+        |_| Ok(()),
+    )?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_lane_events_lane_time'",
+        [],
+        |_| Ok(()),
+    )?;
+    let unique_indexes = {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_list('lanes') WHERE \"unique\"=1")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut has_attempt_key = false;
+    for name in unique_indexes {
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns == ["queue", "issue", "attempt"] {
+            has_attempt_key = true;
+            break;
+        }
+    }
+    if !has_attempt_key {
+        anyhow::bail!("schema v124 lanes table is missing UNIQUE(queue, issue, attempt)");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7591,5 +7676,40 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(claim, (None, 0, "unclaimed".into()));
+    }
+
+    #[test]
+    fn v124_creates_durable_lane_queue_and_event_tables_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::verify_v124_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+             VALUES ('default', 'THE-2963', 'queued', 0, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'THE-2963', 'queued', 0, 2)",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'THE-2964', 'unknown', 0, 2)",
+                [],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (1, 1, 'queued')",
+            [],
+        )
+        .unwrap();
     }
 }
