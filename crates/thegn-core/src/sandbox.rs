@@ -2817,6 +2817,7 @@ fn resolve_placed_with(
         let home = std::env::var("HOME").unwrap_or_default();
         crate::sandbox_hidden::standard_hidden_paths(
             std::path::Path::new(&home),
+            crate::sandbox_backend::host_os(),
             &worktree,
             git_common.as_deref(),
             std::env::var("THEGN_PROFILE").ok().as_deref(),

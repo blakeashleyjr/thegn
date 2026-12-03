@@ -159,6 +159,14 @@ replaces each one; systemd makes it inaccessible):
   `~/.secrets`, `~/.password-store`, `~/.vault-token`, `~/.npmrc`, `~/.pypirc`,
   `~/.cargo/credentials*`, `~/.terraform.d/credentials.tfrc.json`, gpg private
   keys, keyrings and browser profiles;
+- on macOS, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Safari`,
+  `~/Library/Mail`, `~/Library/Messages`, `~/Library/Calendars`,
+  `~/Library/Application Support/AddressBook`, browser profiles under
+  `~/Library/Application Support` (Google/Chrome, Chromium, BraveSoftware,
+  Firefox, Microsoft Edge and Arc), `~/Library/Containers/com.apple.Safari`,
+  1Password and Bitwarden data, `~/Library/Application Support/gh`, and
+  `~/Library/Application Support/com.docker.docker`; matching 1Password group
+  containers are hidden as well;
 - every entry of `~/.ssh` except `known_hosts`, `config`, `authorized_keys` and
   `*.pub`, so private keys are hidden while git over ssh still works through
   your ssh agent (`SSH_AUTH_SOCK`);
