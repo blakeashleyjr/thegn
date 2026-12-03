@@ -127,6 +127,12 @@ impl ReplayOverlay {
         }
     }
 
+    pub(crate) fn from_config(pane: u32, rec: &Recording, cfg: &ReplayConfig) -> Self {
+        let mut overlay = Self::new(pane, rec, cfg.idle_threshold_ms);
+        overlay.set_search_config(cfg);
+        overlay
+    }
+
     /// Install the loop waker once the overlay enters the event loop. The worker
     /// is lazy with respect to searches, but its thread is owned by this overlay.
     pub fn set_search_waker(&mut self, waker: TerminalWaker) {
@@ -820,6 +826,27 @@ mod tests {
         assert_eq!(ov.cursor_ms, rec.end_ms());
         // The scratch grid shows the tail content.
         assert!(grid_text(&ov.scratch).contains("world"));
+    }
+
+    #[test]
+    fn stable_default_alt_r_opens_replay_for_a_pane_with_output() {
+        use thegn_core::channel::Channel;
+        use thegn_core::config::Config;
+
+        let mut cfg = Config::default();
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
+        assert!(cfg.replay.enabled);
+        assert_eq!(
+            crate::keymap::map_key(&KeyCode::Char('r'), Modifiers::ALT),
+            Some(crate::keymap::Action::EnterReplay)
+        );
+
+        let rec = recording_with(&[(b"fresh install\r\n", 10)]);
+        let overlay = ReplayOverlay::from_config(7, &rec, &cfg.replay);
+
+        assert_eq!(overlay.pane_id(), 7);
+        assert_eq!(overlay.cursor_ms, rec.end_ms());
+        assert!(grid_text(&overlay.scratch).contains("fresh install"));
     }
 
     #[test]

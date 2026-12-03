@@ -3607,6 +3607,20 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
 }
 
 #[test]
+fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
+    use crate::channel::{Channel, Feature};
+
+    let mut cfg: Config = toml::from_str(include_str!("../../../config/starter.toml")).unwrap();
+    cfg.lead = Some(crate::config_lead::LeadConfig::default());
+
+    let clamped = cfg.clamp_to_channel(Channel::Stable);
+
+    assert_eq!(clamped, [Feature::Lead]);
+    assert!(cfg.lead.is_none(), "dev-only Lead config is removed on stable");
+    assert!(cfg.replay.enabled, "starter replay remains enabled on stable");
+}
+
+#[test]
 fn clamp_to_channel_keeps_plugin_app_tabs_in_stable() {
     use crate::channel::Channel;
 

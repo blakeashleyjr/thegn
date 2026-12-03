@@ -30574,13 +30574,13 @@ async fn event_loop<T: Terminal>(
                                 // it has a recording (replay enabled + some output).
                                 match panes.table.get(&focused).and_then(|p| p.recording()) {
                                     Some(rec) if !rec.is_empty() => {
-                                        let mut overlay = crate::replay_overlay::ReplayOverlay::new(
-                                            focused,
-                                            rec,
-                                            current_config.replay.idle_threshold_ms,
-                                        );
+                                        let mut overlay =
+                                            crate::replay_overlay::ReplayOverlay::from_config(
+                                                focused,
+                                                rec,
+                                                &current_config.replay,
+                                            );
                                         overlay.set_search_waker(waker.clone());
-                                        overlay.set_search_config(&current_config.replay);
                                         replay = Some(overlay);
                                     }
                                     Some(_) => toasts.info(

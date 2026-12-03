@@ -198,6 +198,15 @@ mod tests {
     }
 
     #[test]
+    fn stable_env_keeps_replay_enabled_by_default() {
+        let channel = resolve(&Env(Some("stable")));
+        let mut cfg = thegn_core::config::Config::default();
+
+        assert!(cfg.clamp_to_channel(channel).is_empty());
+        assert!(cfg.replay.enabled);
+    }
+
+    #[test]
     fn unset_or_bad_env_falls_back_to_default() {
         assert_eq!(resolve(&Env(None)), default_channel());
         assert_eq!(resolve(&Env(Some("garbage"))), default_channel());
