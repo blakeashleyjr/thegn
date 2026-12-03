@@ -569,6 +569,12 @@ pub(crate) fn drain<T: Terminal>(
     while backlog.total < crate::loop_policy::BACKLOG_HIGH_WATER {
         match rx.try_recv() {
             Ok(PaneEvent::Output(id, chunk)) => {
+                if crate::snapshot::capture_pane_session(ctx.session, ctx.panes, id) {
+                    // The daemon assigns its id asynchronously. Persist this
+                    // association on the first output so a hard-killed UI can
+                    // warm-reattach without waiting for a later layout save.
+                    crate::run::persist_session_layout_cached(ctx.session);
+                }
                 // A pane removed by an earlier lifecycle action has no
                 // consumer left for its bytes. Reader ordering guarantees a
                 // live pane's output precedes its Exit; an already-pending

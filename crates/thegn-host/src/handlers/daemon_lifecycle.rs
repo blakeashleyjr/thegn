@@ -108,8 +108,23 @@ pub(crate) fn mark_terminal_loss_detached(
     pool: &crate::workspace_pool::WorkspacePool,
     panes: &Panes,
 ) {
-    mark_session_panes_detached(session, panes);
-    mark_parked_panes_detached(pool, panes);
+    // Terminal-loss exits are errors, so `main` will not print the ordinary
+    // quit summary. Keep this path independent of the process-wide latch too:
+    // only the explicit quit path owns that user-facing count.
+    for g in &session.worktrees {
+        for tab in &g.tabs {
+            for id in tab.center.pane_ids() {
+                if let Some(pane) = panes.table.get(&id) {
+                    pane.set_detach_on_drop(true);
+                }
+            }
+        }
+    }
+    for id in pool.parked_pane_ids() {
+        if let Some(pane) = panes.table.get(&id) {
+            pane.set_detach_on_drop(true);
+        }
+    }
 }
 
 /// Quit-and-kill: best-effort kill of every daemon-backed session owned by a

@@ -56,8 +56,13 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 #### Scenario: Terminal loss detaches center-tree panes
 
-- **WHEN** terminal output fails because the client terminal disappeared
+- **WHEN** terminal output fails or terminal input reports EOF or EIO because the client terminal disappeared
 - **THEN** the compositor persists pane state and detaches daemon-backed center-tree sessions so they remain alive and warm-reattachable
+
+#### Scenario: Newly opened daemon panes are discoverable after a hard client exit
+
+- **WHEN** a daemon-backed pane announces its session during normal operation
+- **THEN** the pane-to-session association is persisted so a fresh UI launch warm-reattaches without a prior graceful shutdown
 
 #### Scenario: Ephemeral panes stay in-process
 
