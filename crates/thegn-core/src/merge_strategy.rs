@@ -139,6 +139,7 @@ fn json_array_union_at_path(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_json(
     base: &Value,
     ours: &Value,
@@ -203,6 +204,7 @@ fn merge_json(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_optional(
     base: Option<&Value>,
     ours: Option<&Value>,
@@ -360,7 +362,7 @@ fn merge_arrays(
             (Some(_), Some(_), None) => {
                 return Err("JSON array entry was edited and deleted".to_string());
             }
-            (Some(base), Some(ours), Some(theirs)) if ours == theirs => Some(ours),
+            (Some(_), Some(ours), Some(theirs)) if ours == theirs => Some(ours),
             (Some(base), Some(ours), Some(theirs)) if ours == base => Some(theirs),
             (Some(base), Some(ours), Some(_)) if theirs_entry == Some(base) => Some(ours),
             (Some(_), Some(_), Some(_)) => {
