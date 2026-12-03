@@ -43,6 +43,14 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Terminal backend miss uses the sandbox halt route
+
+- **WHEN** a standalone terminal requests a sandbox backend but no configured
+  backend is usable, and its floor refuses a host process
+- **THEN** launch preparation returns a typed `SandboxHalt` naming the requested
+  backend and the available install/start fixes
+- **AND** the terminal pane does not receive a host launch spec
+
 #### Scenario: Clean host with no backend names the fix and offers run on host
 
 - **WHEN** a local launch halts because no backend is ready on the host (for

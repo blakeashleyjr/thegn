@@ -335,18 +335,35 @@ pub(crate) fn terminal_launch_spec(
             Err(error) => return Err(error.context("sandbox entry refused")),
             Ok(Some(wrapped)) => wrapped,
             Ok(None) => {
-                let mut warnings = vec![format!(
-                    "terminal: requested sandbox `{backend}` is unavailable here — opened a host shell \
-                     (install/start it, or choose `host` for this terminal)"
-                )];
-                thegn_core::msg::warn(&warnings[0]);
-                let admission = admit_terminal(
+                let mut warnings = Vec::new();
+                let admission = match admit_terminal(
                     &cfg.sandbox,
                     backend,
                     TerminalOutcome::HostFallback,
                     &mut warnings,
-                )
-                .map_err(|error| error.context("sandbox entry refused"))?;
+                ) {
+                    Ok(admission) => admission,
+                    Err(_) => {
+                        return Err(crate::agent::SandboxHalt {
+                            env_name: "terminal".into(),
+                            placement: "local".into(),
+                            reason: format!(
+                                "sandbox backend `{backend}` is unavailable; {}",
+                                thegn_core::sandbox_floor::no_backend_fix_here()
+                            ),
+                            ask: true,
+                            dormant: None,
+                            sealed_home: false,
+                        }
+                        .into());
+                    }
+                };
+                let warning = format!(
+                    "terminal: requested sandbox `{backend}` is unavailable here — opened a host shell \
+                     (install/start it, or choose `host` for this terminal)"
+                );
+                warnings.insert(0, warning);
+                thegn_core::msg::warn(&warnings[0]);
                 return Ok(admitted_terminal_spec(
                     admission,
                     cap_local_shell(connection, argv),
@@ -3016,7 +3033,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_unknown_backend_with_fail_floor_refuses() {
+    fn terminal_unknown_backend_with_fail_floor_is_a_typed_halt() {
         let mut cfg = thegn_core::config::Config::default();
         // Host-fallback semantics need a non-sealed profile (name it explicitly).
         cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
@@ -3024,8 +3041,17 @@ mod tests {
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
 
         let error = terminal_launch_spec(&cfg, "", "nonsense-backend")
-            .expect_err("host fallback must fail the shared-kernel floor");
-        assert!(format!("{error:#}").contains("shared-kernel"));
+            .expect_err("a missing backend must not produce a host launch spec");
+        let halt = error
+            .downcast_ref::<crate::agent::SandboxHalt>()
+            .expect("missing terminal backend must use the sandbox halt route");
+        assert!(halt.ask, "the halt modal must offer the explicit host opt-out");
+        assert!(halt.reason.contains("nonsense-backend"), "{}", halt.reason);
+        assert!(
+            halt.reason.contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER),
+            "{}",
+            halt.reason
+        );
     }
 
     #[test]

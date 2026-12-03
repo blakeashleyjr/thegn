@@ -295,9 +295,12 @@ fn auto_chain_without_host_halts_instead_of_opening_a_host_shell() {
             std::env::temp_dir().join(format!("tg-agent-auto-no-host-{}", std::process::id()));
         let err = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell")
             .expect_err("a chain that never names the host must not open a host shell");
+        let halt = err
+            .downcast_ref::<crate::agent::SandboxHalt>()
+            .expect("a missing backend must use the typed sandbox halt route");
         assert!(
-            format!("{err:#}").contains("will not silently fall back to the host"),
-            "actionable halt: {err:#}"
+            halt.to_string().contains("will not silently fall back to the host"),
+            "actionable halt: {halt}"
         );
     });
 }
