@@ -16,8 +16,9 @@ and debuggers work; `sealed` removes it entirely. `[sandbox]` also
 carries hostname allow/block lists for the middle ground. These lists are
 advisory, not an egress boundary: no local backend enforces them, and only the
 Sprites and Vercel providers lower them to their own policy API (Vercel takes
-allow lists only). `network = "none"` is the
-only enforced deny, and `*` in `network_block` means offline — see
+allow lists only). `network = "none"` requests an offline network namespace
+where the backend supports it; runtime audit coverage is listed in
+[[sandbox-backends]]. `*` in `network_block` means offline — see
 [[config-reference]]. `network = "allowlist"` (also `filtered` or
 `egress-proxy`) is accepted, but no egress filter exists yet, so it fails
 closed and launches offline, as `network = "none"`. thegn warns when lists are set but not enforced: at
