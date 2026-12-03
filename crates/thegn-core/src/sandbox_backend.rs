@@ -714,8 +714,8 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     // (a stopped dockerd and an unstarted Apple `container` both pass a PATH
     // probe, get selected, and then fail every pane).
     //
-    // Backends with no liveness verb — systemd and the not-yet-verified smol/wsl —
-    // keep the PATH probe. Local bwrap is handled by its namespace proof above.
+    // Backends with no liveness verb and local namespace runtimes are handled by
+    // the dedicated probes above. Local bwrap is handled by its namespace proof.
     //
     // Deliberately NOT applied to remote placements: `probe_runtime` there is a
     // single bounded round-trip over ssh whose three-state answer distinguishes
@@ -744,21 +744,41 @@ fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimePr
     }
 }
 
-/// Prove that `systemd-run --user` can create a user scope, rather than treating
-/// an installed client as a usable backend when this login has no user manager.
+/// Prove that `systemd-run --user` can launch a transient pty service, the mode
+/// used by the Systemd backend, rather than relying on an invalid scope probe.
 fn systemd_runtime_probe() -> RuntimeProbe {
-    let argv = vec![
-        "systemd-run".to_string(),
-        "--user".to_string(),
-        "--scope".to_string(),
-        "--quiet".to_string(),
-        "--wait".to_string(),
-        "--".to_string(),
-        "true".to_string(),
-    ];
+    systemd_runtime_probe_with("systemd-run")
+}
+
+fn systemd_runtime_probe_with(binary: &str) -> RuntimeProbe {
+    let argv = systemd_probe_argv(binary);
     let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT)
         .map(|(success, _, stderr)| (success, stderr));
     systemd_probe_result(result)
+}
+
+/// Return captured evidence from a fresh bounded user-service probe when it
+/// failed. Presentation uses this to distinguish a missing user manager from
+/// an executable, spawn, or timeout failure.
+pub fn systemd_probe_failure_evidence() -> Option<String> {
+    let argv = systemd_probe_argv("systemd-run");
+    match output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT) {
+        Some((false, _, stderr)) if !stderr.trim().is_empty() => Some(stderr),
+        _ => None,
+    }
+}
+
+fn systemd_probe_argv(binary: &str) -> Vec<String> {
+    vec![
+        binary.to_string(),
+        "--user".to_string(),
+        "--pty".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        "--wait".to_string(),
+        "--".to_string(),
+        "/bin/true".to_string(),
+    ]
 }
 
 /// Convert one bounded `systemd-run --user` probe into backend availability.
@@ -839,6 +859,47 @@ mod tests {
             RuntimeProbe::Present
         );
         assert_eq!(systemd_probe_result(None), RuntimeProbe::Absent);
+    }
+
+    #[test]
+    fn systemd_probe_uses_the_pty_service_launch_mode() {
+        let argv = systemd_probe_argv("fake-systemd-run");
+        assert_eq!(
+            argv,
+            [
+                "fake-systemd-run",
+                "--user",
+                "--pty",
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--",
+                "/bin/true",
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "--scope"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_probe_executes_a_shim_that_checks_the_launch_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("systemd-run");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n[ \"$1\" = --user ] && [ \"$2\" = --pty ] && [ \"$3\" = --quiet ] && [ \"$4\" = --collect ] && [ \"$5\" = --wait ] && [ \"$6\" = -- ] && [ \"$7\" = /bin/true ]\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).unwrap();
+
+        assert_eq!(
+            systemd_runtime_probe_with(shim.to_str().unwrap()),
+            RuntimeProbe::Present
+        );
     }
 
     #[test]

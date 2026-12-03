@@ -6064,10 +6064,15 @@ fn sandbox_report(cfg: &Config) {
                 backend.label()
             );
         }
-        let specific_remedy = if row.backend == Backend::Bwrap {
+        let specific_remedy = if row.backend == Backend::Bwrap
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
             bwrap_probe_remedy(&thegn_core::sandbox_userns::status())
-        } else if row.backend == Backend::Systemd {
-            systemd_probe_remedy(row.state)
+        } else if row.backend == Backend::Systemd
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence();
+            systemd_probe_remedy(evidence.as_deref())
         } else {
             None
         };
@@ -6754,7 +6759,7 @@ fn bwrap_probe_remedy(status: &thegn_core::sandbox_userns::UsernsStatus) -> Opti
         ),
         UsernsStatus::Denied(BwrapFailure::Other(stderr)) => Some(format!(
             "bwrap namespace probe failed: {}; check host namespace policy or use rootless Podman",
-            stderr.trim()
+            sanitize_terminal_detail(stderr, 240)
         )),
         UsernsStatus::Unknown(reason) => Some(format!(
             "bwrap namespace probe could not confirm support ({reason}); retry the probe or use rootless Podman"
@@ -6763,11 +6768,26 @@ fn bwrap_probe_remedy(status: &thegn_core::sandbox_userns::UsernsStatus) -> Opti
 }
 
 /// Explain why an installed systemd-run is unavailable to this login.
-fn systemd_probe_remedy(state: thegn_core::sandbox_support::BackendState) -> Option<String> {
-    use thegn_core::sandbox_support::BackendState;
-    (state == BackendState::NotRunning).then(|| {
-        "systemd-run could not start a user scope (no usable systemd user session); start the user manager or use bwrap/rootless Podman".into()
+fn systemd_probe_remedy(evidence: Option<&str>) -> Option<String> {
+    let detail = evidence?.to_ascii_lowercase();
+    let user_manager_failure = detail.contains("failed to connect to bus")
+        || detail.contains("no medium found")
+        || (detail.contains("user@") && detail.contains("not found"));
+    user_manager_failure.then(|| {
+        "systemd-run could not reach this login's user manager; start the user manager or use bwrap/rootless Podman".into()
     })
+}
+
+fn sanitize_terminal_detail(detail: &str, max_chars: usize) -> String {
+    detail
+        .chars()
+        .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| *ch != '\u{1b}')
+        .take(max_chars)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Resolve the backend and class the local shell would actually enter.
@@ -8717,15 +8737,26 @@ agent = "plain-agent"
     }
 
     #[test]
-    fn doctor_explains_missing_systemd_user_session() {
-        let remedy = systemd_probe_remedy(thegn_core::sandbox_support::BackendState::NotRunning)
-            .expect("unavailable systemd user session has a remedy");
-        assert!(remedy.contains("systemd user session"), "{remedy}");
+    fn doctor_sanitizes_other_bwrap_probe_detail_for_terminal_output() {
+        let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
+            thegn_core::sandbox_userns::BwrapFailure::Other(
+                "bad\u{1b}[31m\nsecond line".into(),
+            ),
+        ))
+        .unwrap();
+        assert!(!remedy.contains('\u{1b}'));
+        assert!(!remedy.contains('\n'));
+        assert!(remedy.contains("bad [31m second line"), "{remedy}");
+    }
+
+    #[test]
+    fn doctor_explains_systemd_user_manager_only_for_matching_evidence() {
+        let remedy = systemd_probe_remedy(Some("Failed to connect to bus: No medium found"))
+            .expect("user manager failure evidence has a remedy");
+        assert!(remedy.contains("user manager"), "{remedy}");
         assert!(remedy.contains("rootless Podman"), "{remedy}");
-        assert_eq!(
-            systemd_probe_remedy(thegn_core::sandbox_support::BackendState::Ready),
-            None
-        );
+        assert_eq!(systemd_probe_remedy(Some("unknown runtime error")), None);
+        assert_eq!(systemd_probe_remedy(None), None);
     }
 
     #[test]

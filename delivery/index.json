@@ -2133,6 +2133,10 @@
         {
           "issue": "THE-2108",
           "project": "Runtime Security & Host Architecture"
+        },
+        {
+          "issue": "THE-3014",
+          "project": "Runtime Security & Host Architecture"
         }
       ],
       "summary": "Prove local bwrap user namespace support with a bounded probe, classify failures, and explain Ubuntu AppArmor remediation."
