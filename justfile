@@ -1193,6 +1193,7 @@ sandbox-e2e-full: build
 security-e2e:
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-host --test security_e2e --test stage_worker_commit_e2e
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_sealed_home -E 'test(real_bwrap_sealed_) | test(user_gnupg_mount_never_reaches_a_sealed_argv)'
+    THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_audit -E 'test(sealed_bwrap_)'
 
 # Registry of user-namespace / confinement suites (test/userns-e2e.d/*.sh); each
 # exits 0 (pass), 77 (skip) or another status (fail). Dispatch/nightly only: a
