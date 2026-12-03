@@ -1490,20 +1490,46 @@ fn shared_db_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
-    if let Some(MigrationAccessError::NewerSchema {
-        observed,
-        supported,
-    }) = error.downcast_ref::<MigrationAccessError>()
-    {
-        return error.context(
-            schema_refusal(*observed, *supported, false)
-                .unwrap_or_else(|| "database schema is newer than this build".to_string()),
-        );
+    // These errors already carry the exact refusal and remedy. Wrapping them
+    // would make ordinary `Display` show only generic open guidance and hide
+    // instructions such as the migration grant or `thegn daemon stop`.
+    if error.downcast_ref::<MigrationAccessError>().is_some() {
+        return error;
     }
-    error.context(format!(
-        "could not initialize or migrate state database at {}; if another thegn process is using it, stop that process and retry. For a read-only filesystem or full disk, make the state directory writable and free space. Preserve the database and restore a verified pre-migration backup if it is corrupt. See docs/help/upgrading-and-uninstalling.md",
+    let sqlite = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<rusqlite::Error>());
+    let io = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    let remedy = if io.is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied) {
+        "Make the state directory and database writable, then retry."
+    } else {
+        match sqlite {
+            Some(rusqlite::Error::SqliteFailure(code, _)) => match code.code {
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                    "Close the process holding the database lock and retry."
+                }
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                    "The database is corrupt or is not a SQLite database. Preserve it and restore a verified pre-migration backup. See docs/help/upgrading-and-uninstalling.md."
+                }
+                rusqlite::ErrorCode::ReadOnly => {
+                    "Make the state directory and database writable, then retry."
+                }
+                rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::PermissionDenied => {
+                    "Check that the state directory is writable and the database path is accessible."
+                }
+                rusqlite::ErrorCode::DiskFull => "Free disk space, then retry.",
+                _ => "See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+            },
+            _ => "See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+        }
+    };
+    let context = format!(
+        "could not open state database at {}: {error}. {remedy}",
         path.display()
-    ))
+    );
+    error.context(context)
 }
 
 impl Db {
@@ -1535,7 +1561,7 @@ impl Db {
         // dirs (every test that isolates `XDG_STATE_HOME`), and a state dir
         // removed underneath a running thegn would stop being recreated.
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), &path))?;
             // Owner-only (0700) on the state dir + 0600 on the DB file below:
             // thegn.db holds some live bearer credentials (iroh pair secrets)
             // sent verbatim, plus per-repo history — it must not be
@@ -1547,7 +1573,7 @@ impl Db {
         }
         let conn = Self::open_connection(&path).map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared)
+        let db = Self::init_shared(conn, &shared, &path)
             .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
@@ -1583,12 +1609,12 @@ impl Db {
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
         }
         let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         if let Some(shared) = canonical_shared_database(path) {
-            let db = Self::init_shared(conn, &shared)
+            let db = Self::init_shared(conn, &shared, path)
                 .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
@@ -1685,9 +1711,12 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from read-only database at {}",
+                path.display()
+            )
+        })?;
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
@@ -1715,9 +1744,12 @@ impl Db {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from read-only database at {}",
+                path.display()
+            )
+        })?;
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
@@ -1794,9 +1826,12 @@ impl Db {
     /// not understand after the tolerant open succeeds.
     fn open_connection(path: &std::path::Path) -> Result<Connection> {
         let conn = Connection::open(path)?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from database at {}",
+                path.display()
+            )
+        })?;
         if ver > SCHEMA_VERSION {
             drop(conn);
             return Ok(Connection::open_with_flags(
@@ -1809,11 +1844,12 @@ impl Db {
 
     /// Apply pragmas, migration, and schema to a fresh connection.
     fn init(conn: Connection) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), None)
+        let file = conn.path().map(PathBuf::from);
+        Self::init_with(conn, schema_downgrade_allowed(), None, file.as_deref())
     }
 
-    fn init_shared(conn: Connection, path: &Path) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), Some(path))
+    fn init_shared(conn: Connection, path: &Path, file: &Path) -> Result<Db> {
+        Self::init_with(conn, schema_downgrade_allowed(), Some(path), Some(file))
     }
 
     /// Open at an explicit path, tolerating a newer on-disk schema (read-only)
@@ -1823,11 +1859,11 @@ impl Db {
     pub fn open_at_allowing_older_build(path: &std::path::Path) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
         }
         let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref())
+        Self::init_with(conn, true, shared.as_deref(), Some(path))
             .map_err(|error| add_open_context(error, path))
     }
 
@@ -1835,47 +1871,30 @@ impl Db {
         conn: Connection,
         allow_downgrade: bool,
         shared_path: Option<&Path>,
+        filesystem_path: Option<&Path>,
     ) -> Result<Db> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let initial_ver = query_user_version(&conn).with_context(|| {
             format!(
-                "cannot read the state database schema version at {}; the file may be truncated or corrupt. Preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
-                conn.path().unwrap_or("<memory>")
+                "cannot read state database schema version at {}",
+                filesystem_path.map_or_else(|| "<memory>".to_string(), |p| p.display().to_string())
             )
         })?;
-        if initial_ver == 0
-            && let Some(file) = conn.path().filter(|file| !file.is_empty())
-            && std::fs::metadata(file).is_ok_and(|metadata| metadata.len() > 0)
-        {
-            let verdict: String = conn
-                .query_row("PRAGMA quick_check", [], |row| row.get(0))
-                .with_context(|| {
-                    format!(
-                        "cannot check state database integrity at {file}; preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
-                    )
-                })?;
-            if verdict != "ok" {
-                anyhow::bail!(
-                    "state database at {file} is corrupt (quick_check: {verdict}); preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
-                );
-            }
-            let has_application_tables: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                 WHERE type='table' AND name NOT LIKE 'sqlite_%')",
-                [],
-                |row| row.get(0),
-            )?;
-            if has_application_tables {
-                anyhow::bail!(
-                    "state database at {file} contains tables but has schema version 0; refusing to initialize it as fresh because that could discard existing state. Preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
-                );
-            }
-        }
         // The returned exclusive guard (when any) stays in scope until the
         // final `user_version` stamp and every gated migration are complete.
         // Fast/current opens retain a process-lifetime shared lease instead.
         let schema_access = if let Some(path) = shared_path {
-            prepare_schema_access(&conn, path, initial_ver)?
+            prepare_schema_access(&conn, path, initial_ver).map_err(|error| {
+                if initial_ver > SCHEMA_VERSION {
+                    MigrationAccessError::NewerSchema {
+                        observed: initial_ver,
+                        supported: SCHEMA_VERSION,
+                    }
+                    .into()
+                } else {
+                    error
+                }
+            })?
         } else {
             SchemaAccess {
                 version: initial_ver,
@@ -1884,6 +1903,47 @@ impl Db {
         };
         let ver = schema_access.version;
         let mut migration_guard = schema_access._migration;
+
+        if ver < 0 {
+            anyhow::bail!(
+                "state database has invalid negative schema version {ver}; preserve the database and investigate before retrying"
+            );
+        }
+
+        if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
+            let metadata = std::fs::metadata(file).with_context(|| {
+                format!(
+                    "inspect state database file {} before initialization",
+                    file.display()
+                )
+            })?;
+            if metadata.len() > 0 {
+                let verdict: String = conn
+                    .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                    .with_context(|| {
+                        format!("check state database integrity at {}", file.display())
+                    })?;
+                if verdict != "ok" {
+                    anyhow::bail!(
+                        "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
+                        file.display()
+                    );
+                }
+            }
+            if ver == 0 && metadata.len() > 0 {
+                let has_application_tables: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_application_tables {
+                    anyhow::bail!(
+                        "state database at {} contains tables but has schema version 0; refusing to initialize it as fresh because that could discard existing state",
+                        file.display()
+                    );
+                }
+            }
+        }
 
         // A newer DB is opened read-only. In particular, do not change its
         // journal mode or run the startup prune: those are writes even though

@@ -30,6 +30,12 @@ preserve the database. Recovery guidance SHALL direct the operator to stop
 competing thegn processes, correct filesystem access or free space, or restore a
 verified pre-migration backup as appropriate.
 
+Schema bootstrap SHALL validate the version read under the schema lease, reject
+negative schema stamps, and check nonempty database integrity before writing.
+Pre-migration backups SHALL be verified and owner-private before they receive
+their published filename; a failed backup write SHALL leave no published
+partial copy.
+
 #### Scenario: A truncated database is not initialized as fresh
 
 - **WHEN** the state database is nonempty but truncated or corrupt before a
@@ -42,6 +48,19 @@ verified pre-migration backup as appropriate.
 - **WHEN** an older build opens a database written by a newer build
 - **THEN** opening is refused with the on-disk schema version and the database
   remains available for a compatible build or backup restore
+
+#### Scenario: Version-zero state is checked after bootstrap arbitration
+
+- **WHEN** two processes race to initialize a database and one observes the
+  completed schema after joining the bootstrap lease
+- **THEN** it validates the leased schema version instead of treating the
+  initialized file as invalid version-zero state
+
+#### Scenario: A negative schema stamp is rejected without migration
+
+- **WHEN** a database has a negative `user_version`
+- **THEN** opening refuses before legacy migrations and leaves the source file
+  unchanged
 
 ### Requirement: DB is a cache, not the source of truth
 

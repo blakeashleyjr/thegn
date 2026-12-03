@@ -353,6 +353,28 @@ fn migration_policy_subprocess_child() {
             drop(Db::open_at(&temporary).expect("a proven-distinct DB remains frictionless"));
             assert_eq!(stored_user_version(&temporary), SCHEMA_VERSION);
         }
+        "concurrent-bootstrap" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Db::open()
+                    })
+                })
+                .collect();
+            barrier.wait();
+            for worker in workers {
+                drop(worker.join().unwrap().unwrap());
+            }
+            assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
+        }
         "controller" | "client" | "any" | "disabled" | "pin-match" | "pin-mismatch" => {
             use crate::config::{DatabaseConfig, MigrationAuthority};
 
@@ -427,6 +449,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "tolerant-api",
         "bootstrap",
         "temporary",
+        "concurrent-bootstrap",
         "controller",
         "client",
         "any",
@@ -5753,6 +5776,7 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 5))
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
     // `Db` is not `Debug`, so unwrap the error by hand rather than `expect_err`.
     let error = match Db::open_at(&path) {
         Ok(_) => panic!("a newer on-disk schema must refuse the open"),
@@ -5772,6 +5796,7 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         msg.contains(&format!("v{}", SCHEMA_VERSION + 5)),
         "the error must name the on-disk version: {msg}"
     );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
     // best-effort: test cleanup
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5788,7 +5813,10 @@ fn opening_a_truncated_database_preserves_it_and_points_to_recovery() {
         Err(error) => error,
     };
     let message = format!("{error:#}");
-    assert!(message.contains("corrupt") || message.contains("integrity"), "{message}");
+    assert!(
+        message.contains("corrupt") || message.contains("integrity"),
+        "{message}"
+    );
     assert!(message.contains("pre-migration backup"), "{message}");
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
@@ -5812,7 +5840,58 @@ fn opening_a_version_zero_database_with_tables_does_not_reset_it() {
     };
     let message = format!("{error:#}");
     assert!(message.contains("schema version 0"), "{message}");
-    assert!(message.contains("could discard existing state"), "{message}");
+    assert!(
+        message.contains("could discard existing state"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_database_with_a_negative_schema_stamp_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep'); PRAGMA user_version = -1;")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a negative schema stamp must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("invalid negative schema version -1")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn version_zero_state_on_a_non_utf8_path_is_preserved() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut name = b"state-".to_vec();
+    name.push(0xff);
+    name.extend_from_slice(b".db");
+    let path = dir.path().join(std::ffi::OsString::from_vec(name));
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a non-UTF-8 version-zero database containing state must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("schema version 0"));
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
@@ -5885,6 +5964,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
 
     // Reopen under the override: tolerant fast path, reads without writes.
     {
@@ -5904,6 +5984,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             "an older build must not write a newer-schema DB"
         );
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // Second reopen: mismatch stays reported and the rejected write did not
     // leave a row behind.
@@ -5921,6 +6002,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION + 1);
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
