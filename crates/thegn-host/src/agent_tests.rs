@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
+    let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
+        .expect("an SSH launch without its local client must halt");
+    assert_eq!(halt.placement, "ssh:example-host");
+    assert!(halt.reason.contains("OpenSSH client `ssh` is missing"));
+    assert!(halt.reason.contains("install an OpenSSH client"));
+    assert!(missing_ssh_client_halt("local", "local", false, false).is_none());
+    assert!(missing_ssh_client_halt("remote", "ssh:example-host", true, true).is_none());
+}
+
+#[test]
+fn missing_backend_halt_names_the_selected_backend_executable() {
+    let mut reason = "no container backend available".to_string();
+    missing_backend_tool_hints(&mut reason, &["systemd-run".to_string()]);
+    assert!(reason.contains("`systemd-run` is missing"));
+    assert!(reason.contains("install systemd-run"));
+}
+
+#[test]
+fn missing_git_for_remote_sync_produces_typed_install_halt() {
+    let halt = missing_git_sync_halt("default", "ssh:example-host", false);
+    assert!(halt.reason.contains("remote worktree sync requires `git`"));
+    assert!(halt.reason.contains("install Git"));
+    assert_eq!(halt.placement, "ssh:example-host");
+}
+
+#[test]
+fn missing_nix_spawn_error_has_an_actionable_optional_operation_hint() {
+    let error = nix_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(error.to_string().contains("`nix` is missing"));
+    assert!(error.to_string().contains("install Nix"));
+}
+
+#[test]
 fn close_projection_unmount_failure_is_logged_with_worktree_context() {
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
