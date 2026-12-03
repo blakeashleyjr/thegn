@@ -21,6 +21,15 @@ pub(crate) fn export_pane_cast(panes: &Panes, pane_id: u32, cfg: &Config) -> Str
     let Some(rec) = panes.table.get(&pane_id).and_then(|p| p.recording()) else {
         return "Replay is disabled ([replay] enabled = false) — nothing to export".to_string();
     };
+    export_recording(rec.clone(), pane_id, cfg)
+}
+
+/// Write a cloned recording on a blocking worker.
+pub(crate) fn export_recording(
+    rec: crate::replay::Recording,
+    pane_id: u32,
+    cfg: &Config,
+) -> String {
     if rec.is_empty() {
         return "Replay: nothing recorded for this pane yet".to_string();
     }

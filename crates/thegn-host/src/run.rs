@@ -4017,6 +4017,17 @@ pub(crate) enum HostInputKind {
     AddHost,
 }
 
+enum LayoutFileResult {
+    Export {
+        path: String,
+        result: std::result::Result<(), String>,
+    },
+    Import {
+        path: String,
+        spec: Option<crate::layout_spec::LayoutSpec>,
+    },
+}
+
 // `begin_worktree_wizard` lives in `handlers::wizard` (extracted from this
 // pinned file); it now also decorates the env rows with host-readiness badges.
 use crate::handlers::terminal::open_wizard as open_terminal_wizard;
@@ -7542,6 +7553,8 @@ async fn event_loop<T: Terminal>(
         tokio_mpsc::unbounded_channel::<crate::task::TaskOutcome>();
     let (job_output_tx, mut job_output_rx) =
         tokio_mpsc::unbounded_channel::<std::result::Result<PathBuf, String>>();
+    let (cast_export_tx, mut cast_export_rx) = tokio_mpsc::unbounded_channel::<(u32, String)>();
+    let (layout_file_tx, mut layout_file_rx) = tokio_mpsc::unbounded_channel::<LayoutFileResult>();
     // Live job tails: latest-per-job slot, bounded at 64 names (THE-661).
     let job_live_latest = crate::task::JobLiveLatest::default();
     let mut restart_arm = crate::task::RestartArm::default();
@@ -12019,6 +12032,47 @@ async fn event_loop<T: Terminal>(
                     need_relayout = true;
                 }
                 Err(error) => model.status = format!("Could not write task output: {error}"),
+            }
+            dirty = true;
+        }
+        while let Ok((pane_id, result)) = cast_export_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Other);
+            if let Some(overlay) = replay.as_mut().filter(|overlay| overlay.pane_id() == pane_id) {
+                overlay.set_note(result);
+            } else {
+                model.status = result;
+            }
+            dirty = true;
+        }
+        while let Ok(result) = layout_file_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Other);
+            match result {
+                LayoutFileResult::Export { path, result } => {
+                    model.status = match result {
+                        Ok(()) => format!("Exported layout to {path}"),
+                        Err(error) => format!("Export failed: {error}"),
+                    };
+                }
+                LayoutFileResult::Import { path, spec } => match spec {
+                    Some(spec) => {
+                        if apply_layout_to_active_tab(
+                            &spec,
+                            &mut session,
+                            &mut panes,
+                            keymap.config(),
+                            chrome.center,
+                        )
+                        .is_some()
+                        {
+                            persist_session_layout(&mut session, &panes);
+                            need_relayout = true;
+                            model.status = format!("Imported layout from {path}");
+                        } else {
+                            model.status = "Import layout: nothing spawned".into();
+                        }
+                    }
+                    None => model.status = format!("Could not read a layout from {path}"),
+                },
             }
             dirty = true;
         }
@@ -21333,51 +21387,71 @@ async fn event_loop<T: Terminal>(
                                             path.is_empty(),
                                         ) {
                                             (Some(json), false) => {
-                                                match std::fs::write(&path, json) {
-                                                    Ok(()) => {
-                                                        model.status =
-                                                            format!("Exported layout to {path}")
+                                                let tx = layout_file_tx.clone();
+                                                let wake = waker.clone();
+                                                let result_path = path.clone();
+                                                model.status =
+                                                    format!("Exporting layout to {path}…");
+                                                tokio::task::spawn_blocking(move || {
+                                                    let result = std::fs::write(&result_path, json)
+                                                        .map_err(|error| error.to_string());
+                                                    if let Err(error) =
+                                                        tx.send(LayoutFileResult::Export {
+                                                            path: result_path,
+                                                            result,
+                                                        })
+                                                    {
+                                                        tracing::debug!(
+                                                            target: "thegn::layout",
+                                                            %error,
+                                                            "layout export receiver is gone"
+                                                        );
                                                     }
-                                                    Err(e) => {
-                                                        model.status = format!("Export failed: {e}")
+                                                    if let Err(error) = wake.wake() {
+                                                        tracing::debug!(
+                                                            target: "thegn::layout",
+                                                            %error,
+                                                            "layout export wake failed"
+                                                        );
                                                     }
-                                                }
+                                                });
                                             }
                                             _ => model.status = "Export layout failed".into(),
                                         }
                                     }
                                     HostInputKind::ImportLayout => {
                                         let path = text.trim().to_string();
-                                        let spec =
-                                            std::fs::read_to_string(&path).ok().and_then(|json| {
-                                                crate::layout_spec::LayoutSpec::from_json(&json)
-                                                    .ok()
-                                            });
-                                        match spec {
-                                            Some(spec) => {
-                                                if apply_layout_to_active_tab(
-                                                    &spec,
-                                                    &mut session,
-                                                    &mut panes,
-                                                    keymap.config(),
-                                                    chrome.center,
-                                                )
-                                                .is_some()
-                                                {
-                                                    persist_session_layout(&mut session, &panes);
-                                                    need_relayout = true;
-                                                    model.status =
-                                                        format!("Imported layout from {path}");
-                                                } else {
-                                                    model.status =
-                                                        "Import layout: nothing spawned".into();
-                                                }
+                                        let tx = layout_file_tx.clone();
+                                        let wake = waker.clone();
+                                        let result_path = path.clone();
+                                        model.status = format!("Reading layout from {path}…");
+                                        tokio::task::spawn_blocking(move || {
+                                            let spec = std::fs::read_to_string(&result_path)
+                                                .ok()
+                                                .and_then(|json| {
+                                                        crate::layout_spec::LayoutSpec::from_json(
+                                                            &json,
+                                                        )
+                                                        .ok()
+                                                });
+                                            if let Err(error) = tx.send(LayoutFileResult::Import {
+                                                path: result_path,
+                                                spec,
+                                            }) {
+                                                tracing::debug!(
+                                                    target: "thegn::layout",
+                                                    %error,
+                                                    "layout import receiver is gone"
+                                                );
                                             }
-                                            None => {
-                                                model.status =
-                                                    format!("Could not read a layout from {path}");
+                                            if let Err(error) = wake.wake() {
+                                                tracing::debug!(
+                                                    target: "thegn::layout",
+                                                    %error,
+                                                    "layout import wake failed"
+                                                );
                                             }
-                                        }
+                                        });
                                     }
                                     HostInputKind::NewWorktreeFromTemplate { repo_root } => {
                                         let name = text.trim();
@@ -22755,14 +22829,29 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                         crate::replay_overlay::ReplayOutcome::Export => {
-                            // Do the file I/O here (config + recordings dir live
-                            // in the loop) and report over the scrub bar.
-                            let msg = crate::handlers::cast_export::export_pane_cast(
-                                &panes,
-                                ov.pane_id(),
-                                &current_config,
-                            );
-                            ov.set_note(msg);
+                            let pane_id = ov.pane_id();
+                            if let Some(rec) = panes
+                                .table
+                                .get(&pane_id)
+                                .and_then(|pane| pane.recording())
+                                .cloned()
+                            {
+                                let cfg = current_config.clone();
+                                let tx = cast_export_tx.clone();
+                                let wake = waker.clone();
+                                ov.set_note("Exporting recording…".to_string());
+                                tokio::task::spawn_blocking(move || {
+                                    let result = crate::handlers::cast_export::export_recording(
+                                        rec, pane_id, &cfg,
+                                    );
+                                    if let Err(error) = tx.send((pane_id, result)) {
+                                        tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
+                                    }
+                                    if let Err(error) = wake.wake() {
+                                        tracing::debug!(target: "thegn::replay", %error, "cast export wake failed");
+                                    }
+                                });
+                            }
                             dirty = true;
                             continue;
                         }
@@ -25646,7 +25735,13 @@ async fn event_loop<T: Terminal>(
                                     let wake = waker.clone();
                                     model.status = format!("Opening test output of {}…", task.name);
                                     tokio::task::spawn_blocking(move || {
-                                        let result = std::fs::write(&write_path, output)
+                                        let result =
+                                            crate::handlers::task_output::ensure_task_output_dir(
+                                                write_path
+                                                    .parent()
+                                                    .unwrap_or_else(|| Path::new(".")),
+                                            )
+                                            .and_then(|()| std::fs::write(&write_path, output))
                                             .map(|()| write_path)
                                             .map_err(|error| error.to_string());
                                         if let Err(error) = tx.send(result) {
@@ -25775,7 +25870,13 @@ async fn event_loop<T: Terminal>(
                                 let wake = waker.clone();
                                 model.status = format!("Opening output of {}…", task.name);
                                 tokio::task::spawn_blocking(move || {
-                                    let result = std::fs::write(&tmp_write, output)
+                                    let result =
+                                        crate::handlers::task_output::ensure_task_output_dir(
+                                            tmp_write
+                                                .parent()
+                                                .unwrap_or_else(|| Path::new(".")),
+                                        )
+                                        .and_then(|()| std::fs::write(&tmp_write, output))
                                         .map(|()| tmp_write)
                                         .map_err(|error| error.to_string());
                                     if let Err(error) = tx.send(result) {
@@ -30597,12 +30698,35 @@ async fn event_loop<T: Terminal>(
                                 // Export the focused pane's retained recording as
                                 // a `.cast` file (the palette twin of the replay
                                 // overlay's `e` key).
-                                let msg = crate::handlers::cast_export::export_pane_cast(
-                                    &panes,
-                                    focused,
-                                    &current_config,
-                                );
-                                toasts.info(&msg, std::time::Instant::now());
+                                if let Some(rec) = panes
+                                    .table
+                                    .get(&focused)
+                                    .and_then(|pane| pane.recording())
+                                    .cloned()
+                                {
+                                    let cfg = current_config.clone();
+                                    let tx = cast_export_tx.clone();
+                                    let wake = waker.clone();
+                                    model.status = "Exporting pane recording…".into();
+                                    tokio::task::spawn_blocking(move || {
+                                        let result = crate::handlers::cast_export::export_recording(
+                                            rec, focused, &cfg,
+                                        );
+                                        if let Err(error) = tx.send((focused, result)) {
+                                            tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
+                                        }
+                                        if let Err(error) = wake.wake() {
+                                            tracing::debug!(target: "thegn::replay", %error, "cast export wake failed");
+                                        }
+                                    });
+                                } else {
+                                    let msg = crate::handlers::cast_export::export_pane_cast(
+                                        &panes,
+                                        focused,
+                                        &current_config,
+                                    );
+                                    toasts.info(&msg, std::time::Instant::now());
+                                }
                             }
                             Action::PasteRegister => {
                                 // Arm: the next key names the register to paste
