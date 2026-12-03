@@ -65,6 +65,8 @@ Before writing tracing events or audit records to logs, the diagnostic pipeline
 SHALL redact secret-shaped assignments, authorization headers, URL userinfo,
 and PEM private-key blocks. Crash reports and support bundles SHALL apply the
 same redaction to captured and retained text, including multi-line values.
+Merge gate error details persisted in the state DB SHALL apply the same
+redaction before they are written.
 
 #### Scenario: A log event contains secret-shaped values
 
@@ -72,3 +74,10 @@ same redaction to captured and retained text, including multi-line values.
   userinfo, or PEM private key
 - **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
   each sentinel secret while retaining surrounding safe text
+
+#### Scenario: A persisted merge diagnostic contains a secret-bearing value
+
+- **WHEN** a merge gate error detail contains a secret-shaped assignment, bearer
+  header, URL userinfo, or PEM private key
+- **THEN** the state DB SHALL omit each sentinel secret while retaining
+  surrounding safe text

@@ -45,6 +45,34 @@ fn gate_isolation_is_persisted_and_serialized_as_a_boolean() {
 }
 
 #[test]
+fn persisted_merge_error_details_are_redacted() {
+    let db = seeded();
+    let sentinel = "merge-db-secret-sentinel";
+    let raw = format!(
+        "gate rejected API_KEY={sentinel} https://user:{sentinel}@build-host-1.example/path"
+    );
+    db.update_merge_status(WORKTREE, "gate_error", None, None, Some(&raw))
+        .unwrap();
+    let saved = row(&db);
+    let detail = saved.error_detail.expect("merge error detail was saved");
+    assert!(detail.contains("gate rejected"), "{detail}");
+    assert!(!detail.contains(sentinel), "{detail}");
+
+    db.replace_merge_status(
+        WORKTREE,
+        "gate_error",
+        &MergeStatusFields {
+            error_detail: Some(raw),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let detail = row(&db).error_detail.expect("replacement error detail was saved");
+    assert!(detail.contains("gate rejected"), "{detail}");
+    assert!(!detail.contains(sentinel), "{detail}");
+}
+
+#[test]
 fn agent_blocked_status_rehydrates_with_its_hold_intact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.sqlite");

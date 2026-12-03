@@ -148,8 +148,9 @@ pub fn redact_text_line(line: &str) -> String {
     redact_delimited_fields(&redact_url_userinfo(&out))
 }
 
-/// Redact a multi-line diagnostic, including PEM private-key blocks. Call this
-/// at storage boundaries where a message may contain embedded newlines.
+/// Redact a multi-line diagnostic, including PEM private-key blocks. An
+/// unterminated `BEGIN ... PRIVATE KEY` block redacts every following line.
+/// Call this at storage boundaries where a message may contain embedded newlines.
 pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
@@ -196,11 +197,6 @@ fn redact_url_userinfo(line: &str) -> String {
             out.push('@');
             out.push_str(&authority[at + 1..]);
             remaining = &remaining[authority_end..];
-            // Continue searching the unconsumed suffix for another URL.
-            if !remaining.contains("://") {
-                out.push_str(remaining);
-                return out;
-            }
         } else {
             out.push_str(&remaining[..authority_end]);
             remaining = &remaining[authority_end..];

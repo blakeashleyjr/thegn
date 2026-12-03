@@ -9,6 +9,7 @@ use thegn_core::config::{SandboxBackend, SandboxProfile};
 use thegn_core::placement::Placement;
 use thegn_core::remote::GitLoc;
 use thegn_core::sandbox::{self, Backend};
+use thegn_core::store::WorktreeAuxStore;
 use thegn_core::testenv::{IsolatedState, state_env_all};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -352,8 +353,7 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         sentinels[0], sentinels[1], sentinels[2], sentinels[3], sentinels[4]
     );
     let log_path = diagnostics_dir.join("thegn.log");
-    fs::write(&log_path, thegn_core::log_redact::redact_text(&event))
-        .expect("write redacted log event");
+    fs::write(&log_path, &event).expect("write raw log event");
 
     let report = thegn_core::diagnostics::CrashReport {
         identity: thegn_core::diagnostics::Identity::default(),
@@ -366,9 +366,22 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
     };
     let crash_path = crash_dir.join("security-e2e.txt");
     fs::write(&crash_path, report.render()).expect("write redacted crash report");
+    fs::write(crash_dir.join("old.txt"), &event).expect("write raw old crash text");
 
     let database_path = diagnostics_dir.join("thegn.db");
     let database = thegn_core::db::Db::open_at(&database_path).expect("create isolated state DB");
+    database
+        .enqueue_merge("/private/security-e2e", "security-e2e", "main")
+        .expect("seed diagnostic DB row");
+    database
+        .update_merge_status(
+            "/private/security-e2e",
+            "gate_error",
+            None,
+            None,
+            Some(&event),
+        )
+        .expect("persist gate error diagnostic");
     drop(database);
 
     let archive_path = state_root.join("support.tar.gz");
@@ -377,13 +390,29 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
     bundle
         .args(["doctor", "bundle", "--out"])
         .arg(&archive_path)
-        .envs(state_env_all(state_root));
+        .envs(state_env_all(state_root))
+        .env("API_KEY", sentinels[0])
+        .env("THEGN_LOG", "debug");
     let captured = run_bounded(&mut bundle, captures.path(), "secret-bundle", PROCESS_TIMEOUT);
     assert!(
         captured.status.success(),
         "support bundle failed: {}",
         String::from_utf8_lossy(&captured.stderr)
     );
+    for stream_name in ["stdout", "stderr"] {
+        let stream = if stream_name == "stdout" {
+            &captured.stdout
+        } else {
+            &captured.stderr
+        };
+        let stream = String::from_utf8_lossy(stream);
+        for sentinel in sentinels {
+            assert!(
+                !stream.contains(sentinel),
+                "bundle CLI {stream_name} contains {sentinel}: {stream}"
+            );
+        }
+    }
 
     let archive_file = File::open(&archive_path).expect("open generated support bundle");
     let mut archive = Vec::new();
