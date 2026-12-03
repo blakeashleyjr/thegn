@@ -5252,7 +5252,9 @@ vocabulary = []
 # a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
 # shell never depends on it. It only READS credentials the harnesses already
 # wrote locally; thegn never asks for or stores an API key.
-enabled = true
+# Opt in to gathering usage. Off by default, including on the stable channel;
+# while off, no usage polls, transcript scans, or credential reads occur.
+enabled = false
 # Allow the outward-facing live fetches. Only Codex persists its rate-limit
 # snapshot to disk (read offline from ~/.codex/sessions/); Claude and Antigravity
 # don't, so their windows require a lightweight authenticated request using the

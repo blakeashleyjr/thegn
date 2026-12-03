@@ -15687,17 +15687,30 @@ async fn event_loop<T: Terminal>(
                     dirty |=
                         crate::handlers::onboarding::apply_probe(&mut onboarding, *r, &mut model)
                 }
-                RefreshKind::UsagePoll => crate::actions::spawn_usage_with_generation(
-                    &refresh_tx,
-                    &waker,
-                    current_config.usage.clone(),
-                    false,
-                    current_config.model_proxy.enabled,
-                    current_config.model_proxy.budget.clone(),
-                    scheduled_usage_generation
-                        .generation()
-                        .map(|generation| (schedule.fence(), generation)),
-                ),
+                RefreshKind::UsagePoll => {
+                    if current_config.usage.enabled {
+                        crate::actions::spawn_usage_with_generation(
+                            &refresh_tx,
+                            &waker,
+                            current_config.usage.clone(),
+                            false,
+                            current_config.model_proxy.enabled,
+                            current_config.model_proxy.budget.clone(),
+                            scheduled_usage_generation
+                                .generation()
+                                .map(|generation| (schedule.fence(), generation)),
+                        );
+                    } else if current_config.model_proxy.enabled
+                        && current_config.model_proxy.budget.enabled
+                    {
+                        crate::actions::spawn_proxy_budget_notifications(
+                            current_config.model_proxy.budget.clone(),
+                            scheduled_usage_generation
+                                .generation()
+                                .map(|generation| (schedule.fence(), generation)),
+                        );
+                    }
+                }
                 RefreshKind::Usage(p) => {
                     let p = *p;
                     let accounts = thegn_core::usage::merge_last_good(
@@ -28742,27 +28755,26 @@ async fn event_loop<T: Terminal>(
                                 // Show whatever the last poll left in the model
                                 // immediately, and refresh underneath — the
                                 // loading shell is only for a cold open.
-                                bar_detail = Some(if model.usage.is_empty() {
-                                    crate::detail::usage_loading(cols, rows)
-                                } else {
-                                    crate::detail::usage_overlay(
-                                        &model.usage,
-                                        &model.usage_history,
-                                        model.usage_tokens.as_ref(),
-                                        &model.usage_cfg,
-                                        show_hidden_usage,
-                                        cols,
-                                        rows,
-                                    )
-                                });
-                                crate::actions::spawn_usage(
-                                    &refresh_tx,
-                                    &waker,
-                                    current_config.usage.clone(),
-                                    true,
-                                    current_config.model_proxy.enabled,
-                                    current_config.model_proxy.budget.clone(),
+                                let (overlay, should_poll) = crate::detail::usage_dash::open_usage(
+                                    &model.usage,
+                                    &model.usage_history,
+                                    model.usage_tokens.as_ref(),
+                                    &current_config.usage,
+                                    show_hidden_usage,
+                                    cols,
+                                    rows,
                                 );
+                                bar_detail = Some(overlay);
+                                if should_poll {
+                                    crate::actions::spawn_usage(
+                                        &refresh_tx,
+                                        &waker,
+                                        current_config.usage.clone(),
+                                        true,
+                                        current_config.model_proxy.enabled,
+                                        current_config.model_proxy.budget.clone(),
+                                    );
+                                }
                             }
                             Action::OpenInfo => {
                                 let row =

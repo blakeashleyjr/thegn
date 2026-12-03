@@ -401,6 +401,7 @@ mod tests {
         )
         .unwrap();
         let cfg = thegn_core::config::UsageConfig {
+            enabled: true,
             allow_network: true,
             discover_profiles: false,
             profile_roots: Vec::new(),

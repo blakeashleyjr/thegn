@@ -326,6 +326,7 @@ fn mtime() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     #[test]
     fn tar_entry_has_valid_header_and_padding() {
@@ -568,5 +569,63 @@ mod tests {
             Some("***redacted***")
         );
         assert_eq!(v["share"]["frp"]["token"].as_str(), Some("***redacted***"));
+    }
+
+    #[test]
+    fn usage_credential_sentinel_never_enters_debug_bundle() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = "usage-token-bundle-sentinel";
+        let log_dir = state.root().join("fixture-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let fixture_log = concat!(
+            "DEBUG thegn::usage: usage account gathered ",
+            "account=fixture reason=ConsentOff\n"
+        );
+        std::fs::write(log_dir.join("thegn.log"), fixture_log).unwrap();
+        let home = dir.path().join("claude-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"{sentinel}"}}}}"#),
+        )
+        .unwrap();
+        let archive = dir.path().join("bundle.tar.gz");
+        let cfg = Config {
+            log: thegn_core::config::LogConfig {
+                dir: log_dir.display().to_string(),
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
+                enabled: true,
+                allow_network: true,
+                accounts: vec![thegn_core::usage::UsageAccount {
+                    name: "fixture".into(),
+                    provider: "claude".into(),
+                    dir: home.display().to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        run(
+            &cfg,
+            BundleArgs {
+                out: Some(archive.clone()),
+            },
+            dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+
+        let compressed = std::fs::read(archive).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut contents = Vec::new();
+        decoder.read_to_end(&mut contents).unwrap();
+        let bundle = String::from_utf8_lossy(&contents);
+        assert!(bundle.contains("usage account gathered account=fixture"));
+        assert!(!bundle.contains(sentinel));
     }
 }

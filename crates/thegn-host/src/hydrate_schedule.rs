@@ -201,10 +201,18 @@ impl ScheduleConfig {
                     500,
                 )
             }),
-            usage_every_slots: cfg.usage.enabled.then(|| {
-                thegn_core::time_policy::cadence_slots(cfg.usage.effective_poll_secs(), 60, 500)
+            // Proxy budget alerts share the off-loop usage poll cadence but do
+            // not require account tracking to be enabled.
+            usage_every_slots: (cfg.usage.enabled
+                || (cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled))
+                .then(|| {
+                    thegn_core::time_policy::cadence_slots(
+                        cfg.usage.effective_poll_secs(),
+                        60,
+                        500,
+                    )
                     .get()
-            }),
+                }),
             weather_every_slots: cfg.weather.poll_secs().map(|secs| {
                 thegn_core::time_policy::cadence_slots(
                     secs,
@@ -466,6 +474,16 @@ mod tests {
             projected.fleet_every_slots,
             projected.pr_every_slots,
         );
+    }
+
+    #[test]
+    fn proxy_budget_poll_remains_armed_when_usage_tracking_is_off() {
+        let mut cfg = Config::default();
+        cfg.usage.enabled = false;
+        cfg.model_proxy.enabled = true;
+        cfg.model_proxy.budget.enabled = true;
+        let schedule = ScheduleConfig::from_config(&cfg);
+        assert!(schedule.usage_every_slots.is_some());
     }
 
     #[test]

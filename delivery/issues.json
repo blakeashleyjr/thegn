@@ -1336,6 +1336,13 @@
       ]
     },
     {
+      "issue": "THE-2988",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
+    },
+    {
       "issue": "THE-2999",
       "project": "Cross-Platform Support & Verification",
       "changes": [
