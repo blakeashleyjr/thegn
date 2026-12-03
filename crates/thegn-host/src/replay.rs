@@ -37,6 +37,10 @@ const REPLAY_SCROLLBACK: usize = 10_000;
 /// including fixed allocation overhead. This enforces a logical replay budget;
 /// it is not a measured RSS guarantee and does not account for Vec capacity.
 const REPLAY_ENTRY_OVERHEAD_BYTES: u64 = 64;
+/// Maximum live terminal geometry allocated by one replay search. A resize
+/// event is untrusted PTY input and must not make the search worker allocate a
+/// multi-gigabyte emulator grid.
+const SEARCH_MAX_GRID_CELLS: usize = 2_000_000;
 /// Deterministic worker-side cell ceiling. This covers a default-sized retained
 /// ring at ordinary pane geometries while still bounding resize floods.
 const SEARCH_SCAN_MAX_CELLS: usize = 2_000_000_000;
@@ -144,7 +148,7 @@ impl SearchSnapshot {
         let mut rows = self.base_rows;
         let mut cols = self.base_cols;
         let mut cells = usize::from(rows).saturating_mul(usize::from(cols));
-        if cells > SEARCH_SCAN_MAX_CELLS {
+        if cells > SEARCH_MAX_GRID_CELLS {
             return SearchResult::Incomplete;
         }
         let mut emu = AlacrittyEmulator::new(rows, cols, REPLAY_SCROLLBACK);
@@ -169,6 +173,9 @@ impl SearchSnapshot {
                     EventKind::Bytes(payload) => emu.advance(payload),
                     EventKind::Resize { rows: r, cols: c } => {
                         let resize_cells = usize::from(*r).saturating_mul(usize::from(*c));
+                        if resize_cells > SEARCH_MAX_GRID_CELLS {
+                            return SearchResult::Incomplete;
+                        }
                         cells = cells.saturating_add(resize_cells);
                         if cells > SEARCH_SCAN_MAX_CELLS {
                             return SearchResult::Incomplete;
@@ -961,6 +968,25 @@ mod tests {
             snapshot.search("anything", 0, false, &cancelled),
             SearchResult::Incomplete,
             "a grid above the cell ceiling must be reported incomplete"
+        );
+    }
+
+    #[test]
+    fn search_rejects_oversized_resize_before_emulator_allocation() {
+        let mut rec = Recording::from_config(&cfg(), 24, 80);
+        let epoch = rec.epoch();
+        rec.record_resize(6_000, 6_000, epoch);
+        let snapshot = rec.search_snapshot();
+
+        assert_eq!(
+            snapshot.search(
+                "anything",
+                0,
+                false,
+                &std::sync::atomic::AtomicBool::new(false),
+            ),
+            SearchResult::Incomplete,
+            "a single resize must not allocate an oversized scratch grid"
         );
     }
 

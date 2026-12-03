@@ -140,7 +140,7 @@ fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
     ));
     let log = fallback_log_path();
     let script = format!(
-        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" >> {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
+        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" > {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&timeout),
         thegn_core::util::sh_quote(sccache),
@@ -1230,6 +1230,24 @@ mod tests {
         assert!(
             std::fs::read_to_string(&fallback_log)
                 .is_ok_and(|log| log.contains("retried compiler directly"))
+        );
+
+        for _ in 0..100 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only wrapper smoke waits for a local fake compiler, never on the event loop"
+            )]
+            let repeated_fallback = Command::new(&wrapper)
+                .arg(&fake_compiler)
+                .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+                .env("THEGN_FAKE_SCCACHE_ENDPOINT", "unreachable")
+                .status()
+                .unwrap();
+            assert!(repeated_fallback.success());
+        }
+        assert!(
+            std::fs::metadata(&fallback_log).is_ok_and(|metadata| metadata.len() < 256),
+            "the diagnostic keeps only the latest fallback instead of growing per retry"
         );
     }
 

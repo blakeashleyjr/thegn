@@ -59,6 +59,12 @@ Time-search SHALL reconstruct frames over the recording and test grid text read 
   app (never in scrollback)
 - **THEN** time-search locates the frame where it appeared
 
+#### Scenario: Reject an oversized pane geometry
+
+- **WHEN** retained resize history requests a grid above the replay search cell
+  ceiling
+- **THEN** search reports incomplete without allocating that grid
+
 ### Requirement: Persisted named registers
 
 thegn SHALL provide vim-style named registers (`"a`–`"z`, `"0`–`"9`, the default `"`, and the system-clipboard `"+`) stored in the state DB across restarts, except the volatile `"+` register which reads/writes the live OS clipboard and is never persisted. A copy SHALL populate the default register, and `PasteRegister` SHALL write a chosen register's value into the focused pane (honoring bracketed paste).
