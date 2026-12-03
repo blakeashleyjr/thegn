@@ -125,20 +125,30 @@ fn cache_fresh(status: &UsernsStatus, age: Duration) -> bool {
 
 /// Run the shared probe and memoize Present indefinitely and negative answers for 30 seconds.
 pub fn status() -> UsernsStatus {
-    let mut slot = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = slot.as_ref()
-        && cache_fresh(&cached.status, cached.at.elapsed())
-    {
-        return cached.status.clone();
+    match cache().try_lock() {
+        Ok(slot) => {
+            if let Some(cached) = slot.as_ref()
+                && cache_fresh(&cached.status, cached.at.elapsed())
+            {
+                return cached.status.clone();
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let slot = poisoned.into_inner();
+            if let Some(cached) = slot.as_ref()
+                && cache_fresh(&cached.status, cached.at.elapsed())
+            {
+                return cached.status.clone();
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return UsernsStatus::Unknown("bwrap probe cache is busy".into());
+        }
     }
     let (result, path) = probe_uncached();
-    *slot = Some(Cached {
-        status: result.clone(),
-        path,
-        at: Instant::now(),
-    });
+    if let Ok(mut slot) = cache().try_lock() {
+        *slot = Some(Cached { status: result.clone(), path, at: Instant::now() });
+    }
     result
 }
 

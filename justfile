@@ -840,6 +840,10 @@ ratchets:
     # Lines tagged `plain-git-control:` are exempt: fsmonitor positive-control tests
     # (THE-225) must run unfenced git to prove the fence matters.
     ! grep -rIn 'Command::new("git")' crates --include='*.rs' | grep -v 'thegn-core/src/util.rs' | grep -v '/build.rs:' | grep -v 'plain-git-control:' | grep -vE ':[0-9]+:[[:space:]]*//' || (echo 'ERROR: raw Command::new("git") outside util::git_cmd — route through git_cmd/GitLoc to scrub GIT_ENV_VARS' && exit 1)
+    # Guardrail: startup/request probe paths cannot add raw unbounded process
+    # output/wait calls. The two `child.wait()` sites in daemon/client.rs run on
+    # a blocking waiter after readiness or after an explicit kill.
+    ! { for f in crates/thegn-host/src/startup_heal.rs crates/thegn-host/src/nixcache.rs crates/thegn-host/src/ssh_probe.rs crates/thegn-host/src/bounded_git_probe.rs crates/thegn-host/src/daemon/client.rs crates/thegn-host/src/daemon/mod.rs crates/thegn-core/src/sandbox_userns.rs; do awk '/^#\[cfg\(test\)\]/{exit} {print FILENAME ":" FNR ":" $0}' "$f"; done; } | grep -E '\.(wait|output)\(' | grep -v 'child.wait()' || (echo 'ERROR: unbounded process output/wait on a startup or request probe path' && exit 1)
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh

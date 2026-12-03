@@ -166,13 +166,14 @@ pub(crate) fn compose_guard(
 pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> bool {
     let socket = socket_path(dcfg);
     static PROBES: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-    let probes = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut probes = probes
+    let cache = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(usable) = probes.get(&socket) {
+    if let Some(usable) = guard.get(&socket) {
         return *usable;
     }
+    drop(guard);
     let legacy = thegn_core::config_daemon::legacy_socket_path(
         &thegn_core::util::xdg_state_home().join("thegn"),
     );
@@ -200,7 +201,10 @@ pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> b
             legacy_socket_state() != LegacySocketState::Live && socket != legacy
         }
     };
-    probes.insert(socket, usable);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(socket, usable);
     usable
 }
 
@@ -1183,6 +1187,49 @@ pub(crate) enum LegacySocketState {
     Live,
 }
 
+#[cfg(unix)]
+const LEGACY_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(unix)]
+static LEGACY_CONNECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
+    use std::sync::mpsc;
+    if LEGACY_CONNECT_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Some(std::io::ErrorKind::TimedOut);
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("thegn-legacy-probe".into())
+        .spawn(move || {
+            let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
+            let result = result.map_err(|error| error.kind());
+            if tx.send(result).is_err() {}
+            LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        });
+    if spawned.is_err() {
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return Some(std::io::ErrorKind::Other);
+    }
+    match rx.recv_timeout(LEGACY_CONNECT_DEADLINE) {
+        Ok(Ok(())) => None,
+        Ok(Err(kind)) => Some(kind),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(std::io::ErrorKind::TimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(std::io::ErrorKind::Other),
+    }
+}
+
 pub(crate) fn legacy_socket_decision(
     exists: bool,
     error: Option<std::io::ErrorKind>,
@@ -1213,9 +1260,7 @@ pub(crate) fn legacy_socket_state() -> LegacySocketState {
     );
     let exists = std::fs::symlink_metadata(&legacy).is_ok();
     #[cfg(unix)]
-    let connect_error = std::os::unix::net::UnixStream::connect(&legacy)
-        .err()
-        .map(|e| e.kind());
+    let connect_error = legacy_connect_error(&legacy);
     #[cfg(not(unix))]
     let connect_error = Some(std::io::ErrorKind::Other);
     legacy_socket_decision(exists, connect_error)
@@ -1290,9 +1335,7 @@ fn reconcile_legacy_runtime_socket() {
         let exists = metadata.is_ok();
         let is_socket = metadata.as_ref().is_ok_and(|md| md.file_type().is_socket());
         let connect_error = if is_socket {
-            std::os::unix::net::UnixStream::connect(&runtime_legacy)
-                .err()
-                .map(|error| error.kind())
+            legacy_connect_error(&runtime_legacy)
         } else {
             None
         };

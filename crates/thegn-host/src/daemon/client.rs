@@ -48,6 +48,7 @@ pub(super) enum ScopeCheck {
     Mismatch(String),
     Unknown,
     NotOurs,
+    TimedOut,
 }
 
 /// Result of checking whether a stop candidate is a live Thegn daemon for one
@@ -80,6 +81,16 @@ fn classify_scope_reply(reply: Result<Value>, expected: &[String]) -> ScopeCheck
     let value = match reply {
         Ok(value) => value,
         Err(error) => {
+            if error
+                .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+                .is_some_and(|bound| matches!(
+                    *bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                ))
+            {
+                return ScopeCheck::TimedOut;
+            }
             if error
                 .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
                 .is_some_and(|request| request.status() == 404)
@@ -122,7 +133,7 @@ pub(super) async fn check_daemon_scope(client: &ControlClient, expected: &[Strin
     .await
     {
         Ok(result) => result,
-        Err(_) => return ScopeCheck::NotOurs,
+        Err(_) => return ScopeCheck::TimedOut,
     };
     let check = classify_scope_reply(result, expected);
     if check == ScopeCheck::Unknown {
@@ -183,6 +194,13 @@ struct CandidateScan {
     foreign: Vec<(String, String)>,
     unassessed: Vec<String>,
     unverified: Vec<(String, String)>,
+    discovery: DiscoveryStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryStatus {
+    Complete,
+    Incomplete,
 }
 
 async fn scan_candidates(
@@ -204,6 +222,7 @@ async fn scan_candidates(
         foreign: Vec::new(),
         unassessed: Vec::new(),
         unverified: Vec::new(),
+        discovery: DiscoveryStatus::Complete,
     };
     let mut candidates = unique.into_iter();
     while let Some(candidate) = candidates.next() {
@@ -238,6 +257,7 @@ async fn scan_startup_candidates(
         foreign: Vec::new(),
         unassessed: Vec::new(),
         unverified: Vec::new(),
+        discovery: DiscoveryStatus::Complete,
     };
     let mut candidates = candidates;
     if let Some(local) = local {
@@ -262,13 +282,16 @@ async fn scan_startup_candidates(
     scan.unverified.append(&mut registry_scan.unverified);
     scan.found = registry_scan.found;
     scan.unassessed = registry_scan.unassessed;
+    if registry_scan.discovery == DiscoveryStatus::Incomplete {
+        scan.discovery = DiscoveryStatus::Incomplete;
+    }
     scan
 }
 
 async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
     super::reconcile_legacy_socket(dcfg);
     let scopes = super::scope_aliases();
-    let discovered = tokio::task::spawn_blocking({
+    let discovery = tokio::time::timeout(SCOPE_PROBE_TIMEOUT, tokio::task::spawn_blocking({
         let scopes = scopes.clone();
         move || {
             let db = Db::open().ok()?;
@@ -279,11 +302,11 @@ async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
                     .collect::<Vec<_>>(),
             )
         }
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
+    })).await;
+    let (discovered, discovery_incomplete) = match discovery {
+        Ok(Ok(Some(discovered))) => (discovered, false),
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => (Vec::new(), true),
+    };
     let legacy = thegn_core::config_daemon::legacy_socket_path(
         &thegn_core::util::xdg_state_home().join("thegn"),
     );
@@ -293,7 +316,7 @@ async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
         .collect::<Vec<_>>();
     let sock = super::socket_path(dcfg);
     let local = (!dcfg.socket.is_empty() || sock != legacy).then_some(ControlAddr::Unix(sock));
-    scan_startup_candidates(
+    let mut scan = scan_startup_candidates(
         local,
         candidates,
         CONNECT_DAEMON_TOTAL_DEADLINE,
@@ -302,10 +325,17 @@ async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
             Box::pin(async move { probe_stop_target(&ControlClient::new(addr), &scopes).await })
         },
     )
-    .await
+    .await;
+    if discovery_incomplete {
+        scan.discovery = DiscoveryStatus::Incomplete;
+    }
+    scan
 }
 
 fn startup_refusal(scan: &CandidateScan, sock_label: &str) -> Option<anyhow::Error> {
+    if scan.discovery == DiscoveryStatus::Incomplete {
+        return Some(anyhow!("pane daemon discovery did not complete within {}s; not starting another daemon (retry, or run `thegn daemon stop`)", SCOPE_PROBE_TIMEOUT.as_secs()));
+    }
     if !scan.unassessed.is_empty() {
         return Some(anyhow!(
             "could not check pane daemon endpoint(s) {} within {}s; not starting another daemon (retry, or run `thegn daemon stop`)",
@@ -340,6 +370,7 @@ pub(crate) async fn probe_stop_target(client: &ControlClient, scopes: &[String])
         ScopeCheck::Match | ScopeCheck::Unknown => StopProbe::Ours,
         ScopeCheck::Mismatch(actual) => StopProbe::Foreign(actual),
         ScopeCheck::NotOurs => StopProbe::NotRunning,
+        ScopeCheck::TimedOut => StopProbe::Unverified("scope probe timed out".into()),
     }
 }
 
@@ -436,6 +467,7 @@ pub(crate) async fn verify_local_daemon(
             Err(scope_mismatch_error(&client_socket_label(&client), &actual))
         }
         ScopeCheck::NotOurs => Err(no_daemon_error()),
+        ScopeCheck::TimedOut => Err(anyhow!("pane daemon scope probe timed out; endpoint remains unverified")),
     }
 }
 
@@ -527,8 +559,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
-    let child = cmd.spawn().context("spawn pane daemon")?;
-    own_spawned_daemon(child);
+    let mut child = cmd.spawn().context("spawn pane daemon")?;
     let probe_dcfg = dcfg.clone();
     let last_probe_socket = std::sync::Arc::new(std::sync::Mutex::new(sock.clone()));
     let probe_socket = std::sync::Arc::clone(&last_probe_socket);
@@ -550,6 +581,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
     };
     match wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, probe).await {
         SpawnWait::Up => {
+            own_spawned_daemon(child);
             let sock = probed_socket();
             super::control_publish::publish_for_socket(&sock);
             let client = ControlClient::new(ControlAddr::Unix(sock));
@@ -557,10 +589,12 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
             Ok(client)
         }
         SpawnWait::Foreign(actual) => {
+            terminate_spawned_daemon(child).await;
             let sock = probed_socket();
             Err(scope_mismatch_error(&sock.display().to_string(), &actual))
         }
         SpawnWait::TimedOut => {
+            terminate_spawned_daemon(child).await;
             let sock = probed_socket();
             Err(anyhow!(
                 "pane daemon did not come up on {} within {}s",
@@ -568,6 +602,22 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
                 SPAWN_WAIT_DEADLINE.as_secs()
             ))
         }
+    }
+}
+
+async fn terminate_spawned_daemon(mut child: std::process::Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => tracing::debug!(target: "thegn::daemon", %error, "could not inspect pane daemon before startup cleanup"),
+    }
+    if let Err(error) = child.kill() {
+        tracing::debug!(target: "thegn::daemon", %error, "could not stop pane daemon that missed startup deadline");
+    }
+    match tokio::task::spawn_blocking(move || child.wait()).await {
+        Ok(Ok(status)) => tracing::debug!(target: "thegn::daemon", %status, "reaped pane daemon after startup deadline"),
+        Ok(Err(error)) => tracing::warn!(target: "thegn::daemon", %error, "could not reap pane daemon after startup deadline"),
+        Err(error) => tracing::warn!(target: "thegn::daemon", %error, "pane daemon cleanup waiter failed"),
     }
 }
 
@@ -1113,8 +1163,8 @@ impl LazyDaemonSource {
     async fn source(&self) -> Result<DaemonSource> {
         let recorded = self
             .last_client
-            .lock()
-            .map_err(|_| anyhow!("daemon client lock poisoned"))?
+            .try_lock()
+            .map_err(|_| anyhow!("daemon client lookup is busy"))?
             .is_some();
         if recorded {
             return self.recorded_source();
@@ -1132,8 +1182,8 @@ impl LazyDaemonSource {
         };
         *self
             .last_client
-            .lock()
-            .map_err(|_| anyhow!("daemon client lock poisoned"))? = Some(client.clone());
+            .try_lock()
+            .map_err(|_| anyhow!("daemon client lookup is busy"))? = Some(client.clone());
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
@@ -1151,8 +1201,8 @@ impl LazyDaemonSource {
     fn recorded_source(&self) -> Result<DaemonSource> {
         let client = self
             .last_client
-            .lock()
-            .map_err(|_| anyhow!("daemon client lock poisoned"))?
+            .try_lock()
+            .map_err(|_| anyhow!("daemon client lookup is busy"))?
             .clone()
             .ok_or_else(|| anyhow!("no recorded daemon session endpoint"))?;
         Ok(DaemonSource {
@@ -1595,6 +1645,15 @@ mod tests {
         assert_eq!(
             classify_scope_reply(
                 Err(anyhow::Error::new(
+                    thegn_svc::control::client::ControlBoundError::RequestTimeout,
+                )),
+                &expected
+            ),
+            ScopeCheck::TimedOut
+        );
+        assert_eq!(
+            classify_scope_reply(
+                Err(anyhow::Error::new(
                     thegn_svc::control::client::ControlProtocolError::EmptySuccessBody,
                 )),
                 &expected
@@ -1765,11 +1824,24 @@ mod tests {
 
     #[test]
     fn candidate_scan_startup_refusal_is_typed() {
+        let incomplete = CandidateScan {
+            found: None,
+            foreign: Vec::new(),
+            unassessed: Vec::new(),
+            unverified: Vec::new(),
+            discovery: DiscoveryStatus::Incomplete,
+        };
+        assert!(startup_refusal(&incomplete, "/configured.sock")
+            .unwrap()
+            .to_string()
+            .contains("discovery did not complete"));
+
         let unassessed = CandidateScan {
             found: None,
             foreign: Vec::new(),
             unassessed: vec!["/slow.sock".into()],
             unverified: Vec::new(),
+            discovery: DiscoveryStatus::Complete,
         };
         assert!(
             startup_refusal(&unassessed, "/configured.sock")
@@ -1783,6 +1855,7 @@ mod tests {
             foreign: vec![("/configured.sock".into(), "other-scope".into())],
             unassessed: Vec::new(),
             unverified: Vec::new(),
+            discovery: DiscoveryStatus::Complete,
         };
         assert!(
             startup_refusal(&configured_foreign, "/configured.sock")
@@ -1796,6 +1869,7 @@ mod tests {
             foreign: vec![("/other.sock".into(), "other-scope".into())],
             unassessed: Vec::new(),
             unverified: Vec::new(),
+            discovery: DiscoveryStatus::Complete,
         };
         assert!(startup_refusal(&other_foreign, "/configured.sock").is_none());
     }

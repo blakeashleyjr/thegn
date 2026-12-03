@@ -235,7 +235,7 @@ fn run_oci_command(
     crate::bounded_git_probe::capture_capability(command, OCI_PROBE_TIMEOUT, OCI_PROBE_OUTPUT_LIMIT)
         .map_err(|error| {
             let detail = error.to_string();
-            if detail.contains("exceeded cleanup deadline") || detail.contains("timed out") {
+            if error.kind() == crate::bounded_git_probe::ProbeErrorKind::Timeout {
                 format!(
                     "OCI runtime '{name}' could not be queried: {operation} timed out after {} seconds",
                     OCI_PROBE_TIMEOUT.as_secs()
