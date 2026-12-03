@@ -35,6 +35,43 @@ pub(crate) fn capture_pane_state(session: &mut Session, panes: &Panes) {
     capture_pane_scrollback(session, panes, SCROLLBACK_LINES.load(Ordering::Relaxed));
 }
 
+/// Capture the in-memory state needed to reattach after a terminal disappears.
+/// This intentionally avoids cwd and foreground-process inspection: teardown
+/// runs on the event loop and must not scan `/proc`.
+pub(crate) fn capture_terminal_loss_state(session: &mut Session, panes: &Panes) {
+    capture_pane_sessions(session, panes);
+    capture_pane_scrollback(session, panes, SCROLLBACK_LINES.load(Ordering::Relaxed));
+}
+
+/// Record a pane's announced daemon session as soon as output proves the relay
+/// is live, so a client killed before graceful shutdown can still reattach.
+/// Returns whether the persisted association changed.
+pub(crate) fn capture_pane_session(
+    session: &mut Session,
+    panes: &Panes,
+    pane_id: u32,
+) -> bool {
+    let Some(provider_session) = panes
+        .table
+        .get(&pane_id)
+        .and_then(|pane| pane.provider_session())
+    else {
+        return false;
+    };
+    for group in &mut session.worktrees {
+        for tab in &mut group.tabs {
+            if tab.center.pane_ids().contains(&pane_id) {
+                if tab.pane_sessions.get(&pane_id) == Some(&provider_session) {
+                    return false;
+                }
+                tab.pane_sessions.insert(pane_id, provider_session);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Capture each live pane's current working directory into its tab's
 /// `pane_cwds` so the next resurrect respawns panes where they were. Cheap: one
 /// O(1) cwd lookup per live pane (`platform::proc::cwd_of`).
@@ -79,7 +116,7 @@ fn capture_pane_cmds(session: &mut Session, panes: &Panes) {
 /// `pane_sessions` so a restart reattaches the live remote session (replaying
 /// scrollback) instead of opening a fresh shell. A pane that isn't a native-exec
 /// stream — or whose session id hasn't been announced — clears any stale entry.
-fn capture_pane_sessions(session: &mut Session, panes: &Panes) {
+pub(crate) fn capture_pane_sessions(session: &mut Session, panes: &Panes) {
     for g in &mut session.worktrees {
         for tab in &mut g.tabs {
             for id in tab.center.pane_ids() {
@@ -129,5 +166,41 @@ fn capture_pane_scrollback(session: &mut Session, panes: &Panes, max_lines: usiz
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pane::PaneEvent;
+    use crate::session::{GroupKind, WorktreeGroup};
+    use tokio::sync::mpsc as tokio_mpsc;
+
+    #[test]
+    fn announced_daemon_session_is_captured_before_layout_persist() {
+        let mut session = Session {
+            id: "workspace".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app")],
+            active: 0,
+        };
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let (ctrl_tx, _ctrl_rx) =
+            tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let mut panes = Panes::new(tx);
+        panes.table.insert(
+            1,
+            crate::pane::PtyPane::test_daemon_stream(ctrl_tx, "session-live".into(), 24, 80),
+        );
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(1);
+
+        assert!(capture_pane_session(&mut session, &panes, 1));
+        assert_eq!(
+            session.worktrees[0].tabs[0]
+                .pane_sessions
+                .get(&1)
+                .map(|persisted| persisted.session.as_str()),
+            Some("session-live")
+        );
+        assert!(!capture_pane_session(&mut session, &panes, 1));
     }
 }

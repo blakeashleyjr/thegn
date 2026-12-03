@@ -6910,6 +6910,33 @@ pub(crate) fn persist_session_layout(session: &mut crate::session::Session, pane
     });
 }
 
+fn terminal_input_was_lost(error: &anyhow::Error) -> bool {
+    let Some(io_error) = error.root_cause().downcast_ref::<std::io::Error>() else {
+        return false;
+    };
+    if io_error.kind() == std::io::ErrorKind::UnexpectedEof {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        io_error.raw_os_error() == Some(libc::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn detach_after_terminal_loss(
+    session: &mut crate::session::Session,
+    workspace_pool: &crate::workspace_pool::WorkspacePool,
+    panes: &Panes,
+) {
+    crate::snapshot::capture_terminal_loss_state(session, panes);
+    persist_session_layout_cached(session);
+    crate::handlers::daemon_lifecycle::mark_terminal_loss_detached(session, workspace_pool, panes);
+}
+
 /// Persist a layout from a loop-side reconciliation without probing live pane
 /// state. Close/delete handlers must not perform even `/proc` reads; the
 /// cached pane hints are sufficient for this best-effort cache write.
@@ -9860,6 +9887,7 @@ async fn event_loop<T: Terminal>(
             }
             crate::frame_writer::WriterStatus::Fatal(e) => {
                 shutdown_shares(&mut share_supervisor);
+                detach_after_terminal_loss(&mut session, &workspace_pool, &panes);
                 let note = match clipboard_outcome {
                     Some(outcome) => format!(
                         "; {}",
@@ -31100,6 +31128,11 @@ async fn event_loop<T: Terminal>(
                     }
                     keymap.reset();
                 }
+            }
+            Err(error) if terminal_input_was_lost(&error) => {
+                shutdown_shares(&mut share_supervisor);
+                detach_after_terminal_loss(&mut session, &workspace_pool, &panes);
+                return Err(anyhow::anyhow!("terminal input was lost: {error:#}"));
             }
             Ok(_) | Err(_) => {}
         }

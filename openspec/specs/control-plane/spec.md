@@ -54,6 +54,16 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 - **WHEN** the user quits the compositor while daemon-backed center-tree panes are running
 - **THEN** those sessions detach and keep running, and relaunching `thegn` warm-reattaches to them
 
+#### Scenario: Terminal loss detaches center-tree panes
+
+- **WHEN** terminal output fails or terminal input reports EOF or EIO because the client terminal disappeared
+- **THEN** the compositor persists pane state and detaches daemon-backed center-tree sessions so they remain alive and warm-reattachable
+
+#### Scenario: Newly opened daemon panes are discoverable after a hard client exit
+
+- **WHEN** a daemon-backed pane announces its session during normal operation
+- **THEN** the pane-to-session association is persisted so a fresh UI launch warm-reattaches without a prior graceful shutdown
+
 #### Scenario: Ephemeral panes stay in-process
 
 - **WHEN** a pin, tool-drawer, or corner-overlay pane is spawned with the daemon enabled
