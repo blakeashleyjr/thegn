@@ -11171,6 +11171,12 @@ mod tests {
         });
 
         let client = ControlClient::new(ControlAddr::Unix(sock.clone()));
+        // A panicking executor worker must not take the daemon's control
+        // listener down; the request below is sent to this same service.
+        let failed_worker = tokio::spawn(async {
+            panic!("injected daemon worker panic");
+        });
+        assert!(failed_worker.await.is_err());
         // Resolve `cat` via PATH — `/bin/cat` doesn't exist on NixOS (no FHS
         // /bin except /bin/sh); this keeps the test portable across distros/CI.
         let cat = thegn_core::util::which_path("cat").unwrap_or_else(|| "/bin/cat".into());
