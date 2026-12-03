@@ -462,27 +462,18 @@ impl Terminal for UnixTerminal {
         ];
 
         if let Err(err) = poll(&mut pfd, wait) {
-            return match err
+            let interrupted = err
                 .source()
                 .ok_or_else(|| anyhow::anyhow!("error has no source! {:#}", err))?
                 .downcast_ref::<std::io::Error>()
-            {
-                Some(err) => {
-                    if err.kind() == ErrorKind::Interrupted {
-                        // SIGWINCH may have been the source of the interrupt.
-                        // Check for that now so that we reduce the latency of
-                        // processing the resize
-                        if let Some(resize) = self.caught_sigwinch()? {
-                            Ok(Some(resize))
-                        } else {
-                            Ok(None)
-                        }
-                    } else {
-                        return Err(err).context("poll(2) failed");
-                    }
-                }
-                None => return Err(err).context("poll(2) failed"),
-            };
+                .is_some_and(|io| io.kind() == ErrorKind::Interrupted);
+            if interrupted {
+                // SIGWINCH may have been the source of the interrupt.
+                // Check for that now so that we reduce the latency of
+                // processing the resize
+                return Ok(self.caught_sigwinch()?);
+            }
+            return Err(err).context("poll(2) failed");
         };
 
         if hold_expired && pfd[1].revents == 0 {

@@ -229,7 +229,7 @@ pub fn tasks_all_ticked(tasks: Option<&str>) -> bool {
     let Some(tasks) = tasks else {
         return false;
     };
-    let boxes: Vec<&str> = tasks
+    let boxes: Vec<(&str, &str)> = tasks
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("- [")?;

@@ -1773,6 +1773,40 @@ impl RootedDir {
         }
     }
 
+    /// Read one entry's metadata relative to this held handle without
+    /// following a leaf symlink. A missing entry is `None`.
+    ///
+    /// On Linux/Android the entry is opened `O_PATH | O_NOFOLLOW` (no read
+    /// access, no device side effects) and stat'ed through that fd, so the
+    /// answer is pinned to this directory. Other platforms fall back to a
+    /// path-based `symlink_metadata`, like the non-unix [`Self::remove_file`].
+    pub fn metadata_nofollow(&self, name: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+        let name_path = single_component(name)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use nix::fcntl::{OFlag, openat};
+            let fd = match openat(
+                &self.fd,
+                name_path,
+                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => return Ok(None),
+                Err(error) => return Err(nix_io_error(error)),
+            };
+            std::fs::File::from(fd).metadata().map(Some)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            match std::fs::symlink_metadata(self.path.join(name_path)) {
+                Ok(metadata) => Ok(Some(metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     /// Open or create one child directory without following a symlink.
     pub fn ensure_child_dir(&self, name: &str) -> std::io::Result<RootedDir> {
         let name_path = single_component(name)?;
