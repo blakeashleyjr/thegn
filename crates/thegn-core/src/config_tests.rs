@@ -3610,7 +3610,18 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
 fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
     use crate::channel::{Channel, Feature};
 
-    let mut cfg: Config = toml::from_str(include_str!("../../../config/starter.toml")).unwrap();
+    let starter = include_str!("../../../config/starter.toml");
+    let starter_value: toml::Value = toml::from_str(starter).unwrap();
+    assert_eq!(
+        starter_value
+            .get("replay")
+            .and_then(|replay| replay.get("enabled"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "starter TOML explicitly enables replay"
+    );
+
+    let mut cfg: Config = toml::from_str(starter).unwrap();
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);

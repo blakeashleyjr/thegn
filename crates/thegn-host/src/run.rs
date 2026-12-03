@@ -30572,25 +30572,31 @@ async fn event_loop<T: Terminal>(
                             Action::EnterReplay => {
                                 // Open time-travel replay for the focused pane, if
                                 // it has a recording (replay enabled + some output).
-                                match panes.table.get(&focused).and_then(|p| p.recording()) {
-                                    Some(rec) if !rec.is_empty() => {
-                                        let mut overlay =
-                                            crate::replay_overlay::ReplayOverlay::from_config(
-                                                focused,
-                                                rec,
-                                                &current_config.replay,
-                                            );
-                                        overlay.set_search_waker(waker.clone());
-                                        replay = Some(overlay);
+                                match crate::replay_overlay::dispatch_action(
+                                    Action::EnterReplay,
+                                    focused,
+                                    &panes,
+                                    &current_config.replay,
+                                    &mut replay,
+                                ) {
+                                    crate::replay_overlay::DispatchResult::Opened => {
+                                        if let Some(overlay) = replay.as_mut() {
+                                            overlay.set_search_waker(waker.clone());
+                                        }
                                     }
-                                    Some(_) => toasts.info(
-                                        "Replay: nothing recorded for this pane yet",
-                                        std::time::Instant::now(),
-                                    ),
-                                    None => toasts.info(
-                                        "Replay is disabled ([replay] enabled = false)",
-                                        std::time::Instant::now(),
-                                    ),
+                                    crate::replay_overlay::DispatchResult::NothingRecorded => {
+                                        toasts.info(
+                                            "Replay: nothing recorded for this pane yet",
+                                            std::time::Instant::now(),
+                                        )
+                                    }
+                                    crate::replay_overlay::DispatchResult::Disabled => {
+                                        toasts.info(
+                                            "Replay is disabled ([replay] enabled = false)",
+                                            std::time::Instant::now(),
+                                        )
+                                    }
+                                    crate::replay_overlay::DispatchResult::NotReplayAction => {}
                                 }
                             }
                             Action::ExportCast => {
