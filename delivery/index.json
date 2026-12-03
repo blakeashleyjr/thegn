@@ -22,6 +22,18 @@
   ],
   "entries": [
     {
+      "change": "account-qualified-tracker-commands",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3038",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Account-qualified worktree creation, tracking identity and generic tracker writes are specified; end-to-end two-account dispatch coverage remains open."
+    },
+    {
       "change": "add-agent-harness-seam",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

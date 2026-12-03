@@ -101,6 +101,9 @@ Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 capability (scope, surfaces), `api schema` the control wire contract, and
 `api call <cap> --params '{…}'` performs any routed capability over the
 control socket — a newly routed verb is callable with no CLI change.
+For `issues.comment` and `issues.update`, include `account` and, when needed,
+`repo` in `--params` to select the configured tracker account and repo overlay;
+the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
 gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
@@ -161,10 +164,19 @@ read is also reported as a partial account and keeps those rows (reason
 `Jira search response byte cap reached`); if the cap is crossed before any
 rows have been read, the operation returns an error.
 The `issues.get`, `issues.update` and `issues.comment` control API operations
-also accept `account` (HTTP `?account=<name>`) to route an issue to the named
+also accept `account` (HTTP `?account=<name>`) and `repo` (HTTP
+`?repo=<path>`) to route an issue to the named
 `[[issues.issue_accounts]]` entry. With `account`, the id must be
 `<provider>:<key>`; without it, existing prefix routing applies. An unknown or
 invalid account is rejected before any tracker call.
+
+`thegn wt new --from-issue <provider>:<key> --account <name>` fetches through
+that account and stores the selected account with the worktree's issue link.
+For a recognized Linear key, the command infers an account only when exactly
+one eligible account contains its team prefix and all eligible lookups succeed.
+`session open --track <id> --account <name>` and `agent run --track <id>
+--account <name>` include the account in the roster identity; without the flag,
+tracking keeps its legacy id-only identity.
 
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
@@ -407,6 +419,11 @@ with `--key`.
 seam. The pipeline board itself is structure-only: an external supervisor
 that creates a worktree should use `wt new` or the existing
 `worktrees.create` control operation, both of which run the shared hooks.
+
+`thegn wt new --from-issue linear:TEAM-123 [--account NAME]` creates a lane
+from a tracker issue. `--account` selects one configured account when the id
+is ambiguous; when a Linear team prefix appears in only one account's search
+results, that account is selected automatically.
 
 To move a persisted session presentation between profiles, use the
 admin-only, two-store operation:

@@ -1132,6 +1132,45 @@ impl IssueBackend for LinearBackend {
             .await
         })
     }
+
+    fn has_team_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
+        Box::pin(async move {
+            #[derive(Serialize)]
+            struct Vars<'a> {
+                key: &'a str,
+            }
+            #[derive(Deserialize)]
+            struct Team {
+                id: String,
+                key: String,
+            }
+            #[derive(Deserialize)]
+            struct Teams {
+                nodes: Vec<Team>,
+            }
+            #[derive(Deserialize)]
+            struct Data {
+                teams: Teams,
+            }
+
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            ensure_dynamic_input(key)?;
+            let query = concat!(
+                "query($key: String!) { teams(filter: { key: { eq: $key } }) ",
+                "{ nodes { id key } } }"
+            );
+            let data: Data = Self::gql(&mut op, query, Vars { key }).await?;
+            Ok(data.teams.nodes.iter().any(|team| {
+                team.key.eq_ignore_ascii_case(key)
+                    && self
+                        .team_id
+                        .as_deref()
+                        .is_none_or(|team_id| team.id == team_id)
+            }))
+        })
+    }
 }
 
 #[cfg(test)]

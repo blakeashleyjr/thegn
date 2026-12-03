@@ -137,6 +137,9 @@ pub enum Action {
         /// the headless twin of the panel's `s`/`D` keys (THE-57).
         #[arg(long, conflicts_with = "exact_branch")]
         from_issue: Option<String>,
+        /// Select a named tracker account when the issue id matches multiple accounts.
+        #[arg(long, requires = "from_issue", conflicts_with_all = ["batch", "program"])]
+        account: Option<String>,
         /// Use `name` verbatim as the full branch name, skipping the configured
         /// prefix and numbering scheme. Refuses an invalid ref name or a branch
         /// that already exists.
@@ -205,6 +208,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             program,
             repos,
             from_issue,
+            account,
             exact_branch,
             json,
             folder,
@@ -241,6 +245,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
                         env,
                         profile,
                         from_issue,
+                        account,
                         exact_branch,
                         folder,
                     },
@@ -308,6 +313,7 @@ pub(crate) struct NewOptions {
     pub(crate) env: Option<String>,
     pub(crate) profile: Option<String>,
     pub(crate) from_issue: Option<String>,
+    pub(crate) account: Option<String>,
     pub(crate) exact_branch: bool,
     pub(crate) folder: Option<String>,
 }
@@ -325,6 +331,7 @@ pub(crate) fn new_core(
         env,
         profile,
         from_issue,
+        account,
         exact_branch,
         folder,
     } = options;
@@ -346,10 +353,17 @@ pub(crate) fn new_core(
     // the issue after registration, so the three doors cannot drift. It ignores
     // any positional `name`.
     let issue_id = from_issue.filter(|s| !s.trim().is_empty());
-    let issue_branch = match &issue_id {
-        Some(id) => Some(resolve_issue_branch(cfg, &root, id, config_dir)?),
+    let issue_resolution = match &issue_id {
+        Some(id) => Some(resolve_issue_branch(
+            cfg,
+            &root,
+            id,
+            account.as_deref(),
+            config_dir,
+        )?),
         None => None,
     };
+    let issue_branch = issue_resolution.as_ref().map(|(branch, _)| branch.clone());
 
     // A --env must name a defined environment (or the implicit "default").
     if let Some(e) = env.as_deref()
@@ -400,9 +414,10 @@ pub(crate) fn new_core(
 
     // Link the issue so the tab carries its badge — the same link the `D` key
     // records (best-effort: the worktree is already registered).
-    if let Some(id) = &issue_id {
+    if let Some((_, issue_ref)) = &issue_resolution {
         use thegn_core::store::WorktreeAuxStore;
-        let _ = db.link_issue(&path_s, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        // Best-effort cache write; git/forge stays the source of truth.
+        let _ = db.link_issue_ref(&path_s, issue_ref);
     }
 
     Ok((
@@ -1355,9 +1370,10 @@ fn resolve_issue_branch(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     config_dir: &std::path::Path,
-) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || {
+) -> Result<(String, thegn_core::issue::IssueRef)> {
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || {
         crate::cmd::issue::skipped_plugin_issue_providers(cfg, config_dir)
     })
 }
@@ -1367,17 +1383,20 @@ fn resolve_issue_branch_with(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: &[String],
 ) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || skipped.to_vec())
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || skipped.to_vec())
+        .map(|(branch, _)| branch)
 }
 
 fn resolve_issue_branch_lazy(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: impl Fn() -> Vec<String>,
-) -> Result<String> {
+) -> Result<(String, thegn_core::issue::IssueRef)> {
     // Repo-resolved so the repo overlay's restrictions/pins (account filter,
     // team id) apply; the overlay can only narrow, never add accounts.
     let router = thegn_svc::issue::IssueRouter::from_config(&cfg.repo_issues(Some(root)));
@@ -1385,23 +1404,56 @@ fn resolve_issue_branch_lazy(
         anyhow::bail!("{}", crate::cmd::issue::no_tracker_message(&skipped()));
     }
     let rt = tokio::runtime::Runtime::new()?;
-    let detail = rt.block_on(router.get_issue(issue_id)).map_err(|e| {
-        anyhow::anyhow!(
-            "{}",
-            fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
-        )
-    })?;
+    let detail = rt
+        .block_on(async {
+            if let Some(account) = account {
+                return router.get_issue_for_account(issue_id, account).await;
+            }
+            if let Some((provider, key)) = issue_id.split_once(':')
+                && provider.eq_ignore_ascii_case("linear")
+                && is_linear_issue_key(key)
+                && let Some((team, _)) = key.split_once('-')
+            {
+                return router.get_issue_for_unique_team(issue_id, team).await;
+            }
+            router.get_issue(issue_id).await
+        })
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
+            )
+        })?;
     let seed = thegn_core::issue::issue_branch_seed(
         detail.issue.branch_hint.as_deref(),
         &detail.issue.number,
     );
     let taken = worktree::BranchSet::load_checked(root).map_err(anyhow::Error::msg)?;
-    Ok(worktree::dedupe(&seed, &taken))
+    let issue_ref = thegn_core::issue::IssueRef::of(&detail.issue)
+        .ok_or_else(|| anyhow::anyhow!("tracker did not identify the selected issue account"))?;
+    Ok((worktree::dedupe(&seed, &taken), issue_ref))
+}
+
+fn is_linear_issue_key(key: &str) -> bool {
+    let Some((team, number)) = key.split_once('-') else {
+        return false;
+    };
+    !team.is_empty()
+        && team.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn fetch_issue_error_message(issue_id: &str, error: &str, skipped: &[String]) -> String {
+    let account_hint = if error.contains("ambiguous across accounts")
+        || error.contains("AmbiguousAccount")
+    {
+        "; rerun with --account <name>"
+    } else {
+        ""
+    };
     format!(
-        "fetch issue {issue_id}: {error}{}",
+        "fetch issue {issue_id}: {error}{account_hint}{}",
         crate::cmd::issue::plugin_fetch_hint(skipped)
     )
 }
@@ -2164,7 +2216,7 @@ mod rm_tests {
 
 #[cfg(test)]
 mod from_issue_tests {
-    use super::{fetch_issue_error_message, resolve_issue_branch_with};
+    use super::{fetch_issue_error_message, is_linear_issue_key, resolve_issue_branch_with};
     use thegn_core::config::Config;
 
     #[test]
@@ -2174,6 +2226,7 @@ mod from_issue_tests {
             &Config::default(),
             root.path(),
             "THE-1",
+            None,
             &["demo (Demo)".to_owned()],
         )
         .unwrap_err()
@@ -2190,7 +2243,7 @@ mod from_issue_tests {
     #[test]
     fn from_issue_without_tracker_or_plugins_keeps_the_old_refusal() {
         let root = tempfile::tempdir().unwrap();
-        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", &[])
+        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", None, &[])
             .unwrap_err()
             .to_string();
 
@@ -2209,6 +2262,25 @@ mod from_issue_tests {
     }
 
     #[test]
+    fn only_linear_team_number_keys_use_team_inference() {
+        assert!(is_linear_issue_key("THE-123"));
+        assert!(is_linear_issue_key("team9-12"));
+        assert!(!is_linear_issue_key("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_linear_issue_key("THE-one"));
+    }
+
+    #[test]
+    fn ambiguous_fetch_error_suggests_account_selection() {
+        assert_eq!(
+            fetch_issue_error_message("linear:THE-1", "issue id ambiguous across accounts", &[]),
+            concat!(
+                "fetch issue linear:THE-1: issue id ambiguous across accounts; ",
+                "rerun with --account <name>"
+            )
+        );
+    }
+
+    #[test]
     fn from_issue_fetch_failure_names_skipped_plugin_providers() {
         let error = fetch_issue_error_message(
             "THE-1",
@@ -2219,6 +2291,24 @@ mod from_issue_tests {
         assert_eq!(
             error,
             "fetch issue THE-1: offline; plugin issue provider(s) demo (Demo), multi (First) are only available in the running thegn UI"
+        );
+    }
+
+    #[test]
+    fn from_issue_accepts_an_explicit_account() {
+        use clap::Parser;
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "thegn",
+                "wt",
+                "new",
+                "--from-issue",
+                "linear:THE-1",
+                "--account",
+                "work",
+            ])
+            .is_ok()
         );
     }
 }

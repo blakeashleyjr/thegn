@@ -162,6 +162,17 @@ pub(crate) fn refuse_duplicate_track(db: &Db, issue_id: &str, worktree_path: &st
     refuse_active_issue(db, &issue_id, Db::ROSTER_ACTIVE_LIMIT)
 }
 
+pub(crate) fn qualify_track_account(
+    issue_id: Option<String>,
+    account: Option<String>,
+) -> Option<String> {
+    match (issue_id, account) {
+        (Some(issue), Some(account)) => Some(format!("{issue}|account={account}")),
+        (issue, None) => issue,
+        (None, Some(_)) => None,
+    }
+}
+
 fn insert_and_start_with_status(
     db: &Db,
     issue_id: &str,
@@ -233,7 +244,7 @@ pub(crate) async fn track_opened(
 mod tests {
     use super::{
         IntegrationOutcome, insert_and_start, insert_and_start_with_status, track_integration,
-        track_row,
+        track_row, qualify_track_account,
     };
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -279,6 +290,38 @@ mod tests {
         assert_eq!(row.session_id, Some("session-1"));
         assert_eq!(row.artifact_path, None);
         assert_eq!(row.chunk_path, None);
+    }
+
+    #[test]
+    fn account_qualified_tracking_separates_accounts_and_preserves_legacy_identity() {
+        let a = qualify_track_account(Some("linear:THE-1".into()), Some("a".into()))
+            .expect("account a identity");
+        let same_a = qualify_track_account(Some("linear:THE-1".into()), Some("a".into()))
+            .expect("same account identity");
+        let b = qualify_track_account(Some("linear:THE-1".into()), Some("b".into()))
+            .expect("account b identity");
+        let legacy = qualify_track_account(Some("linear:THE-1".into()), None)
+            .expect("legacy identity");
+        assert_eq!(a, same_a);
+        assert_ne!(a, b);
+        assert_eq!(legacy, "linear:THE-1");
+    }
+
+    #[test]
+    fn account_qualified_duplicate_gate_only_blocks_the_same_account() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let account_a = qualify_track_account(Some("linear:THE-1".into()), Some("a".into()))
+            .expect("account a");
+        let account_b = qualify_track_account(Some("linear:THE-1".into()), Some("b".into()))
+            .expect("account b");
+        insert_and_start(&db, &account_a, path, "coder", "s1").expect("account a row");
+        assert!(super::refuse_duplicate_track(&db, &account_a, path).is_err());
+        super::refuse_duplicate_track(&db, &account_b, path)
+            .expect("same key on a different account is distinct");
+        assert!(super::refuse_duplicate_track(&db, "linear:THE-1", path).is_err());
     }
 
     #[test]

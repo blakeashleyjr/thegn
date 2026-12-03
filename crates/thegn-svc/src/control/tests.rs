@@ -107,6 +107,9 @@ impl ControlApi for FakeApi {
         if let Some(account) = account {
             write!(call, ":account={account}").expect("writing to String cannot fail");
         }
+        if let Some(title) = patch.title.as_deref() {
+            write!(call, ":title={title}").expect("writing to String cannot fail");
+        }
         self.record(&call);
         Box::pin(async {
             Err(super::ControlError::Unimplemented(
@@ -118,7 +121,7 @@ impl ControlApi for FakeApi {
     fn issues_comment<'a>(
         &'a self,
         id: &'a str,
-        _body: &'a str,
+        body: &'a str,
         repo: Option<&'a str>,
         account: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<()>> {
@@ -129,6 +132,7 @@ impl ControlApi for FakeApi {
         if let Some(account) = account {
             write!(call, ":account={account}").expect("writing to String cannot fail");
         }
+        write!(call, ":body={body}").expect("writing to String cannot fail");
         self.record(&call);
         Box::pin(async {
             Err(super::ControlError::Unimplemented(
@@ -718,6 +722,32 @@ fn rig(local_admin: bool) -> Rig {
         lead_token_ttl_secs: 0,
     };
     Rig { api, state, db }
+}
+
+#[tokio::test]
+async fn generic_issue_writes_dispatch_account_and_repo_query_params() {
+    let rig = rig(true);
+    for (cap, params) in [
+        (
+            "issues.comment",
+            serde_json::json!({"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}),
+        ),
+        (
+            "issues.update",
+            serde_json::json!({"id":"linear:THE-1","account":"a","repo":"/repo-a","title":"x"}),
+        ),
+    ] {
+        let params = params.as_object().expect("object params").clone();
+        let (method, path, body) = super::routes::build_call(cap, params).expect("route params");
+        let (_status, _value) = dispatch_local(rig.state.clone(), cap, method, &path, body).await;
+    }
+    assert_eq!(
+        rig.api.calls(),
+        vec![
+            "issues_comment:linear:THE-1:repo=/repo-a:account=a:body=x",
+            "issues_update:linear:THE-1:repo=/repo-a:account=a:title=x",
+        ]
+    );
 }
 
 async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {

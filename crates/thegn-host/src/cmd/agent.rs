@@ -116,6 +116,10 @@ pub enum Action {
         /// (`linear:THE-2005`). Optional: ad-hoc runs have no issue.
         #[arg(long, value_name = "ISSUE")]
         track: Option<String>,
+        /// Qualify the tracked roster identity with this configured tracker
+        /// account.
+        #[arg(long, requires = "track")]
+        account: Option<String>,
         /// Block until the agent exits, then print its output tail.
         #[arg(long)]
         wait: bool,
@@ -191,6 +195,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             prompt,
             var,
             track,
+            account,
             wait,
             pull,
             keep_running,
@@ -206,7 +211,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 brief_file,
                 prompt,
                 vars: var,
-                track,
+                track: crate::cmd::session_track::qualify_track_account(track, account),
                 wait,
                 pull,
                 keep_running,
@@ -801,6 +806,29 @@ fn sessions(cfg: &Config, worktree: Option<&str>, harness: Option<&str>, json: b
 #[cfg(test)]
 mod hook_tests {
     use super::*;
+
+    #[test]
+    fn agent_run_accepts_account_qualified_tracking() {
+        use clap::Parser as _;
+
+        let cli = crate::Cli::try_parse_from([
+            "thegn",
+            "agent",
+            "run",
+            "--agent",
+            "worker",
+            "--worktree",
+            "/tmp/worktree",
+            "--prompt",
+            "task",
+            "--track",
+            "linear:THE-1",
+            "--account",
+            "a",
+        ])
+        .expect("account-qualified track flags parse");
+        assert!(cli.command.is_some());
+    }
 
     #[test]
     fn stop_is_a_done_notice_and_attention_is_an_alert() {
