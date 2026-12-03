@@ -86,7 +86,7 @@ as owner-controlled settings: keep them in the user's config or launch
 environment, never in repository-authored config.
 
 | Hatch | Owner setting | What it changes |
-| ----- | ------------ | --------------- |
+| ----- | ------------- | --------------- |
 | Disable the sandbox | `[sandbox] enabled = false` or `THEGN_SANDBOX_ENABLED=false` | Panes run directly on the host. |
 | Select host execution | `[sandbox] backend = "none"`, a `none` backend-chain entry, or `THEGN_SANDBOX_BACKEND=none` | A local pane can run without a sandbox backend. |
 | Remove the minimum isolation demand | `[sandbox] isolation_floor = "off"` or `THEGN_SANDBOX_ISOLATION_FLOOR=off` | A launch may proceed at host-process isolation. |
@@ -94,8 +94,11 @@ environment, never in repository-authored config.
 | Expose extra host paths or variables | `[sandbox] mounts` and `[sandbox] env_passthrough` | Explicit mounts and passthrough variables can grant access to host resources. |
 | Run one worktree on the host | Choose **run on host** in the launch prompt | The choice pins host execution for that worktree in the current session. |
 
-`thegn doctor` reports disabled containment and an unmet isolation floor. The
-active tab bar shows `(host!)` when the pane is running directly on the host.
+`thegn doctor` lists each active configuration hatch, and `thegn doctor --json`
+includes them in `sandbox.active_escape_hatches`. The active tab bar shows
+`(host!)` when the observed launch ran directly on the host; an empty chip means
+the pane has not launched yet. A run-on-host choice is session-local and
+appears in doctor when the current worktree has that live session pin.
 Repository overlays cannot disable the sandbox, select a backend, reorder its
 backend chain, weaken the profile or isolation floor, or add environment
 passthrough. Repository mount requests require explicit trust approval.

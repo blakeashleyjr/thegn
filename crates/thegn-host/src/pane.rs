@@ -2161,12 +2161,16 @@ mod tests {
         // other env-reading tests in this binary; the guard restores the prior
         // value on drop.
         let _env = crate::testenv::EnvVarGuard::set(&[("GH_TOKEN", "leak-me-if-you-can")]);
+        let env = [("THEGN_SANDBOX_ENABLED".to_string(), "false".to_string())];
         let (tx, mut rx) = tokio_mpsc::channel(1024);
         let mut pane = PtyPane::spawn_with_env(
             0,
-            &sh(r#"printf 'PATH=%s TOK=[%s]' "${PATH:+set}" "$GH_TOKEN""#),
+            &sh(
+                r#"printf 'PATH=%s TOK=[%s] SB=[%s]' "${PATH:+set}" "$GH_TOKEN" \
+                    "$THEGN_SANDBOX_ENABLED""#,
+            ),
             None,
-            &[],
+            &env,
             24,
             80,
             tx,
@@ -2190,6 +2194,10 @@ mod tests {
         assert!(
             line.contains("TOK=[]"),
             "launcher-shell GH_TOKEN must be firewalled out of the pane: {line:?}"
+        );
+        assert!(
+            line.contains("SB=[]"),
+            "sandbox controls must not be forwarded into pane processes: {line:?}"
         );
     }
 

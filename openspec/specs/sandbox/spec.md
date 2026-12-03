@@ -9,6 +9,35 @@ gracefully across the available container/sandbox runtimes.
 
 ## Requirements
 
+### Requirement: Escape hatches are owner-controlled and visible
+
+Sandbox weakening settings SHALL be controlled by trusted owner configuration
+or an explicit owner launch choice. Repo overlays SHALL NOT disable the
+sandbox, choose a host backend, lower the isolation floor, select the open
+profile, add environment passthrough, or apply mounts without trust approval.
+Pane process environment overlays SHALL NOT carry `THEGN_SANDBOX_*` controls
+into nested thegn processes. `thegn doctor` and `thegn doctor --json` SHALL
+list active configured escape hatches, and the active tab bar SHALL mark an
+observed host launch as `(host!)` while leaving never-launched panes unknown.
+
+#### Scenario: Repo overlay requests escape hatches
+
+- **WHEN** a repo overlay requests disabled containment, a host backend, a
+  weaker floor/profile, extra mounts, or environment passthrough
+- **THEN** the request is denied or held behind trust approval and does not
+  weaken the trusted sandbox configuration
+
+#### Scenario: Pane environment carries sandbox controls
+
+- **WHEN** a pane launch environment includes a `THEGN_SANDBOX_*` variable
+- **THEN** the PTY spawn boundary removes it before starting the child process
+
+#### Scenario: Owner escape hatch is active
+
+- **WHEN** the owner configuration enables an escape hatch
+- **THEN** doctor identifies the active hatch as a warning, and an observed
+  host launch is shown as `(host!)` in the active tab bar
+
 ### Requirement: Graceful backend selection
 
 The default backend chain SHALL be `podman-rootless` -> `podman-rootful` ->

@@ -1,5 +1,5 @@
 //! The center tab bar's right-aligned **env cluster** — the sandbox backend
-//! `(backend)` and remote-placement `[kind]` chips for the active worktree.
+//! `(backend)` or host-warning `(host!)` chip and remote-placement `[kind]` chip.
 //!
 //! These sit just left of the pin chips and mirror the sidebar's
 //! `(backend) [placement]` reading order. Kept in a sibling module (rather than
@@ -13,8 +13,8 @@ use crate::compositor::Rect;
 use termwiz::surface::Surface;
 
 /// The env-cluster chip labels for the active worktree, in reading order:
-/// `(backend)` first (when sandboxed), then the terse placement `[kind]` (when
-/// remote). Empty when the worktree runs locally with no sandbox.
+/// `(backend)` first (or `(host!)` for observed host execution), then the terse
+/// placement `[kind]` (when remote). Empty while execution is unknown.
 pub(crate) fn env_chips(model: &FrameModel) -> Vec<String> {
     let backend = model.active_sandbox_backend.as_str();
     let devcontainer_status = model
@@ -26,6 +26,7 @@ pub(crate) fn env_chips(model: &FrameModel) -> Vec<String> {
     if let Some(profile) = model.active_sandbox_profile_pin.as_deref()
         && let Some(chip) = chips.first_mut()
         && let Some(name) = chip.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        && name != "host!"
     {
         *chip = format!("({name}:{profile})");
     }
@@ -48,7 +49,8 @@ pub(crate) fn env_chips(model: &FrameModel) -> Vec<String> {
     chips
 }
 
-/// Runtime-truthful sandbox chips. A devcontainer status is repository/config
+/// Runtime-truthful sandbox chips. An empty backend means unknown (no launch
+/// observation yet), not host execution. A devcontainer status is repository/config
 /// metadata until the observed backend confirms this pane actually entered the
 /// devcontainer provider. Pending/degraded metadata remains available in the
 /// sidebar, but never masquerades as active containment in the tab bar.
@@ -158,10 +160,7 @@ mod tests {
         model.active_sandbox_profile_pin = Some("sealed".into());
         assert_eq!(env_chips(&model), vec!["(bwrap:sealed)"]);
         model.active_sandbox_backend = "host".into();
-        assert!(
-            env_chips(&model).is_empty(),
-            "a pin does not create a backend chip"
-        );
+        assert_eq!(env_chips(&model), vec!["(host!)"]);
     }
 
     #[test]

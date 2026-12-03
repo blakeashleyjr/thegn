@@ -22,7 +22,8 @@ pub(crate) fn sidebar_terminals(db: &Db) -> Vec<TerminalRow> {
 
 /// The sandbox backend for the active worktree's tab-bar `(backend)` chip: the
 /// containment its last launch ACTUALLY entered (argv-derived, recorded by
-/// `launch_spec_full`), or empty when it has never launched or ran on the host.
+/// `launch_spec_full`), `host` for an observed host launch, or empty when it has
+/// never launched.
 ///
 /// It deliberately does NOT fall back to the backend config would resolve to.
 /// That fallback rendered a prediction as fact, which is the same class of claim
@@ -32,7 +33,7 @@ pub(crate) fn sidebar_terminals(db: &Db) -> Vec<TerminalRow> {
 /// error.
 pub(crate) fn active_backend(db: &Db, path: &str, _cfg_backend: SandboxBackend) -> String {
     match db.worktree_observed(path) {
-        Ok(Some(b)) if !b.trim().is_empty() && b.trim() != "host" => b,
+        Ok(Some(b)) if !b.trim().is_empty() => b.trim().to_string(),
         // Nothing observed yet = never launched. Show NOTHING rather than the
         // backend config would resolve to: that prediction was displayed as
         // fact, and it is exactly the class of claim that let a host pane read
@@ -58,7 +59,7 @@ pub(crate) fn active_backend(db: &Db, path: &str, _cfg_backend: SandboxBackend) 
 /// explicit `[local]` chip plus their `(backend)` when sandboxed; remote
 /// terminals show the transport `[ssh]`/`[mosh]` with the host as the detail
 /// label. The backend is filtered with the same rule as the sidebar detail line
-/// and `tabbar_env::env_chips` (`""`/`none`/`host` → empty).
+/// and `tabbar_env::env_chips` (empty/`none` → empty, `host` → warning chip).
 pub(crate) fn terminal_env(row: Option<&TerminalRow>) -> (Option<String>, Option<String>, String) {
     let Some(row) = row else {
         // Not yet persisted: a fresh terminal is a local shell until told otherwise.
@@ -70,7 +71,7 @@ pub(crate) fn terminal_env(row: Option<&TerminalRow>) -> (Option<String>, Option
         // The OBSERVED containment, never `row.sandbox_backend` (the pick): a
         // pick that resolved to a bare host shell must not render as a sandbox.
         let backend = row.observed_backend.trim();
-        let backend = if backend.is_empty() || backend == "none" || backend == "host" {
+        let backend = if backend.is_empty() || backend == "none" {
             String::new()
         } else {
             backend.to_string()
@@ -155,6 +156,16 @@ mod tests {
             r.sandbox_backend, "podman-rootless",
             "the pick must survive so a later launch can honour it"
         );
+    }
+
+    #[test]
+    fn observed_host_backend_survives_worktree_hydration() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo", "/repo", "/wt/host", "branch", None, None)
+            .unwrap();
+        db.set_worktree_observed("/wt/host", "host").unwrap();
+        assert_eq!(active_backend(&db, "/wt/host", SandboxBackend::Auto), "host");
+        assert_eq!(active_backend(&db, "/wt/never-launched", SandboxBackend::Auto), "");
     }
 
     #[test]

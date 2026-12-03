@@ -2716,6 +2716,42 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_cannot_activate_any_sandbox_escape_hatch() {
+        use crate::config::{IsolationFloor, SandboxBackend, SandboxProfile};
+
+        let mut request = overlay();
+        request.enabled = Some(false);
+        request.backend = Some(SandboxBackend::None);
+        request.backend_chain = Some(vec!["none".into()]);
+        request.isolation_floor = Some(IsolationFloor::Off);
+        request.profile = Some(SandboxProfile::Open);
+        request.mounts = Some(vec!["/data:/data:rw".into()]);
+        request.env_passthrough = Some(vec!["EXAMPLE_TOKEN".into()]);
+
+        let trusted = base();
+        let result = classify_repo_overlay(request, &trusted, &Approvals::deny_all());
+        assert_eq!(result.sanctioned.enabled, None);
+        assert_eq!(result.sanctioned.backend, None);
+        assert_eq!(result.sanctioned.backend_chain, None);
+        assert_eq!(result.sanctioned.isolation_floor, None);
+        assert_eq!(result.sanctioned.profile, None);
+        assert_eq!(result.sanctioned.env_passthrough, None);
+        assert_eq!(result.pending.len(), 1, "the mount request stays gated");
+        assert_eq!(result.sanctioned.mounts, Some(trusted.mounts.clone()));
+        for key in [
+            "sandbox.enabled",
+            "sandbox.backend",
+            "sandbox.backend_chain",
+            "sandbox.isolation_floor",
+            "sandbox.profile",
+            "sandbox.env_passthrough",
+            "sandbox.mounts",
+        ] {
+            assert!(result.events.iter().any(|event| event.key == key), "{key}");
+        }
+    }
+
+    #[test]
     fn hostile_repo_cannot_choose_backend() {
         let mut o = overlay();
         o.backend = Some(crate::config::SandboxBackend::default());
