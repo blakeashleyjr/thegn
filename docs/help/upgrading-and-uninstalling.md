@@ -234,6 +234,19 @@ To roll back to one: quit thegn, run `thegn daemon stop`, delete `thegn.db-wal`
 and `thegn.db-shm`, copy the chosen `.bak` over `thegn.db`, then start the
 older build that matches the `-v<old schema>` in its name.
 
+### If the database will not open
+
+An open or migration error names the state database and suggests the next step.
+If it reports that another process is using the database, quit thegn and run
+`thegn daemon stop`, then retry. If the state directory is read-only, restore
+write access; if the disk is full, free space before retrying. Do not delete or
+replace a database that reports corruption until you have preserved a copy.
+For a corrupt database, restore a verified `thegn.db.pre-migrate-*.bak` from
+the same directory using the restore steps below. If there is no pre-migration
+backup, restore the private copy you made before upgrading. Keep the matching
+WAL and shared-memory files together when restoring a manual backup, and never
+edit SQLite's `user_version` by hand.
+
 ### Restore
 
 1. Quit thegn and run `thegn daemon stop`.
