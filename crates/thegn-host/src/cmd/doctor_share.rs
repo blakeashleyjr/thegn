@@ -10,12 +10,12 @@ pub(crate) fn json() -> serde_json::Value {
                 }),
                 "ports": row.ports,
             })).collect::<Vec<_>>(),
-            "errors": errors.into_iter().map(|error| {
-                thegn_svc::lsp::sanitize_for_terminal(&error)
+            "errors": errors.into_iter().map(|_| {
+                "Share teardown status could not be read; retry `thegn doctor` and check `thegn share list`."
             }).collect::<Vec<_>>(),
         }),
         Err(error) => serde_json::json!({
-            "error": thegn_svc::lsp::sanitize_for_terminal(&format!("{error:#}")),
+            "error": "Share teardown status could not be read; retry `thegn doctor` and check `thegn share list`.",
         }),
     }
 }
@@ -27,9 +27,8 @@ pub(crate) fn report() {
                 outln!("{line}");
             }
         }
-        Err(error) => outln!(
-            "  share teardowns  error: {}",
-            thegn_svc::lsp::sanitize_for_terminal(&format!("{error:#}"))
+        Err(_error) => outln!(
+            "  share teardowns  status could not be read; retry `thegn doctor` and check `thegn share list`"
         ),
     }
 }
@@ -44,10 +43,11 @@ pub(crate) fn lines(rows: &[thegn_svc::vpn::PendingTeardownRow], errors: &[Strin
             )));
         }
     }
-    for error in errors {
-        lines.push(thegn_svc::lsp::sanitize_for_terminal(&format!(
-            "  share teardown  error: {error}"
-        )));
+    for _error in errors {
+        lines.push(
+            "  share teardown  status could not be read; retry `thegn doctor` and check `thegn share list`"
+                .to_string(),
+        );
     }
     if lines.is_empty() {
         lines.push(thegn_svc::lsp::sanitize_for_terminal(
@@ -94,5 +94,15 @@ mod tests {
         assert!(!output.contains('\u{1b}'));
         assert!(!output.contains('\u{7}'));
         assert!(output.contains("c"));
+    }
+
+    #[test]
+    fn share_errors_do_not_echo_internal_details() {
+        let output = lines(&[], &["SQL /home/foreign-user/state.db SENTINEL_TOKEN".into()])
+            .join("\n");
+        assert!(output.contains("retry `thegn doctor`"));
+        assert!(!output.contains("SQL"));
+        assert!(!output.contains("foreign-user"));
+        assert!(!output.contains("SENTINEL_TOKEN"));
     }
 }

@@ -2451,7 +2451,7 @@ mod error_tests {
                 ControlError::Internal(anyhow::anyhow!("database failed")),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ControlErrorCode::Internal,
-                "database failed",
+                "the daemon could not complete the request; check daemon health with `thegn doctor` and retry",
             ),
         ];
 
@@ -2464,6 +2464,34 @@ mod error_tests {
             let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_internal_reply_hides_sensitive_error_chain() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code, ControlErrorCode::Internal);
+        assert_eq!(
+            body.error,
+            "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+        );
+        let emitted = serde_json::to_string(&body).unwrap();
+        for forbidden in [
+            "Error {",
+            "rusqlite",
+            "SQL failure",
+            "foreign-user",
+            "SENTINEL_TOKEN",
+        ] {
+            assert!(!emitted.contains(forbidden));
         }
     }
 
@@ -2490,6 +2518,24 @@ mod error_tests {
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
         }
+    }
+
+    #[test]
+    fn internal_error_reply_hides_chain_details() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+
+        let message = error.to_string();
+
+        assert_eq!(
+            message,
+            "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+        );
+        assert!(!message.contains("Error {"));
+        assert!(!message.contains("rusqlite"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+        assert!(!message.contains("/home/foreign-user"));
     }
 }
 

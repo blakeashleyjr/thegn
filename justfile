@@ -832,6 +832,8 @@ coverage-html:
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
     bash test/blocking-handler-ratchet.sh
+    # User-facing error emitters must never format values with Rust Debug.
+    python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS
     # is scrubbed (the core.worktree-pollution class). Only the builder in util.rs
     # may call `git` directly; raw `Command::new("git")` anywhere else is rejected.

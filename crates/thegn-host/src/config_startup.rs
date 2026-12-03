@@ -461,9 +461,9 @@ pub(crate) fn admit_process(
     for diagnostic in published.trace().diagnostics() {
         thegn_core::config::config_warn(&diagnostic.message);
     }
-    if let Some(reason) = hosts_note {
+    if hosts_note.is_some() {
         thegn_core::config::config_warn(&format!(
-            "stored hosts are missing ({reason}); agent and tool launches are refused and env selections that relied on a stored host will degrade until this is fixed"
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry"
         ));
     }
     Ok(published)
