@@ -591,6 +591,16 @@ fn claude_usage_at(
     home: &UsageHome,
     endpoint: &str,
 ) -> AccountUsage {
+    let label = home.fallback_label(".claude");
+    if !cfg.allow_network {
+        let mut row = AccountUsage::unavailable("claude", &label, "live fetch off")
+            .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off")
+            .with_home(&home.dir);
+        if let Some(label) = home.label.as_deref().filter(|label| !label.trim().is_empty()) {
+            row.account_label = label.to_string();
+        }
+        return row;
+    }
     let identity_cache = CLAUDE_IDENTITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let identity = {
         let parsed = claude_identity(home);
@@ -599,7 +609,6 @@ fn claude_usage_at(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         resolve_identity(&home.dir, parsed, &mut cache)
     };
-    let label = home.fallback_label(".claude");
     // Every row — including the failures — carries the home and whatever
     // identity we could read. An "unavailable" row that can't say *which*
     // account it is about is useless on a machine with eight of them.
@@ -635,9 +644,6 @@ fn claude_usage_at(
             thegn_core::usage::UsageReason::SessionExpired,
             "session expired",
         );
-    }
-    if !cfg.allow_network {
-        return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
     let Some(client) = client else {
         return unavailable(
@@ -749,14 +755,14 @@ fn antigravity_usage(
     _home: &UsageHome,
     now: i64,
 ) -> AccountUsage {
-    let Some(token) = antigravity_token() else {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
-            .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out");
-    };
     if !cfg.allow_network {
         return AccountUsage::unavailable("antigravity", "Antigravity", "live fetch off")
             .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
+    let Some(token) = antigravity_token() else {
+        return AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
+            .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out");
+    };
     let Some(client) = client else {
         return AccountUsage::unavailable("antigravity", "Antigravity", "no http client");
     };
@@ -851,12 +857,25 @@ mod tests {
     }
 
     #[test]
-    fn gather_disabled_is_empty() {
+    fn fresh_config_skips_usage_and_credential_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"usage-sentinel-never-log"}}"#,
+        )
+        .unwrap();
         let cfg = UsageConfig {
-            enabled: false,
+            accounts: vec![thegn_core::usage::UsageAccount {
+                name: "fixture".into(),
+                provider: "claude".into(),
+                dir: dir.path().display().to_string(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
+        assert!(!cfg.enabled);
         assert!(gather(&cfg).is_empty());
+        assert!(token_rollup(&cfg).is_none());
     }
 
     #[test]
@@ -908,10 +927,14 @@ mod tests {
             allow_network: false,
             ..cfg
         };
-        assert_eq!(
-            claude_usage(&consent_cfg, None, &home).reason,
-            thegn_core::usage::UsageReason::ConsentOff
-        );
+        std::fs::write(
+            dir.path().join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"usage-sentinel-never-log"}}"#,
+        )
+        .unwrap();
+        let row = claude_usage(&consent_cfg, None, &home);
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::ConsentOff);
+        assert!(!format!("{row:?}").contains("usage-sentinel-never-log"));
     }
 
     #[test]

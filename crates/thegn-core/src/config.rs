@@ -1811,8 +1811,9 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. `false` ⇒ no badge, no panel section, no gathering, and
-    /// the `open-usage` overlay reports the feature off.
+    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// `false` ⇒ no badge, no panel section, no gathering, and the
+    /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
     /// Allow the outward-facing live fetches (Claude `/api/oauth/usage`,
     /// Antigravity quota summary) using the on-disk OAuth token.
@@ -1870,7 +1871,7 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: true,
+            enabled: false,
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
@@ -8096,14 +8097,19 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_network_polling_is_opt_in() {
+    fn usage_is_opt_in_by_default_on_stable() {
         let cfg = UsageConfig::default();
+        assert!(!cfg.enabled, "fresh stable config does not gather usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        // Offline sources (Codex rollups) and the feature itself stay on.
-        assert!(cfg.enabled);
+        let mut stable = Config::default();
+        stable.usage = cfg;
+        assert!(stable
+            .clamp_to_channel(crate::channel::Channel::Stable)
+            .is_empty());
+        assert!(!stable.usage.enabled);
     }
 
     #[test]
