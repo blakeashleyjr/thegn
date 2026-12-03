@@ -1186,7 +1186,7 @@ impl std::fmt::Display for ControlError {
             ControlError::Unimplemented(what) => write!(f, "not implemented: {what}"),
             ControlError::Internal(_) => write!(
                 f,
-                "the daemon could not complete the request; run `thegn logs` for details, then try again"
+                "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
             ),
         }
     }

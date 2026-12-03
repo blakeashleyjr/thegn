@@ -583,7 +583,7 @@ pub(crate) fn pin_env_for_run(
         EnvChoice::Pin(name) => {
             if name != "default" && !cfg.env.contains_key(&name) {
                 msg::warn(&format!(
-                    "environment {name:?} is not defined under [env.{name}]; it will resolve to the default until you add it"
+                    "environment {name} is not defined under [env.{name}]; it will resolve to the default until you add it"
                 ));
             }
             crate::cmd::wt::refuse_dev_env_on_stable_daemon(cfg, Some(&name))?;
@@ -700,20 +700,20 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 if json {
                     crate::cmd::emit_json(&serde_json::json!({
                         "error": "environment_unavailable",
-                        "message": format!("{error:#}"),
+                        "message": "The environment could not start; check its configuration and retry.",
                         "fallback": null,
                     }))?;
                 }
                 return Err(error);
             };
-            let reason = error.to_string();
+            let reason = "the selected environment could not start".to_string();
             pinned = match pin_local_fallback(cfg, &wt, &local_env).await {
                 Ok(pinned) => pinned,
                 Err(pin_error) => {
                     if json {
                         crate::cmd::emit_json(&serde_json::json!({
                             "error": "local_fallback_refused",
-                            "message": format!("{pin_error:#}"),
+                            "message": "The local fallback could not be selected; check the environment configuration and retry.",
                             "fallback": null,
                         }))?;
                     }
@@ -731,7 +731,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     if json {
                         crate::cmd::emit_json(&serde_json::json!({
                             "error": "local_fallback_unavailable",
-                            "message": format!("{local_error:#}"),
+                            "message": "The local environment could not start; check its configuration and retry.",
                             "fallback": fallback_json(fallback_notice.as_ref()),
                         }))?;
                     }
@@ -774,7 +774,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             if json {
                 crate::cmd::emit_json(&serde_json::json!({
                     "error": "agent_open_failed",
-                    "message": format!("{error:#}"),
+                    "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
                     "fallback": fallback_json(fallback_notice.as_ref()),
                 }))?;
             }

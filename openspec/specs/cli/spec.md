@@ -116,8 +116,9 @@ transient/retryable, 3 target not found.
 
 When a command fails, the CLI SHALL print a concise actionable message without
 rendering an error chain, debug dump, SQL, secret, or absolute filesystem path.
-The message SHALL direct the user to `thegn logs` for additional details and to
-retry the command.
+The message SHALL give a safe cause when one is known and a recovery step that
+the caller can perform. It SHALL NOT direct users to diagnostics that the
+current command role cannot retrieve.
 
 #### Scenario: Internal command failure is concise
 

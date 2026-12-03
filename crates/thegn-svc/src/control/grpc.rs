@@ -55,6 +55,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn response_encoding_error() -> Status {
+    Status::internal("could not encode the response; retry the request")
+}
+
 impl From<ControlError> for Status {
     fn from(e: ControlError) -> Status {
         match &e {
@@ -753,7 +757,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let rows_json =
-            serde_json::to_string(&rows).map_err(|e| Status::internal(e.to_string()))?;
+            serde_json::to_string(&rows).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::MergeListReply { rows_json }))
     }
 
@@ -799,7 +803,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let events_json =
-            serde_json::to_string(&reply.events).map_err(|e| Status::internal(e.to_string()))?;
+            serde_json::to_string(&reply.events).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::CalendarEventsReply {
             events_json,
             skipped_rows: reply.skipped_rows,
@@ -814,7 +818,7 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::CalendarClocks)?;
         let clocks = self.api.calendar_clocks().await.map_err(Status::from)?;
         let clocks_json =
-            serde_json::to_string(&clocks).map_err(|e| Status::internal(e.to_string()))?;
+            serde_json::to_string(&clocks).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
     }
 
@@ -825,7 +829,11 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::CalendarIngest)?;
         let r = req.into_inner();
         let events: Vec<thegn_core::calendar::CalEvent> = serde_json::from_str(&r.events_json)
-            .map_err(|e| Status::invalid_argument(format!("events_json: {e}")))?;
+            .map_err(|_| {
+                Status::invalid_argument(
+                    "events_json is invalid; check the event fields and retry",
+                )
+            })?;
         let stored = self
             .api
             .calendar_ingest(&r.account, events)
@@ -938,7 +946,7 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::McpProxyStatus)?;
         let status = self.api.mcp_proxy_status().await.map_err(Status::from)?;
         let status_json =
-            serde_json::to_string(&status).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&status).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyStatusReply { status_json }))
     }
 
@@ -949,7 +957,7 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::McpProxyReload)?;
         let report = self.api.mcp_proxy_reload().await.map_err(Status::from)?;
         let report_json =
-            serde_json::to_string(&report).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&report).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyReloadReply { report_json }))
     }
 
@@ -981,7 +989,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let listing_json =
-            serde_json::to_string(&listing).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&listing).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesListReply { listing_json }))
     }
 
@@ -1003,7 +1011,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let detail_json =
-            serde_json::to_string(&detail).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&detail).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesGetReply { detail_json }))
     }
 
@@ -1031,7 +1039,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let issue_json =
-            serde_json::to_string(&issue).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&issue).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesUpdateReply { issue_json }))
     }
 
@@ -1081,7 +1089,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let dispatches_json = serde_json::to_string(&page.dispatches)
-            .map_err(|error| Status::internal(error.to_string()))?;
+            .map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::DispatchesListReply {
             dispatches_json,
             truncated: page.truncated,
@@ -1110,7 +1118,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let dispatch_json =
-            serde_json::to_string(&row).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&row).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::DispatchesPutReply { dispatch_json }))
     }
 
@@ -1170,7 +1178,7 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::AutomationsList)?;
         let rules = self.api.automations_list().await.map_err(Status::from)?;
         let rules_json =
-            serde_json::to_string(&rules).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&rules).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::AutomationsListReply { rules_json }))
     }
 
@@ -1181,7 +1189,9 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::AutomationsTest)?;
         let request = req.into_inner();
         let event = serde_json::from_str(&request.event_json)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(|_| {
+                Status::invalid_argument("event is invalid; check its fields and retry")
+            })?;
         let reply = self
             .api
             .automations_test(super::AutomationTestRequest {
@@ -1480,6 +1490,32 @@ mod tests {
 
     use super::*;
     use thegn_core::control_wire::Hello;
+
+    #[test]
+    fn grpc_internal_status_hides_sensitive_error_chain() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+        let status = Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        for forbidden in [
+            "Error {",
+            "rusqlite",
+            "SQL failure",
+            "foreign-user",
+            "SENTINEL_TOKEN",
+        ] {
+            assert!(!status.message().contains(forbidden));
+        }
+        assert!(status.message().contains("retry"));
+    }
+
+    #[test]
+    fn grpc_response_encoding_status_is_safe() {
+        let status = response_encoding_error();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "could not encode the response; retry the request");
+    }
 
     #[test]
     fn session_search_reply_maps_sources_time_and_truncation() {

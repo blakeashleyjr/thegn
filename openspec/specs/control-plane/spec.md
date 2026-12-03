@@ -23,7 +23,7 @@ or absolute filesystem paths.
 - **WHEN** a control request fails because of an internal error containing a
   path or database detail
 - **THEN** the reply preserves its internal-error status and code while hiding
-  those details and directing the caller to `thegn logs`
+  those details and gives a recovery step available to the caller
 
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 

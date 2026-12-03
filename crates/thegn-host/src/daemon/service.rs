@@ -2499,7 +2499,12 @@ impl DaemonService {
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
-            .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+            .map_err(|_| {
+                ControlError::FailedPrecondition(
+                    "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                        .into(),
+                )
+            })?;
             let cfg = cfg.clone();
             return self
                 .with_db(move |db| {
@@ -3368,7 +3373,12 @@ impl ControlApi for DaemonService {
                 })
                 .await
                 .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
-                .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+                .map_err(|_| {
+                    ControlError::FailedPrecondition(
+                        "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                            .into(),
+                    )
+                })?;
                 return self
                     .with_db(move |db| crate::merge_ops::commit_remote_enqueue(&cfg, db, &prepared))
                     .await;

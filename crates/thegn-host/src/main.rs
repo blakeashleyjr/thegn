@@ -1111,9 +1111,50 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Keep implementation details from an error chain out of the terminal.
-fn user_error_message(_error: &anyhow::Error) -> &'static str {
-    "The command failed; run `thegn logs` for details, then try again."
+/// Keep implementation details from an error chain out of the terminal while
+/// retaining the safe staged-dispatch refusal used by operators to reconcile a
+/// failed row.
+fn user_error_message(error: &anyhow::Error) -> String {
+    let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
+    for (marker, message) in [
+        (
+            "daemon allocation lock",
+            "Daemon startup refused: daemon allocation lock is held by another process; retry after it exits.",
+        ),
+        (
+            "existing control socket did not answer the probe",
+            "Daemon startup refused: existing control socket did not answer the probe; inspect the running daemon and retry.",
+        ),
+        (
+            "control socket lock is held by another process",
+            "Daemon startup refused: control socket lock is held by another process; retry after it exits.",
+        ),
+    ] {
+        if chain.iter().any(|cause| cause.contains(marker)) {
+            return message.to_string();
+        }
+    }
+    if chain
+        .iter()
+        .any(|cause| cause.contains("unknown configured agent"))
+    {
+        let row = chain.iter().find_map(|cause| {
+            let (_, suffix) = cause.split_once("dispatch ")?;
+            let digits = suffix
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect::<String>();
+            (!digits.is_empty() && suffix[digits.len()..].starts_with(" failed")).then_some(digits)
+        });
+        if let Some(row) = row {
+            return format!(
+                "dispatch {row} failed: unknown configured agent; configure the agent and retry."
+            );
+        }
+        return "Unknown configured agent; configure the agent and retry.".to_string();
+    }
+    "The command could not complete. Check the command options and current daemon state, then retry."
+        .to_string()
 }
 
 fn main() -> std::process::ExitCode {
@@ -1157,15 +1198,25 @@ mod user_error_tests {
         );
 
         let message = user_error_message(&error);
-
-        assert_eq!(
-            message,
-            "The command failed; run `thegn logs` for details, then try again."
-        );
+        assert!(message.contains("Check the command options"));
         assert!(!message.contains("Error {"));
         assert!(!message.contains("rusqlite"));
         assert!(!message.contains("SENTINEL_TOKEN"));
         assert!(!message.contains("/home/foreign-user"));
+    }
+
+    #[test]
+    fn stage_unknown_agent_keeps_row_and_safe_cause() {
+        let error = anyhow::anyhow!(
+            "dispatch 42 failed: unknown configured agent `/home/foreign-user/SENTINEL_TOKEN`"
+        );
+        let message = user_error_message(&error);
+        assert_eq!(
+            message,
+            "dispatch 42 failed: unknown configured agent; configure the agent and retry."
+        );
+        assert!(!message.contains("foreign-user"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
     }
 }
 
@@ -1353,7 +1404,7 @@ fn run_main() -> anyhow::Result<()> {
     ) && !thegn_core::profile::active().is_default()
     {
         thegn_core::msg::warn(&format!(
-            "profile {:?} appears to be already running in another window; \
+            "profile {} appears to be already running in another window; \
              continuing (windows share the profile's WAL database)",
             thegn_core::profile::name()
         ));
@@ -1917,8 +1968,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 Ok(spec) => {
                     thegn_core::outln!("{}", spec.argv.join(" "));
                 }
-                Err(e) => {
-                    thegn_core::msg::die(&format!("launch_spec failed: {e:#}"));
+                Err(_error) => {
+                    thegn_core::msg::die(
+                        "Provider launch arguments could not be resolved; check provider configuration and retry.",
+                    );
                 }
             }
             Ok(())
