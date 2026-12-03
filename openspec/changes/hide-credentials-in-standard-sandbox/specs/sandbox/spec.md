@@ -18,7 +18,23 @@ hidden directory with an empty tmpfs and a hidden file with a read-only
 inaccessible unless that would hide the worktree or a mount. A hidden path at
 or above an explicit sandbox mount destination SHALL NOT be masked. `standard`
 SHALL NOT bind the link targets of `~/.ssh` identity keys. The `sealed`
-profiles are unchanged.
+profiles are unchanged. On macOS, it SHALL also hide existing
+`~/Library/Keychains`, Cookies, Safari, Mail, Messages, Calendars, AddressBook,
+browser profile, Safari container, password-manager, GitHub CLI and Docker
+support paths. It SHALL hide existing 1Password group containers whose names
+end in `.com.1password`, scanning at most 4096 directory entries and skipping
+symlinks. These additional paths SHALL NOT be hidden on Linux.
+
+#### Scenario: macOS Library credentials are hidden
+
+- **WHEN** a macOS standard pane has Library credential paths and a matching
+  1Password group container
+- **THEN** those existing paths are hidden, including paths containing spaces
+
+#### Scenario: macOS Library paths do not affect Linux
+
+- **WHEN** the same Library paths exist on Linux
+- **THEN** the macOS-specific paths are not added to the hidden list
 
 #### Scenario: Credentials are unreadable in a standard bwrap pane
 

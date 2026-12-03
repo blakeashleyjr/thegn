@@ -15,12 +15,13 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::sandbox_backend::HostOs;
 use crate::sandbox_runtime_escape::{EscapeKind, EscapeMask};
 
 /// `$HOME`-relative credential locations hidden from a `standard` pane: cloud
 /// CLI logins, token files, password stores, keyrings, browser profiles and
-/// gpg private keys. `~/.ssh` is handled entry by entry, see
-/// [`ssh_entry_is_public`]. The agent's own login (`~/.claude`, `~/.codex`)
+/// gpg private keys. `~/.ssh` is handled entry by entry with
+/// `ssh_entry_is_public`. The agent's own login (`~/.claude`, `~/.codex`)
 /// stays readable: the pane's coding agent needs it.
 pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".aws",
@@ -55,6 +56,30 @@ pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".config/google-chrome",
     ".config/chromium",
     ".config/BraveSoftware",
+];
+
+/// macOS `$HOME`-relative credential and private-data locations hidden from a
+/// `standard` pane. Keychain access is controlled separately by mach-service
+/// policy, so the agent's own login remains usable.
+const MACOS_CREDENTIAL_PATHS: &[&str] = &[
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Calendars",
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Containers/com.apple.Safari",
+    "Library/Application Support/1Password",
+    "Library/Containers/com.bitwarden.desktop",
+    "Library/Application Support/gh",
+    "Library/Application Support/com.docker.docker",
 ];
 
 /// Most directory entries read from one directory (`~/.ssh` or a repository
@@ -102,6 +127,7 @@ fn is_repository(dir: &Path) -> bool {
 /// `home` that no sandbox bind exposes produce no mask at launch.
 pub fn standard_hidden_paths(
     home: &Path,
+    os: HostOs,
     worktree: &Path,
     git_common: Option<&Path>,
 ) -> Vec<String> {
@@ -121,6 +147,33 @@ pub fn standard_hidden_paths(
     for rel in STANDARD_CREDENTIAL_PATHS {
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
             push(target);
+        }
+    }
+
+    if os == HostOs::MacOs {
+        for rel in MACOS_CREDENTIAL_PATHS {
+            if let Some(target) = hide_target(&home.join(rel), &home_canon) {
+                push(target);
+            }
+        }
+
+        let groups = home.join("Library/Group Containers");
+        if let Ok(entries) = std::fs::read_dir(&groups) {
+            for entry in entries.flatten().take(MAX_SCAN) {
+                if !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".com.1password")
+                    || !entry
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                {
+                    continue;
+                }
+                if let Some(target) = hide_target(&entry.path(), &home_canon) {
+                    push(target);
+                }
+            }
         }
     }
 
@@ -255,8 +308,8 @@ pub(crate) fn systemd_hidden_props(
 #[cfg(test)]
 mod tests {
     use super::{
-        STANDARD_CREDENTIAL_PATHS, host_hidden_masks, ssh_entry_is_public, standard_hidden_paths,
-        systemd_hidden_props,
+        HostOs, MACOS_CREDENTIAL_PATHS, MAX_SCAN, STANDARD_CREDENTIAL_PATHS, host_hidden_masks,
+        ssh_entry_is_public, standard_hidden_paths, systemd_hidden_props,
     };
     use crate::sandbox_runtime_escape::EscapeMask;
     use std::path::{Path, PathBuf};
@@ -314,7 +367,12 @@ mod tests {
     }
 
     fn hidden(f: &Fixture) -> Vec<String> {
-        standard_hidden_paths(&f.home, &f.worktree, Some(f.common.as_path()))
+        standard_hidden_paths(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(f.common.as_path()),
+        )
     }
 
     fn s(path: PathBuf) -> String {
@@ -338,6 +396,103 @@ mod tests {
         assert!(!h.contains(&s(f.home.join(".kube"))));
         assert!(!h.iter().any(|p| p.contains("/.claude")), "{h:?}");
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
+    }
+
+    #[test]
+    fn macos_hidden_paths_include_library_keychains() {
+        let f = fixture();
+        let expected = [
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Safari",
+            "Library/Mail",
+            "Library/Messages",
+            "Library/Calendars",
+            "Library/Application Support/AddressBook",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/BraveSoftware",
+            "Library/Application Support/Firefox",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/Arc",
+            "Library/Containers/com.apple.Safari",
+            "Library/Application Support/1Password",
+            "Library/Containers/com.bitwarden.desktop",
+            "Library/Application Support/gh",
+            "Library/Application Support/com.docker.docker",
+        ];
+        for rel in expected {
+            std::fs::create_dir_all(f.home.join(rel)).unwrap();
+        }
+        let h = standard_hidden_paths(
+            &f.home,
+            HostOs::MacOs,
+            &f.worktree,
+            Some(f.common.as_path()),
+        );
+        for rel in expected {
+            assert!(h.contains(&s(f.home.join(rel))), "{rel} missing from {h:?}");
+        }
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&h, &[(home, home)], &[]);
+        assert!(
+            masks.contains(&EscapeMask::Tmpfs(
+                f.home.join("Library/Application Support/Google/Chrome")
+            )),
+            "Application Support path was not preserved: {masks:?}"
+        );
+    }
+
+    #[test]
+    fn macos_hidden_paths_scan_group_containers_bounded() {
+        let f = fixture();
+        let groups = f.home.join("Library/Group Containers");
+        std::fs::create_dir_all(&groups).unwrap();
+        for index in 0..=MAX_SCAN {
+            std::fs::create_dir(groups.join(format!("{index}.com.1password"))).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let outside = f.home.join("outside.com.1password");
+            std::fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, groups.join("linked.com.1password")).unwrap();
+        }
+        let h = standard_hidden_paths(
+            &f.home,
+            HostOs::MacOs,
+            &f.worktree,
+            Some(f.common.as_path()),
+        );
+        let group_paths = h
+            .iter()
+            .filter(|path| path.contains("/Library/Group Containers/"))
+            .count();
+        assert!(group_paths <= MAX_SCAN, "scanned {group_paths} groups");
+        #[cfg(unix)]
+        assert!(!h.contains(&s(f.home.join("outside.com.1password"))));
+    }
+
+    #[test]
+    fn linux_hidden_paths_unchanged() {
+        let f = fixture();
+        for rel in MACOS_CREDENTIAL_PATHS {
+            std::fs::create_dir_all(f.home.join(rel)).unwrap();
+        }
+        let group = f
+            .home
+            .join("Library/Group Containers/team.com.1password");
+        std::fs::create_dir_all(&group).unwrap();
+        let h = standard_hidden_paths(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(f.common.as_path()),
+        );
+        for rel in MACOS_CREDENTIAL_PATHS {
+            assert!(!h.contains(&s(f.home.join(rel))), "{rel} hidden on Linux");
+        }
+        assert!(!h.contains(&s(group)));
+        assert!(h.contains(&s(f.home.join(".aws"))));
     }
 
     #[test]
@@ -377,7 +532,12 @@ mod tests {
         std::fs::create_dir_all(f.home.join("neighbour/.git")).unwrap();
         let proj = f.home.join("proj");
         let proj_git = proj.join(".git");
-        let h = standard_hidden_paths(&f.home, &proj, Some(proj_git.as_path()));
+        let h = standard_hidden_paths(
+            &f.home,
+            HostOs::Linux,
+            &proj,
+            Some(proj_git.as_path()),
+        );
         assert!(h.contains(&s(f.home.join("neighbour"))), "{h:?}");
         assert!(!h.contains(&s(f.home.join("proj"))));
         assert!(!h.contains(&s(f.home.join(".config/nvim"))));
@@ -401,7 +561,13 @@ mod tests {
 
     #[test]
     fn a_relative_home_hides_nothing() {
-        assert!(standard_hidden_paths(Path::new("home"), Path::new("/wt"), None).is_empty());
+        assert!(standard_hidden_paths(
+            Path::new("home"),
+            HostOs::Linux,
+            Path::new("/wt"),
+            None,
+        )
+        .is_empty());
     }
 
     #[test]
