@@ -608,6 +608,13 @@ listed". Not-running rows are hidden by default; use `--all` to show those
 rows. The list reports how many it hid. An env whose token does not resolve,
 or whose listing fails or times out (20 s), is shown as unavailable instead
 of failing the command.
+`thegn fleet lanes add ISSUE[:model[:reviewer[:base]]] [--queue NAME]
+[--brief-file FILE] [--priority N]` durably queues an issue for a lane; the
+default queue is `default`, and repeating the same issue in that queue is
+idempotent for its first attempt. `fleet lanes list [--queue NAME] [--json]`
+lists queued and completed attempts, and `fleet lanes show ID [--json]` reads
+one row. Lane queue commands manage agent work and are separate from provider
+sandbox inventory.
 `thegn fleet inspect <sprite> --env <S> [--policy] [--probe] [--json]` reads one sprite;
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.

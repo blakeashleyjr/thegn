@@ -667,8 +667,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::placement::Action,
     },
-    /// Every provider sandbox across the configured envs, joined to its
-    /// worktree (orphans and missing rows), with estimated spend.
+    /// Provider sandbox inventory and the durable agent lane queue.
     Fleet {
         #[command(subcommand)]
         action: cmd::fleet::Action,

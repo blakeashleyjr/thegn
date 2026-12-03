@@ -1238,6 +1238,18 @@
       "summary": "Plugin merge.add is refused before dispatch until daemon authorization is bound to the target branch; canonical branch binding remains open."
     },
     {
+      "change": "durable-agent-lane-queue",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2963",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Deliver a durable agent lane queue and fleet controls in staged slices."
+    },
+    {
       "change": "dynamic-key-discovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
