@@ -1250,6 +1250,18 @@
       "summary": "Plugin merge.add is refused before dispatch until daemon authorization is bound to the target branch; canonical branch binding remains open."
     },
     {
+      "change": "doctor-launch-preflight",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3016",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Doctor reports launch preconditions in text and JSON, with strict failures limited to sandbox, daemon-version, and SSH-persistence claims."
+    },
+    {
       "change": "dynamic-key-discovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

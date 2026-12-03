@@ -1,0 +1,15 @@
+{
+  "ok": false,
+  "violations": [
+    {
+      "check": "sandbox_backend",
+      "detail": "no configured sandbox backend is usable on this host",
+      "next_step": "install or start a backend listed by `thegn doctor`, or choose an intentional host launch"
+    },
+    {
+      "check": "sandbox_floor",
+      "detail": "effective isolation `host-process` is below the configured `shared-kernel` floor",
+      "next_step": "start a backend that meets the floor or adjust `[sandbox] isolation_floor`"
+    }
+  ]
+}

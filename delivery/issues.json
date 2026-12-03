@@ -1362,6 +1362,13 @@
       "changes": [
         "prove-bwrap-userns"
       ]
+    },
+    {
+      "issue": "THE-3016",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "doctor-launch-preflight"
+      ]
     }
   ]
 }
