@@ -2943,13 +2943,19 @@ pub(crate) enum AttemptOutcome {
     Ready { tip: String },
     /// A textual (or unresolved regenerable) conflict against the current target.
     Conflict {
+        /// Target base commit OID against which this fold was planned.
+        base: String,
         paths: Vec<String>,
         submodule_conflicts: Vec<thegn_core::submodule::SubmoduleConflict>,
         driver_refusal: Option<String>,
     },
     /// Merged clean but the gate went red. `log` is the tail of the gate output.
     /// A verdict about the *branch* — this is the one a fixing agent can act on.
-    GateFailed { log: String },
+    GateFailed {
+        /// Target base commit OID against which the red gate's fold was made.
+        base: String,
+        log: String,
+    },
     /// Merged clean, but the gate could not RUN (missing binary, unprovisioned
     /// gate worktree, killed). A fact about the *environment*, so the branch is
     /// not blamed and the fixing agent is never dispatched — it cannot help.
@@ -3197,6 +3203,7 @@ fn attempt_land_admitted(
                 .and_then(|refusals| refusal_summary(&paths, &refusals))
                 .or_else(|| deferred.and_then(deferral_refusal));
             return Ok(AttemptOutcome::Conflict {
+                base,
                 paths,
                 submodule_conflicts,
                 driver_refusal,
@@ -3229,7 +3236,10 @@ fn attempt_land_admitted(
             match verdict {
                 GateVerdict::Passed => {}
                 GateVerdict::Failed { log } => {
-                    return Ok(AttemptOutcome::GateFailed { log });
+                    return Ok(AttemptOutcome::GateFailed {
+                        base: base.clone(),
+                        log,
+                    });
                 }
                 GateVerdict::Error {
                     reason,

@@ -54,8 +54,16 @@ branch, when that history should be landed.
 - **Drain warning.** A drain prints one line (and adds it to `--json`
   `warnings`) for each queued worktree on a provider env, since commits inside
   the sandbox are not in the drain until pulled. It still drains them.
-- **Drain (agent autopilot)** hands conflicts to a coding agent to
-  resolve, then continues.
+- **Drain (agent autopilot)** hands a textual conflict or red gate to a coding
+  agent admitted by the configured isolation floor, then retries the fold and
+  gate. The built-in task prompt includes the target branch and base commit OID,
+  plus conflicted paths or the bounded gate-log tail; a custom prompt controls
+  which of its available fields are included. Gate output is available only
+  when the fold succeeds and a gate is enabled. A textual conflict stops before
+  the gate runs, so that task has conflict details rather than gate output. The
+  agent works in the queued branch's worktree, while the merge queue still
+  performs the final fold and target advance. A sandbox refusal holds the row without
+  spending an attempt; exhausting `agent_max_attempts` marks it `needs_human`.
   Each eligible row is claimed by the drain working it, so a concurrent drain
   skips that row with a warning; an expired claim on a still-claimable row can
   be taken over after about five minutes.
@@ -466,14 +474,16 @@ thegn's built-in instructions, or override one per blocker kind:
 
 ```toml
 [merge_queue.prompts]
-conflict = "Fix {branch} for {target}. Conflicts:\n{paths}"
-# gate_failure gets {log} instead of {paths}
+conflict = "Fix {branch} for {target} at {target_base}. Conflicts:\n{paths}"
+# gate_failure also gets {target_base} and {log}
 ```
 
 Placeholders are checked against the kind (`conflict` gets `{branch}`,
-`{target}`, `{worktree}`, `{paths}`, and `{submodule_conflicts}`;
-`gate_failure` swaps the conflict fields for `{log}`) — a typo is a config
-error, never a blank sent to the agent.
+`{target}`, `{target_base}`, `{worktree}`, `{paths}`, and
+`{submodule_conflicts}`; `gate_failure` gets `{branch}`, `{target}`,
+`{target_base}`, `{worktree}`, and `{log}`) — a typo is a config error, never a
+blank sent to the agent. The target base is the OID of the target commit used for that
+fold attempt.
 A repo can carry its own via `[project.<slug>.merge_queue.prompts]`,
 merged key by key with your global ones.
 

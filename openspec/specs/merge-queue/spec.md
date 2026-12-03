@@ -215,22 +215,45 @@ unresolved.
 
 When `conflict_handoff` is `"agent"` and an agent is configured — either as an
 `agent_command` template or as the name of a configured `[[agents]]` entry — the
-driver SHALL dispatch a headless CLI agent to fix a branch that has a textual
-merge conflict or fails the test gate, running the agent in that branch's own
-worktree with a task prompt describing the conflict paths or the gate output.
-The prompt SHALL be rendered from a configurable template for that failure kind,
-defaulting to thegn's built-in instructions when the user has not supplied one.
-After the agent finishes, the driver SHALL re-attempt the fold; it SHALL retry up
-to `agent_max_attempts` and mark the branch `needs_human` if it still cannot
-land. The agent MUST NOT be relied on to merge into the target — thegn performs
-the land itself, so the object-DB coherence guarantee and the merge guard hold.
-Each agent invocation SHALL be bounded by `agent_timeout_secs`.
+driver SHALL admit a headless CLI agent through the configured isolation floor
+to fix a branch that has a textual merge conflict or fails the test gate. The
+agent SHALL run in that branch's own worktree with a task prompt rendered from
+the configurable template for that failure kind, defaulting to thegn's built-in
+instructions when the user has not supplied one. The built-in prompt SHALL
+include the target branch and the target base commit OID used by the failed
+attempt, plus the conflicted paths for a conflict or bounded gate-log tail for
+a red gate. A custom template MAY omit any available field. Gate output is available
+only when the fold succeeds and a gate is enabled; a textual conflict returns
+before gate execution. A sandbox admission refusal SHALL hold the row without
+spending an agent attempt. After the agent finishes, the driver SHALL
+re-attempt the fold and gate;
+it SHALL retry up to `agent_max_attempts` and mark the branch `needs_human` if it
+still cannot land. The agent MUST NOT be relied on to merge into the target —
+thegn performs the land itself, so the object-DB coherence guarantee and the
+merge guard hold. Each agent invocation SHALL be bounded by
+`agent_timeout_secs`.
 
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
   the worktree
-- **THEN** the driver's re-attempt folds the branch clean and lands it
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and conflict paths, the driver re-folds the branch, and runs an enabled gate
+  only after a clean fold; the target advances only after the configured gate
+  passes or no gate is enabled
+
+#### Scenario: A gate failure carries its log into the agent task
+
+- **WHEN** a clean fold fails the configured gate and the agent is admitted
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and bounded gate-log tail, and the fold and enabled gate run again after the
+  agent finishes
+
+#### Scenario: Sandbox admission refuses an agent task
+
+- **WHEN** the configured isolation floor cannot admit the merge-queue agent
+- **THEN** the row is held as `agent_blocked`, no agent starts, and no attempt is
+  spent
 
 #### Scenario: The agent cannot fix it within the attempt budget
 
