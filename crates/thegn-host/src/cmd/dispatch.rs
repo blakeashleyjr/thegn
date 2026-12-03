@@ -3147,11 +3147,15 @@ fn read_status(
     }
     if json {
         if row_mode {
-            let digest = digests.into_iter().next().expect("one selected row");
+            let digest = digests
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("selected dispatch row produced no status digest"))?;
             let mut v = serde_json::to_value(&digest)?;
+            let row_id = row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
             let notes = newest_status_notes(
                 notes_map
-                    .get(&row.expect("row mode"))
+                    .get(&row_id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
             )
@@ -3210,7 +3214,9 @@ fn read_status(
                 outln!("{}", display_multiline(report));
             }
             outln!("notes:");
-            if let Some(all_notes) = notes_map.get(&row.expect("row mode")) {
+            if let Some(row_id) = row
+                && let Some(all_notes) = notes_map.get(&row_id)
+            {
                 for note in newest_status_notes(all_notes) {
                     for line in note.text.lines() {
                         outln!("- {}", pipeline_report::display_cell(line));

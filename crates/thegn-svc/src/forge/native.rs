@@ -171,7 +171,10 @@ where
             rows.truncate(wanted);
             return Ok(rows);
         }
-        let next = next.expect("checked above");
+        let Some(next) = next else {
+            rows.truncate(wanted);
+            return Ok(rows);
+        };
         if !seen.insert(next.clone()) {
             return Err(ForgeError::NotConfigured(
                 "repeating GraphQL PR list cursor".into(),
