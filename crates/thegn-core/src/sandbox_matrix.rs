@@ -47,9 +47,8 @@ pub enum FsIsolation {
 /// Network isolation a backend can provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetIsolation {
-    /// An own network namespace: `network = "none"` is enforced (reported
-    /// `Offline`); `network_allow` and `network_block` lists are advisory, not
-    /// enforced.
+    /// An own network namespace is requested for `network = "none"` (reported
+    /// `Offline`). `network_allow` and `network_block` lists remain advisory.
     OwnNetns,
     /// A network namespace is unshared **only** under `network = none`; otherwise
     /// the pane shares the host network stack.
@@ -248,8 +247,8 @@ fn fs_for(backend: Backend) -> FsIsolation {
 
 /// Network isolation, from the backend family and its verified runtime facts —
 /// never from the egress claim. OCI engines give the container its own netns
-/// (`network = "none"` enforced; lists advisory); the host-toolchain
-/// containers only unshare the netns under `network = none`; the host-process
+/// (`network = "none"` requests an own namespace; lists advisory); the
+/// host-toolchain containers only unshare the netns under `network = none`; the host-process
 /// backends share the host stack outright; Apple `container` has no verified
 /// way to express `network = "none"`. Exhaustive, no wildcard. `_os` keeps the
 /// signature stable for the backend manifest (WS02).

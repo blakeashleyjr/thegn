@@ -106,19 +106,23 @@ Rootless Podman is another option. If neither backend is suitable, lower
 `thegn doctor` renders one **enforcement matrix** for this host: per backend,
 what it actually enforces —
 
-| Cell      | What it means                                                                                                                                                                                                    |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                     |
-| `net`     | `netns; rules advisory` (own namespace: `network = "none"` is enforced and reported offline; allow/block lists are not enforced), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
-| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                            |
-| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                    |
-| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                       |
+| Cell      | What it means                                                                                                                                                                                                                       |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                                        |
+| `net`     | `netns; rules advisory` (OCI and Linux bwrap sealed request an own namespace; runtime effects are not yet attested; allow/block lists are advisory), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
+| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                                               |
+| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                                       |
+| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                                          |
 
 Every cell is **derived** from the same predicates the resolver uses, so the
 matrix can never disagree with what actually launches. The ceiling cell reflects
 what is _measured_ on this host — a machine without cgroup cpu delegation shows a
 soft ceiling for the host-toolchain backends, not a hard one. Backends thegn's
 verbs were never checked against a real install are flagged `(unverified)`.
+The `network = "none"` OCI cells describe the engine flags thegn emits; this
+suite does not yet attest their effect from inside each Podman or Docker runtime.
+The Linux bwrap sealed audit runs in `security-e2e`; its runtime effect is not
+claimed here until that audit passes.
 When `systemd-run` and cgroup CPU delegation are available but no systemd user
 manager is reachable, the ceiling uses soft `nice` or no cap if `nice` is
 unavailable. With a CPU cap configured, `thegn doctor` prints a `cpu cap note`;
