@@ -4086,6 +4086,19 @@ fn require_enqueue_defaults_on_and_a_repo_can_opt_out() {
 }
 
 #[test]
+fn merge_queue_defaults_enabled_without_a_gate_command() {
+    let config = MergeQueueConfig::default();
+    assert!(
+        config.enabled,
+        "the local merge queue is enabled by default"
+    );
+    assert!(
+        config.gate_command.is_empty(),
+        "queue processing is ungated until gate_command is configured"
+    );
+}
+
+#[test]
 fn merge_queue_overlay_is_empty_only_when_nothing_is_set() {
     assert!(MergeQueueOverlay::default().is_empty());
     let o = MergeQueueOverlay {
