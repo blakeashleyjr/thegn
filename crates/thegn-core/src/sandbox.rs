@@ -624,7 +624,7 @@ pub struct SandboxSpec {
     pub seal_home: Option<String>,
     /// Canonical host paths the `standard` profile hides from its read-only
     /// `$HOME` (THE-2695): credential locations, private `~/.ssh` entries and
-    /// sibling git repositories ([`crate::sandbox_hidden::standard_hidden_paths`]).
+    /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
     pub hidden_paths: Vec<String>,
@@ -6296,15 +6296,15 @@ fn oci_runtime_escape_args(
     )
 }
 
-/// The local podman/docker args masking the paths a `standard` spec hides
-/// (THE-2695) wherever a bind exposes them. Same scope as
-/// `oci_runtime_escape_args`: local podman/docker only.
+/// The local OCI args masking the paths a `standard` spec hides (THE-2695)
+/// wherever a bind exposes them. Local Apple, podman and docker containers
+/// support the `--tmpfs` and `-v` forms emitted here.
 fn oci_hidden_path_args(spec: &SandboxSpec) -> Vec<String> {
     if spec.hidden_paths.is_empty()
         || !spec.placement.is_local()
         || !matches!(
             spec.backend,
-            Backend::Podman | Backend::PodmanRootful | Backend::Docker
+            Backend::Podman | Backend::PodmanRootful | Backend::Docker | Backend::Apple
         )
     {
         return Vec::new();

@@ -353,6 +353,14 @@ attach SHALL be refused before provider sync or remote worktree transfer.
   configuration remains hidden, and the worktree is usable with repo-local Git
   configuration
 
+#### Scenario: Standard panes hide credentials and sibling repositories
+
+- **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
+  `~/.config/gh`, `~/.gnupg`, `~/.keychain`, other thegn profile directories,
+  and a sibling repository
+- **THEN** those paths are unreadable, writes outside the worktree fail, and
+  writes inside the worktree succeed
+
 #### Scenario: A backend that cannot hide HOME is refused
 
 - **WHEN** a sealed profile resolves to the host process, a Windows backend, `file_access = "all"`, or a mount covering `$HOME`
