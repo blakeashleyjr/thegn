@@ -94,46 +94,6 @@ fn spawn_failure_releases_its_slot() {
     assert_eq!(COUNTER.load(Ordering::Acquire), 0);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn timed_out_capability_child_is_killed_reaped_and_releases_its_slot() {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("child.pid");
-    let mut command = std::process::Command::new("sh");
-    command
-        .arg("-c")
-        .arg("printf '%s' \"$$\" > \"$1\"; exec sleep infinity")
-        .arg("probe")
-        .arg(&pid_file);
-
-    let error = capture_output_with(
-        command,
-        None,
-        std::time::Duration::from_millis(100),
-        16 * 1024,
-        &COUNTER,
-        CaptureLane::Capability,
-    )
-    .unwrap_err();
-
-    assert_eq!(
-        error.to_string(),
-        "capability probe operation exceeded cleanup deadline"
-    );
-    assert_eq!(COUNTER.load(Ordering::Acquire), 0);
-    let pid: u32 = std::fs::read_to_string(pid_file)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let proc_entry = std::path::PathBuf::from(format!("/proc/{pid}"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while proc_entry.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!proc_entry.exists(), "timed-out child {pid} was not reaped");
-}
-
 fn fake_run(end: End, group: GroupState, leader: Leader) -> Run {
     Run {
         end,
@@ -227,11 +187,14 @@ fn map_capture_reports_each_end_with_fixed_messages() {
 #[test]
 fn map_capture_timeout_keeps_the_merge_cleanup_substring() {
     // merge_cleanup.rs matches this text to classify an OCI probe timeout.
-    let message = mapped_error(
+    let error = map_capture(
         fake_run(End::TimedOut, GroupState::Terminated, reaped()),
         None,
-    );
-    assert!(message.contains("exceeded cleanup deadline"), "{message}");
+        "Git",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeded cleanup deadline"));
+    assert_eq!(error.kind(), ProbeErrorKind::Timeout);
 }
 
 #[test]

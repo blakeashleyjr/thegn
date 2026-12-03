@@ -984,6 +984,37 @@ treated as stale.
 - **THEN** daemon allocation proceeds after the bounded probe and preserves the
   candidate as potentially live
 
+### Requirement: Startup and request probes have bounded waits and owned cleanup
+
+Startup discovery, configured and legacy daemon socket probes, daemon health and
+scope checks, Git and Nix metadata probes, SSH and runtime capability probes, and
+the bubblewrap availability cache SHALL have finite wait budgets. A timeout or
+incomplete daemon discovery MUST preserve an occupied endpoint as unverified and
+MUST NOT trigger a duplicate daemon spawn. A daemon child launched by a client
+SHALL remain owned by startup until readiness; if it misses the readiness budget,
+that attempt SHALL terminate and reap it. Subprocess probe timeouts SHALL retain
+a typed timeout outcome and terminate/reap the supervised child before releasing
+their admission slot. Shared probe-cache locks MUST NOT be held across filesystem
+or subprocess work, and callers MUST bound lock contention.
+
+#### Scenario: Registry discovery is delayed
+
+- **WHEN** registry discovery exceeds its startup budget while the configured
+  daemon endpoint is assessed
+- **THEN** the endpoint is still assessed, discovery remains inconclusive, and
+  startup refuses to spawn a second daemon
+
+#### Scenario: A healthy daemon withholds its scope reply
+
+- **WHEN** a listener answers health but times out on the scope route
+- **THEN** startup treats the endpoint as unverified and does not spawn beside it
+
+#### Scenario: A launched daemon misses readiness
+
+- **WHEN** the child launched by a startup attempt does not become ready before
+  the readiness deadline
+- **THEN** the attempt terminates and reaps that child before returning
+
 ### Requirement: Token-required portability mode is explicit
 
 Platforms or filesystems without reliable Unix peer credentials or ownership/

@@ -2049,7 +2049,7 @@ mod tests {
             Some("/srv/worktree"),
             |_, timeout| {
                 assert_eq!(timeout, std::time::Duration::from_secs(6));
-                Some((true, "THEGN_SSH_PROBE DTACH=1 MOSH=0".into()))
+                Some((crate::ssh_probe::SshProbeResult::Reachable, "THEGN_SSH_PROBE DTACH=1 MOSH=0".into()))
             },
         );
         let rows = vec![SshFleetWorktree {
