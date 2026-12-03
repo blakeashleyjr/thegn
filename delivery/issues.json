@@ -1348,6 +1348,13 @@
       "changes": [
         "terminal-safe-forge-ci-output"
       ]
+    },
+    {
+      "issue": "THE-3012",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bound-retention-growth"
+      ]
     }
   ]
 }

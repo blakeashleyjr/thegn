@@ -1059,6 +1059,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-bound-public-share-output/"
     },
     {
+      "change": "bound-retention-growth",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3012",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Finite storage retention across replay, state tables, logs, caches, and live terminal cells; runner evidence remains outstanding."
+    },
+    {
       "change": "bound-shared-framed-protocols",
       "archive_path": "openspec/changes/archive/2026-10-21-bound-shared-framed-protocols/",
       "lifecycle": "archived",
