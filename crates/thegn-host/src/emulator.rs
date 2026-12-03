@@ -294,7 +294,11 @@ pub struct EventProxy {
 const MAX_TERMINAL_TITLE_CHARS: usize = 128;
 
 fn safe_terminal_title(raw: &str) -> String {
-    crate::chrome_text::chrome_safe_text(raw)
+    let bounded: String = raw
+        .chars()
+        .take(MAX_TERMINAL_TITLE_CHARS * 4)
+        .collect();
+    crate::chrome_text::chrome_safe_text(&bounded)
         .chars()
         .take(MAX_TERMINAL_TITLE_CHARS)
         .collect()
@@ -1511,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_osc8_uris_do_not_become_title_or_cell_content() {
+    fn osc8_uri_parameters_are_control_sequences_not_cell_content() {
         let mut e = AlacrittyEmulator::new(2, 40, 0);
         e.advance(
             b"\x1b]8;;javascript:alert(1)\x07bad1\x1b]8;;\x07\
@@ -1530,7 +1534,7 @@ mod tests {
     fn hostile_pane_output_corpus_is_filtered_and_bounded() {
         let mut clipboard = crate::queries::clipboard::Clipboard::default();
         clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
-        assert!(!clipboard.has_pending(), "pane writes need user consent");
+        assert!(!clipboard.has_pending(), "pane writes are denied by default");
 
         let colors = crate::queries::PaneColors {
             fg: (237, 240, 248),

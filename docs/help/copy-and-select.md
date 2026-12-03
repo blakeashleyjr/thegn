@@ -37,7 +37,8 @@ When the terminal accepts the OSC 52 write, the status line reports that the
 copy was sent to the terminal clipboard.
 Copies thegn makes itself (the copy keys and drag-to-copy) report failed or
 abandoned OSC 52 writes the same way.
-Pane output cannot set or read the outer clipboard; see
+Pane output cannot read the outer clipboard, and writes are opt-in through
+`[clipboard] allow_pane_writes`; see
 [[daemon-and-sessions]].
 The panel's Logs `y` and `Y` use the same system-clipboard and OSC 52 paths, as does the git Commits `y` (copy sha; see [[panel]]).
 

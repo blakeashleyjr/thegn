@@ -498,6 +498,7 @@ multiplexer would; `THEGN_NO_DAEMON=1` does it for a single run.
 See also [[configuration]] for where these keys live, and
 [[workspaces-and-worktrees]] for how sessions map onto worktrees.
 
-Pane applications cannot read or write the outer clipboard with OSC 52. A pane
-write is untrusted output and does not count as user consent. Host copy actions
-still send their own OSC 52 write after an explicit copy gesture.
+Pane applications cannot read the outer clipboard with OSC 52. Pane writes are
+denied by default; setting `[clipboard] allow_pane_writes = true` opts in to
+letting pane output change the outer clipboard. Host copy actions still send
+their own OSC 52 write after an explicit copy gesture.

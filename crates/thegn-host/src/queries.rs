@@ -598,9 +598,9 @@ mod tests {
         assert!(a.feed(b"5n", (4, 9), (24, 80), COLORS).is_empty());
         assert_eq!(a.feed(b"\x1b[5n", (4, 9), (24, 80), COLORS), b"\x1b[0n");
         assert!(
-            b.feed(b"plain pane output", (0, 0), (24, 80), COLORS)
+            b.feed(b"5n", (0, 0), (24, 80), COLORS)
                 .is_empty(),
-            "a reply belongs only to the parser for the pane that queried"
+            "pane b cannot complete pane a's partial CSI"
         );
     }
 

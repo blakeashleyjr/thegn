@@ -185,8 +185,10 @@ hooks read-only.
 
 ## Terminal channels
 
-Pane output cannot read or write the outer clipboard with OSC 52. Host copy
-actions send a clipboard write only after an explicit user gesture.
+Pane output cannot read the outer clipboard with OSC 52. Pane writes are denied
+by default; `[clipboard] allow_pane_writes = true` is explicit consent to let
+pane output change the outer clipboard. Host copy actions send their own write
+after an explicit user gesture.
 
 ## Documented residual risks
 

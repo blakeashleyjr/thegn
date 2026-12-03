@@ -751,7 +751,7 @@ pub(crate) fn prune_output_degraded(
 }
 
 /// One pane's (possibly coalesced) output buffer: feed the emulator, answer
-/// terminal queries, deny pane OSC 52 writes without user consent, route the
+/// terminal queries, gate pane OSC 52 writes on configured consent, route the
 /// drawer control channel, and mark pane damage. Moved verbatim from the run.rs drain
 /// (adapted to `ctx` borrows; per-chunk work now runs once per merged buffer).
 fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bool) {
@@ -787,10 +787,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
     }
     if let Some(p) = ctx.panes.table.get_mut(&id) {
         if admit_generation {
-            // Pane output is untrusted and does not constitute user consent
-            // to change the outer clipboard. Host copy actions use their own
-            // explicit user-gesture path.
-            p.clipboard.feed(b, false);
+            feed_pane_clipboard_output(&mut p.clipboard, b, &ctx.current_config.clipboard);
         }
         // First real output ⇒ this worktree's shell is live; drop its loading
         // splash (by owner, so a background worktree that finished while away
@@ -952,6 +949,17 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         *ctx.need_relayout = true;
         *ctx.dirty = true;
     }
+}
+
+/// Feed pane OSC 52 output using the explicit opt-in in `[clipboard]`.
+/// The default config denies pane writes; host copy actions use their own
+/// explicit user-gesture path.
+fn feed_pane_clipboard_output(
+    clipboard: &mut crate::queries::clipboard::Clipboard,
+    bytes: &[u8],
+    config: &thegn_core::config::ClipboardConfig,
+) {
+    clipboard.feed(bytes, config.allow_pane_writes);
 }
 
 /// Pure exit classification for [`handle_exit`]: an *agent session exit* is a
@@ -1937,6 +1945,20 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn pane_output_drain_requires_clipboard_write_consent() {
+        let output = b"\x1b]52;c;U0VDUkVU\x07";
+        let mut clipboard = crate::queries::clipboard::Clipboard::default();
+        let denied = thegn_core::config::ClipboardConfig::default();
+        feed_pane_clipboard_output(&mut clipboard, output, &denied);
+        assert!(!clipboard.has_pending(), "default config is not consent");
+
+        let mut consented = thegn_core::config::ClipboardConfig::default();
+        consented.allow_pane_writes = true;
+        feed_pane_clipboard_output(&mut clipboard, output, &consented);
+        assert!(clipboard.has_pending(), "explicit opt-in admits a valid set");
+    }
 
     #[test]
     fn clean_rerun_supersedes_failure() {

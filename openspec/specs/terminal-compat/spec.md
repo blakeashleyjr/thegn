@@ -85,21 +85,44 @@ The host MAY query the outer terminal (Device Attributes + XTVERSION) before the
 - **WHEN** `thegn doctor` runs
 - **THEN** it prints the detected environment, the resolved capabilities, and which features are enabled vs degraded
 
-### Requirement: Pane output cannot access the outer clipboard
+### Requirement: Pane OSC 52 writes require configured consent
 
-Pane OSC 52 output SHALL neither read nor write the outer clipboard. Clipboard
-writes emitted by a pane require an explicit user gesture; host copy actions may
-still send their own OSC 52 writes.
+Pane OSC 52 reads SHALL never reach the outer terminal or return clipboard
+data. Pane writes SHALL be denied by default and SHALL be admitted only when
+`[clipboard] allow_pane_writes = true` explicitly opts in. Admitted writes
+remain complete, bounded, validated sets; the existing generation barriers and
+writer FIFO ownership rules still apply. Host copy actions retain their own
+explicit user-gesture path.
 
 #### Scenario: Pane clipboard query
 
 - **WHEN** a pane emits an OSC 52 read query
 - **THEN** the query SHALL receive no clipboard data and SHALL NOT reach the outer writer
 
-#### Scenario: Pane clipboard write without user gesture
+#### Scenario: Pane clipboard write without configured consent
 
-- **WHEN** a pane emits a valid or malformed OSC 52 write
+- **WHEN** `[clipboard] allow_pane_writes` is unset or `false` and a pane emits a valid OSC 52 write
 - **THEN** no clipboard command SHALL reach the outer writer
+
+#### Scenario: Explicitly consented pane clipboard write
+
+- **WHEN** `[clipboard] allow_pane_writes = true` and a pane emits a complete valid bounded set
+- **THEN** the set SHALL be admitted for writer submission
+
+#### Scenario: Split input and writer backpressure
+
+- **WHEN** an opted-in valid set spans arbitrary PTY reads or writer admission is refused
+- **THEN** the pane SHALL retain bounded parser state and the latest validated write for wake-driven retry
+
+#### Scenario: Session generation barrier
+
+- **WHEN** reattach, fallback or exit ends a pane generation
+- **THEN** partial and unadmitted pending clipboard state SHALL be cleared without joining queued old bytes to the new generation
+
+#### Scenario: Writer ownership
+
+- **WHEN** an opted-in valid set is accepted by the bounded clipboard queue
+- **THEN** it SHALL preserve FIFO ordering with previously accepted output and SHALL NOT be included in frame-completion metrics
 
 #### Scenario: Host copy action
 
