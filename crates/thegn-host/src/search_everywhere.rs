@@ -2224,6 +2224,37 @@ mod tests {
     }
 
     #[test]
+    fn every_palette_mode_prefix_is_documented() {
+        let docs = include_str!("../../../docs/help/command-palette.md");
+        let mut mode = PaletteMode::All;
+        let mut visited = Vec::new();
+        loop {
+            assert!(!visited.contains(&mode), "mode cycle repeated {mode:?}");
+            visited.push(mode);
+            let prefix = mode.prefix();
+            let expected_cell = if prefix.is_empty() {
+                "_(none)_".to_string()
+            } else {
+                format!("`{prefix}`")
+            };
+            let documented = docs.lines().any(|line| {
+                line.split('|')
+                    .nth(1)
+                    .is_some_and(|cell| cell.trim() == expected_cell.as_str())
+            });
+            assert!(
+                documented,
+                "palette prefix {prefix:?} for {mode:?} is missing from command-palette.md"
+            );
+
+            mode = mode.cycle();
+            if mode == PaletteMode::All {
+                return;
+            }
+        }
+    }
+
+    #[test]
     fn mode_cycle() {
         // Actions follow All, then the frecency worktree opener.
         assert_eq!(PaletteMode::All.cycle(), PaletteMode::Actions);

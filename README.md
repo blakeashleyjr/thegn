@@ -172,10 +172,13 @@ never a session change.
 ## Keys
 
 Context-relevant keys are shown in the bottom **status bar**, and
-**Ctrl-Space** opens a fuzzy **command palette** of every action — the palette
-is the complete, always-current reference. A leading `~` switches it to the
-**frecency opener**: projects + worktrees ranked by how often _and_ how
-recently you use them — type a fragment, Enter lands in that worktree's tab.
+**Ctrl-Space** opens the universal **command palette**. Its All mode groups
+available results from actions, worktrees, files, terminal output, pull
+requests, issues, settings, and help; action rows show their effective chords.
+The terminal-output source is not populated by the current palette snapshot.
+Type a prefix to search one mode, or press Tab to cycle modes. A leading `~`
+opens the **frecency opener**: projects and worktrees ranked by how often and
+how recently you use them — type a fragment, Enter lands in that worktree's tab.
 The palette also carries **Connect to root** (jump from a shell nested deep in
 a subdir straight to the owning worktree's tab) and **Clone and open** (paste
 a git URL; it clones off-loop and opens as a project). Existing
@@ -184,7 +187,7 @@ Defaults (override via `[keybinds]`):
 
 | Key                     | Action                                                                                  |
 | ----------------------- | --------------------------------------------------------------------------------------- |
-| Ctrl-Space              | command palette (fuzzy menu of all actions)                                             |
+| Ctrl-Space              | universal palette (actions and searchable modes)                                       |
 | Alt-←/→                 | focus the neighbouring pane (then sidebar / panel); at the edge, previous / next tab    |
 | Alt-↑/↓                 | focus the neighbouring pane; at the edge, previous / next worktree (within the project) |
 | Shift-Alt-↑/↓           | previous / next project                                                                 |
