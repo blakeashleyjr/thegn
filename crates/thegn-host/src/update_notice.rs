@@ -49,11 +49,15 @@ fn fetch_latest(url: &str) -> Result<String, ()> {
 fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
         .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| ())?;
     let response = client
         .get(url)
+        .timeout(timeout)
         .header(reqwest::header::ACCEPT, "*/*")
         .send()
         .map_err(|_| ())?;
@@ -108,12 +112,14 @@ fn cache_fresh(cache: &Cache, now: i64) -> bool {
 }
 
 fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option<String> {
+    let _lock = cache_lock(path)?;
     let cached = read_cache(path);
     if let Some(cache) = cached.as_ref().filter(|cache| cache_fresh(cache, now)) {
         return cache.latest.clone();
     }
     match source.latest() {
-        Ok(latest) => {
+        Ok(latest) if parse_version(latest.trim_start_matches('v')).is_some() => {
+            let latest = latest.trim_start_matches('v').to_owned();
             write_cache(
                 path,
                 &Cache {
@@ -122,6 +128,17 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
                 },
             );
             Some(latest)
+        }
+        Ok(_) => {
+            let previous = cached.and_then(|cache| cache.latest);
+            write_cache(
+                path,
+                &Cache {
+                    checked_at: now,
+                    latest: previous.clone(),
+                },
+            );
+            previous
         }
         Err(()) => {
             // Record failed attempts too, so an offline launch does not retry
@@ -139,30 +156,47 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
     }
 }
 
+fn cache_lock(path: &Path) -> Option<std::fs::File> {
+    let parent = path.parent()?;
+    if std::fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    let lock_path = path.with_extension("lock");
+    let file = match crate::platform::open_lock_file(&lock_path) {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    if file.lock().is_err() {
+        return None;
+    }
+    Some(file)
+}
+
 /// Compare numeric stable / alpha versions in the form used by thegn releases.
 fn is_newer(latest: &str, running: &str) -> bool {
-    fn parse(value: &str) -> Option<(u64, u64, u64, u64)> {
-        let (base, pre) = value
-            .split_once('-')
-            .map_or((value, None), |(a, b)| (a, Some(b)));
-        let mut parts = base.split('.').map(str::parse::<u64>);
-        let major = parts.next()?.ok()?;
-        let minor = parts.next()?.ok()?;
-        let patch = parts.next()?.ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        // A stable release outranks every prerelease of the same version.
-        let alpha = match pre {
-            None => u64::MAX,
-            Some(label) => label.strip_prefix("alpha.")?.parse().ok()?,
-        };
-        Some((major, minor, patch, alpha))
-    }
-    match (parse(latest), parse(running)) {
+    match (parse_version(latest), parse_version(running)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
     }
+}
+
+fn parse_version(value: &str) -> Option<(u64, u64, u64, u64)> {
+    let (base, pre) = value
+        .split_once('-')
+        .map_or((value, None), |(a, b)| (a, Some(b)));
+    let mut parts = base.split('.').map(str::parse::<u64>);
+    let major = parts.next()?.ok()?;
+    let minor = parts.next()?.ok()?;
+    let patch = parts.next()?.ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    // A stable release outranks every prerelease of the same version.
+    let alpha = match pre {
+        None => u64::MAX,
+        Some(label) => label.strip_prefix("alpha.")?.parse().ok()?,
+    };
+    Some((major, minor, patch, alpha))
 }
 
 pub(crate) fn install_command(executable: &Path) -> String {
@@ -385,26 +419,88 @@ mod tests {
         let (url, server) = serve_once(r#"{"tag_name":"v9.8.7"}"#);
         assert_eq!(fetch_latest(&url), Ok("9.8.7".to_string()));
         let request = server.join().unwrap();
-        let request_line = request.lines().next().unwrap();
-        assert_eq!(request_line, "GET /latest HTTP/1.1");
-        let headers = request
-            .lines()
-            .skip(1)
-            .filter(|line| !line.is_empty())
-            .map(|line| line.to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        let mut app_headers = headers
-            .into_iter()
-            .filter(|line| line.starts_with("accept:") || line.starts_with("user-agent:"))
-            .collect::<Vec<_>>();
-        app_headers.sort();
-        let mut expected_headers = vec![
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(body.is_empty());
+        let mut normalized = headers.lines().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+        normalized.sort();
+        let host = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let mut expected = vec![
+            "get /latest http/1.1".to_string(),
+            format!("host: {host}"),
             "accept: */*".to_string(),
             format!("user-agent: thegn/{}", env!("CARGO_PKG_VERSION")),
         ];
-        expected_headers.sort();
-        assert_eq!(app_headers, expected_headers);
-        assert_eq!(request.matches("GET /latest HTTP/1.1").count(), 1);
+        expected.sort();
+        assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn redirect_is_not_followed_or_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://{address}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            let mut count = 1;
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(_) => count += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            (String::from_utf8(request).unwrap(), count)
+        });
+        assert!(fetch_latest(&format!("http://{address}/latest")).is_err());
+        let (request, connections) = server.join().unwrap();
+        assert!(request.starts_with("GET /latest HTTP/1.1\r\n"));
+        assert_eq!(connections, 1);
+    }
+
+    #[test]
+    fn request_deadline_covers_headers_and_body_together() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                request.push(byte[0]);
+            }
+            std::thread::sleep(Duration::from_millis(160));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(160));
+            if let Err(error) = stream.write_all(b"{}") {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(fetch_latest_with_timeout(
+            &format!("http://{address}/latest"),
+            Duration::from_millis(250)
+        )
+        .is_err());
+        assert!(started.elapsed() < Duration::from_millis(310));
+        server.join().unwrap();
     }
 
     #[test]
@@ -420,28 +516,140 @@ mod tests {
     }
 
     #[test]
+    fn invalid_tag_preserves_stale_valid_release_in_cache() {
+        struct Local(String);
+        impl ReleaseSource for Local {
+            fn latest(&self) -> Result<String, ()> {
+                fetch_latest(&self.0)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let (url, server) = serve_once(r#"{"tag_name":"garbage"}"#);
+        write_cache(
+            &path,
+            &Cache {
+                checked_at: 100,
+                latest: Some("1.2.3".into()),
+            },
+        );
+        let source = Local(url);
+        assert_eq!(
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64).as_deref(),
+            Some("1.2.3")
+        );
+        assert!(server.join().unwrap().starts_with("GET /latest HTTP/1.1\r\n"));
+        assert_eq!(read_cache(&path).unwrap().latest.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn overlapping_stale_cache_checks_fetch_once() {
+        struct Slow(AtomicUsize, std::sync::Barrier);
+        impl ReleaseSource for Slow {
+            fn latest(&self) -> Result<String, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100));
+                Ok("9.8.7".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let source = std::sync::Arc::new(Slow(AtomicUsize::new(0), std::sync::Barrier::new(3)));
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let source = source.clone();
+            let path = path.clone();
+            joins.push(std::thread::spawn(move || {
+                source.1.wait();
+                latest_version(source.as_ref(), &path, 100)
+            }));
+        }
+        source.1.wait();
+        for join in joins {
+            assert_eq!(join.join().unwrap().as_deref(), Some("9.8.7"));
+        }
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn disabled_check_does_not_start_a_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            panic!("enabled control did not reach the loopback listener");
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("loopback accept failed: {error}"),
+                }
+            };
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                request.push(byte[0]);
+            }
+            let body = b"{\"tag_name\":\"9.8.7\"}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            String::from_utf8(request).unwrap()
+        });
         spawn_check(false, move || {
             drop(fetch_latest(&format!("http://{address}/latest")));
         });
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         assert!(check_now(false).is_none());
+        assert_eq!(
+            fetch_latest(&format!("http://{address}/latest")),
+            Ok("9.8.7".into())
+        );
+        assert!(server.join().unwrap().starts_with("GET /latest HTTP/1.1\r\n"));
     }
 
     #[test]
     fn hung_release_server_does_not_block_the_calling_thread() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (frame_ready_tx, frame_ready_rx) = std::sync::mpsc::channel();
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break Some(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let Some(stream) = stream else {
+                return false;
+            };
+            connected_tx.send(()).unwrap();
+            let frame_ready = frame_ready_rx.recv_timeout(Duration::from_millis(500)).is_ok();
             std::thread::sleep(Duration::from_millis(200));
             drop(stream);
+            frame_ready
         });
         let url = format!("http://{address}/latest");
         let started = std::time::Instant::now();
@@ -449,6 +657,8 @@ mod tests {
             drop(fetch_latest_with_timeout(&url, Duration::from_secs(1)));
         });
         assert!(started.elapsed() < Duration::from_millis(100));
-        server.join().unwrap();
+        frame_ready_tx.send(()).unwrap();
+        assert!(connected_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert!(server.join().unwrap());
     }
 }

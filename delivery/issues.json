@@ -1208,6 +1208,13 @@
       ]
     },
     {
+      "issue": "THE-2987",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "update-available-notice"
+      ]
+    },
+    {
       "issue": "THE-2782",
       "project": "Workspace Product & Observability",
       "changes": [

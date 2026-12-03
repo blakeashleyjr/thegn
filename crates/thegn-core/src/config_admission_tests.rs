@@ -45,6 +45,23 @@ fn hosts() -> HostDefinitionsSnapshot {
     HostDefinitionsSnapshot::from_captured_rows(68, Vec::new()).expect("empty host snapshot")
 }
 
+#[test]
+fn update_environment_opt_out_overrides_cli_enablement() {
+    let mut env = TestEnv::default();
+    env.0.insert("THEGN_UPDATE_CHECK".into(), "false".into());
+    let overrides = vec!["update.check=true".to_string()];
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes("base", false, b"[update]\ncheck = true\n"),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &path_context(),
+    })
+    .unwrap();
+    assert_eq!(admitted.config().update.check, Some(false));
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
 }

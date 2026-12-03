@@ -547,6 +547,7 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     let captured_env = CapturedEnv::new(inputs.env);
     let (overlay, env_warnings, env_input_errors) =
         crate::config_diagnostics::capture_quiet(|| crate::config::env_overlay(&captured_env));
+    let update_check_env = overlay.update_check;
     if captured_env.budget_error() {
         return Err(ConfigAdmissionError::Oversized);
     }
@@ -587,6 +588,9 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     });
 
     let override_identity = validate_and_apply_overrides(&mut cfg, inputs.overrides)?;
+    if update_check_env == Some(false) {
+        cfg.update.check = Some(false);
+    }
     entries.push(LayerTraceEntry {
         layer: LayerKind::Cli,
         source: override_identity.clone(),

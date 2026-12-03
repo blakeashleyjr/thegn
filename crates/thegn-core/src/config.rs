@@ -3966,8 +3966,9 @@ pub struct DiagnosticsConfig {
 pub struct UpdateConfig {
     /// Check GitHub once per day for a newer release and show a notice.
     /// Unset: on for stable builds, off for dev builds. An explicit `true` or
-    /// `false` applies on every channel. `THEGN_UPDATE_CHECK` overrides this
-    /// setting when present.
+    /// `false` applies on every channel. `THEGN_UPDATE_CHECK=false` is a final
+    /// opt-out, including over `--set`; `true` overrides the file, while an
+    /// explicit `--set` takes precedence over `true`.
     pub check: Option<bool>,
 }
 
@@ -6643,8 +6644,11 @@ pub(crate) fn apply_env_overlay_checked(cfg: &mut Config, mut overlay: ConfigOve
     overlay.apply(cfg);
 }
 
-fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) {
-    apply_env_overlay_checked(cfg, env_overlay(env));
+fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<bool> {
+    let mut overlay = env_overlay(env);
+    let update_check = overlay.update_check;
+    apply_env_overlay_checked(cfg, overlay);
+    update_check
 }
 
 impl Config {
@@ -6738,7 +6742,7 @@ impl Config {
             config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
-        apply_env_duration_checked(&mut cfg, env);
+        let update_check_env = apply_env_duration_checked(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -6747,6 +6751,9 @@ impl Config {
             {
                 config_warn(&format!("--set {key}={val} failed: {e}"));
             }
+        }
+        if update_check_env == Some(false) {
+            cfg.update.check = Some(false);
         }
 
         if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
@@ -6769,11 +6776,14 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
-                apply_env_duration_checked(&mut cfg, env);
+                let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     if let Some((key, val)) = ov.split_once('=') {
                         let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                     }
+                }
+                if update_check_env == Some(false) {
+                    cfg.update.check = Some(false);
                 }
                 if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
                     config_warn(warning);
