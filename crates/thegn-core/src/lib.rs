@@ -406,6 +406,8 @@ pub mod scan_sched;
 pub mod scheduler;
 pub mod seam;
 pub mod search;
+pub mod seatbelt_sbpl;
+pub mod seatbelt_sbpl_lint;
 pub mod session_fork;
 pub mod session_migration;
 pub mod skills;

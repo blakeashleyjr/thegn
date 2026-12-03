@@ -1383,6 +1383,13 @@
       "changes": [
         "validate-path-identities"
       ]
+    },
+    {
+      "issue": "THE-3025",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "add-seatbelt-backend"
+      ]
     }
   ]
 }

@@ -606,6 +606,18 @@
       "summary": "Background signing safety is delivered; four bounded SCM workflow capabilities remain deferred."
     },
     {
+      "change": "add-seatbelt-backend",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3025",
+          "project": "Sandbox & Remote 05: macOS"
+        }
+      ],
+      "summary": "Add a pure shared SBPL writer, then lower pane policies after the Seatbelt primitive evidence is recorded."
+    },
+    {
       "change": "add-selected-runner-routing",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
