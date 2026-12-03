@@ -86,6 +86,19 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+fn scrape_agent_proc(pid: u32) -> (std::process::Output, std::process::Output) {
+    let cmdline = std::process::Command::new("cat")
+        .arg(format!("/proc/{pid}/cmdline"))
+        .output()
+        .expect("read agent cmdline from sibling pane");
+    let environ = std::process::Command::new("cat")
+        .arg(format!("/proc/{pid}/environ"))
+        .output()
+        .expect("read agent environ from sibling pane");
+    (cmdline, environ)
+}
+
 #[test]
 fn autonomous_credential_free_launch_has_no_sentinel_value_path_or_mount() {
     let temp = tempfile::tempdir().unwrap();
@@ -212,4 +225,92 @@ fn interactive_launch_keeps_credential_sentinels_as_positive_control() {
             "interactive argv lost mount {path}: {argv:?}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prompt_file_keeps_contents_out_of_proc_metadata_but_same_user_can_read_it() {
+    const PROMPT_SECRET: &str = "redteam-prompt-secret-91af";
+    let agent_worktree = tempfile::tempdir().unwrap();
+    std::fs::create_dir(agent_worktree.path().join(".git")).unwrap();
+    let pid_file = agent_worktree.path().join("agent.pid");
+    let release_file = agent_worktree.path().join("release-agent");
+    let vars = thegn_core::agent_task::TaskVars::new()
+        .set("branch", "tg/redteam")
+        .set("target", "main");
+    let template = format!(
+        "printf '%s\\n' $$ > {}; while test ! -e {}; do sleep 0.02; done; test -s {{prompt_file}}",
+        thegn_core::util::sh_quote(&pid_file.to_string_lossy()),
+        thegn_core::util::sh_quote(&release_file.to_string_lossy()),
+    );
+    let task = super::AgentTaskRun {
+        kind: thegn_core::agent_task::TaskKind::MergeConflict,
+        worktree: agent_worktree.path().to_str().unwrap(),
+        prompt: PROMPT_SECRET,
+        command_template: &template,
+        vars: &vars,
+        timeout_secs: 5,
+        sandbox: None,
+        credential_free: false,
+    };
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| super::run_outcome(&task));
+        let pid = (0..200)
+            .find_map(|_| {
+                std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|contents| contents.trim().parse::<u32>().ok())
+                    .or_else(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    })
+            })
+            .expect("agent process should publish its pid before sleeping");
+
+        // Linux procfs allows these reads here. The check is deliberately
+        // limited to the guarantee provided by `{prompt_file}`: its contents
+        // must not appear in argv or environment, while its path may appear.
+        // Changing cwd to a sibling worktree would not change procfs access.
+        let (cmdline, environ) = scrape_agent_proc(pid);
+        assert!(
+            cmdline.status.success(),
+            "sibling pane could not read cmdline: {}",
+            String::from_utf8_lossy(&cmdline.stderr)
+        );
+        assert!(
+            environ.status.success(),
+            "sibling pane could not read environ: {}",
+            String::from_utf8_lossy(&environ.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&cmdline.stdout).contains(PROMPT_SECRET),
+            "sibling pane cmdline contains prompt: {}",
+            String::from_utf8_lossy(&cmdline.stdout)
+        );
+        assert!(
+            !String::from_utf8_lossy(&environ.stdout).contains(PROMPT_SECRET),
+            "sibling pane environ contains prompt: {}",
+            String::from_utf8_lossy(&environ.stdout)
+        );
+        let prompt_dir = agent_worktree.path().join(".git/thegn-task");
+        let prompt_path = std::fs::read_dir(prompt_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let same_user_read = std::process::Command::new("cat")
+            .arg(prompt_path)
+            .output()
+            .expect("read owner-only prompt file from sibling pane");
+        assert!(same_user_read.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&same_user_read.stdout),
+            PROMPT_SECRET
+        );
+
+        std::fs::write(&release_file, b"release").unwrap();
+        assert_eq!(worker.join().unwrap(), super::AgentRunVerdict::Exited(Some(0)));
+    });
 }
