@@ -565,6 +565,9 @@ fn convert_round(
         }
         Err(error) => {
             state.attempts.store(MAX_AUTO_ATTEMPTS, Ordering::Release);
+            toast(format!(
+                "State database compaction stopped: {error}. Free disk space and retry with 'thegn db vacuum'; if the database will not open, preserve it and restore a verified pre-migration backup."
+            ));
             tracing::warn!(%error, "could not convert state database to incremental auto-vacuum");
         }
     }
@@ -1012,6 +1015,31 @@ mod tests {
             },
         );
         assert_eq!(drain_toasts(&mut rx).len(), 2);
+    }
+
+    #[test]
+    fn failed_conversion_toasts_a_recovery_path() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (_dir, db) = temp_db();
+        let space = db.space().unwrap();
+        let mut rx = install_test_notice();
+        convert_round(
+            &db,
+            space,
+            &PassState::new(),
+            Duration::ZERO,
+            |_, _| Err(anyhow::anyhow!("disk full")),
+        );
+        let toasts = drain_toasts(&mut rx);
+        assert_eq!(toasts.len(), 2, "start and failure notices: {toasts:?}");
+        assert!(toasts[1].contains("disk full"), "{}", toasts[1]);
+        assert!(toasts[1].contains("Free disk space"), "{}", toasts[1]);
+        assert!(toasts[1].contains("thegn db vacuum"), "{}", toasts[1]);
+        assert!(
+            toasts[1].contains("verified pre-migration backup"),
+            "{}",
+            toasts[1]
+        );
     }
 
     #[test]

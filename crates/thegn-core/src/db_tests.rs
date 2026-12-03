@@ -342,7 +342,7 @@ fn migration_policy_subprocess_child() {
         }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
-            assert_eq!(query_user_version(db.conn()), SCHEMA_VERSION);
+            assert_eq!(query_user_version(db.conn()).unwrap(), SCHEMA_VERSION);
             drop(db);
             drop(Db::open().expect("a current canonical DB needs no migration grant"));
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
@@ -5774,6 +5774,46 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
     );
     // best-effort: test cleanup
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_truncated_database_preserves_it_and_points_to_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    let original = b"SQLite format 3\0truncated fixture";
+    std::fs::write(&path, original).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a truncated database must not be treated as a fresh database"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("corrupt") || message.contains("integrity"), "{message}");
+    assert!(message.contains("pre-migration backup"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_version_zero_database_with_tables_does_not_reset_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');",
+        )
+        .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a schema-less database containing state must not be initialized as fresh"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("schema version 0"), "{message}");
+    assert!(message.contains("could discard existing state"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
 #[test]

@@ -19,6 +19,30 @@ Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/theg
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
 
+### Requirement: State database open failures are recoverable
+
+When the state database cannot be opened or migrated because it is locked,
+corrupt, read-only, or the filesystem is full, thegn SHALL return an actionable
+error without panicking. A nonempty database with no readable schema version
+SHALL NOT be treated as a fresh database. When the on-disk schema is newer than
+the running build, refusal SHALL name the observed schema version and SHALL
+preserve the database. Recovery guidance SHALL direct the operator to stop
+competing thegn processes, correct filesystem access or free space, or restore a
+verified pre-migration backup as appropriate.
+
+#### Scenario: A truncated database is not initialized as fresh
+
+- **WHEN** the state database is nonempty but truncated or corrupt before a
+  schema version can be read
+- **THEN** opening fails with recovery guidance and leaves the database file
+  unchanged
+
+#### Scenario: A newer schema is refused with its version
+
+- **WHEN** an older build opens a database written by a newer build
+- **THEN** opening is refused with the on-disk schema version and the database
+  remains available for a compatible build or backup restore
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.

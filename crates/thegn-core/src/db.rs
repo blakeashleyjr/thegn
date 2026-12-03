@@ -10,7 +10,7 @@
 //! bundled, so there's no system sqlite dependency.
 
 use crate::util;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -791,7 +791,7 @@ fn wait_for_bootstrap_lease(
 
         match file.try_lock_shared() {
             Ok(()) => {
-                let version = query_user_version(conn);
+                let version = query_user_version(conn)?;
                 if version >= SCHEMA_VERSION {
                     return Ok(BootstrapLease::Joined(version));
                 }
@@ -826,9 +826,8 @@ fn wait_for_bootstrap_lease(
     }
 }
 
-fn query_user_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0)
+fn query_user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
 fn validate_schema_operation(
@@ -906,7 +905,7 @@ impl MigrationGuard {
         // then observe its version below and refuse this now-older process.
         file.lock_shared()
             .map_err(|e| anyhow::anyhow!("join shared schema lease: {e}"))?;
-        let observed = query_user_version(conn);
+        let observed = query_user_version(conn)?;
         if schema_refusal(observed, SCHEMA_VERSION, false).is_some() {
             let _ = file.unlock();
             return Err(MigrationAccessError::NewerSchema {
@@ -968,7 +967,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
         && lease.database == database
     {
         return Ok(SchemaAccess {
-            version: query_user_version(conn),
+            version: query_user_version(conn)?,
             _migration: None,
         });
     }
@@ -980,7 +979,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     if observed >= SCHEMA_VERSION {
         let file = open_schema_lock(database)?;
         try_shared_lock(&file, database)?;
-        observed = query_user_version(conn);
+        observed = query_user_version(conn)?;
         if observed >= SCHEMA_VERSION {
             *slot = Some(MigrationLease {
                 database: database.to_path_buf(),
@@ -1035,7 +1034,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     } else {
         try_exclusive_lock(&file, database)?;
     }
-    observed = query_user_version(conn);
+    observed = query_user_version(conn)?;
     if observed >= SCHEMA_VERSION {
         // Another authorized controller completed the migration before this
         // process won the lock. Join as a normal lifetime reader.
@@ -1490,6 +1489,23 @@ fn shared_db_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    if let Some(MigrationAccessError::NewerSchema {
+        observed,
+        supported,
+    }) = error.downcast_ref::<MigrationAccessError>()
+    {
+        return error.context(
+            schema_refusal(*observed, *supported, false)
+                .unwrap_or_else(|| "database schema is newer than this build".to_string()),
+        );
+    }
+    error.context(format!(
+        "could not initialize or migrate state database at {}; if another thegn process is using it, stop that process and retry. For a read-only filesystem or full disk, make the state directory writable and free space. Preserve the database and restore a verified pre-migration backup if it is corrupt. See docs/help/upgrading-and-uninstalling.md",
+        path.display()
+    ))
+}
+
 impl Db {
     #[track_caller]
     pub fn open() -> Result<Db> {
@@ -1529,9 +1545,10 @@ impl Db {
             // `kaneo_auth` row now holds only a `file:`/`env:` SecretRef.)
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
-        let conn = Self::open_connection(&path)?;
+        let conn = Self::open_connection(&path).map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared)?;
+        let db = Self::init_shared(conn, &shared)
+            .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
         // startup prunes so a plain open takes NO write lock. Run them once
@@ -1569,13 +1586,14 @@ impl Db {
             std::fs::create_dir_all(dir)?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
         }
-        let conn = Self::open_connection(path)?;
+        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         if let Some(shared) = canonical_shared_database(path) {
-            let db = Self::init_shared(conn, &shared)?;
+            let db = Self::init_shared(conn, &shared)
+                .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         } else {
-            let db = Self::init(conn)?;
+            let db = Self::init(conn).map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         }
@@ -1632,7 +1650,7 @@ impl Db {
         // Re-read only after joining the lease: if a controller won the race,
         // this observes its completed stamp; if we won, the controller cannot
         // advance the shape until the returned handle is dropped.
-        let observed = query_user_version(&conn);
+        let observed = query_user_version(&conn)?;
         if schema_refusal(observed, SCHEMA_VERSION, false).is_some() {
             return Err(MigrationAccessError::NewerSchema {
                 observed,
@@ -1807,9 +1825,10 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let conn = Self::open_connection(path)?;
+        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
         Self::init_with(conn, true, shared.as_deref())
+            .map_err(|error| add_open_context(error, path))
     }
 
     fn init_with(
@@ -1818,7 +1837,40 @@ impl Db {
         shared_path: Option<&Path>,
     ) -> Result<Db> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let initial_ver = query_user_version(&conn);
+        let initial_ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read the state database schema version at {}; the file may be truncated or corrupt. Preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
+                conn.path().unwrap_or("<memory>")
+            )
+        })?;
+        if initial_ver == 0
+            && let Some(file) = conn.path().filter(|file| !file.is_empty())
+            && std::fs::metadata(file).is_ok_and(|metadata| metadata.len() > 0)
+        {
+            let verdict: String = conn
+                .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                .with_context(|| {
+                    format!(
+                        "cannot check state database integrity at {file}; preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
+                    )
+                })?;
+            if verdict != "ok" {
+                anyhow::bail!(
+                    "state database at {file} is corrupt (quick_check: {verdict}); preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
+                );
+            }
+            let has_application_tables: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_application_tables {
+                anyhow::bail!(
+                    "state database at {file} contains tables but has schema version 0; refusing to initialize it as fresh because that could discard existing state. Preserve the file and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md"
+                );
+            }
+        }
         // The returned exclusive guard (when any) stays in scope until the
         // final `user_version` stamp and every gated migration are complete.
         // Fast/current opens retain a process-lifetime shared lease instead.
