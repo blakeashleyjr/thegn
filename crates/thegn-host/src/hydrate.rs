@@ -1093,10 +1093,7 @@ pub(crate) fn active_is_terminal(session: &crate::session::Session) -> bool {
 pub(crate) fn active_tab_path(session: &crate::session::Session) -> std::path::PathBuf {
     session
         .active_group()
-        .and_then(|g| {
-            (!g.path.is_empty() && std::path::Path::new(&g.path).is_dir())
-                .then(|| std::path::PathBuf::from(&g.path))
-        })
+        .and_then(|g| (!g.path.is_empty()).then(|| std::path::PathBuf::from(&g.path)))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| ".".into())
 }

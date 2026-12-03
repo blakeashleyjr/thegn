@@ -1431,8 +1431,8 @@ pub(crate) fn plan_new_workspace_input(
 }
 
 /// mkdir the leaf (its parent is verified to exist — new projects only nest
-/// one level below the present tree) + `git init`. Runs on an explicit user
-/// confirm; ms-scale like the ConfirmInitGit arm.
+/// one level below the present tree) + `git init`. Call only from a blocking
+/// worker because the selected parent may be a slow filesystem mount.
 pub(crate) fn init_new_project(leaf: &std::path::Path) -> Result<()> {
     anyhow::ensure!(
         leaf.parent().is_some_and(|p| p.is_dir()),
@@ -1440,8 +1440,6 @@ pub(crate) fn init_new_project(leaf: &std::path::Path) -> Result<()> {
         leaf.display()
     );
     std::fs::create_dir(leaf).with_context(|| format!("create {}", leaf.display()))?;
-    // Accepted on-loop subprocess: `git init` on a local path is ms-scale and
-    // runs on an explicit user confirm (same stance as the ConfirmInitGit arm).
     #[expect(clippy::disallowed_methods)]
     let status = thegn_core::util::git_cmd(leaf)
         .arg("init")

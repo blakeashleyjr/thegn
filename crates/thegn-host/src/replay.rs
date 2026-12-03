@@ -81,6 +81,7 @@ struct Keyframe {
 /// One recorded pane session — a bounded ring of timestamped byte/resize events
 /// with periodic keyframe markers. Lives beside the `PtyPane` as
 /// `record: Option<Recording>`.
+#[derive(Clone)]
 pub struct Recording {
     identity: u64,
     revision: u64,
