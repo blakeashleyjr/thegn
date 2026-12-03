@@ -6,6 +6,9 @@
 //! CI-config detection, and the log failure-scanner — all pure and testable.
 //! The async `CiProvider` trait (and the per-provider GitHub/GitLab/… impls)
 //! live in `thegn-svc`, which has the tokio/HTTP deps this crate forbids.
+//! This crate contains no transport or outbound client; provider requests are
+//! made by the service layer when CI data is refreshed or an operation is
+//! requested.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

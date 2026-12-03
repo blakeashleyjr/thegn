@@ -34,6 +34,8 @@ pub mod machine0;
 mod op_budget;
 #[cfg(test)]
 mod platform_ratchet_tests;
+#[cfg(test)]
+mod network_inventory_tests;
 pub mod plugin;
 pub mod projection;
 pub mod provider;

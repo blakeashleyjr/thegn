@@ -11,6 +11,10 @@
 //! current-thread runtime and one reqwest connection pool; it does not sleep
 //! during backoff. HTTP 5xx and undecodable responses also feed the circuit;
 //! while it is open, issue/search CLI poll operations return its held error.
+//!
+//! This is a GitHub PR data provider, not an analytics client: it only issues
+//! requests as part of the local worktree PR refresh path when a GitHub token
+//! and matching local checkout are present.
 
 use crate::issue::http::{TrackerHttpBudget, TrackerHttpClient};
 use serde_json::Value;

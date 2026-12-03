@@ -20,6 +20,41 @@ The trace covers the first frame only; it does not show network use after that,
 and it cannot see setuid helpers. So this page does not claim that thegn makes
 no network calls at all.
 
+## Outbound client inventory
+
+The built-in telemetry-style callouts are an unauthenticated release lookup to
+`api.github.com`, enabled on stable builds and disabled by
+`[update] check = false`, and optional AI usage provider requests. The AI usage
+gauge is enabled as a local feature by default, but its provider requests are
+separately gated by `[usage] allow_network = true` (off by default);
+`[usage] enabled = false` turns the gauge and all its gathering off. The update
+request is implemented in `crates/thegn-host/src/update_notice.rs`; the two
+optional provider requests are implemented in `crates/thegn-svc/src/usage.rs`
+(`api.anthropic.com` and `cloudcode-pa.googleapis.com`). These are the only
+built-in telemetry-style callouts. There is no analytics SDK or crash-upload
+dependency.
+
+Other network clients are part of an enabled feature or a user-requested
+operation, and are not telemetry. Worktree and CI refreshes can poll their
+configured providers while the app is running. Their implementation entry
+points are:
+
+| Feature / operation | Client and destination | Scope |
+| --- | --- | --- |
+| GitHub PR reads | `crates/thegn-svc/src/forge/native.rs`, GitHub GraphQL API | Refreshes PR data for a local GitHub worktree when a token is available. |
+| CI and issue providers | `crates/thegn-svc/src/ci.rs`, `crates/thegn-svc/src/issue/`, and `gh` / `glab` CLI adapters | Provider polling uses the configured provider and its existing credentials. |
+| Git refresh | system `git fetch` | Uses remotes and credentials configured in the repository; controlled by `[git] auto_fetch`. |
+| Calendar and inbox | `crates/thegn-svc/src/calendar/`, `crates/thegn-svc/src/inbox/` | Connects to user-configured CalDAV, ICS, or IMAP servers. |
+| Cloud and sandbox providers | `crates/thegn-svc/src/host/`, `crates/thegn-svc/src/provider.rs`, `crates/thegn-svc/src/vercel/`, `crates/thegn-svc/src/sprites/`, and related provider modules | Runs only when a provider is configured and used. |
+| Media artwork and weather | `crates/thegn-host/src/media_art.rs`, `crates/thegn-svc/src/weather/` | Fetches artwork or forecast data when those features are active. |
+| Preview and user integrations | `crates/thegn-host/src/preview_fetch.rs`, `crates/thegn-svc/src/push/`, `crates/thegn-svc/src/voice_http.rs` | Fetches the requested preview URL or contacts the configured push / voice endpoint. |
+| Daemon, plugins, and model proxy | `crates/thegn-svc/src/control/`, plugin transports, and `crates/thegn-proxy/src/` | Serves local clients or connects to endpoints explicitly configured by the user. |
+
+The host's and service's TCP/WebSocket transports also support local daemon,
+plugin, sandbox, remote-pane, and provider connections. They are not a shared
+background reporting channel. The code is grouped by owning feature above so a
+new always-on destination can be reviewed against the two background callouts.
+
 The first-run trace used to show one TCP connect to the default MPD address
 (`127.0.0.1:6600`). That probe is gone: `[media] backend = "auto"` no longer
 dials it (see [[media]]).
