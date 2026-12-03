@@ -179,6 +179,7 @@ pub mod devcontainer_overlay;
 pub mod devcontainer_privilege;
 pub mod devcontainer_select;
 pub mod devenv;
+pub mod delivery_registry;
 pub mod diff_highlight;
 pub mod diff_sbs;
 pub mod difft;
