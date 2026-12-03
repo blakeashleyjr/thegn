@@ -2224,6 +2224,72 @@ mod tests {
     }
 
     #[test]
+    fn every_palette_mode_prefix_is_documented_ratchet() {
+        let docs = include_str!("../../../docs/help/command-palette.md");
+        let (_, body) =
+            thegn_core::help::frontmatter::parse(docs).expect("valid help frontmatter");
+        let blocks = thegn_core::help::markdown::parse(body);
+        let rows = blocks
+            .iter()
+            .find_map(|block| match block {
+                thegn_core::help::Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("prefix table parses as embedded help Markdown");
+        let modes = [
+            PaletteMode::All,
+            PaletteMode::Actions,
+            PaletteMode::Worktrees,
+            PaletteMode::Files,
+            PaletteMode::Content,
+            PaletteMode::Git,
+            PaletteMode::Symbols,
+            PaletteMode::Tasks,
+            PaletteMode::Problems,
+            PaletteMode::Tests,
+            PaletteMode::Help,
+            PaletteMode::Settings,
+            PaletteMode::PullRequests,
+            PaletteMode::Issues,
+            PaletteMode::TerminalOutput,
+        ];
+        for mode in modes {
+            let expected_prefix = match mode {
+                PaletteMode::All => "",
+                PaletteMode::Actions => ":",
+                PaletteMode::Worktrees => "~",
+                PaletteMode::Files => ">",
+                PaletteMode::Content => "/",
+                PaletteMode::Git => "@",
+                PaletteMode::Symbols => "#",
+                PaletteMode::Tasks => "!",
+                PaletteMode::Problems => "$",
+                PaletteMode::Tests => "%",
+                PaletteMode::Help => "?",
+                PaletteMode::Settings => "=",
+                PaletteMode::PullRequests => "^",
+                PaletteMode::Issues => "&",
+                PaletteMode::TerminalOutput => "|",
+            };
+            let prefix = mode.prefix();
+            assert_eq!(prefix, expected_prefix, "update this ratchet for {mode:?}");
+            let expected_cell = if prefix.is_empty() {
+                thegn_core::help::Inline::Italic("(none)".to_string())
+            } else {
+                thegn_core::help::Inline::Code(prefix.to_string())
+            };
+            let documented = rows.iter().any(|row| {
+                row.first()
+                    .is_some_and(|cell| cell.as_slice() == std::slice::from_ref(&expected_cell))
+            });
+            assert!(
+                documented,
+                "palette prefix {prefix:?} for {mode:?} is missing from command-palette.md"
+            );
+        }
+    }
+
+    #[test]
     fn mode_cycle() {
         // Actions follow All, then the frecency worktree opener.
         assert_eq!(PaletteMode::All.cycle(), PaletteMode::Actions);

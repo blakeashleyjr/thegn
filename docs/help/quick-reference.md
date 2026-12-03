@@ -7,8 +7,10 @@ actions: []
 
 # Quick reference
 
-These are the default chords. `Ctrl-Space` opens the [[command-palette]] with
-every action. [[keybindings]] is generated from your config, including rebinds.
+These are the default chords. Start at the [[command-palette]] (`Ctrl-Space`)
+for actions, files, file contents, and other searchable sections. [[search]]
+covers terminal search, Search & Replace, and help search. [[keybindings]] is
+generated from your config, including rebinds.
 `Alt-x` means hold Alt and press x; `Alt-X` means Alt+Shift+x.
 
 ## Move around
@@ -50,12 +52,13 @@ every action. [[keybindings]] is generated from your config, including rebinds.
 | `Ctrl-Alt-z`                    | Zoom the focused pane                                 |
 | `Ctrl-Alt-/`                    | Search pane history                                   |
 | `Ctrl-/`                        | Search across panes                                   |
+| `Ctrl-Shift-H`                  | Search & Replace across the workspace                 |
 | `Alt+f` (in search)             | Toggle literal / fuzzy matching                       |
 | `Alt+c` / `Alt+w` / `Alt+r`     | In search: exact case / whole word / regex            |
 | `Ctrl+r` (in search)            | In search: cycle recent queries                       |
 | `Tab` / `Shift-Tab` (in search) | Widen / narrow scope (pane, tab, worktree, workspace) |
 | `Ctrl-g`                        | Lock keybinds and pass every chord to the pane        |
-| `F1`                            | Open help                                             |
+| `F1`                            | Open help; press `/` there to search its pages        |
 | `Ctrl-q`                        | Quit the UI; daemon-backed panes keep running         |
 
 ## Close and quit
