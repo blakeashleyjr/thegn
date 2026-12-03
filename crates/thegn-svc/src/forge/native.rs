@@ -1484,6 +1484,29 @@ mod tests {
     }
 
     #[test]
+    fn graphql_pr_preserves_provider_values_for_identity_and_cache_admission() {
+        let hostile = "title\nforged\u{202e}";
+        let resp = serde_json::json!({
+          "data": { "repository": { "pullRequests": { "nodes": [{
+            "number": 42, "title": hostile, "state": "OPEN",
+            "url": "https://github.com/x/y/pull/42", "isDraft": false,
+            "headRefName": "feat\u{202e}ure", "baseRefName": "main",
+            "headRepository": {"nameWithOwner": "x/y"}
+          }]}}}
+        });
+        let panel = parse_graphql_pr(&resp, "/wt", "feat\nbranch", 7);
+        let PanelState::Pr(pr) = &panel.state else {
+            panic!("expected PR panel");
+        };
+        assert_eq!(pr.title, hostile);
+        assert_eq!(pr.head_ref_name, "feat\u{202e}ure");
+        assert_eq!(panel.branch, "feat\nbranch");
+        let json = serde_json::to_string(&panel).unwrap();
+        assert!(json.contains("\\n"));
+        assert!(json.contains('\u{202e}'));
+    }
+
+    #[test]
     fn graphql_pr_list_follows_page_info() {
         let page = |has_next: bool, cursor: &str| {
             serde_json::json!({

@@ -4500,6 +4500,51 @@ mod tests {
     }
 
     #[test]
+    fn hostile_branch_label_is_safe_in_the_sidebar_renderer_with_stable_width() {
+        let row = crate::sidebar::SidebarRow::base(
+            RowKind::Worktree,
+            1,
+            "feat\u{202e}界\u{00ad}",
+            "repo",
+        );
+        let lines = compose_row_lines(
+            &row,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            40,
+            &mut None,
+            &SidebarDisplay::default(),
+            0,
+        );
+        let segments = match &lines[0] {
+            crate::seg::Line::Segs(segments) => segments,
+            crate::seg::Line::Split { l, r } | crate::seg::Line::SplitMinLeft { l, r, .. } => {
+                return assert!(
+                    l.iter()
+                        .chain(r)
+                        .any(|segment| segment.text.contains("feat\u{FFFD}界\u{FFFD}"))
+                );
+            }
+            _ => panic!("worktree row should render as text"),
+        };
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.text == "feat\u{FFFD}界\u{FFFD}")
+        );
+        assert!(
+            segments.iter().all(|segment| {
+                segment.width() == thegn_core::ui_text::text_cells(&segment.text)
+            })
+        );
+    }
+
+    #[test]
     fn behind_badge_only_when_enabled() {
         use thegn_svc::git::BranchMeta;
         let mut row = crate::sidebar::SidebarRow::base(RowKind::Worktree, 1, "feature", "repo");

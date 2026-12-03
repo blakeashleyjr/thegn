@@ -30,12 +30,7 @@ pub const NOTE_MAX_BYTES_PER_ROW: usize = 2 * 1024 * 1024;
 /// Unicode format characters that can change the apparent order or shape of
 /// text without changing its stored logical order.
 pub fn is_format_control(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 |
-        0x08E2 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 |
-        0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD |
-        0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 |
-        0xE0020..=0xE007F)
+    crate::terminal_text::is_format(c)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,15 +82,7 @@ pub fn dispatch_text_field(field: &'static str, value: &str) -> Result<(), Dispa
 /// Render untrusted text as a single terminal-safe cell while preserving its
 /// scalar positions for diagnostics.
 pub fn display_cell(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_control() || is_format_control(c) {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
-        .collect()
+    crate::terminal_text::display_text(s).into_owned()
 }
 
 /// Escape control and Unicode format characters in a compact JSON document
@@ -107,7 +94,7 @@ pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
     let mut copied_until = 0;
 
     for (byte_index, c) in json.char_indices() {
-        if c.is_control() || is_format_control(c) {
+        if crate::terminal_text::is_terminal_sensitive(c) {
             let escaped =
                 output.get_or_insert_with(|| String::with_capacity(json.len().saturating_add(16)));
             escaped.push_str(&json[copied_until..byte_index]);

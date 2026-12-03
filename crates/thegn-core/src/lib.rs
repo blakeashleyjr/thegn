@@ -442,6 +442,7 @@ pub mod syncstate;
 pub mod tailnet;
 pub mod term_snapshot;
 pub mod termcaps;
+pub mod terminal_text;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
 pub mod ui_text;

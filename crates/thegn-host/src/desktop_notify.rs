@@ -251,14 +251,16 @@ fn notify_send_urgency(urgency: NotificationUrgency) -> &'static str {
 
 #[cfg(target_os = "linux")]
 fn linux_command(notif: &DesktopNotification) -> Command {
+    let title = thegn_core::terminal_text::display_text(&notif.title);
+    let body = thegn_core::terminal_text::display_text(&notif.body);
     let mut command = Command::new("notify-send");
     command // best-effort: spawn: a missing/broken notifier just skips the notification
         .arg("--app-name=thegn")
         .arg("--urgency")
         .arg(notify_send_urgency(notif.urgency))
         .arg("--")
-        .arg(&notif.title)
-        .arg(&notif.body)
+        .arg(title.as_ref())
+        .arg(body.as_ref())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -297,8 +299,10 @@ fn deliver_macos(notif: &DesktopNotification) -> Option<OwnedChild> {
     if !thegn_core::util::have("osascript") {
         return None;
     }
-    let title = applescript_escape(&notif.title);
-    let body = applescript_escape(&notif.body);
+    let safe_title = thegn_core::terminal_text::display_text(&notif.title);
+    let safe_body = thegn_core::terminal_text::display_text(&notif.body);
+    let title = applescript_escape(&safe_title);
+    let body = applescript_escape(&safe_body);
     let script = format!("display notification \"{body}\" with title \"{title}\"");
     let mut command = Command::new("osascript");
     command // best-effort: spawn: a missing/broken notifier just skips the notification
@@ -316,20 +320,17 @@ fn deliver_macos(notif: &DesktopNotification) -> Option<OwnedChild> {
 /// thread (never the loop); PowerShell startup latency is acceptable there.
 #[cfg(windows)]
 fn deliver_windows(notif: &DesktopNotification) -> Option<OwnedChild> {
-    // Single-quoted PowerShell literals: escaping is just ' → ''.
-    let title = notif.title.replace('\'', "''");
-    let body = notif.body.replace('\'', "''");
-    let script = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, \
-         ContentType = WindowsRuntime] | Out-Null; \
-         $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(\
-         [Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-         $t = $x.GetElementsByTagName('text'); \
-         $t.Item(0).AppendChild($x.CreateTextNode('{title}')) | Out-Null; \
-         $t.Item(1).AppendChild($x.CreateTextNode('{body}')) | Out-Null; \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('thegn')\
-         .Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    let safe_title = thegn_core::terminal_text::display_text(&notif.title);
+    let safe_body = thegn_core::terminal_text::display_text(&notif.body);
+    let title = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        safe_title.as_bytes(),
     );
+    let body = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        safe_body.as_bytes(),
+    );
+    let script = windows_notification_script(&title, &body);
     // The script is PowerShell — don't route through util::shell(), which may
     // resolve to cmd.exe.
     let Some(ps) = thegn_core::util::which_path("pwsh.exe")
@@ -346,9 +347,41 @@ fn deliver_windows(notif: &DesktopNotification) -> Option<OwnedChild> {
     spawn_owned(&mut command, "powershell")
 }
 
+#[cfg(windows)]
+fn windows_notification_script(title: &str, body: &str) -> String {
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, \
+         ContentType = WindowsRuntime] | Out-Null; \
+         $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(\
+         [Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $utf8 = [System.Text.Encoding]::UTF8; \
+         $title = $utf8.GetString([Convert]::FromBase64String('{title}')); \
+         $body = $utf8.GetString([Convert]::FromBase64String('{body}')); \
+         $t = $x.GetElementsByTagName('text'); \
+         $t.Item(0).AppendChild($x.CreateTextNode($title)) | Out-Null; \
+         $t.Item(1).AppendChild($x.CreateTextNode($body)) | Out-Null; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('thegn')\
+         .Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_notification_text_is_base64_data_not_script_syntax() {
+        let title = "O’Reilly'; Invoke-Expression 'bad";
+        let body = "PR title: attacker’s text";
+        let script = windows_notification_script(
+            &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, title.as_bytes()),
+            &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.as_bytes()),
+        );
+        assert!(!script.contains("O’Reilly"));
+        assert!(!script.contains("attacker’s"));
+        assert!(script.contains("FromBase64String"));
+    }
 
     #[test]
     fn disabled_dispatcher_drains_without_delivering() {
@@ -433,6 +466,25 @@ mod tests {
         assert_eq!(args[3], "--");
         assert_eq!(args[4], notification.title);
         assert_eq!(args[5], notification.body);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notify_send_command_sanitizes_hostile_title_and_body() {
+        let notification = DesktopNotification {
+            title: "title\nforged\u{202e}".into(),
+            body: "branch\r\nforged\u{2066}".into(),
+            urgency: NotificationUrgency::Normal,
+            worktree: "/wt".into(),
+        };
+        let command = linux_command(&notification);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[4], "title\u{FFFD}forged");
+        assert_eq!(args[5], "branch\u{FFFD}\u{FFFD}forged");
+        assert_eq!(thegn_core::ui_text::text_cells(&args[4]), 12);
     }
 
     #[cfg(unix)]

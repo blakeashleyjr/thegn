@@ -153,15 +153,15 @@ fn list(json: bool) -> Result<()> {
             _ => " (no worktree)".to_string(),
         };
         outln!(
-            "#{:<6} {:<18} {}{}{}{}",
+            "#{:<6} {} {}{}{}{}",
             r.number,
             r.status,
-            r.branch,
+            thegn_core::pipeline_report::display_fit(&r.branch, 18),
             wt,
             if detail.is_empty() {
                 String::new()
             } else {
-                format!(" — {detail}")
+                format!(" — {}", thegn_core::terminal_text::display_text(&detail))
             },
             outcome_suffix(entry.agent_outcome.as_ref())
         );

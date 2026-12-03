@@ -1209,6 +1209,14 @@ mod tests {
     }
 
     #[test]
+    fn hostile_forge_title_is_sanitized_before_segment_width_is_measured() {
+        let segment = seg(Tok::Slot(S::Text), "title\nforged\u{202e}");
+        assert_eq!(segment.text, "title\u{FFFD}forged");
+        assert_eq!(segment.width(), thegn_core::ui_text::text_cells(&segment.text));
+        assert_eq!(segment.width(), 12);
+    }
+
+    #[test]
     fn a_carriage_return_in_a_seg_cannot_repaint_the_line_start() {
         let mut surface = Surface::new(8, 1);
         let line = Line::segs(vec![
