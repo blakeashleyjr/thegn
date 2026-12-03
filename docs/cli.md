@@ -4,6 +4,23 @@ The TUI is the product; the CLI is the launcher, the remote control, and the
 automation surface. This page is the stable contract scripts and agents can
 rely on.
 
+## Select an installation
+
+Use `--instance stable` or `--instance dev` with the global options. For
+example, `thegn --profile work --instance stable api call issues.list` runs
+the stable installation with its config, state and daemon paths. `--instance
+dev` selects the installation managed by `just live`.
+
+`thegn instance env stable|dev [--json] [--unset]` prints the selected
+environment. Scripts can use `--unset` to remove inherited instance and
+secret overrides before applying the exported values. `thegn instance exec
+stable -- git push` runs a command directly with that clean environment and
+returns its exit status; no shell parses the command arguments.
+
+For hooks, run a check through `instance exec` inside the pre-push hook. Run
+`thegn instance exec stable -- git push` from the shell after the hook has
+passed; do not put the push command in the hook itself.
+
 ## Grammar
 
 Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
@@ -15,7 +32,7 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 | Environments  | `env` · `zone` · `host` · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show`) · `job` · `sandbox` · `debug` · `mcp` · `plugin`                                                                                                                                                                                                                                                                                                                                                                                                      | stable; `host`, `placement` and `fleet` are dev; `sandbox` remote parts are dev |
 | Session       | `session list\|open\|fork\|close\|send\|snapshot\|attach\|wait\|record\|search` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable                                                                          |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | stable                                                                          |
-| Meta          | `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`) · `setup` · `completions`                                                                                                                                                              | stable; `voice` is dev                                                          |
+| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`) · `setup` · `completions`                                                                                                                                                              | stable; `voice` is dev                                                          |
 
 The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
 `WorktreesCreate`; their capability ids and request/response details are in the

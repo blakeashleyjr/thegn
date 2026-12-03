@@ -1418,6 +1418,13 @@
       "changes": [
         "add-merge-conflict-strategies"
       ]
+    },
+    {
+      "issue": "THE-2977",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
+      ]
     }
   ]
 }

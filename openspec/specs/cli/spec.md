@@ -713,3 +713,34 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
   `nope`
 - **THEN** the command lists the configured preset names and exits with code
   3, and no intent is enqueued
+
+### Requirement: Select an installed instance
+
+The CLI SHALL accept `thegn --instance stable|dev <command>` with the
+selector first and route to the corresponding managed installation before
+configuration, migration or daemon resolution. It SHALL clear inherited
+instance-routing variables and credential-like environment variables, set
+the account home, and preserve command arguments without shell parsing.
+`thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
+environment and redact credential-like values. `thegn instance exec
+stable|dev -- <command...>` SHALL run the command with that clean environment
+and preserve its exit status.
+
+#### Scenario: Stable command from a dev shell
+
+- **WHEN** a caller runs `thegn --instance stable api call issues.list` with
+  dev overrides in its environment
+- **THEN** the stable binary sees stable config and state paths, and none of
+  the inherited `THEGN_*` instance overrides
+
+#### Scenario: Hook executes a command without a shell
+
+- **WHEN** a hook runs `thegn instance exec stable -- git push`
+- **THEN** git and its hooks receive the stable environment and the command's
+  exit status is returned unchanged
+
+#### Scenario: Unknown or uninstalled instance
+
+- **WHEN** an unknown instance is selected or its binary is unavailable
+- **THEN** the CLI exits with status 3 and reports known instance names or an
+  installation hint
