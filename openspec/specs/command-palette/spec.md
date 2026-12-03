@@ -37,6 +37,11 @@ be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
 substring.
 
+In mixed All results, Actions with exact, label-prefix, or word-prefix scores
+SHALL rank before non-action rows, with frecency breaking ties within a score
+class. A leading `?` SHALL select help results only and lift the Help section
+cap; provider budgets still apply.
+
 #### Scenario: Find a common action before fuzzy matches
 
 - **WHEN** the user searches actions for `new pane` or `split`

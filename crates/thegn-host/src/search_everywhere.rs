@@ -329,11 +329,23 @@ impl Drop for CancelOnDrop {
 
 impl PaletteSession {
     pub fn new(items: Vec<PaletteItem>) -> Self {
+        Self::new_with_ranking(items, false)
+    }
+
+    pub fn new_main(items: Vec<PaletteItem>) -> Self {
+        Self::new_with_ranking(items, true)
+    }
+
+    fn new_with_ranking(items: Vec<PaletteItem>, rank_actions: bool) -> Self {
         let (tx, rx) = unbounded_channel();
         PaletteSession {
             raw_query: String::new(),
             mode: PaletteMode::All,
-            palette: crate::palette::Palette::new(items),
+            palette: if rank_actions {
+                crate::palette::Palette::new(items)
+            } else {
+                crate::palette::Palette::new_picker(items)
+            },
             async_results: AsyncResults::default(),
             selected: 0,
             profile_reorder: false,
@@ -2024,6 +2036,18 @@ mod tests {
         assert_eq!(session.palette.query(), "a");
         assert_eq!(session.palette.selected_item().unwrap().key, selected);
         assert!(!session.db_pending);
+    }
+
+    #[test]
+    fn dedicated_picker_keeps_legacy_fuzzy_order_for_equal_rows() {
+        let mut session = PaletteSession::new(vec![
+            crate::palette::PaletteItem::new("tab:first", "New pane"),
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+        ]);
+        for ch in "new pane".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.selected_key().as_deref(), Some("tab:first"));
     }
 
     #[test]

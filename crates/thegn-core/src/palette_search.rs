@@ -25,6 +25,15 @@ impl Query {
         Self { text, help_only }
     }
 
+    /// Construct a query that treats a leading `?` as ordinary search text.
+    /// The host uses this until the interactive help-only mode is wired up.
+    pub fn literal(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            help_only: false,
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -98,11 +107,13 @@ impl Hit {
         }
     }
 
+    #[must_use]
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
+    #[must_use]
     pub fn with_frecency(mut self, value: f64) -> Self {
         self.frecency = value;
         self
@@ -161,6 +172,9 @@ local_provider!(HelpTopicProvider, Help);
 
 impl SearchProvider for SnapshotProvider {
     fn query(&self, q: &Query, budget: Budget) -> Vec<Hit> {
+        if budget.limit == 0 {
+            return Vec::new();
+        }
         if q.help_only() && self.source != Source::Help {
             return Vec::new();
         }
@@ -175,11 +189,7 @@ impl SearchProvider for SnapshotProvider {
             })
             .collect::<Vec<_>>();
         sort_hits(&mut hits);
-        hits.truncate(if q.help_only() {
-            usize::MAX
-        } else {
-            budget.limit
-        });
+        hits.truncate(budget.limit);
         hits
     }
 }
@@ -226,6 +236,9 @@ pub fn merge_hits(q: &Query, hits: impl IntoIterator<Item = Hit>) -> Vec<Hit> {
 /// Return matching action indices in rank order, preserving input order for an
 /// empty query.
 pub fn rank_action_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
+    if q.help_only() {
+        return Vec::new();
+    }
     if q.is_empty() {
         return (0..hits.len()).collect();
     }
@@ -241,6 +254,38 @@ pub fn rank_action_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
             .1
             .cmp(&left.1)
             .then_with(|| right.2.partial_cmp(&left.2).unwrap_or(Ordering::Equal))
+    });
+    ranked.into_iter().map(|(index, _, _)| index).collect()
+}
+
+/// Rank the mixed main palette: strong action matches precede every other
+/// source, while other rows keep their normal match class and frecency order.
+pub fn rank_main_palette_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
+    if q.help_only() {
+        return Vec::new();
+    }
+    if q.is_empty() {
+        return (0..hits.len()).collect();
+    }
+    let mut ranked = hits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, hit)| {
+            match_hit(q.text(), hit).map(|score| (index, hit, score))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(_, left, left_score), (_, right, right_score)| {
+        let left_strong_action = left.action && *left_score >= ScoreClass::WordPrefix;
+        let right_strong_action = right.action && *right_score >= ScoreClass::WordPrefix;
+        right_strong_action
+            .cmp(&left_strong_action)
+            .then_with(|| right_score.cmp(left_score))
+            .then_with(|| {
+                right
+                    .frecency
+                    .partial_cmp(&left.frecency)
+                    .unwrap_or(Ordering::Equal)
+            })
     });
     ranked.into_iter().map(|(index, _, _)| index).collect()
 }
@@ -284,10 +329,16 @@ fn match_hit(query: &str, hit: &Hit) -> Option<ScoreClass> {
         if hit.source == Source::Issues {
             literal_smart_case(query, detail).then_some(ScoreClass::Fuzzy)
         } else {
-            score_label(query, detail)
+            score_alias(query, detail)
         }
     });
     label_class.into_iter().chain(detail_class).max()
+}
+
+/// Hidden aliases widen discovery but cannot claim the label's exact or prefix
+/// classes; those classes describe text the user can see.
+fn score_alias(query: &str, alias: &str) -> Option<ScoreClass> {
+    score_label(query, alias).map(|class| class.min(ScoreClass::WordPrefix))
 }
 
 fn score_label(query: &str, label: &str) -> Option<ScoreClass> {
@@ -318,7 +369,7 @@ fn query_eq(query: &str, value: &str) -> bool {
     if smart_case_sensitive(query) {
         value == query
     } else {
-        value.eq_ignore_ascii_case(query)
+        value.to_lowercase() == query.to_lowercase()
     }
 }
 
@@ -347,7 +398,7 @@ fn subsequence(query: &str, label: &str) -> bool {
             let matches_query_char = if sensitive {
                 ch == q[next]
             } else {
-                ch.eq_ignore_ascii_case(&q[next])
+                ch.to_lowercase().to_string() == q[next].to_lowercase().to_string()
             };
             if matches_query_char {
                 next += 1;
@@ -368,22 +419,22 @@ mod tests {
     #[test]
     fn new_pane_ranks_action_first_and_limits_help() {
         let q = Query::new("new pane");
-        let mut hits = vec![
-            hit(Source::Help, "help", "New pane help", 100.0),
-            hit(Source::Actions, "new-pane", "New pane", 0.0),
-        ];
-        for n in 0..8 {
-            hits.push(hit(Source::Help, &format!("h{n}"), "New pane guide", 0.0));
-        }
-        let merged = merge_hits(&q, hits);
+        let actions = ActionProvider::new(vec![hit(
+            Source::Actions,
+            "new-pane",
+            "New pane",
+            0.0,
+        )])
+        .query(&q, Budget::new(6));
+        let help = HelpTopicProvider::new(
+            (0..8)
+                .map(|n| hit(Source::Help, &format!("h{n}"), "New pane guide", 0.0))
+                .collect(),
+        )
+        .query(&q, Budget::new(30));
+        let merged = merge_hits(&q, actions.into_iter().chain(help));
         assert_eq!(merged[0].key, "new-pane");
-        assert!(
-            merged
-                .iter()
-                .filter(|hit| hit.source == Source::Help)
-                .count()
-                <= 2
-        );
+        assert!(!merged.iter().any(|hit| hit.source == Source::Help));
     }
 
     #[test]
@@ -397,8 +448,92 @@ mod tests {
     }
 
     #[test]
+    fn help_provider_respects_budget_for_help_only_queries() {
+        let provider = HelpTopicProvider::new(
+            (0..30)
+                .map(|n| hit(Source::Help, &format!("h{n}"), "Palette guide", 0.0))
+                .collect(),
+        );
+        let q = Query::new("?palette");
+        assert!(provider.query(&q, Budget::new(0)).is_empty());
+        assert_eq!(provider.query(&q, Budget::new(30)).len(), 30);
+    }
+
+    #[test]
+    fn help_only_query_filters_other_rows_and_returns_all_matching_help() {
+        let q = Query::new("?");
+        let provider_hits = ActionProvider::new(vec![hit(Source::Actions, "act", "", 0.0)])
+            .query(&q, Budget::new(1))
+            .into_iter()
+            .chain(
+                HelpTopicProvider::new(
+                    (0..30)
+                        .map(|n| hit(Source::Help, &format!("h{n}"), "Guide", 0.0))
+                        .collect(),
+                )
+                .query(&q, Budget::new(30)),
+            );
+        let merged = merge_hits(&q, provider_hits);
+        assert_eq!(merged.len(), 30);
+        assert!(merged.iter().all(|hit| hit.source == Source::Help));
+    }
+
+    #[test]
+    fn help_gate_uses_same_query_for_action_and_worktree_providers() {
+        let q = Query::new("new pane");
+        let help = HelpTopicProvider::new(vec![hit(Source::Help, "help", "New pane guide", 0.0)])
+            .query(&q, Budget::new(30));
+        let action = ActionProvider::new(vec![
+            hit(Source::Actions, "new-pane", "New pane", 0.0),
+        ])
+        .query(&q, Budget::new(30));
+        let merged = merge_hits(&q, action.into_iter().chain(help.clone()));
+        assert!(!merged.iter().any(|hit| hit.source == Source::Help));
+
+        let worktree = WorktreeProvider::new(vec![
+            hit(Source::Worktrees, "tab:smart", "New pane tab", 0.0),
+        ])
+        .query(&q, Budget::new(30));
+        let merged = merge_hits(&q, worktree.into_iter().chain(help));
+        assert!(!merged.iter().any(|hit| hit.source == Source::Help));
+
+        let fuzzy_q = Query::new("npe");
+        let weak_hits = ActionProvider::new(vec![
+            hit(Source::Actions, "weak", "New pane", 0.0),
+        ])
+        .query(&fuzzy_q, Budget::new(30))
+        .into_iter()
+        .chain(
+            WorktreeProvider::new(vec![hit(Source::Worktrees, "weak-wt", "New pane", 0.0)])
+                .query(&fuzzy_q, Budget::new(30)),
+        )
+        .chain(
+            HelpTopicProvider::new(vec![
+                hit(Source::Help, "h1", "New pane guide", 0.0),
+                hit(Source::Help, "h2", "New pane help", 0.0),
+            ])
+                .query(&fuzzy_q, Budget::new(30)),
+        );
+        assert_eq!(
+            merge_hits(&fuzzy_q, weak_hits)
+                .iter()
+                .filter(|hit| hit.source == Source::Help)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn help_prefix_is_checked_before_empty_query_shortcut() {
+        for q in [Query::new("?"), Query::new("?split")] {
+            assert!(rank_action_indices(&q, &[hit(Source::Actions, "split", "Split pane", 0.0)])
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn frecency_does_not_raise_fuzzy_above_prefix() {
-        let mut hits = vec![
+        let hits = vec![
             hit(Source::Actions, "fuzzy", "Saved panel", 1000.0),
             hit(Source::Actions, "prefix", "Split pane", 0.0),
         ];
@@ -408,7 +543,7 @@ mod tests {
 
     #[test]
     fn empty_query_preserves_frecency_input_order() {
-        let mut hits = vec![
+        let hits = vec![
             hit(Source::Actions, "first", "First", 1.0),
             hit(Source::Actions, "second", "Second", 100.0),
         ];
@@ -468,21 +603,83 @@ mod tests {
                 hit(
                     Source::Worktrees,
                     &format!("w{n}"),
-                    &format!("Worktree {n}"),
+                    &format!("Action Worktree {n}"),
                     0.0,
                 )
             })
             .collect::<Vec<_>>();
         let start = std::time::Instant::now();
-        let action_hits =
-            ActionProvider::new(actions).query(&Query::new("action"), Budget::new(170));
-        let worktree_hits =
-            WorktreeProvider::new(worktrees).query(&Query::new("worktree"), Budget::new(200));
-        let merged = merge_hits(
-            &Query::new("action"),
-            action_hits.into_iter().chain(worktree_hits),
-        );
+        let q = Query::new("action 1");
+        let action_hits = ActionProvider::new(actions).query(&q, Budget::new(170));
+        let worktree_hits = WorktreeProvider::new(worktrees).query(&q, Budget::new(200));
+        let merged = merge_hits(&q, action_hits.into_iter().chain(worktree_hits));
         assert_eq!(merged.len(), 10);
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(start.elapsed() < std::time::Duration::from_millis(160));
+    }
+
+    #[test]
+    fn merge_applies_order_and_caps_to_all_eight_sections() {
+        let q = Query::new("rw");
+        let sources = [
+            Source::Actions,
+            Source::Worktrees,
+            Source::Files,
+            Source::TerminalOutput,
+            Source::PullRequests,
+            Source::Issues,
+            Source::Settings,
+            Source::Help,
+        ];
+        let caps = [6, 4, 4, 3, 3, 3, 3, 2];
+        let hits = sources.into_iter().flat_map(|source| {
+            (0..caps[source_index(source)] + 2).map(move |n| {
+                let hit = hit(source, &format!("{source:?}-{n}"), "Row", n as f64);
+                if source == Source::TerminalOutput {
+                    hit.with_detail("rw")
+                } else {
+                    hit
+                }
+            })
+        });
+        let merged = merge_hits(&q, hits);
+        let actual_sources: Vec<Source> = merged.iter().map(|hit| hit.source).collect();
+        let expected_sources: Vec<Source> = sources
+            .into_iter()
+            .zip(caps)
+            .flat_map(|(source, cap)| std::iter::repeat(source).take(cap))
+            .collect();
+        assert_eq!(actual_sources, expected_sources);
+        let expected_keys: Vec<String> = sources
+            .into_iter()
+            .zip(caps)
+            .flat_map(|(source, cap)| {
+                (0..cap + 2)
+                    .rev()
+                    .take(cap)
+                    .map(move |n| format!("{source:?}-{n}"))
+            })
+            .collect();
+        assert_eq!(
+            merged.iter().map(|hit| hit.key.clone()).collect::<Vec<_>>(),
+            expected_keys
+        );
+        for (source, cap) in sources.into_iter().zip(caps) {
+            assert_eq!(merged.iter().filter(|hit| hit.source == source).count(), cap);
+        }
+    }
+
+    #[test]
+    fn hidden_aliases_do_not_outscore_visible_label_prefix_and_case_is_consistent() {
+        let q = Query::new("split");
+        let hits = vec![
+            hit(Source::Actions, "zoom", "Zoom", 100.0).with_detail("split"),
+            hit(Source::Actions, "split", "Split pane", 0.0),
+        ];
+        let ranked = rank_action_indices(&q, &hits);
+        assert_eq!(hits[ranked[0]].key, "split");
+
+        let exact = ActionProvider::new(vec![hit(Source::Actions, "accent", "Éclair", 0.0)])
+            .query(&Query::new("éclair"), Budget::new(5));
+        assert_eq!(exact[0].score, ScoreClass::Exact);
     }
 }

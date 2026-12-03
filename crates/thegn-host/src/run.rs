@@ -27568,7 +27568,7 @@ async fn event_loop<T: Terminal>(
                                     &plugins_state,
                                 ));
                                 let mut open_palette =
-                                    crate::search_everywhere::PaletteSession::new(items);
+                                    crate::search_everywhere::PaletteSession::new_main(items);
                                 open_palette.mark_db_pending(key.cache_id(), generation);
                                 // File and content palette actions open the palette
                                 // already in that mode: typing the mode prefix is
