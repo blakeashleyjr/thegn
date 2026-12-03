@@ -289,6 +289,11 @@ impl Palette {
                 .map(|(index, _)| index)
                 .collect()
         };
+        if self.rank_actions {
+            self.matches.sort_by_key(|&index| {
+                palette_source_order(palette_item_source(&self.items[index]))
+            });
+        }
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
         }
@@ -392,7 +397,7 @@ impl Palette {
     }
 }
 
-fn palette_item_source(item: &PaletteItem) -> thegn_core::palette_search::Source {
+pub(crate) fn palette_item_source(item: &PaletteItem) -> thegn_core::palette_search::Source {
     use thegn_core::palette_search::Source;
     if item.key.starts_with("tab:")
         || item.key.starts_with("wt:")
@@ -408,6 +413,19 @@ fn palette_item_source(item: &PaletteItem) -> thegn_core::palette_search::Source
         Source::Files
     } else {
         Source::Actions
+    }
+}
+
+fn palette_source_order(source: thegn_core::palette_search::Source) -> u8 {
+    match source {
+        thegn_core::palette_search::Source::Actions => 0,
+        thegn_core::palette_search::Source::Worktrees => 1,
+        thegn_core::palette_search::Source::Files => 2,
+        thegn_core::palette_search::Source::TerminalOutput => 3,
+        thegn_core::palette_search::Source::PullRequests => 4,
+        thegn_core::palette_search::Source::Issues => 5,
+        thegn_core::palette_search::Source::Settings => 6,
+        thegn_core::palette_search::Source::Help => 7,
     }
 }
 

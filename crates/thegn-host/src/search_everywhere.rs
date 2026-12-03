@@ -647,9 +647,37 @@ impl PaletteSession {
         const COLS: usize = 72;
         const MAX_ITEMS: usize = 8;
         let shown = self.visible_count().min(MAX_ITEMS);
+        let all_sections = if self.mode == PaletteMode::All {
+            let matches = self.palette.matches();
+            let sources = [
+                thegn_core::palette_search::Source::Actions,
+                thegn_core::palette_search::Source::Worktrees,
+                thegn_core::palette_search::Source::Files,
+                thegn_core::palette_search::Source::TerminalOutput,
+                thegn_core::palette_search::Source::PullRequests,
+                thegn_core::palette_search::Source::Issues,
+                thegn_core::palette_search::Source::Settings,
+                thegn_core::palette_search::Source::Help,
+            ];
+            sources
+                .into_iter()
+                .filter_map(|source| {
+                    let rows = matches
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| crate::palette::palette_item_source(item) == source)
+                        .take(MAX_ITEMS)
+                        .collect::<Vec<_>>();
+                    (!rows.is_empty()).then_some((source, rows))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
+            PaletteMode::All => shown + all_sections.len(),
             _ => shown,
         };
         let spec = LayerSpec {
@@ -720,24 +748,44 @@ impl PaletteSession {
 
         match self.mode {
             PaletteMode::All => {
-                // All-mode: inner Palette manages its own scroll_offset and selected.
+                // Headers are presentation rows only; selection remains indexed
+                // over Palette matches so navigation never lands on a header.
+                let selected_idx = self.palette.selected_idx();
                 let offset = self.palette.scroll_offset();
-                let all_matches = self.palette.matches();
-                for row in 0..rows_avail {
-                    let match_idx = offset + row;
-                    let Some(item) = all_matches.get(match_idx) else {
+                let mut rendered_hits = 0usize;
+                'sections: for (source, rows) in &all_sections {
+                    let title = palette_section_label(*source);
+                    if row_y >= inner.y + 2 + rows_avail {
                         break;
-                    };
-                    let selected = match_idx == self.palette.selected_idx();
-                    draw_single_line_item(
+                    }
+                    let header = seg(Tok::Slot(S::Ghost2), title).bold();
+                    seg::draw_line(
                         surface,
                         inner.x,
                         row_y,
                         inner.cols,
-                        &item.label,
-                        selected,
+                        &Line::segs(vec![sp(1), header]),
+                        panel,
                     );
                     row_y += 1;
+                    for (match_idx, item) in rows {
+                        if *match_idx < offset {
+                            continue;
+                        }
+                        if rendered_hits >= MAX_ITEMS || row_y >= inner.y + 2 + rows_avail {
+                            break 'sections;
+                        }
+                        draw_single_line_item(
+                            surface,
+                            inner.x,
+                            row_y,
+                            inner.cols,
+                            &item.label,
+                            *match_idx == selected_idx,
+                        );
+                        row_y += 1;
+                        rendered_hits += 1;
+                    }
                 }
             }
             PaletteMode::Worktrees => {
@@ -1018,6 +1066,36 @@ impl PaletteSession {
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
     }
+}
+
+fn palette_section_label(source: thegn_core::palette_search::Source) -> String {
+    let text = match source {
+        thegn_core::palette_search::Source::Actions => {
+            crate::i18n_surface::PaletteText::SectionActions
+        }
+        thegn_core::palette_search::Source::Worktrees => {
+            crate::i18n_surface::PaletteText::SectionWorktrees
+        }
+        thegn_core::palette_search::Source::Files => {
+            crate::i18n_surface::PaletteText::SectionFiles
+        }
+        thegn_core::palette_search::Source::TerminalOutput => {
+            crate::i18n_surface::PaletteText::SectionTerminalOutput
+        }
+        thegn_core::palette_search::Source::PullRequests => {
+            crate::i18n_surface::PaletteText::SectionPullRequests
+        }
+        thegn_core::palette_search::Source::Issues => {
+            crate::i18n_surface::PaletteText::SectionIssues
+        }
+        thegn_core::palette_search::Source::Settings => {
+            crate::i18n_surface::PaletteText::SectionSettings
+        }
+        thegn_core::palette_search::Source::Help => {
+            crate::i18n_surface::PaletteText::SectionHelp
+        }
+    };
+    crate::i18n_surface::palette(text)
 }
 
 fn draw_single_line_item(
@@ -2011,6 +2089,44 @@ mod tests {
             },
         );
         // no panic = pass
+    }
+
+    #[test]
+    fn all_mode_renders_only_hit_sections_in_source_order() {
+        let session = PaletteSession::new_main(vec![
+            crate::palette::PaletteItem::new("issue:THE-1", "THE-1 Fix palette"),
+            crate::palette::PaletteItem::new("open-file:src/main.rs:1", "📄 src/main.rs"),
+            crate::palette::PaletteItem::new("repo:/repo", "✦ repo"),
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+        ]);
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+
+        let text = surface.screen_chars_to_string();
+        let actions = text.find("Actions").expect("actions section rendered");
+        let worktrees = text
+            .find("Worktrees and tabs")
+            .expect("worktrees section rendered");
+        let files = text.find("Files").expect("files section rendered");
+        let issues = text.find("Issues").expect("issues section rendered");
+        assert!(
+            actions < worktrees && worktrees < files && files < issues,
+            "{text}"
+        );
+        assert!(
+            !text.contains("Terminal output"),
+            "empty sections are omitted: {text}"
+        );
+        assert!(!text.contains("Settings"), "empty sections are omitted: {text}");
+        assert!(!text.contains("Help"), "empty sections are omitted: {text}");
     }
 
     #[test]

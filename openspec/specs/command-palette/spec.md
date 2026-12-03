@@ -42,6 +42,10 @@ SHALL rank before non-action rows, with frecency breaking ties within a score
 class. A leading `?` SHALL select help results only and lift the Help section
 cap; provider budgets still apply.
 
+All-mode results SHALL render in source sections, in the fixed merge order,
+with headers only for sections that contain hits. Section headers SHALL not be
+selectable; the selected index SHALL continue to refer only to result rows.
+
 #### Scenario: Find a common action before fuzzy matches
 
 - **WHEN** the user searches actions for `new pane` or `split`

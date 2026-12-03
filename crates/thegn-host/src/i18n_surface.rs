@@ -21,6 +21,14 @@ pub(crate) enum PaletteText {
     Dismiss,
     NewTerminal,
     NewFolder,
+    SectionActions,
+    SectionWorktrees,
+    SectionFiles,
+    SectionTerminalOutput,
+    SectionPullRequests,
+    SectionIssues,
+    SectionSettings,
+    SectionHelp,
 }
 
 impl PaletteText {
@@ -34,6 +42,14 @@ impl PaletteText {
             Self::Dismiss => "palette-footer-dismiss",
             Self::NewTerminal => "palette-new-terminal",
             Self::NewFolder => "palette-new-folder",
+            Self::SectionActions => "palette-section-actions",
+            Self::SectionWorktrees => "palette-section-worktrees",
+            Self::SectionFiles => "palette-section-files",
+            Self::SectionTerminalOutput => "palette-section-terminal-output",
+            Self::SectionPullRequests => "palette-section-pull-requests",
+            Self::SectionIssues => "palette-section-issues",
+            Self::SectionSettings => "palette-section-settings",
+            Self::SectionHelp => "palette-section-help",
         }
     }
 }
