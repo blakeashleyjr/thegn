@@ -408,6 +408,13 @@ static PANIC_RESTORE: OnceLock<Mutex<Option<RestoreFn>>> = OnceLock::new();
 static RESTORE_DONE: AtomicBool = AtomicBool::new(false);
 static CRASH_NOTICE: OnceLock<NoticeFn> = OnceLock::new();
 
+thread_local! {
+    /// A panic raised by a hook callback re-enters the process hook before
+    /// `catch_unwind` can catch it. Make that nested invocation a no-op so a
+    /// failed terminal write or restore cannot recurse until the process aborts.
+    static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Register the host's idempotent, non-panicking terminal-restore callback,
 /// set immediately after entering raw mode + the alternate screen. Re-arms the
 /// swap-once guard so the callback runs on the next panic/teardown.
@@ -471,18 +478,27 @@ pub fn install_panic_hook() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // 1. Terminal restore FIRST, at most once, using only non-panicking
-        //    writes — never relying on any type's Drop during unwind.
-        run_panic_restore_once();
+        let already_in_hook = IN_PANIC_HOOK.with(|active| active.replace(true));
+        if already_in_hook {
+            return;
+        }
 
-        // 2. Best-effort diagnostics. Wrapped in catch_unwind so a panic in the
-        //    report/backtrace path cannot become a panic-while-panicking abort;
-        //    the terminal is already restored above regardless of what fails.
-        // best-effort: report_panic handles its own failure; the payload is already rendered above
+        // A callback can panic before catch_unwind gets control back: Rust
+        // invokes this hook again first. The thread-local guard makes that
+        // nested invocation a no-op; separate boundaries contain failures in
+        // restore, diagnostics, and the previous hook without allowing one
+        // failed stage to skip the later best-effort stages.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_panic_restore_once();
+        }));
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The terminal is already restored before any report or output
+            // work begins.
             let line = panic_line(info);
-            let path = diagnostics::report_panic(&line);
-            tracing::error!(target: "thegn::panic", "{line}");
+            let safe_line = crate::log_redact::redact_text_line(&line);
+            let path = diagnostics::report_panic(&safe_line);
+            tracing::error!(target: "thegn::panic", "{safe_line}");
             match &path {
                 Some(p) => {
                     emit_crash_notice(&format!("\r\nthegn crashed — report: {}\r\n", p.display()))
@@ -491,8 +507,12 @@ pub fn install_panic_hook() {
             }
         }));
 
-        // 3. Delegate to the previous hook (default prints to stderr → logfile).
-        previous(info);
+        // Preserve the platform's normal panic output when it works. A closed
+        // stderr can make this hook panic on some runtimes.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            previous(info);
+        }));
+        IN_PANIC_HOOK.with(|active| active.set(false));
     }));
 }
 
@@ -1624,30 +1644,53 @@ mod tests {
                 assert_eq!(sink.flush().unwrap_err().kind(), io::ErrorKind::Other);
             }
             "panic" => {
+                install(
+                    Role::Host,
+                    &LogConfig {
+                        file: true,
+                        dir: dir.to_string_lossy().into_owned(),
+                        ..LogConfig::default()
+                    },
+                );
                 let restored = Arc::new(AtomicUsize::new(0));
                 let restored_in_hook = restored.clone();
                 register_panic_restore(move || {
                     restored_in_hook.fetch_add(1, AtomicOrdering::SeqCst);
                 });
-                let notices = Arc::new(Mutex::new(Vec::<String>::new()));
-                let notices_in_hook = notices.clone();
-                register_crash_notice(move |notice| {
-                    notices_in_hook.lock().unwrap().push(notice.to_string());
-                });
+                // The previous hook writes to stderr. Close this child's
+                // stderr so a failed output cannot affect the parent harness.
+                #[cfg(unix)]
+                {
+                    use std::os::fd::FromRawFd as _;
+                    // SAFETY: this child owns fd 2 for its entire process, and
+                    // the test deliberately closes it before triggering panic.
+                    let stderr = unsafe { std::fs::File::from_raw_fd(2) };
+                    nix::unistd::close(stderr).expect("close child stderr");
+                }
+
                 install_panic_hook();
                 install_panic_hook();
-                let result = std::panic::catch_unwind(|| {
-                    std::panic::panic_any(7_u8);
-                });
+                let result = std::thread::spawn(|| {
+                    panic!("--token panic-secret-sentinel safe");
+                })
+                .join();
                 assert!(result.is_err());
                 assert_eq!(restored.load(AtomicOrdering::SeqCst), 1);
-                assert!(
-                    notices
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|n| n.contains("thegn crashed"))
-                );
+                let crash_dir = diagnostics::crash_dir();
+                let reports = diagnostics::list_reports();
+                assert_eq!(reports.len(), 1, "panic should produce one report");
+                let report = std::fs::read_to_string(&reports[0]).unwrap();
+                assert!(report.contains("--token ***redacted*** safe"), "{report}");
+                assert!(!report.contains("panic-secret-sentinel"), "{report}");
+                let log = std::fs::read_to_string(dir.join("thegn.log")).unwrap();
+                assert!(log.contains("--token ***redacted*** safe"), "{log}");
+                assert!(!log.contains("panic-secret-sentinel"), "{log}");
+                if let Ok(Some(mode)) = crate::fsperm::mode_bits(&crash_dir) {
+                    assert_eq!(mode, 0o700);
+                }
+                if let Ok(Some(mode)) = crate::fsperm::mode_bits(&reports[0]) {
+                    assert_eq!(mode, 0o600);
+                }
             }
             other => panic!("unknown install child case: {other}"),
         }

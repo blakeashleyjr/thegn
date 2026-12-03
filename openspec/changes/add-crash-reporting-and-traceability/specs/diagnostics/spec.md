@@ -47,6 +47,10 @@ backtrace captured regardless of the `RUST_BACKTRACE` environment variable,
 and the tail of the in-memory warning ring. Report writing MUST NOT itself
 panic or deadlock (degrading to a partial report instead), MUST work with
 `THEGN_LOG` unset, and retention MUST be bounded (oldest reports pruned).
+Before the panic hook logs or reports the panic text, it MUST scrub secret
+values. The hook MUST restore any terminal state registered by the host before
+reporting or printing, and a failure while restoring, reporting, logging, or
+printing MUST NOT recursively invoke the hook or replace the original panic.
 The next compositor launch SHALL surface an unacknowledged crash report via
 a notification naming the report path, and `thegn doctor` SHALL list recent
 reports.
@@ -56,6 +60,18 @@ reports.
 - **WHEN** thegn panics in a session where `THEGN_LOG` is unset
 - **THEN** a crash report file exists containing the version, run id, panic
   message and location, and a captured backtrace
+
+#### Scenario: Panic output fails while stderr is unavailable
+
+- **WHEN** the panic hook's notice or previous hook fails while writing to
+  stderr
+- **THEN** the panic is reported at most once, the terminal restore has already
+  run, and the original panic continues without a recursive hook invocation
+
+#### Scenario: Panic text contains a secret
+
+- **WHEN** the panic payload contains a recognized secret value
+- **THEN** neither the crash report nor the panic log line contains that value
 
 #### Scenario: Next launch surfaces the crash
 
