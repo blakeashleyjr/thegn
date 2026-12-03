@@ -264,7 +264,7 @@ impl CrashReport {
         writeln!(s, "run:       {}", self.run_id).expect("writing to String cannot fail");
         writeln!(s, "thread:    {}", self.thread).expect("writing to String cannot fail");
         s.push('\n');
-        let panic_line = crate::log_redact::redact_text_line(&self.panic_line);
+        let panic_line = crate::log_redact::redact_text(&self.panic_line);
         s.push_str(&panic_line);
         if !panic_line.ends_with('\n') {
             s.push('\n');
@@ -279,7 +279,7 @@ impl CrashReport {
             s.push_str("(none)\n");
         } else {
             for line in &self.ring_tail {
-                s.push_str(&crate::log_redact::redact_text_line(line));
+                s.push_str(&crate::log_redact::redact_text(line));
                 s.push('\n');
             }
         }
@@ -580,6 +580,23 @@ mod tests {
         assert!(!out.contains("ring-secret"));
         assert!(out.contains("--token ***redacted*** safe"));
         assert!(out.contains("TOKEN=***redacted*** safe"));
+    }
+
+    #[test]
+    fn render_redacts_url_userinfo_and_multiline_ssh_keys() {
+        let mut r = sample_report();
+        r.panic_line = concat!(
+            "panic at https://user:crash-url-sentinel@build-host-1.example/path\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "crash-ssh-sentinel\n",
+            "-----END OPENSSH PRIVATE KEY-----",
+        )
+        .into();
+
+        let rendered = r.render();
+        assert!(!rendered.contains("crash-url-sentinel"), "{rendered}");
+        assert!(!rendered.contains("crash-ssh-sentinel"), "{rendered}");
+        assert!(rendered.contains("https://***redacted***@build-host-1.example/path"));
     }
 
     #[test]

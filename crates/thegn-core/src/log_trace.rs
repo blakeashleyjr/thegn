@@ -142,6 +142,7 @@ pub fn audit(event: &str) {
     {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let event = crate::log_redact::redact_text(event);
         let _ = writeln!(file, "[{now}] {event}"); // best-effort: sink write: logging must never panic on its own I/O
     }
 }
@@ -463,13 +464,13 @@ fn emit_crash_notice(s: &str) {
 /// `THEGN_LOG`: the hook restores the terminal first (via the registered
 /// callback), writes a best-effort crash report, logs the panic line (so the
 /// e2e log-guard `panicked` pattern still matches when a sink exists), prints a
-/// notice to the original stderr, and delegates to the previous hook.
+/// notice to the original stderr, and prints a redacted panic line.
 /// Idempotent: a second call is a no-op so the hook is not re-wrapped.
 pub fn install_panic_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let previous = std::panic::take_hook();
+    let _previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // 1. Terminal restore FIRST, at most once, using only non-panicking
         //    writes — never relying on any type's Drop during unwind.
@@ -478,9 +479,9 @@ pub fn install_panic_hook() {
         // 2. Best-effort diagnostics. Wrapped in catch_unwind so a panic in the
         //    report/backtrace path cannot become a panic-while-panicking abort;
         //    the terminal is already restored above regardless of what fails.
-        // best-effort: report_panic handles its own failure; the payload is already rendered above
+        let line = panic_line(info);
+        let redacted = crate::log_redact::redact_text(&line);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let line = panic_line(info);
             let path = diagnostics::report_panic(&line);
             tracing::error!(target: "thegn::panic", "{line}");
             match &path {
@@ -491,8 +492,9 @@ pub fn install_panic_hook() {
             }
         }));
 
-        // 3. Delegate to the previous hook (default prints to stderr → logfile).
-        previous(info);
+        // 3. Delegating to the previous hook would print the original payload
+        // into captured stderr/logs, bypassing the redaction boundary.
+        let _ = writeln!(io::stderr().lock(), "{redacted}");
     }));
 }
 
@@ -542,11 +544,12 @@ where
         if let Some(w) = &wt {
             write!(original, "wt={w}  ").expect("writing to String cannot fail");
         }
-        original.push_str(&v.msg);
+        let message = crate::log_redact::redact_text(&v.msg);
+        original.push_str(&message);
         diagnostics::ring_push(crate::log::parser::ParsedLog {
             timestamp: ts,
             level,
-            message: v.msg,
+            message,
             original,
             worktree: wt,
             target: Some(meta.target().to_string()),
@@ -671,16 +674,53 @@ where
 
         // The outer layer can enable ANSI independently of Brand (including
         // through its NO_COLOR default). Plain sinks must keep structured
-        // fields plain as well as the prefix. Writer::new is non-ANSI and
-        // forwards directly into the existing writer without buffering.
-        let fields_writer = if self.ansi {
-            writer.by_ref()
+        // fields plain as well as the prefix. Buffer with a non-ANSI writer so
+        // secrets can be redacted before any field text reaches the sink.
+        let mut fields = String::new();
+        ctx.field_format()
+            .format_fields(Writer::new(&mut fields), event)?;
+        let fields = crate::log_redact::redact_text(&fields);
+        if self.ansi {
+            write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
-            Writer::new(&mut writer)
-        };
-        ctx.field_format().format_fields(fields_writer, event)?;
+            write!(writer, "{fields}")?;
+        }
         writeln!(writer)
     }
+}
+
+/// Reapply the default field formatter's ANSI name/equal styling after the
+/// fields have been redacted in a plain scratch buffer.
+fn ansi_field_names(fields: &str) -> String {
+    let mut out = String::with_capacity(fields.len());
+    let mut cursor = 0;
+    for (start, token) in fields
+        .split_inclusive(char::is_whitespace)
+        .scan(0, |offset, piece| {
+            let start = *offset;
+            *offset += piece.len();
+            Some((start, piece))
+        })
+    {
+        let end = start + token.len();
+        let content = token.trim_end_matches(char::is_whitespace);
+        out.push_str(&fields[cursor..start]);
+        if let Some((key, value)) = content.split_once('=')
+            && !key.is_empty()
+            && !key.chars().any(|ch| ":/?&#;".contains(ch))
+        {
+            out.push_str("\x1b[3m");
+            out.push_str(key);
+            out.push_str("\x1b[0m\x1b[2m=\x1b[0m");
+            out.push_str(value);
+            out.push_str(&token[content.len()..]);
+        } else {
+            out.push_str(token);
+        }
+        cursor = end;
+    }
+    out.push_str(&fields[cursor..]);
+    out
 }
 
 impl Brand {
@@ -706,6 +746,7 @@ impl Brand {
         let mut fields = String::new();
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
+        fields = crate::log_redact::redact_text(&fields);
 
         let ts = chrono::Local::now().to_rfc3339();
         write!(
