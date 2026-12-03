@@ -6825,6 +6825,7 @@ fn cpu_cap_key(m: thegn_core::sandbox_cpucap::CpuCap) -> &'static str {
 /// ceiling or a soft `nice` fallback (or unset). Detection only.
 fn cpu_cap_report(cfg: &Config) {
     let limits = &cfg.sandbox.limits;
+    let host_os = thegn_core::sandbox_backend::host_os();
     // The hardware count, matching what `set_aggregate_caps` would publish.
     let ncpu = thegn_core::sandbox_cpucap::physical_ncpu();
     let per_pane = limits.cpu.as_deref().filter(|s| !s.trim().is_empty());
@@ -6859,7 +6860,11 @@ fn cpu_cap_report(cfg: &Config) {
         outln!(
             "  cpu cap       {}  ({})",
             parts.join(" · "),
-            facts.label_on(thegn_core::sandbox_backend::host_os())
+            if host_os == thegn_core::sandbox_backend::HostOs::MacOs && facts.nice {
+                "soft (nice/QoS)".to_string()
+            } else {
+                facts.label_on(host_os)
+            }
         );
         if let Some(note) = thegn_core::sandbox_cpucap::detected_scope_skipped_note() {
             outln!("  cpu cap note  {note}");
@@ -6869,17 +6874,36 @@ fn cpu_cap_report(cfg: &Config) {
     // things: per-pane is a hard `MemoryMax` (exceed it and the pane's tree is
     // OOM-killed), aggregate is a `MemoryHigh` watermark (exceed it and the
     // slice is throttled and reclaimed, never killed).
-    let mut mem = Vec::new();
-    if let Some(m) = mem_pane {
-        mem.push(format!("{m}/pane hard"));
-    }
-    if let Some(m) = &mem_total {
-        mem.push(format!("{m} total (high-water)"));
-    }
-    if !mem.is_empty() {
-        outln!("  mem cap       {}", mem.join(" · "));
+    if let Some(summary) = memory_cap_summary(mem_pane, mem_total.as_deref(), host_os) {
+        outln!("  mem cap       {summary}");
     }
     slice_live_report(total.as_deref(), mem_total.as_deref());
+}
+
+fn memory_cap_summary(
+    per_pane: Option<&str>,
+    total: Option<&str>,
+    host_os: thegn_core::sandbox_backend::HostOs,
+) -> Option<String> {
+    let macos = host_os == thegn_core::sandbox_backend::HostOs::MacOs;
+    let mut parts = Vec::new();
+    if let Some(memory) = per_pane {
+        if macos {
+            parts.push(format!(
+                "{memory}/pane memory limit not enforceable for local macOS host panes; use apple or podman for a hard ceiling"
+            ));
+        } else {
+            parts.push(format!("{memory}/pane hard"));
+        }
+    }
+    if let Some(memory) = total {
+        if macos {
+            parts.push(format!("{memory} total not enforceable without a cgroup-backed host"));
+        } else {
+            parts.push(format!("{memory} total (high-water)"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Configured-vs-live for the shared slice, plus a drift flag.
@@ -7281,6 +7305,30 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_doctor_reports_configured_memory_and_unenforced_matrix_cells() {
+        let os = thegn_core::sandbox_backend::HostOs::MacOs;
+        let summary = memory_cap_summary(Some("4g"), None, os).expect("configured memory summary");
+        let facts = thegn_core::sandbox_cpucap::CapFacts {
+            systemd_run: false,
+            cgroup_cpu_delegated: false,
+            user_manager: false,
+            nice: true,
+        };
+        let row = thegn_core::sandbox_matrix::row(thegn_core::sandbox::Backend::None, os);
+        let report = format!(
+            "mem cap {summary}\nCPU {}\nmemory {}\npids {}",
+            row.ceiling_label(Some(facts)),
+            row.memory_label(Some(facts)),
+            row.pids.as_str()
+        );
+
+        assert!(report.contains("4g/pane memory limit not enforceable for local macOS host panes"));
+        assert!(report.contains("CPU soft (nice/QoS)"));
+        assert!(report.contains("memory none"));
+        assert!(report.contains("pids none"));
+    }
 
     #[test]
     fn ssh_env_lines_unreachable_stops_after_one_line() {

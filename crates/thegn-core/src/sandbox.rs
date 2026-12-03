@@ -6518,7 +6518,7 @@ pub fn local_resource_limit_warnings(
     }
     if spec.pids_limit.is_some() {
         warnings.push(
-            "pids limit not enforceable for local host panes on macOS; RLIMIT_NPROC is per-user; use `apple` or `podman` for a hard ceiling"
+            "pids limit not enforceable for local host panes on macOS; RLIMIT_NPROC is per-user; use `podman` for a pids ceiling"
                 .to_string(),
         );
     }

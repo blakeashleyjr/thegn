@@ -188,6 +188,13 @@ impl EnforcementRow {
     /// non-host OS column, or JSON output).
     pub fn ceiling_label(&self, probed: Option<CapFacts>) -> String {
         match (self.ceiling, probed) {
+            (CeilingStrength::HostProbed, Some(facts)) if self.os == HostOs::MacOs => {
+                if facts.nice {
+                    "soft (nice/QoS)".to_string()
+                } else {
+                    "none (no cap mechanism)".to_string()
+                }
+            }
             (CeilingStrength::HostProbed, Some(facts)) => match facts.cap() {
                 CpuCap::ScopeHard => "hard (systemd scope)".to_string(),
                 CpuCap::NiceSoft => match facts.soft_reason() {
@@ -254,10 +261,14 @@ fn memory_for(backend: Backend, os: HostOs) -> CeilingStrength {
         | Backend::Apple
         | Backend::Wsl
         | Backend::Systemd => CeilingStrength::Hard,
-        Backend::Bwrap => CeilingStrength::HostProbed,
+        // MemoryMax is coupled to the systemd scope wrapper. This lane does
+        // not have a memory-controller probe, so do not infer memory from the
+        // CPU controller facts.
+        Backend::Bwrap => CeilingStrength::None,
         Backend::None => match os {
-            HostOs::Linux => CeilingStrength::HostProbed,
-            HostOs::MacOs | HostOs::Windows | HostOs::Other => CeilingStrength::None,
+            HostOs::Linux | HostOs::MacOs | HostOs::Windows | HostOs::Other => {
+                CeilingStrength::None
+            }
         },
         Backend::WinJobObject | Backend::WinAppContainer => CeilingStrength::Deferred,
     }
@@ -566,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn seatbelt_reports_no_memory_cap() {
+    fn macos_local_host_reports_no_memory_cap() {
         let host = row(Backend::None, HostOs::MacOs);
         let facts = CapFacts {
             systemd_run: false,
@@ -580,7 +591,19 @@ mod tests {
     }
 
     #[test]
-    fn seatbelt_reports_no_pids_cap() {
+    fn linux_host_toolchain_does_not_infer_memory_from_cpu_probe() {
+        let host = row(Backend::None, HostOs::Linux);
+        let cpu_delegated = CapFacts {
+            systemd_run: true,
+            cgroup_cpu_delegated: true,
+            user_manager: true,
+            nice: true,
+        };
+        assert_eq!(host.memory_label(Some(cpu_delegated)), "none");
+    }
+
+    #[test]
+    fn macos_local_host_reports_no_pids_cap() {
         let host = row(Backend::None, HostOs::MacOs);
         assert_eq!(host.pids, CeilingStrength::None);
     }

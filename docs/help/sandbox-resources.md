@@ -26,26 +26,32 @@ cargo-registry = "/root/.cargo/registry"
 node-modules   = "/root/.npm"
 ```
 
-A process that exceeds the per-pane `memory` cap is killed and the pane stays
-open (the shell survives the out-of-memory kill).
+A process that exceeds the per-pane `memory` cap on a backend with a hard
+memory ceiling is killed and the pane stays open (the shell survives the
+out-of-memory kill). On Linux this is provided by OCI runtimes and a systemd
+scope with the required memory controller.
 
 On macOS, local host panes have a soft CPU priority (`nice -n 10` when
-available), not a CPU ceiling. Memory and pids limits cannot be enforced for
-these panes: `RLIMIT_AS` is not an effective memory ceiling on macOS, and
-`RLIMIT_NPROC` is per-user and would also constrain unrelated processes. A
-configured `memory` or `pids_limit` therefore warns and the pane still launches.
-Use the `apple` or `podman` backend for a hard memory ceiling; Apple's `container`
-backend does not provide a pids limit. `thegn doctor` reports CPU, memory and
-pids enforcement separately.
+available), not a CPU ceiling. `thegn doctor` reports CPU, memory and pids
+enforcement separately.
 
-When `memory` is set, each pane also gets a `memory_high` line (default `85%` of
+On macOS, local host panes have no memory or pids ceiling. `memory`,
+`memory_high`, `memory_swap`, and `pids_limit` do not constrain those panes;
+configured memory and pids limits warn and the pane still launches. Apple's
+`container` backend enforces its VM memory limit but has no pids flag. Use
+`apple` for a hard memory ceiling, or `podman` when a pids ceiling is needed.
+
+When `memory` is set on a backend with cgroup memory enforcement, each pane
+also gets a `memory_high` line (default `85%` of
 `memory`, or an explicit size such as `"20g"`): past it the kernel throttles the
 pane and reclaims its memory before the hard `memory` cap has to kill anything.
-A pane also gets a `memory_swap` cap (default `4g`) so one runaway pane cannot
+The pane also gets a `memory_swap` cap (default `4g`) so one runaway pane cannot
 fill the machine's swap; `"0"` forbids swap and `"off"` leaves it unbounded. Set
-either to `"off"` to disable it. Both apply to interactive panes only, not to
-background or gate jobs, which keep the plain `memory` ceiling. `memory_swap_total`
-puts an aggregate swap cap on the shared `thegn.slice`; it is off by default.
+either to `"off"` to disable it. These apply to interactive panes only, not to
+background or gate jobs, which keep the plain `memory` ceiling.
+`memory_swap_total` puts an aggregate swap cap on the shared `thegn.slice`; it
+is off by default. None of these cgroup guarantees apply to local macOS
+Seatbelt panes.
 Invalid values are ignored (that one limit is not applied).
 
 Named volumes survive container recreation, so a package cache does not

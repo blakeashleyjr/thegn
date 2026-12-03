@@ -165,12 +165,17 @@ SHALL report that it does not apply.
 
 #### Scenario: CPU capping on macOS
 
-- **WHEN** a local host pane or background job is launched on macOS
+- **WHEN** a local host pane is launched on macOS
 - **THEN** its command is prefixed with `nice -n 10` when `nice` is available
-- **AND** `thegn doctor` reports CPU as `soft (nice/QoS)` and memory and pids as
-  `none` for the local host backend
+- **AND** a background job uses `/usr/sbin/taskpolicy -c utility` only when its
+  utility-class probe succeeds, otherwise it uses the `nice` fallback
+- **AND** `thegn doctor` reports CPU as `soft (nice/QoS)` when the mechanism is
+  available and memory and pids as `none` for the local host backend
 - **AND** configured memory and pids limits produce an availability warning,
   not a refused launch
+- **AND** the memory notice recommends `apple` or `podman` for a hard ceiling,
+  while the pids notice recommends `podman` because Apple `container` has no
+  pids flag
 
 #### Scenario: Apple container retains its native resource limits
 

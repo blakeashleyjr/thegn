@@ -475,6 +475,31 @@ pub fn prepare_sandbox_env_with_selection(
     selection: &thegn_core::sandbox_pin::EnvSelection,
     db: Option<&Db>,
 ) -> anyhow::Result<SandboxOutcome> {
+    prepare_sandbox_env_with_selection_on_host_os(
+        cfg,
+        repo_root,
+        worktree,
+        loc,
+        backend_choice,
+        choice_is_explicit,
+        selection,
+        db,
+        thegn_core::sandbox_backend::host_os(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sandbox_env_with_selection_on_host_os(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &str,
+    loc: &GitLoc,
+    backend_choice: Option<&str>,
+    choice_is_explicit: bool,
+    selection: &thegn_core::sandbox_pin::EnvSelection,
+    db: Option<&Db>,
+    host_os: thegn_core::sandbox_backend::HostOs,
+) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
     let generation =
         crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
@@ -1060,7 +1085,7 @@ pub fn prepare_sandbox_env_with_selection(
             }
             warnings.extend(thegn_core::sandbox::local_resource_limit_warnings(
                 &spec,
-                thegn_core::sandbox_backend::host_os(),
+                host_os,
             ));
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
@@ -1450,6 +1475,12 @@ pub fn prepare_sandbox_env_with_selection(
     }
     if let Some(guard) = provisioned.take() {
         guard.commit();
+    }
+    if exec_placement.is_local() && !env_is_remote {
+        let mut host_spec = sandbox::SandboxSpec::default();
+        host_spec.limits = sandbox::SandboxLimits::from(&sb.limits);
+        host_spec.pids_limit = sb.profile.pids_limit();
+        warnings.extend(sandbox::local_resource_limit_warnings(&host_spec, host_os));
     }
     Ok(SandboxOutcome {
         spec: None,
