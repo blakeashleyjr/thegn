@@ -87,18 +87,25 @@ pub struct StatsSampler {
     last_cpu_freq: Option<u64>,
     #[cfg(target_os = "linux")]
     base_cpu: crate::base_cpu::BaseCpu,
-    /// This process's PID — always watched for the daemon/status modal.
+    /// This process's PID, refreshed only while targeted process metrics are enabled.
     self_pid: Pid,
+    /// Targeted process accounting is useful to the telemetry surface, but
+    /// costs a sysinfo refresh for this process and every tracked child.
+    process_metrics_enabled: bool,
+    /// Whether base widget/alert consumers need slow disk, thermal and GPU work.
+    slow_metrics_enabled: bool,
     /// The pane-daemon's PID once the host resolves it (`None` = unknown).
     daemon_pid: Option<Pid>,
+    /// Reused targeted-refresh PID set, sorted and deduplicated in place.
+    pid_scratch: Vec<Pid>,
     /// Per-process CPU usage also needs a delta; primed on the first refresh of
     /// the watched set (reset when the daemon PID changes).
     proc_primed: bool,
     /// Child processes registered as thegn's own (language servers, plugin
     /// hosts, watchers) — see `thegn_core::proc_registry`. The host refreshes
-    /// this each tick via [`StatsSampler::set_tracked`]; the sampler itself has
-    /// no opinion about what belongs, which is what lets a new producer be
-    /// accounted for without changing this crate.
+    /// this while process metrics are enabled via [`StatsSampler::set_tracked`];
+    /// the sampler itself has no opinion about what belongs, which lets a new
+    /// producer be accounted for without changing this crate.
     tracked: Vec<TrackedSpec>,
     /// When the network counters were last read (for bytes/sec).
     prev_net: Instant,
@@ -231,7 +238,10 @@ impl StatsSampler {
             #[cfg(target_os = "linux")]
             base_cpu: crate::base_cpu::BaseCpu::new(),
             self_pid: Pid::from_u32(std::process::id()),
+            process_metrics_enabled: true,
+            slow_metrics_enabled: true,
             daemon_pid: None,
+            pid_scratch: Vec::new(),
             proc_primed: false,
             tracked: Vec::new(),
             prev_net: now,
@@ -265,13 +275,28 @@ impl StatsSampler {
         }
     }
 
+    /// Enable targeted process accounting while a metrics consumer is active.
+    /// Disabling it skips all per-process refreshes until re-enabled; the next
+    /// enabled sample primes CPU deltas again.
+    pub fn set_process_metrics_enabled(&mut self, enabled: bool) {
+        if self.process_metrics_enabled != enabled {
+            self.process_metrics_enabled = enabled;
+            self.proc_primed = false;
+        }
+    }
+
+    /// Enable slow base collectors only while a base-metrics consumer is armed.
+    pub fn set_slow_metrics_enabled(&mut self, enabled: bool) {
+        self.slow_metrics_enabled = enabled;
+    }
+
     /// Point the sampler at the child processes registered as thegn's own
     /// (`thegn_core::proc_registry::tracked()`), as `(pid, group)` pairs.
     ///
-    /// Called every tick — the set is expected to churn as language servers
-    /// start and stop. Only a *change* re-primes the CPU delta, so a steady set
-    /// keeps its history; without that guard a single server starting would
-    /// blank every other child's CPU reading.
+    /// Called while targeted process metrics are enabled — the set can churn as
+    /// language servers start and stop. Only a *change* re-primes the CPU delta,
+    /// so a steady set keeps its history; without that guard a single server
+    /// starting would blank every other child's CPU reading.
     ///
     /// Deliberately takes plain data rather than reading the registry itself:
     /// this crate stays dependency-lean (sysinfo only) and unit-testable with
@@ -309,7 +334,7 @@ impl StatsSampler {
             ..StatsSnapshot::default()
         };
         let now = Instant::now();
-        let slow = self.tick.is_multiple_of(SLOW_EVERY);
+        let slow = self.slow_metrics_enabled && self.tick.is_multiple_of(SLOW_EVERY);
 
         // --- CPU (every tick; needs a delta, so the first sample primes it) ---
         if slow {
@@ -547,10 +572,15 @@ impl StatsSampler {
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
         // not a full process enumeration. CPU is a delta, so the first refresh
         // of the set only primes it (mirrors `cpu_primed`).
-        {
-            let pids = refresh_pid_list(self.self_pid, self.daemon_pid, &self.tracked);
+        if self.process_metrics_enabled {
+            refresh_pid_list_into(
+                &mut self.pid_scratch,
+                self.self_pid,
+                self.daemon_pid,
+                &self.tracked,
+            );
             self.sys.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&pids),
+                ProcessesToUpdate::Some(&self.pid_scratch),
                 true, // remove requested PIDs that exited since the last sample
                 // nothing() keeps tasks on; we never read them.
                 ProcessRefreshKind::nothing()
@@ -610,8 +640,14 @@ impl StatsSampler {
 /// reachable if a still-heartbeating row records a PID the OS has since
 /// recycled onto us. Dropping the duplicate loses nothing: the daemon fields
 /// are read back by PID from the refreshed map, which still holds that entry.
-fn refresh_pid_list(self_pid: Pid, daemon_pid: Option<Pid>, tracked: &[TrackedSpec]) -> Vec<Pid> {
-    let mut pids = vec![self_pid];
+fn refresh_pid_list_into(
+    pids: &mut Vec<Pid>,
+    self_pid: Pid,
+    daemon_pid: Option<Pid>,
+    tracked: &[TrackedSpec],
+) {
+    pids.clear();
+    pids.push(self_pid);
     if let Some(d) = daemon_pid
         && d != self_pid
     {
@@ -624,7 +660,15 @@ fn refresh_pid_list(self_pid: Pid, daemon_pid: Option<Pid>, tracked: &[TrackedSp
     // build could be deduplicated by inspection; a registry fed by independent
     // subsystems cannot — two of them may legitimately name one shared server,
     // and one may name the daemon or the compositor itself.
-    crate::procs::dedup_pids(pids)
+    pids.sort_unstable();
+    pids.dedup();
+}
+
+#[cfg(test)]
+fn refresh_pid_list(self_pid: Pid, daemon_pid: Option<Pid>, tracked: &[TrackedSpec]) -> Vec<Pid> {
+    let mut pids = Vec::with_capacity(tracked.len().saturating_add(2));
+    refresh_pid_list_into(&mut pids, self_pid, daemon_pid, tracked);
+    pids
 }
 
 /// Sum the registered children into one row per group.
@@ -851,6 +895,24 @@ mod tests {
             sorted.dedup();
             assert_eq!(sorted.len(), pids.len(), "duplicate PID in {pids:?}");
         }
+    }
+
+    #[test]
+    fn targeted_pid_scratch_reuses_capacity_and_deduplicates() {
+        let me = Pid::from_u32(42);
+        let mut scratch = Vec::new();
+        refresh_pid_list_into(
+            &mut scratch,
+            me,
+            Some(Pid::from_u32(7)),
+            &[spec(7, "daemon-alias"), spec(42, "self-alias"), spec(9, "worker")],
+        );
+        let capacity = scratch.capacity();
+        assert_eq!(scratch, [Pid::from_u32(7), Pid::from_u32(9), me]);
+
+        refresh_pid_list_into(&mut scratch, me, None, &[spec(9, "worker")]);
+        assert_eq!(scratch, [Pid::from_u32(9), me]);
+        assert_eq!(scratch.capacity(), capacity);
     }
 
     #[test]

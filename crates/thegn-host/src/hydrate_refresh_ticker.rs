@@ -77,6 +77,9 @@ pub(crate) fn spawn_refresh_ticker(
     daemon_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
     stats_interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stats_demand: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    base_stats_demand: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    process_stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Set while a per-container-stats surface is visible; gates the expensive
     // `stats --no-stream` + `system df` container enrichment.
     containers_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -99,10 +102,14 @@ pub(crate) fn spawn_refresh_ticker(
             daemon_slot,
             stats_interval_ms,
             stats_live,
+            stats_demand,
+            base_stats_demand,
+            process_stats_live,
             containers_live,
             container_demand,
             disk_path: Some(disk_path),
             sampler: None,
+            daemon_pid: None,
             last_stats: None,
             delivery: ContainerDelivery::default(),
             last_footprint_tick: None,
@@ -129,6 +136,7 @@ trait TickerIo: Send + 'static {
     fn wait_tick(&mut self, tick: Duration) -> bool;
     fn send_daemon(&mut self) -> Result<bool, ()>;
     fn connection_recovery_due(&self) -> bool;
+    fn stats_demand(&self) -> bool;
     fn send_stats_if_due(&mut self) -> Result<bool, ()>;
     fn container_demand(&self) -> ContainerDemand;
     fn send_containers(&mut self, ticks: u64, demand_rise: bool) -> Result<bool, ()>;
@@ -624,9 +632,11 @@ fn spawn_worker_inner(
                     wake = true;
                 }
             }
-            match io.send_stats_if_due() {
-                Ok(sent) => wake |= sent,
-                Err(()) => break,
+            if io.stats_demand() {
+                match io.send_stats_if_due() {
+                    Ok(sent) => wake |= sent,
+                    Err(()) => break,
+                }
             }
             // No consumer means no listing, backend discovery, or wake. Demand
             // rises are served immediately; otherwise each visible tier keeps
@@ -679,10 +689,14 @@ struct LiveIo {
     daemon_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
     stats_interval_ms: Arc<AtomicU64>,
     stats_live: Arc<AtomicBool>,
+    stats_demand: Arc<AtomicBool>,
+    base_stats_demand: Arc<AtomicBool>,
+    process_stats_live: Arc<AtomicBool>,
     containers_live: Arc<AtomicBool>,
     container_demand: Arc<std::sync::atomic::AtomicU8>,
     disk_path: Option<std::path::PathBuf>,
     sampler: Option<thegn_metrics::StatsSampler>,
+    daemon_pid: Option<u32>,
     last_stats: Option<Instant>,
     delivery: ContainerDelivery,
     last_footprint_tick: Option<u64>,
@@ -760,10 +774,10 @@ impl LiveIo {
         });
         match status {
             Ok(status) => {
-                self.sampler
-                    .as_mut()
-                    .expect("stats primed")
-                    .set_daemon_pid(status.pid);
+                self.daemon_pid = status.pid;
+                if let Some(sampler) = self.sampler.as_mut() {
+                    sampler.set_daemon_pid(status.pid);
+                }
                 Some(status)
             }
             Err(error) => {
@@ -784,18 +798,7 @@ impl TickerIo for LiveIo {
     }
 
     fn prime_stats(&mut self) {
-        let mut sampler =
-            thegn_metrics::StatsSampler::new(self.disk_path.take().expect("one prime"));
-        // Best-effort initial sends preserve the existing startup behavior.
-        let tick = StatsTick::now(sampler.sample());
-        crate::apps::feed_observe_sample(
-            tick.at_ms,
-            &tick.snap,
-            self.stats_interval_ms.load(Ordering::Relaxed).max(500) as f64 / 1000.0,
-        );
-        drop(self.stats_tx.send(tick));
         self.last_stats = Some(Instant::now());
-        self.sampler = Some(sampler);
     }
 
     fn prime_daemon(&mut self) {
@@ -830,24 +833,43 @@ impl TickerIo for LiveIo {
         thegn_core::connectivity::is_offline() && thegn_core::connectivity::should_probe()
     }
 
+    fn stats_demand(&self) -> bool {
+        self.stats_demand.load(Ordering::Relaxed)
+    }
+
     fn send_stats_if_due(&mut self) -> Result<bool, ()> {
+        if !self.stats_demand.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let interval =
             Duration::from_millis(self.stats_interval_ms.load(Ordering::Relaxed).max(500));
         let live = self.stats_live.load(Ordering::Relaxed);
-        if !live && self.last_stats.expect("stats primed").elapsed() < interval {
+        if !live && self.last_stats.is_some_and(|last| last.elapsed() < interval) {
             return Ok(false);
         }
         self.last_stats = Some(Instant::now());
-        let sampler = self.sampler.as_mut().expect("stats primed");
-        sampler.set_tracked(
-            thegn_core::proc_registry::tracked()
-                .into_iter()
-                .map(|tracked| thegn_metrics::TrackedSpec {
-                    pid: tracked.pid,
-                    group: tracked.group.to_string(),
-                })
-                .collect(),
-        );
+        if self.sampler.is_none() {
+            let mut sampler = thegn_metrics::StatsSampler::new(
+                self.disk_path.take().expect("stats demand owns disk path"),
+            );
+            sampler.set_daemon_pid(self.daemon_pid);
+            self.sampler = Some(sampler);
+        }
+        let sampler = self.sampler.as_mut().expect("sampler initialized");
+        sampler.set_slow_metrics_enabled(self.base_stats_demand.load(Ordering::Relaxed));
+        let process_live = self.process_stats_live.load(Ordering::Relaxed);
+        sampler.set_process_metrics_enabled(process_live);
+        if process_live {
+            sampler.set_tracked(
+                thegn_core::proc_registry::tracked()
+                    .into_iter()
+                    .map(|tracked| thegn_metrics::TrackedSpec {
+                        pid: tracked.pid,
+                        group: tracked.group.to_string(),
+                    })
+                    .collect(),
+            );
+        }
         let snap = {
             let _guard = crate::perf::measure(crate::perf::Subsys::Stats);
             sampler.sample()

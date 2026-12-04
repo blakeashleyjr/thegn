@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution \u2014 pools and recovery"
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -656,7 +656,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -756,7 +756,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -3096,6 +3096,19 @@
         }
       ],
       "summary": "Refuse SSH panes without a usable persistence transport, resolve named-host preflights through launch configuration, and parse complete quoted SSH probe records; provider lifecycle verification remains open."
+    },
+    {
+      "change": "the-3051-metrics-demand-cadence",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3051",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Gate base metrics on visible or armed consumers, keep targeted process readings alive at consumer cadence, and reuse targeted PID and cgroup-slice read storage.",
+      "delivered_at": "2026-12-04"
     },
     {
       "change": "the-305b-bind-mount-inode",
