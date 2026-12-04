@@ -1050,6 +1050,18 @@
       "summary": "Bounded nonblocking fallback socket probes remove an unbounded allocator-lock wait; native macOS first-launch race verification remains open."
     },
     {
+      "change": "bound-daemon-footprint",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3052",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bound and document daemon idle resources, with PTY thread and descriptor recovery after session teardown."
+    },
+    {
       "change": "bound-devcontainer-reference-inputs",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -1337,6 +1349,18 @@
         }
       ],
       "summary": "Panel blank rows teach the focused zone's live keys (slice 1 shipped); finer contexts, fading learned chords and a which-key overlay remain."
+    },
+    {
+      "change": "eliminate-idle-event-loop-wakes",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3045",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Audit idle event-loop wake sources and share expiry deadlines; retryable host healing must be demand scheduled."
     },
     {
       "change": "event-driven-worktree-measurements",
@@ -3373,18 +3397,6 @@
       ],
       "summary": "Deleting a worktree stops its pane programs before the folder goes, and refuses the main checkout and Git-locked worktrees up front.",
       "delivered_at": "2026-11-25"
-    },
-    {
-      "change": "eliminate-idle-event-loop-wakes",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3045",
-          "project": "Workspace Product & Observability"
-        }
-      ],
-      "summary": "Audit idle event-loop wake sources and share expiry deadlines; retryable host healing must be demand scheduled."
     }
   ]
 }

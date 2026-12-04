@@ -10,6 +10,37 @@ as pure unit tests that CI does run.
 
 ## Requirements
 
+### Requirement: Daemon idle resources are bounded and recovered after sessions
+
+The default Linux daemon SHALL document its idle process thread bound, including
+the main thread, Tokio worker floor, blocking-worker keep-alive, and background
+threads outside Tokio. The documented inventory SHALL distinguish idle resources
+from per-session resources. After a PTY session exits naturally or is explicitly
+killed, its reader/writer threads, PTY descriptors, and child process SHALL return
+to the pre-session baseline within a bounded settling interval. Daemon termination
+and reader joins SHALL make progress even when ordinary blocking work is queued.
+
+#### Scenario: Idle daemon reaches its documented bound
+
+- **WHEN** the default daemon has completed startup and blocking workers have
+  passed their keep-alive interval
+- **THEN** its process thread count is within the documented idle bound
+- **AND** the inventory identifies the main, Tokio, and daemon-owned background
+  thread classes included in that bound
+
+#### Scenario: Session exits naturally
+
+- **WHEN** a live PTY session's child exits naturally
+- **THEN** the daemon observes session teardown
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
+#### Scenario: Session is explicitly killed
+
+- **WHEN** a live PTY session receives an explicit kill request
+- **THEN** the daemon completes process termination and reader cleanup despite
+  queued blocking work
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
 ### Requirement: The runtime self-profiler is free when off
 
 Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zero cost when disabled, and when enabled it MUST emit a `thegn::perf` rollup with wake-source and per-subsystem CPU attribution plus a wake-storm warning.

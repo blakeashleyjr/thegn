@@ -60,6 +60,16 @@ pub(crate) const SESSION_MIGRATION_FENCE_VERSION_SUFFIX: &str = "+session-migrat
 /// [`thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS`] as live.
 const HEARTBEAT_SECS: u64 = 15;
 
+/// The daemon mostly multiplexes session actors and control sockets; blocking
+/// filesystem/process work uses Tokio's separate blocking pool. Keep the idle
+/// async worker floor independent of the host's available CPU count.
+const DAEMON_RUNTIME_WORKERS: usize = 4;
+
+/// Bound concurrent blocking jobs as well as async workers. Git, database and
+/// process operations can queue behind this limit instead of creating hundreds
+/// of idle Tokio blocking threads.
+const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
+
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
@@ -1536,21 +1546,24 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// and serves until shutdown. Exits 0 immediately if another daemon already
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("daemon runtime")?;
+    let rt = daemon_runtime()?;
     rt.block_on(run(cfg, socket_override, None))
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = daemon_runtime()?;
+    rt.block_on(run(cfg, None, Some(opts)))
+}
+
+fn daemon_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_RUNTIME_WORKERS)
+        .max_blocking_threads(DAEMON_RUNTIME_BLOCKING_THREADS)
         .enable_all()
         .build()
-        .context("daemon runtime")?;
-    rt.block_on(run(cfg, None, Some(opts)))
+        .context("daemon runtime")
 }
 
 async fn run(
@@ -2369,6 +2382,12 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_runtime_uses_the_configured_async_worker_floor() {
+        let runtime = super::daemon_runtime().expect("build daemon runtime");
+        assert_eq!(runtime.metrics().num_workers(), super::DAEMON_RUNTIME_WORKERS);
+    }
+
     use super::*;
 
     #[cfg(unix)]
