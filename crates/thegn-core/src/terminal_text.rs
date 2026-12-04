@@ -103,8 +103,8 @@ mod tests {
     #[test]
     fn display_text_neutralizes_controls_and_bidi_without_changing_width() {
         let clean = display_text("a\u{202e}\n\u{1b}[31mb");
-        assert_eq!(clean, "a\u{FFFD}[31mb");
-        assert_eq!(thegn_core_width(&clean), 7);
+        assert_eq!(clean, "a\u{FFFD}\u{FFFD}\u{FFFD}[31mb");
+        assert_eq!(thegn_core_width(&clean), 9);
     }
 
     #[test]

@@ -506,7 +506,7 @@ mod tests {
         };
         let one = Registration {
             change: "second-change",
-            issue: "THE-20201234",
+            issue: "THE-1000",
             project: "Project",
             delivered_at: None,
             deliver: false,
@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(first, second);
         let lower = Registration {
             change: "first-change",
-            issue: "THE-20261234",
+            issue: "THE-999",
             project: "Project",
             delivered_at: None,
             deliver: false,
@@ -525,7 +525,7 @@ mod tests {
         let index: Value = serde_json::from_str(&sorted.index).expect("valid index");
         assert_eq!(index["entries"][0]["change"], "first-change");
         let issues: Value = serde_json::from_str(&sorted.issues).expect("valid issues");
-        assert_eq!(issues["issues"][0]["issue"], "THE-20201234");
+        assert_eq!(issues["issues"][0]["issue"], "THE-999");
     }
 
     #[test]

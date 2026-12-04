@@ -148,11 +148,12 @@ ci.max_runs
 ci.poll_interval_secs
 ci.provider
 ci.ttl_secs
+# clipboard.allow_pane_writes is a local-only safety choice and has no env override.
+clipboard.allow_pane_writes
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
-clipboard.allow_pane_writes
 clipboard.remote_dir
 confirm_delete
 daemon.enabled

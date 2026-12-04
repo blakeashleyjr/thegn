@@ -109,7 +109,8 @@ file that carries it. Map-valued tables accept any name; legacy sections the
 loader already warns about are not double-reported; an absent layer is
 skipped without comment. The exit code MUST be non-zero when any layer has a
 problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning.
+MUST keep dropping unknown keys with at most a warning, but a failure to
+deserialize the remaining configuration MUST still be reported as an error.
 
 #### Scenario: Typo'd key
 
@@ -133,6 +134,13 @@ MUST keep dropping unknown keys with at most a warning.
 - **WHEN** the main file contains `[sandbox] enabled = "false"`
 - **THEN** the report names the main file and `sandbox.enabled`, including the
   expected and actual types, and the command exits non-zero
+
+#### Scenario: Ignorable unknown key does not hide a load rejection
+
+- **WHEN** a leniently admitted config contains an ignorable unknown top-level
+  key and `[stats] battery_warn = 256`
+- **THEN** validation warns about the unknown key and reports the deserialization
+  failure as an error
 
 ### Requirement: The home-manager module derives from the schema
 

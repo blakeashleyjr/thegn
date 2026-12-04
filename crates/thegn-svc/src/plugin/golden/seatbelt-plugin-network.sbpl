@@ -1,13 +1,15 @@
 (version 1)
 (deny default)
-(allow process-fork)
+(allow process-fork
+)
 (allow signal
     (target same-sandbox)
 )
 (allow process-info*
     (target same-sandbox)
 )
-(allow sysctl-read)
+(allow sysctl-read
+)
 (allow file-read* file-write-data
     (literal "/dev/null")
     (literal "/dev/zero")
@@ -47,7 +49,8 @@
 (allow network-bind
     (local ip "*:*")
 )
-(allow system-socket)
+(allow system-socket
+)
 (allow network-outbound
     (literal "/private/var/run/mDNSResponder")
 )

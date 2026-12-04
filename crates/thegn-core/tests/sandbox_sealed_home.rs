@@ -693,10 +693,13 @@ fn systemd_sealed_without_read_only_root_fails_closed() {
 
 #[test]
 fn sealed_systemd_allowlist_survives_auto_caches_off() {
-    if !thegn_core::testenv::require_or_skip(
-        "systemd-run on PATH",
-        thegn_core::util::have("systemd-run"),
-    ) {
+    let systemd_ready = thegn_core::sandbox_support::classify(
+        Backend::Systemd,
+        &Placement::Local,
+        thegn_core::sandbox_backend::host_os(),
+    )
+    .usable();
+    if !thegn_core::testenv::require_or_skip("a usable Systemd backend", systemd_ready) {
         return;
     }
     let td = fixture();
@@ -711,26 +714,15 @@ fn sealed_systemd_allowlist_survives_auto_caches_off() {
         ..Default::default()
     };
     let loc = thegn_core::remote::GitLoc::Local(h.join("wt"));
-    let Some(spec) = thegn_core::sandbox::resolve_placed(
+    let spec = thegn_core::sandbox::resolve_placed(
         &cfg,
         &loc,
         "t",
         SandboxProfile::Sealed,
         Placement::Local,
-    ) else {
-        assert!(!thegn_core::testenv::require_or_skip(
-            "a resolvable sealed systemd spec",
-            false,
-        ));
-        return;
-    };
-    if spec.backend != Backend::Systemd {
-        assert!(!thegn_core::testenv::require_or_skip(
-            "a working systemd user scope",
-            false,
-        ));
-        return;
-    }
+    )
+    .expect("ready Systemd should resolve a sealed spec");
+    assert_eq!(spec.backend, Backend::Systemd);
     assert!(
         spec.mounts
             .iter()

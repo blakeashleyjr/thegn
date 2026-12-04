@@ -470,6 +470,19 @@ mod tests {
             "key order must not change the signature"
         );
         assert!(canonical_signing_string(1, "x", 10, "c", &a).ends_with(r#"{"a":1,"b":2}"#));
+
+        let nested_a: Value =
+            serde_json::from_str(r#"{"outer":{"z":0,"a":1},"items":[{"y":2,"b":3}]}"#).unwrap();
+        let nested_b: Value =
+            serde_json::from_str(r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#).unwrap();
+        assert_eq!(
+            canonical_signing_string(1, "x", 10, "c", &nested_a),
+            canonical_signing_string(1, "x", 10, "c", &nested_b),
+            "nested object key order must not change the signature"
+        );
+        assert!(canonical_signing_string(1, "x", 10, "c", &nested_a).ends_with(
+            r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#
+        ));
     }
 
     #[test]

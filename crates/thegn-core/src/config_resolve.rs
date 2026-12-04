@@ -156,31 +156,15 @@ pub struct GatedRequest {
 
 impl GatedRequest {
     /// Canonical identity string — stable across whitespace/key-order so a
-    /// stored approval matches a re-read overlay exactly.
+    /// stored approval matches a re-read overlay exactly. `serde_json` emits
+    /// object keys in insertion order, so we build the object with a fixed
+    /// shape.
     pub fn canonical(&self) -> String {
-        let key = serde_json::to_string(&self.key).unwrap_or_default();
-        let value = serde_json::to_string(&canonical_json_value(&self.value)).unwrap_or_default();
         format!(
-            "{{\"key\":{key},\"value\":{value}}}",
+            "{{\"key\":{},\"value\":{}}}",
+            serde_json::to_string(&self.key).unwrap_or_default(),
+            serde_json::to_string(&self.value).unwrap_or_default(),
         )
-    }
-}
-
-fn canonical_json_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(object) => {
-            let mut entries: Vec<_> = object.iter().collect();
-            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-            let mut sorted = serde_json::Map::new();
-            for (key, value) in entries {
-                sorted.insert(key.clone(), canonical_json_value(value));
-            }
-            serde_json::Value::Object(sorted)
-        }
-        serde_json::Value::Array(values) => {
-            serde_json::Value::Array(values.iter().map(canonical_json_value).collect())
-        }
-        scalar => scalar.clone(),
     }
 }
 
