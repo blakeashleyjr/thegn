@@ -146,6 +146,19 @@ pub(crate) fn include_glyph_path(
             .is_some_and(|age| *age <= RECENT_GLYPH_ACTIVITY)
 }
 
+/// Decide whether a worktree needs the directory-existence check before it
+/// can enter a glyph scan. This keeps dormant registry rows out of the
+/// per-hydration filesystem fan-out while retaining visible and live paths.
+pub(crate) fn include_glyph_candidate(
+    path: &str,
+    is_visible: bool,
+    is_live: bool,
+    active_path: Option<&str>,
+    since_active: &std::collections::HashMap<String, Duration>,
+) -> bool {
+    is_visible || is_live || include_glyph_path(path, active_path, since_active)
+}
+
 /// Keep the per-hydration git workload independent of registry size. Prefer
 /// the active row even if candidate ordering places it after stale background
 /// rows; the remaining slot advances through the uncached/stale set as those
@@ -486,6 +499,28 @@ mod tests {
             "/wt/unknown",
             Some(active),
             &since_active
+        ));
+    }
+
+    #[test]
+    fn hidden_inactive_worktrees_skip_directory_checks() {
+        let active = "/wt/active";
+        let since_active = std::collections::HashMap::from([(
+            "/wt/recent".to_owned(),
+            Duration::from_secs(60),
+        )]);
+
+        assert!(!include_glyph_candidate(
+            "/wt/hidden", false, false, Some(active), &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/visible", true, false, Some(active), &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/agent", false, true, Some(active), &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/recent", false, false, Some(active), &since_active
         ));
     }
 
