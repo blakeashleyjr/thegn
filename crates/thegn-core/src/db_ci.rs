@@ -105,7 +105,15 @@ impl Db {
              (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(worktree, run_id, job_id) DO UPDATE SET
-               job_name=?4, head_sha=?5, text=?6, truncated=?7, redacted=?8, fetched_at=?9, context=?10, attempt=?11, redaction_changed=?12",
+               job_name=?4, head_sha=?5, text=?6, truncated=?7, redacted=?8, fetched_at=?9, context=?10, attempt=?11, redaction_changed=?12
+             WHERE ci_log_cache.job_name IS NOT excluded.job_name
+                OR ci_log_cache.head_sha IS NOT excluded.head_sha
+                OR ci_log_cache.text IS NOT excluded.text
+                OR ci_log_cache.truncated IS NOT excluded.truncated
+                OR ci_log_cache.redacted IS NOT excluded.redacted
+                OR ci_log_cache.context IS NOT excluded.context
+                OR ci_log_cache.attempt IS NOT excluded.attempt
+                OR ci_log_cache.redaction_changed IS NOT excluded.redaction_changed",
             params![
                 entry.worktree,
                 entry.run_id,
@@ -455,6 +463,31 @@ mod tests {
                 .context,
             entry.context
         );
+    }
+
+    #[test]
+    fn unchanged_ci_log_keeps_its_write_stamp() {
+        let db = Db::open_memory().unwrap();
+        let entry = CiLogEntry::new("/wt/a", "run", "job", "tests", "log", 10, 1024, 0);
+        db.put_ci_log(&entry).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE ci_log_cache SET fetched_at=-123 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+
+        db.put_ci_log(&entry).unwrap();
+
+        let stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT fetched_at FROM ci_log_cache WHERE worktree='/wt/a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, -123);
     }
 
     #[test]

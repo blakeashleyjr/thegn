@@ -363,7 +363,9 @@ impl NotificationStore for Db {
             r#"INSERT INTO attention_acks(worktree_path,reason,since,episode,acked_at)
                VALUES(?1,?2,?3,?4,?5)
                ON CONFLICT(worktree_path,reason) DO UPDATE SET
-                 since=excluded.since, episode=excluded.episode, acked_at=excluded.acked_at"#,
+                 since=excluded.since, episode=excluded.episode, acked_at=excluded.acked_at
+               WHERE attention_acks.since IS NOT excluded.since
+                  OR attention_acks.episode IS NOT excluded.episode"#,
             params![worktree_path, reason, since, episode as i64, util::now()],
         )?;
         Ok(())
@@ -418,7 +420,11 @@ impl NotificationStore for Db {
                VALUES(?1,?2,?3,?4,?5)
                ON CONFLICT(session) DO UPDATE SET
                  worktree_path=excluded.worktree_path, title=excluded.title,
-                 body=excluded.body, since=excluded.since"#,
+                 body=excluded.body, since=excluded.since
+               WHERE session_attention.worktree_path IS NOT excluded.worktree_path
+                  OR session_attention.title IS NOT excluded.title
+                  OR session_attention.body IS NOT excluded.body
+                  OR session_attention.since IS NOT excluded.since"#,
             params![a.session, a.worktree_path, a.title, a.body, a.since],
         )?;
         Ok(())
@@ -1399,6 +1405,47 @@ impl Db {
 mod tests {
     use super::*;
     use crate::store::NotificationStore;
+
+    #[test]
+    fn unchanged_attention_state_does_not_rewrite_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_attention_ack("/wt/a", "ci", Some(10), 7).unwrap();
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 10,
+        })
+        .unwrap();
+        db.conn()
+            .execute("UPDATE attention_acks SET acked_at=-123", [])
+            .unwrap();
+        db.conn()
+            .execute("UPDATE session_attention SET since=-123", [])
+            .unwrap();
+
+        db.put_attention_ack("/wt/a", "ci", Some(10), 7).unwrap();
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 10,
+        })
+        .unwrap();
+
+        let acked_at: i64 = db
+            .conn()
+            .query_row("SELECT acked_at FROM attention_acks", [], |row| row.get(0))
+            .unwrap();
+        let since: i64 = db
+            .conn()
+            .query_row("SELECT since FROM session_attention", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(acked_at, -123);
+        assert_eq!(since, -123);
+    }
 
     #[test]
     fn direct_notification_store_put_assigns_stage_artifact_identity() {

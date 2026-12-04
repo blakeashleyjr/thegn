@@ -1886,7 +1886,8 @@ impl Db {
         self.conn().execute(
             "INSERT INTO worktree_titles (worktree, last_title, updated_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(worktree) DO UPDATE SET last_title=?2, updated_at=?3",
+             ON CONFLICT(worktree) DO UPDATE SET last_title=?2, updated_at=?3
+             WHERE worktree_titles.last_title IS NOT excluded.last_title",
             params![worktree, title, util::now()],
         )?;
         Ok(())
@@ -3205,6 +3206,51 @@ mod tests {
         // Empty titles are skipped by the bulk load (they'd add no sidebar value).
         db.set_worktree_window_title("/wt/c", "").unwrap();
         assert!(!db.all_worktree_titles().unwrap().contains_key("/wt/c"));
+    }
+
+    #[test]
+    fn unchanged_worktree_title_and_disk_usage_keep_their_write_stamps() {
+        use crate::store::WorktreeAuxStore;
+
+        let db = Db::open_memory().unwrap();
+        db.set_worktree_window_title("/wt/a", "editor — main.rs")
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 4096, 1024).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_titles SET updated_at=-123 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_disk SET fetched_at=-123 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+
+        db.set_worktree_window_title("/wt/a", "editor — main.rs")
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 4096, 1024).unwrap();
+
+        let title_stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM worktree_titles WHERE worktree='/wt/a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let disk_stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT fetched_at FROM worktree_disk WHERE worktree='/wt/a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title_stamp, -123);
+        assert_eq!(disk_stamp, -123);
     }
 
     #[test]
