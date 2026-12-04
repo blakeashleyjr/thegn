@@ -349,9 +349,17 @@ fn discover_root<F>(
         tracing::debug!(target: "thegn::worktree", root = %root.display(), "worktree directory metadata unavailable; discovery will retry");
         return;
     };
-    if cache
-        .get(root)
-        .is_some_and(|previous| previous.worktrees_dir == worktrees_stamp)
+    if let Some(previous) = cache.get(root)
+        && previous.worktrees_dir == worktrees_stamp
+        && previous.entries.iter().all(|entry| {
+            entry
+                .id
+                .file_name()
+                .is_some_and(|name| {
+                    metadata(&worktrees_dir.join(name).join("locked")).ok()
+                        == Some(entry.locked.clone())
+                })
+        })
     {
         return;
     }

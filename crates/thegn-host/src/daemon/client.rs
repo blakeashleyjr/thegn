@@ -428,7 +428,7 @@ fn watch_socket_parent(
     let mut watcher = notify::RecommendedWatcher::new(
         move |result: notify::Result<notify::Event>| {
             if result.is_ok() {
-                drop(ready_tx.try_send(()));
+                let _ = ready_tx.try_send(());
             }
         },
         notify::Config::default(),

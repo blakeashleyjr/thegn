@@ -71,6 +71,10 @@ pub(crate) fn create_private_file_new(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only Linux proc metadata helper runs off the event loop"
+)]
 pub(crate) fn proc_process_metadata(
     pid: u32,
 ) -> Option<(std::process::Output, std::process::Output)> {

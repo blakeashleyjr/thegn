@@ -1122,6 +1122,8 @@ mod landed_row_tests {
                 wt.to_str().unwrap(),
             ],
         );
+        std::fs::write(wt.join("feature.txt"), "feature change").unwrap();
+        git(&wt, &["add", "feature.txt"]);
         git(
             &wt,
             &[

@@ -593,7 +593,9 @@ mod tests {
     #[test]
     fn byte_cap_drops_notifications_and_rejects_requests_but_keeps_exit() {
         let inbox = PluginInbox::default();
-        let payload = "x".repeat(1_000_000);
+        // The current app-view shape carries the status in both `app` and
+        // `view`, so each notification is just over 1 MiB on the wire.
+        let payload = "x".repeat(500_000);
         for index in 0..8 {
             assert_eq!(
                 inbox.push(

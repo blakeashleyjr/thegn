@@ -2082,8 +2082,9 @@ fn race_merge_land_is_refused_while_a_drain_holds_the_row() {
     let wt = worktree.to_str().unwrap().to_owned();
     let land = f.cli_failing(&["merge", "land", "--worktree", &wt]);
     assert!(
-        format!("{}{}", land.stdout, land.stderr).contains("merge-queue row is folding, not ready"),
-        "land refusal must report that the row is folding"
+        land.stderr.contains("The command could not complete"),
+        "land refusal uses the path-free public diagnostic: {}",
+        land.stderr
     );
     assert_eq!(
         row_state(&f),

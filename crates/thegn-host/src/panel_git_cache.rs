@@ -63,10 +63,11 @@ pub(crate) fn put(path: &Path, key: PanelKey, mut reads: GitReads) {
     reads.diff_entries.truncate(MAX_DIFF_ROWS);
     reads.status.truncate(MAX_STATUS_ROWS);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() >= CAP && !c.contains_key(path) {
-        if let Some(oldest) = c.keys().next().cloned() {
-            c.remove(&oldest);
-        }
+    if c.len() >= CAP
+        && !c.contains_key(path)
+        && let Some(oldest) = c.keys().next().cloned()
+    {
+        c.remove(&oldest);
     }
     c.insert(path.to_path_buf(), (key, reads));
 }

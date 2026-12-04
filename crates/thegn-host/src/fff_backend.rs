@@ -25,10 +25,11 @@ fn insert_root(
     root: &Path,
     value: Arc<Vec<String>>,
 ) {
-    if !registry.contains_key(root) && registry.len() >= MAX_ROOTS {
-        if let Some(oldest) = registry.keys().next().cloned() {
-            registry.remove(&oldest);
-        }
+    if !registry.contains_key(root)
+        && registry.len() >= MAX_ROOTS
+        && let Some(oldest) = registry.keys().next().cloned()
+    {
+        registry.remove(&oldest);
     }
     registry.insert(root.to_path_buf(), value);
 }

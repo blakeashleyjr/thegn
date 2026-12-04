@@ -30,10 +30,11 @@ pub(crate) const BRANCH_CACHE_TTL: Duration = Duration::from_secs(5);
 const CACHE_CAPACITY: usize = 64;
 
 fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
-    if !cache.contains_key(path) && cache.len() >= CACHE_CAPACITY {
-        if let Some(oldest) = cache.keys().next().cloned() {
-            cache.remove(&oldest);
-        }
+    if !cache.contains_key(path)
+        && cache.len() >= CACHE_CAPACITY
+        && let Some(oldest) = cache.keys().next().cloned()
+    {
+        cache.remove(&oldest);
     }
 }
 

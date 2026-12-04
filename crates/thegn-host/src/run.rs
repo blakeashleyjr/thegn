@@ -13241,7 +13241,7 @@ async fn event_loop<T: Terminal>(
                                 let gen2 = ps.search_gen;
                                 let deadline = ps
                                     .file_search_deadline()
-                                    .unwrap_or_else(|| std::time::Instant::now());
+                                    .unwrap_or_else(std::time::Instant::now);
                                 if deadline <= std::time::Instant::now() {
                                     let _ = ps.result_tx.send(
                                         crate::search_everywhere::AsyncSearchResult::ProviderPartial {

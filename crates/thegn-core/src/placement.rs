@@ -1101,8 +1101,7 @@ mod tests {
             "# Decode ssh's single remote command argument, then run the remote\n",
             "# script without a login shell that could source host startup files.\n",
             "remote_command=$1\n",
-            "eval \"set -- $remote_command\"\n",
-            "exec /bin/sh -c \"$3\"\n",
+            "exec /bin/sh -c \"$remote_command\"\n",
         );
         if write_fake(&mosh, mosh_script).is_err()
             || write_fake(

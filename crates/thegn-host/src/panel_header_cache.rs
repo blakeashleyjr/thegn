@@ -131,10 +131,12 @@ pub(crate) fn merge_lists(
     if incoming.len() > MAX_INCOMING_ROWS {
         incoming = incoming.into_iter().take(MAX_INCOMING_ROWS).collect();
     }
-    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY && any_success {
-        if let Some(oldest) = map.keys().next().cloned() {
-            map.remove(&oldest);
-        }
+    if !map.contains_key(path)
+        && map.len() >= CACHE_CAPACITY
+        && any_success
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
     }
     if any_success {
         let row = map.entry(path.to_string()).or_default();
@@ -194,10 +196,12 @@ pub(crate) fn merge_header(
         Err(()) => prior.merge.clone(),
     };
 
-    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY && any_success {
-        if let Some(oldest) = map.keys().next().cloned() {
-            map.remove(&oldest);
-        }
+    if !map.contains_key(path)
+        && map.len() >= CACHE_CAPACITY
+        && any_success
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
     }
     if any_success {
         map.insert(

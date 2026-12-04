@@ -6461,11 +6461,10 @@ mod tests {
 
         let error = svc.open(spec).await.expect_err("roster is mandatory");
         assert!(matches!(&error, ControlError::Conflict(_)), "{error:?}");
-        let detail = format!("{error:#}");
-        assert!(
-            detail.contains("confined native launch roster row is unavailable"),
-            "{detail}"
-        );
+        // The public conflict response is deliberately generic; the typed
+        // conflict plus the empty session list proves refusal happened before
+        // spawn without exposing roster/database details.
+        assert!(format!("{error:#}").contains("could not complete"));
         assert!(svc.list_sessions().await.unwrap().is_empty());
     }
 

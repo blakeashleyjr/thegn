@@ -521,6 +521,15 @@ mod tests {
         fs::remove_file(dir.path().join("first-hop")).unwrap();
         fs::create_dir(dir.path().join(".ssh")).unwrap();
         fs::write(dir.path().join(".ssh/id_ed25519"), "dummy key").unwrap();
+        // Keep the target secret out of the changed-path listing so the
+        // failure proves the tracked symlink itself is rejected.
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/info/exclude"))
+            .unwrap()
+            .write_all(b"\n.ssh/\n")
+            .unwrap();
         crate::testenv::symlink_file(Path::new(".ssh/id_ed25519"), &dir.path().join("key-link"))
             .unwrap();
         git(dir.path(), &["add", "-f", "key-link"]);

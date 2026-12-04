@@ -30,6 +30,7 @@
     (subpath "/private/var/db/dyld")
     (subpath "/sbin")
     (subpath "/tmp/a\"b\\c")
+    (subpath "/tmp/write grant")
     (subpath "/usr/bin")
     (subpath "/usr/lib")
     (subpath "/usr/libexec")

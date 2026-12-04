@@ -442,7 +442,13 @@ mod spec {
         )
         .unwrap();
         let json = serde_json::json!({
-            "rows": [{"kind": "issue", "provider": "linear", "number": "THE-1", "url": "https://linear.app/acme/issue/THE-1"}],
+            "rows": [{
+                "group": "assigned",
+                "kind": "issue",
+                "provider": "linear",
+                "number": "THE-1",
+                "url": "https://linear.app/acme/issue/THE-1"
+            }],
             "note": "",
             "source_repo": origin,
             "cache_version": 1

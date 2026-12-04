@@ -21,6 +21,7 @@ fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, pr
         "same command accepts a regular configuration source: {args:?}: {}",
         control.stderr
     );
+    std::fs::remove_file(regular_config).unwrap();
 }
 
 fn assert_fifo_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, profile: bool) {

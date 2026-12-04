@@ -874,6 +874,7 @@ pub(crate) fn prune_stale_worktree_groups(
 ///
 /// The `bool` is true when the session was freshly SEEDED (first launch / new
 /// workspace) rather than resurrected — the launch splash shows only then.
+#[cfg(test)]
 pub(crate) fn load_or_seed_session(
     cwd: &std::path::Path,
     cfg: &thegn_core::config::Config,
@@ -3654,7 +3655,7 @@ fn build_panel_with_loc(
         let h_branch = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
             crate::git_handle::get()
-                .current_branch(&loc)
+                .current_branch(loc)
                 .map_err(|_| ())
         });
         // diff + the semantic entity summary share the diff result and need only
@@ -3664,7 +3665,7 @@ fn build_panel_with_loc(
                 return (c.diff_entries.clone(), c.entities.clone(), true);
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            let diff = crate::git_handle::get().diff_files(&loc, "HEAD");
+            let diff = crate::git_handle::get().diff_files(loc, "HEAD");
             if diff.is_err() {
                 reads_ok.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3673,7 +3674,7 @@ fn build_panel_with_loc(
             if matches!(loc, GitLoc::Local(_)) {
                 entries.retain(|entry| !crate::git_watch::is_panel_excluded_rel(&entry.path));
             }
-            let entities = crate::hydrate_semantic::compute_entity_summary(&loc, &entries);
+            let entities = crate::hydrate_semantic::compute_entity_summary(loc, &entries);
             (entries, entities, diff_ok)
         });
         let h_status = s.spawn(|| {
@@ -3681,7 +3682,7 @@ fn build_panel_with_loc(
                 return Ok(c.status.clone());
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            let status = crate::git_handle::get().status(&loc);
+            let status = crate::git_handle::get().status(loc);
             if status.is_err() {
                 reads_ok.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3693,7 +3694,7 @@ fn build_panel_with_loc(
         });
         let h_ahead = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            crate::git_handle::get().ahead_behind(&loc).map_err(|_| ())
+            crate::git_handle::get().ahead_behind(loc).map_err(|_| ())
         });
         // While a merge/rebase is live, the working tree/index carries the whole
         // incoming diff staged, so the changes list is dominated by files the
@@ -3705,10 +3706,10 @@ fn build_panel_with_loc(
         // run twice per hydration).
         let h_merge = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            let merge = crate::git_handle::get().merge_state(&loc);
+            let merge = crate::git_handle::get().merge_state(loc);
             let incoming = match &merge {
                 Ok(Some(mi)) => crate::git_handle::get()
-                    .diff_files(&loc, &format!("HEAD...{}", mi.kind.head_ref()))
+                    .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
                     .map(|entries| {
                         entries
                             .into_iter()
@@ -3726,7 +3727,7 @@ fn build_panel_with_loc(
                 return reused_stash_count(c.stash_count);
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            crate::git_handle::get().stash_count(&loc)
+            crate::git_handle::get().stash_count(loc)
         });
         // Section-gated heavy reads: spawned only when their section is open, so
         // an idle panel pays nothing. The branch PR-badge join is DB-backed and
@@ -3735,7 +3736,7 @@ fn build_panel_with_loc(
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
                 crate::git_handle::get()
-                    .log_graph(&loc, log_n)
+                    .log_graph(loc, log_n)
                     .map_err(|_| ())
             })
         });
@@ -3745,14 +3746,14 @@ fn build_panel_with_loc(
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
                 crate::git_handle::get()
-                    .branches_full(&loc)
+                    .branches_full(loc)
                     .map_err(|error| error.to_string())
             })
         });
         let h_stashes = want_stashes.then(|| {
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-                crate::git_handle::get().stash_list(&loc).map_err(|error| {
+                crate::git_handle::get().stash_list(loc).map_err(|error| {
                     error
                         .to_string()
                         .lines()
@@ -3870,7 +3871,7 @@ fn build_panel_with_loc(
         &loc.origin_url().unwrap_or_default(),
     );
 
-    let checkout_scope = thegn_core::forge::checkout::checkout_scope(&loc).ok();
+    let checkout_scope = thegn_core::forge::checkout::checkout_scope(loc).ok();
     // The typed PR cache: summary + checks + review threads + issues.
     if let Ok(Some((json, _))) = db.get_pr_cache(&cache_key)
         && let Ok(cached) = serde_json::from_str::<thegn_core::forge::model::PrPanel>(&json)
@@ -3917,7 +3918,7 @@ fn build_panel_with_loc(
     if let Some((json, cached_branch, fetched_at)) = cached_ci_entry {
         foreign_ci_note = thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch);
         if foreign_ci_note.is_none() {
-            let current_ci_context = crate::ci_refresh::reader_cache_context(&loc, &app_cfg.ci);
+            let current_ci_context = crate::ci_refresh::reader_cache_context(loc, &app_cfg.ci);
             match crate::ci_refresh::cached_runs_for_reader(&json, current_ci_context.as_deref()) {
                 Ok(Some(mut cache)) => {
                     cache.runs.retain(|run| {

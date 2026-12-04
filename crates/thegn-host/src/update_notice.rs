@@ -49,10 +49,12 @@ impl ReleaseSource for GithubRelease {
     }
 }
 
+#[cfg(test)]
 fn fetch_latest(url: &str) -> Result<String, ()> {
     fetch_latest_with_timeout(url, Duration::from_secs(5))
 }
 
+#[cfg(test)]
 fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()> {
     let result = fetch_latest_with_etag(url, timeout, None)?;
     result.latest.ok_or(())
@@ -115,6 +117,7 @@ fn spawn_check(enabled: bool, check: impl FnOnce() + Send + 'static) {
     }
 }
 
+#[cfg(test)]
 fn latest_at(url: &str) -> Result<String, ()> {
     fetch_latest(url)
 }
