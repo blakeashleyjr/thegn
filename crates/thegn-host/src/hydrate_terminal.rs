@@ -58,8 +58,8 @@ pub(crate) fn active_backend(db: &Db, path: &str, _cfg_backend: SandboxBackend) 
 /// whose row isn't loaded yet (treated as a local shell). Local shells show an
 /// explicit `[local]` chip plus their `(backend)` when sandboxed; remote
 /// terminals show the transport `[ssh]`/`[mosh]` with the host as the detail
-/// label. The backend is filtered with the same rule as the sidebar detail line
-/// and `tabbar_env::env_chips` (empty/`none` → empty, `host` → warning chip).
+/// label. The observed backend is passed through to `tabbar_env::env_chips`,
+/// which renders a warning chip for `host` and `none` observations.
 pub(crate) fn terminal_env(row: Option<&TerminalRow>) -> (Option<String>, Option<String>, String) {
     let Some(row) = row else {
         // Not yet persisted: a fresh terminal is a local shell until told otherwise.
@@ -69,13 +69,8 @@ pub(crate) fn terminal_env(row: Option<&TerminalRow>) -> (Option<String>, Option
         crate::sidebar::terminal_host(&row.connection_string, &row.kind);
     if is_local {
         // The OBSERVED containment, never `row.sandbox_backend` (the pick): a
-        // pick that resolved to a bare host shell must not render as a sandbox.
-        let backend = row.observed_backend.trim();
-        let backend = if backend.is_empty() || matches!(backend, "none" | "host") {
-            String::new()
-        } else {
-            backend.to_string()
-        };
+        // pick that resolved to a bare host shell must show the host warning.
+        let backend = row.observed_backend.trim().to_string();
         return (Some("local".into()), Some("local".into()), backend);
     }
     // Remote: the transport verb is the terse chip; the host is the detail label.
@@ -124,12 +119,10 @@ mod tests {
     fn local_uncontained_shows_local_no_backend() {
         // The reported bug: a local uncontained terminal must read `[local]`,
         // never inherit the workspace/global default provider env.
-        for sandbox in ["", "host", "none"] {
-            let (kind, label, backend) = terminal_env(Some(&row("local", "", sandbox)));
-            assert_eq!(kind.as_deref(), Some("local"), "sandbox={sandbox:?}");
-            assert_eq!(label.as_deref(), Some("local"), "sandbox={sandbox:?}");
-            assert_eq!(backend, "", "sandbox={sandbox:?}");
-        }
+        let (kind, label, backend) = terminal_env(Some(&row("local", "", "")));
+        assert_eq!(kind.as_deref(), Some("local"));
+        assert_eq!(label.as_deref(), Some("local"));
+        assert_eq!(backend, "");
     }
 
     #[test]
@@ -141,17 +134,22 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_that_degraded_to_the_host_never_shows_as_contained() {
+    fn a_pick_that_degraded_to_the_host_shows_warning_and_keeps_pick() {
         // THE reported bug: a terminal created with an explicit rootless-podman
         // pick, on a host with no podman machine running, spawned a bare shell
         // and still displayed `podman-rootless`. The chip reads what the launch
-        // entered, so it must now read empty (host) while the pick survives in
+        // entered, so it must now read `host` while the pick survives in
         // `sandbox_backend` for the next resolution.
         let r = picked_vs_observed("local", "", "podman-rootless", "host");
         let (kind, label, backend) = terminal_env(Some(&r));
         assert_eq!(kind.as_deref(), Some("local"));
         assert_eq!(label.as_deref(), Some("local"));
-        assert_eq!(backend, "", "a host shell must never display a container");
+        assert_eq!(backend, "host");
+        let model = crate::chrome::FrameModel {
+            active_sandbox_backend: backend,
+            ..Default::default()
+        };
+        assert_eq!(crate::tabbar_env::env_chips(&model), ["(host!)"]);
         assert_eq!(
             r.sandbox_backend, "podman-rootless",
             "the pick must survive so a later launch can honour it"

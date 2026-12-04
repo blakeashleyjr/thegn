@@ -1138,10 +1138,18 @@ mod landed_row_tests {
             Some(thegn_core::remote::GitLoc::Local(wt.clone())),
         );
         let (_, _, outcome, _) = overridden.expect("local provider override skips lookup");
-        assert!(matches!(
-            outcome,
-            super::AttemptOutcome::GateError { .. }
-        ));
+        let super::AttemptOutcome::GateError {
+            reason,
+            phase,
+            class,
+            ..
+        } = outcome
+        else {
+            panic!("disabled gate override must reach the gate decision: {outcome:?}");
+        };
+        assert_eq!(phase, super::GatePhase::Gate);
+        assert_eq!(class, super::GateErrorClass::SetupFailed);
+        assert!(reason.contains("merge gate is disabled"), "{reason}");
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
     }
 

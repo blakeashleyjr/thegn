@@ -1246,7 +1246,7 @@ mod tests {
             let text = format!("a{ch}b");
             assert_eq!(
                 crate::chrome_text::chrome_safe_text(&text),
-                text.replace(ch, '\u{FFFD}'),
+                text.replace(ch, "\u{FFFD}"),
                 "chrome policy diverged for U+{:04X}",
                 ch as u32
             );

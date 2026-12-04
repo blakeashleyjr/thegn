@@ -484,7 +484,7 @@ mod tests {
             .collect();
         assert_eq!(args[4], "title\u{FFFD}forged\u{FFFD}");
         assert_eq!(args[5], "branch\u{FFFD}\u{FFFD}forged\u{FFFD}");
-        assert_eq!(thegn_core::ui_text::text_cells(&args[4]), 12);
+        assert_eq!(thegn_core::ui_text::text_cells(&args[4]), 13);
     }
 
     #[cfg(unix)]

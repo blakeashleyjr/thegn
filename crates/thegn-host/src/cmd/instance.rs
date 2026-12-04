@@ -541,10 +541,19 @@ mod tests {
         let command = target.command_with_env(OsStr::new("true"), &[], &inherited);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         for key in names {
-            if matches!(key, "THEGN_BIN" | "THEGN_CONFIG_DIR") {
-                continue;
+            match key {
+                "THEGN_BIN" => assert_eq!(
+                    vars.get(OsStr::new(key)),
+                    Some(&Some(target.binary.as_os_str())),
+                    "{key}"
+                ),
+                "XDG_STATE_HOME" => assert_eq!(
+                    vars.get(OsStr::new(key)),
+                    Some(&Some(Path::new("account-home/.local/state").as_os_str())),
+                    "{key}"
+                ),
+                _ => assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}"),
             }
-            assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}");
         }
     }
 
@@ -582,29 +591,37 @@ mod tests {
             } else {
                 home.join(".config/thegn-dev")
             };
+            let state_home = if instance == Instance::Stable {
+                home.join(".local/state")
+            } else {
+                home.join(".thegn-devel/state")
+            };
+            const STATE_HOME_KEY: &str = "XDG_STATE_HOME";
+            const DEV_HOME_KEY: &str = "THEGN_DIR";
             for (key, expected_value) in [
                 ("THEGN_CONFIG_DIR", config_dir),
-                ("XDG_STATE_HOME", home.join(".thegn-devel/state")),
-                ("THEGN_DIR", home.join(".thegn-devel/home")),
+                (STATE_HOME_KEY, state_home),
+                (DEV_HOME_KEY, home.join(".thegn-devel/home")),
                 ("THEGN_NO_MIGRATE", PathBuf::from("1")),
                 ("THEGN_CHANNEL", PathBuf::from("dev")),
             ] {
+                let expected = if instance == Instance::Stable
+                    && matches!(key, "THEGN_DIR" | "THEGN_NO_MIGRATE" | "THEGN_CHANNEL")
+                {
+                    None
+                } else {
+                    Some(expected_value.as_path())
+                };
                 assert_eq!(
                     vars[OsStr::new(key)].map(Path::new),
-                    (instance == Instance::Dev).then_some(expected_value.as_path()),
+                    expected,
                     "{key}"
                 );
             }
-            if instance == Instance::Stable {
-                assert_eq!(
-                    vars[OsStr::new("THEGN_CONFIG_DIR")],
-                    Some(home.join(".config/thegn").as_os_str())
-                );
-                assert_eq!(
-                    vars[OsStr::new("XDG_STATE_HOME")],
-                    Some(home.join(".local/state").as_os_str())
-                );
-            }
+            assert_eq!(
+                vars[OsStr::new("THEGN_BIN")],
+                Some(target.binary.as_os_str())
+            );
             assert_eq!(vars.get(OsStr::new("THEGN_SANDBOX")), Some(&None));
             assert!(!vars.contains_key(OsStr::new("XDG_RUNTIME_DIR")));
         }
@@ -711,9 +728,9 @@ mod tests {
             [
                 home.path().to_str().unwrap(),
                 target.binary.to_str().unwrap(),
+                home.path().join(".config/thegn").to_str().unwrap(),
                 "",
-                "",
-                "",
+                home.path().join(".local/state").to_str().unwrap(),
                 "",
                 "",
                 literal,

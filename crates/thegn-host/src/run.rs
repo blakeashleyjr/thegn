@@ -6973,20 +6973,10 @@ pub(crate) fn persist_session_layout(session: &mut crate::session::Session, pane
 }
 
 fn terminal_input_was_lost(error: &anyhow::Error) -> bool {
-    let Some(io_error) = error.root_cause().downcast_ref::<std::io::Error>() else {
-        return false;
-    };
-    if io_error.kind() == std::io::ErrorKind::UnexpectedEof {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        io_error.raw_os_error() == Some(libc::EIO)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(crate::platform::terminal_input_error_is_lost)
 }
 
 fn detach_after_terminal_loss(

@@ -1120,9 +1120,12 @@ fn map_dispatch_status_error(error: anyhow::Error) -> ControlError {
     ControlError::Internal(error)
 }
 
-/// `with_db` error mapping: a report refused because its run was republished
-/// is a precondition failure the worker can act on, not an internal error.
+/// `with_db` errors with caller-actionable refusal kinds stay conflicts or
+/// preconditions; other database details remain private internal failures.
 fn map_with_db_error(error: anyhow::Error) -> ControlError {
+    if error.downcast_ref::<MissingConfinedRoster>().is_some() {
+        return ControlError::Conflict(error.to_string());
+    }
     if error
         .downcast_ref::<thegn_core::db::ReportRunChanged>()
         .is_some()
@@ -1267,9 +1270,7 @@ fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()
         thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id),
         "confined native launch origin is not a Lead rule"
     );
-    let dispatch = db
-        .get_dispatch(env_row)?
-        .context("confined native launch roster row is unavailable")?;
+    let dispatch = db.get_dispatch(env_row)?.ok_or(MissingConfinedRoster)?;
     anyhow::ensure!(
         dispatch.agent_name == agent.agent.trim() && dispatch.worktree_path == worktree,
         "confined native launch roster row does not own this agent and worktree"
@@ -1288,6 +1289,17 @@ fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct MissingConfinedRoster;
+
+impl std::fmt::Display for MissingConfinedRoster {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("confined native launch roster row is unavailable")
+    }
+}
+
+impl std::error::Error for MissingConfinedRoster {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundRowKind {
@@ -6346,9 +6358,10 @@ mod tests {
         });
 
         let error = svc.open(spec).await.expect_err("roster is mandatory");
+        assert!(matches!(&error, ControlError::Conflict(_)), "{error:?}");
         let detail = format!("{error:#}");
         assert!(
-            detail.contains("roster") || detail.contains("dispatch"),
+            detail.contains("confined native launch roster row is unavailable"),
             "{detail}"
         );
         assert!(svc.list_sessions().await.unwrap().is_empty());

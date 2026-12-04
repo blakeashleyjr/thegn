@@ -920,6 +920,35 @@ pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::F
         .open(path)
 }
 
+/// Create a new owner-only file without replacing an existing path.
+pub fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Whether a terminal input error means the terminal has been lost.
+pub fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof || error.raw_os_error() == Some(libc::EIO)
+}
+
+#[cfg(test)]
+mod terminal_input_error_tests {
+    #[test]
+    fn eio_marks_terminal_input_as_lost() {
+        let error = std::io::Error::from_raw_os_error(libc::EIO);
+        assert!(super::terminal_input_error_is_lost(&error));
+    }
+}
+
+/// Whether a Unix-domain socket currently accepts a connection.
+pub fn unix_socket_live(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
 /// Open (creating, mode `0600`, never truncating) an advisory-lock file.
 pub fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1607,7 +1636,10 @@ mod remote_credential_tests {
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(script)
-            .env("HOME", temp.path())
+            .envs(thegn_core::testenv::state_env_for(
+                thegn_core::sandbox_backend::host_os(),
+                temp.path(),
+            ))
             .output()
             .unwrap();
         assert!(output.status.success());

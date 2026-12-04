@@ -962,7 +962,7 @@ mod tests {
         let mut rec = Recording::from_config(&replay_cfg(2 * 1024 * 1024), 24, 80);
         let epoch = rec.epoch;
         for _ in 0..20_001 {
-            rec.record_resize(24, 80, epoch);
+            rec.record_resize(1, 1, epoch);
         }
         let snapshot = rec.search_snapshot();
         assert_eq!(snapshot.events.len(), rec.events.len());

@@ -1312,12 +1312,16 @@ mod usage_actions_regressions {
                 .expect("a bar cell")
         };
         let hot = UsageConfig {
+            enabled: true,
             warn_percent: 60.0,
             ..UsageConfig::default()
         };
         assert_eq!(bar_tone(&hot), Tok::Hue(Hue::Amber), "70% at warn 60");
         assert_eq!(
-            bar_tone(&UsageConfig::default()),
+            bar_tone(&UsageConfig {
+                enabled: true,
+                ..UsageConfig::default()
+            }),
             Tok::Hue(Hue::Green),
             "70% at the 75/90 defaults"
         );

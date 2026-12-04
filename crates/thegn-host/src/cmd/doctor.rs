@@ -2937,8 +2937,7 @@ fn daemon_health(cfg: &Config) -> (&'static str, Option<String>) {
 
 fn daemon_endpoint_live(cfg: &Config) -> bool {
     let socket = crate::daemon::socket_path(&cfg.daemon);
-    #[cfg(unix)]
-    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    if crate::platform::unix_socket_live(&socket) {
         return true;
     }
     crate::daemon::legacy_socket_state() == crate::daemon::LegacySocketState::Live
@@ -8183,7 +8182,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_env_lines_without_runtime_names_backend_none() {
+    fn ssh_env_lines_configured_none_backend_suppresses_runtime_recommendation() {
         let lines = ssh_env_lines(
             "box",
             true,
