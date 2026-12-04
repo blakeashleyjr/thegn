@@ -1254,7 +1254,24 @@ impl Panes {
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);
-        self.spawn_pending.retain(|(_, _, leaf), _| *leaf != id);
+    }
+
+    /// Retire pending spawn trackers owned by a closed tab and rekey later
+    /// tabs after the session's vector removal. Leaf IDs are not globally
+    /// unique before materialization, so the owning group and tab are required.
+    pub(crate) fn on_tab_closed(&mut self, group: &str, tab: usize) {
+        let pending = std::mem::take(&mut self.spawn_pending);
+        for ((owner, index, leaf), progress) in pending {
+            if owner != group || index == tab {
+                continue;
+            }
+            let index = if owner == group && index > tab {
+                index - 1
+            } else {
+                index
+            };
+            self.spawn_pending.insert((owner, index, leaf), progress);
+        }
     }
 
     /// Remove a pane from the table as an **incidental drop** (resident-pool
@@ -2085,6 +2102,32 @@ mod tests {
         assert!(panes.pane_age(7).is_none());
         panes.note_editor_file(8, "/repo/src/other.rs".into());
         assert!(panes.editor_files.is_empty());
+    }
+
+    #[test]
+    fn closing_a_tab_retires_and_rekeys_pending_trackers_by_full_key() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let now = std::time::Instant::now();
+        panes.spawn_pending.insert(
+            ("group".into(), 0, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+        panes.spawn_pending.insert(
+            ("group".into(), 1, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+        panes.spawn_pending.insert(
+            ("other".into(), 0, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+
+        panes.on_tab_closed("group", 0);
+
+        assert!(!panes.spawn_pending.contains_key(&("group".into(), 1, 7)));
+        assert!(panes.spawn_pending.contains_key(&("group".into(), 0, 7)));
+        assert!(panes.spawn_pending.contains_key(&("other".into(), 0, 7)));
+        assert_eq!(panes.spawn_pending.len(), 2);
     }
 
     #[test]

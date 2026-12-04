@@ -319,9 +319,12 @@ pub(crate) fn remove_workspace_in_memory(
         for tab in &session.worktrees[gi].tabs {
             for id in tab.center.pane_ids() {
                 panes.table.remove(&id);
+                panes.forget_pane_metadata(id);
             }
         }
         let dir = session.worktrees[gi].path.clone();
+        crate::panel_header_cache::remove_worktree(&dir);
+        crate::panel_git_cache::remove_worktree(Path::new(&dir));
         session.switch_to(gi);
         session.close_active_group();
         if !dir.is_empty() {

@@ -24,6 +24,10 @@ use thegn_svc::git::{FileStatus, LogRow, MergeInfo};
 
 /// Each process-global panel cache keeps at most this many worktree entries.
 const CACHE_CAPACITY: usize = 64;
+/// Bound retained row count inside one worktree entry as well as key count.
+const MAX_STATUS_ROWS: usize = 2_000;
+const MAX_LOG_ROWS: usize = 500;
+const MAX_INCOMING_ROWS: usize = 2_000;
 
 /// One worktree's last-known-good header fields.
 #[derive(Clone, Default)]
@@ -75,6 +79,18 @@ pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
         .retain(|path, _| keep.contains(path));
 }
 
+/// Evict the last-known panel values synchronously when a worktree closes.
+pub(crate) fn remove_worktree(path: &str) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+    list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+}
+
 pub(crate) struct MergedLists {
     pub status: Vec<FileStatus>,
     pub status_unavailable: bool,
@@ -94,32 +110,43 @@ pub(crate) fn merge_lists(
 ) -> MergedLists {
     let mut map = list_cache().lock().unwrap_or_else(|e| e.into_inner());
     let prior = map.get(path).cloned().unwrap_or_default();
+    let any_success =
+        status.is_ok() || log.as_ref().is_some_and(|result| result.is_ok()) || incoming.is_ok();
     let log_requested = log.is_some();
-    let (status, status_unavailable) = match status {
+    let (mut status, status_unavailable) = match status {
         Ok(value) => (value, false),
         Err(()) => (prior.status.clone(), true),
     };
-    let (log, log_unavailable) = match log {
+    let (mut log, log_unavailable) = match log {
         Some(Ok(value)) => (value, false),
         Some(Err(())) => (prior.log.clone(), true),
         None => (Vec::new(), false),
     };
-    let (incoming, incoming_unavailable) = match incoming {
+    let (mut incoming, incoming_unavailable) = match incoming {
         Ok(value) => (value, false),
         Err(()) => (prior.incoming.clone(), true),
     };
-    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY {
-        map.clear();
+    status.truncate(MAX_STATUS_ROWS);
+    log.truncate(MAX_LOG_ROWS);
+    if incoming.len() > MAX_INCOMING_ROWS {
+        incoming = incoming.into_iter().take(MAX_INCOMING_ROWS).collect();
     }
-    let row = map.entry(path.to_string()).or_default();
-    if !status_unavailable {
-        row.status.clone_from(&status);
+    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY && any_success {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        }
     }
-    if log_requested && !log_unavailable {
-        row.log.clone_from(&log);
-    }
-    if !incoming_unavailable {
-        row.incoming.clone_from(&incoming);
+    if any_success {
+        let row = map.entry(path.to_string()).or_default();
+        if !status_unavailable {
+            row.status.clone_from(&status);
+        }
+        if log_requested && !log_unavailable {
+            row.log.clone_from(&log);
+        }
+        if !incoming_unavailable {
+            row.incoming.clone_from(&incoming);
+        }
     }
     MergedLists {
         status,
@@ -150,6 +177,7 @@ pub(crate) fn merge_header(
     use crate::panel::UpstreamRead;
     let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     let prior = map.get(path).cloned().unwrap_or_default();
+    let any_success = branch.is_ok() || ahead_behind.is_ok() || merge.is_ok();
 
     let branch = match branch {
         Ok(b) => b,
@@ -166,18 +194,22 @@ pub(crate) fn merge_header(
         Err(()) => prior.merge.clone(),
     };
 
-    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY {
-        map.clear();
+    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY && any_success {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        }
     }
-    map.insert(
-        path.to_string(),
-        HeaderRow {
-            branch: branch.clone(),
-            ahead_behind,
-            ahead_behind_known: known,
-            merge: merge.clone(),
-        },
-    );
+    if any_success {
+        map.insert(
+            path.to_string(),
+            HeaderRow {
+                branch: branch.clone(),
+                ahead_behind,
+                ahead_behind_known: known,
+                merge: merge.clone(),
+            },
+        );
+    }
     HeaderMerge {
         branch,
         ahead_behind,
@@ -404,9 +436,72 @@ mod tests {
         }
         assert!(cache().lock().unwrap().len() <= CACHE_CAPACITY);
         assert!(list_cache().lock().unwrap().len() <= CACHE_CAPACITY);
+    }
 
-        retain_registered_worktrees(&HashSet::from(["/panel-cache-bound/64".to_string()]));
-        assert_eq!(cache().lock().unwrap().len(), 1);
-        assert_eq!(list_cache().lock().unwrap().len(), 1);
+    #[test]
+    fn registry_cleanup_keeps_and_removes_entries_below_capacity() {
+        cache().lock().unwrap().clear();
+        list_cache().lock().unwrap().clear();
+        merge_header(
+            "/panel-registry/kept",
+            Ok("main".into()),
+            Ok(None),
+            Ok(None),
+        );
+        merge_lists(
+            "/panel-registry/kept",
+            Ok(Vec::new()),
+            None,
+            Ok(Default::default()),
+        );
+        merge_header(
+            "/panel-registry/closed",
+            Ok("topic".into()),
+            Ok(None),
+            Ok(None),
+        );
+        merge_lists(
+            "/panel-registry/closed",
+            Ok(Vec::new()),
+            None,
+            Ok(Default::default()),
+        );
+
+        retain_registered_worktrees(&HashSet::from(["/panel-registry/kept".to_string()]));
+
+        assert!(cache().lock().unwrap().contains_key("/panel-registry/kept"));
+        assert!(
+            !cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/closed")
+        );
+        assert!(
+            list_cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/kept")
+        );
+        assert!(
+            !list_cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/closed")
+        );
+    }
+
+    #[test]
+    fn failed_new_path_at_capacity_does_not_evict_last_known_header() {
+        cache().lock().unwrap().clear();
+        for index in 0..CACHE_CAPACITY {
+            let path = format!("/panel-overflow/{index}");
+            merge_header(&path, Ok(format!("branch-{index}")), Ok(None), Ok(None));
+        }
+        let kept = cache().lock().unwrap().keys().next().cloned().unwrap();
+        let stale = merge_header(&kept, Err(()), Err(()), Err(()));
+        assert_eq!(stale.branch, cache().lock().unwrap()[&kept].branch);
+        let before = cache().lock().unwrap().len();
+        merge_header("/panel-overflow/failed", Err(()), Err(()), Err(()));
+        assert_eq!(cache().lock().unwrap().len(), before);
     }
 }

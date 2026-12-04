@@ -1386,8 +1386,13 @@ pub(crate) fn apply_vanished_tabs(
     // (`handlers::worktree_delete`).
     let prior = session.active_group().map(|g| g.name.clone());
     for gi in gone.into_iter().rev() {
+        if let Some(group) = session.worktrees.get(gi) {
+            crate::panel_header_cache::remove_worktree(&group.path);
+            crate::panel_git_cache::remove_worktree(std::path::Path::new(&group.path));
+        }
         for id in crate::run::prune_vanished_group(session, gi) {
             panes.table.remove(&id);
+            panes.forget_pane_metadata(id);
         }
     }
     match prior.and_then(|name| session.worktrees.iter().position(|g| g.name == name)) {

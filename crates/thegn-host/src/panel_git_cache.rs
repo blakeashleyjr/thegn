@@ -38,6 +38,9 @@ pub(crate) struct GitReads {
 /// Snapshots are only ever stored for watched paths (one active worktree, a few
 /// across rapid switching); the bound just keeps a pathological session honest.
 const CAP: usize = 8;
+/// Maximum retained per-worktree Git rows in one snapshot.
+const MAX_DIFF_ROWS: usize = 2_000;
+const MAX_STATUS_ROWS: usize = 2_000;
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, (PanelKey, GitReads)>> {
     static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (PanelKey, GitReads)>>> =
@@ -56,10 +59,14 @@ pub(crate) fn get(path: &Path, key: PanelKey) -> Option<GitReads> {
 }
 
 /// Store `reads`, taken at `key` (read BEFORE the reads ran).
-pub(crate) fn put(path: &Path, key: PanelKey, reads: GitReads) {
+pub(crate) fn put(path: &Path, key: PanelKey, mut reads: GitReads) {
+    reads.diff_entries.truncate(MAX_DIFF_ROWS);
+    reads.status.truncate(MAX_STATUS_ROWS);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.len() >= CAP && !c.contains_key(path) {
-        c.clear();
+        if let Some(oldest) = c.keys().next().cloned() {
+            c.remove(&oldest);
+        }
     }
     c.insert(path.to_path_buf(), (key, reads));
 }
@@ -69,7 +76,15 @@ pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|path, _| keep.contains(&path.to_string_lossy().into_owned()));
+        .retain(|path, _| keep.contains(path.to_string_lossy().as_ref()));
+}
+
+/// Evict a snapshot at the worktree's close transition.
+pub(crate) fn remove_worktree(path: &Path) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
 }
 
 #[cfg(test)]

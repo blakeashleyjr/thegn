@@ -112,6 +112,7 @@ pub(crate) fn close_tab(
                 cx.panes.forget_pane_metadata(id);
             }
             if let Some((name, path, gi, ti, is_terminal)) = target {
+                cx.panes.on_tab_closed(&name, ti);
                 tab_state.on_tab_closed(&name, gi, ti);
                 if is_terminal {
                     crate::lead::mcp::revoke_closed_tab_off_loop(cx.lifecycle_cfg, &name, ti);

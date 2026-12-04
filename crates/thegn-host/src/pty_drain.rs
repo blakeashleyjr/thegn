@@ -160,6 +160,23 @@ pub(crate) struct PtyBacklog {
 }
 
 impl PtyBacklog {
+    /// Release queued output and exit barriers for panes retired by a
+    /// lifecycle action before their reader event reached the loop.
+    fn retain_live(&mut self, live: &HashSet<u32>) {
+        let retired: Vec<u32> = self
+            .per_pane
+            .keys()
+            .chain(self.pending_exits.keys())
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in retired {
+            self.retire(id);
+        }
+        self.generations.retain(|id, _| live.contains(id));
+        self.clipboard_ready.retain(|id| live.contains(id));
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.total == 0 && self.pending_exits.is_empty()
     }
@@ -561,6 +578,9 @@ pub(crate) fn drain<T: Terminal>(
     // large ready channel cannot reset the parser's wall-clock allowance.
     let started = Instant::now();
     let mut summary = DrainSummary::default();
+    let live_ids: HashSet<u32> = ctx.panes.table.keys().copied().collect();
+    backlog.retain_live(&live_ids);
+    ctx.degraded_at.retain(|id, _| live_ids.contains(id));
 
     // 1. Receive — stash raw chunks, no parsing. Stop at the high-water so the
     // bounded channel backpressures the reader threads (and the child).
@@ -589,6 +609,10 @@ pub(crate) fn drain<T: Terminal>(
                 backlog.queue_exit_if_live(id, code, ctx.panes.table.contains_key(&id));
             }
             Ok(PaneEvent::SessionFallback(id)) => {
+                if !ctx.panes.table.contains_key(&id) {
+                    backlog.retire(id);
+                    continue;
+                }
                 backlog.barrier(id);
                 let discarded = ctx
                     .panes
@@ -604,6 +628,10 @@ pub(crate) fn drain<T: Terminal>(
                 fallbacks.push((id, discarded));
             }
             Ok(PaneEvent::Reattached(id)) => {
+                if !ctx.panes.table.contains_key(&id) {
+                    backlog.retire(id);
+                    continue;
+                }
                 backlog.barrier(id);
                 let discarded = ctx
                     .panes
@@ -1035,6 +1063,9 @@ fn apply_auto_exit_status(
 /// [`DrainSummary::left_for_materialize`]). No spawn — and no sandbox
 /// resolution — happens here on the loop.
 fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool {
+    // Keep the spawn age before removing the pane's bookkeeping below. Exit
+    // classification still needs it for crash detection and terminal cleanup.
+    let pane_age = ctx.panes.pane_age(id).unwrap_or_default();
     // Did this exit follow an `oom_kill` in the pane's scope? Only then does a
     // non-sole pane keep its leaf for respawn, and the agent get relaunched.
     let last_input = ctx
@@ -1233,7 +1264,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     if owner.is_none()
         && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(id)
     {
-        let age = ctx.panes.pane_age(id).unwrap_or_default();
+        let age = pane_age;
         ctx.panes.forget_spawn_time(id);
         let shutting_down = ctx.shutdown.load(std::sync::atomic::Ordering::Relaxed);
         let interactive_close = !shutting_down && age >= CRASH_THRESHOLD;
@@ -1312,7 +1343,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             //  - fast crash (age < CRASH_THRESHOLD): a resurrected terminal whose
             //    sandbox/remote backend is gone at launch exits immediately, and
             //    reaping its row would silently drop a persisted terminal.
-            let age = ctx.panes.pane_age(id).unwrap_or_default();
+            let age = pane_age;
             ctx.panes.forget_spawn_time(id);
             let shutting_down = ctx.shutdown.load(std::sync::atomic::Ordering::Relaxed);
             let interactive_close = !shutting_down && age >= CRASH_THRESHOLD;
@@ -1325,7 +1356,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         // before dying, so output-based detection would mis-classify them as
         // normal exits. Count consecutive fast crashes; reset when a pane
         // lives long enough (normal exit).
-        let age = ctx.panes.pane_age(id).unwrap_or_default();
+        let age = pane_age;
         ctx.panes.forget_spawn_time(id);
         let crash_key = (gi, ti);
         let crashes = update_crash_count(ctx.respawn_crash_count, crash_key, age, CRASH_THRESHOLD);

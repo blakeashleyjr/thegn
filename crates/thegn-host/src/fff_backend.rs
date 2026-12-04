@@ -17,6 +17,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use thegn_core::store::WorkspaceStore;
 
+const MAX_ROOTS: usize = 64;
+const MAX_PATHS_PER_ROOT: usize = 50_000;
+
+fn insert_root(
+    registry: &mut HashMap<PathBuf, Arc<Vec<String>>>,
+    root: &Path,
+    value: Arc<Vec<String>>,
+) {
+    if !registry.contains_key(root) && registry.len() >= MAX_ROOTS {
+        if let Some(oldest) = registry.keys().next().cloned() {
+            registry.remove(&oldest);
+        }
+    }
+    registry.insert(root.to_path_buf(), value);
+}
+
 // ── Global state: per-root path caches ───────────────────────────────────────
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
@@ -76,7 +92,7 @@ fn ignored_for(root: &Path) -> Arc<Vec<String>> {
     }
     let v = Arc::new(compute_ignored(root));
     if let Ok(mut reg) = ignored_registry().lock() {
-        reg.insert(root.to_path_buf(), v.clone());
+        insert_root(&mut reg, root, v.clone());
     }
     v
 }
@@ -100,6 +116,7 @@ fn walk_paths(root: &Path) -> Vec<String> {
                 .ok()
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
         })
+        .take(MAX_PATHS_PER_ROOT)
         .collect()
 }
 
@@ -107,12 +124,12 @@ fn walk_paths(root: &Path) -> Vec<String> {
 pub fn rebuild(root: &Path) -> Option<Arc<Vec<String>>> {
     let handle = Arc::new(walk_paths(root));
     if let Ok(mut reg) = registry().lock() {
-        reg.insert(root.to_path_buf(), handle.clone());
+        insert_root(&mut reg, root, handle.clone());
     }
     // Refresh the git-ignored set (pass two of `file_search`) on the same beat.
     let ignored = Arc::new(compute_ignored(root));
     if let Ok(mut reg) = ignored_registry().lock() {
-        reg.insert(root.to_path_buf(), ignored);
+        insert_root(&mut reg, root, ignored);
     }
     Some(handle)
 }
