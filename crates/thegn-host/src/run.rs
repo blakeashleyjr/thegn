@@ -8085,9 +8085,6 @@ async fn event_loop<T: Terminal>(
     // Each push schedules a one-shot waker pulse so the toast clears on its own
     // even with no further input (the loop never polls on a timer).
     let mut toasts = crate::toast::Toasts::default();
-    // The toast deadline a one-shot wake is already armed for (see the prune
-    // block), so repeated frames don't spawn duplicate sleepers.
-    let mut toast_wake_armed: Option<std::time::Instant> = None;
     // Live theme-cycle position within the merged built-in/user catalog
     // (Ctrl+Alt+t).
     let mut theme_idx: usize = thegn_core::theme::PRESETS
@@ -17100,19 +17097,6 @@ async fn event_loop<T: Terminal>(
         if toasts.prune(std::time::Instant::now()) {
             dirty = true;
         }
-        if let Some(at) = toasts.next_expiry()
-            && toast_wake_armed != Some(at)
-        {
-            toast_wake_armed = Some(at);
-            let wk = waker.clone();
-            thegn_core::thread_name::spawn_named("thegn-toast", move || {
-                std::thread::sleep(
-                    at.saturating_duration_since(std::time::Instant::now())
-                        + std::time::Duration::from_millis(50),
-                );
-                let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-            });
-        }
 
         // 2. Render if anything changed (diff-flush): damaged panes and/or chrome,
         //    cursor in the focused pane. `dirty` = chrome/overlay/geometry channel;
@@ -18395,6 +18379,11 @@ async fn event_loop<T: Terminal>(
         );
         let timeout =
             crate::idle_poll::fold_deadline(timeout, residue_deadline, std::time::Instant::now());
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            toasts.next_expiry(),
+            std::time::Instant::now(),
+        );
         let mut polled = match pending_input.pop_front() {
             Some(ev) => Ok(Some(ev)),
             None => {

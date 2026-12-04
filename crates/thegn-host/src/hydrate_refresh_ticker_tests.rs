@@ -485,6 +485,19 @@ fn identical_container_snapshot_does_not_wake_but_a_change_does() {
 }
 
 #[test]
+fn idle_tick_schedules_no_new_wake() {
+    let mut fixture = Fixture::start(&configured());
+    fixture.advance_to(1);
+
+    assert!(fixture.events.is_empty(), "an idle slot schedules no refresh");
+    assert_eq!(
+        fixture.wakes.load(Ordering::Relaxed),
+        0,
+        "an idle slot does not pulse the event-loop waker"
+    );
+}
+
+#[test]
 fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work() {
     for value in [1u64 << 61, u64::MAX] {
         for family in [
