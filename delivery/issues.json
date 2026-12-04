@@ -1425,6 +1425,13 @@
       "changes": [
         "account-qualified-tracker-commands"
       ]
+    },
+    {
+      "issue": "THE-3052",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bound-daemon-footprint"
+      ]
     }
   ]
 }
