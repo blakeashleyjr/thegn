@@ -3367,22 +3367,37 @@ fn collect_window_titles_covers_active_and_parked_workspaces() {
 }
 
 #[test]
-fn window_title_sweep_skips_chrome_only_frames() {
-    let mut sweeps = 0;
-    for (title_changed, workspace_switched) in [
-        (false, false), // chrome-only damage
-        (true, false),  // an OSC title changed
-        (false, true),  // the active workspace changed
-    ] {
-        if window_titles_need_refresh(title_changed, workspace_switched) {
-            sweeps += 1;
-        }
-    }
+fn title_source_focus_change_refreshes_sidebar_without_osc_event() {
+    let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+    let mut panes = Panes::new(tx);
+    let mut group = titled_group(&mut panes, "a/home", "/r/a", 1, "first-title");
+    group.tabs.push(group.tabs[0].clone());
+    group.tabs[1].center = CenterTree::Leaf(2);
+    group.tabs[1].focused_pane = 2;
+    panes.insert_test_pane(2);
+    panes
+        .table
+        .get_mut(&2)
+        .expect("just inserted")
+        .repaint_scrollback("\x1b]2;second-title\x07");
+    let session = Session {
+        id: "/r/a".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    let pool = WorkspacePool::default();
 
-    assert_eq!(sweeps, 2, "only changed title inputs trigger the all-workspace sweep");
-    assert!(!window_titles_need_refresh(false, false));
-    assert!(window_titles_need_refresh(true, false));
-    assert!(window_titles_need_refresh(false, true));
+    let before = collect_window_titles(&session, &pool, &panes);
+    let sources_before = window_title_sources(&session, &pool);
+    assert_eq!(before.get("/r/a").map(String::as_str), Some("first-title"));
+
+    let mut session = session;
+    session.worktrees[0].active_tab = 1;
+    let sources_after = window_title_sources(&session, &pool);
+    assert_ne!(sources_before, sources_after, "selected title source changed");
+    assert!(window_titles_need_refresh(false, sources_before != sources_after));
+    let after = collect_window_titles(&session, &pool, &panes);
+    assert_eq!(after.get("/r/a").map(String::as_str), Some("second-title"));
 }
 
 #[test]

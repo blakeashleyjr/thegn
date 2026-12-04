@@ -1633,6 +1633,36 @@ fn window_titles_need_refresh(title_changed: bool, workspace_switched: bool) -> 
     title_changed || workspace_switched
 }
 
+/// Capture the pane selection order that `collect_group_title` consults.
+/// Focus changes and tab removal can change the selected title without an OSC
+/// event, so this compact signature is checked at the render boundary.
+fn window_title_sources(
+    session: &crate::session::Session,
+    pool: &WorkspacePool,
+) -> Vec<(String, usize, Vec<u32>)> {
+    session
+        .worktrees
+        .iter()
+        .chain(pool.resident_groups())
+        .map(|group| {
+            (
+                group.path.clone(),
+                group.active_tab,
+                group.tabs.iter().map(|tab| tab.focused_pane).collect(),
+            )
+        })
+        .collect()
+}
+
+fn bars_show_clock_or_date(config: &thegn_core::config::Config) -> bool {
+    config
+        .bars
+        .top_left
+        .iter()
+        .chain(&config.bars.top_right)
+        .any(|widget| widget == "clock" || widget == "date")
+}
+
 /// Map one worktree group to the OSC window title of its active tab's focused
 /// pane (scanning the group's other tabs as a fallback), inserting into `out`.
 /// Empty/whitespace titles are skipped so the sidebar falls back to the branch
@@ -8672,6 +8702,7 @@ async fn event_loop<T: Terminal>(
     // Last-seen OSC-title generation (emulator::title_generation): the render
     // block skips the every-pane title sweep while it is unchanged.
     let mut last_title_gen: u64 = u64::MAX;
+    let mut last_title_sources = Vec::new();
     // Raw PTY chunks received but not yet parsed (the budgeted drain's stash);
     // persists across iterations so a capped backlog carries over.
     let mut pty_backlog = crate::pty_drain::PtyBacklog::default();
@@ -15582,7 +15613,7 @@ async fn event_loop<T: Terminal>(
                     dirty |= crate::detail::apply_calendar(&mut bar_detail, *p);
                 }
                 RefreshKind::ClockTick => {
-                    bars_dirty = true;
+                    bars_dirty |= bars_show_clock_or_date(&current_config);
                     // Keep an open calendar's clocks — and its notion of
                     // "today" — live. No I/O; just the current instant. The
                     // weather reading rides along so a popup left open ages its
@@ -17184,10 +17215,13 @@ async fn event_loop<T: Terminal>(
             // and workspace switches. Active tab labels still refresh on general
             // chrome damage because their stored names/config can change there.
             let title_gen_now = crate::emulator::title_generation();
+            let title_sources_now = window_title_sources(&session, &workspace_pool);
             let mut title_writes: Vec<(String, String)> = Vec::new();
             let title_changed = title_gen_now != last_title_gen;
-            if title_changed || dirty || switch_at.is_some() {
+            let title_sources_changed = title_sources_now != last_title_sources;
+            if title_changed || dirty || switch_at.is_some() || title_sources_changed {
                 last_title_gen = title_gen_now;
+                last_title_sources = title_sources_now;
                 let tab_titles = crate::tab_titles::labels(
                     &session,
                     &panes,
@@ -17199,7 +17233,10 @@ async fn event_loop<T: Terminal>(
                     // frame can carry an OSC title change without pane damage.
                     dirty = true;
                 }
-                if window_titles_need_refresh(title_changed, switch_at.is_some()) {
+                if window_titles_need_refresh(
+                    title_changed || title_sources_changed,
+                    switch_at.is_some(),
+                ) {
                     for (path, title) in collect_window_titles(&session, &workspace_pool, &panes) {
                         if model.sidebar_window_titles.get(&path) != Some(&title) {
                             title_writes.push((path.clone(), title.clone()));
