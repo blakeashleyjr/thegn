@@ -162,9 +162,10 @@ mod tests {
     #[test]
     fn repeated_identical_sample_does_not_insert_another_row() {
         let db = Db::open_memory().unwrap();
-        let sample = sample("account-a", "5h", 30.0, 300);
-        db.put_usage_samples(std::slice::from_ref(&sample)).unwrap();
-        let later_unchanged = sample("account-a", "5h", 30.0, 600);
+        let original = sample("account-a", "5h", 30.0, 300);
+        db.put_usage_samples(std::slice::from_ref(&original)).unwrap();
+        let mut later_unchanged = sample("account-a", "5h", 30.0, 600);
+        later_unchanged.resets_at = original.resets_at;
         db.put_usage_samples(std::slice::from_ref(&later_unchanged))
             .unwrap();
 
@@ -173,5 +174,16 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+
+        let changed_reset = UsageSample {
+            resets_at: original.resets_at + 1,
+            ..later_unchanged
+        };
+        db.put_usage_samples(std::slice::from_ref(&changed_reset)).unwrap();
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

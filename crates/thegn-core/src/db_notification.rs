@@ -365,8 +365,18 @@ impl NotificationStore for Db {
                ON CONFLICT(worktree_path,reason) DO UPDATE SET
                  since=excluded.since, episode=excluded.episode, acked_at=excluded.acked_at
                WHERE attention_acks.since IS NOT excluded.since
-                  OR attention_acks.episode IS NOT excluded.episode"#,
-            params![worktree_path, reason, since, episode as i64, util::now()],
+                  OR attention_acks.episode IS NOT excluded.episode
+                  OR (excluded.since IS NULL AND excluded.episode = 0
+                      AND attention_acks.acked_at > 0
+                      AND ?5 - attention_acks.acked_at > ?6)"#,
+            params![
+                worktree_path,
+                reason,
+                since,
+                episode as i64,
+                util::now(),
+                crate::attention::IDENTITYLESS_ACK_TTL_SECS
+            ],
         )?;
         Ok(())
     }
@@ -1422,16 +1432,34 @@ mod tests {
             .execute("UPDATE attention_acks SET acked_at=-123", [])
             .unwrap();
         db.conn()
-            .execute("UPDATE session_attention SET since=-123", [])
+            .execute("UPDATE session_attention SET since=10", [])
             .unwrap();
 
         db.put_attention_ack("/wt/a", "ci", Some(10), 7).unwrap();
+        let changes_before: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
         db.put_session_attention(&crate::osc_attention::SessionAttention {
             session: "session-a".into(),
             worktree_path: "/wt/a".into(),
             title: "Need input".into(),
             body: "Choose a deploy target".into(),
             since: 10,
+        })
+        .unwrap();
+        let changes_after: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(changes_after, changes_before);
+
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 11,
         })
         .unwrap();
 
@@ -1444,7 +1472,7 @@ mod tests {
             .query_row("SELECT since FROM session_attention", [], |row| row.get(0))
             .unwrap();
         assert_eq!(acked_at, -123);
-        assert_eq!(since, -123);
+        assert_eq!(since, 11);
     }
 
     #[test]
