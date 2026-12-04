@@ -170,7 +170,13 @@ pub enum Action {
         /// Also delete the branch (`git branch -D`).
         #[arg(long)]
         delete_branch: bool,
-        /// Skip the confirmation prompt (teardown still runs). A provider sandbox's commits are still pulled first; with --force it is destroyed even when that pull fails or it has uncommitted changes.
+        /// Skip the confirmation prompt only. A provider sandbox is kept if its pull fails.
+        #[arg(short = 'y', long, conflicts_with = "force")]
+        yes: bool,
+        /// Allow destroying a provider sandbox when its pull fails or it has uncommitted changes.
+        #[arg(long)]
+        discard_sandbox: bool,
+        /// Deprecated: same as --yes --discard-sandbox.
         #[arg(long)]
         force: bool,
     },
@@ -262,8 +268,22 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Rm {
             target,
             delete_branch,
+            yes,
+            discard_sandbox,
             force,
-        } => rm(cfg, &target, delete_branch, force),
+        } => {
+            if force {
+                msg::warn("wt rm --force is deprecated; use --yes --discard-sandbox");
+            }
+            rm(
+                cfg,
+                &target,
+                delete_branch,
+                yes || force,
+                discard_sandbox || force,
+                force,
+            )
+        }
         Action::Diff(a) => {
             super::diff::run(cfg, a.target.worktree, a.base, a.stat, a.file, a.structural)
         }
@@ -1623,8 +1643,15 @@ fn branch_for_delete(
 
 /// `wt rm` — the TUI's `delete_groups` pipeline, synchronous: resolve →
 /// confirm → provider/sandbox teardown → `git worktree remove` → DB cleanup.
-pub(super) fn rm(cfg: &Config, target: &str, delete_branch: bool, force: bool) -> Result<()> {
-    rm_with(cfg, target, delete_branch, force, true)
+pub(super) fn rm(
+    cfg: &Config,
+    target: &str,
+    delete_branch: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
+) -> Result<()> {
+    rm_with(cfg, target, delete_branch, yes, discard_sandbox, legacy_force, true)
 }
 
 fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
@@ -1650,7 +1677,9 @@ pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
     mut delete_branch: bool,
-    force: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
     announce: bool,
 ) -> Result<()> {
     let db = Db::open()?;
@@ -1658,7 +1687,7 @@ pub(super) fn rm_with(
 
     // Resolve by exact path first, then by Git's current worktree snapshot.
     // `WorktreeRow.branch` is creation metadata; it selects a remote target only
-    // under `--force`, when a live branch read is deliberately skipped.
+    // under legacy `--force`, when a live branch read is deliberately skipped.
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
@@ -1724,7 +1753,7 @@ pub(super) fn rm_with(
             !is_remote(row)
                 && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
         });
-    if should_observe_remote_rows(force, local_hit) && !remote_rows.is_empty() {
+    if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
             &remote_rows,
@@ -1746,7 +1775,7 @@ pub(super) fn rm_with(
                     target,
                     &prefixed_target,
                     live_branch(row).as_deref(),
-                    force && is_remote(row),
+                    legacy_force && is_remote(row),
                 )
             })
             .collect();
@@ -1867,20 +1896,34 @@ pub(super) fn rm_with(
     if root_s == path {
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
-    if !force {
+    if !yes {
+        let sandbox_loss = if discard_sandbox {
+            let name = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
+                Ok(crate::provider_git::OfflineBinding::Unbound)
+                | Ok(crate::provider_git::OfflineBinding::BoundUnknown)
+                | Err(_) => format!("provider sandbox for {path}"),
+            };
+            format!(
+                "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+            )
+        } else {
+            String::new()
+        };
         let prompt = format!(
-            "remove worktree {path} (branch {branch}{})?",
+            "remove worktree {path} (branch {branch}{}){}?",
             if delete_branch {
                 ", branch deleted"
             } else {
                 ""
-            }
+            },
+            sandbox_loss
         );
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
-        // --force; an interactive decline is a clean abort.
+        // --yes; an interactive decline is a clean abort.
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            anyhow::bail!("{prompt} refusing without a TTY — pass --force to confirm");
+            anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
         }
         if !super::confirm(&prompt) {
             outln!("aborted");
@@ -1892,10 +1935,10 @@ pub(super) fn rm_with(
     // also namespaces their persisted context, so a basename fallback must
     // not stand in for the DB-assigned identity when the slug store is broken.
     let workspace = removal_workspace_slug(&db, &root)?;
-    // Keep the CLI and TUI on the same transaction. This is synchronous so a
-    // CLI exit cannot orphan provider resources, while `--force` selects the
-    // explicit non-blocking hook policy.
-    let (removed, message) = crate::worktree_lifecycle::destroy_one(
+    // `--yes` controls only confirmation. Legacy `--force` retains its former
+    // hook policy while sandbox loss requires the explicit discard choice.
+    let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
+    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_loss(
         cfg,
         &root,
         std::path::Path::new(&path),
@@ -1903,11 +1946,12 @@ pub(super) fn rm_with(
         &workspace,
         false,
         delete_branch,
-        crate::worktree_lifecycle::mode_for_user(force, false),
+        mode,
+        discard_sandbox,
         Some(&db),
     );
     if !removed {
-        anyhow::bail!("{message}; retry with --force");
+        anyhow::bail!("{message}; retry with --yes or --discard-sandbox");
     }
 
     // DB cleanup (best-effort: the DB is a cache; git above was the truth).

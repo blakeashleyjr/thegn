@@ -313,7 +313,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             &root,
             &db,
             args.cherry,
-            &mut |path, del| super::wt::rm_with(cfg, path, del, true, !args.json),
+            &mut |path, del| super::wt::rm_with(cfg, path, del, true, true, true, !args.json),
         );
         removed = out.removed;
         skipped.extend(out.skipped);

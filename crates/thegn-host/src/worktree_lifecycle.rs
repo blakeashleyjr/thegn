@@ -926,7 +926,7 @@ pub(crate) fn destroy_one(
     mode: HookExecutionMode,
     db: Option<&Db>,
 ) -> (bool, String) {
-    destroy_one_checked(
+    destroy_one_with_loss(
         cfg,
         repo_root,
         worktree,
@@ -935,6 +935,34 @@ pub(crate) fn destroy_one(
         keep_files,
         delete_branch,
         mode,
+        accept_loss(mode),
+        db,
+    )
+}
+
+/// Remove a worktree with sandbox loss authorization independent of hook mode.
+pub(crate) fn destroy_one_with_loss(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
+    destroy_one_checked_with_loss(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
         db,
         &|| Ok(()),
         None,
@@ -959,9 +987,41 @@ pub(crate) fn destroy_one_checked(
     remove: Option<&dyn Fn() -> Result<(), String>>,
     automatic_teardown: Option<&dyn Fn() -> Result<(), String>>,
 ) -> (bool, String) {
+    destroy_one_checked_with_loss(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        accept_loss(mode),
+        db,
+        guard,
+        remove,
+        automatic_teardown,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn destroy_one_checked_with_loss(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+    guard: &dyn Fn() -> Result<(), String>,
+    remove: Option<&dyn Fn() -> Result<(), String>>,
+    automatic_teardown: Option<&dyn Fn() -> Result<(), String>>,
+) -> (bool, String) {
     // This function runs only on workers/CLI paths. Physical-path resolution
     // must not be moved into the loop-side lexical scheduling claim.
-    // Pane processes the loop handed over for this delete. Taken first so a
     // refusal below drops them unsignalled: nothing is stopped or closed.
     let handed_stops = take_pane_stops(worktree);
     let Some(_physical_claim) = try_physical_destroy_path(worktree) else {
@@ -1030,7 +1090,7 @@ pub(crate) fn destroy_one_checked(
 
     let notes = match automatic_teardown {
         Some(teardown) => teardown().map(|()| Vec::new()),
-        None => teardown_runtime(cfg, repo_root, worktree, &location, db, mode),
+        None => teardown_runtime(cfg, repo_root, worktree, &location, db, mode, discard_sandbox),
     };
     let mut notes = match notes {
         Ok(notes) => notes,
@@ -1177,12 +1237,13 @@ fn sandbox_pull_guard(
         Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
         Err(error) if !accept_loss => {
             return Err(format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or force the delete"
+                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or pass --discard-sandbox"
             ));
         }
         Err(error) => {
             let note = format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it anyway (forced)"
+                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it \
+                 anyway (--discard-sandbox)"
             );
             thegn_core::msg::warn(&note);
             return Ok(vec![note]);
@@ -1235,6 +1296,7 @@ fn teardown_runtime(
     loc: &thegn_core::remote::GitLoc,
     db: Option<&Db>,
     mode: HookExecutionMode,
+    discard_sandbox: bool,
 ) -> Result<Vec<String>, String> {
     #[cfg(test)]
     teardown_fixture::refuse_observed_path(worktree)?;
@@ -1256,7 +1318,7 @@ fn teardown_runtime(
         },
     );
     let path = worktree.to_string_lossy().into_owned();
-    let loss_ok = accept_loss(mode);
+    let loss_ok = discard_sandbox;
     let mut guard_notes: Vec<String> = Vec::new();
     let mut refused: Option<String> = None;
     let mut failures = Vec::new();

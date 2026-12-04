@@ -382,8 +382,9 @@ post-create completion gate. It never blocks the compositor event loop.
 Failure defaults are `block` for `pre_create` and `pre_destroy`, and `warn`
 for the other four events. A blocking `pre_create` prevents the git checkout
 and registration. A failed `pre_destroy` leaves a user-requested worktree in
-place; `wt rm --force` reuses the existing force confirmation to skip that
-veto. Unattended merge cleanup and rollback use warn-and-continue semantics.
+place; legacy `wt rm --force` retains its hook-veto override. `wt rm --yes`
+skips only the confirmation prompt. Unattended merge cleanup and rollback use
+warn-and-continue semantics.
 Repo hooks remain warn-only even after trust approval, so a cloned repository
 cannot veto a local operation.
 

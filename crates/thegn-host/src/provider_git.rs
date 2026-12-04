@@ -1443,20 +1443,27 @@ pub(crate) fn destroy_guard(
         Ok(pre) => pre,
         Err(error) if !accept_loss => {
             return Err(format!(
-                "could not pull sandbox {sandbox}'s commits before destroying it: {error:#}; nothing was destroyed. Pull them with `thegn env pull`, or force the destroy (`thegn wt rm --force`, the TUI force delete, `thegn env down --force`)"
+                "could not pull sandbox {sandbox}'s commits before destroying it: {error:#}; \
+                 nothing was destroyed. Pull them with `thegn env pull`, or explicitly discard it \
+                 with `thegn wt rm --yes --discard-sandbox` (or `thegn env down --force`)"
             ));
         }
         Err(error) => {
             return Ok(vec![GuardNote {
                 warn: true,
                 text: format!(
-                    "could not pull sandbox {sandbox}: {error:#}; destroying it anyway (forced): commits made inside it that were not pulled back are lost"
+                    "could not pull sandbox {sandbox}: {error:#}; destroying it anyway \
+                     (--discard-sandbox): commits made inside it that were not pulled back are lost"
                 ),
             }]);
         }
     };
     match pre {
-        BeforeDestroy::NotBound | BeforeDestroy::Gone => Ok(Vec::new()),
+        BeforeDestroy::NotBound => Ok(Vec::new()),
+        BeforeDestroy::Gone => Ok(vec![GuardNote {
+            warn: false,
+            text: format!("sandbox {sandbox} is already gone; nothing was lost"),
+        }]),
         BeforeDestroy::Pulled { report: None, .. } => Ok(vec![GuardNote {
             warn: false,
             text: format!(
@@ -1477,7 +1484,9 @@ pub(crate) fn destroy_guard(
             ) {
                 if !accept_loss {
                     return Err(format!(
-                        "sandbox {sandbox}: {}; its commits are not on {} and nothing was destroyed. Merge the kept ref first, then retry, or force the destroy",
+                        "sandbox {sandbox}: {}; its commits are not on {} and nothing was \
+                         destroyed. Merge the kept ref first, then retry, or use \
+                         --discard-sandbox",
                         report.summary(),
                         report.branch
                     ));
@@ -1493,16 +1502,20 @@ pub(crate) fn destroy_guard(
             match sandbox_dirty {
                 Some(0) => Ok(notes),
                 Some(n) if !accept_loss => Err(format!(
-                    "sandbox {sandbox} has {n} uncommitted or untracked path(s) that a pull cannot bring home; nothing was destroyed. Commit them inside the sandbox and retry, or force the destroy"
+                    "sandbox {sandbox} has {n} uncommitted or untracked path(s) that a pull \
+                     cannot bring home; nothing was destroyed. Commit them inside the sandbox \
+                     and retry, or use --discard-sandbox"
                 )),
                 None if !accept_loss => Err(format!(
-                    "could not tell whether sandbox {sandbox} has uncommitted changes; nothing was destroyed. Retry, or force the destroy"
+                    "could not tell whether sandbox {sandbox} has uncommitted changes; nothing \
+                     was destroyed. Retry, or use --discard-sandbox"
                 )),
                 Some(n) => {
                     notes.push(GuardNote {
                         warn: true,
                         text: format!(
-                            "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost with it (forced)"
+                            "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost \
+                             with it (--discard-sandbox)"
                         ),
                     });
                     Ok(notes)
@@ -1511,7 +1524,8 @@ pub(crate) fn destroy_guard(
                     notes.push(GuardNote {
                         warn: true,
                         text: format!(
-                            "sandbox {sandbox}: an unknown number of uncommitted or untracked path(s) are lost with it (forced)"
+                            "sandbox {sandbox}: an unknown number of uncommitted or untracked \
+                             path(s) are lost with it (--discard-sandbox)"
                         ),
                     });
                     Ok(notes)
@@ -2725,9 +2739,10 @@ mod tests {
         for forced in [false, true] {
             let notes = destroy_guard(Ok(BeforeDestroy::NotBound), "tg-box", forced).unwrap();
             assert!(notes.is_empty());
-            let notes = destroy_guard(Ok(BeforeDestroy::Gone), "tg-box", forced).unwrap();
-            assert!(notes.is_empty());
         }
+        let notes = destroy_guard(Ok(BeforeDestroy::Gone), "tg-box", false).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("already gone"));
         let notes = destroy_guard(
             Ok(BeforeDestroy::Pulled {
                 report: None,
@@ -2817,6 +2832,47 @@ mod tests {
         let notes =
             destroy_guard(Err(anyhow::anyhow!("provider unavailable")), "tg-box", true).unwrap();
         assert!(notes[0].warn && notes[0].text.contains("lost"));
+    }
+
+    #[test]
+    fn yes_refuses_failed_pull_but_discard_sandbox_authorizes_destroy() {
+        use super::{destroy_guard, pull_before_destroy_with};
+        let worktree = "/wt/failed-pull";
+        let yes_only = FakePreLand::new(
+            true,
+            Err(anyhow::anyhow!("provider unavailable")),
+            Some(true),
+        );
+        let refusal = destroy_guard(
+            pull_before_destroy_with(&yes_only, worktree),
+            "sandbox-yes-only",
+            false,
+        )
+        .unwrap_err();
+        assert!(refusal.contains("nothing was destroyed"), "{refusal}");
+        assert!(refusal.contains("--discard-sandbox"), "{refusal}");
+
+        let discard = FakePreLand::new(
+            true,
+            Err(anyhow::anyhow!("provider unavailable")),
+            Some(true),
+        );
+        let notes = destroy_guard(
+            pull_before_destroy_with(&discard, worktree),
+            "sandbox-discard",
+            true,
+        )
+        .unwrap();
+        assert!(notes.iter().any(|note| note.warn && note.text.contains("lost")));
+    }
+
+    #[test]
+    fn not_found_sandbox_is_reported_as_already_gone() {
+        use super::{BeforeDestroy, destroy_guard};
+        let notes = destroy_guard(Ok(BeforeDestroy::Gone), "sandbox-gone", false).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("already gone"), "{}", notes[0].text);
+        assert!(notes[0].text.contains("nothing was lost"), "{}", notes[0].text);
     }
 
     #[test]

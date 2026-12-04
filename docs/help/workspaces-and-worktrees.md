@@ -225,6 +225,14 @@ are refused before anything is stopped or closed. The status line gives the
 reason and, for a locked worktree, the `git worktree unlock` command to run.
 The same refusal applies to `thegn wt rm`.
 
+For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling a
+provider sandbox fails or it has uncommitted changes, the command keeps both
+the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
+without `--yes`, the confirmation names the sandbox and the work that may be
+lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
+warning. If the provider confirms that the sandbox is already gone, `--yes`
+can remove the row and reports that there was nothing to lose.
+
 Closing a worktree keeps its checkout but records a suppression entry, so a
 later hydration does not immediately rediscover it. Use `thegn wt reopen
 <path>` to clear that record and re-register the worktree; reopening does not
