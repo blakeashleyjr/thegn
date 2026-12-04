@@ -198,3 +198,17 @@ CPU and event-loop wakeups over a fixed window against fixed ceilings.
 - **AND** sidebar hydration reports no more than two scanned worktrees
 - **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
 - **AND** no real HOME state is read or written
+
+### Requirement: Idle client budgets are gated by the default idle bench
+
+The default idle bench SHALL sample a settled client for at least one minute
+and enforce CPU below 0.02 cores, event-loop wakeups below 20 per second,
+client-wide context switches below 20 per second, and at most one observed WAL
+metadata update during the sample window.
+
+#### Scenario: Default idle bench measures a settled client
+
+- **WHEN** `just bench-idle` runs on Linux
+- **THEN** it samples a settled idle window of at least 60 seconds
+- **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
+  budget is exceeded

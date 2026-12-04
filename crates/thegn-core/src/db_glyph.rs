@@ -77,7 +77,9 @@ mod tests {
         // Upsert replaces the row, not appends.
         db.put_glyph_cache("/wt/a", "[false,0,0,null,\"/repo\"]")
             .unwrap();
-        assert_eq!(db.all_glyph_cache().len(), 2);
+        let all: std::collections::HashMap<_, _> = db.all_glyph_cache().into_iter().collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["/wt/a"], "[false,0,0,null,\"/repo\"]");
     }
 
     #[test]

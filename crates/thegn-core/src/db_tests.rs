@@ -6525,6 +6525,36 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
     assert!(legacy.for_scope(None, false).rows.is_empty());
 }
 
+#[test]
+fn my_work_cache_skips_identical_payload_but_replaces_with_empty_feed() {
+    let db = Db::open_memory().unwrap();
+    let feed = crate::work::MyWorkFeed {
+        rows: vec![crate::work::WorkRow {
+            kind: crate::work::WorkKind::Issue,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let populated = serde_json::to_string(&feed).unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+
+    let changes_before: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+    let changes_after: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(changes_after, changes_before);
+
+    let empty_feed = serde_json::to_string(&crate::work::MyWorkFeed::default()).unwrap();
+    db.put_my_work_cache("/repo", &empty_feed).unwrap();
+    let (stored, _) = db.get_my_work_cache("/repo").unwrap().unwrap();
+    assert_eq!(stored, empty_feed);
+}
+
 /// THE-516: two legacy rows that share a slugged tab name (the old
 /// `feat/a` and `feat-a` both mapped to `app/feat-a`) are refused, never
 /// resolved to whichever row SQLite returns first.

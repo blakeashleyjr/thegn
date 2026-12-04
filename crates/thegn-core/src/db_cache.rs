@@ -297,7 +297,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO my_work_cache(scope,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(scope) DO UPDATE SET json=?2, fetched_at=?3"#,
+               ON CONFLICT(scope) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at
+               WHERE my_work_cache.json IS NOT excluded.json"#,
             params![scope, json, util::now()],
         )?;
         Ok(())
