@@ -1506,6 +1506,20 @@ mod tests {
     }
 
     #[test]
+    fn commit_message_regex_selector_matches_cli_rows() {
+        let repo = TestRepo::new("nd-commit-message-regex");
+        repo.commit_file("older.txt", "older\n", "fix[0-9] literal text");
+        repo.commit_file("newer.txt", "newer\n", "fix7 regex match");
+
+        let spec = "HEAD^{/fix[0-9]}..HEAD";
+        assert_backend_rows_match_cli(&repo, spec);
+        assert!(
+            diff_entries(&repo.dir, spec).unwrap().is_empty(),
+            "the selector must resolve the newer matching commit"
+        );
+    }
+
+    #[test]
     fn missing_changed_blob_aborts_native_and_uses_the_cli_result() {
         use super::super::GitBackend as _;
 

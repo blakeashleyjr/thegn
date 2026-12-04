@@ -232,6 +232,7 @@ gix = { version = "0.84", default-features = false, features = [
   "comfort",
   "blob-diff",
   "revision",
+  "revparse-regex",
   "status",
   "sha1",
 ] }
