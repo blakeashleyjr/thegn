@@ -855,6 +855,12 @@ pub struct PanelData {
     pub tracker_issues: Vec<thegn_core::issue::Issue>,
     /// Issue ids (in `"<provider>:<key>"` form) linked to the current worktree.
     pub tracker_links: Vec<String>,
+    /// Repo-scoped link identity and creation time, including legacy unscoped
+    /// rows. Tuple order is worktree path, issue id, optional exact identity,
+    /// and Unix milliseconds when linked.
+    pub tracker_link_metadata: Vec<(String, String, Option<thegn_core::issue::IssueRef>, i64)>,
+    /// Worktree path used to select the current link's metadata in issue detail.
+    pub tracker_link_worktree: String,
     /// Accounts whose latest issue refresh stopped early (bounded listing): their rows are the last good ones. Empty when every account's cache is complete.
     pub tracker_partial: Vec<thegn_core::issue::IssueCachePartial>,
     /// Whether any `[issues]` provider is configured for this repo. Distinguishes

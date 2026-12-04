@@ -2629,7 +2629,8 @@ impl WorktreeAuxStore for Db {
         self.conn().execute(
             r#"INSERT INTO issue_links(worktree_path,issue_id,linked_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree_path,issue_id) DO UPDATE SET linked_at=?3"#,
+               ON CONFLICT(worktree_path,issue_id) DO UPDATE SET
+                 linked_at=?3, provider=NULL, account=NULL"#,
             params![worktree_path, issue_id, util::now()],
         )?;
         Ok(())
@@ -2726,6 +2727,55 @@ impl WorktreeAuxStore for Db {
                 }
             };
             Ok((id, issue_ref))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn issue_links_for_repo(
+        &self,
+        repo_root: &str,
+        active_worktree: &str,
+    ) -> Result<Vec<(String, String, Option<crate::issue::IssueRef>, i64)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT l.worktree_path, l.issue_id, l.provider, l.account, l.linked_at
+             FROM issue_links l
+             LEFT JOIN worktrees w ON w.worktree=l.worktree_path
+             WHERE w.repo_path=?1 OR l.worktree_path=?2
+             ORDER BY l.linked_at DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_root, active_worktree], |row| {
+            let worktree = row.get::<_, String>(0)?;
+            let id = row.get::<_, String>(1)?;
+            let provider = row.get::<_, Option<String>>(2)?;
+            let account = row.get::<_, Option<String>>(3)?;
+            let linked_at = row.get::<_, i64>(4)?;
+            let issue_ref = match (provider, account) {
+                (Some(provider), Some(account)) => Some(
+                    crate::issue::IssueRef::new(provider, account, id.clone()).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                ),
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        2,
+                        "account".to_string(),
+                        rusqlite::types::Type::Null,
+                    ));
+                }
+                (Some(_), None) => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        1,
+                        "provider".to_string(),
+                        rusqlite::types::Type::Null,
+                    ));
+                }
+            };
+            Ok((worktree, id, issue_ref, linked_at))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

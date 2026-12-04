@@ -193,6 +193,9 @@ pub struct MenuOverlay {
     selected: usize,
     /// A non-selectable note row above the items (the confirm body).
     body: Option<String>,
+    /// Additional non-selectable note rows for prompts with several visible
+    /// pieces of context.
+    body_lines: Vec<String>,
 }
 
 /// What a key delivered to the menu meant.
@@ -238,6 +241,7 @@ impl MenuOverlay {
             items,
             selected,
             body: None,
+            body_lines: Vec::new(),
         }
     }
 
@@ -246,9 +250,18 @@ impl MenuOverlay {
         self
     }
 
+    pub fn with_body_lines(mut self, lines: impl IntoIterator<Item = String>) -> Self {
+        self.body_lines = lines.into_iter().collect();
+        self
+    }
+
     /// The note row above the items, if any.
     pub fn body(&self) -> Option<&str> {
         self.body.as_deref()
+    }
+
+    pub fn body_lines(&self) -> &[String] {
+        &self.body_lines
     }
 
     pub fn items(&self) -> &[MenuItem] {
@@ -335,6 +348,7 @@ impl MenuOverlay {
             .iter()
             .map(row)
             .chain(self.body.iter().map(|b| b.chars().count()))
+            .chain(self.body_lines.iter().map(|line| line.chars().count()))
             .chain(self.title.chars().count().checked_add(6))
             .max()
             .unwrap_or(0)
@@ -345,7 +359,7 @@ impl MenuOverlay {
     /// the selected row accent-tinted behind a `❯` marker, danger labels red.
     /// Sized to content (open_layer clamps to the screen) like the palette.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
-        let body_rows = usize::from(self.body.is_some());
+        let body_rows = usize::from(self.body.is_some()) + self.body_lines.len();
         let spec = LayerSpec {
             title: self.title.clone(),
             badge: Some(" menu ".into()),
@@ -364,6 +378,18 @@ impl MenuOverlay {
                 surface,
                 inner.x,
                 inner.y,
+                inner.cols,
+                &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
+                panel,
+            );
+        }
+
+        let body_offset = usize::from(self.body.is_some());
+        for (row, body) in self.body_lines.iter().enumerate() {
+            seg::draw_line(
+                surface,
+                inner.x,
+                inner.y + body_offset + row,
                 inner.cols,
                 &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
                 panel,

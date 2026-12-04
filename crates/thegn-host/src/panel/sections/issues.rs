@@ -669,6 +669,30 @@ fn detail_page(
     for segs in issue_header_segs(issue, &data.tracker_links, w) {
         rows.push(PanelRow::plain(Line::segs(segs)));
     }
+    if let Some((_, _, link_ref, linked_at)) = data.tracker_link_metadata.iter().find(
+        |(path, id, _, _)| path == &data.tracker_link_worktree && id == &issue.id,
+    ) {
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(g2(), "linked account  ".to_string()),
+            seg(
+                f(),
+                link_ref
+                    .as_ref()
+                    .map(|identity| identity.account.as_str())
+                    .unwrap_or("legacy/unscoped")
+                    .to_string(),
+            ),
+        ])));
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(g2(), "linked at  ".to_string()),
+            seg(
+                f(),
+                chrono::DateTime::from_timestamp_millis(*linked_at)
+                    .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
+        ])));
+    }
     if !issue.project_ids.is_empty() {
         rows.push(PanelRow::plain(Line::segs(vec![
             seg(g2(), "project  ".to_string()),

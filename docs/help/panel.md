@@ -468,11 +468,13 @@ blockers and link, with the description and comments rendered as light
 markdown. The page shows the cached fields at once and fetches the full
 issue from the tracker; a failed fetch says so and keeps the cached fields.
 `↵` again returns to the list, and while the page is open `l`, `o` and `b`
-act on that issue. `l` asks for confirmation before linking an issue and names
-the issue, account, and worktree; the prompt identifies the main worktree and
-asks you to verify that the tracker account belongs to this repository. Press
-`l` on a linked issue to unlink it (`◈` marks linked rows); `o` opens it in the
-browser.
+act on that issue. `l` asks for confirmation before linking an issue and shows
+its target path, tracker account, and any warning about an account or team with
+no link history in this repository. Team history is kept separate by tracker
+account. The main worktree is identified in the prompt. Issue detail shows the
+stored link account and time, including legacy unscoped links. Press `l` on a
+link from a different account to confirm replacement; `l` on the matching link
+removes it (`◈` marks linked rows). `o` opens the issue in the browser.
 
 {{keys:issues}}
 

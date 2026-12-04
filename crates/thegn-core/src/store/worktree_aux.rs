@@ -767,6 +767,15 @@ pub trait WorktreeAuxStore {
         worktree_path: &str,
     ) -> Result<Vec<(String, Option<crate::issue::IssueRef>)>>;
 
+    /// Issue links for worktrees recorded under `repo_root`, plus the supplied
+    /// active worktree when it has not yet been registered. Includes identity
+    /// and creation time for the Issues panel's confirmation and detail views.
+    fn issue_links_for_repo(
+        &self,
+        repo_root: &str,
+        active_worktree: &str,
+    ) -> Result<Vec<(String, String, Option<crate::issue::IssueRef>, i64)>>;
+
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
     /// entries anyway).

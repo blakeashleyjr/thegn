@@ -388,16 +388,56 @@ fn cycle_team(ctx: &mut TrackerCtx) {
     ctx.panel_ui.cursor = 0;
 }
 
-const ISSUE_LINK_CONFIRM_TAG: &str = "issue-link";
+pub(crate) const ISSUE_LINK_CONFIRM_TAG: &str = "issue-link";
 
-fn issue_link_prompt(issue: &thegn_core::issue::Issue, worktree: &Path, main: bool) -> String {
-    let target = if main { "main" } else { "this" };
+fn issue_link_prompt(
+    issue: &thegn_core::issue::Issue,
+    worktree: &Path,
+    main: bool,
+    account_known: bool,
+    team_known: bool,
+) -> Vec<String> {
+    let target = if main { "main worktree" } else { "worktree" };
     let account = issue.account.as_deref().unwrap_or("legacy/unscoped");
-    format!(
-        "Link {} to {target} worktree {}?\nTracker account: {account}. Verify that this account belongs to this repository; it may come from another workspace.",
-        issue.number,
-        worktree.display()
-    )
+    let mut lines = vec![
+        format!("Target: {target}"),
+        format!("Path: {}", worktree.display()),
+        format!("Tracker account: {account}"),
+    ];
+    if !account_known {
+        lines.push("Warning: this account has no links in this repository.".into());
+    }
+    if let Some(team) = crate::panel::sections::issues::team_key(&issue.number) {
+        if !team_known {
+            lines.push(format!("Warning: team {team} has no links for this account."));
+        }
+    }
+    lines
+}
+
+fn link_history_matches(
+    links: &[(String, String, Option<thegn_core::issue::IssueRef>, i64)],
+    issue: &thegn_core::issue::Issue,
+) -> (bool, bool) {
+    let account_known = issue.account.as_ref().is_some_and(|account| {
+        links.iter().any(|(_, _, link, _)| {
+            link.as_ref()
+                .is_some_and(|link| link.account.as_str() == account.as_str())
+        })
+    });
+    let team_known = crate::panel::sections::issues::team_key(&issue.number).is_some_and(|team| {
+        links.iter().any(|(_, id, link, _)| {
+            let Some(link) = link else {
+                return false;
+            };
+            if issue.account.as_deref() != Some(link.account.as_str()) {
+                return false;
+            }
+            let number = id.split_once(':').map_or(id.as_str(), |(_, key)| key);
+            crate::panel::sections::issues::team_key(number) == Some(team)
+        })
+    });
+    (account_known, team_known)
 }
 
 /// Apply a confirmed issue↔worktree link. Returns false when the menu payload
@@ -445,15 +485,37 @@ pub(crate) fn confirm_issue_link(
 /// `l` on the Issues section: unlink an existing association, or ask for
 /// confirmation before creating one.
 pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
-    let wt = active_tab_path(ctx.session);
+    let Some(group) = ctx.session.active_group() else {
+        ctx.model.status = "Cannot link an issue without an active worktree".into();
+        return;
+    };
+    if !matches!(group.kind, crate::session::GroupKind::Home | crate::session::GroupKind::Worktree)
+        || group.path.is_empty()
+        || !Path::new(&group.path).is_dir()
+    {
+        ctx.model.status = "Cannot link an issue without an active worktree".into();
+        return;
+    }
+    let wt = Path::new(&group.path).to_path_buf();
     let wt_str = wt.to_string_lossy().to_string();
     if let Some(issue) = cursor_issue(ctx) {
         let id = issue.id.clone();
         let link_ref = thegn_core::issue::IssueRef::of(&issue);
-        let already_linked = ctx.model.panel.tracker_links.contains(&id);
-        if already_linked {
+        let existing = ctx
+            .model
+            .panel
+            .tracker_link_metadata
+            .iter()
+            .find(|(path, linked_id, _, _)| path == &wt_str && linked_id == &id)
+            .map(|(_, _, identity, _)| identity.clone());
+        let already_linked = existing.is_some() || ctx.model.panel.tracker_links.contains(&id);
+        let same_identity = existing
+            .as_ref()
+            .is_some_and(|identity| identity == &link_ref);
+        if already_linked && same_identity {
             let refresh_tx = ctx.refresh_tx.clone();
             let waker = ctx.waker.clone();
+            let status = format!("Unlinking {id}…");
             crate::db_task::persist(move |db| {
                 if let Err(error) = db.unlink_issue(&wt_str, &id) {
                     tracing::debug!(target: "thegn::db", %error, "issue link update failed");
@@ -473,26 +535,43 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
                 );
                 pulse_model_refresh(refresh_tx, waker);
             });
-            ctx.model.status = format!("Unlinking {id}…");
+            ctx.model.status = status;
         } else {
-            let main = ctx
-                .session
-                .active_group()
-                .is_some_and(|group| group.kind == crate::session::GroupKind::Home);
+            let main = group.kind == crate::session::GroupKind::Home;
+            let (account_known, team_known) =
+                link_history_matches(&ctx.model.panel.tracker_link_metadata, &issue);
             match serde_json::to_string(&(wt_str, id.clone(), link_ref)) {
                 Ok(arg) => {
-                    let title = if main {
+                    let replacing = already_linked;
+                    let title = if replacing {
+                        format!("Replace link for {}?", issue.number)
+                    } else if main {
                         format!("Link {} to main?", issue.number)
                     } else {
                         format!("Link {} to worktree?", issue.number)
                     };
-                    *ctx.active_menu = Some(crate::menu::confirm_menu(
+                    let mut lines = issue_link_prompt(
+                        &issue,
+                        &wt,
+                        main,
+                        account_known,
+                        team_known,
+                    );
+                    if let Some(existing_identity) = existing.flatten() {
+                        lines.insert(
+                            0,
+                            format!("Existing link account: {}", existing_identity.account),
+                        );
+                    }
+                    let first_line = lines.remove(0);
+                    let menu = crate::menu::confirm_menu_default_cancel(
                         title,
-                        issue_link_prompt(&issue, &wt, main),
+                        first_line,
                         ISSUE_LINK_CONFIRM_TAG,
                         arg,
-                        false,
-                    ));
+                    )
+                    .with_body_lines(lines);
+                    *ctx.active_menu = Some(menu);
                     ctx.model.status = format!("Confirm linking {id}");
                 }
                 Err(error) => {

@@ -10,9 +10,11 @@ TBD - created by archiving change add-tracker-provider-suite. Update Purpose aft
 
 Creating an issue-to-worktree link from the Issues panel SHALL require an
 explicit confirmation before writing the link. The prompt SHALL identify the
-issue, target worktree, and tracker account, and SHALL warn the user to verify
-that the account belongs to the repository. A link to the main worktree SHALL
-be identified as such. Canceling the prompt SHALL leave the link unchanged.
+issue, target worktree, and tracker account on separate visible rows. It SHALL
+warn when the selected account or team has no link history among this
+repository's worktrees. Team history SHALL be compared within the same tracker
+account. A link to the main worktree SHALL be identified as such. Canceling the
+prompt SHALL leave the link unchanged.
 
 #### Scenario: Accidental link keypress
 
@@ -25,11 +27,19 @@ be identified as such. Canceling the prompt SHALL leave the link unchanged.
 - **WHEN** the active worktree is the repository's main worktree
 - **THEN** the confirmation explicitly names the main worktree
 
-#### Scenario: Account may belong to another workspace
+#### Scenario: Unfamiliar account or team
 
-- **WHEN** the selected issue is associated with a tracker account
-- **THEN** the confirmation names that account and asks the user to verify it
-  belongs to this repository
+- **WHEN** the selected issue's account or team has no link history in this repo
+- **THEN** the confirmation names the unfamiliar account or team and warns that
+  it may belong to another workspace
+
+#### Scenario: Link identity is inspectable
+
+- **WHEN** an issue is linked to a worktree
+- **THEN** its detail view shows the stored account and link time, including for
+  legacy unscoped links
+- **AND** selecting the same issue ID from a different account asks before
+  replacing the existing scoped link
 
 ### Requirement: Optional issue operations use shared typed seam errors
 

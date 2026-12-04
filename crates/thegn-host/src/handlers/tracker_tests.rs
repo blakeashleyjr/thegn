@@ -8,9 +8,10 @@ fn issue_link_prompt_names_the_main_worktree_and_issue() {
         account: Some("ageless".into()),
         ..Default::default()
     };
-    let prompt = issue_link_prompt(&issue, Path::new("/repo"), true);
-    assert!(prompt.contains("Link AGE-67 to main worktree /repo?"));
-    assert!(prompt.contains("Tracker account: ageless"));
+    let prompt = issue_link_prompt(&issue, Path::new("/repo"), true, true, true);
+    assert_eq!(prompt[0], "Target: main worktree");
+    assert_eq!(prompt[1], "Path: /repo");
+    assert_eq!(prompt[2], "Tracker account: ageless");
 }
 
 #[test]
@@ -20,10 +21,67 @@ fn issue_link_prompt_warns_to_verify_an_account_for_this_repository() {
         account: Some("ageless".into()),
         ..Default::default()
     };
-    let prompt = issue_link_prompt(&issue, Path::new("/repo/worktree"), false);
-    assert!(prompt.contains("Link AGE-67 to this worktree /repo/worktree?"));
-    assert!(prompt.contains("Verify that this account belongs to this repository"));
-    assert!(prompt.contains("it may come from another workspace"));
+    let prompt = issue_link_prompt(&issue, Path::new("/repo/worktree"), false, false, false);
+    assert_eq!(prompt[0], "Target: worktree");
+    assert_eq!(prompt[1], "Path: /repo/worktree");
+    assert_eq!(prompt[2], "Tracker account: ageless");
+    assert_eq!(prompt[3], "Warning: this account has no links in this repository.");
+    assert_eq!(prompt[4], "Warning: team AGE has no links for this account.");
+}
+
+#[test]
+fn issue_link_history_keeps_team_identity_scoped_to_account() {
+    let existing = thegn_core::issue::IssueRef::new("linear", "work", "linear:THE-1")
+        .expect("valid issue identity");
+    let links = vec![(
+        "/repo/wt".into(),
+        "linear:THE-1".into(),
+        Some(existing),
+        42,
+    )];
+    let issue = thegn_core::issue::Issue {
+        id: "linear:THE-2".into(),
+        number: "THE-2".into(),
+        account: Some("home".into()),
+        ..Default::default()
+    };
+    assert_eq!(link_history_matches(&links, &issue), (false, false));
+}
+
+#[test]
+fn issue_link_confirmation_defaults_to_cancel_and_keeps_context_on_separate_rows() {
+    let prompt = issue_link_prompt(
+        &thegn_core::issue::Issue {
+            number: "AGE-67".into(),
+            account: Some("ageless".into()),
+            ..Default::default()
+        },
+        Path::new("/repo/a/very/long/worktree/path"),
+        false,
+        false,
+        false,
+    );
+    let menu = crate::menu::confirm_menu_default_cancel(
+        "Link AGE-67?",
+        prompt[0].clone(),
+        ISSUE_LINK_CONFIRM_TAG,
+        "payload".into(),
+    )
+    .with_body_lines(prompt[1..].to_vec());
+    assert_eq!(menu.selected(), 1);
+    assert_eq!(menu.body(), Some("Target: worktree"));
+    assert_eq!(
+        menu.body_lines()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "Path: /repo/a/very/long/worktree/path",
+            "Tracker account: ageless",
+            "Warning: this account has no links in this repository.",
+            "Warning: team AGE has no links for this account.",
+        ]
+    );
 }
 
 #[test]

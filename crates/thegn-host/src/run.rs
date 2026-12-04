@@ -21651,7 +21651,7 @@ async fn event_loop<T: Terminal>(
                             let was_halt = m.tag == menu::MenuKindTag::SandboxHalt;
                             active_menu = None;
                             if let menu::MenuChoice::Confirm {
-                                tag: "issue-link",
+                                tag: crate::handlers::tracker::ISSUE_LINK_CONFIRM_TAG,
                                 arg,
                             } = &choice
                             {
