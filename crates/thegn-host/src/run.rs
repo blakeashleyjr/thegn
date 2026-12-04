@@ -8146,9 +8146,9 @@ async fn event_loop<T: Terminal>(
     // Alt+[ is ambiguous with a split CSI introducer. Give a following marker
     // a brief chance to arrive, then replay the standalone chord to dispatch.
     let mut residue_deadline: Option<std::time::Instant> = None;
-    // THE-2753b: when the last mouse-wheel report arrived (guards tab-cycle and
-    // Alt+[ split-rotation chords against torn SGR wheel reports).
-    let mut last_wheel_at: Option<std::time::Instant> = None;
+    // THE-2753b: when the last mouse report arrived (guards bracket-family
+    // chords against torn SGR reports, including motion and button reports).
+    let mut last_mouse_at: Option<std::time::Instant> = None;
     // Events read ahead of their turn by the key-repeat coalescer; consumed
     // before blocking on poll_input again.
     let mut pending_input: std::collections::VecDeque<InputEvent> =
@@ -18179,12 +18179,11 @@ async fn event_loop<T: Terminal>(
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();
-                if m.mouse_buttons.intersects(
-                    termwiz::input::MouseButtons::VERT_WHEEL
-                        | termwiz::input::MouseButtons::HORZ_WHEEL,
-                ) {
-                    last_wheel_at = Some(std::time::Instant::now());
-                }
+                crate::apps::note_mouse_event(
+                    &mut last_mouse_at,
+                    &m,
+                    std::time::Instant::now(),
+                );
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 use termwiz::input::MouseButtons;
@@ -20795,6 +20794,16 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 search_walk = None;
+                // Any Alt bracket/brace chord can be the torn head of a split
+                // SGR report. Guard it before both the tab intercept and keymap.
+                if crate::apps::is_mouse_residue_chord(k.modifiers, &k.key)
+                    && crate::apps::mouse_chord_is_residue(
+                        last_mouse_at,
+                        std::time::Instant::now(),
+                    )
+                {
+                    continue;
+                }
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
                 // tiles, Alt+}/{ = cycle) work from any tab; while a tile is
                 // focused it owns every other key (its own quit returns here).
@@ -20812,13 +20821,13 @@ async fn event_loop<T: Terminal>(
                 {
                     let chord = crate::apps::tab_chord(k.modifiers, &k.key, app_host.tab_count());
                     if chord.as_ref().is_some_and(|c| {
-                        crate::apps::cycle_chord_is_wheel_residue(
+                        crate::apps::cycle_chord_is_mouse_residue(
                             c,
-                            last_wheel_at,
+                            last_mouse_at,
                             std::time::Instant::now(),
                         )
                     }) {
-                        // THE-2753b: a cycle chord straight after a wheel report is the
+                        // THE-2753b: a cycle chord straight after a mouse report is the
                         // torn head of a split SGR report; drop it, never flip the view.
                         continue;
                     }
@@ -29425,12 +29434,11 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::RotateSplitCw | Action::RotateSplitCcw => {
-                                // Alt+[ can be the torn introducer of an SGR
-                                // mouse-wheel report. Preserve THE-2753b's
-                                // residue window for the new keymap action.
+                                // Keep the focused split-rotation guard as well
+                                // as the pre-keymap bracket-family guard above.
                                 if action == Action::RotateSplitCcw
-                                    && crate::apps::wheel_chord_is_residue(
-                                        last_wheel_at,
+                                    && crate::apps::mouse_chord_is_residue(
+                                        last_mouse_at,
                                         std::time::Instant::now(),
                                     )
                                 {

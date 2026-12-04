@@ -1031,31 +1031,51 @@ pub fn tab_chord(
     None
 }
 
-/// How soon after a mouse-wheel report an `Alt+{` cycle chord is treated as
+/// How soon after a mouse report an `Alt+{` cycle chord is treated as
 /// the torn head of a split SGR report (THE-2753b), not a deliberate keypress. A torn
 /// `ESC [` is held 40 ms by termwiz and another 40 ms by the host residue filter before
 /// it reaches the chord, plus event-loop latency under load, so the window must be
 /// well above those stacked holds.
-const WHEEL_CHORD_GUARD: std::time::Duration = std::time::Duration::from_millis(200);
+const MOUSE_CHORD_GUARD: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// True when `chord` is a tab-cycle chord arriving within [`WHEEL_CHORD_GUARD`] of a
-/// wheel event: trackpad scrolling must never flip the app tab. Direct `Alt+<digit>`
+/// True when `chord` is a tab-cycle chord arriving within [`MOUSE_CHORD_GUARD`] of a
+/// mouse event: a torn SGR report must not flip the app tab. Direct `Alt+<digit>`
 /// selects are not guarded.
-pub fn cycle_chord_is_wheel_residue(
+pub fn cycle_chord_is_mouse_residue(
     chord: &TabChord,
-    last_wheel: Option<std::time::Instant>,
+    last_mouse: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    matches!(chord, TabChord::Cycle(_)) && wheel_chord_is_residue(last_wheel, now)
+    matches!(chord, TabChord::Cycle(_)) && mouse_chord_is_residue(last_mouse, now)
 }
 
-/// True when a bracket-family chord is close enough to a wheel report to be
-/// treated as its torn CSI residue. Used by tab cycling and Alt+[ split rotate.
-pub fn wheel_chord_is_residue(
-    last_wheel: Option<std::time::Instant>,
+/// True when a bracket-family chord is close enough to a mouse report to be
+/// treated as its torn CSI residue. Alt+digit tab selection is deliberately excluded.
+pub fn mouse_chord_is_residue(
+    last_mouse: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    last_wheel.is_some_and(|t| now.saturating_duration_since(t) < WHEEL_CHORD_GUARD)
+    last_mouse.is_some_and(|t| now.saturating_duration_since(t) < MOUSE_CHORD_GUARD)
+}
+
+/// Record every terminal mouse report for the bracket-chord residue guard.
+pub fn note_mouse_event(
+    last_mouse: &mut Option<std::time::Instant>,
+    _event: &termwiz::input::MouseEvent,
+    now: std::time::Instant,
+) {
+    *last_mouse = Some(now);
+}
+
+/// Whether this is one of the Alt bracket/brace chords that can be confused
+/// with the head of a split CSI mouse report.
+pub fn is_mouse_residue_chord(
+    mods: termwiz::input::Modifiers,
+    key: &termwiz::input::KeyCode,
+) -> bool {
+    use termwiz::input::{KeyCode, Modifiers};
+    (mods == Modifiers::ALT || mods == (Modifiers::ALT | Modifiers::SHIFT))
+        && matches!(key, KeyCode::Char('[' | ']' | '{' | '}'))
 }
 
 #[cfg(test)]
@@ -1069,33 +1089,68 @@ mod tests {
         let soon = t0 + std::time::Duration::from_millis(10);
         let held = t0 + std::time::Duration::from_millis(90);
         let later = t0 + std::time::Duration::from_millis(500);
-        assert!(cycle_chord_is_wheel_residue(
+        assert!(cycle_chord_is_mouse_residue(
             &TabChord::Cycle(-1),
             Some(t0),
             soon
         ));
         // Still caught after both 40 ms introducer holds have expired.
-        assert!(cycle_chord_is_wheel_residue(
+        assert!(cycle_chord_is_mouse_residue(
             &TabChord::Cycle(1),
             Some(t0),
             held
         ));
-        assert!(!cycle_chord_is_wheel_residue(
+        assert!(!cycle_chord_is_mouse_residue(
             &TabChord::Cycle(-1),
             Some(t0),
             later
         ));
-        assert!(wheel_chord_is_residue(Some(t0), held));
-        assert!(!wheel_chord_is_residue(None, soon));
-        assert!(!cycle_chord_is_wheel_residue(
+        assert!(mouse_chord_is_residue(Some(t0), held));
+        assert!(!mouse_chord_is_residue(None, soon));
+        assert!(!cycle_chord_is_mouse_residue(
             &TabChord::Cycle(1),
             None,
             soon
         ));
-        assert!(!cycle_chord_is_wheel_residue(
+        assert!(!cycle_chord_is_mouse_residue(
             &TabChord::Select(1),
             Some(t0),
             soon
+        ));
+    }
+
+    #[test]
+    fn every_mouse_report_arms_cycle_and_bracket_residue_guards() {
+        use termwiz::input::{MouseButtons, MouseEvent};
+
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(100);
+        for mouse_buttons in [MouseButtons::LEFT, MouseButtons::NONE, MouseButtons::VERT_WHEEL] {
+            let event = MouseEvent {
+                x: 1,
+                y: 1,
+                mouse_buttons,
+                modifiers: Modifiers::NONE,
+            };
+            let mut last_mouse = None;
+            note_mouse_event(&mut last_mouse, &event, t0);
+
+            assert!(cycle_chord_is_mouse_residue(
+                &TabChord::Cycle(1),
+                last_mouse,
+                soon,
+            ));
+            assert!(mouse_chord_is_residue(last_mouse, soon));
+        }
+        assert!(!mouse_chord_is_residue(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(201),
+        ));
+        assert!(!is_mouse_residue_chord(Modifiers::ALT, &KeyCode::Char('1')));
+        assert!(is_mouse_residue_chord(Modifiers::ALT, &KeyCode::Char('[')));
+        assert!(is_mouse_residue_chord(
+            Modifiers::ALT | Modifiers::SHIFT,
+            &KeyCode::Char('}'),
         ));
     }
 
