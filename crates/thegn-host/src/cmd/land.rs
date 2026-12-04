@@ -1171,8 +1171,8 @@ mod landed_row_tests {
         else {
             panic!("disabled gate override must reach the gate decision: {outcome:?}");
         };
-        assert_eq!(phase, super::GatePhase::Gate);
-        assert_eq!(class, super::GateErrorClass::SetupFailed);
+        assert_eq!(phase, crate::integrate::GatePhase::Gate);
+        assert_eq!(class, crate::integrate::GateErrorClass::SetupFailed);
         assert!(reason.contains("merge gate is disabled"), "{reason}");
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
     }

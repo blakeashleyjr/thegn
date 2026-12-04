@@ -426,16 +426,15 @@ impl CacheStore for Db {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        if let Some(existing_json) = existing_json {
-            if let Ok(mut existing) =
+        if let Some(existing_json) = existing_json
+            && let Ok(mut existing) =
                 serde_json::from_str::<crate::review::PrReviewSnapshot>(&existing_json)
-            {
-                let mut incoming = snapshot.clone();
-                existing.fetched_at = 0;
-                incoming.fetched_at = 0;
-                if existing == incoming {
-                    return Ok(());
-                }
+        {
+            let mut incoming = snapshot.clone();
+            existing.fetched_at = 0;
+            incoming.fetched_at = 0;
+            if existing == incoming {
+                return Ok(());
             }
         }
         let fetched_at = util::now();

@@ -1465,6 +1465,9 @@ pub async fn main(
         sandbox_event_counter,
         stats_interval_ms,
         stats_live,
+        stats_demand,
+        base_stats_demand,
+        process_stats_live,
         process_worker
             .as_ref()
             .map(crate::proc_worker::ProcessWorker::control),
@@ -7359,6 +7362,9 @@ async fn event_loop<T: Terminal>(
     sandbox_event_counter: std::sync::Arc<crate::sandbox_events::SandboxEventCounter>,
     stats_interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stats_demand: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    base_stats_demand: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    process_stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     process_control: Option<crate::proc_worker::Control>,
     containers_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     container_demand: std::sync::Arc<std::sync::atomic::AtomicU8>,

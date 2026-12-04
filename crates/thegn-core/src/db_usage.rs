@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(count, 1);
 
         let changed_reset = UsageSample {
-            resets_at: original.resets_at + 1,
+            resets_at: original.resets_at.map(|resets_at| resets_at + 1),
             ..later_unchanged
         };
         db.put_usage_samples(std::slice::from_ref(&changed_reset)).unwrap();

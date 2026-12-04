@@ -2834,7 +2834,7 @@ impl WorktreeAuxStore for Db {
         &self,
         repo_root: &str,
         active_worktree: &str,
-    ) -> Result<Vec<(String, String, Option<crate::issue::IssueRef>, i64)>> {
+    ) -> Result<Vec<crate::store::RepoIssueLink>> {
         let mut stmt = self.conn().prepare(
             "SELECT l.worktree_path, l.issue_id, l.provider, l.account, l.linked_at
              FROM issue_links l
@@ -2879,10 +2879,8 @@ impl WorktreeAuxStore for Db {
             Ok((worktree, id, issue_ref, linked_at))
         })?;
         let mut links = Vec::new();
-        for row in rows {
-            if let Ok(link) = row {
-                links.push(link);
-            }
+        for link in rows.flatten() {
+            links.push(link);
         }
         Ok(links)
     }

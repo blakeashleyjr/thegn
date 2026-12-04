@@ -96,6 +96,6 @@ pub use worktree_aux::{
     MergeClaimView, MergeEnqueueIdentity, MergeFinalOutcome, MergeFinalStatus,
     MergeOutcomeObservation, MergeOutcomeOperation, MergeOutcomeWrite, MergeQueueEvent,
     MergeRegistryIdentity, MergeRetryOutcome, MergeStatusFields, PrClearOutcome, PrRemoval,
-    WorktreeAuxStore,
+    RepoIssueLink, WorktreeAuxStore,
 };
 pub use zone::{ZoneDeleteOutcome, ZoneRow, ZoneStore};

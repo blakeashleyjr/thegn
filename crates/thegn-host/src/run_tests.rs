@@ -1,4 +1,5 @@
 use super::*;
+use crate::hydrate::load_or_seed_session;
 
 #[test]
 fn terminal_input_loss_distinguishes_eof_from_retryable_errors() {

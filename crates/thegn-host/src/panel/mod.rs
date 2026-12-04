@@ -858,7 +858,7 @@ pub struct PanelData {
     /// Repo-scoped link identity and creation time, including legacy unscoped
     /// rows. Tuple order is worktree path, issue id, optional exact identity,
     /// and Unix seconds when linked.
-    pub tracker_link_metadata: Vec<(String, String, Option<thegn_core::issue::IssueRef>, i64)>,
+    pub tracker_link_metadata: Vec<thegn_core::store::RepoIssueLink>,
     /// Worktree path used to select the current link's metadata in issue detail.
     pub tracker_link_worktree: String,
     /// Accounts whose latest issue refresh stopped early (bounded listing): their rows are the last good ones. Empty when every account's cache is complete.

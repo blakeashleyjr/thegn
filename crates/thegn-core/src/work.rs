@@ -512,7 +512,7 @@ mod spec {
             issue_scope: Some(Vec::new()),
             ..Default::default()
         };
-        assert_eq!(feed.for_scope(Some(&origin), false).rows.len(), 1);
+        assert_eq!(feed.clone().for_scope(Some(&origin), false).rows.len(), 1);
         let other = crate::forge::model::repo_identity_from_remote_url(
             "https://github.com/acme/other",
         )

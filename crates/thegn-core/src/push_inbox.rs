@@ -69,7 +69,7 @@ fn canonical_json_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => {
             let mut entries: Vec<_> = object.iter().collect();
-            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            entries.sort_unstable_by_key(|(key, _)| *key);
             let mut sorted = serde_json::Map::new();
             for (key, value) in entries {
                 sorted.insert(key.clone(), canonical_json_value(value));

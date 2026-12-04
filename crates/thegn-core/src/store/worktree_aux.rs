@@ -7,6 +7,10 @@ use crate::models::ContainerEvent;
 use crate::models::ShareOwner;
 use anyhow::Result;
 
+/// A stored issue-link row: worktree path, issue id, scoped identity, and
+/// Unix-second creation time.
+pub type RepoIssueLink = (String, String, Option<crate::issue::IssueRef>, i64);
+
 pub const MERGE_CLAIM_MAX_LEASE_MS: i64 = 5 * 60 * 1000;
 pub const MERGE_CLAIM_OWNER_HINT_MAX: usize = 64;
 pub const MERGE_CLAIM_LOST: &str = "merge claim lost";
@@ -810,7 +814,7 @@ pub trait WorktreeAuxStore {
         &self,
         repo_root: &str,
         active_worktree: &str,
-    ) -> Result<Vec<(String, String, Option<crate::issue::IssueRef>, i64)>>;
+    ) -> Result<Vec<RepoIssueLink>>;
 
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
