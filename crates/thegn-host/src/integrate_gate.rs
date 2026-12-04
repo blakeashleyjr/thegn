@@ -1461,16 +1461,31 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
         Err(reason) => return Ok(sandbox_unavailable(reason)),
     };
     // A sealed gate never builds in a configured (possibly shared) target.
-    let sealed_config;
-    let config = if matches!(exec, GateExec::Sealed(_)) && !config.gate_target_dir.is_empty() {
-        sealed_config = MergeQueueConfig {
-            gate_target_dir: String::new(),
-            ..config.clone()
-        };
-        &sealed_config
+    if matches!(exec, GateExec::Sealed(_)) {
+        let sealed_config = sealed_workspace_config(config);
+        run_with_config(repo, oid, &sealed_config, exec)
     } else {
-        config
-    };
+        run_with_config(repo, oid, config, exec)
+    }
+}
+
+fn sealed_workspace_config(config: &MergeQueueConfig) -> MergeQueueConfig {
+    // The sealed view intentionally hides $XDG_STATE_HOME/thegn, where the
+    // default reusable checkout and target live. Use the verified private
+    // temporary workspace for every sealed run.
+    MergeQueueConfig {
+        gate_reuse_worktree: false,
+        gate_target_dir: String::new(),
+        ..config.clone()
+    }
+}
+
+fn run_with_config(
+    repo: &Path,
+    oid: &str,
+    config: &MergeQueueConfig,
+    exec: GateExec,
+) -> Result<GateVerdict> {
     if !crate::platform::gate_path::verified_workspace_supported() {
         return run_native_isolated(repo, oid, config, exec);
     }

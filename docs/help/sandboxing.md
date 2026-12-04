@@ -533,8 +533,9 @@ the Lead cannot influence.
 The merge queue runs `gate_setup_command`, `gate_command` and
 `regenerate_command` in the repo's sealed sandbox by default, using local
 bwrap. OCI backends are refused because their mounts are fixed before the
-throwaway gate workspace exists. Configure `[sandbox] backend = "bwrap"` for
-the gate, installing bubblewrap if needed. The setting comes from global,
+throwaway gate workspace exists. Configure the effective `[sandbox] backend`
+as `"bwrap"` for the repo or environment, installing bubblewrap if needed. The
+setting comes from global,
 trusted-profile or trusted workspace configuration; trusted workspace overlays
 may raise `off` to `sealed`, but repo-authored overlays cannot set it. This gate
 implementation is present, but unattended `merge` autonomy is **not yet

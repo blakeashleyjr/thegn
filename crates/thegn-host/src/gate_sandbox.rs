@@ -73,30 +73,27 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
     let Some(root) = repo_root.to_str() else {
         return Err(format!("{NEEDS_SEALED} (repo path is not UTF-8)"));
     };
-    let gate = crate::agent_run::agent_floor_gate_with_profile(
+    let gate = crate::agent_run::agent_floor_gate_with_profile_check(
         full,
         root,
         true,
         thegn_core::config::IsolationFloor::SharedKernel,
         thegn_core::config::OnFloorMiss::Fail,
         Some(thegn_core::config::SandboxProfile::Sealed),
+        gate_backend_refusal,
     );
     match gate {
         AgentDispatch::Run(Some(spec)) if host_validation_isolated(&spec) => {
-            match gate_backend_refusal(&spec) {
-                None => match spec.mounts.iter().find(|m| {
-                    m.host != "/dev/null"
-                        && (reaches_host_services(&m.host)
-                            || std::fs::metadata(&m.host)
-                                .is_ok_and(|md| !md.is_dir() && !md.is_file()))
-                }) {
-                    Some(m) => Err(format!(
-                        "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
-                        m.dest
-                    )),
-                    None => Ok(GateExec::Sealed(Box::new(spec))),
-                },
-                Some(why) => Err(why),
+            match spec.mounts.iter().find(|m| {
+                m.host != "/dev/null"
+                    && (reaches_host_services(&m.host)
+                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file()))
+            }) {
+                Some(m) => Err(format!(
+                    "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
+                    m.dest
+                )),
+                None => Ok(GateExec::Sealed(Box::new(spec))),
             }
         }
         other => {
@@ -157,8 +154,8 @@ fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
     if spec.backend.is_oci() {
         return Some(
             "the sealed merge gate cannot use OCI backends because container mounts are fixed \
-             before its throwaway workspace exists; configure [sandbox] backend = \
-             \"bwrap\" for the gate (install bubblewrap if needed)"
+             before its throwaway workspace exists; configure the effective [sandbox] backend \
+             for this repo or environment as \"bwrap\" (install bubblewrap if needed)"
                 .into(),
         );
     }
@@ -567,6 +564,81 @@ mod tests {
             spec.mounts
                 .iter()
                 .any(|m| !m.ro && m.host == "/state/gate/wt" && m.dest == "/state/gate/wt")
+        );
+    }
+
+    #[test]
+    fn sealed_bwrap_argv_keeps_private_checkout_target_and_git_common_binds() {
+        use thegn_core::sandbox::Backend;
+
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-gate-test-")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp"))
+            .expect("private gate temp");
+        let checkout = temp.path().join("wt");
+        let target = temp.path().join("target");
+        let common = temp.path().join("git-common");
+        std::fs::create_dir(&checkout).expect("checkout dir");
+        std::fs::create_dir(&target).expect("target dir");
+        std::fs::create_dir(&common).expect("common dir");
+        let checkout = std::fs::canonicalize(checkout).expect("canonical checkout");
+        let target = std::fs::canonicalize(target).expect("canonical target");
+        let common = std::fs::canonicalize(common).expect("canonical common dir");
+        let spec = SandboxSpec {
+            backend: Backend::Bwrap,
+            network: Network::None,
+            seal_home: std::env::var("HOME").ok(),
+            ..base()
+        };
+        let (argv, _env_file) = sealed_argv(
+            &spec,
+            &checkout,
+            Some(&target),
+            &common,
+            "true",
+            &gate_env(),
+        )
+        .expect("sealed gate argv");
+        let checkout = checkout.to_string_lossy().into_owned();
+        let target = target.to_string_lossy().into_owned();
+        assert!(argv.contains(&checkout), "checkout bind missing: {argv:?}");
+        assert!(argv.contains(&target), "target bind missing: {argv:?}");
+        let common = common.to_string_lossy().into_owned();
+        let common_bind = argv.windows(3).any(|args| {
+            args[0] == "--ro-bind" && args[1] == common.as_str() && args[2] == common.as_str()
+        });
+        assert!(
+            common_bind,
+            "git common dir was not read-only bound: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_oci_spec_is_refused_before_provision_or_preflight() {
+        use thegn_core::sandbox::Backend;
+
+        let provisioned = Cell::new(false);
+        let docker = SandboxSpec {
+            backend: Backend::Docker,
+            network: Network::None,
+            ..base()
+        };
+        let dispatch = crate::agent_run::check_dispatch_before_provision(
+            crate::agent_run::AgentDispatch::Run(Some(docker)),
+            gate_backend_refusal,
+        );
+        let dispatch = crate::agent_run::provision_dispatch(dispatch, &|_| {
+            provisioned.set(true);
+            Ok(None)
+        });
+        let crate::agent_run::AgentDispatch::InfraHold(reason) = dispatch else {
+            panic!("Docker gate was not held before provisioning");
+        };
+        assert!(reason.contains("cannot use OCI backends"), "{reason}");
+        assert!(reason.contains("effective [sandbox] backend"), "{reason}");
+        assert!(
+            !provisioned.get(),
+            "provision and preflight must be skipped"
         );
     }
 

@@ -18,8 +18,9 @@ it is not true yet.
   including agent logins, stays readable, and the network is open.
 - `sealed` hides `$HOME` and the network but shares toolchain caches read-only.
 - Interactive worktree panes and the merge gate are sandboxed. The gate runs
-  sealed by default when Podman or Docker is available. Headless agent runs,
-  the queue, tests and language servers run on the host (see the table below).
+  sealed by default with local bwrap; OCI backends are refused before
+  provisioning. Headless agent runs, the queue, tests and language servers run
+  on the host (see the table below).
 - Network allow and block lists are advisory except on Sprites and Vercel,
   which translate them to their policy APIs.
 

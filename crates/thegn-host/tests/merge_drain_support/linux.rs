@@ -214,7 +214,7 @@ regenerate_paths = []
 gate_reuse_worktree = false
 gate_target_dir = ""
 gate_on = true
-# These process tests drive the host gate; the sealed default needs Podman or Docker.
+# These process tests drive the host gate; the sealed default needs local bwrap.
 gate_sandbox = "off"
 gate_command = {gate}
 gate_setup_command = ""

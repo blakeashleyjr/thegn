@@ -17,6 +17,12 @@ these commands on the host in sealed mode.
 - **WHEN** the sealed sandbox is refused or fails to start
 - **THEN** the gate verdict is an infrastructure error and the land asks for approval
 
+#### Scenario: OCI backend is refused before provisioning
+
+- **WHEN** sealed gate resolution selects Docker or Podman
+- **THEN** the gate reports an actionable infrastructure refusal before ensuring the container or running its preflight
+- **AND** it directs the user to configure a local bwrap backend or opt out of the sealed gate
+
 #### Scenario: Gate needs the network
 
 - **WHEN** a sealed gate needs a dependency download
