@@ -1453,6 +1453,13 @@
       "changes": [
         "the-3051-metrics-demand-cadence"
       ]
+    },
+    {
+      "issue": "THE-3057",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "bound-client-runtime-workers"
+      ]
     }
   ]
 }

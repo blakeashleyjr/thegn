@@ -66,6 +66,27 @@ mod run_test_cache;
 /// is the backpressure valve for chatty panes: large enough for bursts, small
 /// enough that a frozen compositor cannot buffer unbounded output.
 const PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
+static CLIPBOARD_PASTE_ADMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
+    admitted
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+struct ClipboardPasteAdmissionGuard;
+
+impl Drop for ClipboardPasteAdmissionGuard {
+    fn drop(&mut self) {
+        CLIPBOARD_PASTE_ADMITTED.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -20458,9 +20479,18 @@ async fn event_loop<T: Terminal>(
                     dirty = true;
                     if let termwiz::input::KeyCode::Char(c) = k.key {
                         if c == thegn_core::registers::CLIPBOARD {
+                            if !try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED) {
+                                toasts.info(
+                                    "clipboard paste is already running",
+                                    std::time::Instant::now(),
+                                );
+                                continue;
+                            }
+                            let admission = ClipboardPasteAdmissionGuard;
                             let tx = paste_text_tx.clone();
                             let wake = waker.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _admission = admission;
                                 let text = crate::clipboard::paste();
                                 if let Err(error) = tx.send((focused, text)) {
                                     tracing::debug!(%error, "register paste receiver is gone");
@@ -32010,6 +32040,22 @@ mod startup_deferred_work_tests {
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod clipboard_paste_admission_tests {
+    use super::{
+        CLIPBOARD_PASTE_ADMITTED, ClipboardPasteAdmissionGuard, try_admit_clipboard_paste,
+    };
+
+    #[test]
+    fn repeated_clipboard_pastes_are_rejected_until_the_worker_releases_admission() {
+        assert!(try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED));
+        assert!(!try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED));
+        drop(ClipboardPasteAdmissionGuard);
+        assert!(try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED));
+        drop(ClipboardPasteAdmissionGuard);
+    }
+}
 
 #[cfg(test)]
 #[path = "run_db_loop_tests.rs"]

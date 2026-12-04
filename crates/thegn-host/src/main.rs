@@ -1460,16 +1460,16 @@ fn run_main() -> anyhow::Result<()> {
     // hydration is mid-flight (git/tokei/podman subprocesses — easily 100ms+).
     // shutdown_background detaches those; exit is as instant as launch.
     //
-    // Bounded over the `Runtime::new()` default (which sizes the worker pool to
-    // ncpu and lets the blocking pool grow to 512): the host is I/O-bound, not
-    // compute-bound, so a small worker pool keeps latency snappy. The blocking
-    // cap limits concurrency; a 45-second keep-alive avoids churning short-lived
-    // workers between nearby UI reads (each thread has a glibc arena), while
-    // still allowing the pool to shrink after a quiet interval.
+    // Explicit TUI budgets: at most four async workers and eight blocking
+    // workers (twelve runtime threads total). The host is I/O-bound, so this
+    // keeps idle and burst thread counts bounded without starving UI work. A
+    // 45-second keep-alive avoids churning short-lived workers between nearby
+    // UI reads (each thread has a glibc arena), while allowing the pool to
+    // shrink after a quiet interval.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(8)
-        .max_blocking_threads(32)
+        .worker_threads(CLIENT_RUNTIME_WORKER_THREADS)
+        .max_blocking_threads(CLIENT_RUNTIME_MAX_BLOCKING_THREADS)
         .thread_keep_alive(std::time::Duration::from_secs(45))
         .thread_name("thegn-rt")
         .on_thread_start(crate::perf_rt::on_thread_start)
@@ -2066,3 +2066,21 @@ mod stable_refusal_tests {
         assert!(!stable_refusal_message("host", "providers").contains("pair new"));
     }
 }
+
+/// The interactive client is mostly I/O-bound; keep its async scheduler small
+/// and cap blocking work so occasional bursts cannot create dozens of threads.
+const CLIENT_RUNTIME_WORKER_THREADS: usize = 4;
+const CLIENT_RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
+#[cfg(test)]
+mod runtime_sizing_tests {
+    use super::{CLIENT_RUNTIME_MAX_BLOCKING_THREADS, CLIENT_RUNTIME_WORKER_THREADS};
+
+    #[test]
+    fn client_runtime_thread_counts_are_bounded_for_a_tui() {
+        assert_eq!(CLIENT_RUNTIME_WORKER_THREADS, 4);
+        assert_eq!(CLIENT_RUNTIME_MAX_BLOCKING_THREADS, 8);
+    }
+}
+
+const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);

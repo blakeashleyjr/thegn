@@ -888,6 +888,9 @@ ratchets:
     # one timed site that consumes `idle_poll::poll_timeout` (tested pure).
     bash test/idle-poll-guard.sh --self-test
     bash test/idle-poll-guard.sh
+    # The interactive Tokio runtime must keep using the tested, explicit TUI
+    # thread budgets instead of growing an unbounded default pool.
+    python3 -B test/client-runtime-builder-guard.py --self-test
     # Supply-chain policy: prove the checker rejects mutable refs and recursively
     # scans local actions, then enforce it against the checked-in workflows.
     python3 -B test/action_pin_test.py --self-test

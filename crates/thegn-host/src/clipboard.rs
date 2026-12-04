@@ -7,7 +7,7 @@
 //! selection is pure and unit-tested. A single latest-wins worker owns helper
 //! lifetimes and cancellation so a hung tool cannot accumulate resources.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -23,6 +23,7 @@ const HELPER_START_WRITE_BUDGET: Duration = Duration::from_secs(2);
 const HELPER_EXIT_BUDGET: Duration = Duration::from_secs(5);
 /// Whole-copy ceiling across all fallback candidates.
 const OPERATION_BUDGET: Duration = Duration::from_secs(10);
+const PASTE_OPERATION_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
@@ -283,8 +284,12 @@ pub fn paste_candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
 /// register paste, a deliberate user action.
 pub fn paste() -> Option<String> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let deadline = Instant::now() + PASTE_OPERATION_BUDGET;
     for argv in paste_candidates(std::env::consts::OS, wayland) {
-        if let Some(out) = read_from(&argv) {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(out) = read_from(&argv, deadline) {
             return Some(out);
         }
     }
@@ -368,22 +373,68 @@ fn read_image_from(argv: &[&str]) -> Option<Vec<u8>> {
 
 /// Spawn one read tool and capture its stdout as a `String`. `None` if it can't
 /// spawn, exits non-zero, or yields no output.
-// Accepted on-loop subprocess: a clipboard read is ms-scale and only runs on
-// an explicit `"+` paste keypress. Revisit (spawn_blocking + channel) if a
-// clipboard tool ever hangs in practice.
 #[expect(clippy::disallowed_methods)]
-fn read_from(argv: &[&str]) -> Option<String> {
+fn read_from(argv: &[&str], deadline: Instant) -> Option<String> {
     let (cmd, args) = argv.split_first()?;
-    let out = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok((mut child, group)) = crate::platform::spawn_clipboard_helper(&mut command) else {
+        return None;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        group.kill();
+        drop(child.kill());
+        drop(child.wait());
+        return None;
+    };
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel(1);
+    let reader = thegn_core::thread_name::spawn_named("thegn-clip-read", move || {
+        let mut bytes = Vec::new();
+        let result = stdout.take((MAX_PAYLOAD_BYTES + 1) as u64).read_to_end(&mut bytes);
+        drop(output_tx.send(result.map(|_| bytes)));
+    });
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(1);
+    let waiter = thegn_core::thread_name::spawn_named("thegn-clip-wait", move || {
+        drop(exit_tx.send(child.wait()));
+    });
+    let status = match exit_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(status)) => status,
+        _ => {
+            group.kill();
+            drop(exit_rx.recv_timeout(Duration::from_millis(250)));
+            drop(waiter.join());
+            drop(output_rx.recv_timeout(Duration::from_millis(250)));
+            drop(reader.join());
+            return None;
+        }
+    };
+    drop(waiter.join());
+    if !status.success() {
+        group.kill();
+        drop(reader.join());
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+    let bytes = match output_rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250)),
+    ) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => {
+            group.kill();
+            drop(reader.join());
+            return None;
+        }
+    };
+    if bytes.len() > MAX_PAYLOAD_BYTES {
+        group.kill();
+        return None;
+    }
+    let s = String::from_utf8_lossy(&bytes).into_owned();
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -428,7 +479,9 @@ fn pipe_to(
     let write_deadline = (attempt_started + HELPER_START_WRITE_BUDGET).min(operation_deadline);
     let exit_deadline = (spawned + HELPER_EXIT_BUDGET).min(operation_deadline);
     let Some(stdin) = child.stdin.take() else {
-        stop_attempt(child, group, None);
+        group.kill();
+        drop(child.kill());
+        drop(child.wait());
         return false;
     };
     let (write_tx, write_rx) = std::sync::mpsc::sync_channel(1);
@@ -437,64 +490,70 @@ fn pipe_to(
         let mut stdin = stdin;
         let result = stdin.write_all(&payload);
         drop(stdin);
-        let _ = write_tx.send(result);
+        drop(write_tx.send(result));
     });
 
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(1);
+    let waiter = thegn_core::thread_name::spawn_named("thegn-clip-wait", move || {
+        drop(exit_tx.send(child.wait()));
+    });
     loop {
         if cancelled.load(Ordering::Acquire) || Instant::now() >= write_deadline {
-            stop_attempt(child, group, Some(writer));
+            group.kill();
+            drop(write_rx.recv_timeout(Duration::from_millis(50)));
+            drop(writer.join());
+            drop(exit_rx.recv_timeout(Duration::from_millis(250)));
+            drop(waiter.join());
             return false;
         }
-        match write_rx.try_recv() {
+        match write_rx.recv_timeout(
+            write_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25)),
+        ) {
             Ok(Ok(())) => break,
-            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                stop_attempt(child, group, Some(writer));
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                group.kill();
+                drop(writer.join());
+                drop(exit_rx.recv_timeout(Duration::from_millis(250)));
+                drop(waiter.join());
                 return false;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
-
     loop {
         if cancelled.load(Ordering::Acquire) || Instant::now() >= exit_deadline {
-            stop_attempt(child, group, Some(writer));
+            group.kill();
+            drop(writer.join());
+            drop(exit_rx.recv_timeout(Duration::from_millis(250)));
+            drop(waiter.join());
             return false;
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        match exit_rx.recv_timeout(
+            exit_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25)),
+        ) {
+            Ok(Ok(status)) => {
                 // Native clipboard tools may fork the process that serves the
-                // selection and then exit successfully. Preserve that holder;
-                // on a failed detach, treat the helper as failed and clean it.
+                // selection and then exit successfully. Preserve that holder.
                 let detached = status.success() && group.detach();
                 if !detached {
                     group.kill();
                 }
-                let _ = child.wait();
-                let _ = writer.join();
+                drop(writer.join());
+                drop(waiter.join());
                 return detached;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => {
-                stop_attempt(child, group, Some(writer));
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                group.kill();
+                drop(writer.join());
+                drop(waiter.join());
                 return false;
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-    }
-}
-
-#[expect(clippy::disallowed_methods)]
-fn stop_attempt(
-    mut child: std::process::Child,
-    group: crate::platform::GroupHandle,
-    writer: Option<JoinHandle<()>>,
-) {
-    group.kill();
-    let _ = child.kill();
-    let _ = child.wait();
-    if let Some(writer) = writer {
-        let _ = writer.join();
     }
 }
 
@@ -559,6 +618,32 @@ mod tests {
             ),
             "unspawnable tool is a failure"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_clipboard_read_helper_is_killed_at_its_deadline() {
+        let started = Instant::now();
+        assert!(read_from(
+            &["sh", "-c", "sleep 30"],
+            Instant::now() + Duration::from_secs(2),
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_clipboard_copy_helper_is_killed_at_its_operation_deadline() {
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        assert!(!pipe_to(
+            &["sh", "-c", "cat >/dev/null; sleep 30"],
+            Arc::from(&b"payload"[..]),
+            &cancelled,
+            started + Duration::from_millis(100),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
