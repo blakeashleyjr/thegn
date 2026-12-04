@@ -1645,7 +1645,7 @@ fn remote_placement_worktrees_survive_missing_local_dir() {
 }
 
 #[test]
-fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_pin() {
+fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;
 
@@ -1698,22 +1698,25 @@ fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_
         },
     );
 
-    // All three paths are absent and Git never listed them. The exact row
-    // placement keeps SSH/Kubernetes rows visible; the explicitly local pin
-    // remains eligible for dormant-local cleanup even beside remote envs.
+    // All three paths are absent and Git never listed them. Remote rows stay
+    // unmarked, while the local row remains visible with a gone marker.
     assert!(!std::path::Path::new(&ssh).exists());
     assert!(!std::path::Path::new(&kubernetes).exists());
     assert!(!std::path::Path::new(&dormant_local).exists());
     let listed = db_worktree_list(&db, &cfg);
     let mut listed_paths: Vec<_> = listed.iter().map(|row| row.path.as_str()).collect();
     listed_paths.sort_unstable();
-    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str()];
+    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str(), dormant_local.as_str()];
     expected_paths.sort_unstable();
     assert_eq!(listed_paths, expected_paths);
     let rows = db.worktrees().unwrap();
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
-    assert!(!rows.iter().any(|row| row.worktree == dormant_local));
+    assert!(rows.iter().any(|row| row.worktree == dormant_local));
+    let gone = " [folder gone]";
+    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().branch.ends_with(gone));
+    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().branch.ends_with(gone));
+    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().branch.ends_with(gone));
 }
 
 #[test]
@@ -2210,7 +2213,7 @@ fn prune_keeps_the_home_group_of_a_plain_dir_workspace() {
 }
 
 #[test]
-fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
+fn db_worktree_list_marks_a_missing_local_registry_row_git_no_longer_lists() {
     let base =
         std::env::temp_dir().join(format!("tg-the73-db-remnant-gone-{}", std::process::id()));
     let state_home = base.join("state");
@@ -2226,17 +2229,16 @@ fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
         .unwrap()
         .success();
     assert!(ok, "git worktree remove");
-    std::fs::create_dir_all(&far).unwrap();
-    std::fs::write(far.join("leftover"), b"remnant").unwrap();
-
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_worktree("repo/feat", &root_s, &far_s, "feat", None, None)
         .unwrap();
 
     let _env =
         crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]);
-    assert!(db_worktree_list(&db, &thegn_core::config::Config::default()).is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].branch.ends_with(" [folder gone]"));
+    assert_eq!(db.worktrees().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }

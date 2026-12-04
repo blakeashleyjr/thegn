@@ -2423,6 +2423,10 @@ fn compose_row_lines(
                 display_cell(shown_name(&label, row.batch_prefix.as_deref())),
             );
             left.push(if name_bold { name.bold() } else { name });
+            if row.label.ends_with(" [folder gone]") {
+                left.push(sp(1));
+                left.push(seg(Tok::Slot(S::Ghost), "folder gone"));
+            }
             if let Some(meta) = row.branch_meta.as_ref() {
                 if disp.show_commits
                     && let Some(count) = meta.ahead_base

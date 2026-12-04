@@ -864,10 +864,11 @@ pub fn row_display_branch(row: &SidebarRow) -> &str {
     if row.label == "home" {
         return &row.label;
     }
-    row.branch
+    let branch = row.branch
         .as_deref()
         .filter(|b| !b.is_empty())
-        .unwrap_or(&row.label)
+        .unwrap_or(&row.label);
+    branch.strip_suffix(" [folder gone]").unwrap_or(branch)
 }
 
 /// A workspace's worktree, ready to sort and render: the branch label plus its
@@ -910,6 +911,7 @@ struct Group {
     /// The env is a provider but content is local (degraded) — drives the `✗` on
     /// the env badge. See [`DbWorktree::env_degraded`].
     env_degraded: bool,
+    folder_gone: bool,
     folder_id: Option<i64>,
     /// A worktree thegn did not create ([`DbWorktree::external`]); placed per
     /// `[ui] sidebar_external_worktrees`.
@@ -2112,6 +2114,7 @@ fn gather_groups(
             env_name: dbw.and_then(|w| w.env_name.clone()),
             sandbox_profile: dbw.and_then(|w| w.sandbox_profile.clone()),
             env_degraded: dbw.is_some_and(|w| w.env_degraded),
+            folder_gone: dbw.is_some_and(|w| w.branch.ends_with(" [folder gone]")),
             activity: activity.get(&g.name).copied().unwrap_or_default(),
             folder_id: dbw.and_then(|w| w.folder_id),
             external: dbw.is_some_and(|w| w.external),
@@ -2153,6 +2156,7 @@ fn gather_groups(
                 env_name: db_home.and_then(|w| w.env_name.clone()),
                 sandbox_profile: db_home.and_then(|w| w.sandbox_profile.clone()),
                 env_degraded: db_home.is_some_and(|w| w.env_degraded),
+                folder_gone: db_home.is_some_and(|w| w.branch.ends_with(" [folder gone]")),
                 // Keyed by tab name, same source the live rows use — so a
                 // workspace you switched away from keeps its activity dot.
                 activity: activity.get(home_tab.as_str()).copied().unwrap_or_default(),
@@ -2189,6 +2193,7 @@ fn gather_groups(
                 env_name: w.env_name.clone(),
                 sandbox_profile: w.sandbox_profile.clone(),
                 env_degraded: w.env_degraded,
+                folder_gone: w.branch.ends_with(" [folder gone]"),
                 activity: activity
                     .get(w.tab_name.as_str())
                     .copied()
@@ -2297,7 +2302,11 @@ fn worktree_row(
         ..SidebarRow::base(
             RowKind::Worktree,
             depth,
-            gr.label.clone(),
+            if gr.folder_gone {
+                format!("{} [folder gone]", gr.label)
+            } else {
+                gr.label.clone()
+            },
             repo_slug.to_string(),
         )
     }
@@ -2410,6 +2419,7 @@ fn sort_groups_flat(
             });
         }
     }
+    pool.sort_by_key(|item| item.2.folder_gone);
 }
 
 fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freeze::SortKeys<'_>) {
@@ -2482,6 +2492,7 @@ fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freez
             });
         }
     }
+    groups.sort_by_key(|group| group.folder_gone);
 }
 
 /// Float pinned blocks to the top of their sibling level, in `pins` order.
@@ -3598,6 +3609,28 @@ mod tests {
             .filter(|r| r.kind == RowKind::Worktree)
             .map(|r| (r.label, r.depth))
             .collect()
+    }
+
+    #[test]
+    fn folder_gone_rows_render_with_a_badge_after_live_rows() {
+        let s = session(vec![tab("app/home", "/repos/app")], 0);
+        let mut gone = db_row("app", "lost");
+        gone.branch.push_str(" [folder gone]");
+        let rows = build_rows(
+            &s,
+            &app_workspace(),
+            &ViewState::default(),
+            &no_activity(),
+            &[db_row("app", "live"), gone],
+            &[],
+            &[],
+        );
+        let worktrees: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Worktree)
+            .collect();
+        assert!(worktrees.last().unwrap().label.ends_with(" [folder gone]"));
+        assert_eq!(row_display_branch(worktrees.last().unwrap()), "lost");
     }
 
     fn ghost_fixture() -> (Session, Vec<DbWorktree>) {

@@ -42,6 +42,27 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+### Requirement: Missing local worktree folders remain recoverable
+
+Sidebar hydration SHALL retain a local worktree registry row when its folder is
+absent and Git no longer lists it, and SHALL render a dimmed `folder gone`
+badge after normal worktrees in that workspace. The check SHALL run during
+background hydration; rendering SHALL NOT perform filesystem I/O. Rows whose
+location or effective environment is remote SHALL never be marked gone by a
+local filesystem check.
+
+#### Scenario: An externally removed local worktree stays visible
+
+- **WHEN** a local worktree's folder is absent and Git no longer lists it
+- **THEN** hydration marks the row `folder_gone` and the sidebar renders it at
+  the bottom of its workspace with a dimmed `folder gone` badge
+
+#### Scenario: Remote worktrees are exempt from local folder checks
+
+- **WHEN** a registered worktree has a remote location or an effective remote
+  environment
+- **THEN** its missing local path does not mark it `folder_gone`
+
 ### Requirement: Manual ordering independent of recency
 
 Workspace ordering in the sidebar SHALL default to an explicit persisted

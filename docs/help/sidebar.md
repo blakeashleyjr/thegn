@@ -76,9 +76,10 @@ choose **Open merge queue** from the project's `m` menu. Narrow headers drop
 the count before hiding the marker, and the token is never painted in rail
 mode.
 
-A worktree deleted outside the running TUI (`wt rm`, `wt prune`, a landing or
-plain git) leaves the bar without a restart. A leftover directory with no
-checkout in it is not a live worktree, so it gets no row.
+A local worktree removed outside the running TUI stays visible with a dim
+`folder gone` badge when its folder is absent and Git no longer lists it. The
+row appears after the other worktrees in its repo so its stale registry entry
+is easy to identify. Remote worktrees are not judged by a local path check.
 
 ## Navigate
 

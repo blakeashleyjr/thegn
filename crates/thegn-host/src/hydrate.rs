@@ -1591,26 +1591,34 @@ pub(crate) fn db_worktree_list_with_snapshot(
         if ambiguous.contains(&(w.repo_root.clone(), w.tab_name.clone())) {
             continue;
         }
-        // git is the source of truth: a LOCAL registry row that git no longer
-        // lists and whose checkout vanished (deleted outside thegn) is dead — delete
-        // it here (we're on the hydration thread) instead of merely hiding it,
-        // so deceased worktrees stop resurfacing in the tree. Remote rows (a set
+        // git is the source of truth: a LOCAL registry row whose folder is gone
+        // and which Git no longer lists stays available as an explicitly
+        // forgettable sidebar row. Remote rows (a set
         // `location` OR a non-local env placement, including one INHERITED from
         // the repo's ambient default) are exempt: their tree lives off the host,
         // so a missing local dir is not proof of deletion.
         //
         // The git probe is LAST, so it runs only for a row the cheap checks have
         // already condemned — the steady state spawns no subprocess.
-        if !row_is_remote_effective(
+        let is_remote = row_is_remote_effective(
             db,
             cfg,
             &w.location,
             w.env_name.as_deref(),
             &w.repo_root,
             &mut ambient_cache,
-        ) && !checkout_present(&w.worktree, &w.repo_root)
-        {
-            if row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache) {
+        );
+        let folder_exists = is_remote
+            || match Path::new(&w.worktree).try_exists() {
+                Ok(exists) => exists,
+                Err(_) => true,
+            };
+        let git_listed = is_remote
+            || folder_exists
+            || row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+        let folder_gone = !is_remote && !folder_exists && !git_listed;
+        if !is_remote && !folder_exists {
+            if git_listed {
                 // An unreadable dir is not proof of deletion (THE-73): a
                 // git-listed worktree keeps its row wherever on disk it lives.
                 tracing::debug!(
@@ -1620,19 +1628,6 @@ pub(crate) fn db_worktree_list_with_snapshot(
                     repo_root = %w.repo_root,
                     "registry row kept: checkout missing but git still lists this worktree"
                 );
-            } else {
-                tracing::warn!(
-                    target: "thegn::hydrate",
-                    worktree = %w.worktree,
-                    tab = %w.tab_name,
-                    repo_root = %w.repo_root,
-                    "reaping registry row: git no longer lists this worktree, its checkout is gone and its env resolves local"
-                );
-                // `del_worktree` cascades caches + merge-queue; the activity-FSM
-                // entry is file-based and pruned separately.
-                let _ = db.del_worktree(&w.worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                thegn_core::activity::forget(&w.worktree);
-                continue;
             }
         }
         let Some((slug, registry_branch)) = crate::sidebar::split_tab(&w.tab_name) else {
@@ -1641,11 +1636,14 @@ pub(crate) fn db_worktree_list_with_snapshot(
         // The tab name remains stable identity. Its branch projection follows
         // Git when available, with registry metadata used only as a display
         // fallback if the snapshot could not be read.
-        let branch = branch_observations
+        let mut branch = branch_observations
             .get(&w.worktree)
             .and_then(|observation| observation.display_branch(&registry_branch))
             .unwrap_or_default()
             .to_string();
+        if folder_gone {
+            branch.push_str(" [folder gone]");
+        }
         // Degraded pin: the worktree is pinned to a managed-PROVIDER env but its
         // content resolved local (empty `location` — never provisioned, or healed
         // back after a failover). The `«env»` badge then reads `«env ✗»` so the
