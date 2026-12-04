@@ -1634,6 +1634,7 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
             paths,
             submodule_conflicts,
             driver_refusal,
+            ..
         } => {
             lifecycle(LifecycleEvent::Failed);
             let detail =

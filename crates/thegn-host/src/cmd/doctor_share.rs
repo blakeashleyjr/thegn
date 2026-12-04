@@ -14,7 +14,7 @@ pub(crate) fn json() -> serde_json::Value {
                 "Share teardown status could not be read; retry `thegn doctor` and check `thegn share list`."
             }).collect::<Vec<_>>(),
         }),
-        Err(error) => serde_json::json!({
+        Err(_error) => serde_json::json!({
             "error": "Share teardown status could not be read; retry `thegn doctor` and check `thegn share list`.",
         }),
     }

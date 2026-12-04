@@ -131,6 +131,11 @@ pub fn same_issue(a: &str, b: &str) -> bool {
         }
 }
 
+fn split_account_identity(key: &str) -> (&str, Option<&str>) {
+    key.rsplit_once("|account=")
+        .map_or((key, None), |(issue, account)| (issue, Some(account)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{admission_issue_id, canonical_issue_id, same_issue, split_issue_id};
@@ -206,9 +211,4 @@ mod tests {
             assert_eq!(split_issue_id(input).1, old_raw, "{input:?}");
         }
     }
-}
-
-fn split_account_identity(key: &str) -> (&str, Option<&str>) {
-    key.rsplit_once("|account=")
-        .map_or((key, None), |(issue, account)| (issue, Some(account)))
 }

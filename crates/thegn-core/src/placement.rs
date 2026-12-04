@@ -1082,10 +1082,7 @@ mod tests {
                             if status.success() {
                                 Ok(())
                             } else {
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::Other,
-                                    "chmod failed",
-                                ))
+                                Err(std::io::Error::other("chmod failed"))
                             }
                         })
                 })
@@ -1300,7 +1297,6 @@ mod tests {
         let s = SshPlacement::plain("h".into(), 22, false, TransportKind::Mosh);
         let out = Placement::Ssh(s.clone()).interactive_argv(&["echo".into(), "hi".into()]);
         let script = &out[2];
-        let remote = out.last().unwrap();
         let raw = util::sh_join(&["echo".into(), "hi".into()]);
         let ssh_remote = remote_launch_script(
             TransportKind::Ssh,

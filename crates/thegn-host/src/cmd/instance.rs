@@ -137,7 +137,7 @@ fn selected_environment_matches(target: &Target) -> bool {
     let Ok(current) = env::current_exe() else {
         return false;
     };
-    let current = std::fs::canonicalize(current).unwrap_or(current);
+    let current = std::fs::canonicalize(&current).unwrap_or(current);
     let target_binary =
         std::fs::canonicalize(&target.binary).unwrap_or_else(|_| target.binary.clone());
     if current != target_binary {

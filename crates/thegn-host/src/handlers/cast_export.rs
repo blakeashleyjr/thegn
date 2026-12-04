@@ -120,7 +120,7 @@ fn fmt_span(ms: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{export_message, fmt_span};
+    use super::{create_export_file, export_message, fmt_span};
     use crate::replay::Recording;
     use thegn_core::config::ReplayConfig;
 

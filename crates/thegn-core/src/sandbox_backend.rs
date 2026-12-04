@@ -796,7 +796,7 @@ fn systemd_probe_result(result: Option<(bool, String)>) -> RuntimeProbe {
 /// `Absent` (the chain wants one bit — usable or not), while a human staring at
 /// `thegn doctor` needs "installed, not running" separated from "not installed",
 /// because those have completely different remedies.
-pub(crate) fn backend_installed_locally(backend: Backend) -> bool {
+pub fn backend_installed_locally(backend: Backend) -> bool {
     crate::util::have(backend.binary())
 }
 

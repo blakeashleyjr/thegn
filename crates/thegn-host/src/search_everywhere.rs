@@ -612,7 +612,7 @@ impl PaletteSession {
         }
     }
 
-    fn visible_count(&self) -> usize {
+    pub(crate) fn visible_count(&self) -> usize {
         match self.mode {
             PaletteMode::All
             | PaletteMode::Actions
@@ -946,7 +946,7 @@ impl PaletteSession {
                 'sections: for (source, rows) in &all_sections {
                     let visible_rows = rows
                         .iter()
-                        .filter(|(match_idx, _)| **match_idx >= offset)
+                        .filter(|(match_idx, _)| *match_idx >= offset)
                         .collect::<Vec<_>>();
                     if visible_rows.is_empty() {
                         continue;
@@ -975,7 +975,7 @@ impl PaletteSession {
                             row_y,
                             inner.cols,
                             &item.label,
-                            **match_idx == selected_idx,
+                            *match_idx == selected_idx,
                         );
                         row_y += 1;
                         rendered_hit_count += 1;
@@ -2006,12 +2006,13 @@ pub fn kick_palette_search(
             session.file_deadline = Some(deadline);
             session.focused_file_root = Some(worktree_root.clone());
             let cancel = session.file_search.replace();
+            let deadline_waker = waker.clone();
             spawn_file_deadline(
                 deadline,
                 sg,
                 tx.clone(),
                 move || {
-                    let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    let _ = deadline_waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 },
                 cancel.clone(),
             );

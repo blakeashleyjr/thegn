@@ -157,7 +157,7 @@ fn write_fail_soft_wrapper_in(sccache: &str, dir: &Path) -> Option<String> {
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
 
-    let mut file = crate::platform::open_nofollow(path).ok()?;
+    let file = crate::platform::open_nofollow(path).ok()?;
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }

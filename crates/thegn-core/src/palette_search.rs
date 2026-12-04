@@ -646,7 +646,7 @@ mod tests {
         let expected_sources: Vec<Source> = sources
             .into_iter()
             .zip(caps)
-            .flat_map(|(source, cap)| std::iter::repeat(source).take(cap))
+            .flat_map(|(source, cap)| std::iter::repeat_n(source, cap))
             .collect();
         assert_eq!(actual_sources, expected_sources);
         let expected_keys: Vec<String> = sources

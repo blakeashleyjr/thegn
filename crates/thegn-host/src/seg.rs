@@ -270,7 +270,7 @@ impl Seg {
         seg(Tok::Slot(S::Text), text).bg(Tok::Slot(S::Raise)).bold()
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         thegn_core::ui_text::text_cells(&self.text)
     }
 }

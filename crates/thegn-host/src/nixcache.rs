@@ -212,7 +212,7 @@ async fn narinfo_text(
     .map_err(anyhow::Error::from)??;
     anyhow::ensure!(out.status.success(), "nix path-info exited nonzero");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    narinfo_for(path, hash, &v, key_name).map_err(anyhow::Error::msg)
+    narinfo_for(&path, hash, &v, key_name).map_err(anyhow::Error::msg)
 }
 
 #[derive(Debug, PartialEq, Eq)]

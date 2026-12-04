@@ -31531,12 +31531,15 @@ async fn event_loop<T: Terminal>(
                     keymap.reset();
                 }
             }
-            Err(error) if terminal_input_was_lost(&error) => {
-                shutdown_shares(&mut share_supervisor);
-                detach_after_terminal_loss(&mut session, &workspace_pool, &panes);
-                return Err(anyhow::anyhow!("terminal input was lost: {error:#}"));
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if terminal_input_was_lost(&error) {
+                    shutdown_shares(&mut share_supervisor);
+                    detach_after_terminal_loss(&mut session, &workspace_pool, &panes);
+                    return Err(anyhow::anyhow!("terminal input was lost: {error:#}"));
+                }
             }
-            Ok(_) | Err(_) => {}
+            Ok(_) => {}
         }
     }
 }

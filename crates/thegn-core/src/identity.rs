@@ -748,7 +748,7 @@ mod tests {
                 for position in 0..=base.len() {
                     if !hierarchical && base.is_char_boundary(position) {
                         let mut name = base.to_string();
-                        name.insert_str(position, "/");
+                        name.insert(position, '/');
                         assert!(validate_path_identity_name(&name, "test", false).is_err());
                     }
                 }

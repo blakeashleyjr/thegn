@@ -8150,8 +8150,10 @@ mod usage_default_tests {
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        let mut stable = Config::default();
-        stable.usage = cfg;
+        let stable = Config {
+            usage: cfg,
+            ..Config::default()
+        };
         assert!(stable
             .clamp_to_channel(crate::channel::Channel::Stable)
             .is_empty());

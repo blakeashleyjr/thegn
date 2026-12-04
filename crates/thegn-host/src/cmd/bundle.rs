@@ -326,7 +326,6 @@ fn mtime() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
 
     #[test]
     fn tar_entry_has_valid_header_and_padding() {

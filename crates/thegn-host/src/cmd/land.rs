@@ -239,7 +239,7 @@ fn land_branch_pinned_with_options(
         None
     };
     let trusted_audit = trusted.as_ref().map(|(id, source, target)| TrustedGateAudit {
-        attestation_id: id.clone(),
+        attestation_id: id.to_string(),
         source_oid: source.clone(),
         target_base_oid: target.clone(),
     });
@@ -456,6 +456,7 @@ pub fn run(
             paths,
             submodule_conflicts,
             driver_refusal,
+            ..
         } => {
             let detail =
                 crate::integrate::conflict_details(&paths, &submodule_conflicts).join(", ");
@@ -466,7 +467,7 @@ pub fn run(
                     .unwrap_or_default()
             );
         }
-        AttemptOutcome::GateFailed { log } => {
+        AttemptOutcome::GateFailed { log, .. } => {
             // Name what failed. The gate already captured its log; discarding it
             // meant every gate-red land sent the operator to re-run the suite by
             // hand in the gate worktree just to learn which test broke — which
@@ -731,6 +732,12 @@ fn persist_landed_row(
     let repo_root = repo_root
         .to_str()
         .context("manual land repository path is not UTF-8")?;
+    let trusted_detail = trusted_audit.map(|audit| {
+        format!(
+            "trusted gate attestation {} matched source {} and target {}",
+            audit.attestation_id, audit.source_oid, audit.target_base_oid
+        )
+    });
     let outcome = MergeFinalOutcome {
         worktree,
         branch,
@@ -741,12 +748,7 @@ fn persist_landed_row(
         operation: MergeOutcomeOperation::RawLand,
         result_oid: Some(result_oid),
         conflict_paths: None,
-        error_detail: trusted_audit.map(|audit| {
-            format!(
-                "trusted gate attestation {} matched source {} and target {}",
-                audit.attestation_id, audit.source_oid, audit.target_base_oid
-            )
-        }),
+        error_detail: trusted_detail.as_deref(),
         isolated: false,
         provenance: trusted_audit.map(|audit| LandedProvenance {
             source_oid: audit.source_oid.as_str(),
@@ -863,7 +865,10 @@ mod land_tracking_tests {
 
     #[test]
     fn root_land_writes_no_tracking_row() {
-        let outcome = AttemptOutcome::GateFailed { log: String::new() };
+        let outcome = AttemptOutcome::GateFailed {
+            base: "target-base".into(),
+            log: String::new(),
+        };
         assert!(integration_tracking_outcome(false, &outcome).is_none());
     }
 }

@@ -1172,7 +1172,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut request = [0; 2048];
-            socket.read(&mut request).unwrap();
+            let read = socket.read(&mut request).unwrap();
+            assert!(read > 0, "request must reach the local server");
             socket
                 .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -1246,7 +1247,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = source.accept().unwrap();
             let mut request = [0; 2048];
-            socket.read(&mut request).unwrap();
+            let read = socket.read(&mut request).unwrap();
+            assert!(read > 0, "request must reach the local server");
             write!(
                 socket,
                 "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

@@ -3281,6 +3281,7 @@ mod open_stage_tests {
             bind: false,
             adopt: false,
             track: None,
+            account: None,
             stage: Some("code".into()),
             permissions: Vec::new(),
             widen_permissions: false,
@@ -3539,8 +3540,9 @@ mod open_stage_tests {
 #[cfg(test)]
 mod resume_work_tests {
     use super::{
-        IssueFacts, ResumePromptInput, claim_resume_dispatch, render_resume_prompt,
-        resume_claim_is_conflict, resume_conflict_payload, resume_row_checks,
+        IssueFacts, ResumePromptInput, SessionRequestError, claim_resume_dispatch,
+        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload,
+        resume_row_checks,
     };
     use thegn_core::config_pipeline::PipelineStage;
     use thegn_core::db::{Db, LeadLeaseConflict, LeadProof, ResumeDispatchConflict};

@@ -279,6 +279,7 @@ impl std::fmt::Debug for ConfigCaptureSeed {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct CapturedConfig {
     admitted: AdmittedConfig,
     #[cfg_attr(not(test), allow(dead_code))]

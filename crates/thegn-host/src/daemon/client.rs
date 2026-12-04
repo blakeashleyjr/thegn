@@ -559,7 +559,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
-    let mut child = cmd.spawn().context("spawn pane daemon")?;
+    let child = cmd.spawn().context("spawn pane daemon")?;
     let probe_dcfg = dcfg.clone();
     let last_probe_socket = std::sync::Arc::new(std::sync::Mutex::new(sock.clone()));
     let probe_socket = std::sync::Arc::clone(&last_probe_socket);

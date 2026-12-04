@@ -1606,6 +1606,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use thegn_core::config::Config;
     use super::allowed_state_caps;
     use super::explain_key;
     use super::fetch_state;
