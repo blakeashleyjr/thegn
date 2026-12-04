@@ -1462,6 +1462,13 @@
       ]
     },
     {
+      "issue": "THE-3055",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bounded-network-refresh-cadence"
+      ]
+    },
+    {
       "issue": "THE-3057",
       "project": "Runtime Security & Host Architecture",
       "changes": [

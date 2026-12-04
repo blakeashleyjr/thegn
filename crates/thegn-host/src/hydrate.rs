@@ -26,7 +26,9 @@ use thegn_core::store::{
 /// `ScheduleConfig::pr_every_slots`. Kept for the cadence-invariant test.
 #[cfg(test)]
 const PR_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
-const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Tracker issue-list refreshes are deliberately capped at twelve passes per
+/// hour on the idle UI schedule; explicit refreshes can run sooner.
+const ISSUE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Cached git-glyph row for one worktree: `(dirty, ahead, behind, branch,
 /// repo_root, typed uncommitted counts, typed branch_diff)`. Computing it runs

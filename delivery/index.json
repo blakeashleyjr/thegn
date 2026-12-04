@@ -1149,6 +1149,18 @@
       "summary": "Bound and amortize shared framed decoding and close failed transports coherently."
     },
     {
+      "change": "bounded-network-refresh-cadence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3055",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bound idle tracker refresh cadence and document background network refresh costs."
+    },
+    {
       "change": "cache-demanded-devcontainer-probes",
       "lifecycle": "archived",
       "disposition": "verification-gated",

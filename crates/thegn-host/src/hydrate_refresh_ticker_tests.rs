@@ -593,7 +593,7 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
     }
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     assert_eq!(ticker.ticks("clock"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     ticker.finish();
 }
 
@@ -608,7 +608,7 @@ fn startup_and_periodic_requests_coalesce_in_the_running_shared_ticker() {
     assert!(!ticker.ticks("fetch").contains(&STARTUP_FETCH_SLOT));
     assert_eq!(ticker.ticks("prq"), [30, 60, 90, 120]);
     assert_eq!(ticker.ticks("calendar"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT, 120]);
     assert!(!ticker.ticks("model").contains(&120));
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
@@ -1065,6 +1065,17 @@ fn stats_worker_stays_idle_without_consumers_and_resumes_on_demand() {
         assert_eq!(observed.stats, [5, 6]);
         assert_eq!(observed.stats_wakes, 2);
     }
+    ticker.finish();
+}
+
+#[test]
+fn idle_issue_refresh_cadence_is_bounded_to_twelve_passes_per_hour() {
+    let mut ticker = Fixture::start(&configured());
+    ticker.advance_to(7_200);
+    assert_eq!(
+        ticker.ticks("issues"),
+        (1..=12).map(|pass| pass * 600).collect::<Vec<_>>()
+    );
     ticker.finish();
 }
 

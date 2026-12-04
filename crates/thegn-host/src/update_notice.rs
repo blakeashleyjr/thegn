@@ -11,6 +11,8 @@ const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 struct Cache {
     checked_at: i64,
     latest: Option<String>,
+    #[serde(default)]
+    etag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,14 +33,19 @@ fn state() -> &'static Mutex<NoticeState> {
 }
 
 trait ReleaseSource {
-    fn latest(&self) -> Result<String, ()>;
+    fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()>;
+}
+
+struct ReleaseResult {
+    latest: Option<String>,
+    etag: Option<String>,
 }
 
 struct GithubRelease;
 
 impl ReleaseSource for GithubRelease {
-    fn latest(&self) -> Result<String, ()> {
-        latest_at(RELEASE_URL)
+    fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
+        fetch_latest_with_etag(RELEASE_URL, Duration::from_secs(5), etag)
     }
 }
 
@@ -47,6 +54,15 @@ fn fetch_latest(url: &str) -> Result<String, ()> {
 }
 
 fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()> {
+    let result = fetch_latest_with_etag(url, timeout, None)?;
+    result.latest.ok_or(())
+}
+
+fn fetch_latest_with_etag(
+    url: &str,
+    timeout: Duration,
+    etag: Option<&str>,
+) -> Result<ReleaseResult, ()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -55,21 +71,42 @@ fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()>
         .user_agent(concat!("thegn/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| ())?;
-    let response = client
+    let mut request = client
         .get(url)
         .timeout(timeout)
-        .header(reqwest::header::ACCEPT, "*/*")
-        .send()
-        .map_err(|_| ())?;
+        .header(reqwest::header::ACCEPT, "*/*");
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request.send().map_err(|_| ())?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(ReleaseResult {
+            latest: None,
+            etag: response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .or_else(|| etag.map(str::to_owned)),
+        });
+    }
     if !response.status().is_success() {
         return Err(());
     }
+    let response_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     #[derive(serde::Deserialize)]
     struct Release {
         tag_name: String,
     }
     let release: Release = response.json().map_err(|_| ())?;
-    Ok(release.tag_name.trim_start_matches('v').to_owned())
+    Ok(ReleaseResult {
+        latest: Some(release.tag_name.trim_start_matches('v').to_owned()),
+        etag: response_etag,
+    })
 }
 
 fn spawn_check(enabled: bool, check: impl FnOnce() + Send + 'static) {
@@ -121,14 +158,37 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
     if let Some(cache) = cached.as_ref().filter(|cache| cache_fresh(cache, now)) {
         return cache.latest.clone();
     }
-    match source.latest() {
-        Ok(latest) if parse_version(latest.trim_start_matches('v')).is_some() => {
-            let latest = latest.trim_start_matches('v').to_owned();
+    let cached_etag = cached.as_ref().and_then(|cache| cache.etag.clone());
+    match source.latest(cached_etag.as_deref()) {
+        Ok(result) if result.latest.is_none() => {
+            let previous = cached.and_then(|cache| cache.latest);
+            write_cache(
+                path,
+                &Cache {
+                    checked_at: now,
+                    latest: previous.clone(),
+                    etag: result.etag,
+                },
+            );
+            previous
+        }
+        Ok(result)
+            if result
+                .latest
+                .as_deref()
+                .is_some_and(|latest| parse_version(latest.trim_start_matches('v')).is_some()) =>
+        {
+            let latest = result
+                .latest
+                .unwrap_or_default()
+                .trim_start_matches('v')
+                .to_owned();
             write_cache(
                 path,
                 &Cache {
                     checked_at: now,
                     latest: Some(latest.clone()),
+                    etag: result.etag,
                 },
             );
             Some(latest)
@@ -140,6 +200,7 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    etag: cached_etag.clone(),
                 },
             );
             previous
@@ -153,6 +214,7 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    etag: cached_etag,
                 },
             );
             previous
@@ -333,9 +395,12 @@ mod tests {
 
     struct Fake(AtomicUsize, Result<String, ()>);
     impl ReleaseSource for Fake {
-        fn latest(&self) -> Result<String, ()> {
+        fn latest(&self, _etag: Option<&str>) -> Result<ReleaseResult, ()> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            self.1.clone()
+            self.1.clone().map(|latest| ReleaseResult {
+                latest: Some(latest),
+                etag: None,
+            })
         }
     }
 
@@ -356,6 +421,7 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                etag: None,
             },
         );
         let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
@@ -380,6 +446,7 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                etag: None,
             },
         );
         let source = Fake(AtomicUsize::new(0), Err(()));
@@ -478,6 +545,62 @@ mod tests {
     }
 
     #[test]
+    fn release_not_modified_reuses_cached_version_and_validator() {
+        struct Local(String);
+        impl ReleaseSource for Local {
+            fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        write_cache(
+            &path,
+            &Cache {
+                checked_at: 100,
+                latest: Some("1.2.3".into()),
+                etag: Some("\"release-123\"".into()),
+            },
+        );
+
+        assert_eq!(
+            latest_version(
+                &Local(format!("http://{address}/latest")),
+                &path,
+                100 + CACHE_TTL_SECS as i64,
+            )
+                .as_deref(),
+            Some("1.2.3")
+        );
+        let request = server.join().unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"release-123\"")
+        );
+        let cache = read_cache(&path).unwrap();
+        assert_eq!(cache.latest.as_deref(), Some("1.2.3"));
+        assert_eq!(cache.etag.as_deref(), Some("\"release-123\""));
+        assert_eq!(cache.checked_at, 100 + CACHE_TTL_SECS as i64);
+    }
+
+    #[test]
     fn redirect_is_not_followed_or_retried() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -562,8 +685,8 @@ mod tests {
     fn invalid_tag_preserves_stale_valid_release_in_cache() {
         struct Local(String);
         impl ReleaseSource for Local {
-            fn latest(&self) -> Result<String, ()> {
-                fetch_latest(&self.0)
+            fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag)
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -574,6 +697,7 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                etag: None,
             },
         );
         let source = Local(url);
@@ -589,10 +713,13 @@ mod tests {
     fn overlapping_stale_cache_checks_fetch_once() {
         struct Slow(AtomicUsize, std::sync::Barrier);
         impl ReleaseSource for Slow {
-            fn latest(&self) -> Result<String, ()> {
+            fn latest(&self, _etag: Option<&str>) -> Result<ReleaseResult, ()> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(100));
-                Ok("9.8.7".into())
+                Ok(ReleaseResult {
+                    latest: Some("9.8.7".into()),
+                    etag: None,
+                })
             }
         }
         let dir = tempfile::tempdir().unwrap();
