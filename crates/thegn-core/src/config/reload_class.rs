@@ -270,6 +270,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("replay.*", NextUse, H::None),
     ("recording.*", Restart, H::None),
     ("clipboard.*", NextUse, H::None),
+    ("clipboard.allow_pane_writes", NextUse, H::None),
     // The Media hook restarts the watcher (`restart_media_watch`) and
     // re-applies `show_art`.
     ("media.*", Live, H::Media),

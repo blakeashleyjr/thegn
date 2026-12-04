@@ -724,6 +724,13 @@ fn sealed_systemd_allowlist_survives_auto_caches_off() {
         ));
         return;
     };
+    if spec.backend != Backend::Systemd {
+        assert!(!thegn_core::testenv::require_or_skip(
+            "a working systemd user scope",
+            false,
+        ));
+        return;
+    }
     assert!(
         spec.mounts
             .iter()

@@ -456,7 +456,11 @@ mod tests {
         }
         // Absent entries add nothing; the agent's own login stays readable.
         assert!(!h.contains(&s(f.home.join(".kube"))));
-        assert!(!h.iter().any(|p| p.contains("/.claude")), "{h:?}");
+        assert!(
+            !h.iter()
+                .any(|p| p.contains("/.claude/") || p.ends_with("/.claude")),
+            "{h:?}"
+        );
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
         for rel in [
             ".config/thegn/profiles/other",

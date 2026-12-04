@@ -769,7 +769,9 @@ within the freshness window and `id` has not been seen (replay protection);
 are refused unconditionally, regardless of config). Execution MUST route
 through the same capability-catalog dispatch as the control API — the inbox
 is a projection of the one catalog, never a second policy table and never a
-shell command. Failed verification, replays, and refused capabilities SHALL
+shell command. Canonical JSON SHALL sort object keys recursively so equivalent
+parameter objects produce the same signed bytes regardless of insertion order.
+Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
 topic MUST be truncated to a fixed size cap.
 

@@ -511,7 +511,7 @@ fn locate_diagnostic(body: &str, message: String) -> String {
     };
     let mut candidates = vec![path.to_string()];
     for (canonical, legacy) in [
-        ("workspaces_dir", "projects_dir"),
+        ("worktrees_dir", "projects_dir"),
         ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
         ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
     ] {
@@ -758,14 +758,23 @@ fn validate_normalized(body: &str) -> Vec<String> {
     let before_schema = errs.len();
     walk_object(&root.schema, root, &val, "", &mut errs, true);
     if load_error.is_some() {
-        let type_errors: Vec<String> = errs[before_schema..]
+        let schema_errors = &errs[before_schema..];
+        let unknown_key_errors: Vec<String> = schema_errors
+            .iter()
+            .filter(|message| message.contains(": unknown key"))
+            .cloned()
+            .collect();
+        let type_errors: Vec<String> = schema_errors
             .iter()
             .filter(|message| message.contains(": expected "))
             .cloned()
             .collect();
         errs.truncate(before_schema);
+        errs.extend(unknown_key_errors);
         if type_errors.is_empty() {
-            errs.push("config would be rejected on load: invalid value type".to_string());
+            if errs.len() == before_schema {
+                errs.push("config would be rejected on load: invalid value type".to_string());
+            }
         } else {
             let located = locate_diagnostic(body, type_errors[0].clone());
             errs.push(format!(

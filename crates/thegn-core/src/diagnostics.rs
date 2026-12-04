@@ -283,7 +283,8 @@ impl CrashReport {
         writeln!(s, "process:   {}", self.proc_kind.as_str())
             .expect("writing to String cannot fail");
         writeln!(s, "run:       {}", self.run_id).expect("writing to String cannot fail");
-        writeln!(s, "thread:    {}", self.thread).expect("writing to String cannot fail");
+        let thread = crate::log_redact::redact_text_line(&self.thread);
+        writeln!(s, "thread:    {thread}").expect("writing to String cannot fail");
         s.push('\n');
         let panic_line = crate::log_redact::redact_text(&self.panic_line);
         s.push_str(&panic_line);

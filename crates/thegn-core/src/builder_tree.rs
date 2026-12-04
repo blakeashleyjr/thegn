@@ -520,6 +520,7 @@ mod tests {
         fs::write(dir.path().join(".ssh/id_ed25519"), "dummy key").unwrap();
         crate::testenv::symlink_file(Path::new(".ssh/id_ed25519"), &dir.path().join("key-link"))
             .unwrap();
+        git(dir.path(), &["add", "-f", "key-link"]);
         assert!(matches!(
             collect(dir.path(), base.trim()),
             Err(TreeManifestError::EscapingPath(path)) if path == "key-link"

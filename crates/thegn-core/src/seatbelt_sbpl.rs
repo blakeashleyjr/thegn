@@ -692,7 +692,10 @@ mod tests {
             render_rule(&control),
             Err(SbplError::ControlCharacter(_))
         ));
-        assert_eq!(render_path_block("unknown-op", &[]), Ok(String::new()));
+        assert!(matches!(
+            render_path_block("unknown-op", &[]),
+            Err(SbplError::BadLiteral(_))
+        ));
         assert!(matches!(
             render_path_block("unknown-op", &[PathBuf::from("/tmp/a")]),
             Err(SbplError::BadLiteral(_))

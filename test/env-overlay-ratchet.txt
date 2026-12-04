@@ -152,6 +152,7 @@ clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
+clipboard.allow_pane_writes
 clipboard.remote_dir
 confirm_delete
 daemon.enabled

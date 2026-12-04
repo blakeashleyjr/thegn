@@ -233,6 +233,10 @@ fn sealed_bwrap_real_backend_enforces_the_claimed_controls() {
     let cfg = thegn_core::config::SandboxConfig {
         enabled: true,
         backend: SandboxBackend::Bwrap,
+        limits: thegn_core::config::SandboxLimits {
+            cpu_total: Some("off".into()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let loc = GitLoc::Local(worktree.clone());

@@ -73,7 +73,7 @@ mod tests {
         let e = CliGit
             .cherry_pick(&loc, &["--abort"], None, false)
             .unwrap_err();
-        assert!(e.to_string().contains("begins with '-'"), "{e}");
+        assert!(e.to_string().contains("must not begin with '-'"), "{e}");
     }
 
     #[test]

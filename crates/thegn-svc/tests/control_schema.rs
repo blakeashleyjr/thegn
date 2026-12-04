@@ -130,10 +130,11 @@ fn snapshot_path() -> std::path::PathBuf {
 
 #[test]
 fn control_wire_matches_the_committed_snapshot() {
-    let mut current = serde_json::to_string_pretty(&wire_schema()).unwrap();
-    current.push('\n');
+    let schema = wire_schema();
     let path = snapshot_path();
     if std::env::var_os("THEGN_UPDATE_SNAPSHOTS").is_some() {
+        let mut current = serde_json::to_string_pretty(&schema).unwrap();
+        current.push('\n');
         std::fs::write(&path, &current).expect("write snapshot");
         return;
     }
@@ -144,7 +145,8 @@ fn control_wire_matches_the_committed_snapshot() {
         )
     });
     assert_eq!(
-        committed, current,
+        serde_json::from_str::<serde_json::Value>(&committed).expect("parse committed snapshot"),
+        schema,
         "control wire schema drifted from docs/api/control-v1.json. \
          If the change is additive, regenerate the snapshot (THEGN_UPDATE_SNAPSHOTS=1); \
          otherwise revert the wire change."

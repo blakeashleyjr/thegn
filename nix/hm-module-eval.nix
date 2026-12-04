@@ -103,6 +103,7 @@
           sessionResidentPoolLimit = 4;
           clipboardImagePaste = false;
           clipboardMaxImageBytes = 1048576;
+          clipboardAllowPaneWrites = true;
           clipboardRemoteDir = "~/.cache/thegn/paste-hm";
           clipboardKeepHours = 12;
           clipboardPersistRegisters = true;

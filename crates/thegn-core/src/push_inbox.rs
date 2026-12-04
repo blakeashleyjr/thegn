@@ -58,13 +58,27 @@ pub struct Envelope {
 }
 
 /// The exact bytes the MAC is computed over: `v\nid\nts\ncap\n<params>` where
-/// `<params>` is `serde_json`'s compact serialization of the params value.
-/// `serde_json::Value` maps are `BTreeMap`-backed (no `preserve_order`), so the
-/// output has **sorted keys and no insignificant whitespace** — canonical and
-/// reproducible on any client that serializes the same way.
+/// `<params>` is compact JSON with recursively sorted object keys, so input
+/// insertion order cannot change the signature.
 pub fn canonical_signing_string(v: u32, id: &str, ts: i64, cap: &str, params: &Value) -> String {
-    let params = serde_json::to_string(params).unwrap_or_else(|_| "null".into());
+    let params = serde_json::to_string(&canonical_json_value(params)).unwrap_or_else(|_| "null".into());
     format!("{v}\n{id}\n{ts}\n{cap}\n{params}")
+}
+
+fn canonical_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<_> = object.iter().collect();
+            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut sorted = serde_json::Map::new();
+            for (key, value) in entries {
+                sorted.insert(key.clone(), canonical_json_value(value));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json_value).collect()),
+        scalar => scalar.clone(),
+    }
 }
 
 /// The hex HMAC-SHA256 of the canonical form under `secret`.

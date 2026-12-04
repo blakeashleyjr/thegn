@@ -757,12 +757,19 @@ pub(crate) fn owner_label_override_with_policy(
 ) -> Option<String> {
     let (managed_key, managed_value) = OWNED_LABEL.split_once('=')?;
     let mut labelled = serde_json::Map::new();
-    for service in services.iter().filter(|service| {
-        !service.is_empty()
-            && service
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    }) {
+    let mut services: Vec<_> = services
+        .iter()
+        .filter(|service| {
+            !service.is_empty()
+                && service
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+        .cloned()
+        .collect();
+    services.sort_unstable();
+    services.dedup();
+    for service in services {
         let mut labels = serde_json::Map::new();
         labels.insert(
             managed_key.into(),
@@ -778,7 +785,7 @@ pub(crate) fn owner_label_override_with_policy(
                 serde_json::Value::String(policy.into()),
             );
         }
-        labelled.insert(service.clone(), serde_json::json!({"labels": labels}));
+        labelled.insert(service, serde_json::json!({"labels": labels}));
     }
     (!labelled.is_empty()).then(|| serde_json::json!({"services": labelled}).to_string())
 }

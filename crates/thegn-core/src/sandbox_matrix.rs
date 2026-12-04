@@ -446,10 +446,10 @@ mod tests {
         }
         // Apple's `container` is a per-container lightweight VM.
         assert_eq!(c(Backend::Apple).class, IsolationClass::GuestKernel);
-        // The plain host has no cgroup equivalent → a SOFT ceiling, and doctor
-        // must say so rather than implying a hard cap.
+        // The plain host's cap is probe-dependent; the structural row stays
+        // HostProbed until doctor has measured the current mechanism.
         let none = c(Backend::None);
-        assert_eq!(none.ceiling, CeilingStrength::Soft);
+        assert_eq!(none.ceiling, CeilingStrength::HostProbed);
         assert_eq!(none.class, IsolationClass::HostProcess);
         // bwrap/systemd cannot run on macOS — declared but unreachable.
         assert!(!c(Backend::Bwrap).reachable);

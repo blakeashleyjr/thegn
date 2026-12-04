@@ -1753,8 +1753,8 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
     assert_eq!(
         r.api.calls(),
         [
-            "issues_update:linear:ABC-1:repo=/tmp/repo:account=work",
-            "issues_comment:linear:ABC-1:repo=/tmp/repo:account=work",
+            "issues_update:linear:ABC-1:repo=/tmp/repo:account=work:title=new title",
+            "issues_comment:linear:ABC-1:repo=/tmp/repo:account=work:body=done",
             "dispatches_list:before=Some(7):limit=5",
             "dispatch_put:linear:ABC-1:/tmp/wt:coder:Some(DispatchLeadReq { lease: \"repo:linear:ABC-1\", owner: \"lead\", lease_gen: Some(2) })",
             "dispatch_set_status:42:running",
@@ -2491,7 +2491,7 @@ async fn in_process_dispatch_rechecks_the_admitted_capability_after_routing() {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
         r.api.calls(),
-        vec!["issues_comment:plugin:demo:ABC".to_string()]
+        vec!["issues_comment:plugin:demo:ABC:body=fixture".to_string()]
     );
 
     let params = serde_json::json!({"id": "plugin:demo:ABC/comment"})
@@ -3127,7 +3127,12 @@ async fn issue_identity_roundtrips_client_encoding_through_real_router() {
                 .unwrap();
             let response = router(r.state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-            assert_eq!(r.api.calls(), vec![format!("{operation}:{id}")]);
+            let expected = if operation == "issues_comment" {
+                format!("{operation}:{id}:body=fixture")
+            } else {
+                format!("{operation}:{id}")
+            };
+            assert_eq!(r.api.calls(), vec![expected]);
         }
     }
 }
@@ -3159,7 +3164,7 @@ async fn issue_routes_forward_optional_repo_context() {
             "POST",
             format!("/v1/issues/ABC/comment?repo={encoded_repo}"),
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:repo=/tmp/repo with space",
+            "issues_comment:ABC:repo=/tmp/repo with space:body=fixture",
         ),
     ];
     for (method, path, body, call) in cases {
@@ -3197,7 +3202,7 @@ async fn issue_routes_forward_an_account() {
             "POST",
             "/v1/issues/ABC/comment?account=work",
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:account=work",
+            "issues_comment:ABC:account=work:body=fixture",
         ),
         (
             "GET",
@@ -3215,7 +3220,7 @@ async fn issue_routes_forward_an_account() {
             "POST",
             "/v1/issues/ABC/comment?repo=%2Ftmp%2Fr&account=work",
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:repo=/tmp/r:account=work",
+            "issues_comment:ABC:repo=/tmp/r:account=work:body=fixture",
         ),
     ];
     for (method, path, body, call) in cases {
@@ -3759,7 +3764,7 @@ async fn lead_confined_issue_comment_routes_to_the_confined_method() {
         r.api.calls(),
         [
             format!("issues_comment_confined:linear:THE-1:{LEAD_LABEL}"),
-            "issues_comment:linear:THE-1".to_string(),
+            "issues_comment:linear:THE-1:body=hello".to_string(),
         ]
     );
     // A confined update reaches the defaulted confined method, which fails
