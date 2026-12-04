@@ -338,8 +338,8 @@ prompt. A failed sandbox pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
 will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
-on stderr. A blocking destroy hook still leaves the worktree in place; `--force`
-retains its old hook-veto override. Repo hooks are still warn-only.
+on stderr. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous.

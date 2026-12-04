@@ -273,15 +273,17 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             force,
         } => {
             if force {
-                msg::warn("wt rm --force is deprecated; use --yes --discard-sandbox");
+                eprintln!("{}", rm_force_warning());
             }
+            let (yes, discard_sandbox, legacy_force) =
+                rm_action_policy(yes, discard_sandbox, force);
             rm(
                 cfg,
                 &target,
                 delete_branch,
-                yes || force,
-                discard_sandbox || force,
-                force,
+                yes,
+                discard_sandbox,
+                legacy_force,
             )
         }
         Action::Diff(a) => {
@@ -298,6 +300,18 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
     }
+}
+
+fn rm_action_policy(yes: bool, discard_sandbox: bool, force: bool) -> (bool, bool, bool) {
+    (
+        yes || force,
+        discard_sandbox || force,
+        force || (yes && discard_sandbox),
+    )
+}
+
+fn rm_force_warning() -> &'static str {
+    "warning: wt rm --force is deprecated; use --yes --discard-sandbox"
 }
 
 /// `wt new` — the TUI wizard's creation pipeline (wizard.rs `run_worker`)
@@ -1897,19 +1911,30 @@ pub(super) fn rm_with(
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
     if !yes {
-        let sandbox_loss = if discard_sandbox {
-            let name = match crate::provider_git::bound_offline(cfg, &path) {
-                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
-                Ok(crate::provider_git::OfflineBinding::Unbound)
-                | Ok(crate::provider_git::OfflineBinding::BoundUnknown)
-                | Err(_) => format!("provider sandbox for {path}"),
+        let prompted_binding = if discard_sandbox {
+            let binding = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
+                ),
             };
-            format!(
-                "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
-            )
+            Some(binding)
         } else {
-            String::new()
+            None
         };
+        let sandbox_loss = prompted_binding
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(|name| {
+                format!(
+                    "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+                )
+            })
+            .unwrap_or_default();
         let prompt = format!(
             "remove worktree {path} (branch {branch}{}){}?",
             if delete_branch {
@@ -1928,6 +1953,23 @@ pub(super) fn rm_with(
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
+        }
+        if let Some(expected) = prompted_binding {
+            let current = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
+                ),
+            };
+            if current != expected {
+                anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                );
+            }
         }
     }
 
@@ -1951,7 +1993,8 @@ pub(super) fn rm_with(
         Some(&db),
     );
     if !removed {
-        anyhow::bail!("{message}; retry with --yes or --discard-sandbox");
+        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox);
+        anyhow::bail!("{message}{recovery}");
     }
 
     // DB cleanup (best-effort: the DB is a cache; git above was the truth).
@@ -1967,9 +2010,40 @@ pub(super) fn rm_with(
     let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
     if announce {
-        outln!("removed {path}");
+        outln!("{}", rm_success_line(&path, &message));
     }
     Ok(())
+}
+
+fn rm_recovery_suffix(message: &str, yes: bool, discard_sandbox: bool) -> String {
+    if discard_sandbox || !rm_refusal_needs_discard(message) {
+        return String::new();
+    }
+    if yes {
+        "; to accept sandbox loss, retry with --discard-sandbox".to_string()
+    } else {
+        "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox".to_string()
+    }
+}
+
+fn rm_success_line(path: &str, teardown_message: &str) -> String {
+    if teardown_message.contains("already gone") {
+        let details = teardown_message
+            .strip_prefix("removed; ")
+            .unwrap_or(teardown_message);
+        format!("removed {path}; {details}")
+    } else {
+        format!("removed {path}")
+    }
+}
+
+fn rm_refusal_needs_discard(message: &str) -> bool {
+    message.contains("sandbox")
+        && (message.contains("pull")
+            || message.contains("uncommitted")
+            || message.contains("dirty-state")
+            || message.contains("cleanliness")
+            || message.contains("cannot tell whether"))
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
@@ -2039,6 +2113,38 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
+        let refusal = "could not pull sandbox sandbox-a; nothing was destroyed";
+        assert_eq!(
+            rm_recovery_suffix(refusal, true, false),
+            "; to accept sandbox loss, retry with --discard-sandbox"
+        );
+        assert_eq!(
+            rm_recovery_suffix(refusal, false, false),
+            "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox"
+        );
+        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
+        assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+    }
+
+    #[test]
+    fn rm_force_alias_preserves_legacy_forced_removal_behavior() {
+        assert_eq!(rm_action_policy(true, false, false), (true, false, false));
+        assert_eq!(rm_action_policy(true, true, false), (true, true, true));
+        assert_eq!(rm_action_policy(false, false, true), (true, true, true));
+        assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+    }
+
+    #[test]
+    fn rm_success_reports_provider_confirmed_absence() {
+        assert_eq!(
+            rm_success_line("/wt/a", "removed; sandbox sprite-a is already gone; nothing was lost"),
+            "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
+        );
+        assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
+    }
 
     #[test]
     fn removal_identity_fails_closed_when_slug_store_is_unavailable() {

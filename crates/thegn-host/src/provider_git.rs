@@ -1406,7 +1406,11 @@ pub(crate) fn pull_before_destroy_with(
         .is_provider(worktree)
         .map_err(|e| anyhow::anyhow!("cannot tell whether {worktree} still has a provider sandbox: the provider listing is incomplete or unreachable ({e:#})"))?
     {
-        return Ok(BeforeDestroy::NotBound);
+        return if ops.sandbox_listed(worktree) == Some(false) {
+            Ok(BeforeDestroy::Gone)
+        } else {
+            Ok(BeforeDestroy::NotBound)
+        };
     }
     match ops.pull_counted(worktree) {
         Ok(None) => Ok(BeforeDestroy::Pulled {
@@ -1444,16 +1448,17 @@ pub(crate) fn destroy_guard(
         Err(error) if !accept_loss => {
             return Err(format!(
                 "could not pull sandbox {sandbox}'s commits before destroying it: {error:#}; \
-                 nothing was destroyed. Pull them with `thegn env pull`, or explicitly discard it \
-                 with `thegn wt rm --yes --discard-sandbox` (or `thegn env down --force`)"
+                 nothing was destroyed. Pull them with `thegn env pull`, or use this command's \
+                 explicit sandbox-loss override if you intend to lose that work"
             ));
         }
         Err(error) => {
             return Ok(vec![GuardNote {
                 warn: true,
                 text: format!(
-                    "could not pull sandbox {sandbox}: {error:#}; destroying it anyway \
-                     (--discard-sandbox): commits made inside it that were not pulled back are lost"
+                    "could not pull sandbox {sandbox}: {error:#}; destroying it anyway with the \
+                     explicit sandbox-loss option: commits made inside it that were not pulled \
+                     back are lost"
                 ),
             }]);
         }
@@ -1464,12 +1469,29 @@ pub(crate) fn destroy_guard(
             warn: false,
             text: format!("sandbox {sandbox} is already gone; nothing was lost"),
         }]),
-        BeforeDestroy::Pulled { report: None, .. } => Ok(vec![GuardNote {
-            warn: false,
-            text: format!(
-                "sandbox {sandbox}: no pull (read-only git policy); commits made inside it are not kept"
-            ),
-        }]),
+        BeforeDestroy::Pulled {
+            report: None,
+            sandbox_dirty,
+        } => match sandbox_dirty {
+            Some(0) => Ok(vec![GuardNote {
+                warn: false,
+                text: format!("sandbox {sandbox}: no pull (read-only git policy); sandbox is clean"),
+            }]),
+            Some(n) if !accept_loss => Err(format!(
+                "sandbox {sandbox} has {n} uncommitted or untracked path(s) under the read-only git policy; nothing was destroyed. Use this command's explicit sandbox-loss override to continue"
+            )),
+            None if !accept_loss => Err(format!(
+                "could not tell whether sandbox {sandbox} has uncommitted changes under the read-only git policy; nothing was destroyed. Retry, or use this command's explicit sandbox-loss override"
+            )),
+            Some(n) => Ok(vec![GuardNote {
+                warn: true,
+                text: format!("sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost with it"),
+            }]),
+            None => Ok(vec![GuardNote {
+                warn: true,
+                text: format!("sandbox {sandbox}: cleanliness is unknown; uncommitted changes may be lost with it"),
+            }]),
+        },
         BeforeDestroy::Pulled {
             report: Some(report),
             sandbox_dirty,
@@ -1485,8 +1507,8 @@ pub(crate) fn destroy_guard(
                 if !accept_loss {
                     return Err(format!(
                         "sandbox {sandbox}: {}; its commits are not on {} and nothing was \
-                         destroyed. Merge the kept ref first, then retry, or use \
-                         --discard-sandbox",
+                         destroyed. Merge the kept ref first, then retry, or use this command's \
+                         explicit sandbox-loss override",
                         report.summary(),
                         report.branch
                     ));
@@ -1504,18 +1526,18 @@ pub(crate) fn destroy_guard(
                 Some(n) if !accept_loss => Err(format!(
                     "sandbox {sandbox} has {n} uncommitted or untracked path(s) that a pull \
                      cannot bring home; nothing was destroyed. Commit them inside the sandbox \
-                     and retry, or use --discard-sandbox"
+                     and retry, or use this command's explicit sandbox-loss override"
                 )),
                 None if !accept_loss => Err(format!(
                     "could not tell whether sandbox {sandbox} has uncommitted changes; nothing \
-                     was destroyed. Retry, or use --discard-sandbox"
+                     was destroyed. Retry, or use this command's explicit sandbox-loss override"
                 )),
                 Some(n) => {
                     notes.push(GuardNote {
                         warn: true,
                         text: format!(
                             "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost \
-                             with it (--discard-sandbox)"
+                             with it under the explicit sandbox-loss override"
                         ),
                     });
                     Ok(notes)
@@ -1525,7 +1547,7 @@ pub(crate) fn destroy_guard(
                         warn: true,
                         text: format!(
                             "sandbox {sandbox}: an unknown number of uncommitted or untracked \
-                             path(s) are lost with it (--discard-sandbox)"
+                             path(s) are lost with it under the explicit sandbox-loss override"
                         ),
                     });
                     Ok(notes)
@@ -2696,6 +2718,13 @@ mod tests {
         );
         assert_eq!(fake.pulls.get(), 0);
 
+        let absent_headless = FakePreLand::new(false, Ok(None), Some(false));
+        assert_eq!(
+            pull_before_destroy_with(&absent_headless, wt).unwrap(),
+            BeforeDestroy::Gone
+        );
+        assert_eq!(absent_headless.pulls.get(), 0);
+
         let fake = FakePreLand::new(true, Ok(None), None);
         assert_eq!(
             pull_before_destroy_with(&fake, wt).unwrap(),
@@ -2751,9 +2780,30 @@ mod tests {
             "tg-box",
             false,
         )
+        .unwrap_err();
+        assert!(notes.contains("cleanliness is unknown"), "{notes}");
+        let notes = destroy_guard(
+            Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: None,
+            }),
+            "tg-box",
+            true,
+        )
         .unwrap();
-        assert!(!notes[0].warn);
-        assert!(notes[0].text.contains("no pull"));
+        assert!(notes[0].warn);
+        assert!(notes[0].text.contains("cleanliness is unknown"));
+
+        let notes = destroy_guard(
+            Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: Some(2),
+            }),
+            "tg-box",
+            false,
+        )
+        .unwrap_err();
+        assert!(notes.contains("read-only git policy"), "{notes}");
 
         let notes = destroy_guard(
             Ok(BeforeDestroy::Pulled {
@@ -2850,7 +2900,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(refusal.contains("nothing was destroyed"), "{refusal}");
-        assert!(refusal.contains("--discard-sandbox"), "{refusal}");
+        assert!(refusal.contains("sandbox-yes-only"), "{refusal}");
 
         let discard = FakePreLand::new(
             true,

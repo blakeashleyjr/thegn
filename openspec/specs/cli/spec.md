@@ -29,8 +29,10 @@ confirmation prompt. A provider sandbox whose pull fails or has uncommitted
 changes MUST remain with its row unless `--discard-sandbox` is supplied;
 without `--yes`, that flag MUST require an interactive confirmation naming the
 sandbox and possible loss. Deprecated `--force` MUST warn and behave as
-`--yes --discard-sandbox`. A provider-confirmed not-found sandbox MAY be removed
-under `--yes` and MUST be reported as already gone.
+`--yes --discard-sandbox`. The combined flags MUST retain forced removal's
+hook-veto override and offline remote branch resolution for this compatibility
+period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
+MUST be reported as already gone.
 
 #### Scenario: Headless creation
 

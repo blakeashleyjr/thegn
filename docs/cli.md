@@ -196,10 +196,11 @@ confirmation prompt; a failed sandbox pull still refuses removal and keeps the
 sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
 uncommitted sandbox work and prompts with the sandbox name unless paired with
 `--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
-stderr. A provider-confirmed not-found sandbox is reported as already gone and
-does not block removal. Then
-`git worktree remove`, then cleans every DB row (including tab groups, so a
-removed worktree is never resurrected at the next launch).
+stderr. The combined flags keep the legacy forced-removal behavior for
+blocking hooks and offline remote branch resolution. A provider-confirmed
+not-found sandbox is reported as already gone and does not block removal. Git
+removes the worktree before the command cleans every DB row, including tab
+groups, so a removed worktree is never resurrected at the next launch.
 
 ### `wt prune`
 

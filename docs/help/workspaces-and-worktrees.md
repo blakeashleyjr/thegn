@@ -230,8 +230,9 @@ provider sandbox fails or it has uncommitted changes, the command keeps both
 the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
 without `--yes`, the confirmation names the sandbox and the work that may be
 lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
-warning. If the provider confirms that the sandbox is already gone, `--yes`
-can remove the row and reports that there was nothing to lose.
+warning. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. If the provider confirms that the sandbox is already
+gone, `--yes` can remove the row and reports that there was nothing to lose.
 
 Closing a worktree keeps its checkout but records a suppression entry, so a
 later hydration does not immediately rediscover it. Use `thegn wt reopen

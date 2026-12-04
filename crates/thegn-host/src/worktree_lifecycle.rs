@@ -941,6 +941,7 @@ pub(crate) fn destroy_one(
 }
 
 /// Remove a worktree with sandbox loss authorization independent of hook mode.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn destroy_one_with_loss(
     cfg: &Config,
     repo_root: &Path,
@@ -1022,7 +1023,8 @@ fn destroy_one_checked_with_loss(
 ) -> (bool, String) {
     // This function runs only on workers/CLI paths. Physical-path resolution
     // must not be moved into the loop-side lexical scheduling claim.
-    // refusal below drops them unsignalled: nothing is stopped or closed.
+    // Taking ownership of pane stops is deliberate: on refusal below, dropping
+    // them unsignalled leaves those panes running.
     let handed_stops = take_pane_stops(worktree);
     let Some(_physical_claim) = try_physical_destroy_path(worktree) else {
         return (
@@ -1090,7 +1092,7 @@ fn destroy_one_checked_with_loss(
 
     let notes = match automatic_teardown {
         Some(teardown) => teardown().map(|()| Vec::new()),
-        None => teardown_runtime(cfg, repo_root, worktree, &location, db, mode, discard_sandbox),
+        None => teardown_runtime(cfg, repo_root, worktree, &location, db, discard_sandbox),
     };
     let mut notes = match notes {
         Ok(notes) => notes,
@@ -1230,27 +1232,29 @@ fn sandbox_pull_guard(
     cfg: &Config,
     worktree: &str,
     accept_loss: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     let sandbox = match crate::provider_git::bound_offline(cfg, worktree) {
-        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok(Vec::new()),
+        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), false)),
         Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
         Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
         Err(error) if !accept_loss => {
             return Err(format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or pass --discard-sandbox"
+                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
             ));
         }
         Err(error) => {
             let note = format!(
                 "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it \
-                 anyway (--discard-sandbox)"
+                 anyway under the explicit sandbox-loss override"
             );
             thegn_core::msg::warn(&note);
-            return Ok(vec![note]);
+            return Ok((vec![note], false));
         }
     };
+    let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
+    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
     let notes = crate::provider_git::destroy_guard(
-        crate::provider_git::pull_before_destroy(cfg, worktree),
+        pre,
         &sandbox,
         accept_loss,
     )?;
@@ -1265,7 +1269,7 @@ fn sandbox_pull_guard(
             note.text
         })
         .collect();
-    Ok(notes)
+    Ok((notes, gone))
 }
 
 fn local_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
@@ -1295,7 +1299,6 @@ fn teardown_runtime(
     worktree: &Path,
     loc: &thegn_core::remote::GitLoc,
     db: Option<&Db>,
-    mode: HookExecutionMode,
     discard_sandbox: bool,
 ) -> Result<Vec<String>, String> {
     #[cfg(test)]
@@ -1318,7 +1321,6 @@ fn teardown_runtime(
         },
     );
     let path = worktree.to_string_lossy().into_owned();
-    let loss_ok = discard_sandbox;
     let mut guard_notes: Vec<String> = Vec::new();
     let mut refused: Option<String> = None;
     let mut failures = Vec::new();
@@ -1347,30 +1349,41 @@ fn teardown_runtime(
             guard_notes.push(note);
         }
     }
+    let mut sync_failure = None;
     let sync_succeeded = match crate::agent::deprovision_sync(&path) {
         Ok(()) => true,
         Err(error) => {
-            failures.push(format!("provider sync {}: {error}", env.name));
+            sync_failure = Some(format!("provider sync {}: {error}", env.name));
             false
         }
     };
     let is_provider = env.placement.is_provider();
+    let mut sandbox_gone = false;
+    if is_provider {
+        match sandbox_pull_guard(cfg, &path, discard_sandbox) {
+            Ok((notes, gone)) => {
+                guard_notes.extend(notes);
+                sandbox_gone = gone;
+            }
+            Err(reason) => {
+                refused = Some(reason.clone());
+                failures.push(reason);
+            }
+        }
+    }
+    if sandbox_gone {
+        sync_failure = None;
+    }
+    if let Some(error) = sync_failure {
+        failures.push(error);
+    }
     failures.extend(provider_destroy_step(
         matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
         &env.placement,
         &env.name,
         &path,
-        sync_succeeded,
+        sync_succeeded && !sandbox_gone && refused.is_none(),
         &mut || {
-            if is_provider {
-                match sandbox_pull_guard(cfg, &path, loss_ok) {
-                    Ok(notes) => guard_notes.extend(notes),
-                    Err(r) => {
-                        refused = Some(r.clone());
-                        return Err(r);
-                    }
-                }
-            }
             crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
         },
     ));
