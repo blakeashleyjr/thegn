@@ -24,11 +24,11 @@ no network calls at all.
 
 The built-in release and usage requests include an unauthenticated release
 lookup to `api.github.com`, enabled on stable builds and disabled by
-`[update] check = false`, and optional AI usage provider requests. The AI usage
-gauge is enabled as a local feature by default, but its provider requests are
-separately gated by `[usage] allow_network = true` (off by default);
-`[usage] enabled = false` turns the gauge and all its gathering off. The update
-request is implemented in `crates/thegn-host/src/update_notice.rs`; the two
+`[update] check = false`, and optional AI usage provider requests. Usage
+gathering is disabled by default, and its provider requests are separately
+gated by `[usage] allow_network = true` (also off by default);
+`[usage] enabled = true` enables gathering. The update request is implemented
+in `crates/thegn-host/src/update_notice.rs`; the two
 optional provider requests are implemented in `crates/thegn-svc/src/usage.rs`
 (`api.anthropic.com` and `cloudcode-pa.googleapis.com`). These are the only
 background release and usage requests. There is no analytics SDK or crash-upload
@@ -41,11 +41,12 @@ Helper processes inherit the destination rules of their command or service.
 
 | Feature / operation | Client and destination | Trigger, normal idle bound, and unchanged-result cost |
 | --- | --- | --- |
-| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds make at most one successful check per 24 hours (one request per day); `[update] check = false` disables it. A failed check is retried on a later startup. The latest release tag is cached locally; the response is still downloaded and decoded on a due check. No redirect is followed. |
-| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | The default poll is every 300 seconds (at most 12 gather passes per hour). Claude and Antigravity OAuth requests need `[usage] allow_network = true`; `[usage] enabled = false` disables gathering. A no-change response still costs one provider request per enabled network-backed account. No redirect is followed. |
-| GitHub PR feed | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), plus `gh` / `glab` helpers | The focused checkout's default safety tick is every 20 seconds, but the 30-second `[pr] ttl_secs` cache limits normal online refreshes to at most 120 passes per hour per checkout. The result is cached per worktree; repeated unchanged feeds still cost the provider call. The forge circuit breaker backs off after errors. |
-| CI run history | `crates/thegn-svc/src/ci.rs`, plus `gh` / `glab` helpers | The focused worktree is polled at the default 30-second `[ci] poll_interval_secs`, with a 30-second `[ci] ttl_secs` (up to 120 passes per hour per focused worktree). Results are cached by repository and branch, so sibling worktrees on that branch share freshness. An unchanged response still costs the provider call; failures back off up to five minutes. |
-| Issue tracker lists | `crates/thegn-svc/src/issue/` and configured tracker clients | The scheduled focused-repository refresh runs every 300 seconds (at most 12 passes per hour per configured account). Worktrees in one repository coalesce into one refresh; daemon account list results are memoized across repositories for one tick. An unchanged result still costs the provider list call. |
+| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds check at startup when the local cache is older than 24 hours; both successful and failed attempts are cached for 24 hours under a state-directory lock. A cached ETag is sent as `If-None-Match`; a `304` preserves the cached version and avoids downloading the release body. `[update] check = false` disables checks. No redirect is followed. |
+| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | Gathering is off by default. When `[usage] enabled = true`, the default poll is every 300 seconds (up to 12 gather passes per hour), including the startup poll shortly after launch. Claude and Antigravity requests additionally require `[usage] allow_network = true`. Every eligible credential home is fetched on each enabled poll; identity deduplication happens after fetching, so equivalent credentials can still cost multiple requests. No redirect is followed. |
+| GitHub PR branch feed | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), plus `gh` / `glab` helpers | The focused checkout's default safety tick is every 20 seconds, with a 30-second `[pr] ttl_secs` cache (up to 120 passes per hour per checkout). The result is cached per worktree. An unchanged feed still costs the provider operation; one pass can include multiple GraphQL pages. The forge circuit breaker backs off after errors. This feed is separate from My Work's two role searches. |
+| CI run history | `crates/thegn-svc/src/ci.rs`, plus `gh` / `glab` helpers | The focused worktree is polled at the default 30-second `[ci] poll_interval_secs`, with a 30-second `[ci] ttl_secs` (up to 120 passes per hour per focused worktree). Results are cached by repository and branch, so sibling worktrees on that branch share freshness. Unchanged results still cost the provider operation, potentially including pagination; failures back off up to five minutes. |
+| Issue tracker lists and My Work | `crates/thegn-svc/src/issue/` and configured tracker clients | The UI's scheduled tracker refresh runs every 300 seconds (up to 12 passes per hour) while active or idle; it currently has no separate unfocused pause. A pass starts both Issues and My Work. My Work separately lists assigned issues and runs two PR role searches. The 60-second `[issues] ttl_secs` controls cache freshness, not the UI polling interval; an unchanged result can still cost a full provider request and multiple pages. UI request sharing is limited to each refresh coalescer/cache key and does not guarantee one call per account across Issues and My Work. |
+| Armed daemon tracker | `crates/thegn-host/src/daemon/producers/tracker.rs` | When armed, the daemon retains its own 60-second producer cadence, independently of the UI's five-minute interval. Each tick can process up to 32 local repository roots; results are memoized for one tick by account configuration and filter, so equivalent requests across those roots share one provider listing for that tick. Distinct filters, credentials, origins, and repo/query scopes remain separate. |
 | Git operations | system `git` helper | Fetch/push/clone use the remote URL and transport configured for that repository, including SSH hosts or credential helpers. Background fetch is controlled by `[git] auto_fetch`. |
 | Calendars | `crates/thegn-svc/src/calendar/`; configured CalDAV or ICS URL | Polls only configured accounts; the endpoint and any credentials come from each account. |
 | Inbox | `crates/thegn-svc/src/inbox/`; configured CalDAV, ICS, or IMAP URL; Todoist defaults to `api.todoist.com` | Fetches only configured inbox accounts. Todoist can override its base URL; IMAP uses configured host and port. |
@@ -64,13 +65,23 @@ background reporting channel. This inventory names the transport call sites
 and explains which configured address supplies each destination; a provider's
 own helper may make additional requests under that provider's address rules.
 
-The refresh bounds above describe the default online idle schedule, not a
-hard cap when users lower configurable TTLs or poll intervals, explicitly
-request a refresh, or use provider helpers that make their own requests. These
-refresh clients do not currently send ETag or updated-at conditional requests;
-the documented unchanged-result costs are full refresh/list calls. Error
-backoff exists for CI and the forge; tracker list failures are retried on the
-next five-minute scheduled pass.
+The UI refresh ticker does not currently distinguish idle, active, focused, or
+unfocused terminals for tracker, My Work, PR, CI, or usage work. Its five-minute
+tracker interval therefore applies continuously. With one focused UI checkout,
+default settings allow up to 12 tracker passes per hour (Issues and My Work
+each run); My Work can issue one assigned-issue list and two PR searches per
+pass, in addition to up to 120 PR-feed and 120 CI passes per hour. Enabled
+network-backed usage adds up to 12 passes per hour per discovered credential
+home. An armed daemon adds up to 60 tracker ticks per hour, each covering up to
+32 repository roots, with one list per distinct account/filter key per tick.
+This aggregate is configuration- and account-dependent, and is not a hard
+request cap when users lower poll intervals or TTLs, explicitly refresh, or use
+provider helpers. Linear and Jira list calls fetch full result pages; the other
+provider operations can also paginate. The release endpoint uses ETags, while
+the tracker, PR, CI, and usage paths do not currently use conditional requests.
+The issue cache's 60-second TTL controls cache freshness and does not change the
+UI or daemon polling intervals. CI, forge, and release failures back off; tracker
+list failures can retry at the next eligible pass.
 
 The first-run trace used to show one TCP connect to the default MPD address
 (`127.0.0.1:6600`). That probe is gone: `[media] backend = "auto"` no longer
