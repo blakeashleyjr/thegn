@@ -2,6 +2,31 @@ use super::*;
 use thegn_core::config::{Config, IssueProviderKind, IssuesConfig};
 
 #[test]
+fn issue_link_prompt_names_the_main_worktree_and_issue() {
+    let issue = thegn_core::issue::Issue {
+        number: "AGE-67".into(),
+        account: Some("ageless".into()),
+        ..Default::default()
+    };
+    let prompt = issue_link_prompt(&issue, Path::new("/repo"), true);
+    assert!(prompt.contains("Link AGE-67 to main worktree /repo?"));
+    assert!(prompt.contains("Tracker account: ageless"));
+}
+
+#[test]
+fn issue_link_prompt_warns_to_verify_an_account_for_this_repository() {
+    let issue = thegn_core::issue::Issue {
+        number: "AGE-67".into(),
+        account: Some("ageless".into()),
+        ..Default::default()
+    };
+    let prompt = issue_link_prompt(&issue, Path::new("/repo/worktree"), false);
+    assert!(prompt.contains("Link AGE-67 to this worktree /repo/worktree?"));
+    assert!(prompt.contains("Verify that this account belongs to this repository"));
+    assert!(prompt.contains("it may come from another workspace"));
+}
+
+#[test]
 fn kaneo_project_cycle_and_create_scope_follow_the_visible_row() {
     let task = thegn_core::issue::Issue {
         id: "kaneo:task-7".into(),

@@ -6,6 +6,31 @@ TBD - created by archiving change add-tracker-provider-suite. Update Purpose aft
 
 ## Requirements
 
+### Requirement: Issue links require explicit confirmation
+
+Creating an issue-to-worktree link from the Issues panel SHALL require an
+explicit confirmation before writing the link. The prompt SHALL identify the
+issue, target worktree, and tracker account, and SHALL warn the user to verify
+that the account belongs to the repository. A link to the main worktree SHALL
+be identified as such. Canceling the prompt SHALL leave the link unchanged.
+
+#### Scenario: Accidental link keypress
+
+- **WHEN** the user presses `l` for an unlinked issue
+- **THEN** a confirmation names the issue and active worktree before writing
+  the association
+
+#### Scenario: Main worktree target
+
+- **WHEN** the active worktree is the repository's main worktree
+- **THEN** the confirmation explicitly names the main worktree
+
+#### Scenario: Account may belong to another workspace
+
+- **WHEN** the selected issue is associated with a tracker account
+- **THEN** the confirmation names that account and asks the user to verify it
+  belongs to this repository
+
 ### Requirement: Optional issue operations use shared typed seam errors
 
 `IssueError` SHALL implement `thegn_core::seam::SeamError`. The optional issue

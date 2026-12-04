@@ -468,8 +468,11 @@ blockers and link, with the description and comments rendered as light
 markdown. The page shows the cached fields at once and fetches the full
 issue from the tracker; a failed fetch says so and keeps the cached fields.
 `↵` again returns to the list, and while the page is open `l`, `o` and `b`
-act on that issue. `l` links or unlinks the issue to the active worktree (a
-`◈` marks linked rows); `o` opens it in the browser.
+act on that issue. `l` asks for confirmation before linking an issue and names
+the issue, account, and worktree; the prompt identifies the main worktree and
+asks you to verify that the tracker account belongs to this repository. Press
+`l` on a linked issue to unlink it (`◈` marks linked rows); `o` opens it in the
+browser.
 
 {{keys:issues}}
 
