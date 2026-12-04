@@ -1074,6 +1074,74 @@ pub fn center_tab_hit(model: &FrameModel, strip: Rect, x: usize) -> Option<usize
         .map(|(_, _, i)| i)
 }
 
+/// Return the tab insertion slot under `x`, using each painted chip's midpoint.
+/// The result ranges from zero (before the first chip) through the tab count
+/// (after the last chip). Columns beyond the tab area are not drop targets.
+pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> Option<usize> {
+    if strip.rows == 0 || strip.cols == 0 || x < strip.x || x >= strip_chip_end(model, strip) {
+        return None;
+    }
+    let spans = strip_chip_spans(model, strip);
+    if spans.is_empty() {
+        return None;
+    }
+    Some(
+        spans
+            .iter()
+            .take_while(|(sx, width, _)| x >= *sx + *width / 2)
+            .count(),
+    )
+}
+
+/// Resolve a release as a tab click only when it lands on the original press
+/// cell and no pointer movement was observed.
+pub fn center_tab_click_target(
+    from: usize,
+    press_x: usize,
+    press_y: usize,
+    release_x: usize,
+    release_y: usize,
+    moved: bool,
+) -> Option<usize> {
+    (!moved && (press_x, press_y) == (release_x, release_y)).then_some(from)
+}
+
+/// Paint the lifted tab and insertion marker over the ordinary tab strip.
+/// `insertion` is a slot from zero through the number of visible chips.
+pub fn draw_center_tab_drag_feedback(
+    surface: &mut Surface,
+    strip: Rect,
+    model: &FrameModel,
+    from: usize,
+    insertion: usize,
+) {
+    let spans = strip_chip_spans(model, strip);
+    let Some((sx, width, _)) = spans.iter().find(|(_, _, i)| *i == from).copied() else {
+        return;
+    };
+    let accent = theme_color(model.accent_or_default());
+    draw_text(
+        surface,
+        sx,
+        strip.y,
+        &format!(" {} ", model.tabs[from]),
+        col(S::Bg0),
+        accent,
+        width,
+    );
+    let marker_x = if insertion == 0 {
+        spans[0].0
+    } else if insertion >= spans.len() {
+        let (last_x, last_width, _) = spans[spans.len() - 1];
+        last_x + last_width
+    } else {
+        spans[insertion].0
+    };
+    if marker_x < strip_chip_end(model, strip) && strip.contains(marker_x, strip.y) {
+        draw_text(surface, marker_x, strip.y, "▏", accent, col(S::Bg0), 1);
+    }
+}
+
 /// Brand slot widths for the masthead text logo.
 /// " ◆ thegn v0.0.0 " — glyph + name + version…
 pub(crate) const BRAND_FULL_COLS: usize = 17;

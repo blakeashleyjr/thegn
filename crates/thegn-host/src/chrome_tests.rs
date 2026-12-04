@@ -1938,6 +1938,101 @@ fn center_tabs_show_worktree_label_and_chips() {
 }
 
 #[test]
+fn center_tab_insertion_hit_testing_covers_edges_gaps_and_outside() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 4,
+        y: 1,
+        cols: 60,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let first_midpoint = spans[0].0 + spans[0].1 / 2;
+    let second_midpoint = spans[1].0 + spans[1].1 / 2;
+    let after_last = spans[2].0 + spans[2].1 + 1;
+
+    assert_eq!(center_tab_insertion_index(&model, strip, strip.x), Some(0));
+    assert_eq!(center_tab_insertion_index(&model, strip, first_midpoint), Some(1));
+    assert_eq!(center_tab_insertion_index(&model, strip, second_midpoint), Some(2));
+    assert_eq!(center_tab_insertion_index(&model, strip, after_last), Some(3));
+    assert_eq!(center_tab_insertion_index(&model, strip, strip.x + strip.cols), None);
+}
+
+#[test]
+fn center_tab_click_requires_release_on_the_press_cell_without_motion() {
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, false), Some(2));
+    assert_eq!(center_tab_click_target(2, 11, 4, 12, 4, false), None);
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, true), None);
+}
+
+#[test]
+fn center_tab_drag_feedback_renders_lift_and_insertion_marker() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut surface = Surface::new(40, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, 2);
+
+    let row = &lines(&surface)[0];
+    assert!(row.contains("▏"), "{row:?}");
+    assert_eq!(
+        surface.screen_cells()[0][spans[0].0].attrs().background(),
+        theme_color(model.accent_or_default())
+    );
+}
+
+#[test]
+fn tab_drag_release_after_last_chip_moves_tab_to_end() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let after_last = spans[2].0 + spans[2].1 + 1;
+    let insertion = center_tab_insertion_index(&model, strip, after_last).unwrap();
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![Tab::new("1"), Tab::new("2"), Tab::new("3")];
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    // The release slot is an insertion boundary; removing an earlier tab
+    // shifts the final destination one slot left.
+    let destination = if insertion > 0 { insertion - 1 } else { insertion };
+    assert!(session.move_tab_to(0, destination));
+    let titles: Vec<&str> = session.worktrees[0]
+        .tabs
+        .iter()
+        .map(|tab| tab.title.as_str())
+        .collect();
+    assert_eq!(titles, ["2", "3", "1"]);
+    assert_eq!(session.worktrees[0].active_tab, 2);
+}
+
+#[test]
 fn center_tab_spans_use_display_width_for_wide_leaf() {
     // Regression: the tab-strip cluster used chars().count() to advance past
     // the worktree label. A width-2 (CJK) leaf has char count 3 but display

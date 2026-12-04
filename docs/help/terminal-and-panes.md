@@ -90,8 +90,11 @@ you want a direct key.
 
 - `Shift-Alt-←/→` (`move-tab-left` / `move-tab-right`) — move the active tab
   one slot left / right in the strip. It stops at either end (no wrap). You can
-  also **drag a tab chip** along the strip and release over another chip.
-  Tab order is saved with the layout, so it survives detach and restart.
+  also **drag a tab chip** along the strip; the lifted chip and insertion marker
+  show the drop position, including before the first or after the last tab.
+  Release outside the strip or press `Esc` to cancel. A click switches tabs
+  when released without moving. Tab order is saved with the layout, so it
+  survives detach and restart.
 - `Ctrl-Alt-Shift-b` (`break-pane-to-tab`) — move the focused pane into its own
   new tab, placed right after the current one. Nothing happens when it is the
   tab's only pane.
