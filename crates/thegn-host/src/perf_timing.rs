@@ -5,6 +5,9 @@
 use crate::perf::Histo;
 use std::time::{Duration, Instant};
 
+static EARLY_STARTUP_PHASES: std::sync::OnceLock<std::sync::Mutex<Vec<(&'static str, u64)>>> =
+    std::sync::OnceLock::new();
+
 /// Record a launch phase when performance accounting is enabled.
 ///
 /// Startup timings are emitted independently of the loop's periodic rollup so
@@ -15,6 +18,71 @@ pub(crate) fn startup_phase(name: &'static str, started: Instant) {
             target: "thegn::perf::startup",
             phase = name,
             elapsed_us = started.elapsed().as_micros() as u64,
+            "startup phase"
+        );
+    }
+}
+
+/// Record an elapsed startup phase whose completion instant is captured by a
+/// different worker (for example, the terminal writer thread).
+pub(crate) fn startup_phase_at(name: &'static str, started: Instant, ended: Instant) {
+    if crate::perf::enabled() {
+        tracing::info!(
+            target: "thegn::perf::startup",
+            phase = name,
+            elapsed_us = ended.saturating_duration_since(started).as_micros() as u64,
+            "startup phase"
+        );
+    }
+}
+
+/// Record a phase that ran before the tracing subscriber and perf switch were
+/// installed. The captured elapsed time is emitted once startup enables perf.
+pub(crate) fn early_startup_phase(name: &'static str, elapsed: Duration) {
+    let elapsed_us = elapsed.as_micros() as u64;
+    if crate::perf::enabled() {
+        tracing::info!(
+            target: "thegn::perf::startup",
+            phase = name,
+            elapsed_us,
+            "startup phase"
+        );
+        return;
+    }
+    let perf_requested = std::env::var("THEGN_PERF")
+        .ok()
+        .is_some_and(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+        || std::env::var("THEGN_LOG")
+            .ok()
+            .is_some_and(|value| value.contains("thegn::perf"));
+    if !perf_requested {
+        return;
+    }
+    let phases = EARLY_STARTUP_PHASES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((name, elapsed_us));
+}
+
+/// Publish pre-subscriber startup phase measurements after perf initialization.
+pub(crate) fn flush_early_startup_phases() {
+    if !crate::perf::enabled() {
+        return;
+    }
+    let Some(phases) = EARLY_STARTUP_PHASES.get() else {
+        return;
+    };
+    let phases = std::mem::take(
+        &mut *phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for (phase, elapsed_us) in phases {
+        tracing::info!(
+            target: "thegn::perf::startup",
+            phase,
+            elapsed_us,
             "startup phase"
         );
     }

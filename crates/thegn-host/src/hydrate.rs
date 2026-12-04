@@ -876,6 +876,16 @@ pub(crate) fn load_or_seed_session(
     cwd: &std::path::Path,
     cfg: &thegn_core::config::Config,
 ) -> (crate::session::Session, bool) {
+    let (session, seeded, _) = load_or_seed_session_with_db(cwd, cfg);
+    (session, seeded)
+}
+
+/// Startup variant that keeps the DB opened for session restoration, allowing
+/// the first-frame model to reuse the same migrated connection.
+pub(crate) fn load_or_seed_session_with_db(
+    cwd: &std::path::Path,
+    cfg: &thegn_core::config::Config,
+) -> (crate::session::Session, bool, Option<thegn_core::db::Db>) {
     let _span = tracing::info_span!("load_or_seed_session").entered();
     use crate::session::{GroupKind, Session, WorktreeGroup};
 
@@ -953,6 +963,7 @@ pub(crate) fn load_or_seed_session(
                 active: 0,
             },
             true,
+            None,
         );
     };
 
@@ -1042,7 +1053,7 @@ pub(crate) fn load_or_seed_session(
             }
         });
     }
-    (session, seeded)
+    (session, seeded, Some(db))
 }
 
 /// What the startup path may do with the resolved workspace directory.

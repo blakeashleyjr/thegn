@@ -133,6 +133,8 @@ struct Q {
     worker_done: bool,
     submitted_seq: u64,
     completed_seq: u64,
+    successful_frames: u64,
+    first_successful_frame_at: Option<Instant>,
     metrics: WriterMetrics,
 }
 
@@ -152,6 +154,7 @@ struct Inner {
     clipboard_retry: AtomicBool,
     oob_retry: AtomicBool,
     oob_pressure_logged: AtomicBool,
+    startup_frame_wake: AtomicBool,
 }
 
 pub(crate) struct FrameWriter {
@@ -235,6 +238,8 @@ impl FrameWriter {
                 worker_done: false,
                 submitted_seq: 0,
                 completed_seq: 0,
+                successful_frames: 0,
+                first_successful_frame_at: None,
                 metrics: WriterMetrics::default(),
             }),
             worker_frames,
@@ -244,6 +249,7 @@ impl FrameWriter {
             clipboard_retry: AtomicBool::new(false),
             oob_retry: AtomicBool::new(false),
             oob_pressure_logged: AtomicBool::new(false),
+            startup_frame_wake: AtomicBool::new(false),
         });
         let worker_inner = Arc::clone(&inner);
         let wake: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(wake);
@@ -285,6 +291,11 @@ impl FrameWriter {
         !q.shutdown
             && !matches!(q.status, WriterStatus::Fatal(_))
             && q.frames_queued < FRAME_QUEUE_DEPTH
+    }
+
+    /// Wake the compositor once the first composed frame is successfully written.
+    pub(crate) fn arm_startup_frame_wake(&self) {
+        self.inner.startup_frame_wake.store(true, Ordering::Release);
     }
 
     /// Queued (and deferred) message count and payload bytes, for the
@@ -458,6 +469,21 @@ impl FrameWriter {
             }
             other => other,
         }
+    }
+
+    /// Claim the one-shot successful-first-frame boundary.
+    pub(crate) fn take_first_successful_frame(&self, fired: &mut bool) -> Option<Instant> {
+        if *fired {
+            return None;
+        }
+        let completed_at = self
+            .inner
+            .q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_successful_frame_at?;
+        *fired = true;
+        Some(completed_at)
     }
 
     /// Take the newest clipboard delivery outcome once.
@@ -736,6 +762,15 @@ fn writer_main(
         if released_clipboard && inner.clipboard_retry.swap(false, Ordering::SeqCst) {
             wake("clipboard capacity released");
         }
+        let first_frame_completed = inner
+            .q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .successful_frames
+            > 0;
+        if first_frame_completed && inner.startup_frame_wake.swap(false, Ordering::AcqRel) {
+            wake("first frame successfully written");
+        }
         if errored || oob_capacity_wake_requested(inner, released_oob) {
             wake("writer state changed");
         }
@@ -831,7 +866,8 @@ fn write_message(
     } else {
         write(bytes)
     };
-    let finished = started.map(|_| Instant::now());
+    let write_finished = Instant::now();
+    let finished = started.map(|_| write_finished);
     let errored = result.is_err();
     let mut released_oob = false;
     let mut released_clipboard = false;
@@ -859,6 +895,10 @@ fn write_message(
         }
         if let (Some(stamp), Some(started), Some(finished)) = (stamp, started, finished) {
             q.metrics.record(stamp, started, finished, !errored);
+        }
+        if successful_frame_seq.is_some() {
+            q.successful_frames = q.successful_frames.saturating_add(1);
+            q.first_successful_frame_at.get_or_insert(write_finished);
         }
         let deferred_ready = successful_frame_seq.is_some_and(|frame_seq| {
             q.deferred
@@ -1122,6 +1162,8 @@ mod tests {
             worker_done: false,
             submitted_seq: 0,
             completed_seq: 0,
+            successful_frames: 0,
+            first_successful_frame_at: None,
             metrics: WriterMetrics::default(),
         }
     }
@@ -1141,6 +1183,7 @@ mod tests {
                 clipboard_retry: AtomicBool::new(false),
                 oob_retry: AtomicBool::new(false),
                 oob_pressure_logged: AtomicBool::new(false),
+                startup_frame_wake: AtomicBool::new(false),
             }),
             wake: Arc::new(|_| {}),
             handle: None,
@@ -1299,6 +1342,69 @@ mod tests {
         }
         assert_eq!(*log.lock().unwrap(), vec![vec![1], vec![2], vec![3]]);
         drop(writer);
+    }
+
+    #[test]
+    fn deferred_startup_gate_waits_for_successful_frame_write_and_fires_once() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink_log = Arc::clone(&log);
+        let writer = FrameWriter::spawn_with(
+            false,
+            true,
+            move |reason| wake_tx.send(reason).unwrap(),
+            move |bytes| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                sink_log.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            },
+        );
+        writer.arm_startup_frame_wake();
+        assert!(writer.submit_frame(vec![b'F'], None));
+        if started_rx.recv_timeout(TEST_LIVENESS_WATCHDOG).is_err() {
+            release_after_fixture_failure(&release_tx);
+            panic!("writer did not reach the held first-frame sink");
+        }
+
+        let (_tracker_result_tx, tracker_result_rx) = std::sync::mpsc::channel::<()>();
+        let mut first_frame_fired = false;
+        let mut deferred_runs = 0;
+        assert!(writer
+            .take_first_successful_frame(&mut first_frame_fired)
+            .is_none());
+        assert_eq!(deferred_runs, 0);
+        assert!(matches!(
+            tracker_result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + TEST_LIVENESS_WATCHDOG;
+        let mut first_written_at = None;
+        while first_written_at.is_none() && Instant::now() < deadline {
+            first_written_at = writer.take_first_successful_frame(&mut first_frame_fired);
+            std::thread::yield_now();
+        }
+        if first_written_at.is_none() {
+            panic!("successful first-frame write did not release deferred startup");
+        }
+        deferred_runs += 1;
+        assert!(writer
+            .take_first_successful_frame(&mut first_frame_fired)
+            .is_none());
+        assert_eq!(deferred_runs, 1);
+        assert!(matches!(
+            tracker_result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(*log.lock().unwrap(), vec![vec![b'F']]);
+        assert_eq!(
+            wake_rx.recv_timeout(TEST_LIVENESS_WATCHDOG).unwrap(),
+            "first frame successfully written"
+        );
     }
 
     // The writer worker is the only sink caller. The started channel proves it

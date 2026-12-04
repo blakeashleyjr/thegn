@@ -35,6 +35,27 @@ Every off-thread producer (PTY reader threads, model hydration, config/diff fs-w
 - **WHEN** the loop wakes but no damage channel is dirty after draining
 - **THEN** the render decision is `Skip` and no frame is flushed
 
+### Requirement: Optional startup work follows the first successful terminal write
+
+Startup work needed only after launch SHALL not gate the first composed frame.
+The startup milestone and work deferred to it SHALL be triggered only after the
+terminal writer confirms a successful frame write. Help registry generation
+and optional host-cache binding SHALL proceed off the first-frame path; pane
+daemon routing checks SHALL be installed before pane launch.
+
+#### Scenario: The terminal writer is still pending
+
+- **WHEN** startup I/O and the first terminal write are pending
+- **THEN** the compositor can queue its first frame without waiting for help,
+  daemon probing, host-cache binding, or tracker results
+- **AND** deferred startup work does not start until a frame write succeeds
+
+#### Scenario: Help opens before its registry is ready
+
+- **WHEN** the user opens Help while the registry is still being generated
+- **THEN** Help shows its loading state and uses the asynchronously published
+  registry once it is ready
+
 ### Requirement: No blocking I/O on the loop
 
 Blocking I/O — git, DB, or subprocess calls — SHALL NOT run on the event loop, and the launch path before the first frame MUST NOT run synchronous subprocess calls either: they run off-thread and hand results back over a channel.

@@ -1354,6 +1354,7 @@ fn run_main() -> anyhow::Result<()> {
     // A subcommand runs synchronously and exits; no subcommand launches the
     // interactive compositor (the default). `open` is special: with no live
     // instance it falls THROUGH to the interactive launch below.
+    let mut config_admission_started = None;
     if let Some(command) = cli.command.take() {
         let result = if matches!(command, Command::Setup) {
             // Fall through to the interactive launch with the wizard armed.
@@ -1368,7 +1369,9 @@ fn run_main() -> anyhow::Result<()> {
             // `open` may fall through and become the interactive controller,
             // so it admits as the controller; the interactive launch below
             // then reuses this same published generation.
+            let admission_started = std::time::Instant::now();
             let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+            config_admission_started = Some(admission_started);
             let mut cfg = admitted.config().clone();
             let channel = crate::channel_state::resolve_and_install();
             crate::diag::register_identity(channel.as_str());
@@ -1461,7 +1464,7 @@ fn run_main() -> anyhow::Result<()> {
     // Admit the configuration before the runtime starts and before the
     // terminal enters the alternate screen, so a refusal is a plain typed
     // error on the user's terminal and nothing authority-bearing has run.
-    let admission_t0 = std::time::Instant::now();
+    let admission_t0 = config_admission_started.unwrap_or_else(std::time::Instant::now);
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
