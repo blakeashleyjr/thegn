@@ -762,7 +762,7 @@ mod tests {
                 assert!(validate_path_identity_name(&ascii, "test", false).is_ok());
             }
             let multibyte = "é".repeat(size / 2);
-            if multibyte.len() <= MAX_PATH_IDENTITY_NAME_BYTES {
+            if !multibyte.is_empty() && multibyte.len() <= MAX_PATH_IDENTITY_NAME_BYTES {
                 assert!(validate_path_identity_name(&multibyte, "test", false).is_ok());
             }
         }

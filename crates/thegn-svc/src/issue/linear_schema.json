@@ -1,5 +1,5 @@
 {
-  "_provenance": "Linear GraphQL API (api.linear.app/graphql), recorded 2026-08-27 for THE-72. Refresh from a live introspection when Linear changes; the tests here are the drift alarm.",
+  "_provenance": "Linear GraphQL API (api.linear.app/graphql), recorded 2026-08-27 for THE-72; Attachment and AttachmentConnection were added from the THE-3040 selection. Refresh from a live introspection when Linear changes; the tests here are the drift alarm.",
   "types": {
     "Issue": {
       "id": "String",
@@ -17,6 +17,7 @@
       "creator": "User",
       "team": "Team",
       "labels": "IssueLabelConnection",
+      "attachments": "AttachmentConnection",
       "comments": "CommentConnection",
       "parent": "Issue",
       "children": "IssueConnection",
@@ -49,6 +50,8 @@
     "IssueLabelConnection": { "nodes": "IssueLabel" },
     "CommentConnection": { "nodes": "Comment", "pageInfo": "PageInfo" },
     "IssueConnection": { "nodes": "Issue", "pageInfo": "PageInfo" },
+    "Attachment": { "url": "String" },
+    "AttachmentConnection": { "nodes": "Attachment" },
     "PageInfo": { "hasNextPage": "Boolean", "endCursor": "String" }
   },
   "workflowStateTypes": [

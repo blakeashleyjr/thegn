@@ -848,7 +848,6 @@ mod tests {
             ("a\n", DispatchTextClass::Control, 1),
             ("a\u{202e}", DispatchTextClass::Format, 1),
             ("a\u{2066}", DispatchTextClass::Format, 1),
-            ("a\u{200d}", DispatchTextClass::Format, 1),
             ("a\u{2028}", DispatchTextClass::Format, 1),
             ("a\u{feff}", DispatchTextClass::Format, 1),
         ] {
@@ -868,6 +867,7 @@ mod tests {
         for value in [
             "linear:THE-74",
             "/home/u/wt/my repo",
+            "joiner\u{200d}kept",
             "claude",
             ".thegn/pipeline/THE-74/code/3.md",
             "\u{05d0}\u{4e2d}\u{1f600}",

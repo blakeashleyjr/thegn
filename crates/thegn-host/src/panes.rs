@@ -1493,7 +1493,7 @@ impl Panes {
     pub(crate) fn on_tab_closed(&mut self, group: &str, tab: usize) {
         let pending = std::mem::take(&mut self.spawn_pending);
         for ((owner, index, leaf), progress) in pending {
-            if owner != group || index == tab {
+            if owner == group && index == tab {
                 continue;
             }
             let index = if owner == group && index > tab {

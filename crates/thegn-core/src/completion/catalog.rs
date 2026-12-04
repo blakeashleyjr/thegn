@@ -552,6 +552,8 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "track", SourceKind::Structural),
     slot("agent run", "account", SourceKind::Structural),
     slot("agent run", "timeout", SourceKind::Structural),
+    slot("fleet lanes add", "brief_file", SourceKind::Structural),
+    slot("fleet lanes add", "issue", SourceKind::Structural),
     slot(
         "agent run",
         "prompt",

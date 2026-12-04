@@ -359,7 +359,7 @@ mod tests {
     use serde_json::json;
 
     fn update(surface: Option<&str>, text: &str, id: Option<u64>) -> SessionEvent {
-        let mut params = json!({"app":{"status":text}});
+        let mut params = json!({"app":{"status":text}, "view":{"spans":[{"text":text}]}});
         if let Some(surface) = surface {
             params["surface"] = json!(surface);
         }

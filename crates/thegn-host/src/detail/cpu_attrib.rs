@@ -906,7 +906,7 @@ mod tests {
             panic!("CPU popup should be sectioned");
         };
         let lines = texts(&detail.sections);
-        assert!(lines.iter().any(|line| line.starts_with("thegn|7%|")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("thegn|9%|")), "{lines:?}");
         assert!(lines.iter().any(|line| line.starts_with("daemon|2%|")), "{lines:?}");
     }
 

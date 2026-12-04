@@ -30,7 +30,7 @@ fn background_destinations_and_opt_outs_stay_documented_ratchet() {
     assert!(CONFIG_SOURCE.contains("self.check.unwrap_or(!dev_channel)"));
     assert!(PRIVACY_DOC.contains("[update] check = false"));
     assert!(PRIVACY_DOC.contains("[usage] allow_network = true"));
-    assert!(PRIVACY_DOC.contains("[usage] enabled = false"));
+    assert!(PRIVACY_DOC.contains("[usage] enabled = true"));
     assert!(TODOIST_SOURCE.contains("https://api.todoist.com"));
     assert!(PRIVACY_DOC.contains("api.todoist.com"));
     assert!(VOICE_MODELS_SOURCE.contains("https://huggingface.co/"));

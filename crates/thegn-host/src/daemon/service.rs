@@ -6446,6 +6446,7 @@ mod tests {
 
     #[tokio::test]
     async fn lead_authored_native_open_without_roster_is_refused_before_spawn() {
+        let _state = thegn_core::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let worktree = repo.join("feature");

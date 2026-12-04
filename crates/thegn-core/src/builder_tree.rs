@@ -280,8 +280,11 @@ fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), 
             }
         }
     }
+    if is_protected_path(&normalized.to_string_lossy()) {
+        return Err(TreeManifestError::EscapingPath(link.to_owned()));
+    }
     let resolved = fs::canonicalize(root.join(&normalized)).map_err(TreeManifestError::Io)?;
-    if !resolved.starts_with(root) || is_protected_path(&normalized.to_string_lossy()) {
+    if !resolved.starts_with(root) {
         return Err(TreeManifestError::EscapingPath(link.to_owned()));
     }
     Ok(())

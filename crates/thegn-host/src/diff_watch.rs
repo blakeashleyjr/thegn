@@ -165,6 +165,7 @@ impl Coverage {
         // Filter them before advancing the generation: cargo artifacts and
         // ignored dependency trees cannot invalidate cached Git reads.
         if !ev.paths.is_empty()
+            && !matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
             && ev.paths.iter().all(|p| {
                 !in_git_dir(p, &rules.roots)
                     && crate::git_watch::prune_dir(p, &rules.ignore)
@@ -2350,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_state_edit_still_bumps_the_change_generation() {
+    fn a_source_edit_still_bumps_the_change_generation() {
         use notify::EventKind::Modify;
         use notify::event::{DataChange, ModifyKind::Data};
 
@@ -2358,7 +2359,14 @@ mod tests {
         let rules = rules_for(&base);
         let c = live_cov();
         let before = c.generation.load(Ordering::SeqCst);
-        let path = base.join("wt/.thegn/pipeline/x.md");
+        let artifact = base.join("wt/.thegn/pipeline/x.md");
+        c.observe(&ev(Modify(Data(DataChange::Any)), &[&artifact]), &rules);
+        assert_eq!(
+            before,
+            c.generation.load(Ordering::SeqCst),
+            "ignored pipeline artifacts do not invalidate Git reads"
+        );
+        let path = base.join("wt/src/main.rs");
         c.observe(&ev(Modify(Data(DataChange::Any)), &[&path]), &rules);
 
         assert_ne!(before, c.generation.load(Ordering::SeqCst));

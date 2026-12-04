@@ -37,6 +37,7 @@ struct EntryFingerprint {
     dir: Option<MetadataFingerprint>,
     gitdir: Option<MetadataFingerprint>,
     head: Option<MetadataFingerprint>,
+    locked: Option<MetadataFingerprint>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +168,7 @@ fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
                 dir: metadata(&id)?,
                 gitdir: metadata(&id.join("gitdir"))?,
                 head: metadata(&id.join("HEAD"))?,
+                locked: metadata(&id.join("locked"))?,
                 id,
             })
         })

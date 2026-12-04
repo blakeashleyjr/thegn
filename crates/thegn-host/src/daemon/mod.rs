@@ -2515,7 +2515,7 @@ mod tests {
             Ok(_) => panic!("CLI connect must refuse a foreign daemon scope"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("different state directory"));
+        assert!(format!("{error:#}").contains("different state directory"));
         stop_connect_test_daemon(server).await;
 
         let local_socket = state.root().join("local.sock");

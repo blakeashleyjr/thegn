@@ -1187,6 +1187,7 @@ mod tests {
     #[test]
     fn app_timeline_keeps_response_barriers_and_counts_response_bytes() {
         let mut state = AppState::new(false);
+        state.visible = true;
         state.pending.extend([(0, 1), (0, 2), (0, 3)]);
         state.apply_view(view(1, "first")).unwrap();
         assert!(state.push_response(0, RpcResponse::ok(1, serde_json::json!({}))));

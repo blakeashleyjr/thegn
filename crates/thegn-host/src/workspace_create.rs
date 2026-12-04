@@ -2644,6 +2644,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_stop = stop_accept.clone();
         let accept_thread = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => return Some(stream),
@@ -2666,6 +2667,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let slack = Duration::from_secs(10);
         let started = Instant::now();
         let worker = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             let result = clone_workspace_repo_with_deadline(
                 &url,
                 &dest,
@@ -2711,6 +2713,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_stop = stop_accept.clone();
         let accept_thread = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => return Some(stream),
@@ -2732,6 +2735,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let slack = Duration::from_secs(10);
         let started = Instant::now();
         let worker = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             let result = clone_workspace_repo_with_deadline(
                 &url,
                 &dest,

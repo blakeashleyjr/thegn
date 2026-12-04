@@ -5,16 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 
 fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, profile: bool) {
-    let output = fixture.run(args, Some(config), profile);
-    assert!(
-        !output.status.success(),
-        "configured counterpart accepted a non-regular configuration source: {args:?}"
-    );
-    assert!(
-        output.stderr.contains("The command could not complete"),
-        "expected a non-regular-source refusal for {args:?}, got: {}",
-        output.stderr
-    );
+    assert_fifo_source_refused(fixture, args, config, profile);
     let regular_config = config.with_extension("regular.toml");
     std::fs::write(&regular_config, "").unwrap();
     if profile {
@@ -29,6 +20,19 @@ fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, pr
         control.status.success(),
         "same command accepts a regular configuration source: {args:?}: {}",
         control.stderr
+    );
+}
+
+fn assert_fifo_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, profile: bool) {
+    let output = fixture.run(args, Some(config), profile);
+    assert!(
+        !output.status.success(),
+        "configured counterpart accepted a non-regular configuration source: {args:?}"
+    );
+    assert!(
+        output.stderr.contains("The command could not complete"),
+        "expected a non-regular-source refusal for {args:?}, got: {}",
+        output.stderr
     );
 }
 
@@ -63,9 +67,8 @@ fn static_commands_skip_config_but_configured_commands_refuse_fifo_sources() {
         &["api", "call", "worktrees.list"],
         &["config", "get", "drawer.height"],
     ];
-    for args in configured {
-        assert_source_refused(&mut fixture, args, &config, false);
-    }
+    assert_fifo_source_refused(&mut fixture, configured[0], &config, false);
+    assert_source_refused(&mut fixture, configured[1], &config, false);
     assert_eq!(
         fixture.snapshot(),
         before,

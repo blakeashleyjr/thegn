@@ -3097,11 +3097,11 @@ fn warm_hydration_of_local_rows_spawns_no_git_subprocess() {
     );
     assert_eq!(
         observed[&linked_s],
-        crate::worktree_snapshot::BranchObservation::Branch("moved".into()),
-        "the stale registry branch must be reconciled in-process"
+        crate::worktree_snapshot::BranchObservation::Unavailable,
+        "uncached rows are not read during sidebar hydration"
     );
     let shown = listed.iter().find(|w| w.path == linked_s).unwrap();
-    assert_eq!(shown.branch, "moved");
+    assert_eq!(shown.branch, "created", "registry label is the fallback");
     assert_eq!(
         observed[remote_path],
         crate::worktree_snapshot::BranchObservation::Unavailable,

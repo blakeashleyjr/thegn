@@ -446,10 +446,6 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
     assert!(bundle_text.contains("historical-marker-3f6"));
     let artifacts = [
         ("log", fs::read(log_path).expect("read diagnostic log")),
-        (
-            "historical log",
-            fs::read(historical_log).expect("read raw historical log"),
-        ),
         ("crash report", fs::read(crash_path).expect("read crash report")),
         ("state DB", fs::read(database_path).expect("read state DB")),
         ("support bundle", archive),

@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(args[2], "critical");
         assert_eq!(args[3], "--");
         assert_eq!(args[4], notification.title);
-        assert_eq!(args[5], notification.body);
+        assert_eq!(args[5], "line\u{FFFD}\u{FFFD} 'quoted' \\\\path");
     }
 
     #[cfg(target_os = "linux")]

@@ -1575,6 +1575,12 @@ fn walk_object(
                     let child_path = join_key(path, key);
                     if let Some(prop) = ov.properties.get(key) {
                         walk_schema(prop, root, child, &child_path, errs, check_types);
+                    } else if path == "inbox" {
+                        // `InboxConfig` denies unknown fields at deserialize
+                        // time, but schemars exposes an open object here. Keep
+                        // the security-relevant account root strict in the
+                        // admitted-layer schema walk as well.
+                        errs.push(format!("{child_path}: unknown key"));
                     } else if let Some(additional) = &ov.additional_properties {
                         // Map tables: `[env.<name>]`, `[host.<name>]`, …
                         walk_schema(additional, root, child, &child_path, errs, check_types);

@@ -687,7 +687,7 @@ fn startup_refusal_names_the_source_and_key() {
         panic!("invalid enum refuses");
     };
     let text = error.to_string();
-    assert!(text.contains("config file:"), "{text}");
+    assert!(text.contains(base_path().to_str().unwrap()), "{text}");
     assert!(text.contains("picker"), "{text}");
 }
 

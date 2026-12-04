@@ -1944,11 +1944,9 @@ mod tests {
             unverified: Vec::new(),
             discovery: DiscoveryStatus::Complete,
         };
+        let refusal = startup_refusal(&configured_foreign, "/configured.sock").unwrap();
         assert!(
-            startup_refusal(&configured_foreign, "/configured.sock")
-                .unwrap()
-                .to_string()
-                .contains("belongs to a different state directory")
+            format!("{refusal:#}").contains("belongs to a different state directory")
         );
 
         let other_foreign = CandidateScan {

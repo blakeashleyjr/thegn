@@ -330,6 +330,7 @@ mod tests {
         app_host.set_active(crate::apps::ActiveApp::Tile(0));
         app_host.sync_visibility();
         plugins.update_app_context("plugin:idle:app", false);
+        inbox.set_active_app("plugin:idle:app");
         assert!(plugins.next_app_deadline().is_some());
         let (_, _, buffered) = inbox.pop().expect("hidden view remains queued until show");
         assert!(matches!(buffered,
