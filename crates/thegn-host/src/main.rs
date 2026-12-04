@@ -780,7 +780,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<DoctorAction>,
     },
-    /// Inspect or reclaim unused state database space.
+    /// Inspect or tidy the state database and its recovery copies.
     Db {
         #[command(subcommand)]
         action: cmd::db::Action,

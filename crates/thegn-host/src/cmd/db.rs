@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::Serialize;
+use std::path::Path;
 use std::time::Duration;
 use thegn_core::db::Db;
 use thegn_core::outln;
@@ -27,6 +28,31 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Remove dead worktree rows and expired database recovery copies.
+    Tidy {
+        /// Apply the listed cleanup. Without this flag, only show the plan.
+        #[arg(long)]
+        apply: bool,
+        /// Emit one machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TidyBackup {
+    pub kind: &'static str,
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TidyReport {
+    pub worktrees: Vec<String>,
+    pub backups: Vec<TidyBackup>,
+    pub removed_worktrees: Vec<String>,
+    pub removed_backups: Vec<String>,
+    pub applied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -55,6 +81,43 @@ pub struct Refusal {
 
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::Tidy { apply, json } => {
+            let state_dir = thegn_core::util::xdg_state_home().join("thegn");
+            let _lease = if apply {
+                Some(crate::db_maintain::maintenance_lock_within(LOCK_WAIT)?)
+            } else {
+                None
+            };
+            let db_path = Db::state_db_path();
+            let db = if apply && db_path.exists() {
+                Some(Db::open()?)
+            } else {
+                Db::open_read_only_current()?
+            };
+            let report = tidy_report_locked(
+                db.as_ref(),
+                &state_dir,
+                apply,
+                thegn_core::util::now(),
+            )?;
+            if json {
+                return super::emit_json(&report);
+            }
+            for worktree in &report.worktrees {
+                outln!("worktree row: {worktree}");
+            }
+            for backup in &report.backups {
+                outln!("{}: {} ({} bytes)", backup.kind, backup.name, backup.bytes);
+            }
+            if apply {
+                outln!(
+                    "removed {} worktree rows and {} backup copies",
+                    report.removed_worktrees.len(),
+                    report.removed_backups.len()
+                );
+            }
+            Ok(())
+        }
         Action::Vacuum { dry_run, json } => {
             let startup_pruned = if dry_run {
                 0
@@ -128,6 +191,164 @@ pub fn run(action: Action) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn tidy_report_with(
+    db: Option<&Db>,
+    state_dir: &Path,
+    apply: bool,
+    lock: impl FnOnce() -> Result<std::fs::File>,
+    now: i64,
+) -> Result<TidyReport> {
+    let _lock = if apply { Some(lock()?) } else { None };
+    tidy_report_locked(db, state_dir, apply, now)
+}
+
+fn tidy_report_locked(
+    db: Option<&Db>,
+    state_dir: &Path,
+    apply: bool,
+    now: i64,
+) -> Result<TidyReport> {
+    let worktrees = match db {
+        Some(db) => db
+            .orphaned_worktree_rows()?
+            .into_iter()
+            .filter(|path| !Path::new(path).is_dir())
+            .collect(),
+        None => Vec::new(),
+    };
+    let backups = tidy_backup_candidates(state_dir, now)?;
+    if !apply {
+        return Ok(TidyReport {
+            worktrees,
+            backups,
+            removed_worktrees: Vec::new(),
+            removed_backups: Vec::new(),
+            applied: false,
+        });
+    }
+    let removed_worktrees = match db {
+        Some(db) => db.remove_orphaned_worktree_rows(&worktrees)?,
+        None if worktrees.is_empty() => Vec::new(),
+        None => anyhow::bail!("state database does not exist yet"),
+    };
+    let mut removed_backups = Vec::new();
+    for backup in &backups {
+        let path = state_dir.join(&backup.name);
+        let result = match backup.kind {
+            "live-backup" => std::fs::remove_dir_all(&path),
+            "pre-migration" => std::fs::remove_file(&path),
+            _ => continue,
+        };
+        result.with_context(|| format!("remove state backup {}", path.display()))?;
+        removed_backups.push(backup.name.clone());
+    }
+    Ok(TidyReport {
+        worktrees,
+        backups,
+        removed_worktrees,
+        removed_backups,
+        applied: true,
+    })
+}
+
+fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<TidyBackup>> {
+    let entries = match std::fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("list {}", state_dir.display())),
+    };
+    let cutoff = now.saturating_sub(7 * 86_400);
+    let mut found: Vec<(TidyBackup, i64)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !thegn_core::fsperm::owned_by_current_user(&metadata) {
+            continue;
+        }
+        let kind = if name.starts_with("live-backup-") && metadata.is_dir() {
+            "live-backup"
+        } else if name.starts_with("thegn.db.pre-migrate-")
+            && name.ends_with(".bak")
+            && metadata.is_file()
+        {
+            "pre-migration"
+        } else {
+            continue;
+        };
+        let Some(modified) = metadata.modified().ok() else {
+            continue;
+        };
+        let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        let Ok(mtime) = i64::try_from(age.as_secs()) else {
+            continue;
+        };
+        found.push((
+            TidyBackup {
+                kind,
+                name,
+                bytes: if kind == "live-backup" {
+                    directory_size(&path)
+                } else {
+                    metadata.len()
+                },
+            },
+            mtime,
+        ));
+    }
+    let newest: std::collections::HashMap<&'static str, (i64, String)> = [
+        "live-backup",
+        "pre-migration",
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        found
+            .iter()
+            .filter(|(backup, _)| backup.kind == kind)
+            .map(|(backup, mtime)| (*mtime, backup.name.clone()))
+            .max()
+            .map(|(mtime, name)| (kind, (mtime, name)))
+    })
+    .collect();
+    let mut candidates: Vec<TidyBackup> = found
+        .into_iter()
+        .filter(|(backup, mtime)| {
+            *mtime < cutoff
+                && newest
+                    .get(backup.kind)
+                    .is_some_and(|latest| latest.1 != backup.name)
+        })
+        .map(|(backup, _)| backup)
+        .collect();
+    candidates.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
+    Ok(candidates)
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                return 0;
+            };
+            if metadata.is_file() {
+                metadata.len()
+            } else if metadata.is_dir() {
+                directory_size(&path)
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 fn db_room(db: &Db) -> HostRoom {
@@ -348,6 +569,117 @@ mod tests {
         let dir = tempfile::Builder::new().tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("state.db")).unwrap();
         (dir, db)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_dry_run_and_apply_preserve_live_state_and_newest_backups() {
+        use std::fs::{self, File, OpenOptions};
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        fn set_old_mtime(path: &Path, seconds: u64) {
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(seconds);
+            let file = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .or_else(|_| File::open(path))
+                .unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let db_path = state_dir.join("thegn.db");
+        let db = Db::open_at(&db_path).unwrap();
+
+        let existing_folder = temp.path().join("existing-folder");
+        fs::create_dir(&existing_folder).unwrap();
+        let dead = temp.path().join("gone/dead").to_string_lossy().into_owned();
+        let with_folder = existing_folder.to_string_lossy().into_owned();
+        let active = temp.path().join("gone/active").to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (worktree, repo_path) in [(&dead, None), (&with_folder, Some("")), (&active, None)] {
+            conn.execute(
+                "INSERT INTO worktrees(worktree, repo_path) VALUES(?1, ?2)",
+                rusqlite::params![worktree, repo_path],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO agent_dispatches(issue_id, worktree_path, agent_name, dispatched_at_ms, status)
+             VALUES('linear:THE-1', ?1, 'fixture', 0, 'running')",
+            [&active],
+        )
+        .unwrap();
+        drop(conn);
+
+        let old = state_dir.join("live-backup-old");
+        let newest_live = state_dir.join("live-backup-newest");
+        for path in [&old, &newest_live] {
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("copy"), b"db-copy").unwrap();
+        }
+        let old_pre = state_dir.join("thegn.db.pre-migrate-20200101T000000Z-v1.bak");
+        let newest_pre = state_dir.join("thegn.db.pre-migrate-20200102T000000Z-v1.bak");
+        fs::write(&old_pre, b"old").unwrap();
+        fs::write(&newest_pre, b"newest").unwrap();
+        let ancient = 1_700_000_000;
+        set_old_mtime(&old.join("copy"), ancient);
+        set_old_mtime(&old, ancient);
+        set_old_mtime(&newest_live.join("copy"), ancient + 1);
+        set_old_mtime(&newest_live, ancient + 1);
+        set_old_mtime(&old_pre, ancient);
+        set_old_mtime(&newest_pre, ancient + 1);
+        let newest_live_name = newest_live.file_name().unwrap().to_string_lossy().into_owned();
+
+        let preview = tidy_report_with(
+            Some(&db),
+            &state_dir,
+            false,
+            || unreachable!("dry run does not take the lease"),
+            ancient + 9 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(preview.worktrees, vec![dead.clone()]);
+        assert_eq!(
+            preview.backups.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                "live-backup-old",
+                "thegn.db.pre-migrate-20200101T000000Z-v1.bak"
+            ]
+        );
+        assert!(preview.backups.iter().all(|backup| backup.bytes > 0));
+        assert!(db_path.exists());
+        assert!(!Path::new(&dead).is_dir());
+
+        let lock_path = temp.path().join("db-maintain.lock");
+        let applied = tidy_report_with(
+            Some(&db),
+            &state_dir,
+            true,
+            || Ok(OpenOptions::new().create(true).append(true).open(&lock_path)?),
+            ancient + 9 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(applied.removed_worktrees, vec![dead]);
+        assert_eq!(
+            applied.removed_backups,
+            preview
+                .backups
+                .iter()
+                .map(|backup| backup.name.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(db_path.exists());
+        assert!(existing_folder.is_dir());
+        assert!(db.worktrees_with_active_dispatch().unwrap().contains(&active));
+        assert!(newest_live.join("copy").exists());
+        assert!(state_dir.join(newest_live_name).exists());
+        assert!(newest_pre.exists());
+        assert!(!old.exists());
+        assert!(!old_pre.exists());
     }
 
     #[test]

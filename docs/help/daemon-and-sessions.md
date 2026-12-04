@@ -502,3 +502,14 @@ Pane applications cannot read the outer clipboard with OSC 52. Pane writes are
 denied by default; setting `[clipboard] allow_pane_writes = true` opts in to
 letting pane output change the outer clipboard. Host copy actions still send
 their own OSC 52 write after an explicit copy gesture.
+
+## State database cleanup
+
+`thegn db tidy` previews cleanup of worktree rows whose repository path is
+empty, whose folder is gone, and which have no active dispatch. It also lists
+old `live-backup-*` directories and pre-migration database copies with their
+sizes, keeping the newest copy of each kind. Add `--apply` to remove the listed
+items; `--json` prints a machine-readable report. Cleanup takes the database
+maintenance lock and leaves the live database and its WAL/SHM files alone.
+
+See [[cli]] for the `thegn db vacuum` maintenance command.

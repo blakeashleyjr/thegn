@@ -111,6 +111,15 @@ The dry run reads the live database, including changes still in its
 write-ahead log, without writing it; it refuses a non-empty log without its
 `-shm` index.
 
+`thegn db tidy` previews cleanup by default. It lists worktree rows with an
+empty repository path when the worktree folder is gone and no active dispatch
+still refers to it, plus `live-backup-*` directories and pre-migration database
+copies older than seven days. It reports backup sizes and keeps the newest
+backup of each kind. Add `--apply` to remove the listed rows and copies; `--json`
+prints the same plan or result as one document. The command takes the state
+database maintenance lock before applying changes and never removes the live
+database or its WAL/SHM files.
+
 Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 `pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and
 `events`; see [[release-channels]].

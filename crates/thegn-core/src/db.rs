@@ -12,7 +12,7 @@
 pub use crate::db_lanes::{LaneRow, NewLane};
 use crate::util;
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -1162,6 +1162,71 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
+    /// Worktree paths whose repository association is missing and which have
+    /// no active dispatch. The caller decides whether the checkout still
+    /// exists before asking to remove a row.
+    pub fn orphaned_worktree_rows(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT worktree FROM worktrees WHERE repo_path IS NULL OR repo_path = '' ORDER BY worktree",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let worktree = row?;
+            if !self.worktree_has_active_dispatch(&worktree)? {
+                candidates.push(worktree);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Remove eligible worktree rows whose directories are absent. Eligibility
+    /// is rechecked under the write transaction so a concurrent dispatch or
+    /// repo-path repair preserves the row.
+    pub fn remove_orphaned_worktree_rows(&self, worktrees: &[String]) -> Result<Vec<String>> {
+        self.transaction_immediate(|db| {
+            let mut removed = Vec::new();
+            for worktree in worktrees {
+                if std::path::Path::new(worktree).is_dir()
+                    || !db.worktree_repo_path_is_empty(worktree)?
+                    || db.worktree_has_active_dispatch(worktree)?
+                {
+                    continue;
+                }
+                let count = db.conn().execute(
+                    "DELETE FROM worktrees WHERE worktree = ?1 AND (repo_path IS NULL OR repo_path = '')",
+                    [worktree],
+                )?;
+                if count > 0 {
+                    removed.push(worktree.clone());
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    fn worktree_has_active_dispatch(&self, worktree: &str) -> Result<bool> {
+        let mut stmt = self.conn().prepare(
+            "SELECT status FROM agent_dispatches WHERE worktree_path = ?1",
+        )?;
+        let statuses = stmt.query_map([worktree], |row| row.get::<_, String>(0))?;
+        for status in statuses {
+            if crate::issue::AgentDispatchStatus::parse(&status?).is_active() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Connection accessor for sibling `impl Db` query modules (`conn` stays private).
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
