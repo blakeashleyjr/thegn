@@ -3138,9 +3138,13 @@
         {
           "issue": "THE-375",
           "project": "Alpha Reliability & State Compatibility"
+        },
+        {
+          "issue": "THE-3047",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Git panel read failures remain distinguishable from empty state; remote Rust verification remains."
+      "summary": "Git panel reads retain bounded last-known values with per-worktree eviction on close; remote Rust verification remains."
     },
     {
       "change": "truthful-usage-account-states",

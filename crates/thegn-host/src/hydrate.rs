@@ -2140,6 +2140,8 @@ fn collect_sidebar_status(
         keep_ok.then(|| paths.iter().chain(all_wt_paths.iter()).cloned().collect());
     if let Some(keep) = &glyph_keep {
         crate::hydrate_tuning::retain_glyph_fingerprints(keep);
+        crate::panel_git_cache::retain_registered_worktrees(keep);
+        crate::panel_header_cache::retain_registered_worktrees(keep);
     }
     // Resolve DB-backed location and bridge state before taking the UI-shared
     // glyph cache mutex. Reuse this hydration's Db instead of opening/querying

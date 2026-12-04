@@ -27,6 +27,15 @@ use thegn_core::gitrefs::BranchInfo;
 /// this only bounds how long a change that somehow slipped the watcher can
 /// linger; a few seconds is plenty for a repo-global list.
 pub(crate) const BRANCH_CACHE_TTL: Duration = Duration::from_secs(5);
+const CACHE_CAPACITY: usize = 64;
+
+fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
+    if !cache.contains_key(path) && cache.len() >= CACHE_CAPACITY {
+        if let Some(oldest) = cache.keys().next().cloned() {
+            cache.remove(&oldest);
+        }
+    }
+}
 
 #[allow(clippy::type_complexity)]
 fn cache() -> &'static Mutex<HashMap<PathBuf, (Vec<BranchInfo>, Instant)>> {
@@ -55,10 +64,9 @@ pub(crate) fn get_holders(repo_root: &Path) -> Option<(Holders, Duration)> {
 }
 
 pub(crate) fn put_holders(repo_root: &Path, holders: Holders) {
-    holders_cache()
-        .lock()
-        .unwrap()
-        .insert(repo_root.to_path_buf(), (holders, Instant::now()));
+    let mut map = holders_cache().lock().unwrap();
+    make_room(&mut map, repo_root);
+    map.insert(repo_root.to_path_buf(), (holders, Instant::now()));
 }
 
 /// The cached branch list for `repo_root` plus its age, if present.
@@ -70,10 +78,9 @@ pub(crate) fn get(repo_root: &Path) -> Option<(Vec<BranchInfo>, Duration)> {
 
 /// Store a freshly-fetched branch list for `repo_root`.
 pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
-    cache()
-        .lock()
-        .unwrap()
-        .insert(repo_root.to_path_buf(), (branches, Instant::now()));
+    let mut map = cache().lock().unwrap();
+    make_room(&mut map, repo_root);
+    map.insert(repo_root.to_path_buf(), (branches, Instant::now()));
 }
 
 /// Drop every cached list — the next hydration re-fetches for whatever repo is

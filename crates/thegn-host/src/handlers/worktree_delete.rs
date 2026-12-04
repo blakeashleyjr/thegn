@@ -10,6 +10,7 @@
 
 use crate::compositor::Rect;
 use crate::menu::{self, MenuOverlay};
+use std::path::Path;
 
 /// Map target indices to their groups' stable names (skipping any out of range),
 /// for stashing across a confirm modal.
@@ -788,9 +789,12 @@ pub(crate) fn remove_group(
     let Some(group) = session.worktrees.get(gi) else {
         return false;
     };
+    crate::panel_header_cache::remove_worktree(&group.path);
+    crate::panel_git_cache::remove_worktree(Path::new(&group.path));
     for tab in &group.tabs {
         for id in tab.center.pane_ids() {
             panes.table.remove(&id);
+            panes.forget_pane_metadata(id);
         }
     }
     // Rendering and Landing::plan use active_group(), which clamps stale

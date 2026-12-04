@@ -1248,6 +1248,33 @@ impl Panes {
         self.spawn_times.remove(&id);
     }
 
+    /// Release per-pane bookkeeping when an explicit close or process exit
+    /// removes the pane from the live table.
+    pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
+        self.spawn_times.remove(&id);
+        self.editor_files.remove(&id);
+        self.dispatch_panes.remove(&id);
+        self.spawn_progress.remove(&id);
+    }
+
+    /// Retire pending spawn trackers owned by a closed tab and rekey later
+    /// tabs after the session's vector removal. Leaf IDs are not globally
+    /// unique before materialization, so the owning group and tab are required.
+    pub(crate) fn on_tab_closed(&mut self, group: &str, tab: usize) {
+        let pending = std::mem::take(&mut self.spawn_pending);
+        for ((owner, index, leaf), progress) in pending {
+            if owner != group || index == tab {
+                continue;
+            }
+            let index = if owner == group && index > tab {
+                index - 1
+            } else {
+                index
+            };
+            self.spawn_pending.insert((owner, index, leaf), progress);
+        }
+    }
+
     /// Remove a pane from the table as an **incidental drop** (resident-pool
     /// park/evict), not an explicit user close: mark it detach-on-drop first so
     /// a daemon-backed pane's server-side session KEEPS RUNNING (the daemon owns
@@ -2066,11 +2093,42 @@ mod tests {
         let mut panes = Panes::new(tx);
         panes.insert_test_pane(7);
         panes.note_editor_file(7, "/repo/src/main.rs".into());
+        panes.dispatch_panes.insert(7, 42);
+        panes.spawn_times.insert(7, std::time::Instant::now());
         assert_eq!(panes.editor_file(7), Some("/repo/src/main.rs"));
         panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
         assert_eq!(panes.editor_file(7), None);
+        assert!(!panes.dispatch_panes.contains_key(&7));
+        assert!(panes.pane_age(7).is_none());
         panes.note_editor_file(8, "/repo/src/other.rs".into());
         assert!(panes.editor_files.is_empty());
+    }
+
+    #[test]
+    fn closing_a_tab_retires_and_rekeys_pending_trackers_by_full_key() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let now = std::time::Instant::now();
+        panes.spawn_pending.insert(
+            ("group".into(), 0, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+        panes.spawn_pending.insert(
+            ("group".into(), 1, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+        panes.spawn_pending.insert(
+            ("other".into(), 0, 7),
+            crate::spawn_progress::SpawnProgress::kicked(now),
+        );
+
+        panes.on_tab_closed("group", 0);
+
+        assert!(!panes.spawn_pending.contains_key(&("group".into(), 1, 7)));
+        assert!(panes.spawn_pending.contains_key(&("group".into(), 0, 7)));
+        assert!(panes.spawn_pending.contains_key(&("other".into(), 0, 7)));
+        assert_eq!(panes.spawn_pending.len(), 2);
     }
 
     #[test]
