@@ -767,6 +767,7 @@ impl ConfigCaptureSeed {
         reader: &dyn ConfigSourceReader,
         capture_hosts: impl FnOnce(&Config) -> Result<HostLayer, CaptureFailure>,
     ) -> Result<CapturedConfig, CaptureFailure> {
+        let config_load_t0 = std::time::Instant::now();
         self.env.missing.set(false);
         let base = reader
             .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
@@ -828,6 +829,10 @@ impl ConfigCaptureSeed {
                 CaptureInputError::UncapturedEnvironmentKey,
             ));
         }
+        crate::perf_timing::early_startup_phase(
+            "config_load_validation",
+            config_load_t0.elapsed(),
+        );
         let (admitted, hosts_unavailable) = match capture_hosts(layers.config())? {
             HostLayer::Admitted(hosts) => (
                 layers

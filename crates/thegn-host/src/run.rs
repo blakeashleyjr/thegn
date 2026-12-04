@@ -35,7 +35,7 @@ use crate::handlers::provision::{
     sandbox_halt_overlay, spec_err,
 };
 use crate::hydrate::{
-    RefreshKind, active_tab_path, build_initial_model, load_or_seed_session,
+    RefreshKind, active_tab_path, build_initial_model,
     neighbor_worktree_paths, retarget_diff_watcher, spawn_model_hydration, spawn_panel_prefetch,
     spawn_pr_cache_refresh,
 };
@@ -553,6 +553,7 @@ fn install_merge_guard_if_consented(cwd: &std::path::Path) {
 pub async fn main(
     cli: crate::Cli,
     admitted: std::sync::Arc<thegn_core::config_admission::AdmittedConfig>,
+    config_admission_started: std::time::Instant,
 ) -> Result<()> {
     let start = std::time::Instant::now();
     tracing::info!(
@@ -597,6 +598,8 @@ pub async fn main(
     // `THEGN_LOG` selects the `thegn::perf` target. Off by default, so every
     // instrumentation hook is a single relaxed atomic load.
     crate::perf::init();
+    crate::perf_timing::flush_early_startup_phases();
+    crate::perf_timing::startup_phase("config_admission", config_admission_started);
 
     // This thread becomes the render/input loop: the one place where latency is
     // the whole product. Declaring it explicitly is what gives the `Background`
@@ -660,6 +663,7 @@ pub async fn main(
         g.register_crash_notice();
     }
 
+    let terminal_setup_t0 = std::time::Instant::now();
     let caps = Capabilities::new_from_env().context("term capabilities")?;
     // Capture the cooked terminal state BEFORE entering raw mode, so the panic
     // hook can restore it with a raw `tcsetattr` — never by relying on termwiz's
@@ -750,6 +754,7 @@ pub async fn main(
     } else {
         crate::probe::probe_outer_terminal()
     };
+    crate::perf_timing::startup_phase("terminal_probe", probe_t0);
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -772,6 +777,7 @@ pub async fn main(
     }
 
     let mut buf = BufferedTerminal::new(term).context("buffered terminal")?;
+    crate::perf_timing::startup_phase("terminal_setup", terminal_setup_t0);
 
     // Grab the waker after `BufferedTerminal` takes ownership of the terminal.
     // Every off-thread producer pulses this so the loop's blocking
@@ -862,8 +868,9 @@ pub async fn main(
     });
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let session_t0 = std::time::Instant::now();
-    let (session, seeded) = load_or_seed_session(&cwd, &cfg);
+    let (session, seeded, startup_db) = crate::hydrate::load_or_seed_session_with_db(&cwd, &cfg);
     let session_ms = session_t0.elapsed().as_millis() as u64;
+    crate::perf_timing::startup_phase("session_load", session_t0);
     // The refresh channel is created HERE rather than at the ticker spawn below
     // because the startup heal thread needs the sender first. Channel-creation
     // order is behavior-neutral: `refresh_rx` still moves into `event_loop` and
@@ -955,24 +962,32 @@ pub async fn main(
     // whole session. Each provider worktree's reverse tunnel then forwards a fixed
     // sandbox port to this one (see connect_worktree_bridge). Held for main's
     // lifetime; the bound port is threaded into the bridge connect.
-    let _nix_cache = if cfg.env.values().any(|e| e.provider.host_cache) {
-        match crate::nixcache::serve(([127, 0, 0, 1], 0).into()).await {
-            Ok(h) => Some(h),
-            Err(e) => {
-                tracing::warn!(target: "thegn::startup", error = %e, "host nix cache failed to start");
-                None
+    let host_cache_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+    if cfg.env.values().any(|e| e.provider.host_cache) {
+        let published_port = std::sync::Arc::clone(&host_cache_port);
+        tokio::spawn(async move {
+            match crate::nixcache::serve(([127, 0, 0, 1], 0).into()).await {
+                Ok(cache) => {
+                    published_port.store(cache.port, std::sync::atomic::Ordering::Release);
+                    // Keep the server handle alive for the process lifetime.
+                    let _cache = cache;
+                    std::future::pending::<()>().await;
+                }
+                Err(error) => tracing::warn!(
+                    target: "thegn::startup",
+                    error = %error,
+                    "host nix cache failed to start"
+                ),
             }
-        }
-    } else {
-        None
-    };
-    let host_cache_port = _nix_cache.as_ref().map(|h| h.port);
+        });
+    }
     let keymap = rebuild_keymap(&cfg, &session);
     let mode = crate::keymap::startup_mode(&cfg);
     // The help registry parses and validates ~60 embedded pages plus the two
     // generated ones — pure CPU, needed only when help is first opened. Build
     // it on the blocking pool, overlapping terminal/DB/hydration startup; the
     // loop joins it once it is already done (see `event_loop`).
+    let help_started = std::time::Instant::now();
     let help_task = {
         let help_cfg = keymap.config().clone();
         tokio::task::spawn_blocking(move || crate::help::pages::registry_logged(&help_cfg))
@@ -994,36 +1009,9 @@ pub async fn main(
     }
     // Resolve the configurable chrome palette ([theme] / [theme.colors]) before
     // the first frame, including a configured user theme from the off-loop scan.
-    let theme_t0 = std::time::Instant::now();
-    let (theme_users, theme_warnings) = theme_store.initial_catalog().await;
-    tracing::info!(
-        target: "thegn::startup",
-        since_start_ms = start.elapsed().as_millis() as u64,
-        waited_ms = theme_t0.elapsed().as_millis() as u64,
-        "theme catalog joined"
-    );
-    for warning in theme_warnings {
-        tracing::warn!(target: "thegn::theme", "{warning}");
-    }
-    crate::chrome::set_palette(cfg.palette_with_user_themes(&cfg.theme.preset, &theme_users));
-    crate::seg::set_undercurl_supported(resolve_undercurl(&cfg));
-    crate::caps::install_themed(&cfg, resolve_termcaps_with_probe(&cfg, term_probe.as_ref()));
-    crate::center::PANE_HPAD.store(
-        cfg.theme.pane_padding as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    crate::snapshot::set_scrollback_lines(cfg.session.scrollback_lines as usize);
-    // Open the DB once here so the first frame has the full workspace list
-    // (instead of only live-session entries). Reuse this handle in event_loop
-    // for startup reads, then drop it before the loop. None falls back gracefully.
-    let startup_db_t0 = std::time::Instant::now();
-    let startup_db = thegn_core::db::Db::open().ok(); // best-effort: best-effort cache: startup list only; None falls back gracefully (comment above)
-    tracing::info!(
-        target: "thegn::startup",
-        since_start_ms = start.elapsed().as_millis() as u64,
-        open_ms = startup_db_t0.elapsed().as_millis() as u64,
-        "startup db opened"
-    );
+    // Reuse the session restore connection for the first-frame model. Opening
+    // the same startup DB here repeated pragmas and schema checks serially after
+    // theme loading had already completed.
     // Keep a default "local" terminal so the sidebar section stays populated.
     crate::handlers::startup::reseed_default_terminal(startup_db.as_ref());
     let mut model = build_initial_model(&session, startup_db.as_ref());
@@ -1064,6 +1052,7 @@ pub async fn main(
     model.usage_cfg = cfg.usage.clone();
     model.weather_cfg = cfg.weather.clone();
     let (model_tx, model_rx) = tokio_mpsc::unbounded_channel::<(u64, FrameModel)>();
+    let hydration_t0 = std::time::Instant::now();
     spawn_model_hydration(
         model_tx.clone(),
         0,
@@ -1078,6 +1067,34 @@ pub async fn main(
         },
         Some(std::sync::Arc::clone(&heal_gate)),
     );
+    crate::perf_timing::startup_phase("initial_hydration_worker_start", hydration_t0);
+
+    // The model reads and initial hydration setup do not depend on the theme
+    // catalog. Let them use the same startup window as the off-thread scan,
+    // then join before composing so the configured user palette is exact on
+    // the first frame.
+    let theme_t0 = std::time::Instant::now();
+    let (theme_users, theme_warnings) = theme_store.initial_catalog().await;
+    crate::perf_timing::startup_phase("theme_catalog", theme_t0);
+    tracing::info!(
+        target: "thegn::startup",
+        since_start_ms = start.elapsed().as_millis() as u64,
+        waited_ms = theme_t0.elapsed().as_millis() as u64,
+        "theme catalog joined"
+    );
+    for warning in theme_warnings {
+        tracing::warn!(target: "thegn::theme", "{warning}");
+    }
+    let palette_t0 = std::time::Instant::now();
+    crate::chrome::set_palette(cfg.palette_with_user_themes(&cfg.theme.preset, &theme_users));
+    crate::seg::set_undercurl_supported(resolve_undercurl(&cfg));
+    crate::caps::install_themed(&cfg, resolve_termcaps_with_probe(&cfg, term_probe.as_ref()));
+    crate::center::PANE_HPAD.store(
+        cfg.theme.pane_padding as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    crate::snapshot::set_scrollback_lines(cfg.session.scrollback_lines as usize);
+    crate::perf_timing::startup_phase("palette_setup", palette_t0);
 
     // Startup sweep of merged worktrees past their grace period
     // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
@@ -1440,7 +1457,7 @@ pub async fn main(
         event_bus,
         host_cache_port,
         startup_db,
-        help_task,
+        (help_started, help_task),
     )
     .await;
     clipboard.shutdown();
@@ -2311,12 +2328,26 @@ pub(crate) fn forget_worktree_group(
 /// then spawns the agent. A non-remote loc or an already-connected bridge returns
 /// early; an unreadable env selection logs a `thegn::bridge` warning. A missing
 /// bridge binary or failed install/spawn leaves the per-op git path in place.
+fn wait_for_host_cache_port(port: &std::sync::atomic::AtomicU16) -> Option<u16> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let ready = port.load(std::sync::atomic::Ordering::Acquire);
+        if ready != 0 {
+            return Some(ready);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn connect_worktree_bridge(
     sup: &crate::bridge_sup::BridgeSupervisor,
     rsup: &crate::revtunnel::ReverseTunnelSupervisor,
     worktree: &std::path::Path,
     cfg: &thegn_core::config::Config,
-    host_cache_port: Option<u16>,
+    host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 ) {
     let sup = sup.clone();
     let rsup = rsup.clone();
@@ -2356,6 +2387,11 @@ fn connect_worktree_bridge(
             }
         };
         let env = cfg.resolve_env(&repo_root, &loc, &wt, &selection);
+        let host_cache_port = cfg
+            .env
+            .get(&env.name)
+            .filter(|config| config.provider.host_cache)
+            .and_then(|_| wait_for_host_cache_port(&host_cache_port));
         if let Some(refusal) = thegn_core::sandbox_floor::provider_refusal_for(
             matches!(
                 &env.placement,
@@ -2398,13 +2434,7 @@ fn connect_worktree_bridge(
             // Embedded host nix cache: bind the cache port in the sandbox → the
             // host's ephemeral cache server, so the sprite's `extra-substituters =
             // http://127.0.0.1:<SANDBOX_PORT>` (baked into nix.conf) resolves.
-            if let Some(host_port) = host_cache_port
-                && cfg
-                    .env
-                    .get(&env.name)
-                    .map(|e| e.provider.host_cache)
-                    .unwrap_or(false)
-            {
+            if let Some(host_port) = host_cache_port {
                 tunnels.push((
                     crate::nixcache::SANDBOX_PORT,
                     format!("127.0.0.1:{host_port}"),
@@ -7289,11 +7319,14 @@ async fn event_loop<T: Terminal>(
     start: std::time::Instant,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_bus: thegn_core::event_bus::EventBus,
-    // Bound port of the embedded host nix cache (`None` unless an env opts in), so
-    // each provider worktree's reverse tunnel forwards to it.
-    host_cache_port: Option<u16>,
+    // Published port of the embedded host nix cache (zero until the bind
+    // completes), so provider bridge workers can wait off-loop before tunneling.
+    host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
     startup_db: Option<thegn_core::db::Db>,
-    help_task: tokio::task::JoinHandle<thegn_core::help::HelpRegistry>,
+    help_task: (
+        std::time::Instant,
+        tokio::task::JoinHandle<thegn_core::help::HelpRegistry>,
+    ),
 ) -> Result<()> {
     crate::worktree_lifecycle::install_refresh(refresh_tx.clone());
     // The worker may have failed before the loop started (including a startup
@@ -8291,6 +8324,7 @@ async fn event_loop<T: Terminal>(
         crate::frame_writer::FrameWriter::want_sync(use_termwiz_renderer),
         true,
     );
+    writer.arm_startup_frame_wake();
     let mut palette: Option<crate::search_everywhere::PaletteSession> = None;
     // When set, `palette` is the dedicated drawer picker. Its stable
     // `drawer:<occupant-id>` rows are consumed before generic action lookup.
@@ -8524,22 +8558,14 @@ async fn event_loop<T: Terminal>(
         );
     }
     let mut plugins_host: Option<crate::plugins::PluginsHost> = None;
-    // The embedded help registry (authored pages + the generated keybindings
-    // and config-reference pages); rebuilt on config reload so rebinds show.
-    // Built off-loop since launch (see `main`); a failed join (panic in the
-    // builder) degrades to an inline rebuild rather than losing help.
-    let help_t0 = std::time::Instant::now();
-    let mut help_registry = std::sync::Arc::new(match help_task.await {
-        Ok(registry) => registry,
-        Err(_) => crate::help::pages::registry_logged(&current_config),
-    });
-    tracing::info!(
-        target: "thegn::startup",
-        since_start_ms = start.elapsed().as_millis() as u64,
-        waited_ms = help_t0.elapsed().as_millis() as u64,
-        "help registry joined"
-    );
-    panel_ui.help.reg = Some(help_registry.clone());
+    // The authored and generated help pages are only needed when Help opens.
+    // Keep the build task pending while the compositor paints with an empty
+    // registry; the loop publishes it when ready and the Help panel displays
+    // its existing loading state until then.
+    let mut help_registry = std::sync::Arc::new(thegn_core::help::HelpRegistry::default());
+    let (help_started, help_task) = help_task;
+    let mut help_task = Some(help_task);
+    panel_ui.help.reg = None;
     // Notification routing runtime (rules / DND / modes / sound). Threaded to
     // every dispatch site; the loop consumes the latched bell + reads DND/mode
     // for the status chip. Built from the effective (global + profile) config;
@@ -8599,10 +8625,6 @@ async fn event_loop<T: Terminal>(
         })
         .ok();
     }
-    // Per-pane services: `[replay]` recording ring + the `[daemon]` route
-    // (panes surviving UI exit) for panes spawned from here on.
-    crate::handlers::startup::install_pane_services(&mut panes, &current_config);
-
     // First-run onboarding wizard (item 489) + the first-launch keymap picker
     // (item 621); the wizard wins when both would arm (it has a keymap step).
     let (mut onboarding, rebuild) = crate::handlers::onboarding::startup(
@@ -8615,9 +8637,11 @@ async fn event_loop<T: Terminal>(
     }
 
     let initial_app = app_host.active;
+    let app_init_t0 = std::time::Instant::now();
     if ensure_app_loaded(&mut app_host, initial_app, &app_tx, &waker, &current_config).await {
         dirty = true;
     }
+    crate::perf_timing::startup_phase("initial_app_tile", app_init_t0);
     // The workspace the keymap was last built for; when the focused workspace
     // changes we rebuild so per-workspace/repo-root keybind layers follow it.
     let mut keymap_workspace = session.id.clone();
@@ -9840,6 +9864,28 @@ async fn event_loop<T: Terminal>(
     let mut ingress_rotation: usize = 0;
     let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
     loop {
+        if help_registry.page("index").is_none()
+            && help_task.as_ref().is_some_and(|task| task.is_finished())
+            && let Some(task) = help_task.take()
+        {
+            match task.await {
+                Ok(registry) => help_registry = std::sync::Arc::new(registry),
+                Err(error) => tracing::warn!(
+                    target: "thegn::help",
+                    %error,
+                    "help registry task failed"
+                ),
+            }
+            if help_registry.page("index").is_some() {
+                panel_ui.help.reg = Some(help_registry.clone());
+                dirty = true;
+                crate::perf_timing::startup_phase_at(
+                    "help_registry_generation",
+                    help_started,
+                    std::time::Instant::now(),
+                );
+            }
+        }
         // Input handlers may continue early after closing/pausing the view.
         // Revoke first, before unrelated hydration work; positive admission
         // below happens only after publishing the latest attribution inputs.
@@ -9969,6 +10015,68 @@ async fn event_loop<T: Terminal>(
                     None => String::new(),
                 };
                 return Err(anyhow::anyhow!("terminal writer failed: {e}{note}"));
+            }
+        }
+        if let Some(first_written_at) = writer.take_first_successful_frame(&mut first_frame_logged) {
+            // Resolve the pane daemon route only after a successful first
+            // terminal write. This keeps the bounded legacy-socket probe and
+            // its routing safety checks out of the launch critical path while
+            // still installing policy before input can launch a pane.
+            let daemon_probe_t0 = std::time::Instant::now();
+            crate::handlers::startup::install_pane_services(&mut panes, &current_config);
+            crate::perf_timing::startup_phase("daemon_probe_and_pane_services", daemon_probe_t0);
+            crate::perf_timing::startup_phase_at(
+                "interactive_to_first_terminal_write",
+                start,
+                first_written_at,
+            );
+            if let Some(process_start) = PROCESS_START.get().copied() {
+                crate::perf_timing::startup_phase_at(
+                    "process_to_first_terminal_write",
+                    process_start,
+                    first_written_at,
+                );
+            }
+            let since_start_ms = first_written_at
+                .saturating_duration_since(start)
+                .as_millis() as u64;
+            tracing::info!(
+                target: "thegn::startup",
+                since_start_ms,
+                since_process_ms = since_process_ms(),
+                "first terminal write completed"
+            );
+            // Benchmark hook (`just bench`): exit only after the first frame
+            // has reached stdout successfully.
+            if std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some() {
+                bench_first_frame_exit();
+            }
+            // Deferred startup work is armed only after the writer confirms a
+            // successful composed-frame write, not when bytes enter its queue.
+            crate::db_maintain::arm_after_first_frame();
+            tokio::task::spawn_blocking(thegn_core::diff_highlight::warm);
+            if plugins_host.is_none() {
+                let config_dir = thegn_core::config::Config::path()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default();
+                let host = crate::plugins::spawn_plugins_host(
+                    resident_supervisor.clone(),
+                    current_config.plugins.clone(),
+                    current_config.daemon.clone(),
+                    config_dir,
+                    plugin_tx.clone(),
+                    waker.clone(),
+                );
+                plugin_rx.bind_host(host.generation());
+                plugins_host = Some(host);
+            }
+            dirty = true;
+            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            if keymap.config().drawer.prewarm
+                && let Some(dir) = active_cwd(&session)
+            {
+                drawer_runtime.prewarm_files(keymap.config(), &dir, &mut panes, chrome.center);
             }
         }
         if let Some(outcome) = clipboard_outcome
@@ -10140,7 +10248,7 @@ async fn event_loop<T: Terminal>(
                 &reverse_tunnel_supervisor,
                 &current_worktree,
                 keymap.config(),
-                host_cache_port,
+                std::sync::Arc::clone(&host_cache_port),
             );
             // Re-heal the canonical checkout off-thread on switch: another agent
             // committing / landing in a sibling worktree since the last visit could
@@ -18359,55 +18467,6 @@ async fn event_loop<T: Terminal>(
                 kind = if incremental_frame { "incr" } else { "full" },
                 "frame submitted"
             );
-            if !first_frame_logged {
-                first_frame_logged = true;
-                tracing::info!(
-                    target: "thegn::startup",
-                    since_start_ms = start.elapsed().as_millis() as u64,
-                    since_process_ms = since_process_ms(),
-                    "first frame submitted"
-                );
-                // Benchmark hook (`just bench`): exit right after the first
-                // real frame so hyperfine measures launch → first paint, not
-                // teardown. Restore the terminal (same bytes + shared panic
-                // restore as the normal teardown), then `process::exit`,
-                // skipping task joins and drops.
-                if std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some() {
-                    bench_first_frame_exit();
-                }
-                crate::db_maintain::arm_after_first_frame();
-                // Deferred warms — AFTER the first flush so they never tax
-                // launch→first-frame: syntect's lazy sets (first diff
-                // drill-in) and the initial worktree's hidden yazi drawer.
-                tokio::task::spawn_blocking(thegn_core::diff_highlight::warm);
-                // Plugin host: discovery (fs I/O) + resident sessions +
-                // interval polls, all on background threads (see
-                // crate::plugins). Deferred to this post-first-frame site for
-                // the same reason as the warms above.
-                if plugins_host.is_none() {
-                    let config_dir = thegn_core::config::Config::path()
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                        .unwrap_or_default();
-                    let host = crate::plugins::spawn_plugins_host(
-                        resident_supervisor.clone(),
-                        current_config.plugins.clone(),
-                        current_config.daemon.clone(),
-                        config_dir,
-                        plugin_tx.clone(),
-                        waker.clone(),
-                    );
-                    plugin_rx.bind_host(host.generation());
-                    plugins_host = Some(host);
-                }
-                dirty = true;
-                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-                if keymap.config().drawer.prewarm
-                    && let Some(dir) = active_cwd(&session)
-                {
-                    drawer_runtime.prewarm_files(keymap.config(), &dir, &mut panes, chrome.center);
-                }
-            }
         }
 
         // Work for this wake is done; the poll below is idle (busy span → idle ratio).
@@ -27949,8 +28008,9 @@ async fn event_loop<T: Terminal>(
                                 return Ok(());
                             }
                             Action::SwitchFont => {
-                                // Discovery runs on one supervised worker; a repeat
-                                // press while it runs coalesces into it.
+                                // Font discovery is on demand, not part of
+                                // startup; a repeat press while its supervised
+                                // worker runs coalesces into it.
                                 match font_discovery.request(font_tx.clone(), waker.clone()) {
                                     crate::font::Request::Started => {
                                         model.status = "Loading fonts...".into();
@@ -31910,6 +31970,40 @@ mod forward_review_tests {
             .expect("forward detector startup");
         assert!(startup.contains("crate::db_task::persist(|db|"));
         assert!(!startup.contains("if keymap.config().forward.auto"));
+    }
+}
+
+#[cfg(test)]
+mod startup_deferred_work_tests {
+    #[test]
+    fn every_deferred_startup_action_is_inside_the_successful_write_gate() {
+        let source = include_str!("run.rs");
+        let gate = source
+            .find("if let Some(first_written_at) = writer.take_first_successful_frame(")
+            .expect("successful terminal write gate");
+        let open = source[gate..].find('{').expect("gate body") + gate;
+        let mut depth = 0usize;
+        let close = source[open..]
+            .char_indices()
+            .find_map(|(offset, ch)| {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + offset)
+            })
+            .expect("closed successful write gate");
+        let gated = &source[open..=close];
+
+        for work in [
+            "crate::db_maintain::arm_after_first_frame()",
+            "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
+            "crate::plugins::spawn_plugins_host(",
+            "drawer_runtime.prewarm_files(",
+        ] {
+            assert!(gated.contains(work), "startup work escaped successful write gate: {work}");
+        }
     }
 }
 
