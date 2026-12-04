@@ -4483,6 +4483,9 @@ fn enter_argv_guarded_role(
     } else {
         backend_enter_argv_guarded(spec, &script)?
     };
+    if background {
+        detach_background_tty(&mut entered.argv);
+    }
     // Cap the pane's CPU on host-toolchain backends (no-op unless configured; see
     // [`crate::sandbox_cpucap`]). OCI/Systemd cap inline in their backend argv.
     entered.argv = if background {
@@ -4765,6 +4768,18 @@ fn backend_enter_argv(spec: &SandboxSpec, script: &str) -> Result<Vec<String>, E
             protected_dirs: Vec::new(),
         },
     )
+}
+
+/// A background entry (sealed gate, stage executor, queue agent) has no
+/// terminal: `docker exec -it` refuses with "the input device is not a TTY",
+/// and `docker compose exec` allocates a TTY unless told `-T`. Demote the
+/// first `exec -it` to `-i` (plain OCI) or `-T` (Compose); every other
+/// backend's argv is left untouched.
+fn detach_background_tty(argv: &mut [String]) {
+    let compose = argv.iter().any(|arg| arg == "compose");
+    if let Some(index) = argv.windows(2).position(|w| w[0] == "exec" && w[1] == "-it") {
+        argv[index + 1] = if compose { "-T" } else { "-i" }.to_string();
+    }
 }
 
 fn backend_enter_argv_guarded(spec: &SandboxSpec, script: &str) -> Result<EnterArgv, EnterError> {
