@@ -6023,6 +6023,12 @@ pub(crate) fn spawn_my_work_refresh(
         } else {
             cfg.repo_issues(Some(&repo_root))
         };
+        let explicit_issue_scope = !all && cfg.repo_has_explicit_issue_scope(&repo_root);
+        let issue_scope = if all || explicit_issue_scope {
+            None
+        } else {
+            inferred_issue_prefixes(&repo_root)
+        };
         let scope_key = if all {
             ALL_SCOPE.to_string()
         } else {
@@ -6102,6 +6108,12 @@ pub(crate) fn spawn_my_work_refresh(
         } else {
             note = "no `origin` remote — PR search needs it for repo scope (a = all repos)"
                 .to_string();
+        }
+        if !all && !explicit_issue_scope && issue_scope.is_none() {
+            note = append_feed_note(
+                &note,
+                "issues from all accounts · set [issues] accounts in .thegn.toml",
+            );
         }
 
         // 3) High-priority unread notifications (mentions / blockers / pr-linked),
@@ -6255,6 +6267,7 @@ pub(crate) fn spawn_my_work_refresh(
                 note,
                 source_repo: source_repo_after,
                 cache_version: 1,
+                issue_scope,
             };
             if let Ok(db) = thegn_core::db::Db::open()
                 && let Ok(json) = serde_json::to_string(&feed)
@@ -6266,6 +6279,59 @@ pub(crate) fn spawn_my_work_refresh(
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
+}
+
+fn inferred_issue_prefixes(repo_root: &Path) -> Option<Vec<String>> {
+    let db = thegn_core::db::Db::open().ok()?;
+    let worktrees = db.worktrees().ok()?;
+    let repo_root_string = repo_root.to_string_lossy();
+    let repo_worktrees: Vec<_> = worktrees
+        .iter()
+        .filter(|worktree| worktree.repo_root == repo_root_string.as_ref())
+        .collect();
+    let mut prefixes = std::collections::BTreeSet::new();
+    for worktree in &repo_worktrees {
+        if let Some(prefix) = issue_key_prefix(&worktree.branch) {
+            prefixes.insert(prefix);
+        }
+    }
+    let paths: std::collections::HashSet<_> = repo_worktrees
+        .iter()
+        .map(|worktree| worktree.worktree.as_str())
+        .collect();
+    if let Ok(links) = db.issue_link_worktrees() {
+        for (issue_id, path) in links {
+            if paths.contains(path.as_str())
+                && let Some(key) = issue_id.rsplit(':').next()
+                && let Some(prefix) = issue_key_prefix(key)
+            {
+                prefixes.insert(prefix);
+            }
+        }
+    }
+    (!prefixes.is_empty()).then(|| prefixes.into_iter().collect())
+}
+
+fn issue_key_prefix(value: &str) -> Option<String> {
+    value.split('/').find_map(|segment| {
+        let candidate = segment.trim();
+        let (prefix, suffix) = candidate.split_once('-')?;
+        if prefix.is_empty() || !suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+            .then(|| prefix.to_ascii_uppercase())
+    })
+}
+
+fn append_feed_note(current: &str, addition: &str) -> String {
+    if current.is_empty() {
+        addition.to_string()
+    } else {
+        format!("{current} · {addition}")
+    }
 }
 
 /// Toggle the Mine feed between the active repo (default) and all repos, kick off

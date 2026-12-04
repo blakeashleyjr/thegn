@@ -279,6 +279,11 @@ for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
 scope.
 
+Tracker issues use this repo's `[issues]` overlay when configured. Otherwise,
+the section infers tracker-key prefixes from its worktree branches and linked
+issues. If there is no history signal, it shows issues from all accounts and
+suggests setting `[issues] accounts` in `.thegn.toml`.
+
 {{keys:mine}}
 
 If the repo has no `origin` remote the repo-scoped PR search cannot run;

@@ -7355,6 +7355,19 @@ impl Config {
         issues
     }
 
+    /// Whether this repo supplies an explicit tracker scope, which takes
+    /// precedence over scope inferred from branch and issue-link history.
+    pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
+        load_repo_overlay(repo_root).is_some_and(|overlay| {
+            overlay.issues.accounts.is_some()
+                || overlay.issues.providers.is_some()
+                || overlay.issues.linear.team_id.is_some()
+                || overlay.issues.jira.project_key.is_some()
+                || overlay.issues.kaneo.project_id.is_some()
+                || overlay.issues.kaneo.workspace_id.is_some()
+        })
+    }
+
     /// The effective sandbox config for a worktree's repo: global `[sandbox]` +
     /// profile overlay, with the repo `.thegn.*` overlay **clamped** and
     /// `[workspace.<slug>]` mounts extended. Fail-closed (gated requests denied);

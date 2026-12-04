@@ -115,6 +115,10 @@ pub struct MyWorkFeed {
     /// rows that never recorded repository provenance.
     #[serde(default)]
     pub cache_version: u8,
+    /// Inferred tracker-key prefixes for this repository. `None` means there
+    /// was no local history signal (or an explicit issues overlay owns scope).
+    #[serde(default)]
+    pub issue_scope: Option<Vec<String>>,
 }
 
 impl MyWorkFeed {
@@ -133,6 +137,19 @@ impl MyWorkFeed {
             self.rows.clear();
             self.note.clear();
         } else {
+            if let Some(prefixes) = &self.issue_scope {
+                self.rows.retain(|row| {
+                    row.kind != WorkKind::Issue
+                        || row.provider == "github"
+                        || prefixes.iter().any(|prefix| {
+                            row.number
+                                .get(..prefix.len())
+                                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                                && row.number.as_bytes().get(prefix.len()) == Some(&b'-')
+                        })
+                });
+                self.note = append_note(&self.note, "issues scoped by repository history");
+            }
             self.rows.retain(|row| {
                 row.kind != WorkKind::Pr
                     || origin.is_some_and(|expected| {
@@ -156,7 +173,16 @@ impl MyWorkFeed {
                 note: String::new(),
                 source_repo: None,
                 cache_version: 0,
+                issue_scope: None,
             })
+    }
+}
+
+fn append_note(current: &str, addition: &str) -> String {
+    if current.is_empty() {
+        addition.to_string()
+    } else {
+        format!("{current} · {addition}")
     }
 }
 
@@ -299,6 +325,7 @@ mod spec {
             note: "repo scope unavailable".into(),
             source_repo: None,
             cache_version: 0,
+            issue_scope: None,
         };
         let json = serde_json::to_string(&feed).unwrap();
         assert_eq!(MyWorkFeed::from_cache_json(&json), Some(feed));
@@ -312,6 +339,34 @@ mod spec {
 
         // Garbage parses to None, not a panic.
         assert_eq!(MyWorkFeed::from_cache_json("not json"), None);
+    }
+
+    #[test]
+    fn repo_scope_filters_tracker_accounts_by_inferred_key_prefix() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let row = |account: &str, number: &str| WorkRow {
+            kind: WorkKind::Issue,
+            provider: "linear".into(),
+            number: number.into(),
+            account: Some(account.into()),
+            ..Default::default()
+        };
+        let feed = MyWorkFeed {
+            rows: vec![row("blakeashleyjr", "THE-3036"), row("ageless", "AGE-22")],
+            source_repo: Some(origin.clone()),
+            cache_version: 1,
+            issue_scope: Some(vec!["THE".into()]),
+            ..Default::default()
+        };
+
+        let scoped = feed.clone().for_scope(Some(&origin), false);
+        assert_eq!(scoped.rows.len(), 1);
+        assert_eq!(scoped.rows[0].account.as_deref(), Some("blakeashleyjr"));
+        assert!(scoped.note.contains("repository history"));
+        assert_eq!(feed.for_scope(Some(&origin), true).rows.len(), 2);
     }
 
     #[test]

@@ -6,6 +6,33 @@ TBD - created by archiving change add-tracker-provider-suite. Update Purpose aft
 
 ## Requirements
 
+### Requirement: Repo-scoped My Work limits tracker issues when repository history identifies a scope
+
+The repo-scoped My Work feed SHALL apply an explicit repo `[issues]` overlay
+before any inferred scope. Without an explicit scope, it SHALL infer tracker
+issue-key prefixes from issue links and branch names belonging to the repo and
+show only matching tracker issues. When no scope can be inferred, it SHALL show
+all tracker issues and note `issues from all accounts · set [issues] accounts in .thegn.toml`.
+The all-repos feed SHALL retain all tracker issues.
+
+#### Scenario: Two tracker accounts have distinct issue prefixes
+
+- **WHEN** repo branches and linked issues identify the `THE` prefix while
+  assigned issue rows include `THE` and `AGE` accounts
+- **THEN** this repo's feed shows `THE` rows and excludes `AGE` rows
+
+#### Scenario: An explicit repo overlay exists
+
+- **WHEN** the repo config sets issue accounts, a Linear team, or a tracker
+  project
+- **THEN** the explicit overlay determines the repo's tracker scope
+
+#### Scenario: No repo history identifies a tracker scope
+
+- **WHEN** there are no issue-key prefixes in repo branches or linked issues
+- **THEN** all tracker issues remain visible and the section note explains how
+  to scope them
+
 ### Requirement: Optional issue operations use shared typed seam errors
 
 `IssueError` SHALL implement `thegn_core::seam::SeamError`. The optional issue
