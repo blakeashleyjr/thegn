@@ -3367,6 +3367,25 @@ fn collect_window_titles_covers_active_and_parked_workspaces() {
 }
 
 #[test]
+fn window_title_sweep_skips_chrome_only_frames() {
+    let mut sweeps = 0;
+    for (title_changed, workspace_switched) in [
+        (false, false), // chrome-only damage
+        (true, false),  // an OSC title changed
+        (false, true),  // the active workspace changed
+    ] {
+        if window_titles_need_refresh(title_changed, workspace_switched) {
+            sweeps += 1;
+        }
+    }
+
+    assert_eq!(sweeps, 2, "only changed title inputs trigger the all-workspace sweep");
+    assert!(!window_titles_need_refresh(false, false));
+    assert!(window_titles_need_refresh(true, false));
+    assert!(window_titles_need_refresh(false, true));
+}
+
+#[test]
 fn workspace_pool_limit_zero_reaps_on_every_stash() {
     let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
     let mut panes = Panes::new(tx);
