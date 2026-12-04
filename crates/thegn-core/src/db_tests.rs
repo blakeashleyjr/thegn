@@ -3318,6 +3318,70 @@ fn issue_link_ref_records_the_account_and_legacy_links_stay_unbound() {
 }
 
 #[test]
+fn issue_link_inventory_includes_main_checkout_and_skips_bad_rows() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    db.put_worktree("main", "/repo", "/repo/branch", "feature", None, None)
+        .unwrap();
+    let main = IssueRef::new("linear", "home", "linear:THE-1").unwrap();
+    let sibling = IssueRef::new("linear", "home", "linear:THE-2").unwrap();
+    let unrelated = IssueRef::new("linear", "other", "linear:AGE-1").unwrap();
+    db.link_issue_ref("/repo", &main).unwrap();
+    db.link_issue_ref("/repo/branch", &sibling).unwrap();
+    db.link_issue_ref("/other-repo", &unrelated).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at,provider,account) VALUES('/repo/branch','linear:BAD-1',1,'linear',NULL)",
+            [],
+        )
+        .unwrap();
+
+    let links = db.issue_links_for_repo("/repo", "/repo/branch").unwrap();
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo" && id == "linear:THE-1" && link.as_ref() == Some(&main)
+    }));
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo/branch" && id == "linear:THE-2" && link.as_ref() == Some(&sibling)
+    }));
+    assert!(!links.iter().any(|(_, id, _, _)| id == "linear:AGE-1"));
+    assert_eq!(links.len(), 2, "the malformed sibling row is isolated");
+}
+
+#[test]
+fn issue_link_identity_writes_compare_the_expected_snapshot() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    let home = IssueRef::new("linear", "home", "linear:AGE-67").unwrap();
+    let work = IssueRef::new("linear", "work", "linear:AGE-67").unwrap();
+    let replacement = IssueRef::new("linear", "other", "linear:AGE-67").unwrap();
+    db.link_issue_ref("/repo", &home).unwrap();
+
+    assert!(
+        !db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&work))
+            .unwrap()
+    );
+    assert_eq!(
+        db.linked_issue_refs("/repo").unwrap()[0].1,
+        Some(home.clone()),
+        "a stale confirmation must not replace the current account"
+    );
+    assert!(
+        db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        !db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&replacement))
+            .unwrap()
+    );
+}
+
+#[test]
 fn issue_link_ref_rejects_corrupt_or_incomplete_stored_account() {
     use crate::issue::IssueRef;
 

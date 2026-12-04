@@ -193,6 +193,9 @@ pub struct MenuOverlay {
     selected: usize,
     /// A non-selectable note row above the items (the confirm body).
     body: Option<String>,
+    /// Additional non-selectable note rows for prompts with several visible
+    /// pieces of context.
+    body_lines: Vec<String>,
 }
 
 /// What a key delivered to the menu meant.
@@ -238,6 +241,7 @@ impl MenuOverlay {
             items,
             selected,
             body: None,
+            body_lines: Vec::new(),
         }
     }
 
@@ -246,9 +250,19 @@ impl MenuOverlay {
         self
     }
 
+    #[must_use]
+    pub fn with_body_lines(mut self, lines: impl IntoIterator<Item = String>) -> Self {
+        self.body_lines = lines.into_iter().collect();
+        self
+    }
+
     /// The note row above the items, if any.
     pub fn body(&self) -> Option<&str> {
         self.body.as_deref()
+    }
+
+    pub fn body_lines(&self) -> &[String] {
+        &self.body_lines
     }
 
     pub fn items(&self) -> &[MenuItem] {
@@ -335,6 +349,7 @@ impl MenuOverlay {
             .iter()
             .map(row)
             .chain(self.body.iter().map(|b| b.chars().count()))
+            .chain(self.body_lines.iter().map(|line| line.chars().count()))
             .chain(self.title.chars().count().checked_add(6))
             .max()
             .unwrap_or(0)
@@ -345,7 +360,7 @@ impl MenuOverlay {
     /// the selected row accent-tinted behind a `❯` marker, danger labels red.
     /// Sized to content (open_layer clamps to the screen) like the palette.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
-        let body_rows = usize::from(self.body.is_some());
+        let body_rows = usize::from(self.body.is_some()) + self.body_lines.len();
         let spec = LayerSpec {
             title: self.title.clone(),
             badge: Some(" menu ".into()),
@@ -359,7 +374,12 @@ impl MenuOverlay {
         };
         let panel = Tok::Slot(S::Panel);
 
-        if let Some(body) = &self.body {
+        let action_rows = self.items.len().min(inner.rows);
+        let body_capacity = inner.rows.saturating_sub(action_rows);
+        let mut rendered_body_rows = 0usize;
+        if let Some(body) = &self.body
+            && rendered_body_rows < body_capacity
+        {
             seg::draw_line(
                 surface,
                 inner.x,
@@ -368,9 +388,31 @@ impl MenuOverlay {
                 &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
                 panel,
             );
+            rendered_body_rows += 1;
         }
 
-        for (row, it) in self.items.iter().take(inner.rows - body_rows).enumerate() {
+        for body in self
+            .body_lines
+            .iter()
+            .take(body_capacity.saturating_sub(rendered_body_rows))
+        {
+            seg::draw_line(
+                surface,
+                inner.x,
+                inner.y + rendered_body_rows,
+                inner.cols,
+                &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
+                panel,
+            );
+            rendered_body_rows += 1;
+        }
+
+        for (row, it) in self
+            .items
+            .iter()
+            .take(inner.rows.saturating_sub(rendered_body_rows))
+            .enumerate()
+        {
             let selected = row == self.selected;
             let pad = if selected { Tok::SelAccent } else { panel };
             let mut left: Vec<Seg> = vec![if selected {
@@ -402,7 +444,7 @@ impl MenuOverlay {
             seg::draw_line(
                 surface,
                 inner.x,
-                inner.y + body_rows + row,
+                inner.y + rendered_body_rows + row,
                 inner.cols,
                 &Line::split(left, right),
                 pad,
@@ -2725,6 +2767,35 @@ mod tests {
                 rows: 3,
             },
         );
+    }
+
+    #[test]
+    fn short_confirmation_screen_keeps_confirm_and_cancel_visible() {
+        let menu = confirm_menu_default_cancel(
+            "Unfamiliar account?",
+            "Target worktree",
+            "test-confirm",
+            "payload".into(),
+        )
+        .with_body_lines(vec![
+            "Path: /repo/branch".into(),
+            "Tracker account: home".into(),
+            "Warning: team AGE is unfamiliar".into(),
+            "Extra context line".into(),
+        ]);
+        let mut surface = Surface::new(50, 7);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 50,
+                rows: 7,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("confirm"), "{rendered:?}");
+        assert!(rendered.contains("cancel"), "{rendered:?}");
     }
 
     #[test]

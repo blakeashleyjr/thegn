@@ -855,6 +855,12 @@ pub struct PanelData {
     pub tracker_issues: Vec<thegn_core::issue::Issue>,
     /// Issue ids (in `"<provider>:<key>"` form) linked to the current worktree.
     pub tracker_links: Vec<String>,
+    /// Repo-scoped link identity and creation time, including legacy unscoped
+    /// rows. Tuple order is worktree path, issue id, optional exact identity,
+    /// and Unix seconds when linked.
+    pub tracker_link_metadata: Vec<(String, String, Option<thegn_core::issue::IssueRef>, i64)>,
+    /// Worktree path used to select the current link's metadata in issue detail.
+    pub tracker_link_worktree: String,
     /// Accounts whose latest issue refresh stopped early (bounded listing): their rows are the last good ones. Empty when every account's cache is complete.
     pub tracker_partial: Vec<thegn_core::issue::IssueCachePartial>,
     /// Whether any `[issues]` provider is configured for this repo. Distinguishes
@@ -1278,6 +1284,7 @@ impl FilePreview {
 #[derive(Debug, Clone)]
 pub struct IssueDetailLoad {
     pub id: String,
+    pub account: Option<String>,
     pub detail: Result<thegn_core::issue::IssueDetail, String>,
 }
 
@@ -1378,6 +1385,8 @@ pub struct PanelUi {
     /// Id of the issue whose detail page is open in the Issues section (`↵`
     /// toggles). `None` = the list.
     pub issues_detail: Option<String>,
+    /// Account paired with `issues_detail`; IDs can collide across accounts.
+    pub issues_detail_account: Option<String>,
     /// The API fetch for `issues_detail` (description + comments). `None`
     /// while it is in flight; a load for another id is ignored.
     pub issues_detail_loaded: Option<IssueDetailLoad>,
@@ -1447,6 +1456,7 @@ impl Default for PanelUi {
             issues_project_filter: None,
             issues_team: None,
             issues_detail: None,
+            issues_detail_account: None,
             issues_detail_loaded: None,
             notifications_cursor: 0,
             notifications_expanded: None,

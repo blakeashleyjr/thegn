@@ -1127,6 +1127,10 @@ pub(crate) fn populate_tracker(
     if let Ok(links) = db.linked_issues(&cwd.to_string_lossy()) {
         panel.tracker_links = links;
     }
+    panel.tracker_link_worktree = cwd.to_string_lossy().into_owned();
+    if let Ok(links) = db.issue_links_for_repo(repo_key, &cwd.to_string_lossy()) {
+        panel.tracker_link_metadata = links;
+    }
     // Pure config check (no secrets, no network): is any issue account active
     // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
     // panel say "off" (unconfigured) vs "clear" (empty) honestly.

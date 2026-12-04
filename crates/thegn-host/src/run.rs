@@ -22153,6 +22153,40 @@ async fn event_loop<T: Terminal>(
                             let was_halt = m.tag == menu::MenuKindTag::SandboxHalt;
                             active_menu = None;
                             if let menu::MenuChoice::Confirm {
+                                tag: crate::handlers::tracker::ISSUE_LINK_CONFIRM_TAG,
+                                arg,
+                            } = &choice
+                            {
+                                if crate::handlers::tracker::confirm_issue_link(
+                                    arg,
+                                    &refresh_tx,
+                                    &waker,
+                                ) {
+                                    model.status = "Linking issue…".into();
+                                } else {
+                                    model.status = "Issue-link confirmation was invalid".into();
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            if let menu::MenuChoice::Confirm {
+                                tag: crate::handlers::tracker::ISSUE_LINK_REMOVE_TAG,
+                                arg,
+                            } = &choice
+                            {
+                                if crate::handlers::tracker::confirm_issue_unlink(
+                                    arg,
+                                    &refresh_tx,
+                                    &waker,
+                                ) {
+                                    model.status = "Unlinking issue…".into();
+                                } else {
+                                    model.status = "Issue-unlink confirmation was invalid".into();
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            if let menu::MenuChoice::Confirm {
                                 tag: "usage-network",
                                 ..
                             } = &choice
@@ -25280,6 +25314,7 @@ async fn event_loop<T: Terminal>(
                                                     wizard_ui: &mut wizard_ui,
                                                     pending_issue_link: &mut pending_issue_link,
                                                     host_input: &mut host_input,
+                                                    active_menu: &mut active_menu,
                                                 },
                                             );
                                         }
@@ -26803,6 +26838,7 @@ async fn event_loop<T: Terminal>(
                                     wizard_ui: &mut wizard_ui,
                                     pending_issue_link: &mut pending_issue_link,
                                     host_input: &mut host_input,
+                                    active_menu: &mut active_menu,
                                 },
                             );
                             true
@@ -26830,6 +26866,7 @@ async fn event_loop<T: Terminal>(
                                 wizard_ui: &mut wizard_ui,
                                 pending_issue_link: &mut pending_issue_link,
                                 host_input: &mut host_input,
+                                active_menu: &mut active_menu,
                             },
                         ),
                         // `y` / `n` approve / reject the cursor row when it is an
@@ -30528,6 +30565,7 @@ async fn event_loop<T: Terminal>(
                                             wizard_ui: &mut wizard_ui,
                                             pending_issue_link: &mut pending_issue_link,
                                             host_input: &mut host_input,
+                                            active_menu: &mut active_menu,
                                         },
                                     );
                                 }

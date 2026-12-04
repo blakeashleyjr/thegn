@@ -2,6 +2,149 @@ use super::*;
 use thegn_core::config::{Config, IssueProviderKind, IssuesConfig};
 
 #[test]
+fn issue_link_prompt_names_the_main_worktree_and_issue() {
+    let issue = thegn_core::issue::Issue {
+        number: "AGE-67".into(),
+        account: Some("ageless".into()),
+        ..Default::default()
+    };
+    let prompt = issue_link_prompt(&issue, Path::new("/repo"), true, true, true);
+    assert_eq!(prompt[0], "Target: main worktree");
+    assert_eq!(prompt[1], "Path: /repo");
+    assert_eq!(prompt[2], "Tracker account: ageless");
+}
+
+#[test]
+fn issue_link_prompt_warns_to_verify_an_account_for_this_repository() {
+    let issue = thegn_core::issue::Issue {
+        number: "AGE-67".into(),
+        account: Some("ageless".into()),
+        ..Default::default()
+    };
+    let prompt = issue_link_prompt(&issue, Path::new("/repo/worktree"), false, false, false);
+    assert_eq!(prompt[0], "Target: worktree");
+    assert_eq!(prompt[1], "Path: /repo/worktree");
+    assert_eq!(prompt[2], "Tracker account: ageless");
+    assert_eq!(
+        prompt[3],
+        "Warning: account may belong to another workspace; no links in this repository."
+    );
+    assert_eq!(
+        prompt[4],
+        "Warning: team AGE may belong to another workspace; no links for this account."
+    );
+}
+
+#[test]
+fn issue_link_history_keeps_team_identity_scoped_to_account() {
+    let existing = thegn_core::issue::IssueRef::new("linear", "work", "linear:THE-1")
+        .expect("valid issue identity");
+    let links = vec![("/repo/wt".into(), "linear:THE-1".into(), Some(existing), 42)];
+    let issue = thegn_core::issue::Issue {
+        id: "linear:THE-2".into(),
+        number: "THE-2".into(),
+        account: Some("home".into()),
+        ..Default::default()
+    };
+    assert_eq!(link_history_matches(&links, &issue), (false, false));
+}
+
+#[test]
+fn unfamiliar_team_warns_even_when_the_account_is_known() {
+    let known = thegn_core::issue::IssueRef::new("linear", "home", "linear:THE-1")
+        .expect("valid issue identity");
+    let links = vec![("/repo/wt".into(), known.id.clone(), Some(known), 42)];
+    let issue = thegn_core::issue::Issue {
+        id: "linear:AGE-67".into(),
+        provider: "linear".into(),
+        number: "AGE-67".into(),
+        account: Some("home".into()),
+        ..Default::default()
+    };
+    let (account_known, team_known) = link_history_matches(&links, &issue);
+    assert_eq!((account_known, team_known), (true, false));
+    let prompt = issue_link_prompt(
+        &issue,
+        Path::new("/repo/branch"),
+        false,
+        account_known,
+        team_known,
+    );
+    assert!(
+        !prompt
+            .iter()
+            .any(|line| line.starts_with("Warning: account"))
+    );
+    assert!(prompt.iter().any(|line| {
+        line == "Warning: team AGE may belong to another workspace; no links for this account."
+    }));
+}
+
+#[test]
+fn detail_key_selection_resolves_same_issue_id_by_account() {
+    let mut home = thegn_core::issue::Issue {
+        id: "linear:AGE-67".into(),
+        provider: "linear".into(),
+        account: Some("home".into()),
+        title: "home issue".into(),
+        ..Default::default()
+    };
+    let mut work = home.clone();
+    work.account = Some("work".into());
+    work.title = "work issue".into();
+    home.number = "AGE-67".into();
+    work.number = "AGE-67".into();
+    let selected = detail_cursor_issue(&[home, work], "linear:AGE-67", Some("work"))
+        .expect("the selected account row remains addressable");
+    assert_eq!(selected.account.as_deref(), Some("work"));
+    assert_eq!(selected.title, "work issue");
+    assert!(
+        detail_cursor_issue(
+            std::slice::from_ref(&selected),
+            "linear:AGE-67",
+            Some("missing"),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn issue_link_confirmation_defaults_to_cancel_and_keeps_context_on_separate_rows() {
+    let prompt = issue_link_prompt(
+        &thegn_core::issue::Issue {
+            number: "AGE-67".into(),
+            account: Some("ageless".into()),
+            ..Default::default()
+        },
+        Path::new("/repo/a/very/long/worktree/path"),
+        false,
+        false,
+        false,
+    );
+    let menu = crate::menu::confirm_menu_default_cancel(
+        "Link AGE-67?",
+        prompt[0].clone(),
+        ISSUE_LINK_CONFIRM_TAG,
+        "payload".into(),
+    )
+    .with_body_lines(prompt[1..].to_vec());
+    assert_eq!(menu.selected(), 1);
+    assert_eq!(menu.body(), Some("Target: worktree"));
+    assert_eq!(
+        menu.body_lines()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "Path: /repo/a/very/long/worktree/path",
+            "Tracker account: ageless",
+            "Warning: account may belong to another workspace; no links in this repository.",
+            "Warning: team AGE may belong to another workspace; no links for this account.",
+        ]
+    );
+}
+
+#[test]
 fn kaneo_project_cycle_and_create_scope_follow_the_visible_row() {
     let task = thegn_core::issue::Issue {
         id: "kaneo:task-7".into(),
