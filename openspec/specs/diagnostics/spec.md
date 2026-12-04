@@ -9,6 +9,31 @@ keep their existing behavior.
 
 ## Requirements
 
+### Requirement: Known CLI refusals remain actionable without exposing internals
+
+When a command error identifies a recognized refusal with a stable recovery
+step, CLI stderr SHALL preserve that refusal in fixed, path-free text. It SHALL
+not expose arbitrary error chains, local paths, or daemon scope identifiers.
+Unknown errors SHALL retain the generic command failure message.
+
+#### Scenario: A foreign daemon is found
+
+- **WHEN** a session command reaches a daemon from another state directory
+- **THEN** stderr SHALL say the daemon belongs to a different state directory
+  and omit the socket path and reported scope identifier
+
+#### Scenario: A merge row is still being drained
+
+- **WHEN** a merge operation is refused because its row is claimed or folding
+- **THEN** stderr SHALL identify that state and the safe next step without the
+  worktree path
+
+#### Scenario: An invalid browser bundle prevents serve startup
+
+- **WHEN** the configured browser bundle cannot be opened or is not a directory
+- **THEN** stderr SHALL name the config key and corrective action without the
+  configured path
+
 ### Requirement: Doctor makes stable Vercel status and recovery steps clear
 
 Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When

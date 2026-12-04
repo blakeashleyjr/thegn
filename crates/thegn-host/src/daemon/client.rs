@@ -378,6 +378,7 @@ fn scope_mismatch_error(socket: &str, actual: &str) -> anyhow::Error {
     anyhow!(
         "pane daemon socket {socket} belongs to a different state directory (reported scope {actual})"
     )
+    .context("thegn-refusal:foreign-daemon-scope")
 }
 
 enum SpawnWait {
@@ -605,6 +606,10 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the child is reaped on a dedicated spawn_blocking waiter"
+)]
 async fn terminate_spawned_daemon(mut child: std::process::Child) {
     match child.try_wait() {
         Ok(Some(_)) => return,

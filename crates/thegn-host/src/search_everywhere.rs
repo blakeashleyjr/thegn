@@ -850,7 +850,7 @@ impl PaletteSession {
         };
         let spec = LayerSpec {
             title: "jump".into(),
-            badge: Some(self.mode.chip_label().into()),
+            badge: Some(self.mode.chip_label()),
             cols: COLS,
             rows: item_rows + 4, // prompt + rule + items + rule + footer
             anchor: Anchor::TopThird,

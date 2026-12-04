@@ -164,6 +164,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "probe fixture executes the bounded remote shell locally")]
     fn fake_openssh_argument_joining_preserves_the_probe_shell_command() {
         let Some(shell) = thegn_core::util::which_path("sh") else {
             return;

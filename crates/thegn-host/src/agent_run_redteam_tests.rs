@@ -87,6 +87,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods, reason = "security fixture reads sibling process metadata")]
 fn scrape_agent_proc(pid: u32) -> (std::process::Output, std::process::Output) {
     let cmdline = std::process::Command::new("cat")
         .arg(format!("/proc/{pid}/cmdline"))
@@ -300,6 +301,7 @@ fn prompt_file_keeps_contents_out_of_proc_metadata_but_same_user_can_read_it() {
             .unwrap()
             .unwrap()
             .path();
+        #[expect(clippy::disallowed_methods, reason = "security fixture reads its owner-only prompt file")]
         let same_user_read = std::process::Command::new("cat")
             .arg(prompt_path)
             .output()

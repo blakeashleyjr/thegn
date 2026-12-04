@@ -754,11 +754,13 @@ mod tests {
 
     #[test]
     fn ci_run_row_sanitizes_separators_and_keeps_display_cell_widths() {
-        let mut run = ci::CiRun::default();
-        run.name = "wide 界\trow\r\nnext".to_string();
-        run.branch = "e\u{301}feat\u{202e}".to_string();
-        run.event = "push\u{00ad}".to_string();
-        run.title = "title\u{2028}界".to_string();
+        let run = ci::CiRun {
+            name: "wide 界\trow\r\nnext".to_string(),
+            branch: "e\u{301}feat\u{202e}".to_string(),
+            event: "push\u{00ad}".to_string(),
+            title: "title\u{2028}界".to_string(),
+            ..Default::default()
+        };
         let line = format_run_row(&run);
         assert!(!line.contains('\n'));
         assert!(!line.contains('\r'));

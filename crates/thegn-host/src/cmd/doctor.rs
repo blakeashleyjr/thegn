@@ -3351,10 +3351,6 @@ fn instance_json(cfg: &Config) -> serde_json::Value {
 /// Report thegn's own identity: version, channel, build, OS, the daemon's
 /// version + reachability, the `[log]` sinks with sizes/caps, and recent crash
 /// reports — the first questions any bug report needs answered.
-fn identification_report(cfg: &Config) {
-    identification_report_with_daemon(cfg, daemon_health(cfg));
-}
-
 fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option<String>)) {
     let id = crate::diag::identity(crate::channel_state::current().as_str());
     outln!("Installation");
@@ -3416,10 +3412,6 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
 }
 
 /// The identification block for `--json`.
-fn identification_json(cfg: &Config) -> serde_json::Value {
-    identification_json_with_daemon(cfg, daemon_health(cfg))
-}
-
 fn identification_json_with_daemon(
     cfg: &Config,
     daemon: (&'static str, Option<String>),
@@ -3506,26 +3498,41 @@ fn doctor_json_with_health_and_overrides_and_legacy(
 ) -> serde_json::Value {
     doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         cfg,
-        health,
-        cli_overrides,
-        legacy_state_override,
-        detail,
-        ssh_persistence_unverified(cfg),
-        daemon_health(cfg),
-        crate::bridge_sup::LocalBridgeReport::probe(),
+        DoctorJsonContext {
+            health,
+            cli_overrides,
+            legacy_state_override,
+            detail,
+            ssh_persistence: ssh_persistence_unverified(cfg),
+            daemon: daemon_health(cfg),
+            bridge: crate::bridge_sup::LocalBridgeReport::probe(),
+        },
     )
 }
 
-fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
-    cfg: &Config,
-    health: &ConfigHealth,
-    cli_overrides: &[String],
-    legacy_state_override: Option<&str>,
+struct DoctorJsonContext<'a> {
+    health: &'a ConfigHealth,
+    cli_overrides: &'a [String],
+    legacy_state_override: Option<&'a str>,
     detail: IdentityDetail,
     ssh_persistence: serde_json::Value,
     daemon: (&'static str, Option<String>),
     bridge: crate::bridge_sup::LocalBridgeReport,
+}
+
+fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
+    cfg: &Config,
+    context: DoctorJsonContext<'_>,
 ) -> serde_json::Value {
+    let DoctorJsonContext {
+        health,
+        cli_overrides,
+        legacy_state_override,
+        detail,
+        ssh_persistence,
+        daemon,
+        bridge,
+    } = context;
     let env = TermEnv::from_env();
     let detected = thegn_core::termcaps::detect(&env);
     let resolved = crate::run::resolve_termcaps(cfg);
@@ -4125,13 +4132,15 @@ pub fn run(
     if json {
         let mut report = doctor_json_with_health_and_overrides_and_legacy_and_persistence(
             cfg,
-            &health,
-            cli_overrides,
-            None,
-            detail,
-            ssh_persistence.clone(),
-            daemon.clone(),
-            bridge.clone(),
+            DoctorJsonContext {
+                health: &health,
+                cli_overrides,
+                legacy_state_override: None,
+                detail,
+                ssh_persistence: ssh_persistence.clone(),
+                daemon: daemon.clone(),
+                bridge: bridge.clone(),
+            },
         );
         if strict {
             report["strict"] = strict_report(cfg, &ssh_persistence, &daemon, &bridge);
@@ -4916,6 +4925,7 @@ fn remote_ssh_placements(cfg: &Config) -> Vec<(String, Placement)> {
 /// an *unreachable* host (ssh failed) — the false-negative that used to strand a
 /// reachable remote on `Backend::None` and ship a `cd <local-path>` to it. Each
 /// probe is `ConnectTimeout=10`-bounded. No-op when no ssh hosts are configured.
+#[cfg(test)]
 fn remote_sandbox_report(cfg: &Config) {
     let persistence = ssh_persistence_json(cfg);
     remote_sandbox_report_with_persistence(cfg, &persistence);
@@ -9823,12 +9833,7 @@ args = ["--verbose"]
         assert_eq!(
             lines
                 .iter()
-                .map(|line| {
-                    line.trim_start()
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                })
+                .map(|line| line.split_whitespace().next().unwrap_or_default())
                 .collect::<Vec<_>>(),
             ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
         );
@@ -11145,7 +11150,7 @@ args = ["--verbose"]
             None,
             &serde_json::json!([{
                 "source": "env",
-                "name": "example-host",
+                "name": "example",
                 "transport": "ssh",
                 "dtach": "absent",
                 "mosh_server": "absent",
@@ -11320,8 +11325,10 @@ args = ["--verbose"]
             sandbox_remote_placement(&cfg).expect("legacy remote is a launch placement");
         assert!(matches!(placement, Placement::Ssh(_)));
         assert!(bridge_required_for_launch(&cfg));
-        let mut inherited = thegn_core::config::EnvConfig::default();
-        inherited.placement = thegn_core::config::PlacementMode::Ssh;
+        let inherited = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
         cfg.env.insert("inherited".into(), inherited);
         let inventory = ssh_persistence_unverified(&cfg);
         assert!(
@@ -11348,8 +11355,10 @@ args = ["--verbose"]
     #[test]
     fn invalid_env_ssh_destination_is_dropped_before_probe_construction() {
         let mut cfg = Config::default();
-        let mut env = thegn_core::config::EnvConfig::default();
-        env.placement = thegn_core::config::PlacementMode::Ssh;
+        let mut env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
         env.ssh.host = "-oProxyCommand=id".into();
         cfg.env.insert("bad-target".into(), env);
         assert!(ssh_env_placements(&cfg).is_empty());

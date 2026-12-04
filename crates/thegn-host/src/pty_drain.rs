@@ -1960,8 +1960,10 @@ mod tests {
         feed_pane_clipboard_output(&mut clipboard, output, &denied);
         assert!(!clipboard.has_pending(), "default config is not consent");
 
-        let mut consented = thegn_core::config::ClipboardConfig::default();
-        consented.allow_pane_writes = true;
+        let consented = thegn_core::config::ClipboardConfig {
+            allow_pane_writes: true,
+            ..Default::default()
+        };
         feed_pane_clipboard_output(&mut clipboard, output, &consented);
         assert!(clipboard.has_pending(), "explicit opt-in admits a valid set");
     }

@@ -63,6 +63,9 @@ fn fresh_repo_first_launch_emits_no_merge_guard_prompt_before_first_frame() {
     command.env("TERM", "xterm-256color");
     command.env("THEGN_DIR", state.root().join(".thegn"));
     command.env(thegn_core::util::THEGN_CONFIG_DIR_ENV, "");
+    // This process test exercises merge-guard startup, not local sandbox
+    // availability; keep the first frame independent of host user namespaces.
+    command.env("THEGN_SANDBOX_ENABLED", "0");
     command.env("THEGN_BENCH_FIRST_FRAME_EXIT", "1");
 
     let mut child = pair
