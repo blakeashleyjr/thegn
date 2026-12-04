@@ -5,6 +5,21 @@
 use crate::perf::Histo;
 use std::time::{Duration, Instant};
 
+/// Record a launch phase when performance accounting is enabled.
+///
+/// Startup timings are emitted independently of the loop's periodic rollup so
+/// a cold-launch trace can identify which phase delayed the first frame.
+pub(crate) fn startup_phase(name: &'static str, started: Instant) {
+    if crate::perf::enabled() {
+        tracing::info!(
+            target: "thegn::perf::startup",
+            phase = name,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "startup phase"
+        );
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ActiveClock(Option<Instant>);
 

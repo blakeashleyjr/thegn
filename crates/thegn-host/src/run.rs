@@ -553,6 +553,7 @@ fn install_merge_guard_if_consented(cwd: &std::path::Path) {
 pub async fn main(
     cli: crate::Cli,
     admitted: std::sync::Arc<thegn_core::config_admission::AdmittedConfig>,
+    config_admission_started: std::time::Instant,
 ) -> Result<()> {
     let start = std::time::Instant::now();
     tracing::info!(
@@ -597,6 +598,7 @@ pub async fn main(
     // `THEGN_LOG` selects the `thegn::perf` target. Off by default, so every
     // instrumentation hook is a single relaxed atomic load.
     crate::perf::init();
+    crate::perf_timing::startup_phase("config_admission", config_admission_started);
 
     // This thread becomes the render/input loop: the one place where latency is
     // the whole product. Declaring it explicitly is what gives the `Background`
@@ -660,6 +662,7 @@ pub async fn main(
         g.register_crash_notice();
     }
 
+    let terminal_setup_t0 = std::time::Instant::now();
     let caps = Capabilities::new_from_env().context("term capabilities")?;
     // Capture the cooked terminal state BEFORE entering raw mode, so the panic
     // hook can restore it with a raw `tcsetattr` — never by relying on termwiz's
@@ -750,6 +753,7 @@ pub async fn main(
     } else {
         crate::probe::probe_outer_terminal()
     };
+    crate::perf_timing::startup_phase("terminal_probe", probe_t0);
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -772,6 +776,7 @@ pub async fn main(
     }
 
     let mut buf = BufferedTerminal::new(term).context("buffered terminal")?;
+    crate::perf_timing::startup_phase("terminal_setup", terminal_setup_t0);
 
     // Grab the waker after `BufferedTerminal` takes ownership of the terminal.
     // Every off-thread producer pulses this so the loop's blocking
@@ -864,6 +869,7 @@ pub async fn main(
     let session_t0 = std::time::Instant::now();
     let (session, seeded) = load_or_seed_session(&cwd, &cfg);
     let session_ms = session_t0.elapsed().as_millis() as u64;
+    crate::perf_timing::startup_phase("session_load", session_t0);
     // The refresh channel is created HERE rather than at the ticker spawn below
     // because the startup heal thread needs the sender first. Channel-creation
     // order is behavior-neutral: `refresh_rx` still moves into `event_loop` and
@@ -996,6 +1002,7 @@ pub async fn main(
     // the first frame, including a configured user theme from the off-loop scan.
     let theme_t0 = std::time::Instant::now();
     let (theme_users, theme_warnings) = theme_store.initial_catalog().await;
+    crate::perf_timing::startup_phase("theme_catalog", theme_t0);
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -1018,6 +1025,7 @@ pub async fn main(
     // for startup reads, then drop it before the loop. None falls back gracefully.
     let startup_db_t0 = std::time::Instant::now();
     let startup_db = thegn_core::db::Db::open().ok(); // best-effort: best-effort cache: startup list only; None falls back gracefully (comment above)
+    crate::perf_timing::startup_phase("startup_db_open", startup_db_t0);
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -8530,6 +8538,7 @@ async fn event_loop<T: Terminal>(
         Ok(registry) => registry,
         Err(_) => crate::help::pages::registry_logged(&current_config),
     });
+    crate::perf_timing::startup_phase("help_registry_join", help_t0);
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -8612,9 +8621,11 @@ async fn event_loop<T: Terminal>(
     }
 
     let initial_app = app_host.active;
+    let app_init_t0 = std::time::Instant::now();
     if ensure_app_loaded(&mut app_host, initial_app, &app_tx, &waker, &current_config).await {
         dirty = true;
     }
+    crate::perf_timing::startup_phase("initial_app_tile", app_init_t0);
     // The workspace the keymap was last built for; when the focused workspace
     // changes we rebuild so per-workspace/repo-root keybind layers follow it.
     let mut keymap_workspace = session.id.clone();
@@ -18323,6 +18334,7 @@ async fn event_loop<T: Terminal>(
             );
             if !first_frame_logged {
                 first_frame_logged = true;
+                crate::perf_timing::startup_phase("interactive_to_first_frame", start);
                 tracing::info!(
                     target: "thegn::startup",
                     since_start_ms = start.elapsed().as_millis() as u64,
@@ -31867,6 +31879,34 @@ mod forward_review_tests {
             .expect("forward detector startup");
         assert!(startup.contains("crate::db_task::persist(|db|"));
         assert!(!startup.contains("if keymap.config().forward.auto"));
+    }
+}
+
+#[cfg(test)]
+mod startup_deferred_work_tests {
+    #[test]
+    fn optional_warms_and_plugin_discovery_stay_after_the_first_frame() {
+        let source = include_str!("run.rs");
+        let first_frame = source
+            .find("if !first_frame_logged {")
+            .expect("first-frame milestone");
+        let deferred = source
+            .find("// Deferred warms — AFTER the first flush")
+            .expect("post-first-frame deferred work");
+        assert!(deferred > first_frame, "deferred work moved before first frame");
+        let deferred = &source[deferred..];
+        let deferred = deferred
+            .split("// Work for this wake is done")
+            .next()
+            .expect("end of first-frame work");
+
+        for work in [
+            "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
+            "crate::plugins::spawn_plugins_host(",
+            "drawer_runtime.prewarm_files(",
+        ] {
+            assert!(deferred.contains(work), "missing deferred startup work: {work}");
+        }
     }
 }
 

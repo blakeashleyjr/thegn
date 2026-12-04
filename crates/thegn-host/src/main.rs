@@ -1461,10 +1461,11 @@ fn run_main() -> anyhow::Result<()> {
     // Admit the configuration before the runtime starts and before the
     // terminal enters the alternate screen, so a refusal is a plain typed
     // error on the user's terminal and nothing authority-bearing has run.
+    let admission_t0 = std::time::Instant::now();
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
-    let result = rt.block_on(run::main(cli, admitted));
+    let result = rt.block_on(run::main(cli, admitted, admission_t0));
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
     // catches every quit path with one call.
