@@ -8047,6 +8047,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "url",
  "webpki-roots 1.0.11",

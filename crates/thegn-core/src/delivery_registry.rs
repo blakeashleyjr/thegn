@@ -594,8 +594,8 @@ mod tests {
     #[test]
     fn repo_ledgers_round_trip_byte_for_byte() {
         let files = RegistryFiles {
-            index: include_str!("../../../../delivery/index.json").into(),
-            issues: include_str!("../../../../delivery/issues.json").into(),
+            index: include_str!("../../../delivery/index.json").into(),
+            issues: include_str!("../../../delivery/issues.json").into(),
         };
         let index: Value = serde_json::from_str(&files.index).expect("repo index parses");
         let issues: Value = serde_json::from_str(&files.issues).expect("repo issues parse");

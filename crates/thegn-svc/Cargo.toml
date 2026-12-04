@@ -132,6 +132,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # everything else in this test binary instead of growing a private copy.
 thegn-core = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
+tracing-subscriber.workspace = true
 
 # The per-worktree git hot path (is_dirty / ahead_behind / current_branch) that
 # the 2s model-refresh ticker fans across every worktree — the dominant idle

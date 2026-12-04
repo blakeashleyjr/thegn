@@ -1329,7 +1329,8 @@ mod tests {
                             "HTTP/1.1 429 Too Many Requests\r\n",
                             "Retry-After: {sentinel}\r\n",
                             "Content-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
+                        ),
+                        sentinel = sentinel
                     )
                     .as_bytes(),
                 )
