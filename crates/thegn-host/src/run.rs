@@ -8227,7 +8227,8 @@ async fn event_loop<T: Terminal>(
     let mut pane_lift: Option<(crate::center::PaneId, usize, usize, bool)> = None;
     // Tab-strip drag-to-reorder: (tab index, press cell, moved, insertion slot).
     // The active tab stays unchanged until release, keeping chip geometry stable.
-    let mut tab_lift: Option<(usize, usize, usize, bool, Option<usize>)> = None;
+    let mut tab_lift: Option<crate::chrome::TabLift> = None;
+    let mut tab_lift_discard_until_release = false;
     // Files-panel → pane drag (THE-135): a press on a Files FILE row arms it
     // (the click still selects the row); motion off the press cell makes it a
     // drag; a release over a center pane types the shell-quoted path there
@@ -17775,15 +17776,15 @@ async fn event_loop<T: Terminal>(
                         },
                     );
                 }
-                if let Some((from, _, _, true, Some(insertion))) = tab_lift
+                if let Some(lift) = tab_lift.filter(|lift| lift.moved)
                     && !app_tile_active
                 {
                     crate::chrome::draw_center_tab_drag_feedback(
                         &mut scratch,
                         chrome.center_tabs,
                         &model,
-                        from,
-                        insertion,
+                        lift.from,
+                        lift.insertion,
                     );
                 }
                 // Mouse-selection highlight, clipped to the anchored pane.
@@ -18455,6 +18456,13 @@ async fn event_loop<T: Terminal>(
                 let mx = (m.x as usize).saturating_sub(1);
                 let my = (m.y as usize).saturating_sub(1);
                 let left = m.mouse_buttons.contains(MouseButtons::LEFT);
+                if crate::chrome::discard_cancelled_tab_lift_event(
+                    &mut tab_lift_discard_until_release,
+                    &mut mouse_left_down,
+                    left,
+                ) {
+                    continue;
+                }
                 if let Some(builder) = theme_builder.as_mut() {
                     let keep = crate::handlers::theme_builder::mouse(
                         builder,
@@ -18468,6 +18476,14 @@ async fn event_loop<T: Terminal>(
                     );
                     if !keep {
                         theme_builder = None;
+                    }
+                    if tab_lift.take().is_some() {
+                        if left {
+                            tab_lift_discard_until_release = true;
+                        } else {
+                            mouse_left_down = false;
+                        }
+                        crate::chrome::clear_tab_drag_hint(&mut model.status);
                     }
                     dirty = true;
                     continue;
@@ -18517,8 +18533,20 @@ async fn event_loop<T: Terminal>(
                     sidebar_mouse_ui.drag_active()
                         || pane_border_grab.is_some()
                         || pane_lift.is_some()
+                        || tab_lift.is_some()
                         || file_drag.is_some(),
                 );
+                if matches!(&pre, &crate::handlers::overlay::MousePre::Consumed)
+                    && tab_lift.take().is_some()
+                {
+                    if left {
+                        tab_lift_discard_until_release = true;
+                    } else {
+                        mouse_left_down = false;
+                    }
+                    crate::chrome::clear_tab_drag_hint(&mut model.status);
+                    dirty = true;
+                }
                 if let Some(action) = detail_act {
                     bar_detail = CiActionCtx {
                         session: &mut session,
@@ -18642,37 +18670,40 @@ async fn event_loop<T: Terminal>(
                 // Tab-strip drag-to-reorder. Motion previews a midpoint-based
                 // insertion slot; a click switches tabs and release commits.
                 // Wheel samples during the hold are not a release.
-                if let Some((from, press_x, press_y, was_moved, previous_insertion)) = tab_lift
+                if let Some(mut lift) = tab_lift
                     && !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL)
                     && !m.mouse_buttons.contains(MouseButtons::HORZ_WHEEL)
                 {
                     if left {
-                        let moved = was_moved || (mx, my) != (press_x, press_y);
-                        let insertion = if chrome.center_tabs.contains(mx, my) {
+                        lift.moved |= (mx, my) != (lift.press_x, lift.press_y);
+                        lift.insertion = if chrome.center_tabs.contains(mx, my) {
                             crate::chrome::center_tab_insertion_index(
                                 &model,
                                 chrome.center_tabs,
                                 mx,
-                            ).or(previous_insertion)
+                            )
                         } else {
-                            previous_insertion
+                            None
                         };
-                        tab_lift = Some((from, press_x, press_y, moved, insertion));
-                        if moved {
+                        tab_lift = Some(lift);
+                        if lift.moved {
                             model.status = "release to move tab · Esc cancels".into();
                         }
                         dirty = true;
                     } else {
                         tab_lift = None;
-                        mouse_left_down = false;
-                        let moved = was_moved || (mx, my) != (press_x, press_y);
-                        if let Some(clicked) = crate::chrome::center_tab_click_target(
-                            from, press_x, press_y, mx, my, moved,
-                        ) {
-                            if let Some(g) = session.active_group_mut()
-                                && clicked < g.tabs.len()
-                            {
-                                g.active_tab = clicked;
+                        let moved = lift.moved || (mx, my) != (lift.press_x, lift.press_y);
+                        lift.moved = moved;
+                        let result = crate::chrome::release_tab_lift(
+                            &mut session,
+                            &model,
+                            chrome.center_tabs,
+                            lift,
+                            mx,
+                            my,
+                        );
+                        match result {
+                            crate::chrome::TabLiftRelease::Clicked(_) => {
                                 refresh_tab_model(&mut model, &session, &mut sb);
                                 need_relayout = true;
                                 reconcile_drawer_runtime(
@@ -18685,26 +18716,15 @@ async fn event_loop<T: Terminal>(
                                     chrome.center,
                                 );
                             }
-                        } else if chrome.center_tabs.contains(mx, my)
-                            && let Some(insertion) =
-                                crate::chrome::center_tab_insertion_index(
-                                    &model,
-                                    chrome.center_tabs,
-                                    mx,
-                                )
-                        {
-                            let to = if insertion > from {
-                                insertion - 1
-                            } else {
-                                insertion
-                            };
-                            if session.move_tab_to(from, to) {
+                            crate::chrome::TabLiftRelease::Moved => {
                                 refresh_tab_model(&mut model, &session, &mut sb);
                                 persist_session_layout(&mut session, &panes);
                                 need_relayout = true;
                             }
+                            crate::chrome::TabLiftRelease::Cancelled => {}
                         }
-                        model.status.clear();
+                        mouse_left_down = false;
+                        crate::chrome::clear_tab_drag_hint(&mut model.status);
                         dirty = true;
                     }
                     continue;
@@ -19595,12 +19615,14 @@ async fn event_loop<T: Terminal>(
                     } else if chrome.center_tabs.contains(mx, my) {
                         // Arm a tab lift without switching: chip widths stay
                         // fixed until release confirms a click or drag.
-                        if let Some(i) =
-                            crate::chrome::center_tab_hit(&model, chrome.center_tabs, mx)
-                            && let Some(g) = session.active_group_mut()
-                            && i < g.tabs.len()
-                        {
-                            tab_lift = Some((i, mx, my, false, Some(i)));
+                        if let Some(lift) = crate::chrome::begin_tab_lift(
+                            &session,
+                            &model,
+                            chrome.center_tabs,
+                            mx,
+                            my,
+                        ) {
+                            tab_lift = Some(lift);
                             focus.zone = crate::focus::Zone::Center;
                         } else if let Some(pin_index) =
                             crate::chrome::pin_chip_hit(&model, chrome.center_tabs, mx)
@@ -20322,8 +20344,8 @@ async fn event_loop<T: Terminal>(
                 loop_perf.input_event();
                 let k = normalize_key(k);
                 if matches!(k.key, KeyCode::Escape) && tab_lift.take().is_some() {
-                    mouse_left_down = false;
-                    model.status.clear();
+                    tab_lift_discard_until_release = mouse_left_down;
+                    crate::chrome::clear_tab_drag_hint(&mut model.status);
                     dirty = true;
                     continue;
                 }

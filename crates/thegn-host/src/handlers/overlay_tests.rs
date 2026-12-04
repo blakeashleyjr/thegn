@@ -512,6 +512,14 @@ fn pre_dispatch_stack_respects_pointer_capture_held_press_and_drawer() {
 }
 
 #[test]
+fn tab_drag_capture_owns_pane_release_and_ends_before_the_next_click() {
+    // A mouse-reporting pane must not consume the release while the tab drag
+    // is armed; once the release clears the gesture, its next click is normal.
+    assert!(!should_forward_to_pane(true, false, true));
+    assert!(should_forward_to_pane(true, false, false));
+}
+
+#[test]
 fn pre_dispatch_does_not_activate_an_unpaintable_one_column_bar() {
     let mut f = Fixture::new();
     f.chrome.center.cols = 1;

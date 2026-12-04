@@ -1076,21 +1076,139 @@ pub fn center_tab_hit(model: &FrameModel, strip: Rect, x: usize) -> Option<usize
 
 /// Return the tab insertion slot under `x`, using each painted chip's midpoint.
 /// The result ranges from zero (before the first chip) through the tab count
-/// (after the last chip). Columns beyond the tab area are not drop targets.
+/// (after the last chip). Columns outside the strip are not drop targets.
 pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> Option<usize> {
-    if strip.rows == 0 || strip.cols == 0 || x < strip.x || x >= strip_chip_end(model, strip) {
+    let strip_end = strip.x.saturating_add(strip.cols);
+    if strip.rows == 0 || strip.cols == 0 || x < strip.x || x >= strip_end {
         return None;
     }
     let spans = strip_chip_spans(model, strip);
     if spans.is_empty() {
         return None;
     }
-    Some(
-        spans
-            .iter()
-            .take_while(|(sx, width, _)| x >= *sx + *width / 2)
-            .count(),
-    )
+    let visible_slot = spans
+        .iter()
+        .take_while(|(sx, width, _)| x >= *sx + *width / 2)
+        .count();
+    Some(if visible_slot >= spans.len() {
+        model.tabs.len()
+    } else {
+        visible_slot
+    })
+}
+
+/// State captured when a tab chip is pressed. The group epoch and focused pane
+/// identify the source tab even if keyboard navigation changes the active group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabLift {
+    pub(crate) from: usize,
+    pub(crate) press_x: usize,
+    pub(crate) press_y: usize,
+    pub(crate) moved: bool,
+    pub(crate) insertion: Option<usize>,
+    group_epoch: u64,
+    tab_pane: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabLiftRelease {
+    Clicked(usize),
+    Moved,
+    Cancelled,
+}
+
+const TAB_DRAG_STATUS_HINT: &str = "release to move tab · Esc cancels";
+
+pub(crate) fn clear_tab_drag_hint(status: &mut String) {
+    if status == TAB_DRAG_STATUS_HINT {
+        status.clear();
+    }
+}
+
+/// Keep consuming the canceled gesture until its left-button release arrives.
+pub(crate) fn discard_cancelled_tab_lift_event(
+    discard_until_release: &mut bool,
+    mouse_left_down: &mut bool,
+    left_is_down: bool,
+) -> bool {
+    if !*discard_until_release {
+        return false;
+    }
+    if !left_is_down {
+        *discard_until_release = false;
+        *mouse_left_down = false;
+    }
+    true
+}
+
+/// Arm the same tab gesture consumed by the mouse event handler.
+pub(crate) fn begin_tab_lift(
+    session: &crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+) -> Option<TabLift> {
+    let from = center_tab_hit(model, strip, x)?;
+    let group = session.active_group()?;
+    let tab = group.tabs.get(from)?;
+    Some(TabLift {
+        from,
+        press_x: x,
+        press_y: y,
+        moved: false,
+        insertion: center_tab_insertion_index(model, strip, x),
+        group_epoch: group.epoch,
+        tab_pane: tab.focused_pane,
+    })
+}
+
+/// Apply a tab gesture release. Both clicks and drops pass through this helper
+/// so tests exercise the production press/release transition.
+pub(crate) fn release_tab_lift(
+    session: &mut crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    lift: TabLift,
+    x: usize,
+    y: usize,
+) -> TabLiftRelease {
+    let Some(group) = session.active_group() else {
+        return TabLiftRelease::Cancelled;
+    };
+    if group.epoch != lift.group_epoch
+        || group.tabs.get(lift.from).map(|tab| tab.focused_pane) != Some(lift.tab_pane)
+    {
+        return TabLiftRelease::Cancelled;
+    }
+
+    let moved = lift.moved || (x, y) != (lift.press_x, lift.press_y);
+    if !moved
+        && center_tab_hit(model, strip, lift.press_x) == Some(lift.from)
+        && center_tab_hit(model, strip, x) == Some(lift.from)
+        && center_tab_click_target(lift.from, lift.press_x, lift.press_y, x, y, false).is_some()
+    {
+        if let Some(group) = session.active_group_mut() {
+            group.active_tab = lift.from;
+            return TabLiftRelease::Clicked(lift.from);
+        }
+        return TabLiftRelease::Cancelled;
+    }
+
+    if moved
+        && strip.contains(x, y)
+        && let Some(insertion) = center_tab_insertion_index(model, strip, x)
+    {
+        let to = if insertion > lift.from {
+            insertion - 1
+        } else {
+            insertion
+        };
+        if session.move_tab_to(lift.from, to) {
+            return TabLiftRelease::Moved;
+        }
+    }
+    TabLiftRelease::Cancelled
 }
 
 /// Resolve a release as a tab click only when it lands on the original press
@@ -1106,14 +1224,14 @@ pub fn center_tab_click_target(
     (!moved && (press_x, press_y) == (release_x, release_y)).then_some(from)
 }
 
-/// Paint the lifted tab and insertion marker over the ordinary tab strip.
-/// `insertion` is a slot from zero through the number of visible chips.
+/// Paint the lifted tab and, for a valid slot, its insertion marker over the
+/// ordinary tab strip. The lifted accent remains while the pointer is outside.
 pub fn draw_center_tab_drag_feedback(
     surface: &mut Surface,
     strip: Rect,
     model: &FrameModel,
     from: usize,
-    insertion: usize,
+    insertion: Option<usize>,
 ) {
     let spans = strip_chip_spans(model, strip);
     let Some((sx, width, _)) = spans.iter().find(|(_, _, i)| *i == from).copied() else {
@@ -1129,16 +1247,32 @@ pub fn draw_center_tab_drag_feedback(
         accent,
         width,
     );
+    let Some(insertion) = insertion else {
+        return;
+    };
     let marker_x = if insertion == 0 {
         spans[0].0
     } else if insertion >= spans.len() {
         let (last_x, last_width, _) = spans[spans.len() - 1];
-        last_x + last_width
+        let end = last_x + last_width;
+        if end >= strip_chip_end(model, strip) {
+            end.saturating_sub(1)
+        } else {
+            end
+        }
     } else {
         spans[insertion].0
     };
     if marker_x < strip_chip_end(model, strip) && strip.contains(marker_x, strip.y) {
-        draw_text(surface, marker_x, strip.y, "▏", accent, col(S::Bg0), 1);
+        draw_text(
+            surface,
+            marker_x,
+            strip.y,
+            crate::caps::active_glyphs().box_v,
+            accent,
+            col(S::Bg0),
+            1,
+        );
     }
 }
 
