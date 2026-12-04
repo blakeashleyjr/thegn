@@ -1790,7 +1790,9 @@ fn collect_sidebar_status(
     // the poll. A worktree absent from this map is "unknown", which keeps the
     // pre-gate behaviour — see `activity_step::Agentness`.
     let mut activity_agents = std::collections::BTreeMap::new();
-    let db_worktrees = db.worktrees().unwrap_or_default();
+    let db_worktrees_result = db.worktrees();
+    let db_worktrees_ok = db_worktrees_result.is_ok();
+    let db_worktrees = db_worktrees_result.unwrap_or_default();
     let locations = thegn_core::remote::WorktreeLocations::from_rows(&db_worktrees);
     let mut devcontainer_probe = None;
     for wt in &db_worktrees {
@@ -2044,6 +2046,20 @@ fn collect_sidebar_status(
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
     let live_agents = crate::agent_output::snapshot_live_agents();
     let live_panes = crate::agent_output::snapshot_live_pane_worktrees();
+    let visible_paths: std::collections::HashSet<String> = session
+        .worktrees
+        .iter()
+        .filter(|group| !group.path.is_empty())
+        .map(|group| group.path.clone())
+        .collect();
+    let mut live_paths: std::collections::HashSet<String> =
+        live_agents.iter().chain(live_panes.iter()).cloned().collect();
+    live_paths.extend(
+        activity_agents
+            .iter()
+            .filter(|(_, is_agent)| **is_agent)
+            .map(|(path, _)| path.clone()),
+    );
     let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = db_worktrees
         .iter()
@@ -2055,9 +2071,24 @@ fn collect_sidebar_status(
                 .filter(|g| !g.path.is_empty())
                 .map(|g| g.path.clone()),
         )
+        .chain(
+            activity_agents
+                .iter()
+                .filter(|(_, is_agent)| **is_agent)
+                .map(|(path, _)| path.clone()),
+        )
         .chain(live_agents.iter().cloned())
         .chain(live_panes.iter().cloned())
-        .filter(|p| seen.insert(p.clone()) && std::path::Path::new(p).is_dir())
+        .filter(|p| {
+            crate::hydrate_tuning::include_glyph_candidate(
+                p,
+                visible_paths.contains(p),
+                live_paths.contains(p),
+                active_path.as_deref(),
+                &since_active,
+            ) && seen.insert(p.clone())
+                && std::path::Path::new(p).is_dir()
+        })
         .collect();
     // Visible session rows, recent activity, live panes (including parked
     // workspaces), and real agents are the complete live scan scope. Other
@@ -2094,9 +2125,7 @@ fn collect_sidebar_status(
     // were evicted (and never re-seeded) on the first hydration after a
     // switch.
     let (all_wt_paths, keep_ok) = glyph_keep_set(
-        db.worktrees()
-            .ok()
-            .map(|rows| rows.into_iter().map(|w| w.worktree).collect()),
+        db_worktrees_ok.then(|| db_worktrees.iter().map(|w| w.worktree.clone()).collect()),
         db.known_repos().ok(),
     );
 
