@@ -397,7 +397,11 @@ it is drawn.
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default
 `Shift+Alt+←/→`) that swap the active tab one slot within its worktree strip
 (no wrap; a move past either end is a no-op), and a drag on the tab strip that
-moves the pressed tab to the chip it is released over. thegn SHALL provide
+shows the lifted tab and an insertion marker, then moves the pressed tab to the
+insertion slot under the pointer. The insertion slot includes the positions
+before the first and after the last tab. A click switches tabs only on release
+without pointer movement, and Esc cancels an armed drag. Releasing outside the
+tab strip cancels. thegn SHALL provide
 `break-pane-to-tab` (default `Ctrl+Alt+Shift+b`) that moves the focused pane
 into a new tab right after the active one, and `move-pane-to-prev-tab` /
 `move-pane-to-next-tab` (default `Ctrl+Alt+Shift+←/→`) that move the focused
@@ -405,7 +409,22 @@ pane beside the focused pane of the neighbouring tab. A tab's last pane MUST
 NOT be moved out. A moved pane keeps its pane id, so its PTY and session stay
 alive, and the resulting tab order and membership persist with the layout.
 
-#### Scenario: Reordering a tab
+#### Scenario: Dragging a tab to the end of the strip
+
+- **WHEN** the first of three tabs is dragged past the last chip and released
+- **THEN** it becomes the last tab and remains active
+
+#### Scenario: Clicking a tab
+
+- **WHEN** a tab chip is pressed and released without pointer movement
+- **THEN** that tab becomes active without changing the order
+
+#### Scenario: Cancelling a tab drag
+
+- **WHEN** a tab chip is dragged and Esc is pressed before release
+- **THEN** the tab order remains unchanged and mouse capture ends
+
+#### Scenario: Reordering a tab with the keyboard
 
 - **WHEN** the second of three tabs is active and the user invokes
   `move-tab-right`

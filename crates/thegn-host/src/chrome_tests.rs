@@ -1938,6 +1938,350 @@ fn center_tabs_show_worktree_label_and_chips() {
 }
 
 #[test]
+fn center_tab_insertion_hit_testing_covers_edges_gaps_and_outside() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 4,
+        y: 1,
+        cols: 60,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let first_midpoint = spans[0].0 + spans[0].1 / 2;
+    let second_midpoint = spans[1].0 + spans[1].1 / 2;
+    let after_last = spans[2].0 + spans[2].1 + 1;
+
+    assert_eq!(center_tab_insertion_index(&model, strip, strip.x), Some(0));
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, first_midpoint),
+        Some(1)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, second_midpoint),
+        Some(2)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, after_last),
+        Some(3)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, strip.x + strip.cols),
+        None
+    );
+}
+
+#[test]
+fn center_tab_insertion_includes_clipped_tabs_and_reserved_strip_columns() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 11,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(spans.len(), 2, "third chip is clipped");
+    assert_eq!(center_tab_insertion_index(&model, strip, 10), Some(3));
+
+    let reserved = FrameModel {
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            glyph: 'P',
+            label: "pin".into(),
+        }],
+        ..model
+    };
+    let reserved_strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    assert_eq!(
+        center_tab_insertion_index(
+            &reserved,
+            reserved_strip,
+            reserved_strip.x + reserved_strip.cols - 1,
+        ),
+        Some(3),
+        "reserved pin columns remain inside the strip's end drop slot"
+    );
+    let pin_x = (reserved_strip.x..reserved_strip.x + reserved_strip.cols)
+        .find(|x| pin_chip_hit(&reserved, reserved_strip, *x) == Some(0))
+        .expect("pin chip has a hit cell");
+    assert_eq!(pin_chip_hit(&reserved, reserved_strip, pin_x), Some(0));
+}
+
+#[test]
+fn canceled_tab_lift_discards_held_motion_through_release() {
+    let mut discard_until_release = true;
+    let mut mouse_left_down = true;
+
+    assert!(discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        true,
+    ));
+    assert!(discard_until_release && mouse_left_down);
+    assert!(discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        false,
+    ));
+    assert!(!discard_until_release && !mouse_left_down);
+    assert!(!discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        true,
+    ));
+}
+
+#[test]
+fn clearing_a_tab_drag_hint_preserves_other_status_messages() {
+    let mut unrelated = "pane saved".to_string();
+    clear_tab_drag_hint(&mut unrelated);
+    assert_eq!(unrelated, "pane saved");
+
+    let mut hint = "release to move tab · Esc cancels".to_string();
+    clear_tab_drag_hint(&mut hint);
+    assert!(hint.is_empty());
+}
+
+#[test]
+fn center_tab_click_requires_release_on_the_press_cell_without_motion() {
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, false), Some(2));
+    assert_eq!(center_tab_click_target(2, 11, 4, 12, 4, false), None);
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, true), None);
+}
+
+#[test]
+fn center_tab_drag_feedback_renders_lift_and_insertion_marker() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut surface = Surface::new(40, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(2));
+
+    let row = &lines(&surface)[0];
+    assert!(row.contains(crate::caps::active_glyphs().box_v), "{row:?}");
+    assert_eq!(
+        surface.screen_cells()[0][spans[0].0].attrs().background(),
+        theme_color(model.accent_or_default())
+    );
+}
+
+#[test]
+fn center_tab_drag_feedback_keeps_lift_outside_and_places_exact_fit_end_marker() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 8,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[1].0 + spans[1].1, strip_chip_end(&model, strip));
+
+    let mut surface = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(2));
+    assert_eq!(
+        lines(&surface)[0]
+            .chars()
+            .nth(strip_chip_end(&model, strip) - 1),
+        crate::caps::active_glyphs().box_v.chars().next()
+    );
+
+    let mut outside = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut outside, strip, &model);
+    draw_center_tab_drag_feedback(&mut outside, strip, &model, 0, None);
+    assert_eq!(
+        outside.screen_cells()[0][spans[0].0].attrs().background(),
+        theme_color(model.accent_or_default())
+    );
+    let outside_row = lines(&outside);
+    assert!(!outside_row[0].contains(crate::caps::active_glyphs().box_v));
+}
+
+#[test]
+fn tab_drag_production_press_release_moves_tab_to_end() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let after_last = spans[2].0 + spans[2].1 + 1;
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    assert_eq!(
+        session.worktrees[0].active_tab, 0,
+        "press does not switch tabs"
+    );
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y + 1),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(session.worktrees[0].tabs[0].focused_pane, 10);
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y),
+        TabLiftRelease::Moved
+    );
+    let panes: Vec<u32> = session.worktrees[0]
+        .tabs
+        .iter()
+        .map(|tab| tab.focused_pane)
+        .collect();
+    assert_eq!(panes, [20, 30, 10]);
+    assert_eq!(session.worktrees[0].active_tab, 2);
+}
+
+#[test]
+fn tab_drag_production_press_release_click_switches_without_reordering() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let x = spans[1].0;
+    let lift = begin_tab_lift(&session, &model, strip, x, strip.y).unwrap();
+    assert_eq!(
+        session.worktrees[0].active_tab, 0,
+        "press does not switch tabs"
+    );
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, x, strip.y),
+        TabLiftRelease::Clicked(1)
+    );
+    assert_eq!(session.worktrees[0].active_tab, 1);
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30],
+        "a click preserves tab order"
+    );
+}
+
+#[test]
+fn tab_drag_release_cancels_after_switching_worktrees() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let make_group = |name: &str| {
+        let mut group = WorktreeGroup::new(name, GroupKind::Home, "/repo");
+        group.tabs = vec![10, 20, 30]
+            .into_iter()
+            .map(|pane| {
+                let mut tab = Tab::new("custom title");
+                tab.center = crate::center::CenterTree::Leaf(pane);
+                tab.focused_pane = pane;
+                tab
+            })
+            .collect();
+        group
+    };
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![make_group("app/home"), make_group("app/other")],
+        active: 0,
+    };
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    session.active = 1;
+
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[1]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+}
+
+#[test]
 fn center_tab_spans_use_display_width_for_wide_leaf() {
     // Regression: the tab-strip cluster used chars().count() to advance past
     // the worktree label. A width-2 (CJK) leaf has char count 3 but display
