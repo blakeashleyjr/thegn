@@ -72,6 +72,37 @@ The database SHALL function as a cache and resurrection layer, and git MUST rema
 - **THEN** it restores the prior workspace/worktree/tab/pane context (including
   pane working directories) from the DB, reconciled against git's actual state
 
+### Requirement: Unchanged glyph cache rows do not write
+
+The warm-start glyph cache SHALL skip an upsert when a worktree's serialized
+glyph row is identical to the stored row, preserving the existing row and its
+fetch timestamp without producing a database write.
+
+#### Scenario: Hydration observes an unchanged glyph row
+
+- **WHEN** a clean hydration produces the same serialized glyph row already in
+  the cache
+- **THEN** the cache row and its fetch timestamp remain unchanged and SQLite
+  records no row change
+
+### Requirement: Unchanged My Work cache payloads do not write
+
+The scheduled My Work refresh SHALL skip an upsert when a scope's serialized
+feed is identical to its stored payload, preserving the row and its fetch
+timestamp. A changed payload, including a transition to an empty feed, SHALL
+replace the cached value.
+
+#### Scenario: Scheduled refresh returns the same feed
+
+- **WHEN** a scheduled refresh returns the same serialized feed already stored
+- **THEN** the cache row and its fetch timestamp remain unchanged and SQLite
+  records no row change
+
+#### Scenario: Scheduled refresh removes all work items
+
+- **WHEN** a scheduled refresh changes a non-empty feed to an empty feed
+- **THEN** the stored feed becomes empty so stale work items are cleared
+
 ### Requirement: Test isolation of state
 
 Any test or benchmark that opens the DB or spawns the host SHALL isolate `XDG_STATE_HOME` so it MUST NOT read or mutate the user's real session state.
