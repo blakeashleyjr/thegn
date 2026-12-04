@@ -1481,6 +1481,13 @@
       "changes": [
         "hidden-app-tiles-cost-nothing"
       ]
+    },
+    {
+      "issue": "THE-3072",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3072-tab-strip-overflow"
+      ]
     }
   ]
 }

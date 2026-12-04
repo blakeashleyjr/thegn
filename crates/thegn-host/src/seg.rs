@@ -13,6 +13,7 @@
 //! viz primitives (blocks, braille, box drawing) are width-1.
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::cell::{CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
@@ -282,12 +283,14 @@ impl Seg {
 /// terminals.
 pub(crate) fn take_cols(s: &str, max: usize) -> &str {
     let mut used = 0usize;
-    for (i, ch) in s.char_indices() {
-        let w = ch.width().unwrap_or(0);
+    let mut start = 0;
+    for grapheme in Graphemes::new(s) {
+        let w = UnicodeWidthStr::width(grapheme);
         if used + w > max {
-            return &s[..i];
+            return &s[..start];
         }
         used += w;
+        start += grapheme.len();
     }
     s
 }
@@ -844,6 +847,7 @@ mod tests {
         // A wide glyph straddling the boundary is dropped, not split.
         assert_eq!(take_cols("\u{4f60}\u{597d}", 2), "\u{4f60}");
         assert_eq!(take_cols("\u{4f60}\u{597d}", 1), ""); // 你 needs 2, won't split
+        assert_eq!(take_cols("👩‍💻x", 2), "👩‍💻");
     }
 
     #[test]

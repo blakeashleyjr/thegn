@@ -1938,6 +1938,334 @@ fn center_tabs_show_worktree_label_and_chips() {
 }
 
 #[test]
+fn tab_layout_keeps_full_titles_when_everything_fits() {
+    let titles = vec!["editor".into(), "shell".into()];
+    let chips = layout_tab_chips(&titles, 0, 17);
+    assert_eq!(
+        chips
+            .iter()
+            .map(|chip| chip.text.as_str())
+            .collect::<Vec<_>>(),
+        ["editor", "shell"]
+    );
+    assert!(chips.iter().all(|chip| chip.tab_index.is_some()));
+}
+
+#[test]
+fn tab_layout_shrinks_longest_titles_first_and_stops_at_minimum_width() {
+    let titles = vec!["thunderbird-mail-bridge".into(), "short-tab-name".into()];
+    let chips = layout_tab_chips(&titles, 1, 36);
+    assert!(
+        UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str())
+    );
+    assert_eq!(chips[1].text, titles[1]);
+
+    let long_titles = vec!["abcdefghijklmnopqrst".into(), "zyxwvutsrqponmlkjihg".into()];
+    let minimum = layout_tab_chips(&long_titles, 0, 21);
+    assert_eq!(
+        UnicodeWidthStr::width(minimum[0].text.as_str()),
+        TAB_TITLE_MIN_CELLS
+    );
+    assert_eq!(
+        UnicodeWidthStr::width(minimum[1].text.as_str()),
+        TAB_TITLE_MIN_CELLS
+    );
+}
+
+#[test]
+fn tab_layout_keeps_shortened_titles_distinguishable() {
+    let titles = vec![
+        "abcdefghij".into(),
+        "sameXendz".into(),
+        "sameYendz".into(),
+        "same…ndz".into(),
+    ];
+    let chips = layout_tab_chips(&titles, 0, 46);
+    assert_eq!(chips.len(), 4);
+    assert_ne!(chips[1].text, chips[3].text);
+    assert_ne!(chips[2].text, chips[3].text);
+    assert!(UnicodeWidthStr::width(chips[0].text.as_str()) < 10);
+}
+
+#[test]
+fn tab_layout_uses_active_shrink_when_inactive_shortening_collides() {
+    let titles = vec!["abcdefghij".into(), "sameXendz".into(), "same…ndz".into()];
+    let chips = layout_tab_chips(&titles, 0, 34);
+    assert_eq!(chips.len(), 3);
+    assert!(chips[0].text.len() < titles[0].len());
+    assert_eq!(chips[1].text, "sameXendz");
+    assert_eq!(chips[2].text, "same…ndz");
+}
+
+#[test]
+fn tab_layout_restores_full_active_title_when_window_controls_fit() {
+    let titles = vec!["abcdefghijk".into(), "abcdefgh".into(), "ijklmnop".into()];
+    let chips = layout_tab_chips(&titles, 0, 16);
+    let active = chips.iter().find(|chip| chip.tab_index == Some(0)).unwrap();
+    assert_eq!(active.text, titles[0]);
+    assert!(chips.iter().any(|chip| chip.overflow_target.is_some()));
+}
+
+#[test]
+fn tab_layout_window_keeps_active_tab_visible_past_the_right_edge() {
+    let titles = (0..6)
+        .map(|i| format!("long-tab-title-{i}"))
+        .collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 5, 24);
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(5)));
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.tab_index.is_none() && chip.text.starts_with('‹'))
+    );
+}
+
+#[test]
+fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
+    let titles = (0..7)
+        .map(|i| format!("long-tab-title-{i}"))
+        .collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 3, 24);
+    assert!(chips.iter().any(|chip| chip.text == "‹3"));
+    assert!(chips.iter().any(|chip| chip.text == "3›"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+}
+
+#[test]
+fn tab_layout_measures_cjk_and_emoji_by_terminal_cells() {
+    let titles = vec!["界面🙂工作台-remote".into(), "日本語-🚀-terminal".into()];
+    let chips = layout_tab_chips(&titles, 1, 28);
+    assert!(chips.iter().all(|chip| chip.width <= 28));
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 28));
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+}
+
+#[test]
+fn tab_layout_overflow_widths_use_actual_cells_and_keep_emoji_graphemes() {
+    let titles = vec!["界界界界界界界界界".into(), "👩‍💻abcdefghijk".into()];
+    let chips = layout_tab_chips(&titles, 1, 13);
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 13));
+    let emoji = chips.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    assert!(emoji.text.contains("👩‍💻"), "{:?}", emoji.text);
+    assert_eq!(
+        emoji.width,
+        UnicodeWidthStr::width(emoji.text.as_str()) + if emoji.padded { 2 } else { 0 }
+    );
+}
+
+#[test]
+fn tab_layout_handles_a_very_long_untrusted_title_on_a_narrow_strip() {
+    let title = format!("{}tail", "x".repeat(65_536));
+    let chips = layout_tab_chips(std::slice::from_ref(&title), 0, 12);
+    assert_eq!(chips.len(), 1);
+    assert!(chips[0].width <= 12);
+    assert_ne!(chips[0].text, title);
+}
+
+#[test]
+fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
+    let titles = vec![
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+        "xyzabcdefghi".into(),
+    ];
+    let thirteen = layout_tab_chips(&titles, 1, 13);
+    assert!(thirteen.iter().any(|chip| chip.overflow_target.is_some()));
+    assert!(thirteen.iter().any(|chip| chip.text == "+2"));
+    assert!(thirteen.last().unwrap().x + thirteen.last().unwrap().width <= 13);
+
+    let one = layout_tab_chips(&titles, 1, 1);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].width, 1);
+    assert!(!one[0].padded);
+}
+
+#[test]
+fn tab_layout_overflow_fit_and_position_share_the_exact_gap_budget() {
+    let titles = vec![
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+        "xyzabcdefghi".into(),
+    ];
+    let at_boundary = layout_tab_chips(&titles, 0, 24);
+    assert_eq!(at_boundary.len(), 3);
+    assert_eq!(
+        at_boundary.last().unwrap().x + at_boundary.last().unwrap().width,
+        24
+    );
+    let one_short = layout_tab_chips(&titles, 0, 23);
+    assert!(one_short.last().unwrap().x + one_short.last().unwrap().width <= 23);
+}
+
+#[test]
+fn tab_overflow_controls_are_actionable_and_respect_reserved_boundaries() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: (0..6).map(|i| format!("long-title-{i}")).collect(),
+        active_tab: 3,
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            glyph: 'P',
+            label: "pin".into(),
+        }],
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 48,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let control = chips
+        .iter()
+        .find(|chip| chip.overflow_target.is_some())
+        .unwrap();
+    assert_eq!(
+        center_tab_action(&model, strip, control.x, strip.y),
+        Some(crate::element::ElementAction::TabOverflow(
+            control.overflow_target.unwrap()
+        ))
+    );
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = (0..6)
+        .map(|pane| {
+            let mut tab = Tab::new("tab");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    assert!(
+        begin_tab_lift(&session, &model, strip, control.x, strip.y,).is_none(),
+        "overflow controls must not arm a tab drag"
+    );
+    assert_eq!(
+        center_tab_action(&model, strip, strip_chip_end(&model, strip), strip.y),
+        None
+    );
+    assert_eq!(
+        pin_chip_hit(&model, strip, pin_chips_start(&model, strip)),
+        Some(1)
+    );
+    assert_eq!(
+        center_tab_wheel_target(
+            &model,
+            strip,
+            strip_chip_end(&model, strip),
+            strip.y,
+            false,
+            1
+        ),
+        None,
+        "wheel routing stops before the env and pin cells"
+    );
+    assert_eq!(
+        center_tab_wheel_target(&model, strip, control.x, strip.y, false, 2),
+        Some(5)
+    );
+}
+
+#[test]
+fn tab_hover_input_resolves_abbreviated_chip_to_full_title() {
+    let model = FrameModel {
+        tabs: vec![
+            "flash-openwrt-cudy-tr3000".into(),
+            "thunderbird-mail-bridge".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 30,
+        rows: 1,
+    };
+    let chip = strip_chip_layout(&model, strip)
+        .into_iter()
+        .find(|chip| chip.tab_index == Some(1))
+        .unwrap();
+    assert_ne!(chip.text, model.tabs[1]);
+    assert_eq!(
+        center_tab_hover_title(&model, strip, chip.x, strip.y),
+        Some(model.tabs[1].as_str())
+    );
+    assert_eq!(
+        center_tab_hover_title(&model, strip, strip_chip_end(&model, strip), strip.y),
+        None
+    );
+}
+
+#[test]
+fn tab_hover_status_tracks_entries_movements_and_exit_without_clobbering_status() {
+    let mut status = "saved status".to_string();
+    let mut hover = TabHoverState::default();
+    assert!(hover.update(&mut status, Some("long full title")));
+    assert_eq!(status, "long full title");
+    assert!(hover.update(&mut status, Some("another title")));
+    assert_eq!(status, "another title");
+    assert!(hover.update(&mut status, None));
+    assert_eq!(status, "saved status");
+
+    hover.update(&mut status, Some("long full title"));
+    status = "unrelated update".into();
+    hover.update(&mut status, None);
+    assert_eq!(status, "unrelated update");
+}
+
+#[test]
+fn tab_paint_hit_testing_and_drag_spans_share_the_abbreviated_layout() {
+    let model = FrameModel {
+        tabs: vec![
+            "flash-openwrt-cudy-tr3000".into(),
+            "thunderbird-mail-bridge".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 36,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let painted = lines(&surface).remove(0);
+    let chips = strip_chip_layout(&model, strip);
+    let tab_spans = strip_chip_spans(&model, strip);
+
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+    assert!(chips
+        .last()
+        .is_some_and(|chip| chip.x + chip.width <= strip_chip_end(&model, strip)));
+    assert_eq!(
+        tab_spans.len(),
+        chips.iter().filter(|chip| chip.tab_index.is_some()).count()
+    );
+    for (x, width, index) in tab_spans {
+        assert_eq!(center_tab_hit(&model, strip, x), Some(index));
+        let chip = chips
+            .iter()
+            .find(|chip| chip.tab_index == Some(index))
+            .unwrap();
+        assert_eq!(chip.width, width);
+        let rendered: String = painted.chars().skip(x).take(width).collect();
+        assert_eq!(rendered, format!(" {} ", chip.text));
+    }
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(1));
+    let dragged = lines(&surface).remove(0);
+    assert!(dragged.contains(chips[0].text.as_str()));
+}
+
+#[test]
 fn center_tab_insertion_hit_testing_covers_edges_gaps_and_outside() {
     let model = FrameModel {
         tabs: vec!["1".into(), "2".into(), "3".into()],
@@ -1986,7 +2314,12 @@ fn center_tab_insertion_includes_clipped_tabs_and_reserved_strip_columns() {
         rows: 1,
     };
     let spans = strip_chip_spans(&model, strip);
-    assert_eq!(spans.len(), 2, "third chip is clipped");
+    assert_eq!(
+        spans.len(),
+        2,
+        "window includes two tabs and a trailing count chip"
+    );
+    assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
     assert_eq!(center_tab_insertion_index(&model, strip, 10), Some(3));
 
     let reserved = FrameModel {
@@ -2016,6 +2349,91 @@ fn center_tab_insertion_includes_clipped_tabs_and_reserved_strip_columns() {
         .find(|x| pin_chip_hit(&reserved, reserved_strip, *x) == Some(1))
         .expect("pin chip has a hit cell");
     assert_eq!(pin_chip_hit(&reserved, reserved_strip, pin_x), Some(1));
+}
+
+#[test]
+fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let make_session = || {
+        let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+        group.tabs = [10, 20, 30]
+            .into_iter()
+            .map(|pane| {
+                let mut tab = Tab::new("custom title");
+                tab.center = crate::center::CenterTree::Leaf(pane);
+                tab.focused_pane = pane;
+                tab
+            })
+            .collect();
+        Session {
+            id: "/repo".into(),
+            worktrees: vec![group],
+            active: 0,
+        }
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 14,
+        rows: 1,
+    };
+
+    let model = FrameModel {
+        tabs: vec![
+            "long-title-0".into(),
+            "long-title-1".into(),
+            "long-title-2".into(),
+        ],
+        active_tab: 2,
+        ..FrameModel::default()
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(spans[0].2, 2, "window hides the prefix");
+    assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
+    let mut session = make_session();
+    session.worktrees[0].active_tab = 2;
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    let mut surface = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 2, Some(0));
+    assert!(lines(&surface)[0].contains(crate::caps::active_glyphs().box_v));
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, 0, strip.y),
+        TabLiftRelease::Moved
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [30, 10, 20]
+    );
+
+    let model = FrameModel {
+        active_tab: 0,
+        ..model
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, strip.cols - 1),
+        Some(3)
+    );
+    let mut session = make_session();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, strip.cols - 1, strip.y),
+        TabLiftRelease::Moved
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [20, 30, 10]
+    );
 }
 
 #[test]
