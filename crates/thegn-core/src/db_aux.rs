@@ -2630,10 +2630,18 @@ impl WorktreeAuxStore for Db {
             r#"INSERT INTO issue_links(worktree_path,issue_id,linked_at)
                VALUES(?1,?2,?3)
                ON CONFLICT(worktree_path,issue_id) DO UPDATE SET
-                 linked_at=?3, provider=NULL, account=NULL"#,
+                 linked_at=?3"#,
             params![worktree_path, issue_id, util::now()],
         )?;
         Ok(())
+    }
+
+    fn link_issue_if_absent(&self, worktree_path: &str, issue_id: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at) VALUES(?1,?2,?3) ON CONFLICT(worktree_path,issue_id) DO NOTHING",
+            params![worktree_path, issue_id, util::now()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Remove a worktree↔issue association.
@@ -2685,6 +2693,85 @@ impl WorktreeAuxStore for Db {
             ],
         )?;
         Ok(())
+    }
+
+    fn link_issue_ref_if_absent(
+        &self,
+        worktree_path: &str,
+        issue_ref: &crate::issue::IssueRef,
+    ) -> Result<bool> {
+        issue_ref
+            .validate()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let changed = self.conn().execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at,provider,account) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(worktree_path,issue_id) DO NOTHING",
+            params![worktree_path, issue_ref.id, util::now(), issue_ref.provider, issue_ref.account],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn replace_issue_link_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        issue_ref: &crate::issue::IssueRef,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        issue_ref
+            .validate()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=?2,account=?3 WHERE worktree_path=?4 AND issue_id=?5 AND provider=?6 AND account=?7",
+                params![util::now(), issue_ref.provider, issue_ref.account, worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=?2,account=?3 WHERE worktree_path=?4 AND issue_id=?5 AND provider IS NULL AND account IS NULL",
+                params![util::now(), issue_ref.provider, issue_ref.account, worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
+    fn replace_issue_link_legacy_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=NULL,account=NULL WHERE worktree_path=?2 AND issue_id=?3 AND provider=?4 AND account=?5",
+                params![util::now(), worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=NULL,account=NULL WHERE worktree_path=?2 AND issue_id=?3 AND provider IS NULL AND account IS NULL",
+                params![util::now(), worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
+    fn unlink_issue_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "DELETE FROM issue_links WHERE worktree_path=?1 AND issue_id=?2 AND provider=?3 AND account=?4",
+                params![worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "DELETE FROM issue_links WHERE worktree_path=?1 AND issue_id=?2 AND provider IS NULL AND account IS NULL",
+                params![worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
     }
 
     fn linked_issue_refs(
@@ -2740,10 +2827,10 @@ impl WorktreeAuxStore for Db {
             "SELECT l.worktree_path, l.issue_id, l.provider, l.account, l.linked_at
              FROM issue_links l
              LEFT JOIN worktrees w ON w.worktree=l.worktree_path
-             WHERE w.repo_path=?1 OR l.worktree_path=?2
+             WHERE w.repo_path=?1 OR l.worktree_path=?2 OR l.worktree_path=?3
              ORDER BY l.linked_at DESC",
         )?;
-        let rows = stmt.query_map(params![repo_root, active_worktree], |row| {
+        let rows = stmt.query_map(params![repo_root, active_worktree, repo_root], |row| {
             let worktree = row.get::<_, String>(0)?;
             let id = row.get::<_, String>(1)?;
             let provider = row.get::<_, Option<String>>(2)?;
@@ -2751,13 +2838,15 @@ impl WorktreeAuxStore for Db {
             let linked_at = row.get::<_, i64>(4)?;
             let issue_ref = match (provider, account) {
                 (Some(provider), Some(account)) => Some(
-                    crate::issue::IssueRef::new(provider, account, id.clone()).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
+                    crate::issue::IssueRef::new(provider, account, id.clone()).map_err(
+                        |error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        },
+                    )?,
                 ),
                 (None, None) => None,
                 (None, Some(_)) => {
@@ -2777,7 +2866,13 @@ impl WorktreeAuxStore for Db {
             };
             Ok((worktree, id, issue_ref, linked_at))
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut links = Vec::new();
+        for row in rows {
+            if let Ok(link) = row {
+                links.push(link);
+            }
+        }
+        Ok(links)
     }
 
     // --- reflog-undo bookkeeping (which resets are OURS, per worktree) ------

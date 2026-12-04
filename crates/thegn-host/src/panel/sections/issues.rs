@@ -198,7 +198,12 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if let Some(id) = ctx.ui.issues_detail.as_deref() {
         let load = ctx.ui.issues_detail_loaded.as_ref().filter(|l| l.id == id);
         let fetched = load.and_then(|l| l.detail.as_ref().ok());
-        let cached = ctx.model.panel.tracker_issues.iter().find(|i| i.id == id);
+        let cached = ctx
+            .model
+            .panel
+            .tracker_issues
+            .iter()
+            .find(|i| i.id == id && i.account == ctx.ui.issues_detail_account);
         if let Some(issue) = fetched.map(|d| &d.issue).or(cached) {
             return detail_page(ctx, issue, load);
         }
@@ -276,7 +281,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     );
 
     for (i, issue) in issues.iter().enumerate() {
-        let linked = data.tracker_links.contains(&issue.id);
+        let linked = linked_for_identity(data, issue);
         let selected = i == cursor;
 
         // Compact: `● ABC-123 Title…` (⊘ when blocked)
@@ -621,7 +626,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     // Build right column (detail for cursor issue).
     let detail_rows: Vec<Vec<Seg>> = if let Some(issue) = issues.get(cursor) {
-        issue_detail_segs(issue, &data.tracker_links, detail_w)
+        issue_detail_segs(issue, linked_for_identity(data, issue), detail_w)
     } else {
         vec![vec![seg(g2(), "select an issue".to_string())]]
     };
@@ -666,28 +671,29 @@ fn detail_page(
         ])),
         rule(),
     ];
-    for segs in issue_header_segs(issue, &data.tracker_links, w) {
+    for segs in issue_header_segs(issue, linked_for_identity(data, issue), w) {
         rows.push(PanelRow::plain(Line::segs(segs)));
     }
-    if let Some((_, _, link_ref, linked_at)) = data.tracker_link_metadata.iter().find(
-        |(path, id, _, _)| path == &data.tracker_link_worktree && id == &issue.id,
-    ) {
+    if let Some((_, _, link_ref, linked_at)) = data
+        .tracker_link_metadata
+        .iter()
+        .find(|(path, id, _, _)| path == &data.tracker_link_worktree && id == &issue.id)
+    {
         rows.push(PanelRow::plain(Line::segs(vec![
             seg(g2(), "linked account  ".to_string()),
             seg(
                 f(),
                 link_ref
                     .as_ref()
-                    .map(|identity| identity.account.as_str())
-                    .unwrap_or("legacy/unscoped")
-                    .to_string(),
+                    .map(|identity| display_cell(&identity.account))
+                    .unwrap_or_else(|| "legacy/unscoped".into()),
             ),
         ])));
         rows.push(PanelRow::plain(Line::segs(vec![
             seg(g2(), "linked at  ".to_string()),
             seg(
                 f(),
-                chrono::DateTime::from_timestamp_millis(*linked_at)
+                chrono::DateTime::from_timestamp(*linked_at, 0)
                     .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
                     .unwrap_or_else(|| "unknown".into()),
             ),
@@ -802,8 +808,8 @@ fn markdown_rows(body: &str, w: usize, max_lines: usize) -> Vec<PanelRow> {
     rows
 }
 
-fn issue_detail_segs(issue: &Issue, links: &[String], w: usize) -> Vec<Vec<Seg>> {
-    let mut out = issue_header_segs(issue, links, w);
+fn issue_detail_segs(issue: &Issue, linked: bool, w: usize) -> Vec<Vec<Seg>> {
+    let mut out = issue_header_segs(issue, linked, w);
 
     // Body (first 3 lines)
     if let Some(body) = &issue.body {
@@ -822,7 +828,7 @@ fn issue_detail_segs(issue: &Issue, links: &[String], w: usize) -> Vec<Vec<Seg>>
 
 /// Title, state/priority, assignees, labels, branch, account and link marker —
 /// the fields shared by the side detail pane and the `↵` detail page.
-fn issue_header_segs(issue: &Issue, links: &[String], w: usize) -> Vec<Vec<Seg>> {
+fn issue_header_segs(issue: &Issue, linked: bool, w: usize) -> Vec<Vec<Seg>> {
     let mut out: Vec<Vec<Seg>> = Vec::new();
 
     // Title (bold)
@@ -871,12 +877,15 @@ fn issue_header_segs(issue: &Issue, links: &[String], w: usize) -> Vec<Vec<Seg>>
     if let Some(account) = &issue.account {
         out.push(vec![
             seg(g2(), "account  ".to_string()),
-            seg(f(), display_clip(account, w.saturating_sub(9))),
+            seg(
+                f(),
+                display_clip(&display_cell(account), w.saturating_sub(9)),
+            ),
         ]);
     }
 
     // Linked marker
-    if links.contains(&issue.id) {
+    if linked {
         out.push(vec![seg(
             hue(Hue::Green),
             "◈ linked to this worktree".to_string(),
@@ -884,6 +893,15 @@ fn issue_header_segs(issue: &Issue, links: &[String], w: usize) -> Vec<Vec<Seg>>
     }
 
     out
+}
+
+fn linked_for_identity(data: &crate::panel::PanelData, issue: &Issue) -> bool {
+    let identity = thegn_core::issue::IssueRef::of(issue);
+    data.tracker_link_metadata
+        .iter()
+        .any(|(path, id, stored, _)| {
+            path == &data.tracker_link_worktree && id == &issue.id && stored == &identity
+        })
 }
 
 /// ` [team THE]` / ` [all teams]` when more than one team is loaded, so the
@@ -1596,6 +1614,64 @@ mod tests {
     }
 
     #[test]
+    fn detail_page_renders_link_timestamp_as_unix_seconds() {
+        let mut model = detail_fixture();
+        let issue = &mut model.panel.tracker_issues[0];
+        issue.provider = "linear".into();
+        issue.account = Some("home".into());
+        model.panel.tracker_link_worktree = "/repo".into();
+        model.panel.tracker_link_metadata = vec![(
+            "/repo".into(),
+            issue.id.clone(),
+            thegn_core::issue::IssueRef::of(issue),
+            1_700_000_000,
+        )];
+        let ui = crate::panel::PanelUi {
+            open: Section::Issues,
+            issues_detail: Some("linear:THE-7".into()),
+            issues_detail_account: Some("home".into()),
+            ..Default::default()
+        };
+        let text = rendered_text(&content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 60,
+            rows: 40,
+        }));
+        assert!(text.contains("linked account  home"), "{text}");
+        assert!(text.contains("linked at  2023-11-14 22:13 UTC"), "{text}");
+    }
+
+    #[test]
+    fn issue_detail_selection_keeps_same_id_accounts_distinct() {
+        let mut home = issue("linear:AGE-67", IssuePriority::High, IssueStatus::Todo, "");
+        home.provider = "linear".into();
+        home.account = Some("home".into());
+        home.title = "home account issue".into();
+        let mut work = home.clone();
+        work.account = Some("work".into());
+        work.title = "work account issue".into();
+        let model = crate::chrome::FrameModel {
+            panel: panel_with(vec![home, work]),
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Issues,
+            issues_detail: Some("linear:AGE-67".into()),
+            issues_detail_account: Some("work".into()),
+            ..Default::default()
+        };
+        let text = rendered_text(&content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 60,
+            rows: 40,
+        }));
+        assert!(text.contains("work account issue"), "{text}");
+        assert!(!text.contains("home account issue"), "{text}");
+    }
+
+    #[test]
     fn fetched_detail_shows_comments_and_drops_stale_loads() {
         let model = detail_fixture();
         let mut ui = crate::panel::PanelUi {
@@ -1603,6 +1679,20 @@ mod tests {
             issues_detail: Some("linear:THE-7".into()),
             ..Default::default()
         };
+        let mut other_account_ui = crate::panel::PanelUi {
+            issues_detail: Some("linear:THE-7".into()),
+            issues_detail_account: Some("work".into()),
+            ..Default::default()
+        };
+        assert!(!crate::handlers::tracker::apply_detail(
+            &mut other_account_ui,
+            crate::panel::IssueDetailLoad {
+                id: "linear:THE-7".into(),
+                account: Some("home".into()),
+                detail: Err("stale account result".into()),
+            },
+        ));
+        assert!(other_account_ui.issues_detail_loaded.is_none());
         let mut fetched = model.panel.tracker_issues[0].clone();
         fetched.title = "fresh title".into();
         let detail = thegn_core::issue::IssueDetail {
@@ -1617,12 +1707,14 @@ mod tests {
         };
         let stale = crate::panel::IssueDetailLoad {
             id: "linear:THE-8".into(),
+            account: None,
             detail: Ok(detail.clone()),
         };
         assert!(!crate::handlers::tracker::apply_detail(&mut ui, stale));
         assert!(ui.issues_detail_loaded.is_none());
         let load = crate::panel::IssueDetailLoad {
             id: "linear:THE-7".into(),
+            account: None,
             detail: Ok(detail),
         };
         assert!(crate::handlers::tracker::apply_detail(&mut ui, load));
@@ -1641,6 +1733,7 @@ mod tests {
 
         ui.issues_detail_loaded = Some(crate::panel::IssueDetailLoad {
             id: "linear:THE-7".into(),
+            account: None,
             detail: Err("tracker http: 503".into()),
         });
         let text = rendered_text(&content(&SectionCtx {

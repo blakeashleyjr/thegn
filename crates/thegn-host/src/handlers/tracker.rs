@@ -296,12 +296,25 @@ fn cycle_issue_project(ctx: &mut TrackerCtx<'_>) {
 /// While a detail page is open the keys act on that issue, not on whatever
 /// row the hidden list cursor has drifted to.
 fn cursor_issue(ctx: &TrackerCtx) -> Option<thegn_core::issue::Issue> {
-    if let Some(id) = ctx.panel_ui.issues_detail.as_deref()
-        && let Some(issue) = ctx.model.panel.tracker_issues.iter().find(|i| i.id == id)
-    {
-        return Some(issue.clone());
+    if let Some(id) = ctx.panel_ui.issues_detail.as_deref() {
+        return detail_cursor_issue(
+            &ctx.model.panel.tracker_issues,
+            id,
+            ctx.panel_ui.issues_detail_account.as_deref(),
+        );
     }
     crate::panel::sections::issues::issue_at_cursor(&ctx.model.panel, ctx.panel_ui).cloned()
+}
+
+fn detail_cursor_issue(
+    issues: &[thegn_core::issue::Issue],
+    id: &str,
+    account: Option<&str>,
+) -> Option<thegn_core::issue::Issue> {
+    issues
+        .iter()
+        .find(|issue| issue.id == id && issue.account.as_deref() == account)
+        .cloned()
 }
 
 /// Enter on the Issues section: open (or close) the detail page of the cursor
@@ -309,6 +322,7 @@ fn cursor_issue(ctx: &TrackerCtx) -> Option<thegn_core::issue::Issue> {
 /// (description, comments) from the tracker off-loop.
 pub(crate) fn toggle_detail(ctx: &mut TrackerCtx) {
     if ctx.panel_ui.issues_detail.take().is_some() {
+        ctx.panel_ui.issues_detail_account = None;
         ctx.panel_ui.issues_detail_loaded = None;
         ctx.model.status = "Closed issue details".into();
         return;
@@ -316,6 +330,7 @@ pub(crate) fn toggle_detail(ctx: &mut TrackerCtx) {
     if let Some(issue) = cursor_issue(ctx) {
         ctx.model.status = format!("Details for {} — ↵ closes", issue.number);
         ctx.panel_ui.issues_detail = Some(issue.id.clone());
+        ctx.panel_ui.issues_detail_account = issue.account.clone();
         ctx.panel_ui.issues_detail_loaded = None;
         spawn_detail_fetch(ctx, issue);
     }
@@ -352,6 +367,7 @@ fn spawn_detail_fetch(ctx: &TrackerCtx, issue: thegn_core::issue::Issue) {
         };
         let load = crate::panel::IssueDetailLoad {
             id: issue.id,
+            account: issue.account,
             detail,
         };
         if let Err(error) = tx.send(crate::hydrate::RefreshKind::IssueDetail(Box::new(load))) {
@@ -369,7 +385,9 @@ pub(crate) fn apply_detail(
     panel_ui: &mut crate::panel::PanelUi,
     load: crate::panel::IssueDetailLoad,
 ) -> bool {
-    if panel_ui.issues_detail.as_deref() != Some(load.id.as_str()) {
+    if panel_ui.issues_detail.as_deref() != Some(load.id.as_str())
+        || panel_ui.issues_detail_account != load.account
+    {
         return false;
     }
     panel_ui.issues_detail_loaded = Some(load);
@@ -389,6 +407,7 @@ fn cycle_team(ctx: &mut TrackerCtx) {
 }
 
 pub(crate) const ISSUE_LINK_CONFIRM_TAG: &str = "issue-link";
+pub(crate) const ISSUE_LINK_REMOVE_TAG: &str = "issue-unlink";
 
 fn issue_link_prompt(
     issue: &thegn_core::issue::Issue,
@@ -405,12 +424,16 @@ fn issue_link_prompt(
         format!("Tracker account: {account}"),
     ];
     if !account_known {
-        lines.push("Warning: this account has no links in this repository.".into());
+        lines.push(
+            "Warning: account may belong to another workspace; no links in this repository.".into(),
+        );
     }
-    if let Some(team) = crate::panel::sections::issues::team_key(&issue.number) {
-        if !team_known {
-            lines.push(format!("Warning: team {team} has no links for this account."));
-        }
+    if let Some(team) = crate::panel::sections::issues::team_key(&issue.number)
+        && !team_known
+    {
+        lines.push(format!(
+            "Warning: team {team} may belong to another workspace; no links for this account."
+        ));
     }
     lines
 }
@@ -447,19 +470,59 @@ pub(crate) fn confirm_issue_link(
     refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: &TerminalWaker,
 ) -> bool {
-    let Ok((worktree, id, issue_ref)) = serde_json::from_str::<(
+    let Ok((worktree, id, issue_ref, expected_exists, expected)) = serde_json::from_str::<(
         String,
         String,
+        Option<thegn_core::issue::IssueRef>,
+        bool,
         Option<thegn_core::issue::IssueRef>,
     )>(arg) else {
         return false;
     };
+    if issue_ref
+        .as_ref()
+        .is_some_and(|issue_ref| issue_ref.id != id)
+    {
+        return false;
+    }
     let refresh_tx = refresh_tx.clone();
     let waker = waker.clone();
     crate::db_task::persist(move |db| {
-        let result = match &issue_ref {
-            Some(issue_ref) => db.link_issue_ref(&worktree, issue_ref),
-            None => db.link_issue(&worktree, &id),
+        let result = match (&issue_ref, expected_exists, &expected) {
+            (Some(issue_ref), true, expected) => db
+                .replace_issue_link_ref_if_matches(&worktree, &id, issue_ref, expected.as_ref())
+                .and_then(|changed| {
+                    if changed {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("link changed since confirmation")
+                    }
+                }),
+            (Some(issue_ref), false, _) => db
+                .link_issue_ref_if_absent(&worktree, issue_ref)
+                .and_then(|changed| {
+                    if changed {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("link changed since confirmation")
+                    }
+                }),
+            (None, true, expected) => db
+                .replace_issue_link_legacy_if_matches(&worktree, &id, expected.as_ref())
+                .and_then(|changed| {
+                    if changed {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("link changed since confirmation")
+                    }
+                }),
+            (None, false, _) => db.link_issue_if_absent(&worktree, &id).and_then(|changed| {
+                if changed {
+                    Ok(())
+                } else {
+                    anyhow::bail!("link changed since confirmation")
+                }
+            }),
         };
         if let Err(error) = result {
             tracing::debug!(target: "thegn::db", %error, "issue link update failed");
@@ -482,6 +545,47 @@ pub(crate) fn confirm_issue_link(
     true
 }
 
+pub(crate) fn confirm_issue_unlink(
+    arg: &str,
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: &TerminalWaker,
+) -> bool {
+    let Ok((worktree, id, expected)) =
+        serde_json::from_str::<(String, String, Option<thegn_core::issue::IssueRef>)>(arg)
+    else {
+        return false;
+    };
+    let refresh_tx = refresh_tx.clone();
+    let waker = waker.clone();
+    crate::db_task::persist(move |db| {
+        let result = db.unlink_issue_ref_if_matches(&worktree, &id, expected.as_ref());
+        match result {
+            Ok(true) => {
+                crate::hydrate_tracker::send_tracker_toast(
+                    &refresh_tx,
+                    &waker,
+                    format!("Unlinked {id}"),
+                    thegn_core::notification::Priority::Info,
+                );
+                pulse_model_refresh(refresh_tx, waker);
+            }
+            Ok(false) => crate::hydrate_tracker::send_tracker_toast(
+                &refresh_tx,
+                &waker,
+                format!("Issue link changed since confirmation: {id}"),
+                thegn_core::notification::Priority::Alert,
+            ),
+            Err(error) => crate::hydrate_tracker::send_tracker_toast(
+                &refresh_tx,
+                &waker,
+                format!("Issue link update failed: {error}"),
+                thegn_core::notification::Priority::Alert,
+            ),
+        }
+    });
+    true
+}
+
 /// `l` on the Issues section: unlink an existing association, or ask for
 /// confirmation before creating one.
 pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
@@ -489,9 +593,10 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
         ctx.model.status = "Cannot link an issue without an active worktree".into();
         return;
     };
-    if !matches!(group.kind, crate::session::GroupKind::Home | crate::session::GroupKind::Worktree)
-        || group.path.is_empty()
-        || !Path::new(&group.path).is_dir()
+    if !matches!(
+        group.kind,
+        crate::session::GroupKind::Home | crate::session::GroupKind::Branch
+    ) || group.path.is_empty()
     {
         ctx.model.status = "Cannot link an issue without an active worktree".into();
         return;
@@ -516,16 +621,29 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
             let refresh_tx = ctx.refresh_tx.clone();
             let waker = ctx.waker.clone();
             let status = format!("Unlinking {id}…");
+            let expected = existing.clone().unwrap_or(None);
             crate::db_task::persist(move |db| {
-                if let Err(error) = db.unlink_issue(&wt_str, &id) {
-                    tracing::debug!(target: "thegn::db", %error, "issue link update failed");
-                    crate::hydrate_tracker::send_tracker_toast(
-                        &refresh_tx,
-                        &waker,
-                        format!("Issue link update failed: {error}"),
-                        thegn_core::notification::Priority::Alert,
-                    );
-                    return;
+                match db.unlink_issue_ref_if_matches(&wt_str, &id, expected.as_ref()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::hydrate_tracker::send_tracker_toast(
+                            &refresh_tx,
+                            &waker,
+                            format!("Issue link changed since it was loaded: {id}"),
+                            thegn_core::notification::Priority::Alert,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(target: "thegn::db", %error, "issue link update failed");
+                        crate::hydrate_tracker::send_tracker_toast(
+                            &refresh_tx,
+                            &waker,
+                            format!("Issue link update failed: {error}"),
+                            thegn_core::notification::Priority::Alert,
+                        );
+                        return;
+                    }
                 }
                 crate::hydrate_tracker::send_tracker_toast(
                     &refresh_tx,
@@ -540,39 +658,126 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
             let main = group.kind == crate::session::GroupKind::Home;
             let (account_known, team_known) =
                 link_history_matches(&ctx.model.panel.tracker_link_metadata, &issue);
-            match serde_json::to_string(&(wt_str, id.clone(), link_ref)) {
+            let expected_identity = existing.clone().flatten();
+            match serde_json::to_string(&(
+                wt_str.clone(),
+                id.clone(),
+                link_ref,
+                already_linked,
+                expected_identity,
+            )) {
                 Ok(arg) => {
                     let replacing = already_linked;
                     let title = if replacing {
-                        format!("Replace link for {}?", issue.number)
+                        format!(
+                            "Replace link for {}?",
+                            thegn_core::pipeline_report::display_cell(&issue.number)
+                        )
                     } else if main {
-                        format!("Link {} to main?", issue.number)
+                        format!(
+                            "Link {} to main?",
+                            thegn_core::pipeline_report::display_cell(&issue.number)
+                        )
                     } else {
-                        format!("Link {} to worktree?", issue.number)
+                        format!(
+                            "Link {} to worktree?",
+                            thegn_core::pipeline_report::display_cell(&issue.number)
+                        )
                     };
-                    let mut lines = issue_link_prompt(
-                        &issue,
-                        &wt,
-                        main,
-                        account_known,
-                        team_known,
-                    );
-                    if let Some(existing_identity) = existing.flatten() {
+                    let mut lines = issue_link_prompt(&issue, &wt, main, account_known, team_known);
+                    if let Some(existing_identity) = existing.clone().flatten() {
                         lines.insert(
                             0,
-                            format!("Existing link account: {}", existing_identity.account),
+                            format!(
+                                "Existing link account: {}",
+                                thegn_core::pipeline_report::display_cell(
+                                    &existing_identity.account
+                                )
+                            ),
                         );
                     }
+                    for line in &mut lines {
+                        if let Some(value) = line.strip_prefix("Path: ") {
+                            *line = format!(
+                                "Path: {}",
+                                thegn_core::pipeline_report::display_cell(value)
+                            );
+                        } else if let Some(value) = line.strip_prefix("Tracker account: ") {
+                            *line = format!(
+                                "Tracker account: {}",
+                                thegn_core::pipeline_report::display_cell(value)
+                            );
+                        } else if let Some(value) = line.strip_prefix("Warning: team ") {
+                            *line = format!(
+                                "Warning: team {}",
+                                thegn_core::pipeline_report::display_cell(value)
+                            );
+                        }
+                    }
                     let first_line = lines.remove(0);
-                    let menu = crate::menu::confirm_menu_default_cancel(
-                        title,
-                        first_line,
-                        ISSUE_LINK_CONFIRM_TAG,
-                        arg,
-                    )
-                    .with_body_lines(lines);
+                    let menu = if replacing {
+                        let remove_arg = serde_json::to_string(&(
+                            wt_str,
+                            id.clone(),
+                            existing.clone().unwrap_or(None),
+                        ));
+                        match remove_arg {
+                            Ok(remove_arg) => crate::menu::MenuOverlay::new_with_default(
+                                crate::menu::MenuKindTag::Confirm,
+                                title,
+                                vec![
+                                    crate::menu::MenuItem {
+                                        key: Some('r'),
+                                        label: "replace stored account".into(),
+                                        note: None,
+                                        choice: crate::menu::MenuChoice::Confirm {
+                                            tag: ISSUE_LINK_CONFIRM_TAG,
+                                            arg,
+                                        },
+                                        danger: true,
+                                    },
+                                    crate::menu::MenuItem {
+                                        key: Some('u'),
+                                        label: "unlink stored association".into(),
+                                        note: None,
+                                        choice: crate::menu::MenuChoice::Confirm {
+                                            tag: ISSUE_LINK_REMOVE_TAG,
+                                            arg: remove_arg,
+                                        },
+                                        danger: true,
+                                    },
+                                    crate::menu::MenuItem {
+                                        key: Some('n'),
+                                        label: "cancel".into(),
+                                        note: None,
+                                        choice: crate::menu::MenuChoice::Dismiss,
+                                        danger: false,
+                                    },
+                                ],
+                                2,
+                            )
+                            .with_body_lines(std::iter::once(first_line).chain(lines)),
+                            Err(error) => {
+                                tracing::debug!(%error, "could not encode issue unlink confirmation");
+                                ctx.model.status =
+                                    "Could not prepare issue-link confirmation".into();
+                                return;
+                            }
+                        }
+                    } else {
+                        crate::menu::confirm_menu_default_cancel(
+                            title,
+                            first_line,
+                            ISSUE_LINK_CONFIRM_TAG,
+                            arg,
+                        )
+                        .with_body_lines(lines)
+                    };
                     *ctx.active_menu = Some(menu);
-                    ctx.model.status = format!("Confirm linking {id}");
+                    ctx.model.status = format!(
+                        "Confirm linking {}",
+                        thegn_core::pipeline_report::display_cell(&id)
+                    );
                 }
                 Err(error) => {
                     tracing::debug!(%error, "could not encode issue-link confirmation");

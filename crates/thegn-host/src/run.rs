@@ -21668,6 +21668,23 @@ async fn event_loop<T: Terminal>(
                                 continue;
                             }
                             if let menu::MenuChoice::Confirm {
+                                tag: crate::handlers::tracker::ISSUE_LINK_REMOVE_TAG,
+                                arg,
+                            } = &choice
+                            {
+                                if crate::handlers::tracker::confirm_issue_unlink(
+                                    arg,
+                                    &refresh_tx,
+                                    &waker,
+                                ) {
+                                    model.status = "Unlinking issue…".into();
+                                } else {
+                                    model.status = "Issue-unlink confirmation was invalid".into();
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            if let menu::MenuChoice::Confirm {
                                 tag: "usage-network",
                                 ..
                             } = &choice
