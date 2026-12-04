@@ -2353,7 +2353,6 @@ impl Db {
               value TEXT,
               PRIMARY KEY (scope, key)
             );
-            -- Switch/panel-resolve hot path: worktree lookup keyed by the tab.
             CREATE INDEX IF NOT EXISTS idx_worktrees_session_tab
               ON worktrees (session_name, tab_name);
             -- v7: reflog undo bookkeeping — the reset targets WE wrote, so the

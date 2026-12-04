@@ -23,8 +23,7 @@ fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
            attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), brief_path TEXT,
            priority INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL
          );
-         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);
-         PRAGMA user_version=124;",
+         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);",
     )
     .unwrap();
     drop(conn);
