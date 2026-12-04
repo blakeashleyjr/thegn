@@ -12,8 +12,8 @@
 //! same way standalone runs drive it: [`pump`] folds async results delivered
 //! via a [`ChangeHook`] (wired to the host's `TerminalWaker`), [`render`]
 //! paints a ratatui buffer, and [`bridge::blit`] copies that buffer into the
-//! termwiz surface. Apps lazy-start on first focus and only the focused tile
-//! renders; unfocused running tiles still pump so their chip badges stay live.
+//! termwiz surface. Apps lazy-start on first focus; only the focused tile
+//! renders and pumps.
 //!
 //! This module is the host-side machinery (the bridge, the input translator,
 //! the slot bookkeeping, and the live-`Palette` → [`tg_kit::Theme`] converter).
@@ -142,6 +142,9 @@ pub struct AppSlot {
     /// The last visibility told to the tile (`None` until first told), so
     /// [`AppHost::sync_visibility`] only calls `on_visible` on a change.
     visible_told: Option<bool>,
+    /// Shared with the tile's async change hook so hidden results cannot wake
+    /// the host loop.
+    change_wake_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The last focus state told to the tile. The initial hidden state is
     /// recorded without sending a focus-loss callback.
     focus_told: Option<bool>,
@@ -167,6 +170,7 @@ impl AppSlot {
             label: label.into(),
             state: SlotState::Unloaded,
             visible_told: None,
+            change_wake_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             focus_told: None,
             last_size: None,
             plugin_binding: None,
@@ -191,6 +195,8 @@ impl AppSlot {
 
 impl Drop for AppSlot {
     fn drop(&mut self) {
+        self.change_wake_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         if let SlotState::Running(tile) = &mut self.state
             && let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tile.shutdown();
@@ -505,6 +511,7 @@ impl AppHost {
             focus_applied = true;
         }
         changed |= self.active != previous_active || before_ids != after_ids || focus_applied;
+        self.sync_change_wake_gate();
         changed
     }
 
@@ -622,6 +629,16 @@ impl AppHost {
     /// synchronized by `sync_visibility` on the next loop turn.
     pub fn set_active(&mut self, target: ActiveApp) {
         self.active = target;
+        self.sync_change_wake_gate();
+    }
+
+    fn sync_change_wake_gate(&self) {
+        for (index, slot) in self.slots.iter().enumerate() {
+            slot.change_wake_enabled.store(
+                self.active == ActiveApp::Tile(index),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
     }
 
     /// Deliver a key event to the active tile. Returns whether a tile owned it.
@@ -640,6 +657,8 @@ impl AppHost {
             tg_kit::InputResult::Consumed => slot.last_buf = None,
             tg_kit::InputResult::Exit => {
                 slot.last_buf = None;
+                slot.change_wake_enabled
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -703,6 +722,8 @@ impl AppHost {
             if tile.handle_input(tg_kit::InputEvent::Paste(text.to_owned()))
                 == tg_kit::InputResult::Exit
             {
+                slot.change_wake_enabled
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -734,6 +755,8 @@ impl AppHost {
                 continue;
             };
             let visible = active == ActiveApp::Tile(i);
+            slot.change_wake_enabled
+                .store(visible, std::sync::atomic::Ordering::Release);
             if visible {
                 if slot.visible_told != Some(true) {
                     slot.visible_told = Some(true);
@@ -767,7 +790,7 @@ impl AppHost {
         };
         let mut active_dirty = false;
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.id.starts_with("plugin:") {
+            if Some(i) != active_idx || !slot.id.starts_with("plugin:") {
                 continue;
             }
             if let SlotState::Running(tile) = &mut slot.state {
@@ -791,7 +814,7 @@ impl AppHost {
         };
         let mut active_dirty = false;
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.id != "observe" {
+            if Some(i) != active_idx || slot.id != "observe" {
                 continue;
             }
             if let SlotState::Running(tile) = &mut slot.state {
@@ -843,6 +866,7 @@ pub fn start_slot_tile(
     app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
     waker: &termwiz::terminal::TerminalWaker,
     cfg: &thegn_core::config::Config,
+    visible: bool,
 ) -> bool {
     // Plugin ids have no registry builder; sync_plugins installs them as Running.
     if slot.id.starts_with("plugin:") {
@@ -850,8 +874,15 @@ pub fn start_slot_tile(
     }
     match registry::builder(&slot.id) {
         Some(b) => {
+            slot.change_wake_enabled
+                .store(visible, std::sync::atomic::Ordering::Release);
             let generation = crate::chrome::palette_generation();
-            let hook = app_change_hook(app_tx, idx, waker);
+            let hook = app_change_hook(
+                app_tx,
+                idx,
+                waker,
+                slot.change_wake_enabled.clone(),
+            );
             record_build_result_at_generation(
                 slot,
                 (b.build)(hook, cfg, tokio::runtime::Handle::current()),
@@ -906,12 +937,25 @@ fn app_change_hook(
     app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
     idx: usize,
     waker: &termwiz::terminal::TerminalWaker,
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> tg_kit::ChangeHook {
     let tx = app_tx.clone();
     let wk = waker.clone();
-    std::sync::Arc::new(move || {
+    let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
         let _ = tx.send(idx); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+    });
+    visibility_gated_change_hook(enabled, hook)
+}
+
+fn visibility_gated_change_hook(
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hook: tg_kit::ChangeHook,
+) -> tg_kit::ChangeHook {
+    std::sync::Arc::new(move || {
+        if enabled.load(std::sync::atomic::Ordering::Acquire) {
+            hook();
+        }
     })
 }
 
@@ -1471,6 +1515,78 @@ mod tests {
                 "visible:false",
             ]
         );
+    }
+
+    #[test]
+    fn hidden_change_hook_does_not_queue_a_host_wake() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let enabled = std::sync::Arc::new(AtomicBool::new(false));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let hook = visibility_gated_change_hook(enabled.clone(), hook);
+
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        enabled.store(true, Ordering::Release);
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        enabled.store(false, Ordering::Release);
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct PumpCountTile(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AppTile for PumpCountTile {
+        fn id(&self) -> &str {
+            "plugin:test:app"
+        }
+        fn title(&self) -> String {
+            "test".into()
+        }
+        fn pump(&mut self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn wants_redraw(&self) -> bool {
+            false
+        }
+        fn handle_input(&mut self, _ev: tg_kit::InputEvent) -> tg_kit::InputResult {
+            tg_kit::InputResult::Ignored
+        }
+        fn render(&mut self, _area: tg_kit::ratatui::layout::Rect, _buf: &mut Buffer) {}
+    }
+
+    #[test]
+    fn hidden_plugin_tile_is_not_pumped() {
+        let pumps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = AppSlot::new("plugin:test:app", "test");
+        slot.state = SlotState::Running(Box::new(PumpCountTile(pumps.clone())));
+        let mut host = AppHost::new(vec![slot]);
+
+        assert!(!host.pump_plugins());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.set_active(ActiveApp::Tile(0));
+        assert!(host.pump_plugins());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hidden_observe_tile_is_not_pumped() {
+        let pumps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = AppSlot::new("observe", "Observe");
+        slot.state = SlotState::Running(Box::new(PumpCountTile(pumps.clone())));
+        let mut host = AppHost::new(vec![slot]);
+
+        assert!(!host.pump_observe());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.set_active(ActiveApp::Tile(0));
+        assert!(host.pump_observe());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

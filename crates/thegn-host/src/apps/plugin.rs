@@ -73,6 +73,9 @@ pub(crate) struct AppState {
     pub view: Option<AppView>,
     pub writer: Option<SessionWriter>,
     pub background: bool,
+    /// Whether this app tab is currently shown by the host. Request timeout
+    /// deadlines are dormant while hidden and are checked when it is shown.
+    pub visible: bool,
     pub timeout: Duration,
     pub session: Option<crate::plugins::SessionGen>,
     pub epoch: u64,
@@ -90,6 +93,7 @@ impl AppState {
             view: None,
             writer: None,
             background,
+            visible: false,
             timeout: Duration::from_secs(15),
             session: None,
             epoch: 0,
@@ -187,6 +191,9 @@ impl AppState {
         true
     }
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if !self.visible {
+            return None;
+        }
         self.requests
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -267,6 +274,7 @@ pub(crate) struct PluginTile {
     ui: UiEngine,
     epoch: u64,
     dirty: bool,
+    visible: bool,
     area: Rect,
     recovery_open: bool,
     recovery_selected: usize,
@@ -290,6 +298,7 @@ impl PluginTile {
             ui: UiEngine::new(theme),
             epoch: 0,
             dirty: true,
+            visible: false,
             area: Rect::default(),
             recovery_open: false,
             recovery_selected: 0,
@@ -561,6 +570,10 @@ impl AppTile for PluginTile {
                     .remove(&self.surface);
             }
             self.shared = shared;
+            self.shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .visible = self.visible;
             self.surface = surface;
             self.label = label;
             self.dirty = true;
@@ -817,6 +830,11 @@ impl AppTile for PluginTile {
         self.send(AppEvent::Focus { focused });
     }
     fn on_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .visible = visible;
         let background = self
             .shared
             .lock()
@@ -969,6 +987,40 @@ mod tests {
     #[test]
     fn next_deadline_is_none_when_nothing_is_pending() {
         assert_eq!(AppState::new(false).next_deadline(), None);
+    }
+
+    #[test]
+    fn hidden_plugin_app_request_deadline_is_dormant_until_shown() {
+        let mut state = AppState::new(false);
+        state.session = Some(1);
+        state.track_test_pending(request());
+        let mut tile = tile(state);
+
+        assert_eq!(
+            tile.shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .next_deadline(),
+            None,
+            "a hidden plugin tile must not add a host poll deadline"
+        );
+        tile.on_visible(true);
+        assert!(
+            tile.shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .next_deadline()
+                .is_some(),
+            "showing the tile restores its pending request deadline"
+        );
+        tile.on_visible(false);
+        assert_eq!(
+            tile.shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .next_deadline(),
+            None
+        );
     }
 
     #[test]

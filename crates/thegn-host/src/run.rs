@@ -7115,8 +7115,9 @@ async fn ensure_app_loaded(
     if !matches!(app_host.slots[i].state, crate::apps::SlotState::Unloaded) {
         return true;
     }
+    let visible = app_host.active == target;
     let slot = &mut app_host.slots[i];
-    crate::apps::start_slot_tile(slot, i, app_tx, waker, current_config)
+    crate::apps::start_slot_tile(slot, i, app_tx, waker, current_config, visible)
 }
 
 // === media control (optional [media] feature) ==============================

@@ -237,6 +237,7 @@ mod tests {
             }
         }
         assert!(active_settled, "active plugin app context must settle");
+        app_host.sync_visibility();
         for _ in 0..3 {
             assert!(!sync(
                 &mut app_host,

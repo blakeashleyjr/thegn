@@ -1780,6 +1780,19 @@
       "summary": "Sprites model_credentials grant, destroy proof, exec deadline, close snapshot and literal search default; live checks open."
     },
     {
+      "change": "hidden-app-tiles-cost-nothing",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-04",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3058",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Hidden app tiles do not add host pumps, timeout deadlines, or Observe wakeups."
+    },
+    {
       "change": "hide-credentials-in-standard-sandbox",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
