@@ -33,8 +33,9 @@ use thegn_core::store::NotificationStore;
 use thegn_svc::provider::Provider;
 
 /// Probe cadence while a thegn client is attached (every hydrate pass runs in
-/// one).
-const ATTACHED_INTERVAL: Duration = Duration::from_secs(60);
+/// one). Keep periodic health reads bounded; exec stream ends still probe at
+/// once through the event hook.
+const ATTACHED_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Probe cadence with no client attached (a headless producer).
 const DETACHED_INTERVAL: Duration = Duration::from_secs(300);
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn cadence_and_lifetime_tables() {
-        assert_eq!(cadence(true), Duration::from_secs(60));
+        assert_eq!(cadence(true), Duration::from_secs(300));
         assert_eq!(cadence(false), Duration::from_secs(300));
         assert_eq!(
             lifetime_left_secs(Some(NOW - 3_000_000), 3600, NOW),
@@ -511,12 +512,25 @@ mod tests {
     }
 
     #[test]
+    fn attached_probe_policy_caps_steady_sampling_at_twelve_per_hour() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new((0..12).map(|_| probe("boot-a", 1_000)).collect());
+        let mut schedule = Schedule::default();
+        let t = target("running");
+        for elapsed_secs in (0..3600).step_by(5) {
+            let now_ms = NOW + (elapsed_secs as i64 * 1000);
+            visit(&db, &fake, &mut schedule, &t, true, now_ms);
+        }
+        assert_eq!(*fake.calls.borrow(), 12);
+    }
+
+    #[test]
     fn schedule_throttles_and_backs_off() {
         let mut s = Schedule::default();
         assert!(s.due("k", NOW));
         s.sampled("k", NOW, ATTACHED_INTERVAL);
-        assert!(!s.due("k", NOW + 59_000));
-        assert!(s.due("k", NOW + 60_000));
+        assert!(!s.due("k", NOW + 299_000));
+        assert!(s.due("k", NOW + 300_000));
         s.failed("k", NOW);
         assert!(!s.due("k", NOW + 299_000));
         assert!(s.due("k", NOW + 300_000));
@@ -556,7 +570,7 @@ mod tests {
             visit(&db, &fake, &mut schedule, &t, true, NOW + 1_000),
             Visit::NotDue
         );
-        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 61_000)
+        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
         else {
             panic!("expected a sample");
         };
@@ -581,7 +595,7 @@ mod tests {
         assert_eq!(unread[0].worktree_path, "/wt");
         assert!(unread[0].message.contains("likely out of memory"));
         // The same boot again raises nothing new.
-        let Visit::Sampled(again) = visit(&db, &fake, &mut schedule, &t, true, NOW + 130_000)
+        let Visit::Sampled(again) = visit(&db, &fake, &mut schedule, &t, true, NOW + 600_000)
         else {
             panic!("expected a sample");
         };
@@ -613,7 +627,7 @@ mod tests {
             &mut schedule,
             &target("running"),
             true,
-            NOW + 90_000,
+            NOW + 300_000,
         ) else {
             panic!("expected a sample");
         };
@@ -679,7 +693,10 @@ mod tests {
                 .any(|m| m == "sprite reaches its maximum lifetime in 10m")
         );
         // The next visit re-reads the same log tail and the same lifetime.
-        visit(&db, &fake, &mut schedule, &t, true, NOW + 60_000);
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000),
+            Visit::Sampled(vec![])
+        );
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
     }
 
