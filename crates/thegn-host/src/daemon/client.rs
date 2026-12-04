@@ -378,6 +378,7 @@ fn scope_mismatch_error(socket: &str, actual: &str) -> anyhow::Error {
     anyhow!(
         "pane daemon socket {socket} belongs to a different state directory (reported scope {actual})"
     )
+    .context("thegn-refusal:foreign-daemon-scope")
 }
 
 enum SpawnWait {

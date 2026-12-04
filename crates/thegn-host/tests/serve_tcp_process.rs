@@ -394,6 +394,10 @@ fn cli_serve_refuses_an_invalid_configured_browser_bundle_before_listening() {
         let mut stderr = String::new();
         std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr).unwrap();
         assert!(stderr.contains(diagnostic), "startup diagnostic: {stderr}");
+        assert!(
+            !stderr.contains(&path.to_string_lossy().to_string()),
+            "startup diagnostic omits the configured path: {stderr}"
+        );
         let mut stdout_pipe = child.child.stdout.take().unwrap();
         let mut stdout = String::new();
         std::io::Read::read_to_string(&mut stdout_pipe, &mut stdout).unwrap();

@@ -352,9 +352,29 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         "API_KEY={} secret=file:{} Authorization: Bearer {} GET https://user:{}@build-host-1.example/path\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
         sentinels[0], sentinels[1], sentinels[2], sentinels[3], sentinels[4]
     );
-    let log_path = diagnostics_dir.join("thegn.log");
-    fs::write(&log_path, thegn_core::log_redact::redact_text(&event))
-        .expect("write redacted diagnostic log event");
+    let log_dir = diagnostics_dir.join("logs");
+    fs::create_dir_all(&log_dir).expect("create isolated log directory");
+    let log_path = log_dir.join("thegn.log");
+    let config_dir = state_root.join(".config/thegn");
+    fs::create_dir_all(&config_dir).expect("create isolated config directory");
+    fs::write(
+        config_dir.join("config.toml"),
+        format!("[log]\ndir = {:?}\n", log_dir),
+    )
+    .expect("configure isolated log sink");
+    let log_config = thegn_core::config::LogConfig {
+        dir: log_dir.to_string_lossy().into_owned(),
+        file: true,
+        ..Default::default()
+    };
+    thegn_core::log_trace::install(thegn_core::log_trace::Role::Host, &log_config);
+    tracing::warn!(raw_event = %event, "security e2e diagnostic event");
+    let historical_log = log_dir.join("thegn-daemon.log");
+    fs::write(
+        &historical_log,
+        format!("historical-marker-3f6\n{event}"),
+    )
+    .expect("seed raw historical log");
 
     let report = thegn_core::diagnostics::CrashReport {
         identity: thegn_core::diagnostics::Identity::default(),
@@ -421,8 +441,15 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         .read_to_end(&mut archive)
         .expect("decompress generated support bundle");
 
+    let bundle_text = String::from_utf8_lossy(&archive);
+    assert!(bundle_text.contains("logs/thegn-daemon.log"));
+    assert!(bundle_text.contains("historical-marker-3f6"));
     let artifacts = [
         ("log", fs::read(log_path).expect("read diagnostic log")),
+        (
+            "historical log",
+            fs::read(historical_log).expect("read raw historical log"),
+        ),
         ("crash report", fs::read(crash_path).expect("read crash report")),
         ("state DB", fs::read(database_path).expect("read state DB")),
         ("support bundle", archive),

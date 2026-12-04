@@ -463,7 +463,7 @@ pub(crate) fn admit_process(
     }
     if hosts_note.is_some() {
         thegn_core::config::config_warn(
-            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry".to_string(),
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry",
         );
     }
     Ok(published)

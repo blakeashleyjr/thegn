@@ -1971,10 +1971,9 @@ fn race_operator_verbs_are_refused_while_a_drain_holds_the_row() {
     );
 
     let clear = f.cli_failing(&["merge", "clear"]);
-    assert!(
-        format!("{}{}", clear.stdout, clear.stderr).contains("claimed by an active drain"),
-        "clear refusal must name the active drain"
-    );
+    assert!(clear.stderr.contains("kept rows claimed by an active drain"), "{}", clear.stderr);
+    assert!(clear.stderr.contains("Clear again after the drain finishes"), "{}", clear.stderr);
+    assert!(!clear.stderr.contains(&wt), "clear diagnostic must omit the worktree path: {}", clear.stderr);
     assert_eq!(
         row_state(&f),
         held,

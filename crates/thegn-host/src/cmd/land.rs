@@ -408,7 +408,7 @@ pub fn run(
             },
         )
         .err()
-            .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
+        .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
     };
     match outcome {
         AttemptOutcome::Landed {
@@ -889,7 +889,7 @@ mod land_tracking_tests {
 
 #[cfg(test)]
 mod landed_row_tests {
-    use super::{TrustedGateAudit, persist_landed_row};
+    use super::{LandedRowFacts, TrustedGateAudit, persist_landed_row};
     use std::path::Path;
     use thegn_core::db::Db;
     use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};

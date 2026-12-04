@@ -9833,11 +9833,7 @@ args = ["--verbose"]
         assert_eq!(
             lines
                 .iter()
-                .map(|line| {
-                    line.split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                })
+                .map(|line| line.split_whitespace().next().unwrap_or_default())
                 .collect::<Vec<_>>(),
             ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
         );
@@ -11154,7 +11150,7 @@ args = ["--verbose"]
             None,
             &serde_json::json!([{
                 "source": "env",
-                "name": "example-host",
+                "name": "example",
                 "transport": "ssh",
                 "dtach": "absent",
                 "mosh_server": "absent",

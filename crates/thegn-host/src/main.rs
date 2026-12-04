@@ -1123,79 +1123,34 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
 }
 
 /// Keep implementation details from an error chain out of the terminal while
-/// retaining the safe staged-dispatch refusal used by operators to reconcile a
-/// failed row.
+/// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
-    for (marker, message) in [
-        (
-            "serve.browser_bundle_dir cannot be opened",
-            concat!(
-                "serve.browser_bundle_dir cannot be opened; check the configured ",
-                "browser bundle directory and retry."
-            ),
-        ),
-        (
-            "serve.browser_bundle_dir must name an existing directory",
-            concat!(
-                "serve.browser_bundle_dir must name an existing directory; check the ",
-                "configured browser bundle directory and retry."
-            ),
-        ),
-        (
-            "belongs to a different state directory",
-            concat!(
-                "The pane daemon belongs to a different state directory; select the ",
-                "matching state directory and retry."
-            ),
-        ),
-        (
-            "is being worked by a drain; remove it after the drain finishes",
-            "The merge-queue row is being worked by a drain; remove it after the drain finishes.",
-        ),
-        (
-            "is being worked by a drain; retry it after the drain finishes",
-            "The merge-queue row is being worked by a drain; retry it after the drain finishes.",
-        ),
-        (
-            "merge-queue row is folding, not ready",
-            "The merge-queue row is folding, not ready; wait for the drain to finish.",
-        ),
-        (
-            "daemon allocation lock",
-            "Daemon startup refused: daemon allocation lock is held by another process; retry after it exits.",
-        ),
-        (
-            "existing control socket did not answer the probe",
-            "Daemon startup refused: existing control socket did not answer the probe; inspect the running daemon and retry.",
-        ),
-        (
-            "control socket lock is held by another process",
-            "Daemon startup refused: control socket lock is held by another process; retry after it exits.",
-        ),
-    ] {
-        if chain.iter().any(|cause| cause.contains(marker)) {
-            return message.to_string();
-        }
+    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-open") {
+        return concat!(
+            "serve.browser_bundle_dir cannot be opened; check the configured ",
+            "browser bundle directory and retry."
+        )
+        .to_string();
     }
-    if chain
-        .iter()
-        .any(|cause| cause.contains("unknown configured agent"))
-    {
-        let row = chain.iter().find_map(|cause| {
-            let (_, suffix) = cause.split_once("dispatch ")?;
-            let digits = suffix
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
-                .collect::<String>();
-            (!digits.is_empty() && suffix[digits.len()..].starts_with(" failed")).then_some(digits)
-        });
-        if let Some(row) = row {
-            return format!(
-                "dispatch {row} failed: unknown configured agent; configure the agent and retry."
-            );
-        }
-        return "Unknown configured agent; configure the agent and retry.".to_string();
+    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-not-directory") {
+        return concat!(
+            "serve.browser_bundle_dir must name an existing directory; check the ",
+            "configured browser bundle directory and retry."
+        )
+        .to_string();
+    }
+    if chain.iter().any(|cause| cause == "thegn-refusal:foreign-daemon-scope") {
+        return "The pane daemon belongs to a different state directory; select the matching state directory and retry.".to_string();
+    }
+    if chain.iter().any(|cause| cause == "thegn-refusal:merge-remove-claimed") {
+        return "The merge-queue row is being worked by a drain; remove it after the drain finishes.".to_string();
+    }
+    if chain.iter().any(|cause| cause == "thegn-refusal:merge-retry-claimed") {
+        return "The merge-queue row is being worked by a drain; retry it after the drain finishes.".to_string();
+    }
+    if error.downcast_ref::<crate::merge_ops::ClearKeptClaimed>().is_some() {
+        return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
     }
     "The command could not complete. Check the command options and current daemon state, then retry."
         .to_string()
@@ -1250,43 +1205,45 @@ mod user_error_tests {
     }
 
     #[test]
-    fn stage_unknown_agent_keeps_row_and_safe_cause() {
+    fn dynamic_unknown_agent_detail_uses_the_generic_message() {
         let error = anyhow::anyhow!(
             "dispatch 42 failed: unknown configured agent `/home/foreign-user/SENTINEL_TOKEN`"
         );
         let message = user_error_message(&error);
-        assert_eq!(
-            message,
-            "dispatch 42 failed: unknown configured agent; configure the agent and retry."
-        );
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("foreign-user"));
         assert!(!message.contains("SENTINEL_TOKEN"));
     }
 
     #[test]
     fn safe_refusal_causes_are_preserved_without_paths() {
-        for (cause, expected) in [
+        for (marker, expected) in [
             (
-                concat!(
-                    "pane daemon socket /private/run/daemon.sock belongs to a different ",
-                    "state directory (reported scope secret)"
-                ),
+                "thegn-refusal:foreign-daemon-scope",
                 "belongs to a different state directory",
             ),
             (
-                "/private/worktree is being worked by a drain; remove it after the drain finishes",
+                "thegn-refusal:merge-remove-claimed",
                 "is being worked by a drain; remove it after the drain finishes",
             ),
-            (
-                "merge-queue row is folding, not ready",
-                "merge-queue row is folding, not ready",
-            ),
         ] {
-            let message = user_error_message(&anyhow::anyhow!("{cause}"));
+            let error = anyhow::anyhow!("dynamic detail for /private path").context(marker);
+            let message = user_error_message(&error);
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains("/private"), "{message}");
-            assert!(!message.contains("secret"), "{message}");
         }
+    }
+
+    #[test]
+    fn dynamic_error_detail_cannot_select_a_special_refusal_message() {
+        let error = anyhow::anyhow!(
+            "remote diagnostic mentions unknown configured agent and /private/worktree"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("/private/worktree"));
     }
 }
 

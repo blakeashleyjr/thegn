@@ -412,8 +412,17 @@ mod tests {
         let source_addr = source.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = source.accept().unwrap();
-            let mut request = [0; 2048];
-            socket.read_exact(&mut request).unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while request.len() < 8192 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).unwrap();
+                assert!(read > 0, "redirect fixture received the HTTP request headers");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            assert!(
+                request.windows(4).any(|window| window == b"\r\n\r\n"),
+                "redirect fixture request headers stay bounded"
+            );
             write!(
                 socket,
                 "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

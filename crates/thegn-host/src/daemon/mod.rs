@@ -1215,7 +1215,8 @@ fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
         .spawn(move || {
             let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
             let result = result.map_err(|error| error.kind());
-            drop(tx.send(result));
+            // The receiver may have reached its deadline before this probe finished.
+            let _send_result = tx.send(result);
             LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
         });
     if spawned.is_err() {
@@ -1455,14 +1456,16 @@ fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let path = std::fs::canonicalize(configured)
-        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))?;
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))
+        .map_err(|error| error.context("thegn-refusal:browser-bundle-open"))?;
     let metadata = std::fs::metadata(&path)
         .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
     if !metadata.is_dir() {
-        anyhow::bail!(
+        return Err(anyhow::anyhow!(
             "serve.browser_bundle_dir must name an existing directory: {}",
             path.display()
-        );
+        )
+        .context("thegn-refusal:browser-bundle-not-directory"));
     }
     Ok(Some(path))
 }

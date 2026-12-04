@@ -323,8 +323,8 @@ pub(crate) fn terminal_launch_spec(
     terminal_launch_spec_for_group(cfg, connection, sandbox_backend, "terminal")
 }
 
-/// Group-aware terminal spec builder so a refusal identifies the actual
-/// standalone terminal in the halt remediation text.
+/// Group-aware terminal spec builder used by production terminal launches so a
+/// refusal identifies the actual standalone terminal in halt remediation text.
 pub(crate) fn terminal_launch_spec_for_group(
     cfg: &thegn_core::config::Config,
     connection: &str,
