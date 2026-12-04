@@ -187,6 +187,11 @@ impl PtyBacklog {
         };
         let generation = q.front().map(|(generation, _)| *generation).unwrap_or(0);
         let max = max.max(1);
+        // Keep a sole chunk as the slice storage, even when `out` retained
+        // capacity from an earlier coalesced slice. Only multi-chunk slices
+        // need the reusable coalescing buffer.
+        let coalescing = q.front().is_some_and(|(_, chunk)| chunk.len() < max)
+            && q.get(1).is_some_and(|(next, _)| *next == generation);
         while out.len() < max {
             if q.front().is_some_and(|(next, _)| *next != generation) {
                 break;
@@ -200,8 +205,9 @@ impl PtyBacklog {
                 q.push_front((generation, rest));
             }
             self.total -= chunk.len();
-            if out.is_empty() && out.capacity() == 0 {
+            if !coalescing {
                 *out = chunk;
+                break;
             } else {
                 out.extend_from_slice(&chunk);
             }
@@ -2330,17 +2336,45 @@ mod tests {
     fn backlog_slice_reuses_the_coalescing_buffer_capacity() {
         let mut b = PtyBacklog::default();
         let mut scratch = Vec::new();
-        b.push(1, b"first chunk".to_vec());
+        b.push(1, b"first ".to_vec());
+        b.push(1, b"chunk".to_vec());
         let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
         assert_eq!(generation, 0);
         assert_eq!(scratch, b"first chunk");
         let capacity = scratch.capacity();
+        let storage = scratch.as_ptr();
 
-        b.push(1, b"next chunk".to_vec());
+        b.push(1, b"next ".to_vec());
+        b.push(1, b"chunk".to_vec());
         let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
         assert_eq!(generation, 0);
         assert_eq!(scratch, b"next chunk");
         assert_eq!(scratch.capacity(), capacity, "the next slice reuses storage");
+        assert_eq!(scratch.as_ptr(), storage, "the coalescing allocation is reused");
+    }
+
+    #[test]
+    fn backlog_drain_preserves_later_single_chunk_storage() {
+        let mut backlog = PtyBacklog::default();
+        let first = vec![1u8; 1024];
+        let second = vec![2u8; 8 * 1024];
+        let second_ptr = second.as_ptr();
+        backlog.push(1, first);
+        backlog.push(2, second);
+        let mut seen = Vec::new();
+
+        let pass = drain_backlog_work(
+            &mut backlog,
+            16 * 1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, _| seen.push((id, bytes.as_ptr(), bytes.len())),
+            || false,
+        );
+
+        assert_eq!(pass.fed_panes, vec![1, 2]);
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[1], (2, second_ptr, 8 * 1024));
     }
 
     #[test]
