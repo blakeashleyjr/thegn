@@ -5,10 +5,24 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 
 fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, profile: bool) {
-    let before_refusal = fixture.snapshot();
+    let mut before_refusal = fixture.snapshot();
+    if profile {
+        // Named-profile startup prepares its private THEGN_DIR before command
+        // dispatch. That bootstrap is part of profile selection, not a write
+        // by the refused config inspection command.
+        before_refusal.retain(|path, _| {
+            path != Path::new("app") && !path.starts_with("app/profiles")
+        });
+    }
     assert_fifo_source_refused(fixture, args, config, profile);
+    let mut after_refusal = fixture.snapshot();
+    if profile {
+        after_refusal.retain(|path, _| {
+            path != Path::new("app") && !path.starts_with("app/profiles")
+        });
+    }
     assert_eq!(
-        fixture.snapshot(),
+        after_refusal,
         before_refusal,
         "configured command refusal mutated root: {args:?}"
     );

@@ -237,6 +237,7 @@ mod terminal_teardown_tests {
     fn panic_notice_eio_does_not_replace_original_panic() {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([
+                "--exact",
                 "platform::unix::terminal_teardown_tests::panic_notice_eio_child_case",
                 "--nocapture",
             ])
