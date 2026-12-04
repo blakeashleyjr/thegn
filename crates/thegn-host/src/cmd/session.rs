@@ -4088,6 +4088,7 @@ mod issue_snapshot_tests {
             assignees: vec![],
             labels: vec![],
             url: "u".into(),
+            integration_urls: vec![],
             branch_hint: None,
             updated_at_ms: 0,
             project_ids: vec![],

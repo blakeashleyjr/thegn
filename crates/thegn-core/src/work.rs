@@ -145,7 +145,7 @@ impl MyWorkFeed {
             if self.cache_version == 1 && self.issue_scope.is_none() {
                 self.note = append_note(
                     &self.note,
-                    "issues from all accounts · set [issues] accounts in .thegn.toml",
+                    "issues from all teams · set [issues.linear] team_id in .thegn.toml",
                 );
             }
             if let Some(issue_refs) = &self.issue_scope {
@@ -451,8 +451,8 @@ mod spec {
         let feed = MyWorkFeed::from_cache_json(&json).unwrap();
         let scoped = feed.for_scope(Some(&origin), false);
         assert_eq!(scoped.rows.len(), 1);
-        assert!(scoped.note.contains("issues from all accounts"));
-        assert!(scoped.note.contains("[issues] accounts"));
+        assert!(scoped.note.contains("issues from all teams"));
+        assert!(scoped.note.contains("[issues.linear] team_id"));
     }
 
     #[test]

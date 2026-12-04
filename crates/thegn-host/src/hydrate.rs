@@ -6120,7 +6120,7 @@ pub(crate) fn spawn_my_work_refresh(
         if !all && !explicit_issue_selection && issue_scope.is_none() {
             note = append_feed_note(
                 &note,
-                "issues from all accounts · set [issues] accounts in .thegn.toml",
+                "issues from all teams · set [issues.linear] team_id in .thegn.toml",
             );
         }
 

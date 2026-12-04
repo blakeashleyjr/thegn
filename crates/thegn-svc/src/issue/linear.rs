@@ -428,7 +428,10 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
             .unwrap_or_default()
             .nodes
             .into_iter()
-            .map(|attachment| attachment.url)
+            .filter_map(|attachment| {
+                let url = attachment.url.split(['?', '#']).next()?.trim_end_matches('/');
+                (!url.is_empty()).then(|| url.to_string())
+            })
             .collect(),
         branch_hint: li.branch_name,
         updated_at_ms: parse_updated_at(&li.updated_at),
