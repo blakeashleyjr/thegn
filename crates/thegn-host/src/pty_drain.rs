@@ -823,13 +823,18 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         .find(|(_, _, tab)| tab.center.pane_ids().contains(&id))
         .map(|(gi, _, _)| {
             let worktree = ctx.session.worktrees[gi].path.clone();
+            let displayed = ctx
+                .session
+                .active_group()
+                .is_some_and(|group| group.path == worktree);
             let session = ctx.panes.table.get(&id).and_then(|pane| pane.session_id());
             let cols = ctx.panes.table.get(&id).map(|pane| pane.size().1);
-            (worktree, session, cols)
+            (worktree, session, cols, displayed)
         });
-    if let Some((worktree, session, cols)) = preview_meta
+    if let Some((worktree, session, cols, displayed)) = preview_meta
         && !worktree.is_empty()
         && ctx.preview.pane_output(id, &worktree, session, b, cols)
+        && displayed
     {
         *ctx.dirty = true;
     }
@@ -969,11 +974,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
                     "dropped a terminal-query reply ({e}); an inner program may hang"
                 );
             }
-            if ctx.visible.contains(&id) {
-                // Pane-content-only damage: recompose just this pane, not the
-                // chrome (see render_plan).
-                ctx.dirty_panes.insert(id);
-            }
+            mark_visible_pane_damage(ctx.visible, ctx.dirty_panes, id);
         }
     }
     // Private drawer→host control channel (OSC 5379): a file manager whose caps
@@ -996,6 +997,15 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         );
         *ctx.need_relayout = true;
         *ctx.dirty = true;
+    }
+}
+
+/// Record output damage only for panes in the current render projection.
+/// Hidden panes still receive their output in `feed`, but do not schedule a
+/// frame until they become visible.
+fn mark_visible_pane_damage(visible: &HashSet<u32>, dirty_panes: &mut HashSet<u32>, id: u32) {
+    if visible.contains(&id) {
+        dirty_panes.insert(id);
     }
 }
 
@@ -1997,6 +2007,26 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn hidden_pane_output_does_not_schedule_render_damage() {
+        let tree = crate::center::CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 1,
+        };
+        let visible: HashSet<u32> = tree
+            .layout(crate::compositor::Rect::full(80, 24))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut dirty_panes = HashSet::new();
+
+        mark_visible_pane_damage(&visible, &mut dirty_panes, 1);
+        assert!(dirty_panes.is_empty(), "hidden output must not damage the frame");
+
+        mark_visible_pane_damage(&visible, &mut dirty_panes, 2);
+        assert_eq!(dirty_panes, HashSet::from([2]));
+    }
 
     #[test]
     fn pane_output_drain_requires_clipboard_write_consent() {

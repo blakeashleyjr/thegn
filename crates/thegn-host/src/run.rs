@@ -11092,7 +11092,13 @@ async fn event_loop<T: Terminal>(
         // (and per chunk-budget loop), so O(1) lookups beat a linear scan.
         let mut visible: std::collections::HashSet<u32> = session
             .active_tab()
-            .map(|t| t.center.pane_ids().into_iter().collect())
+            .map(|t| {
+                t.center
+                    .layout(chrome.center)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            })
             .unwrap_or_default();
         // The corner overlay pin is not in the active tab's center tree, so fold
         // it into the visible set: its PTY output must dirty `dirty_panes` (the
