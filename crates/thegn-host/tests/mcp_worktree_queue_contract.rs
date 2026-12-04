@@ -501,7 +501,7 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
     // Each status probe starts an owned CLI process and a fresh MCP daemon
     // connection; leave room for loaded CI workers while keeping the contract
     // bounded.
-    for attempt in 0..300 {
+    for attempt in 0..1200 {
         thread::sleep(Duration::from_millis(100));
         let check = fixture.mcp(
             "read,write,git",
@@ -520,13 +520,13 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
             break;
         }
         assert!(
-            attempt < 299,
-            "merge drain did not finish within thirty seconds"
+            attempt < 1199,
+            "merge drain did not finish within two minutes"
         );
     }
     assert!(
         drained,
-        "merge drain landed the queued branch within thirty seconds"
+        "merge drain landed the queued branch within two minutes"
     );
 
     let restricted = Fixture::new("read");

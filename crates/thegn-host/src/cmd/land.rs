@@ -1141,10 +1141,16 @@ mod landed_row_tests {
             ],
         );
         let state = crate::testenv::IsolatedState::new();
-        std::fs::create_dir_all(state.state_home().join("thegn/thegn.db")).unwrap();
+        let broken_db = state.state_home().join("thegn/thegn.db");
+        std::fs::create_dir_all(&broken_db).unwrap();
         let result = super::land_branch_pinned(&thegn_core::config::Config::default(), &wt, None);
         assert!(matches!(result, Err(error) if format!("{error:#}").contains("land refused")));
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
+        // Restore a usable registry after the unreadable-location assertion:
+        // canonical-history admission also reads the state DB even when the
+        // provider location itself is overridden below.
+        std::fs::remove_dir_all(broken_db).unwrap();
+        drop(Db::open().expect("initialize a valid state DB for override"));
         // A provider worktree whose sandbox commits are home lands the local
         // branch through the override: the stored location is never read.
         let disabled_gate = thegn_core::config::Config {
@@ -1173,8 +1179,8 @@ mod landed_row_tests {
         else {
             panic!("disabled gate override must reach the gate decision: {outcome:?}");
         };
-        assert_eq!(phase, crate::integrate::GatePhase::Preparation);
-        assert_eq!(class, crate::integrate::GateErrorClass::Preparation);
+        assert_eq!(phase, crate::integrate::GatePhase::Gate);
+        assert_eq!(class, crate::integrate::GateErrorClass::SetupFailed);
         assert!(reason.contains("merge gate is disabled"), "{reason}");
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
     }

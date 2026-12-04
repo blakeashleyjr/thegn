@@ -5,7 +5,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 
 fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, profile: bool) {
+    let before_refusal = fixture.snapshot();
     assert_fifo_source_refused(fixture, args, config, profile);
+    assert_eq!(
+        fixture.snapshot(),
+        before_refusal,
+        "configured command refusal mutated root: {args:?}"
+    );
     let regular_config = config.with_extension("regular.toml");
     std::fs::write(&regular_config, "").unwrap();
     if profile {
@@ -62,6 +68,7 @@ fn static_commands_skip_config_but_configured_commands_refuse_fifo_sources() {
             "static commands must leave private state unchanged when config is a FIFO"
         );
     }
+    let before_configured_refusals = fixture.snapshot();
     // No FIFO writer is opened. All configured commands refuse the same source
     // kind with a concrete reason, while static commands above never inspect it.
     let configured: &[&[&str]] = &[
@@ -69,12 +76,12 @@ fn static_commands_skip_config_but_configured_commands_refuse_fifo_sources() {
         &["config", "get", "drawer.height"],
     ];
     assert_fifo_source_refused(&mut fixture, configured[0], &config, false);
-    assert_source_refused(&mut fixture, configured[1], &config, false);
     assert_eq!(
         fixture.snapshot(),
-        before,
-        "configured commands mutated root"
+        before_configured_refusals,
+        "configured command FIFO refusal mutated root"
     );
+    assert_source_refused(&mut fixture, configured[1], &config, false);
     fixture.close();
 }
 

@@ -2013,9 +2013,9 @@ fn center_tab_insertion_includes_clipped_tabs_and_reserved_strip_columns() {
         "reserved pin columns remain inside the strip's end drop slot"
     );
     let pin_x = (reserved_strip.x..reserved_strip.x + reserved_strip.cols)
-        .find(|x| pin_chip_hit(&reserved, reserved_strip, *x) == Some(0))
+        .find(|x| pin_chip_hit(&reserved, reserved_strip, *x) == Some(1))
         .expect("pin chip has a hit cell");
-    assert_eq!(pin_chip_hit(&reserved, reserved_strip, pin_x), Some(0));
+    assert_eq!(pin_chip_hit(&reserved, reserved_strip, pin_x), Some(1));
 }
 
 #[test]

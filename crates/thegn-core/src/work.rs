@@ -447,6 +447,7 @@ mod spec {
                 "kind": "issue",
                 "provider": "linear",
                 "number": "THE-1",
+                "title": "",
                 "url": "https://linear.app/acme/issue/THE-1"
             }],
             "note": "",

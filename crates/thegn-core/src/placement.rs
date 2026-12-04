@@ -1095,7 +1095,7 @@ mod tests {
         let ssh_script = concat!(
             "#!/bin/sh\n",
             "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
-            "[ $# -gt 1 ] && shift 2\n",
+            "[ $# -gt 0 ] && shift\n",
             "PATH=''\n",
             "export PATH\n",
             "# Decode ssh's single remote command argument, then run the remote\n",
