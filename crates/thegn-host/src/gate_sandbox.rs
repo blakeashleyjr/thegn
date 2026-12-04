@@ -15,11 +15,12 @@
 //!   it), and every mount the profile brings (caches included);
 //! - never mounted: the repo's main checkout and its `.git` carve-outs.
 //!
-//! Only a local Podman or Docker sandbox with network `none` and no host daemon
-//! socket qualifies. Remote placement runs the gate on another host, and a
-//! bound socket (the Nix daemon, a `[sandbox] mounts` socket or device, or a
-//! mounted `/run`, `/var/run` or `/dev` tree) reaches a host service that the
-//! network boundary does not block.
+//! Only a local bwrap sandbox with network `none` and no host daemon socket
+//! qualifies. OCI containers are refused because their mounts are fixed before
+//! the throwaway gate checkout exists. Remote placement runs the gate on another
+//! host, and a bound socket (the Nix daemon, a `[sandbox] mounts` socket or
+//! device, or a mounted `/run`, `/var/run` or `/dev` tree) reaches a host service
+//! that the network boundary does not block.
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
@@ -95,7 +96,7 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
                     )),
                     None => Ok(GateExec::Sealed(Box::new(spec))),
                 },
-                Some(why) => Err(with_runtime_remedy(why)),
+                Some(why) => Err(why),
             }
         }
         other => {
@@ -108,7 +109,7 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
 /// Add the user actions that resolve a missing or unusable gate runtime.
 fn with_runtime_remedy(reason: String) -> String {
     format!(
-        "{reason}; install Podman or Docker, or set \
+        "{reason}; configure [sandbox] backend = \"bwrap\" (install bubblewrap if needed), or set \
          [merge_queue] gate_sandbox = \"off\" to opt out"
     )
 }
@@ -133,9 +134,10 @@ fn reaches_host_services(host: &str) -> bool {
     })
 }
 
-/// Why `spec` cannot carry the sealed gate, or `None`. Local OCI sandboxes
-/// honour the gate's re-rooted mounts and worktree; remote placements run
-/// elsewhere. The gate runs with no network. Pure.
+/// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
+/// gate's re-rooted mounts and worktree at launch. OCI mounts are fixed when
+/// their container is created, before the gate checkout exists. The gate runs
+/// with no network. Pure.
 fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
     const NIX_DAEMON: &str = "/nix/var/nix/daemon-socket";
     let nix = Path::new(NIX_DAEMON);
@@ -152,18 +154,22 @@ fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
         );
     }
     let profile = spec.backend.profile();
-    if matches!(
-        spec.backend,
-        thegn_core::sandbox::Backend::Podman
-            | thegn_core::sandbox::Backend::PodmanRootful
-            | thegn_core::sandbox::Backend::Docker
-    ) && spec.placement.is_local()
+    if spec.backend.is_oci() {
+        return Some(
+            "the sealed merge gate cannot use OCI backends because container mounts are fixed \
+             before its throwaway workspace exists; configure [sandbox] backend = \
+             \"bwrap\" for the gate (install bubblewrap if needed)"
+                .into(),
+        );
+    }
+    if spec.backend == thegn_core::sandbox::Backend::Bwrap
+        && spec.placement.is_local()
         && spec.network == Network::None
     {
         return None;
     }
     Some(format!(
-        "the sealed merge gate needs a local Podman or Docker sandbox with network none; \
+        "the sealed merge gate needs a local bwrap sandbox with network none; \
          this repo resolves to backend '{}', network '{}'",
         profile.label,
         spec.network.as_str()
@@ -737,29 +743,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_container_sandbox_without_network_carries_the_gate() {
+    fn only_local_bwrap_without_network_carries_the_gate() {
         use thegn_core::placement::{Placement, SshPlacement, TransportKind};
         use thegn_core::sandbox::Backend;
-        let ok = SandboxSpec {
-            backend: Backend::Podman,
-            network: Network::None,
-            ..SandboxSpec::default()
-        };
-        assert_eq!(gate_backend_refusal(&ok), None);
-        let docker = SandboxSpec {
-            backend: Backend::Docker,
-            network: Network::None,
-            ..SandboxSpec::default()
-        };
-        assert_eq!(gate_backend_refusal(&docker), None);
         let bwrap = SandboxSpec {
             backend: Backend::Bwrap,
             network: Network::None,
             ..SandboxSpec::default()
         };
-        let why = gate_backend_refusal(&bwrap).expect("bwrap refused");
-        assert!(why.contains("Podman or Docker"), "{why}");
-        assert!(why.contains("network 'none'"), "{why}");
+        assert_eq!(gate_backend_refusal(&bwrap), None);
+        let docker = SandboxSpec {
+            backend: Backend::Docker,
+            network: Network::None,
+            ..SandboxSpec::default()
+        };
+        let why = gate_backend_refusal(&docker).expect("Docker gate refused");
+        assert!(why.contains("container mounts are fixed"), "{why}");
+        assert!(why.contains("backend = \"bwrap\""), "{why}");
+        let podman = SandboxSpec {
+            backend: Backend::Podman,
+            network: Network::None,
+            ..SandboxSpec::default()
+        };
+        assert!(gate_backend_refusal(&podman).is_some());
         let smol = SandboxSpec {
             backend: Backend::Smol,
             network: Network::None,
@@ -1043,8 +1049,11 @@ mod tests {
 
     #[test]
     fn a_missing_runtime_refusal_names_install_and_opt_out_fixes() {
-        let refusal = with_runtime_remedy("no container runtime is available".into());
-        assert!(refusal.contains("install Podman or Docker"), "{refusal}");
+        let refusal = with_runtime_remedy("no sandbox runtime is available".into());
+        assert!(
+            refusal.contains("configure [sandbox] backend = \"bwrap\""),
+            "{refusal}"
+        );
         assert!(
             refusal.contains("gate_sandbox = \"off\" to opt out"),
             "{refusal}"

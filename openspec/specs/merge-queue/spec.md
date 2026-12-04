@@ -144,12 +144,19 @@ by default and run host gates only when the user explicitly sets
 - **WHEN** a merge gate runs and no `gate_sandbox` value is configured
 - **THEN** the gate, setup and regeneration commands run in the sealed sandbox
 
+#### Scenario: OCI backend cannot mount a not-yet-created gate workspace
+
+- **WHEN** a sealed gate resolves to a local OCI backend
+- **THEN** it is held as an infrastructure error with guidance to install
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`
+
 #### Scenario: No supported local sandbox is available
 
 - **WHEN** a sealed gate cannot resolve or start because no supported local
   runtime is available
 - **THEN** it is held as an infrastructure error with guidance to install
-  Podman or Docker, or explicitly set `gate_sandbox = "off"` to opt out
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`, or set
+  `gate_sandbox = "off"` to opt out
 
 #### Scenario: Host-run gate result is labeled
 

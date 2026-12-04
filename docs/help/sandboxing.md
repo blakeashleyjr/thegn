@@ -32,7 +32,7 @@ kernel).
 `sealed` is the hardened tier. See [[sandbox-security-model]].
 
 **Interactive panes are sandboxed. The merge gate runs sealed by default when
-Podman or Docker is available. Headless `thegn agent run`, queue, and test
+bwrap is configured. Headless `thegn agent run`, queue, and test
 launches run on the host in this alpha.** The ⚠ table in
 [[sandbox-security-model]] lists each launch and its gap.
 
@@ -57,7 +57,7 @@ In plain terms:
   (prek, pre-commit, sccache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
 - **Interactive worktree panes and the merge gate are sandboxed.** The gate
-  runs sealed when Podman or Docker is available. Headless `thegn agent run`,
+  runs sealed with local bwrap. Headless `thegn agent run`,
   the agent queue and Autopilot, tests, lifecycle scripts and language servers
   run on the host in this alpha. The ⚠ table in
   [[sandbox-security-model]] lists each launch.
@@ -531,10 +531,12 @@ the Lead cannot influence.
 ## The merge gate
 
 The merge queue runs `gate_setup_command`, `gate_command` and
-`regenerate_command` in the repo's sealed sandbox by default, using a local
-Podman or Docker runtime. The setting comes from global, trusted-profile or
-trusted workspace configuration; trusted workspace overlays may raise `off`
-to `sealed`, but repo-authored overlays cannot set it. This gate
+`regenerate_command` in the repo's sealed sandbox by default, using local
+bwrap. OCI backends are refused because their mounts are fixed before the
+throwaway gate workspace exists. Configure `[sandbox] backend = "bwrap"` for
+the gate, installing bubblewrap if needed. The setting comes from global,
+trusted-profile or trusted workspace configuration; trusted workspace overlays
+may raise `off` to `sealed`, but repo-authored overlays cannot set it. This gate
 implementation is present, but unattended `merge` autonomy is **not yet
 enabled in this release** pending its security review and live unattended-land
 proof. Not yet verified live. To explicitly run gate commands on the host,
@@ -548,10 +550,10 @@ set `[merge_queue] gate_sandbox = "off"`.
   environment is an allowlist.
 - **Network:** none. A land that needs a download goes red with a log headed
   "sandboxed gate (network: none)" and never lands.
-- **Backend:** local Podman or Docker. A sandbox with the Nix daemon socket or
+- **Backend:** local bwrap. A sandbox with the Nix daemon socket or
   any socket or device mount is refused, so `nix develop` gates cannot run sealed.
 
-If no supported sandbox can start, install Podman or Docker, or set
+If no supported sandbox can start, install bubblewrap or set
 `[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an
 infrastructure hold that asks for approval; it is never run on the host and
 never blamed on the branch. The fold itself stays thegn's own git. An
