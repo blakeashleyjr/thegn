@@ -197,13 +197,18 @@ impl PtyBacklog {
     /// identical to the arbitrary chunking the PTY read already imposes — and
     /// it's what gives the drain deadline its granularity (an unsplittable
     /// 64KB chunk would pin one slice at ~16ms of feed).
-    fn take_tagged_slice(&mut self, id: u32, max: usize) -> (u64, Vec<u8>) {
+    fn take_tagged_slice_into(&mut self, id: u32, max: usize, out: &mut Vec<u8>) -> u64 {
+        out.clear();
         let Some(q) = self.per_pane.get_mut(&id) else {
-            return (0, Vec::new());
+            return 0;
         };
         let generation = q.front().map(|(generation, _)| *generation).unwrap_or(0);
         let max = max.max(1);
-        let mut out = Vec::new();
+        // Keep a sole chunk as the slice storage, even when `out` retained
+        // capacity from an earlier coalesced slice. Only multi-chunk slices
+        // need the reusable coalescing buffer.
+        let coalescing = q.front().is_some_and(|(_, chunk)| chunk.len() < max)
+            && q.get(1).is_some_and(|(next, _)| *next == generation);
         while out.len() < max {
             if q.front().is_some_and(|(next, _)| *next != generation) {
                 break;
@@ -217,8 +222,9 @@ impl PtyBacklog {
                 q.push_front((generation, rest));
             }
             self.total -= chunk.len();
-            if out.is_empty() {
-                out = chunk;
+            if !coalescing {
+                *out = chunk;
+                break;
             } else {
                 out.extend_from_slice(&chunk);
             }
@@ -226,6 +232,13 @@ impl PtyBacklog {
         if q.is_empty() {
             self.per_pane.remove(&id);
         }
+        generation
+    }
+
+    #[cfg(test)]
+    fn take_tagged_slice(&mut self, id: u32, max: usize) -> (u64, Vec<u8>) {
+        let mut out = Vec::new();
+        let generation = self.take_tagged_slice_into(id, max, &mut out);
         (generation, out)
     }
 
@@ -525,6 +538,7 @@ fn drain_backlog_work(
 ) -> BacklogDrainSummary {
     let mut out = BacklogDrainSummary::default();
     let mut spent = 0usize;
+    let mut merged = Vec::new();
     while backlog.has_work() {
         if spent >= max_bytes || started.elapsed() >= deadline {
             break;
@@ -543,7 +557,7 @@ fn drain_backlog_work(
             continue;
         }
         let slice = crate::loop_policy::pane_slice(max_bytes - spent, backlog.panes_with_backlog());
-        let (generation, merged) = backlog.take_tagged_slice(id, slice);
+        let generation = backlog.take_tagged_slice_into(id, slice, &mut merged);
         if merged.is_empty() {
             continue;
         }
@@ -2350,6 +2364,51 @@ mod tests {
         assert_eq!(s2.len(), 12 * 1024);
         assert_eq!((s2[0], s2[s2.len() - 1]), (1u8, 2u8), "FIFO order");
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn backlog_slice_reuses_the_coalescing_buffer_capacity() {
+        let mut b = PtyBacklog::default();
+        let mut scratch = Vec::new();
+        b.push(1, b"first ".to_vec());
+        b.push(1, b"chunk".to_vec());
+        let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
+        assert_eq!(generation, 0);
+        assert_eq!(scratch, b"first chunk");
+        let capacity = scratch.capacity();
+        let storage = scratch.as_ptr();
+
+        b.push(1, b"next ".to_vec());
+        b.push(1, b"chunk".to_vec());
+        let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
+        assert_eq!(generation, 0);
+        assert_eq!(scratch, b"next chunk");
+        assert_eq!(scratch.capacity(), capacity, "the next slice reuses storage");
+        assert_eq!(scratch.as_ptr(), storage, "the coalescing allocation is reused");
+    }
+
+    #[test]
+    fn backlog_drain_preserves_later_single_chunk_storage() {
+        let mut backlog = PtyBacklog::default();
+        let first = vec![1u8; 1024];
+        let second = vec![2u8; 8 * 1024];
+        let second_ptr = second.as_ptr();
+        backlog.push(1, first);
+        backlog.push(2, second);
+        let mut seen = Vec::new();
+
+        let pass = drain_backlog_work(
+            &mut backlog,
+            16 * 1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, _| seen.push((id, bytes.as_ptr(), bytes.len())),
+            || false,
+        );
+
+        assert_eq!(pass.fed_panes, vec![1, 2]);
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[1], (2, second_ptr, 8 * 1024));
     }
 
     #[test]
