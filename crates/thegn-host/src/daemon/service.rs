@@ -654,9 +654,9 @@ impl DaemonService {
                     tracing::debug!(%error, "could not send session shutdown message");
                 }
             }
-            while !self.sessions.lock().await.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            // Actor receipts are the completion notification for session
+            // teardown. Joining them avoids polling the session map while
+            // preserving the drain deadline for actors that do not exit.
             tasks = std::mem::take(&mut *self.actor_tasks.lock().await);
             while let Some(task) = tasks.last_mut() {
                 if let Err(error) = task.await {

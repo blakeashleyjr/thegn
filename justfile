@@ -888,6 +888,9 @@ ratchets:
     # one timed site that consumes `idle_poll::poll_timeout` (tested pure).
     bash test/idle-poll-guard.sh --self-test
     bash test/idle-poll-guard.sh
+    # The interactive Tokio runtime must keep using the tested, explicit TUI
+    # thread budgets instead of growing an unbounded default pool.
+    grep -Fq '.worker_threads(CLIENT_RUNTIME_WORKER_THREADS)' crates/thegn-host/src/main.rs && grep -Fq '.max_blocking_threads(CLIENT_RUNTIME_MAX_BLOCKING_THREADS)' crates/thegn-host/src/main.rs || (echo 'ERROR: client runtime thread budgets must stay explicitly bounded' && exit 1)
     # Supply-chain policy: prove the checker rejects mutable refs and recursively
     # scans local actions, then enforce it against the checked-in workflows.
     python3 -B test/action_pin_test.py --self-test
