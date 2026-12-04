@@ -4035,10 +4035,10 @@ enum LayoutFileResult {
     },
 }
 
-static NEXT_LAYOUT_EXPORT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
-static LAYOUT_EXPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
-    std::sync::OnceLock::new();
+static NEXT_LAYOUT_EXPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LAYOUT_EXPORTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
 
 fn register_layout_export(path: &str) -> u64 {
     let sequence = NEXT_LAYOUT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4065,8 +4065,7 @@ fn write_layout_export(path: &str, json: &[u8], sequence: u64) -> std::io::Resul
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if latest.get(path).is_some_and(|latest| *latest == sequence) {
-        temp.persist(destination)
-            .map_err(|error| error.error)?;
+        temp.persist(destination).map_err(|error| error.error)?;
     }
     Ok(())
 }
@@ -8240,9 +8239,9 @@ async fn event_loop<T: Terminal>(
     // Alt+[ is ambiguous with a split CSI introducer. Give a following marker
     // a brief chance to arrive, then replay the standalone chord to dispatch.
     let mut residue_deadline: Option<std::time::Instant> = None;
-    // THE-2753b: when the last mouse-wheel report arrived (guards tab-cycle and
-    // Alt+[ split-rotation chords against torn SGR wheel reports).
-    let mut last_wheel_at: Option<std::time::Instant> = None;
+    // THE-2753b: when the last mouse report arrived (guards bracket-family
+    // chords against torn SGR reports, including motion and button reports).
+    let mut last_mouse_at: Option<std::time::Instant> = None;
     // Events read ahead of their turn by the key-repeat coalescer; consumed
     // before blocking on poll_input again.
     let mut pending_input: std::collections::VecDeque<InputEvent> =
@@ -8344,7 +8343,8 @@ async fn event_loop<T: Terminal>(
     // drops the image and sends the pane + path to paste (or a status message).
     let (paste_img_tx, mut paste_img_rx) =
         tokio_mpsc::unbounded_channel::<crate::handlers::paste_image::PasteImageOutcome>();
-    let (paste_text_tx, mut paste_text_rx) = tokio_mpsc::unbounded_channel::<(u32, Option<String>)>();
+    let (paste_text_tx, mut paste_text_rx) =
+        tokio_mpsc::unbounded_channel::<(u32, Option<String>)>();
     // Font picker discovery (THE-433): one bounded off-loop worker, results
     // generation-tagged so a stale run never opens a palette.
     let (font_tx, mut font_rx) = tokio_mpsc::unbounded_channel::<crate::font::DiscoveryResult>();
@@ -10449,15 +10449,10 @@ async fn event_loop<T: Terminal>(
                                 let (conn, sandbox) = crate::handlers::terminal::live_choice(&name)
                                     .unwrap_or_else(|| terminal_launch_for(&name));
                                 crate::panes::terminal_launch_spec_for_group(
-                                    &cfg,
-                                    &conn,
-                                    &sandbox,
-                                    &name,
+                                    &cfg, &conn, &sandbox, &name,
                                 )
-                                    .map(|spec| {
-                                        missing.iter().map(|id| (*id, spec.clone())).collect()
-                                    })
-                                    .map_err(spec_err)
+                                .map(|spec| missing.iter().map(|id| (*id, spec.clone())).collect())
+                                .map_err(spec_err)
                             } else if let Some(halt) = crate::agent::env_halt_reason(&cfg, &wt) {
                                 // Non-local env, failover off, known-down (token unset /
                                 // exec cooldown): halt rather than degrade to host.
@@ -11118,7 +11113,8 @@ async fn event_loop<T: Terminal>(
                     model.status = format!("create project failed: {error}");
                 }
                 Err(error) => {
-                    model.status = format!("failed to initialize git repository at {path}: {error}");
+                    model.status =
+                        format!("failed to initialize git repository at {path}: {error}");
                 }
             }
             dirty = true;
@@ -12154,8 +12150,9 @@ async fn event_loop<T: Terminal>(
                     toasts.info(result, std::time::Instant::now());
                 }
                 CastExportSource::Replay => {
-                    if let Some(overlay) =
-                        replay.as_mut().filter(|overlay| overlay.pane_id() == pane_id)
+                    if let Some(overlay) = replay
+                        .as_mut()
+                        .filter(|overlay| overlay.pane_id() == pane_id)
                     {
                         overlay.set_note(result);
                     }
@@ -13067,9 +13064,9 @@ async fn event_loop<T: Terminal>(
                             };
                             if !query.is_empty() {
                                 let gen2 = ps.search_gen;
-                                let deadline = ps.file_search_deadline().unwrap_or_else(|| {
-                                    std::time::Instant::now()
-                                });
+                                let deadline = ps
+                                    .file_search_deadline()
+                                    .unwrap_or_else(|| std::time::Instant::now());
                                 if deadline <= std::time::Instant::now() {
                                     let _ = ps.result_tx.send(
                                         crate::search_everywhere::AsyncSearchResult::ProviderPartial {
@@ -14977,7 +14974,9 @@ async fn event_loop<T: Terminal>(
                         Err(crate::pane_writer::StdinSendError::Full) => {
                             model.status = "pane isn't reading input — paste dropped".into();
                         }
-                        Err(error) => tracing::debug!(%error, "register paste failed (pane closing)"),
+                        Err(error) => {
+                            tracing::debug!(%error, "register paste failed (pane closing)")
+                        }
                     }
                 }
             } else if current_config.clipboard.image_paste
@@ -18437,12 +18436,7 @@ async fn event_loop<T: Terminal>(
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();
-                if m.mouse_buttons.intersects(
-                    termwiz::input::MouseButtons::VERT_WHEEL
-                        | termwiz::input::MouseButtons::HORZ_WHEEL,
-                ) {
-                    last_wheel_at = Some(std::time::Instant::now());
-                }
+                crate::apps::note_mouse_event(&mut last_mouse_at, &m, std::time::Instant::now());
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 use termwiz::input::MouseButtons;
@@ -21063,6 +21057,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 search_walk = None;
+                // Any Alt bracket/brace chord can be the torn head of a split
+                // SGR report. Guard it before both the tab intercept and keymap.
+                if crate::apps::is_mouse_residue_chord(k.modifiers, &k.key)
+                    && crate::apps::mouse_chord_is_residue(last_mouse_at, std::time::Instant::now())
+                {
+                    continue;
+                }
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
                 // tiles, Alt+}/{ = cycle) work from any tab; while a tile is
                 // focused it owns every other key (its own quit returns here).
@@ -21080,13 +21081,13 @@ async fn event_loop<T: Terminal>(
                 {
                     let chord = crate::apps::tab_chord(k.modifiers, &k.key, app_host.tab_count());
                     if chord.as_ref().is_some_and(|c| {
-                        crate::apps::cycle_chord_is_wheel_residue(
+                        crate::apps::cycle_chord_is_mouse_residue(
                             c,
-                            last_wheel_at,
+                            last_mouse_at,
                             std::time::Instant::now(),
                         )
                     }) {
-                        // THE-2753b: a cycle chord straight after a wheel report is the
+                        // THE-2753b: a cycle chord straight after a mouse report is the
                         // torn head of a split SGR report; drop it, never flip the view.
                         continue;
                     }
@@ -21672,9 +21673,7 @@ async fn event_loop<T: Terminal>(
                                             let spec = std::fs::read_to_string(&result_path)
                                                 .ok()
                                                 .and_then(|json| {
-                                                        crate::layout_spec::LayoutSpec::from_json(
-                                                            &json,
-                                                        )
+                                                    crate::layout_spec::LayoutSpec::from_json(&json)
                                                         .ok()
                                                 });
                                             if let Err(error) = tx.send(LayoutFileResult::Import {
@@ -22531,9 +22530,9 @@ async fn event_loop<T: Terminal>(
                                 let worker_path = path.clone();
                                 tokio::task::spawn_blocking(move || {
                                     #[expect(clippy::disallowed_methods)]
-                                    let result = thegn_core::util::git_cmd(
-                                        std::path::Path::new(&worker_path),
-                                    )
+                                    let result = thegn_core::util::git_cmd(std::path::Path::new(
+                                        &worker_path,
+                                    ))
                                     .arg("init")
                                     .stdout(std::process::Stdio::null())
                                     .stderr(std::process::Stdio::null())
@@ -23088,11 +23087,9 @@ async fn event_loop<T: Terminal>(
                                     let result = crate::handlers::cast_export::export_recording(
                                         rec, pane_id, &cfg,
                                     );
-                                    if let Err(error) = tx.send((
-                                        pane_id,
-                                        CastExportSource::Replay,
-                                        result,
-                                    )) {
+                                    if let Err(error) =
+                                        tx.send((pane_id, CastExportSource::Replay, result))
+                                    {
                                         tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
                                     }
                                     if let Err(error) = wake.wake() {
@@ -26158,9 +26155,7 @@ async fn event_loop<T: Terminal>(
                                 tokio::task::spawn_blocking(move || {
                                     let result =
                                         crate::handlers::task_output::ensure_task_output_dir(
-                                            tmp_write
-                                                .parent()
-                                                .unwrap_or_else(|| Path::new(".")),
+                                            tmp_write.parent().unwrap_or_else(|| Path::new(".")),
                                         )
                                         .and_then(|()| std::fs::write(&tmp_write, output))
                                         .map(|()| tmp_write)
@@ -29811,12 +29806,11 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::RotateSplitCw | Action::RotateSplitCcw => {
-                                // Alt+[ can be the torn introducer of an SGR
-                                // mouse-wheel report. Preserve THE-2753b's
-                                // residue window for the new keymap action.
+                                // Keep the focused split-rotation guard as well
+                                // as the pre-keymap bracket-family guard above.
                                 if action == Action::RotateSplitCcw
-                                    && crate::apps::wheel_chord_is_residue(
-                                        last_wheel_at,
+                                    && crate::apps::mouse_chord_is_residue(
+                                        last_mouse_at,
                                         std::time::Instant::now(),
                                     )
                                 {
@@ -30965,10 +30959,7 @@ async fn event_loop<T: Terminal>(
                                     .and_then(|pane| pane.recording())
                                     .is_some_and(|recording| recording.is_expired_at(now));
                                 if history_expired {
-                                    toasts.info(
-                                        "Replay: retained history has expired",
-                                        now,
-                                    );
+                                    toasts.info("Replay: retained history has expired", now);
                                 } else {
                                     match crate::replay_overlay::dispatch_action(
                                         Action::EnterReplay,
@@ -30988,12 +30979,11 @@ async fn event_loop<T: Terminal>(
                                                 now,
                                             )
                                         }
-                                        crate::replay_overlay::DispatchResult::Disabled => {
-                                            toasts.info(
+                                        crate::replay_overlay::DispatchResult::Disabled => toasts
+                                            .info(
                                                 "Replay is disabled ([replay] enabled = false)",
                                                 now,
-                                            )
-                                        }
+                                            ),
                                         crate::replay_overlay::DispatchResult::NotReplayAction => {}
                                     }
                                 }
@@ -31019,11 +31009,9 @@ async fn event_loop<T: Terminal>(
                                         let result = crate::handlers::cast_export::export_recording(
                                             rec, focused, &cfg,
                                         );
-                                        if let Err(error) = tx.send((
-                                            focused,
-                                            CastExportSource::Palette,
-                                            result,
-                                        )) {
+                                        if let Err(error) =
+                                            tx.send((focused, CastExportSource::Palette, result))
+                                        {
                                             tracing::debug!(target: "thegn::replay", %error, "cast export receiver is gone");
                                         }
                                         if let Err(error) = wake.wake() {
