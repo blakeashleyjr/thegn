@@ -474,11 +474,11 @@ mod tests {
             ),
             (
                 ReloadHook::Bars,
-                "[usage]\nenabled = false\n",
+                "[usage]\nenabled = true\n",
                 |fx, out, old, new| {
                     // `[usage]` re-arms its poll through the schedule too.
                     out.bars_dirty
-                        && !fx.model.usage_cfg.enabled
+                        && fx.model.usage_cfg.enabled
                         && out.reschedule
                         && ScheduleConfig::from_config(old) != ScheduleConfig::from_config(new)
                 },

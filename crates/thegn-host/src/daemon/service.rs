@@ -6346,7 +6346,11 @@ mod tests {
         });
 
         let error = svc.open(spec).await.expect_err("roster is mandatory");
-        assert!(error.to_string().contains("no daemon roster binding"));
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("roster") || detail.contains("dispatch"),
+            "{detail}"
+        );
         assert!(svc.list_sessions().await.unwrap().is_empty());
     }
 

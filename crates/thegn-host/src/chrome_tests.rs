@@ -51,7 +51,7 @@ fn draw_text_neutralizes_bidi_controls_before_clipping() {
     let mut s = Surface::new(8, 1);
     draw_text(&mut s, 0, 0, "ab\u{202e}cd", col(S::Text), col(S::Bg1), 4);
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "abcd    ");
+    assert_eq!(rendered, "ab\u{FFFD}c   ");
     assert!(!has_bidi_control(&rendered));
 }
 
@@ -69,12 +69,12 @@ fn draw_text_bold_neutralizes_bidi_controls_before_clipping() {
     let mut s = Surface::new(8, 1);
     draw_text_bold(&mut s, 0, 0, "ab\u{202e}cd", col(S::Text), col(S::Bg1), 4);
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "abcd    ");
+    assert_eq!(rendered, "ab\u{FFFD}c   ");
     assert!(!has_bidi_control(&rendered));
 }
 
 #[test]
-fn seg_labels_neutralize_bidi_controls_without_shifting_the_next_label() {
+fn seg_labels_replace_bidi_controls_before_measuring_the_next_label() {
     let mut s = Surface::new(20, 1);
     let line = crate::seg::Line::segs(vec![
         crate::seg::seg(crate::seg::Tok::Slot(S::Text), "feat/\u{2066}evil\u{2069}"),
@@ -84,7 +84,7 @@ fn seg_labels_neutralize_bidi_controls_without_shifting_the_next_label() {
     crate::seg::draw_line(&mut s, 0, 0, 20, &line, crate::seg::Tok::Slot(S::Bg1));
 
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "feat/evil|next      ");
+    assert_eq!(rendered, "feat/\u{FFFD}evil\u{FFFD}|next    ");
     assert!(!has_bidi_control(&rendered));
 }
 

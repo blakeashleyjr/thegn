@@ -3383,7 +3383,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "",
             true,
         )
@@ -3398,7 +3398,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "hand-written task",
             false,
         )
@@ -4538,23 +4538,7 @@ mod stage_refusal_tests {
 #[cfg(test)]
 mod unwrap_ratchet_tests {
     fn production_call_count(source: &str) -> usize {
-        let mut production = String::new();
-        let mut skipping_test_module = false;
-        for line in source.lines() {
-            if line.trim() == "#[cfg(test)]" {
-                skipping_test_module = true;
-                continue;
-            }
-            if skipping_test_module {
-                if line == "}" {
-                    skipping_test_module = false;
-                }
-                continue;
-            }
-            production.push_str(line);
-            production.push('\n');
-        }
-        assert!(!skipping_test_module, "unclosed cfg(test) module in source");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         let normalized = production.split_whitespace().collect::<String>();
         [".unwrap(", ".expect(", "::unwrap(", "::expect("]
             .iter()

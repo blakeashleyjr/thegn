@@ -1511,7 +1511,7 @@ mod tests {
         assert!(!title.contains('\n'));
         assert!(!title.contains('\u{202e}'));
         assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
-        assert_eq!(safe_terminal_title("line\n\u{202e}"), "line�");
+        assert_eq!(safe_terminal_title("line\n\u{202e}"), "line��");
     }
 
     #[test]

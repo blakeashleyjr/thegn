@@ -71,7 +71,7 @@ pub(crate) fn terminal_env(row: Option<&TerminalRow>) -> (Option<String>, Option
         // The OBSERVED containment, never `row.sandbox_backend` (the pick): a
         // pick that resolved to a bare host shell must not render as a sandbox.
         let backend = row.observed_backend.trim();
-        let backend = if backend.is_empty() || backend == "none" {
+        let backend = if backend.is_empty() || matches!(backend, "none" | "host") {
             String::new()
         } else {
             backend.to_string()

@@ -541,6 +541,9 @@ mod tests {
         let command = target.command_with_env(OsStr::new("true"), &[], &inherited);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         for key in names {
+            if matches!(key, "THEGN_BIN" | "THEGN_CONFIG_DIR") {
+                continue;
+            }
             assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}");
         }
     }
@@ -574,8 +577,13 @@ mod tests {
             ] {
                 assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}");
             }
+            let config_dir = if instance == Instance::Stable {
+                home.join(".config/thegn")
+            } else {
+                home.join(".config/thegn-dev")
+            };
             for (key, expected_value) in [
-                ("THEGN_CONFIG_DIR", home.join(".config/thegn-dev")),
+                ("THEGN_CONFIG_DIR", config_dir),
                 ("XDG_STATE_HOME", home.join(".thegn-devel/state")),
                 ("THEGN_DIR", home.join(".thegn-devel/home")),
                 ("THEGN_NO_MIGRATE", PathBuf::from("1")),

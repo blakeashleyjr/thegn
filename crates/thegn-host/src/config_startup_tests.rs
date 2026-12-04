@@ -419,11 +419,11 @@ fn invalid_reload_detail_keeps_its_source_line() {
     files
         .bodies
         .borrow_mut()
-        .insert(base_path(), b"# line one\n[sandbox]\nenabled = \"false\"\n".to_vec());
+        .insert(base_path(), b"# line one\n[sandbox]\nprofile = \"invalid\"\n".to_vec());
     let ReloadOutcome::Failed(CaptureFailure::Admission(_, Some(detail))) =
         process.reload_with(&admit)
     else {
-        panic!("malformed sandbox policy must fail with a source detail");
+        panic!("malformed sandbox profile must fail with a source detail");
     };
     assert!(detail.contains(&base_path().display().to_string()), "{detail}");
     assert!(detail.contains("line 3"), "{detail}");

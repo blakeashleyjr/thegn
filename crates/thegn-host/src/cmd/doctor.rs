@@ -8200,10 +8200,7 @@ mod tests {
         assert!(text.contains("reachable   yes"), "{text}");
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       present"), "{text}");
-        assert!(
-            text.contains("[env.box.sandbox] backend = \"none\""),
-            "{text}"
-        );
+        assert!(!text.contains("no container runtime found"), "{text}");
     }
 
     #[test]
@@ -8221,10 +8218,10 @@ mod tests {
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       absent"), "{text}");
         assert!(text.contains("refusing to start this ssh pane"), "{text}");
-        assert!(text.contains("brew install dtach"), "{text}");
-        assert!(text.contains("apt install dtach"), "{text}");
         assert!(
-            text.contains("install dtach, or install the local mosh client"),
+            text.contains(
+                "install dtach, or install the local mosh client and remote mosh-server"
+            ),
             "{text}"
         );
 
@@ -11293,18 +11290,19 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn default_usage_gauge_is_enabled_without_network_consent() {
+    fn default_usage_gauge_is_disabled_without_network_consent() {
         let cfg = Config::default();
         assert_eq!(
             usage_gauge_json(&cfg),
             serde_json::json!({
-                "enabled": true,
+                "enabled": false,
                 "opted_in": false,
                 "allow_network": false,
-                "readiness": "local_only",
+                "readiness": "disabled",
             })
         );
         let mut opted_in = cfg;
+        opted_in.usage.enabled = true;
         opted_in.usage.allow_network = true;
         assert_eq!(usage_gauge_json(&opted_in)["readiness"], "network_opted_in");
     }

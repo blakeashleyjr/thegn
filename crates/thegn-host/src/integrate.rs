@@ -3023,7 +3023,7 @@ pub(crate) fn attempt_land_pinned(
     })
 }
 
-/// Like [`attempt_land_pinned`], but only skips the gate while the target is
+/// Like `attempt_land_pinned`, but only skips the gate while the target is
 /// still the trusted base and the fold remains a fast-forward of the attested
 /// branch tree.
 pub(crate) fn attempt_land_trusted(
@@ -7013,7 +7013,7 @@ mod tests {
 
         assert!(matches!(
             attempt_land_pinned(
-                &cfg(""),
+                &cfg("true"),
                 &repo.dir,
                 "b1",
                 &GitLoc::Local(repo.dir.clone()),
@@ -7473,7 +7473,7 @@ mod tests {
         git(&repo.dir, &["config", "merge.takeours.driver", &driver]);
         repo.feature("clean", "c.txt", "c\n");
         let original = repo.out(&["rev-parse", "main"]);
-        let config = cfg("");
+        let config = cfg("true");
         let report = run_fold_with_cas(&config, &repo.dir, repo.branch_set(), |_, _, _, _, _| {
             Err(anyhow::anyhow!("cas boom"))
         })
@@ -7729,7 +7729,7 @@ mod tests {
         repo.feature("feat", "data.txt", "feature\n");
         repo.commit("data.txt", "main\n", "main edit");
         git(&repo.dir, &["config", "rerere.enabled", "true"]);
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.rerere = true;
 
         let first = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();

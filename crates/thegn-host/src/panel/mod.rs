@@ -2004,12 +2004,12 @@ mod tests {
     #[test]
     fn resolve_order_reorders_hides_and_survives_junk() {
         let mut cfg = thegn_core::config::Config::default();
-        // The gated default omits disabled PrQueue, while Media is enabled
-        // in the default config and remains in the built-in order.
+        // The gated default omits disabled PrQueue and Usage, while Media is
+        // enabled in the default config and remains in the built-in order.
         let expected: Vec<_> = SECTION_ORDER
             .iter()
             .copied()
-            .filter(|section| *section != Section::PrQueue)
+            .filter(|section| !matches!(section, Section::PrQueue | Section::Usage))
             .collect();
         assert_eq!(
             resolve_order_in(&cfg, thegn_core::channel::Channel::Dev),
@@ -2745,6 +2745,10 @@ mod tests {
                 enabled: true,
                 ..Default::default()
             },
+            usage: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let order = resolve_order_in(&cfg, Channel::Dev);
@@ -2803,6 +2807,10 @@ mod tests {
                 ..Default::default()
             },
             pr_queue: thegn_core::config::PrQueueConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
                 enabled: true,
                 ..Default::default()
             },
