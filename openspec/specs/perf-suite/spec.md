@@ -212,3 +212,17 @@ metadata update during the sample window.
 - **THEN** it samples a settled idle window of at least 60 seconds
 - **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
   budget is exceeded
+
+### Requirement: Idle event-loop expiry uses the shared deadline
+
+The client SHALL fold live toast expiry into the event loop's existing earliest
+poll deadline. Removing or replacing a toast SHALL remove its obsolete expiry
+from that calculation, and a live toast SHALL still expire and repaint at its
+deadline. An idle host-heal check SHALL not wake the event loop when no
+retryable failed host is eligible for work.
+
+#### Scenario: Toast stack evicts its earliest entry
+
+- **WHEN** a toast is evicted before its expiry
+- **THEN** the event loop SHALL have no deadline for that removed toast
+- **AND** the remaining live toast deadlines SHALL still be observed
