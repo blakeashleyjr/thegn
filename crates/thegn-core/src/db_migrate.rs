@@ -3044,6 +3044,36 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: make the session/tab worktree lookup covering and ordered by path.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_worktrees_session_tab;
+         CREATE INDEX IF NOT EXISTS idx_worktrees_session_tab_path
+           ON worktrees(session_name, tab_name, worktree);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    let columns = {
+        let mut statement = conn.prepare(
+            "SELECT name FROM pragma_index_info('idx_worktrees_session_tab_path') ORDER BY seqno",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if columns.len() != 3
+        || columns[0] != "session_name"
+        || columns[1] != "tab_name"
+        || columns[2] != "worktree"
+    {
+        bail!("schema v125 worktree tab index has unexpected columns: {columns:?}");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7711,5 +7741,46 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v125_worktree_tab_lookup_uses_covering_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE worktrees (
+               worktree TEXT PRIMARY KEY,
+               session_name TEXT,
+               tab_name TEXT
+             );
+             CREATE INDEX idx_worktrees_session_tab
+               ON worktrees(session_name, tab_name);",
+        )
+        .unwrap();
+
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+
+        let details = {
+            let mut statement = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT worktree FROM worktrees
+                     WHERE session_name=?1 AND tab_name=?2
+                     ORDER BY worktree LIMIT 2",
+                )
+                .unwrap();
+            statement
+                .query_map(params!["session", "tab"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_worktrees_session_tab_path")),
+            "query plan did not select the covering session/tab/path index: {details:?}"
+        );
     }
 }
