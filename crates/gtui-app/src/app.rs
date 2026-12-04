@@ -215,6 +215,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_show_drains_results_that_arrived_before_activation() {
+        let mut app = ObserveApp::new(
+            Handle::current(),
+            builtin_host_dashboard(),
+            HashMap::new(),
+            now_range(),
+            std::time::Duration::from_secs(15),
+            Arc::new(|| {}),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The engine was constructed with its gate visible before the host's
+        // change hook was enabled. Its signal can be lost, but the first show
+        // still drains buffered results and clears the coalesced pending bit.
+        app.set_visible(true);
+        assert!(app.tick(), "first show must drain the buffered panel result");
+        assert!(app.panel_generation(1) > 0);
+    }
+
+    #[tokio::test]
     async fn each_panel_update_advances_only_that_panel_generation() {
         let mut app = ObserveApp::new(
             Handle::current(),

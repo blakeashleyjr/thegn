@@ -185,6 +185,9 @@ impl PluginsState {
             self.active_app = active_app.to_owned();
         }
         self.modal_owns_input = modal_owns_input;
+        if let Some(inbox) = &self.inbox {
+            inbox.set_active_app(active_app);
+        }
     }
 
     pub(crate) fn next_app_deadline(&self) -> Option<std::time::Instant> {
@@ -7025,11 +7028,12 @@ pub(crate) mod app_tests {
                 .len(),
             1
         );
-        assert!(
+        assert_eq!(
             app.lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .next_deadline()
-                .is_some()
+                .next_deadline(),
+            None,
+            "a hidden app request does not contribute a terminal poll deadline"
         );
         stop_test_session(&runtime, &supervisor, session);
         drop(_guard);

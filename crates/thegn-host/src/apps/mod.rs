@@ -59,6 +59,18 @@ pub(crate) fn feed_observe_sample(
     );
 }
 
+fn set_observe_feed_visible(enabled: bool, visible: bool) {
+    set_feed_visibility(&OBSERVE_FEED_ARMED, enabled, visible);
+}
+
+fn set_feed_visibility(
+    armed: &std::sync::atomic::AtomicBool,
+    enabled: bool,
+    visible: bool,
+) {
+    armed.store(enabled && visible, std::sync::atomic::Ordering::Release);
+}
+
 fn feed_if_armed(
     armed: &std::sync::atomic::AtomicBool,
     feed: &gtui_embed::embed::HostFeed,
@@ -219,6 +231,7 @@ pub struct AppHost {
     default_tab: String,
     plugin_default_pending: bool,
     observe_config_snapshot: thegn_core::config_observe::ObserveConfig,
+    observe_enabled: bool,
 }
 
 impl AppHost {
@@ -236,6 +249,7 @@ impl AppHost {
             default_tab: "work".into(),
             plugin_default_pending: false,
             observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
+            observe_enabled: false,
         }
     }
 
@@ -251,10 +265,11 @@ impl AppHost {
     /// When the configured default changes, it takes effect immediately. If
     /// the active tile is removed or disabled, the configured default wins.
     pub fn reconcile(&mut self, cfg: &thegn_core::config::Config) {
+        self.observe_enabled = cfg.observe.enabled;
         arm_feed(
             &OBSERVE_FEED_ARMED,
             observe_host_feed(),
-            cfg.observe.enabled,
+            cfg.observe.enabled && self.active_id() == Some("observe"),
         );
         if self.observe_config_snapshot != cfg.observe {
             if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == "observe") {
@@ -382,6 +397,8 @@ impl AppHost {
             .or_else(|| target_for(&default_id, &self.slots))
             .unwrap_or(ActiveApp::Work);
         self.default_tab = default_id;
+        self.sync_change_wake_gate();
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
     }
 
     pub(crate) fn sync_plugins(
@@ -511,7 +528,9 @@ impl AppHost {
             focus_applied = true;
         }
         changed |= self.active != previous_active || before_ids != after_ids || focus_applied;
-        self.sync_change_wake_gate();
+        if self.active != previous_active || before_ids != after_ids {
+            self.sync_change_wake_gate();
+        }
         changed
     }
 
@@ -630,6 +649,7 @@ impl AppHost {
     pub fn set_active(&mut self, target: ActiveApp) {
         self.active = target;
         self.sync_change_wake_gate();
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
     }
 
     fn sync_change_wake_gate(&self) {
@@ -735,8 +755,9 @@ impl AppHost {
     /// Hidden tiles must stop periodic work (see `AppTile::on_visible`). Cheap
     /// (a flag compare per slot), so the loop calls it every iteration rather
     /// than hooking each place `active` is assigned.
-    pub fn sync_visibility(&mut self) {
+    pub fn sync_visibility(&mut self) -> bool {
         let active = self.active;
+        let mut observe_shown = false;
         let generation = crate::chrome::palette_generation();
         let mut theme = None;
         let mut theme_thunk = || {
@@ -762,6 +783,7 @@ impl AppHost {
                     slot.visible_told = Some(true);
                     slot.last_buf = None;
                     tile.on_visible(true);
+                    observe_shown |= slot.id == "observe";
                 }
                 if slot.focus_told != Some(true) {
                     slot.focus_told = Some(true);
@@ -780,54 +802,52 @@ impl AppHost {
                 }
             }
         }
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
+        observe_shown
     }
 
     /// Pump only plugin slots; Observe keeps its existing app-channel path.
     pub(crate) fn pump_plugins(&mut self) -> bool {
-        let active_idx = match self.active {
-            ActiveApp::Tile(i) => Some(i),
-            ActiveApp::Work => None,
+        let ActiveApp::Tile(index) = self.active else {
+            return false;
         };
-        let mut active_dirty = false;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if Some(i) != active_idx || !slot.id.starts_with("plugin:") {
-                continue;
-            }
-            if let SlotState::Running(tile) = &mut slot.state {
-                let changed = tile.pump();
-                if changed {
-                    slot.last_buf = None;
-                }
-                if Some(i) == active_idx {
-                    active_dirty |= changed;
-                }
-            }
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if !slot.id.starts_with("plugin:") {
+            return false;
         }
-        active_dirty
+        if let SlotState::Running(tile) = &mut slot.state {
+            let changed = tile.pump();
+            if changed {
+                slot.last_buf = None;
+            }
+            changed
+        } else {
+            false
+        }
     }
 
     /// Pump the built-in Observe tile from its existing app-change channel.
     pub(crate) fn pump_observe(&mut self) -> bool {
-        let active_idx = match self.active {
-            ActiveApp::Tile(i) => Some(i),
-            ActiveApp::Work => None,
+        let ActiveApp::Tile(index) = self.active else {
+            return false;
         };
-        let mut active_dirty = false;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if Some(i) != active_idx || slot.id != "observe" {
-                continue;
-            }
-            if let SlotState::Running(tile) = &mut slot.state {
-                let changed = tile.pump();
-                if changed {
-                    slot.last_buf = None;
-                }
-                if Some(i) == active_idx {
-                    active_dirty |= changed;
-                }
-            }
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.id != "observe" {
+            return false;
         }
-        active_dirty
+        if let SlotState::Running(tile) = &mut slot.state {
+            let changed = tile.pump();
+            if changed {
+                slot.last_buf = None;
+            }
+            changed
+        } else {
+            false
+        }
     }
 
     /// Drive every running tile's `pump` (cheap channel drain). Returns whether
@@ -1219,6 +1239,24 @@ mod tests {
         assert!(feed.is_empty());
     }
 
+    #[test]
+    fn observe_host_feed_pauses_on_hide_and_resumes_on_show() {
+        let armed = std::sync::atomic::AtomicBool::new(false);
+        let feed = gtui_embed::embed::HostFeed::new();
+        let snap = thegn_metrics::StatsSnapshot::default();
+        set_feed_visibility(&armed, true, true);
+        feed_if_armed(&armed, &feed, 1_000, &snap, 2.0);
+        assert_eq!(feed.len(), 1);
+
+        set_feed_visibility(&armed, true, false);
+        feed_if_armed(&armed, &feed, 2_000, &snap, 2.0);
+        assert_eq!(feed.len(), 1, "hidden Observe does not admit ticker samples");
+
+        set_feed_visibility(&armed, true, true);
+        feed_if_armed(&armed, &feed, 3_000, &snap, 2.0);
+        assert_eq!(feed.len(), 2, "showing Observe resumes feed admission");
+    }
+
     /// The intercept claims plain `Alt+<digit>` and shifted brace cycle keys.
     #[test]
     fn tab_chord_claims_only_exact_alt_with_more_than_one_tab() {
@@ -1303,6 +1341,7 @@ mod tests {
             default_tab: "work".into(),
             plugin_default_pending: false,
             observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
+            observe_enabled: false,
         };
         let delta = |k: char| match tab_chord(Modifiers::ALT, &KeyCode::Char(k), host.tab_count()) {
             Some(TabChord::Cycle(d)) => d,

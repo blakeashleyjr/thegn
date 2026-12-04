@@ -1781,8 +1781,7 @@
     },
     {
       "change": "hidden-app-tiles-cost-nothing",
-      "lifecycle": "delivered-awaiting-archive",
-      "delivered_at": "2026-12-04",
+      "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
@@ -1790,7 +1789,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Hidden app tiles do not add host pumps, timeout deadlines, or Observe wakeups."
+      "summary": "THE-3058 keeps hidden Observe and plugin app work parked; production idle wake comparison and show/resume coverage remain open."
     },
     {
       "change": "hide-credentials-in-standard-sandbox",

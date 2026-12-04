@@ -16,6 +16,7 @@ pub(crate) const PLUGIN_APP_DRAFTS: &str = "plugin-app-drafts";
 const MAX_REQUESTS: usize = 8;
 const MAX_RECOVERY_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone)]
 struct Pending {
     event: AppEventParams,
     deadline: Instant,
@@ -62,11 +63,13 @@ impl RequestLedger {
     }
 }
 
+#[derive(Clone)]
 enum Delivery {
     View(AppView),
     Response {
         session: crate::plugins::SessionGen,
         response: RpcResponse,
+        pending: Option<Pending>,
     },
 }
 pub(crate) struct AppState {
@@ -186,9 +189,83 @@ impl AppState {
             return false;
         }
         self.delivery_bytes += bytes;
-        self.deliveries
-            .push_back(Delivery::Response { session, response });
+        self.deliveries.push_back(Delivery::Response {
+            session,
+            response,
+            pending: None,
+        });
+        if !self.visible {
+            self.retire_hidden_responses();
+        }
         true
+    }
+
+    fn retire_hidden_responses(&mut self) {
+        if self.visible {
+            return;
+        }
+        let mut retained = VecDeque::new();
+        while let Some(delivery) = self.deliveries.pop_front() {
+            let Delivery::Response {
+                session,
+                response,
+                pending: deferred,
+            } = delivery
+            else {
+                retained.push_back(delivery);
+                continue;
+            };
+            if deferred.is_some() {
+                retained.push_back(Delivery::Response {
+                    session,
+                    response,
+                    pending: deferred,
+                });
+                continue;
+            }
+            let key = (session, response.id);
+            let mut ledger = self
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(mut pending) = ledger.pending.remove(&key) {
+                let well_formed = response.error.is_some()
+                    || response
+                        .result
+                        .as_ref()
+                        .and_then(|value| {
+                            serde_json::from_value::<AppEventResult>(value.clone()).ok()
+                        })
+                        .is_some();
+                if well_formed {
+                    self.pending.remove(&key);
+                    retained.push_back(Delivery::Response {
+                        session,
+                        response,
+                        pending: Some(pending),
+                    });
+                } else {
+                    pending.unknown = true;
+                    ledger.pending.insert(key, pending);
+                    retained.push_back(Delivery::Response {
+                        session,
+                        response,
+                        pending: None,
+                    });
+                }
+            }
+        }
+        self.deliveries = retained;
+        self.delivery_bytes = self
+            .deliveries
+            .iter()
+            .map(|delivery| match delivery {
+                Delivery::View(view) => serde_json::to_vec(view).map_or(0, |wire| wire.len()),
+                Delivery::Response { response, .. } => {
+                    serde_json::to_vec(response).map_or(0, |wire| wire.len())
+                }
+            })
+            .sum();
     }
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         if !self.visible {
@@ -203,7 +280,11 @@ impl AppState {
     pub(crate) fn response_queued(&self, session: crate::plugins::SessionGen, id: u64) -> bool {
         self.deliveries.iter().any(|delivery| {
             matches!(delivery,
-                Delivery::Response { session: queued_session, response }
+                Delivery::Response {
+                    session: queued_session,
+                    response,
+                    ..
+                }
                     if *queued_session == session && response.id == id
             )
         })
@@ -254,6 +335,7 @@ impl AppState {
             .len()
     }
 }
+
 pub(crate) type SharedApp = Arc<Mutex<AppState>>;
 pub(crate) type Rebind = Arc<Mutex<Option<(String, String, SharedApp)>>>;
 
@@ -624,12 +706,18 @@ impl AppTile for PluginTile {
                         self.ui.delivery_failed(error);
                     }
                 }
-                Delivery::Response { session, response } => {
-                    let pending = ledger
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .pending
-                        .remove(&(session, response.id));
+                Delivery::Response {
+                    session,
+                    response,
+                    pending: deferred,
+                } => {
+                    let pending = deferred.or_else(|| {
+                        ledger
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .pending
+                            .remove(&(session, response.id))
+                    });
                     self.shared
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -910,6 +998,61 @@ mod tests {
         assert!(!state.push_response(3, RpcResponse::ok(9, serde_json::json!({}))));
         assert!(!state.push_response(4, RpcResponse::ok(10, serde_json::json!({}))));
         assert!(state.push_response(4, RpcResponse::ok(9, serde_json::json!({}))));
+    }
+
+    #[test]
+    fn hidden_successful_responses_retire_request_budget_without_ui_pump() {
+        let mut state = AppState::new(false);
+        state.session = Some(4);
+        for id in 1..=8 {
+            state.pending.insert((4, id));
+            state
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .insert(
+                    (4, id),
+                    Pending {
+                        event: request(),
+                        deadline: Instant::now() + Duration::from_secs(30),
+                        session: 4,
+                        unknown: false,
+                        bytes: 64,
+                    },
+                );
+            assert!(state.push_response(4, RpcResponse::ok(id, serde_json::json!({}))));
+        }
+        let shared = Arc::new(Mutex::new(state));
+        let state = shared.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(state.pending.is_empty());
+        assert_eq!(
+            state
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .len(),
+            0
+        );
+        assert_eq!(state.next_deadline(), None);
+        assert_eq!(state.deliveries.len(), 8, "UI responses wait until show");
+        drop(state);
+
+        let mut tile = PluginTile::new(
+            "plugin:p:app".into(),
+            "app".into(),
+            "App".into(),
+            shared.clone(),
+            Theme::prism(),
+        );
+        tile.on_visible(true);
+        assert!(tile.pump());
+        assert!(shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .deliveries
+            .is_empty());
     }
 
     #[test]

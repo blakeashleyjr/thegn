@@ -178,7 +178,7 @@ mod tests {
     // The fixture has one already-discovered resident AppTab, no outstanding
     // request, and no background-sync capability: steady sync must not arm a timer.
     #[test]
-    fn idle_plugin_app_adds_no_timer_and_no_wake() {
+    fn hidden_plugin_app_matches_no_tile_idle_and_resumes_on_show() {
         let _channel_guard =
             crate::handlers::plugins::app_tests::channel_guard(thegn_core::channel::Channel::Dev);
         let cfg = thegn_core::config::Config::default();
@@ -286,6 +286,74 @@ mod tests {
         );
         assert!(timeout.is_some_and(|remaining| remaining <= Duration::from_secs(15)));
         assert!(plugins.next_app_deadline().is_some());
+
+        app_host.set_active(crate::apps::ActiveApp::Work);
+        app_host.sync_visibility();
+        assert!(!sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            false,
+            &cfg,
+        ));
+        let hidden_deadline = plugins.next_app_deadline();
+        assert_eq!(hidden_deadline, None);
+        assert_eq!(
+            crate::idle_poll::fold_deadline(
+                crate::idle_poll::poll_timeout(None, false, false, false),
+                hidden_deadline,
+                Instant::now(),
+            ),
+            None,
+            "the hidden tile has the same poll deadline as no tile"
+        );
+
+        let inbox = crate::plugins::inbox::PluginInbox::default();
+        inbox.set_active_app("work");
+        let (outcome, hidden_wake) = inbox.push_with_wake(
+            "idle".into(),
+            1,
+            thegn_svc::plugin::SessionEvent::Message(thegn_core::plugin_api::RpcMessage {
+                id: None,
+                method: "update".into(),
+                params: serde_json::json!({
+                    "surface":"idle/app",
+                    "app":{"status":"hidden latest view"}
+                }),
+            }),
+        );
+        assert_eq!(outcome, crate::plugins::inbox::PushOutcome::Queued);
+        let no_tile_wakes = 0usize;
+        assert_eq!(usize::from(hidden_wake), no_tile_wakes);
+
+        app_host.set_active(crate::apps::ActiveApp::Tile(0));
+        app_host.sync_visibility();
+        plugins.update_app_context("plugin:idle:app", false);
+        assert!(plugins.next_app_deadline().is_some());
+        let (_, _, buffered) = inbox.pop().expect("hidden view remains queued until show");
+        assert!(matches!(buffered,
+            thegn_svc::plugin::SessionEvent::Message(message)
+                if message.params["app"]["status"] == "hidden latest view"
+        ));
+        let (_, show_wake) = inbox.push_with_wake(
+            "idle".into(),
+            1,
+            thegn_svc::plugin::SessionEvent::Message(thegn_core::plugin_api::RpcMessage {
+                id: None,
+                method: "update".into(),
+                params: serde_json::json!({
+                    "surface":"idle/app",
+                    "app":{"status":"shown latest view"}
+                }),
+            }),
+        );
+        assert!(show_wake, "a shown app view resumes its terminal wake");
+        let (_, _, latest) = inbox.pop().expect("shown view is queued for the active app");
+        assert!(matches!(latest,
+            thegn_svc::plugin::SessionEvent::Message(message)
+                if message.params["app"]["status"] == "shown latest view"
+        ));
         drop(_channel_guard);
     }
 
