@@ -16,9 +16,10 @@
 //!   the cache. This is the cross-process path (default `[daemon] enabled =
 //!   true` — daemon and host are separate processes).
 //!
-//! `collect_attention` only reads; it walks the cache once per hydration
-//! pass and groups by worktree, so a worktree is `agent_error_active` iff at
-//! least one of its sessions has `error_active = true`.
+//! `collect_attention` only reads; it checks the worktree-keyed active-session
+//! index, so a worktree is `agent_error_active` iff at least one of its
+//! sessions has `error_active = true`. Entry mutations update that index as
+//! sessions are added, cleared, reattributed, or replaced by a new owner.
 //!
 //! The cache is process-global (`OnceLock<Mutex<…>>`) so neither the
 //! subscription bridge nor `collect_attention` have to thread the handle
