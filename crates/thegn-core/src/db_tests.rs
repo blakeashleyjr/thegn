@@ -6502,6 +6502,7 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
         source_repo: Some(origin.clone()),
         cache_version: 1,
         issue_scope: None,
+        issue_scope_accounts: Vec::new(),
     };
     db.put_my_work_cache("/repo", &serde_json::to_string(&feed).unwrap())
         .unwrap();

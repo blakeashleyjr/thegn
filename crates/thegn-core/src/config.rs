@@ -7358,14 +7358,50 @@ impl Config {
     /// Whether this repo supplies an explicit tracker scope, which takes
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
+        self.repo_has_explicit_issue_selection(repo_root)
+            || !self.repo_explicit_issue_scope_accounts(repo_root).is_empty()
+    }
+
+    /// Whether the repo overlay explicitly selects providers or accounts.
+    pub fn repo_has_explicit_issue_selection(&self, repo_root: &std::path::Path) -> bool {
         load_repo_overlay(repo_root).is_some_and(|overlay| {
-            overlay.issues.accounts.is_some()
-                || overlay.issues.providers.is_some()
-                || overlay.issues.linear.team_id.is_some()
-                || overlay.issues.jira.project_key.is_some()
-                || overlay.issues.kaneo.project_id.is_some()
-                || overlay.issues.kaneo.workspace_id.is_some()
+            overlay.issues.accounts.is_some() || overlay.issues.providers.is_some()
         })
+    }
+
+    /// Account names where an overlay pin survived the same restrict-only
+    /// resolution used by `repo_issues`.
+    pub fn repo_explicit_issue_scope_accounts(
+        &self,
+        repo_root: &std::path::Path,
+    ) -> std::collections::HashSet<String> {
+        let Some(overlay) = load_repo_overlay(repo_root) else {
+            return std::collections::HashSet::new();
+        };
+        let scope = overlay.issues;
+        let effective = self.repo_issues(Some(repo_root));
+        effective
+            .active_accounts()
+            .into_iter()
+            .filter(|account| match account.provider {
+                crate::config_issues::IssueProviderKind::Linear => scope
+                    .linear
+                    .team_id
+                    .as_ref()
+                    .is_some_and(|pin| &account.team_id == pin),
+                crate::config_issues::IssueProviderKind::Jira => scope
+                    .jira
+                    .project_key
+                    .as_ref()
+                    .is_some_and(|pin| &account.project_key == pin),
+                crate::config_issues::IssueProviderKind::Kaneo => {
+                    scope.kaneo.project_id.as_ref().is_some_and(|pin| &account.project_id == pin)
+                        || scope.kaneo.workspace_id.as_ref().is_some_and(|pin| &account.workspace_id == pin)
+                }
+                _ => false,
+            })
+            .map(|account| account.name)
+            .collect()
     }
 
     /// The effective sandbox config for a worktree's repo: global `[sandbox]` +

@@ -149,6 +149,8 @@ struct LinearIssue {
     #[serde(default)]
     labels: Option<LinearLabelList>,
     #[serde(default)]
+    attachments: Option<LinearAttachmentList>,
+    #[serde(default)]
     branch_name: Option<String>,
     /// Date-only `YYYY-MM-DD` (Linear `dueDate`); absent when unset.
     #[serde(default)]
@@ -421,6 +423,13 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
             .map(|l| l.name)
             .collect(),
         url: li.url,
+        integration_urls: li
+            .attachments
+            .unwrap_or_default()
+            .nodes
+            .into_iter()
+            .map(|attachment| attachment.url)
+            .collect(),
         branch_hint: li.branch_name,
         updated_at_ms: parse_updated_at(&li.updated_at),
         due_at_ms: li.due_date.as_deref().and_then(super::parse_due_date_ms),
@@ -438,8 +447,20 @@ const ISSUE_FIELDS: &str = r#"
     priority
     assignee { name }
     labels { nodes { name } }
+    attachments { nodes { url } }
     branchName dueDate url updatedAt
 "#;
+
+#[derive(Deserialize, Default)]
+struct LinearAttachmentList {
+    #[serde(default)]
+    nodes: Vec<LinearAttachment>,
+}
+
+#[derive(Deserialize)]
+struct LinearAttachment {
+    url: String,
+}
 
 /// Linear's pagination arguments accept `1..=250`; `first: 0` is rejected.
 const MAX_PAGE_SIZE: usize = 250;
@@ -2259,6 +2280,7 @@ mod tests {
             "priority": 2,
             "assignee": { "name": "Fox Mulder" },
             "labels": { "nodes": [{ "name": "feature" }] },
+            "attachments": { "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }] },
             "branchName": "abc-123-ship-it",
             "url": "https://linear.app/x/issue/ABC-123",
             "updatedAt": "1970-01-01T00:00:04Z"
@@ -2274,6 +2296,10 @@ mod tests {
         assert_eq!(issue.priority, IssuePriority::High);
         assert_eq!(issue.assignees, vec!["Fox Mulder".to_string()]);
         assert_eq!(issue.labels, vec!["feature".to_string()]);
+        assert_eq!(
+            issue.integration_urls,
+            vec!["https://github.com/acme/repo/pull/42".to_string()]
+        );
         assert_eq!(issue.branch_hint.as_deref(), Some("abc-123-ship-it"));
         assert_eq!(issue.updated_at_ms, 4000);
     }

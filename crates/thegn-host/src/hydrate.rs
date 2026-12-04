@@ -5912,6 +5912,7 @@ fn pr_search_row(
         url: p.url,
         urgency: 2,
         issue_id: None,
+        integration_urls: Vec::new(),
         branch_hint: None,
         worktree_path: None,
         repo_root: None,
@@ -6023,11 +6024,12 @@ pub(crate) fn spawn_my_work_refresh(
         } else {
             cfg.repo_issues(Some(&repo_root))
         };
-        let explicit_issue_scope = !all && cfg.repo_has_explicit_issue_scope(&repo_root);
-        let issue_scope = if all || explicit_issue_scope {
-            None
+        let explicit_issue_selection =
+            !all && cfg.repo_has_explicit_issue_selection(&repo_root);
+        let explicit_scope_accounts = if all {
+            std::collections::HashSet::new()
         } else {
-            inferred_issue_prefixes(&repo_root)
+            cfg.repo_explicit_issue_scope_accounts(&repo_root)
         };
         let scope_key = if all {
             ALL_SCOPE.to_string()
@@ -6064,6 +6066,7 @@ pub(crate) fn spawn_my_work_refresh(
                         url: i.url,
                         urgency: crate::hydrate_feed::issue_urgency(i.priority),
                         issue_id: Some(i.id),
+                        integration_urls: i.integration_urls,
                         branch_hint: i.branch_hint,
                         worktree_path: None,
                         repo_root: None,
@@ -6080,6 +6083,11 @@ pub(crate) fn spawn_my_work_refresh(
         // that under the repo-scoped key made "mine · this repo" silently show
         // other workspaces' items. Surface why via the feed note instead.
         let mut note = String::new();
+        let issue_scope = if all || explicit_issue_selection {
+            None
+        } else {
+            inferred_issue_refs(&repo_root, &loc, &rows, &explicit_scope_accounts)
+        };
         if all || nwo.is_some() {
             let mut search_errors: Vec<String> = Vec::new();
             match forge.search_prs(
@@ -6109,7 +6117,7 @@ pub(crate) fn spawn_my_work_refresh(
             note = "no `origin` remote — PR search needs it for repo scope (a = all repos)"
                 .to_string();
         }
-        if !all && !explicit_issue_scope && issue_scope.is_none() {
+        if !all && !explicit_issue_selection && issue_scope.is_none() {
             note = append_feed_note(
                 &note,
                 "issues from all accounts · set [issues] accounts in .thegn.toml",
@@ -6266,8 +6274,9 @@ pub(crate) fn spawn_my_work_refresh(
                 rows,
                 note,
                 source_repo: source_repo_after,
-                cache_version: 1,
+                cache_version: 2,
                 issue_scope,
+                issue_scope_accounts: explicit_scope_accounts.into_iter().collect(),
             };
             if let Ok(db) = thegn_core::db::Db::open()
                 && let Ok(json) = serde_json::to_string(&feed)
@@ -6281,35 +6290,85 @@ pub(crate) fn spawn_my_work_refresh(
     });
 }
 
-fn inferred_issue_prefixes(repo_root: &Path) -> Option<Vec<String>> {
-    let db = thegn_core::db::Db::open().ok()?;
-    let worktrees = db.worktrees().ok()?;
-    let repo_root_string = repo_root.to_string_lossy();
-    let repo_worktrees: Vec<_> = worktrees
-        .iter()
-        .filter(|worktree| worktree.repo_root == repo_root_string.as_ref())
-        .collect();
-    let mut prefixes = std::collections::BTreeSet::new();
-    for worktree in &repo_worktrees {
-        if let Some(prefix) = issue_key_prefix(&worktree.branch) {
-            prefixes.insert(prefix);
-        }
-    }
-    let paths: std::collections::HashSet<_> = repo_worktrees
-        .iter()
-        .map(|worktree| worktree.worktree.as_str())
-        .collect();
-    if let Ok(links) = db.issue_link_worktrees() {
+fn inferred_issue_refs(
+    repo_root: &Path,
+    loc: &thegn_core::remote::GitLoc,
+    rows: &[thegn_core::work::WorkRow],
+    explicit_scope_accounts: &std::collections::HashSet<String>,
+) -> Option<Vec<thegn_core::issue::IssueRef>> {
+    let mut issue_ids = std::collections::HashSet::new();
+    if let Ok(db) = thegn_core::db::Db::open()
+        && let (Ok(worktrees), Ok(links)) = (db.worktrees(), db.issue_link_worktrees())
+    {
+        let repo_root_string = repo_root.to_string_lossy();
+        let paths: std::collections::HashSet<_> = worktrees
+            .iter()
+            .filter(|worktree| worktree.repo_root == repo_root_string.as_ref())
+            .map(|worktree| worktree.worktree.as_str())
+            .collect();
         for (issue_id, path) in links {
-            if paths.contains(path.as_str())
-                && let Some(key) = issue_id.rsplit(':').next()
-                && let Some(prefix) = issue_key_prefix(key)
-            {
-                prefixes.insert(prefix);
+            if paths.contains(path.as_str()) {
+                issue_ids.insert(issue_id);
             }
         }
     }
-    (!prefixes.is_empty()).then(|| prefixes.into_iter().collect())
+    let branches = loc
+        .git_text(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .unwrap_or_default();
+    let origin = thegn_core::forge::model::repo_identity_from_remote_url(
+        &loc.origin_url().unwrap_or_default(),
+    );
+    let mut refs = std::collections::HashSet::new();
+    for row in rows.iter().filter(|row| row.kind == thegn_core::work::WorkKind::Issue) {
+        let Some(issue_id) = row.issue_id.as_deref() else {
+            continue;
+        };
+        let Some(account) = row.account.as_deref() else {
+            continue;
+        };
+        let explicitly_scoped = explicit_scope_accounts.contains(account);
+        let linked = issue_ids.contains(issue_id);
+        let branch_match = branches.lines().any(|branch| {
+            branch_names_issue(branch, &row.number)
+        });
+        let integration_match = origin.as_ref().is_some_and(|origin| {
+            row.integration_urls.iter().any(|url| {
+                thegn_core::forge::model::repo_identity_from_pr_url(url)
+                    .or_else(|| {
+                        thegn_core::forge::model::repo_identity_from_remote_url(url)
+                    })
+                    .is_some_and(|identity| identity.matches(origin))
+            })
+        });
+        if (explicitly_scoped || linked || branch_match || integration_match)
+            && let Ok(issue_ref) = thegn_core::issue::IssueRef::new(
+                row.provider.clone(),
+                account.to_string(),
+                issue_id.to_string(),
+            )
+        {
+            refs.insert(issue_ref);
+        }
+    }
+    (!refs.is_empty()).then(|| refs.into_iter().collect())
+}
+
+fn branch_names_issue(branch: &str, issue_number: &str) -> bool {
+    issue_key_prefix(branch).is_some_and(|prefix| {
+        let branch = branch.to_ascii_lowercase();
+        let issue_number = issue_number.to_ascii_lowercase();
+        issue_number
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            && issue_number.as_bytes().get(prefix.len()) == Some(&b'-')
+            && branch.find(&issue_number).is_some_and(|start| {
+                let end = start + issue_number.len();
+                branch
+                    .as_bytes()
+                    .get(end)
+                    .is_none_or(|next| matches!(next, b'-' | b'/'))
+            })
+    })
 }
 
 fn issue_key_prefix(value: &str) -> Option<String> {
