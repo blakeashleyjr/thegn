@@ -1002,13 +1002,10 @@ fn pin_chips_start(model: &FrameModel, strip: Rect) -> usize {
     end.saturating_sub(total).max(strip.x)
 }
 
-/// The tab chips' `(x, width, tab index)` spans inside the center tab bar —
-/// the single source of truth consumed by BOTH [`draw_center_tabs`]
-/// (placement) and [`center_tab_hit`] (mouse), so they can never drift apart.
 /// The linked-issue badge painted right after the worktree leaf (` ◈123`), or
-/// `None` when no issue is linked. One source for the painter and for
-/// [`strip_chip_spans`], which must skip its cells — the first tab chip used to
-/// be placed over it, leaving a bare `◈` with the number never visible.
+/// `None` when no issue is linked. Its width is reserved by `strip_chip_layout`
+/// and its text is painted by `draw_center_tabs`, so the first tab chip cannot
+/// cover it and leave a bare `◈` with the number invisible.
 fn issue_badge(model: &FrameModel) -> Option<String> {
     let issue_id = model.panel.tracker_links.first()?;
     let issue = model
@@ -1020,19 +1017,212 @@ fn issue_badge(model: &FrameModel) -> Option<String> {
 }
 
 /// The column at which the tab chips stop: the pin strip's start, less the env
-/// cluster drawn before it. One source for [`strip_chip_spans`] (which stops
-/// placing there) and [`center_tab_hit`] (which clamps its widened hit span
-/// there), so a widened chip can never claim a pin's or the cluster's cell.
+/// cluster drawn before it. The layout and `center_tab_hit` both use this
+/// boundary, so a widened hit span cannot claim a pin's or cluster's cell.
 fn strip_chip_end(model: &FrameModel, strip: Rect) -> usize {
     pin_chips_start(model, strip)
         .saturating_sub(crate::tabbar_env::env_cluster_width(model))
         .max(strip.x)
 }
 
-fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize)> {
-    let mut spans = Vec::new();
+const TAB_TITLE_MIN_CELLS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TabStripChip {
+    x: usize,
+    width: usize,
+    text: String,
+    tab_index: Option<usize>,
+}
+
+/// Lay out tab chips within `available` cells. Display strings and widths are
+/// kept together so painting and pointer geometry use identical cell math.
+fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<TabStripChip> {
+    if titles.is_empty() || available == 0 {
+        return Vec::new();
+    }
+
+    let mut labels = titles.to_vec();
+    let mut widths: Vec<usize> = labels
+        .iter()
+        .map(|label| UnicodeWidthStr::width(label.as_str()))
+        .collect();
+    let total = |widths: &[usize]| {
+        widths.iter().sum::<usize>() + widths.len() * 2 + widths.len().saturating_sub(1)
+    };
+    if total(&widths) > available {
+        // Reduce one cell at a time from the currently longest title. Equal
+        // lengths rotate by tab order, so long titles share the available room.
+        loop {
+            if total(&widths) <= available {
+                break;
+            }
+            let mut candidates: Vec<usize> = (0..labels.len())
+                .filter(|i| widths[*i] > TAB_TITLE_MIN_CELLS)
+                .collect();
+            let active_index = active.min(titles.len() - 1);
+            if candidates.iter().any(|i| *i != active_index) {
+                candidates.retain(|i| *i != active_index);
+            }
+            candidates.sort_by_key(|i| (std::cmp::Reverse(widths[*i]), *i));
+            let Some(index) = candidates.into_iter().find(|i| {
+                let next_width = widths[*i] - 1;
+                let shortened = middle_ellipsis(&titles[*i], next_width);
+                titles.iter().enumerate().all(|(other, title)| {
+                    other == *i || shortened != labels[other] && shortened != *title
+                })
+            }) else {
+                break;
+            };
+            widths[index] -= 1;
+            labels[index] = middle_ellipsis(&titles[index], widths[index]);
+        }
+    }
+
+    if total(&widths) <= available {
+        return position_tab_chips(labels, widths, (0..titles.len()).collect(), 0);
+    }
+
+    // The minimum-width set still does not fit. Search for the largest
+    // contiguous window containing the active tab, reserving `‹N` / `N›` for
+    // tabs on either side. The active tab is selected first in narrow strips.
+    let active = active.min(titles.len() - 1);
+    let mut best: Option<(usize, usize)> = None;
+    for count in (1..=titles.len()).rev() {
+        for start in 0..=titles.len() - count {
+            let end = start + count;
+            if active < start || active >= end {
+                continue;
+            }
+            let before = start;
+            let after = titles.len() - end;
+            let controls = (if before > 0 {
+                before.to_string().len() + 1
+            } else {
+                0
+            }) + (if after > 0 {
+                after.to_string().len() + 1
+            } else {
+                0
+            });
+            let window_width = widths[start..end].iter().sum::<usize>() + count * 2
+                + count.saturating_sub(1)
+                + controls
+                + (if before > 0 && after > 0 { 1 } else { 0 });
+            if window_width <= available {
+                best = Some((start, end));
+                break;
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+
+    let Some((start, end)) = best else {
+        let title_width = available.saturating_sub(2);
+        let text = middle_ellipsis(&titles[active], title_width);
+        let width = UnicodeWidthStr::width(text.as_str()) + 2;
+        return vec![TabStripChip {
+            x: 0,
+            width,
+            text,
+            tab_index: Some(active),
+        }];
+    };
+    let mut display = Vec::new();
+    let mut display_widths = Vec::new();
+    let mut indexes = Vec::new();
+    if start > 0 {
+        let text = format!("‹{start}");
+        display_widths.push(UnicodeWidthStr::width(text.as_str()));
+        display.push(text);
+        indexes.push(None);
+    }
+    for i in start..end {
+        let w = widths[i].min(available.saturating_sub(2));
+        display.push(if w < widths[i] {
+            middle_ellipsis(&titles[i], w)
+        } else {
+            labels[i].clone()
+        });
+        display_widths.push(w);
+        indexes.push(Some(i));
+    }
+    if end < titles.len() {
+        let hidden = titles.len() - end;
+        let text = format!("{hidden}›");
+        display_widths.push(UnicodeWidthStr::width(text.as_str()));
+        display.push(text);
+        indexes.push(None);
+    }
+    position_tab_chips(display, display_widths, indexes, 0)
+}
+
+fn position_tab_chips(
+    labels: Vec<String>,
+    widths: Vec<usize>,
+    indexes: Vec<Option<usize>>,
+    start_x: usize,
+) -> Vec<TabStripChip> {
+    let mut x = start_x;
+    labels
+        .into_iter()
+        .zip(widths)
+        .zip(indexes)
+        .map(|((text, title_width), tab_index)| {
+            let width = title_width + if tab_index.is_some() { 2 } else { 0 };
+            let chip = TabStripChip {
+                x,
+                width,
+                text,
+                tab_index,
+            };
+            x += width + 1;
+            chip
+        })
+        .collect()
+}
+
+fn middle_ellipsis(text: &str, max_cells: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_cells {
+        return text.to_string();
+    }
+    if max_cells == 0 {
+        return String::new();
+    }
+    if max_cells == 1 {
+        return "…".into();
+    }
+    let content = max_cells - 1;
+    let head_cells = (content + 1) / 2;
+    let tail_cells = content / 2;
+    let mut head = String::new();
+    let mut head_width = 0;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if head_width + w > head_cells {
+            break;
+        }
+        head.push(ch);
+        head_width += w;
+    }
+    let mut tail = String::new();
+    let mut tail_width = 0;
+    for ch in text.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if tail_width + w > tail_cells {
+            break;
+        }
+        tail.insert(0, ch);
+        tail_width += w;
+    }
+    format!("{head}…{tail}")
+}
+
+fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
     if strip.rows == 0 || strip.cols == 0 {
-        return spans;
+        return Vec::new();
     }
     let end = strip_chip_end(model, strip);
     let mut x = strip.x + 1;
@@ -1046,26 +1236,31 @@ fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize
         }
         x += 2; // gap
     }
-    for (i, title) in model.tabs.iter().enumerate() {
-        let w = UnicodeWidthStr::width(title.as_str()) + 2; // " {title} "
-        if x + w > end {
-            break;
-        }
-        spans.push((x, w, i));
-        x += w + 1;
-    }
-    spans
+    layout_tab_chips(&model.tabs, model.active_tab, end.saturating_sub(x))
+        .into_iter()
+        .map(|mut chip| {
+            chip.x += x;
+            chip
+        })
+        .collect()
+}
+
+fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize)> {
+    strip_chip_layout(model, strip)
+        .into_iter()
+        .filter_map(|chip| chip.tab_index.map(|index| (chip.x, chip.width, index)))
+        .collect()
 }
 
 /// Which tab chip sits at column `x` of the center tab bar (mouse hit-test).
-/// Shares its span math with the renderer via [`strip_chip_spans`].
+/// Shares its geometry with the renderer through the tab-strip layout.
 ///
 /// The hit span is one column wider than the painted chip — `[sx, sx + w + 1)`
 /// — because chips are laid out with a single spacing column after each one
 /// (`x += w + 1`). Claiming it leaves no dead cell between chips: the next chip
 /// starts exactly at `sx + w + 1`, so spans stay non-overlapping and the gap
-/// resolves to the chip on its left. Placement is untouched; the widening is
-/// clamped at [`strip_chip_end`] so it never reaches the env cluster or a pin.
+/// resolves to the chip on its left. The widening is clamped at the chip end
+/// so it never reaches the env cluster or a pin.
 pub fn center_tab_hit(model: &FrameModel, strip: Rect, x: usize) -> Option<usize> {
     let end = strip_chip_end(model, strip);
     strip_chip_spans(model, strip)
@@ -1091,9 +1286,9 @@ pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> 
         .take_while(|(sx, width, _)| x >= *sx + *width / 2)
         .count();
     Some(if visible_slot >= spans.len() {
-        model.tabs.len()
+        spans.last().map(|(_, _, index)| index + 1)?
     } else {
-        visible_slot
+        spans[visible_slot].2
     })
 }
 
@@ -1233,27 +1428,35 @@ pub fn draw_center_tab_drag_feedback(
     from: usize,
     insertion: Option<usize>,
 ) {
-    let spans = strip_chip_spans(model, strip);
-    let Some((sx, width, _)) = spans.iter().find(|(_, _, i)| *i == from).copied() else {
+    let chips = strip_chip_layout(model, strip);
+    let Some(chip) = chips.iter().find(|chip| chip.tab_index == Some(from)) else {
         return;
     };
     let accent = theme_color(model.accent_or_default());
     draw_text(
         surface,
-        sx,
+        chip.x,
         strip.y,
-        &format!(" {} ", model.tabs[from]),
+        &format!(" {} ", chip.text),
         col(S::Bg0),
         accent,
-        width,
+        chip.width,
     );
     let Some(insertion) = insertion else {
         return;
     };
-    let marker_x = if insertion == 0 {
+    let spans: Vec<_> = chips
+        .iter()
+        .filter_map(|chip| chip.tab_index.map(|index| (chip.x, chip.width, index)))
+        .collect();
+    if spans.is_empty() {
+        return;
+    }
+    let first_index = spans[0].2;
+    let (last_x, last_width, last_index) = spans[spans.len() - 1];
+    let marker_x = if insertion <= first_index {
         spans[0].0
-    } else if insertion >= spans.len() {
-        let (last_x, last_width, _) = spans[spans.len() - 1];
+    } else if insertion > last_index {
         let end = last_x + last_width;
         if end >= strip_chip_end(model, strip) {
             end.saturating_sub(1)
@@ -1261,7 +1464,11 @@ pub fn draw_center_tab_drag_feedback(
             end
         }
     } else {
-        spans[insertion].0
+        spans
+            .iter()
+            .find(|(_, _, index)| *index >= insertion)
+            .map(|(x, _, _)| *x)
+            .unwrap_or(last_x + last_width)
     };
     if marker_x < strip_chip_end(model, strip) && strip.contains(marker_x, strip.y) {
         draw_text(
@@ -1455,14 +1662,18 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     // scan, clearly grouped, clearly clickable.
     let focus = col(S::Focus);
     let pill = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
-    for (sx, w, i) in strip_chip_spans(model, strip) {
-        let chip = format!(" {} ", model.tabs[i]);
+    for chip in strip_chip_layout(model, strip) {
+        let Some(i) = chip.tab_index else {
+            draw_text(surface, chip.x, strip.y, &chip.text, col(S::Dim), bg, chip.width);
+            continue;
+        };
+        let display = format!(" {} ", chip.text);
         let (fg, chip_bg) = if i == model.active_tab {
             (focus, pill)
         } else {
             (dim, col(S::Panel))
         };
-        draw_text(surface, sx, strip.y, &chip, fg, chip_bg, w);
+        draw_text(surface, chip.x, strip.y, &display, fg, chip_bg, chip.width);
     }
 }
 

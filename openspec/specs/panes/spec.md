@@ -486,6 +486,32 @@ remove spinner prefixes and ignore titles that are only folder paths.
 - **WHEN** `[ui] tab_title_from_terminal` is false
 - **THEN** the tab strip keeps the stored tab title
 
+### Requirement: The tab strip lays out long titles within its available cells
+
+The center tab strip SHALL use terminal display-cell widths for tab titles.
+When all titles fit, it SHALL preserve them unchanged. When they do not,
+it SHALL abbreviate longer titles with a middle ellipsis while keeping titles
+distinguishable, and SHALL keep the active tab visible. If even minimum-width
+titles do not fit, it SHALL show a contiguous window containing the active tab
+and report the hidden tab counts on either side.
+
+#### Scenario: Long titles share the strip fairly
+
+- **WHEN** full tab titles do not fit in the strip
+- **THEN** longer titles are shortened first and retain distinguishing starts
+  and endings
+
+#### Scenario: The active tab is beyond the visible window
+
+- **WHEN** the active tab is past the titles that fit in the strip
+- **THEN** the visible window moves to include the active tab and shows the
+  hidden count before it
+
+#### Scenario: Wide characters are measured in cells
+
+- **WHEN** tab titles contain CJK characters or emoji
+- **THEN** their chip widths and truncation use terminal display cells
+
 ### Requirement: A focused pane's split can be rotated
 
 Thegn SHALL provide clockwise and counterclockwise split-rotation actions that

@@ -1938,6 +1938,105 @@ fn center_tabs_show_worktree_label_and_chips() {
 }
 
 #[test]
+fn tab_layout_keeps_full_titles_when_everything_fits() {
+    let titles = vec!["editor".into(), "shell".into()];
+    let chips = layout_tab_chips(&titles, 0, 17);
+    assert_eq!(
+        chips.iter().map(|chip| chip.text.as_str()).collect::<Vec<_>>(),
+        ["editor", "shell"]
+    );
+    assert!(chips.iter().all(|chip| chip.tab_index.is_some()));
+}
+
+#[test]
+fn tab_layout_shrinks_longest_titles_first_and_stops_at_minimum_width() {
+    let titles = vec!["thunderbird-mail-bridge".into(), "short-tab-name".into()];
+    let chips = layout_tab_chips(&titles, 1, 36);
+    assert!(
+        UnicodeWidthStr::width(chips[0].text.as_str())
+            < UnicodeWidthStr::width(titles[0].as_str())
+    );
+    assert_eq!(chips[1].text, titles[1]);
+
+    let long_titles = vec!["abcdefghijklmnopqrst".into(), "zyxwvutsrqponmlkjihg".into()];
+    let minimum = layout_tab_chips(&long_titles, 0, 21);
+    assert_eq!(UnicodeWidthStr::width(minimum[0].text.as_str()), TAB_TITLE_MIN_CELLS);
+    assert_eq!(UnicodeWidthStr::width(minimum[1].text.as_str()), TAB_TITLE_MIN_CELLS);
+}
+
+#[test]
+fn tab_layout_keeps_shortened_titles_distinguishable() {
+    let titles = vec!["sameprefixAAAAAend1".into(), "sameprefixBBBBBend1".into()];
+    let chips = layout_tab_chips(&titles, 0, 24);
+    assert_ne!(chips[0].text, chips[1].text);
+    assert!(chips
+        .iter()
+        .any(|chip| UnicodeWidthStr::width(chip.text.as_str()) > TAB_TITLE_MIN_CELLS));
+}
+
+#[test]
+fn tab_layout_window_keeps_active_tab_visible_past_the_right_edge() {
+    let titles = (0..6).map(|i| format!("long-tab-title-{i}")).collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 5, 24);
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(5)));
+    assert!(chips
+        .iter()
+        .any(|chip| chip.tab_index.is_none() && chip.text.starts_with('‹')));
+}
+
+#[test]
+fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
+    let titles = (0..7).map(|i| format!("long-tab-title-{i}")).collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 3, 24);
+    assert!(chips.iter().any(|chip| chip.text == "‹3"));
+    assert!(chips.iter().any(|chip| chip.text == "3›"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+}
+
+#[test]
+fn tab_layout_measures_cjk_and_emoji_by_terminal_cells() {
+    let titles = vec!["界面🙂工作台-remote".into(), "日本語-🚀-terminal".into()];
+    let chips = layout_tab_chips(&titles, 1, 28);
+    assert!(chips.iter().all(|chip| chip.width <= 28));
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+}
+
+#[test]
+fn tab_paint_hit_testing_and_drag_spans_share_the_abbreviated_layout() {
+    let model = FrameModel {
+        tabs: vec!["flash-openwrt-cudy-tr3000".into(), "thunderbird-mail-bridge".into()],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let strip = Rect { x: 0, y: 0, cols: 36, rows: 1 };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let painted = lines(&surface).remove(0);
+    let chips = strip_chip_layout(&model, strip);
+    let tab_spans = strip_chip_spans(&model, strip);
+
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+    assert_eq!(
+        tab_spans.len(),
+        chips.iter().filter(|chip| chip.tab_index.is_some()).count()
+    );
+    for (x, width, index) in tab_spans {
+        assert_eq!(center_tab_hit(&model, strip, x), Some(index));
+        let chip = chips.iter().find(|chip| chip.tab_index == Some(index)).unwrap();
+        assert_eq!(chip.width, width);
+        let rendered: String = painted.chars().skip(x).take(width).collect();
+        assert!(
+            rendered.contains(chip.text.as_str()),
+            "{rendered:?} should contain {:?}",
+            chip.text
+        );
+    }
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(1));
+    let dragged = lines(&surface).remove(0);
+    assert!(dragged.contains(chips[0].text.as_str()));
+}
+
+#[test]
 fn center_tab_insertion_hit_testing_covers_edges_gaps_and_outside() {
     let model = FrameModel {
         tabs: vec!["1".into(), "2".into(), "3".into()],
