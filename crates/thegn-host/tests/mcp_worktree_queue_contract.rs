@@ -536,7 +536,8 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
         }
         assert!(
             attempt < 119,
-            "merge drain did not finish within two minutes"
+            "merge drain did not finish within two minutes; last queue rows: {}",
+            rows["queue"]
         );
     }
     assert!(
