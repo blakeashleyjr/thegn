@@ -161,6 +161,17 @@ impl Coverage {
         if !ev.paths.is_empty() && ev.paths.iter().all(|p| is_git_bookkeeping(p, &rules.roots)) {
             return;
         }
+        // Ignored worktree paths are outside this watcher's coverage contract.
+        // Filter them before advancing the generation: cargo artifacts and
+        // ignored dependency trees cannot invalidate cached Git reads.
+        if !ev.paths.is_empty()
+            && ev.paths.iter().all(|p| {
+                !in_git_dir(p, &rules.roots)
+                    && crate::git_watch::prune_dir(p, &rules.ignore)
+            })
+        {
+            return;
+        }
         self.bump();
         // Only INSIDE a git dir: `src/refs/x.rs` in the tree is not a ref move.
         if ev
@@ -822,12 +833,16 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     // Account for the linked-worktree gitdir watches too: they sit outside the
     // worktree plan but consume the same process-wide inotify quota.
     let mut external_watch_count = 0usize;
+    let mut external_roots = std::collections::HashSet::new();
     for root in [git_dir.as_ref(), common_dir.as_ref()]
         .into_iter()
         .flatten()
         .map(|p| crate::git_watch::watch_canonical(p))
     {
         if root.starts_with(&canonical_cwd) {
+            continue;
+        }
+        if !external_roots.insert(root.clone()) {
             continue;
         }
         external_watch_count = external_watch_count.saturating_add(1);
@@ -1087,11 +1102,15 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     let mut external_ok = true;
     let mut private_refs: Option<PathBuf> = None;
     let mut private_refs_watched = false;
+    let mut registered_external_roots = std::collections::HashSet::new();
     for root in [git_dir.as_ref(), common_dir.as_ref()]
         .into_iter()
         .flatten()
     {
         if root.starts_with(&cwd) {
+            continue;
+        }
+        if !registered_external_roots.insert(crate::git_watch::watch_canonical(root)) {
             continue;
         }
         external_ok &= nw.watch(root, RecursiveMode::NonRecursive).is_ok();

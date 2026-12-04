@@ -1164,6 +1164,7 @@ pub async fn main(
         tokio_mpsc::unbounded_channel::<Result<thegn_core::config::Config, String>>();
 
     let config_waker = waker.clone();
+    let watched_config = config_path.clone();
     thegn_core::thread_name::spawn_named("thegn-cfg-watch", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         if let Some(parent) = config_path.parent() {
@@ -1177,6 +1178,7 @@ pub async fn main(
             if let Ok(mut watcher) = RecommendedWatcher::new(
                 move |res: notify::Result<Event>| {
                     if let Ok(ev) = res
+                        && ev.paths.iter().any(|path| path == &watched_config)
                         && matches!(
                             ev.kind,
                             notify::EventKind::Modify(_)
