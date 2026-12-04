@@ -86,20 +86,10 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
-#[expect(clippy::disallowed_methods, reason = "security fixture reads sibling process metadata")]
 fn scrape_agent_proc(pid: u32) -> (std::process::Output, std::process::Output) {
-    let cmdline = std::process::Command::new("cat")
-        .arg(format!("/proc/{pid}/cmdline"))
-        .output()
-        .expect("read agent cmdline from sibling pane");
-    let environ = std::process::Command::new("cat")
-        .arg(format!("/proc/{pid}/environ"))
-        .output()
-        .expect("read agent environ from sibling pane");
-    (cmdline, environ)
+    crate::platform::proc_process_metadata(pid)
+        .expect("Linux proc metadata is available for the running agent")
 }
-
 #[test]
 fn autonomous_credential_free_launch_has_no_sentinel_value_path_or_mount() {
     let temp = tempfile::tempdir().unwrap();
@@ -228,9 +218,11 @@ fn interactive_launch_keeps_credential_sentinels_as_positive_control() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn prompt_file_keeps_contents_out_of_proc_metadata_but_same_user_can_read_it() {
+    if !crate::platform::PROC_PROCESS_METADATA_SUPPORTED {
+        return;
+    }
     const PROMPT_SECRET: &str = "redteam-prompt-secret-91af";
     let agent_worktree = tempfile::tempdir().unwrap();
     std::fs::create_dir(agent_worktree.path().join(".git")).unwrap();

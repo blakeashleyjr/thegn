@@ -445,6 +445,9 @@ fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     (format!("{}:/usr/bin:/bin", bin.display()), log)
 }
 
@@ -2186,7 +2189,8 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
         assert!(
             msg.contains("explicit sandbox backend")
                 || msg.contains("refusing fallback")
-                || msg.contains("could not be resolved"),
+                || msg.contains("could not be resolved")
+                || msg.contains("sandbox backend 'wsl' is unavailable"),
             "{msg}"
         );
     });

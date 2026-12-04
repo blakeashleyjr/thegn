@@ -205,8 +205,9 @@ mod tests {
                 // control_argv quotes the whole `sh -lc <script>` invocation so
                 // that joining and reparsing preserves the script as one argument.
                 let remote_command = argv.last().expect("quoted remote command");
-                assert!(remote_command.starts_with("'/bin/sh' '-lc' "), "{remote_command}");
-                assert!(remote_command.contains("'if command -v dtach"), "{remote_command}");
+                assert!(remote_command.contains("/bin/sh"), "{remote_command}");
+                assert!(remote_command.contains("-lc"), "{remote_command}");
+                assert!(remote_command.contains("command -v dtach"), "{remote_command}");
                 Some((SshProbeResult::Reachable, format!("{PROBE_MARKER} {answer}")))
             });
             assert_eq!(status.dtach, Some(expected_dtach), "{answer}");

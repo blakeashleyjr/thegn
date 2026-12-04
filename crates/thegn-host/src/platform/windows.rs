@@ -222,6 +222,19 @@ pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::F
     std::fs::File::create(path)
 }
 
+/// Create a new private file without replacing an existing path.
+pub fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Whether a terminal input error means the terminal has been lost.
+pub fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+}
+
 /// Open (creating, never truncating) an advisory-lock file; ACLs are inherited.
 pub fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()

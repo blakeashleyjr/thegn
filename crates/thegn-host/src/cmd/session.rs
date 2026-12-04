@@ -3383,7 +3383,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "",
             true,
         )
@@ -3398,7 +3398,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "hand-written task",
             false,
         )
@@ -4539,23 +4539,32 @@ mod stage_refusal_tests {
 #[cfg(test)]
 mod unwrap_ratchet_tests {
     fn production_call_count(source: &str) -> usize {
-        let mut production = String::new();
-        let mut skipping_test_module = false;
-        for line in source.lines() {
-            if line.trim() == "#[cfg(test)]" {
-                skipping_test_module = true;
-                continue;
+        let lexical = thegn_core::test_support::ratchet::code_only(source);
+        let mut production = lexical.into_bytes();
+        let mut index = 0;
+        while index < production.len() {
+            if let Some(end) = literal_end(&production, index) {
+                production[index..end].fill(b' ');
+                index = end;
+            } else {
+                index += 1;
             }
-            if skipping_test_module {
-                if line == "}" {
-                    skipping_test_module = false;
-                }
-                continue;
-            }
-            production.push_str(line);
-            production.push('\n');
         }
-        assert!(!skipping_test_module, "unclosed cfg(test) module in source");
+        let source = production.clone();
+        let mut search_from = 0;
+        while let Some(relative) = source[search_from..]
+            .windows(b"#[cfg(test)]".len())
+            .position(|window| window == b"#[cfg(test)]")
+        {
+            let attr_end = search_from + relative + b"#[cfg(test)]".len();
+            let Some(item_end) = test_item_end(&source, attr_end) else {
+                search_from = attr_end;
+                continue;
+            };
+            production[search_from + relative..item_end].fill(b' ');
+            search_from = item_end;
+        }
+        let production = String::from_utf8_lossy(&production);
         let normalized = production.split_whitespace().collect::<String>();
         [".unwrap(", ".expect(", "::unwrap(", "::expect("]
             .iter()
@@ -4563,12 +4572,107 @@ mod unwrap_ratchet_tests {
             .sum()
     }
 
+    fn test_item_end(source: &[u8], mut index: usize) -> Option<usize> {
+        let mut item_start = None;
+        while index < source.len() {
+            if let Some(end) = literal_end(source, index) {
+                index = end;
+                continue;
+            }
+            match source[index] {
+                b'{' => {
+                    item_start = Some(index);
+                    break;
+                }
+                b';' => return Some(index + 1),
+                _ => index += 1,
+            }
+        }
+        let mut depth = 0usize;
+        let mut index = item_start?;
+        while index < source.len() {
+            if let Some(end) = literal_end(source, index) {
+                index = end;
+                continue;
+            }
+            match source[index] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn literal_end(source: &[u8], index: usize) -> Option<usize> {
+        let mut quote = index;
+        if source.get(index) == Some(&b'\'') {
+            quote += 1;
+            if source.get(quote) == Some(&b'\\') {
+                quote += 1;
+                if source.get(quote) == Some(&b'u') && source.get(quote + 1) == Some(&b'{') {
+                    quote = source[quote + 2..]
+                        .iter()
+                        .position(|byte| *byte == b'}')?
+                        + quote
+                        + 3;
+                } else {
+                    quote += 1;
+                }
+            } else {
+                let first = std::str::from_utf8(source.get(quote..)?).ok()?.chars().next()?;
+                quote += first.len_utf8();
+            }
+            return (source.get(quote) == Some(&b'\'')).then_some(quote + 1);
+        }
+        if source.get(index) == Some(&b'r') {
+            quote += 1;
+            while source.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if source.get(quote) != Some(&b'"') {
+                return None;
+            }
+            let hashes = quote - index - 1;
+            let tail = &source[quote + 1..];
+            return tail
+                .windows(hashes + 1)
+                .position(|window| {
+                    window[0] == b'"' && window[1..].iter().all(|byte| *byte == b'#')
+                })
+                .map(|end| quote + 1 + end + hashes + 1);
+        }
+        if source.get(index) == Some(&b'b') && source.get(index + 1) == Some(&b'"') {
+            quote += 1;
+        }
+        if source.get(quote) != Some(&b'"') {
+            return None;
+        }
+        quote += 1;
+        while quote < source.len() {
+            if source[quote] == b'\\' {
+                quote = (quote + 2).min(source.len());
+            } else if source[quote] == b'"' {
+                return Some(quote + 1);
+            } else {
+                quote += 1;
+            }
+        }
+        None
+    }
+
     #[test]
     fn session_request_path_has_no_production_unwrap_or_expect() {
         let count = production_call_count(include_str!("session.rs"));
         assert_eq!(
             count, 0,
-            "production session request path unwrap/expect count across inline test modules"
+            "production session request path unwrap/expect count across all production items"
         );
     }
 
@@ -4592,5 +4696,12 @@ mod unwrap_ratchet_tests {
                 "production unwrap/expect count in {module}: {count}, allowlist ceiling {ceiling}"
             );
         }
+    }
+
+    #[test]
+    fn production_call_ratchet_scans_past_test_only_items() {
+        let source = "#[cfg(test)]\nfn helper() { value.expect(\"test\"); }\n\
+            fn production() { value.expect(\"production\"); }";
+        assert_eq!(production_call_count(source), 1);
     }
 }

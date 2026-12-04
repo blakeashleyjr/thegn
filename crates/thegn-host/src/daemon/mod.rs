@@ -1220,15 +1220,14 @@ fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
     }
     let path = path.to_path_buf();
     let (tx, rx) = mpsc::sync_channel(1);
-    let spawned = std::thread::Builder::new()
-        .name("thegn-legacy-probe".into())
-        .spawn(move || {
-            let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
-            let result = result.map_err(|error| error.kind());
-            // The receiver may have reached its deadline before this probe finished.
-            let _send_result = tx.send(result);
-            LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
-        });
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-legacy", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
+        let result = result.map_err(|error| error.kind());
+        // The receiver may have reached its deadline before this probe finished.
+        let _send_result = tx.send(result);
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
     if spawned.is_err() {
         LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
         return Some(std::io::ErrorKind::Other);

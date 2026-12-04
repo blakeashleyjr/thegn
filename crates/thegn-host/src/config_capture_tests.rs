@@ -257,7 +257,7 @@ fn malformed_profile_diagnostic_keeps_profile_path_when_base_has_tolerated_key()
     );
     sources.bodies.insert(
         profile.clone(),
-        Ok(Some(b"# profile header\n[sandbox]\nenabled = \"false\"\n".to_vec())),
+        Ok(Some(b"# profile header\n[sandbox]\nprofile = \"invalid\"\n".to_vec())),
     );
     let error = load_empty(&captured, &sources).unwrap_err();
     let CaptureFailure::Admission(_, Some(detail)) = error else {

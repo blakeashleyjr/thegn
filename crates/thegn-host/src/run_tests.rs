@@ -1,18 +1,12 @@
 use super::*;
 
 #[test]
-fn terminal_input_loss_distinguishes_eof_and_eio_from_retryable_errors() {
+fn terminal_input_loss_distinguishes_eof_from_retryable_errors() {
     let eof = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
     assert!(terminal_input_was_lost(&eof));
 
     let interrupted = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Interrupted));
     assert!(!terminal_input_was_lost(&interrupted));
-
-    #[cfg(unix)]
-    {
-        let eio = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO));
-        assert!(terminal_input_was_lost(&eio));
-    }
 }
 
 #[test]

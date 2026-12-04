@@ -18,6 +18,84 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+pub(crate) fn unix_socket_live(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix::unix_socket_live(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        unix::terminal_input_error_is_lost(error)
+    }
+    #[cfg(windows)]
+    {
+        windows::terminal_input_error_is_lost(error)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        error.kind() == std::io::ErrorKind::UnexpectedEof
+    }
+}
+
+pub(crate) fn create_private_file_new(
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        unix::create_private_file_new(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_private_file_new(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn proc_process_metadata(
+    pid: u32,
+) -> Option<(std::process::Output, std::process::Output)> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::process::Command::new("cat")
+            .arg(format!("/proc/{pid}/cmdline"))
+            .output()
+            .ok()?;
+        let environ = std::process::Command::new("cat")
+            .arg(format!("/proc/{pid}/environ"))
+            .output()
+            .ok()?;
+        Some((cmdline, environ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) const PROC_PROCESS_METADATA_SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// Mark an extracted agent hook executable without leaking OS-specific mode
 /// handling into host provisioning. Windows relies on its native file policy.
 pub(crate) fn set_owner_executable(_path: &std::path::Path) -> std::io::Result<()> {
@@ -984,11 +1062,6 @@ pub(crate) fn test_spawn_silent_socket(path: &std::path::Path) -> std::io::Resul
         ))
     }
 }
-
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub use windows::*;
 
 /// A child output pipe with the platform operations needed by bounded gate
 /// capture. Implementations live beside the OS handle APIs so capture code

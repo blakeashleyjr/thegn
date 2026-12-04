@@ -364,7 +364,7 @@ fn palette_help_prefix_golden_frame_has_help_only() {
         &session,
         90,
         30,
-        &["Help", "Split pane guide"],
+        &["Split pane guide"],
         &["Actions", "Split pane action"],
     );
 }

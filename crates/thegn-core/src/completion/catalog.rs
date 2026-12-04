@@ -978,9 +978,13 @@ pub const CATALOG: &[Slot] = &[
     // `--config <PATH>`: a path, which the engine completes from the filesystem.
     // A `global = true` arg, so it is classified once at the root.
     slot("", "config", SourceKind::Structural),
+    slot("", "instance", SourceKind::Structural),
     // `config validate --repo <PATH>`: clap owns filesystem path completion.
     slot("config validate", "repo", SourceKind::Structural),
     slot("completions", "shell", SourceKind::Structural),
+    slot("instance env", "instance", SourceKind::Structural),
+    slot("instance exec", "instance", SourceKind::Structural),
+    slot("instance exec", "command", SourceKind::Structural),
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),

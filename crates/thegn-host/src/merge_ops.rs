@@ -2100,7 +2100,7 @@ mod operand_tests {
     #[test]
     fn push_target_refuses_dash_branch_before_spawn() {
         let e = super::push_target(std::path::Path::new("/nonexistent"), "--mirror").unwrap_err();
-        assert!(e.to_string().contains("begins with '-'"), "{e}");
+        assert!(e.to_string().contains("must not begin with '-'"), "{e}");
     }
 }
 
