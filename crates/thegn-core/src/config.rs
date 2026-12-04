@@ -8162,7 +8162,10 @@ mod usage_default_tests {
         ))
         .expect("shipped example config parses");
         let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
-        assert!(clamp_notes.iter().all(|note| !note.contains("usage")));
+        assert!(
+            clamp_notes.iter().all(|feature| feature.id() != "usage"),
+            "usage is not a channel-gated feature"
+        );
         assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
     }
 

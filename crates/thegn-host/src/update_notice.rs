@@ -77,8 +77,6 @@ fn spawn_check(enabled: bool, check: impl FnOnce() + Send + 'static) {
         drop(thegn_core::thread_name::spawn_named("thegn-update", check));
     }
 }
-    }
-}
 
 fn latest_at(url: &str) -> Result<String, ()> {
     fetch_latest(url)

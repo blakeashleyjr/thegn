@@ -360,7 +360,7 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         run_id: "security-e2e".into(),
         proc_kind: thegn_core::diagnostics::ProcKind::Cli,
         thread: "security-e2e".into(),
-        panic_line: event,
+        panic_line: event.clone(),
         backtrace: "synthetic test backtrace".into(),
         ring_tail: Vec::new(),
     };

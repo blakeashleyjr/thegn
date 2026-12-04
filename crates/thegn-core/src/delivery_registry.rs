@@ -510,6 +510,7 @@ mod tests {
             issue: "THE-20",
             project: "Project",
             delivered_at: None,
+            deliver: false,
         };
         let first = register(&files, &one, false).expect("register first");
         let second = register(&first, &one, false).expect("register again");
@@ -519,6 +520,7 @@ mod tests {
             issue: "THE-3",
             project: "Project",
             delivered_at: None,
+            deliver: false,
         };
         let sorted = register(&second, &lower, false).expect("register lower");
         let index: Value = serde_json::from_str(&sorted.index).expect("valid index");
@@ -533,16 +535,18 @@ mod tests {
             index: INDEX.into(),
             issues: ISSUES.into(),
         };
-        let registration = Registration {
+        let mut registration = Registration {
             change: "done-change",
             issue: "THE-5",
             project: "Project",
             delivered_at: Some("2026-12-02"),
+            deliver: false,
         };
         let active = register(&files, &registration, false).expect("register active");
         let active_index: Value = serde_json::from_str(&active.index).expect("valid active index");
         assert_eq!(active_index["entries"][0]["lifecycle"], "active");
         assert!(active_index["entries"][0].get("delivered_at").is_none());
+        registration.deliver = true;
         let delivered = register(&files, &registration, true).expect("register delivered");
         let delivered_index: Value =
             serde_json::from_str(&delivered.index).expect("valid delivered index");
@@ -600,11 +604,11 @@ mod tests {
         let index: Value = serde_json::from_str(&files.index).expect("repo index parses");
         let issues: Value = serde_json::from_str(&files.issues).expect("repo issues parse");
         assert_eq!(
-            pretty_if_changed(&index, &files.index).expect("index round trip"),
+            pretty_if_changed(&index, &files.index, "index").expect("index round trip"),
             files.index
         );
         assert_eq!(
-            pretty_if_changed(&issues, &files.issues).expect("issues round trip"),
+            pretty_if_changed(&issues, &files.issues, "issues").expect("issues round trip"),
             files.issues
         );
     }
